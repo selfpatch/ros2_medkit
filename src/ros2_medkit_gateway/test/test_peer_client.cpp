@@ -1094,9 +1094,9 @@ TEST(PeerClientHappyPath, fetch_entities_rejects_nested_areas_exceeding_limit) {
   auto result = client.fetch_entities();
 
   ASSERT_FALSE(result.has_value());
-  EXPECT_TRUE(result.error().find("1001") != std::string::npos);
-  EXPECT_TRUE(result.error().find("subareas") != std::string::npos);
-  EXPECT_TRUE(result.error().find("1000") != std::string::npos);
+  // The fetch fails at the first area past the cap, before taking it.
+  EXPECT_NE(result.error().find("Peer 'oversized_peer' returned more than 1000 areas and subareas"), std::string::npos)
+      << result.error();
 
   svr.stop();
   t.join();
