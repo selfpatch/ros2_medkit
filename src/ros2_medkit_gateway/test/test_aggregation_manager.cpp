@@ -2970,15 +2970,15 @@ TEST(PeerIdRewrite, is_discovery_route_accepts_entity_details_and_relationship_c
   EXPECT_FALSE(is_discovery_route("/api/v1/health"));
 }
 
-TEST(PeerIdRewrite, json_nesting_exceeds_counts_brackets_outside_strings) {
+TEST(PeerIdRewrite, judge_peer_json_counts_brackets_outside_strings) {
   auto nested = [](size_t depth) {
     return std::string(depth, '[') + std::string(depth, ']');
   };
-  EXPECT_FALSE(json_nesting_exceeds(nested(4), 4));
-  EXPECT_TRUE(json_nesting_exceeds(nested(5), 4));
-  EXPECT_FALSE(json_nesting_exceeds(R"(["[[[[[[[["])", 4));
+  EXPECT_EQ(judge_peer_json(nested(4), 4), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(nested(5), 4), PeerJsonShape::kTooDeep);
+  EXPECT_EQ(judge_peer_json(R"(["[[[[[[[["])", 4), PeerJsonShape::kAcceptable);
   // An escaped quote does not end the string.
-  EXPECT_FALSE(json_nesting_exceeds(R"(["\"[[[[[[[["])", 4));
+  EXPECT_EQ(judge_peer_json(R"(["\"[[[[[[[["])", 4), PeerJsonShape::kAcceptable);
 }
 
 // =============================================================================
