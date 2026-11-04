@@ -2935,7 +2935,7 @@ TEST(PeerIdRewrite, entity_uris_are_rewritten_only_when_they_start_with_the_api_
                          {"after_other_prefix", "x/api/v1/apps/shared"}};
   EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
   EXPECT_EQ(body["self"], "/api/v1/apps/peer_a__shared/data");
-  EXPECT_EQ(body["absolute"], "http://peer:8080/api/v1/areas/peer_a__zone");
+  EXPECT_EQ(body["absolute"], "/api/v1/areas/peer_a__zone");
   EXPECT_EQ(body["inside_text"], "see /api/v1/apps/shared");
   EXPECT_EQ(body["after_other_prefix"], "x/api/v1/apps/shared");
 }
