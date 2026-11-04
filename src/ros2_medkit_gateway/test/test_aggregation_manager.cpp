@@ -609,6 +609,14 @@ TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collect
       EXPECT_FALSE(is_discovery_route(path)) << path;
     }
   }
+  // The one trailing slash every route accepts is not part of the route.
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/?view=full"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/apps/x/depends-on/"));
+  EXPECT_TRUE(is_discovery_route("/api/v1/areas/x/subareas/?limit=1"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data/"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x//"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/depends-on//"));
   // A relationship name in the query does not make a resource a relationship.
   EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data?q=hosts"));
 
