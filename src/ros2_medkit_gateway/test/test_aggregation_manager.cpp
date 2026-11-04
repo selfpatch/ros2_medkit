@@ -490,11 +490,12 @@ TEST(AggregationManager, served_member_id_reads_a_peers_own_name_through_the_rec
   // Only a recorded rename is reversed. Another peer can own an entity whose id
   // reads like this peer's prefix - here peer_b owns one literally called
   // `peer_a__shared_sensor` - and peer_a can own one itself that was never
-  // renamed; neither re-addresses peer_a's own uncollided `shared_sensor`.
-  publish({app("peer_a__shared_sensor", "", "peer_b")});
+  // renamed; neither re-addresses peer_a's own uncollided `shared_sensor`,
+  // which peer_a declares alongside.
+  publish({app("peer_a__shared_sensor", "", "peer_b"), app("shared_sensor", "", "peer_a")});
   EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor"),
             std::optional<std::string>("shared_sensor"));
-  publish({app("peer_a__shared_sensor", "", "peer_a")});
+  publish({app("peer_a__shared_sensor", "", "peer_a"), app("shared_sensor", "", "peer_a")});
   EXPECT_EQ(served_member_id(cache.get_peer_id_index(), "peer_a", "shared_sensor"),
             std::optional<std::string>("shared_sensor"));
 
@@ -539,13 +540,13 @@ TEST(PeerIds, served_entity_id_follows_what_the_merge_did_to_the_id) {
   // Renamed: the prefixed ID is the one served here.
   publish({}, {entity(App{}, "peer_a__shared", "shared", "peer_a")});
   EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "shared"), std::optional<std::string>("peer_a__shared"));
-  // The rename is of the peer that was renamed, not of another peer's ID.
-  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "shared"), std::optional<std::string>("shared"));
+  // The rename is of the peer that was renamed; another peer never declared the ID.
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_b", "shared").has_value());
 
   // A rename recorded for an App does not apply to a Component or a Function of the same ID.
-  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "shared"), std::optional<std::string>("shared"));
-  EXPECT_EQ(served(SovdEntityType::FUNCTION, "peer_a", "shared"), std::optional<std::string>("shared"));
-  EXPECT_EQ(served(SovdEntityType::AREA, "peer_a", "shared"), std::optional<std::string>("shared"));
+  EXPECT_FALSE(served(SovdEntityType::COMPONENT, "peer_a", "shared").has_value());
+  EXPECT_FALSE(served(SovdEntityType::FUNCTION, "peer_a", "shared").has_value());
+  EXPECT_FALSE(served(SovdEntityType::AREA, "peer_a", "shared").has_value());
   publish({entity(Component{}, "peer_a__ecu", "ecu", "peer_a")}, {entity(App{}, "ecu", "", "peer_a")});
   EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "ecu"), std::optional<std::string>("peer_a__ecu"));
   EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "ecu"), std::optional<std::string>("ecu"));
@@ -556,7 +557,7 @@ TEST(PeerIds, served_entity_id_follows_what_the_merge_did_to_the_id) {
   publish({entity(Component{}, "gone", "", "peer_a")}, {}, {{"peer_a", dropped}});
   EXPECT_FALSE(served(SovdEntityType::APP, "peer_a", "gone").has_value());
   EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "gone"), std::optional<std::string>("gone"));
-  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "gone"), std::optional<std::string>("gone"));
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_b", "gone").has_value());
 
   // Only a recorded rename is reversed: an ID that reads like the peer's prefix is left alone,
   // whoever owns it.
@@ -566,13 +567,15 @@ TEST(PeerIds, served_entity_id_follows_what_the_merge_did_to_the_id) {
   EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "x"), std::optional<std::string>("x"));
   EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "peer_a__y"), std::optional<std::string>("peer_a__y"));
 
-  // An empty peer or ID names nothing to look up; a type without IDs of its own is taken as it is.
+  // An empty peer or ID names nothing to look up.
   EXPECT_EQ(served(SovdEntityType::APP, "", "sensor"), std::optional<std::string>("sensor"));
   EXPECT_EQ(served(SovdEntityType::APP, "peer_a", ""), std::optional<std::string>(""));
-  EXPECT_EQ(served(SovdEntityType::UNKNOWN, "peer_a", "sensor"), std::optional<std::string>("sensor"));
 
-  // A peer the merge recorded nothing for.
-  EXPECT_EQ(served(SovdEntityType::APP, "peer_z", "shared"), std::optional<std::string>("shared"));
+  // An ID the peer never declared names whatever holds it here: a type without IDs of its own,
+  // a peer the merge recorded nothing for, and an ID of a peer that declared other IDs.
+  EXPECT_FALSE(served(SovdEntityType::UNKNOWN, "peer_a", "sensor").has_value());
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_z", "sensor").has_value());
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_a", "admin").has_value());
 }
 
 TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collections_only) {
@@ -2860,7 +2863,7 @@ TEST(AggregationManagerBareId, a_prefixed_id_stays_with_its_peer_while_that_peer
 namespace {
 
 /// A cache that publishes what the merge did to peer_a's IDs: App `shared` and Area `zone` renamed, Component
-/// `gone` dropped.
+/// `gone` dropped, and Component `keep` and App `other` served under peer_a's own ids.
 ThreadSafeEntityCache & cache_with_peer_a_renames(ThreadSafeEntityCache & cache) {
   App app;
   app.id = "peer_a__shared";
@@ -2868,18 +2871,30 @@ ThreadSafeEntityCache & cache_with_peer_a_renames(ThreadSafeEntityCache & cache)
   app.original_id = "shared";
   app.source = "peer:peer_a";
   app.contributors = {"peer:peer_a"};
+  App other;
+  other.id = "other";
+  other.name = "Other";
+  other.source = "peer:peer_a";
+  other.contributors = {"peer:peer_a"};
   Area area;
   area.id = "peer_a__zone";
   area.name = "peer_a__Zone";
   area.original_id = "zone";
   area.source = "peer:peer_a";
   area.contributors = {"peer:peer_a"};
+  Component keep;
+  keep.id = "keep";
+  keep.name = "Keep";
+  keep.source = "peer:peer_a";
+  keep.contributors = {"peer:peer_a"};
   PeerDrops dropped;
   dropped.components = {"gone"};
   std::vector<Area> areas{area};
-  std::vector<App> apps{app};
-  auto index = std::make_shared<const PeerIdIndex>(make_peer_id_index(areas, {}, apps, {}, {{"peer_a", dropped}}));
-  cache.update_all(std::move(areas), {}, std::move(apps), {}, {}, index);
+  std::vector<Component> components{keep};
+  std::vector<App> apps{app, other};
+  auto index =
+      std::make_shared<const PeerIdIndex>(make_peer_id_index(areas, components, apps, {}, {{"peer_a", dropped}}));
+  cache.update_all(std::move(areas), std::move(components), std::move(apps), {}, {}, index);
   return cache;
 }
 
