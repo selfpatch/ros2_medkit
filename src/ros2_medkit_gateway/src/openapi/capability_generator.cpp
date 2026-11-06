@@ -866,10 +866,10 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
     const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(kind, op.full_path).size());
     for (std::size_t copy = 0; copy < copies; ++copy) {
       const std::string & item_id = item_ids.ids[next_index];
-      const std::string & owner = item_ids.owners[next_index];
+      const MemberRef & owner = item_ids.owners[next_index];
       ++next_index;
       if (one_item &&
-          !(names_match(op.name, requested.item_id) && (!requested.has_member || owner == requested.member_id))) {
+          !(names_match(op.name, requested.item_id) && (!requested.has_member || owner.id == requested.member_id))) {
         continue;
       }
       // An id that names two operations answers 400, and the second write would

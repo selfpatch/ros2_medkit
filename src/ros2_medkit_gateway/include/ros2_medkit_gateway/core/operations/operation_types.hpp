@@ -140,7 +140,9 @@ struct ForwardedGoalInfo {
   /// The grouping the goal was started through, by type and id.
   SovdEntityType entity_type{SovdEntityType::UNKNOWN};
   std::string entity_id;
-  std::string member_id;       ///< The member the start was forwarded to.
+  std::string member_id;  ///< The member the start was forwarded to.
+  /// The type of that member: an App and a Component may share an id.
+  SovdEntityType member_type{SovdEntityType::UNKNOWN};
   std::string operation_name;  ///< Short name of the operation.
   std::string action_path;     ///< ROS path of the action; empty when the start named none.
   /// Where the member is served on its peer: the peer's name, `apps` or

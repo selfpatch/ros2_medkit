@@ -48,6 +48,25 @@ struct EntityRef {
 };
 
 /**
+ * @brief A member of a grouping entity, named by its type and its id
+ *
+ * An App and a Component may share an id, so the id alone does not name a
+ * member: everything that resolves, dispatches to or asks the reachability of a
+ * member takes the pair.
+ */
+struct MemberRef {
+  SovdEntityType type{SovdEntityType::UNKNOWN};
+  std::string id;
+
+  bool operator==(const MemberRef & other) const {
+    return type == other.type && id == other.id;
+  }
+  bool operator!=(const MemberRef & other) const {
+    return !(*this == other);
+  }
+};
+
+/**
  * @brief Topic information with direction
  */
 struct TopicData {
@@ -62,6 +81,9 @@ struct TopicData {
 struct AggregatedData {
   std::vector<TopicData> topics;
   std::vector<std::string> source_ids;  ///< Entity IDs that contributed
+  /// The type of each `source_ids` entry, at the same index: a Component and
+  /// an App may share an id, and only the pair names one member.
+  std::vector<SovdEntityType> source_types;
   /// Contributing members per topic name, for the items in `topics`.
   ///
   /// `source_ids` says which members contributed something; it does not say
@@ -73,6 +95,8 @@ struct AggregatedData {
   /// contributor: a topic published by one member and subscribed by another is
   /// merged into a single item with direction "both", so recording only the
   /// first would name a publisher for an item a subscriber also owns.
+  ///
+  /// The ids are App ids: topics are collected from Apps only.
   std::unordered_map<std::string, std::vector<std::string>> owners_by_topic;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
@@ -98,14 +122,17 @@ struct AggregatedOperations {
   /// `source_ids` is not enough. Two members exposing the same SHORT name at
   /// different paths are two items with an owner each - which is what lets a
   /// caller see that the short name, the id the HTTP API uses, is ambiguous.
+  ///
+  /// Each owner is named by its type and id: an App and a Component may share
+  /// an id.
   struct PathOwners {
     /// The first member that owns each path.
-    std::unordered_map<std::string, std::string> owner_by_path;
+    std::unordered_map<std::string, MemberRef> owner_by_path;
     /// The other members that expose a path of `owner_by_path`. Members on two
     /// gateways can each run an operation at one ROS path, on their own graph:
     /// the path is listed once, and each member's copy is its own operation,
     /// so its short name is ambiguous too.
-    std::unordered_map<std::string, std::vector<std::string>> more_owners_by_path;
+    std::unordered_map<std::string, std::vector<MemberRef>> more_owners_by_path;
   };
 
   std::vector<ServiceInfo> services;
@@ -123,7 +150,7 @@ struct AggregatedOperations {
   bool is_aggregated{false};      ///< true if collected from sub-entities
 
   /// Record `member` as an owner of the `kind` operation at `full_path`.
-  void add_owner(OperationKind kind, const std::string & full_path, const std::string & member) {
+  void add_owner(OperationKind kind, const std::string & full_path, const MemberRef & member) {
     auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
     auto owner = owners.owner_by_path.find(full_path);
     if (owner == owners.owner_by_path.end()) {
@@ -141,9 +168,9 @@ struct AggregatedOperations {
 
   /// Every member that owns the `kind` operation at `full_path`, the first
   /// owner first. Empty for an entity that exposes its own operations.
-  std::vector<std::string> owners_of(OperationKind kind, const std::string & full_path) const {
+  std::vector<MemberRef> owners_of(OperationKind kind, const std::string & full_path) const {
     const auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
-    std::vector<std::string> result;
+    std::vector<MemberRef> result;
     if (auto owner = owners.owner_by_path.find(full_path); owner != owners.owner_by_path.end()) {
       result.push_back(owner->second);
     }
@@ -428,7 +455,10 @@ class ThreadSafeEntityCache {
   ///
   /// Cycles in the parent graph terminate: parents are only checked for
   /// existence when a manifest is validated, not for acyclicity.
-  std::vector<std::string> get_members(SovdEntityType type, const std::string & entity_id) const;
+  ///
+  /// Each member is named by its type and id: an App and a Component sharing
+  /// an id are two members.
+  std::vector<MemberRef> get_members(SovdEntityType type, const std::string & entity_id) const;
 
   // =========================================================================
   // Aggregation methods (uses relationship indexes)

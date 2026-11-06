@@ -61,8 +61,9 @@ inline std::unordered_set<std::string> operation_paths_addressed_by_path(const A
     if (owners.empty()) {
       owners.emplace_back();
     }
+    // By the member's id: a member half on the wire carries only the id.
     for (const auto & member : owners) {
-      paths_by_provider[std::make_pair(member, name)].push_back(full_path);
+      paths_by_provider[std::make_pair(member.id, name)].push_back(full_path);
     }
   };
   for (const auto & svc : ops.services) {
@@ -104,9 +105,9 @@ struct OperationItemIds {
   /// in the order they appear in `ops`, each once per owner in `owners_of`
   /// order: a path several members expose is each member's own operation.
   std::vector<std::string> ids;
-  /// The member each id is for, parallel to `ids`. Empty for an entity that
-  /// exposes its operations directly.
-  std::vector<std::string> owners;
+  /// The member each id is for, by type and id, parallel to `ids`. An empty
+  /// id for an entity that exposes its operations directly.
+  std::vector<MemberRef> owners;
   /// How many operations each id names.
   std::map<std::string, std::size_t> counts;
 
@@ -139,8 +140,8 @@ inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
   const auto add = [&](OperationKind kind, const std::string & name, const std::string & full_path) {
     for (const auto & member : owners_or_none(kind, full_path)) {
       std::string id = operation_item_half(name, full_path, addressed_by_path);
-      if (short_name_counts[name] >= 2u && !member.empty()) {
-        id = make_member_qualified_id(member, id);
+      if (short_name_counts[name] >= 2u && !member.id.empty()) {
+        id = make_member_qualified_id(member.id, id);
       }
       result.ids.push_back(std::move(id));
       result.owners.push_back(member);
