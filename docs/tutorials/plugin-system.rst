@@ -1085,6 +1085,10 @@ What version 8 changes for a plugin author:
   id no entity holds a change of ``SovdEntityType::UNKNOWN`` with no types, which only a filter
   without a type gets. ``ResourceChangeNotifier::notify_shared_id(collection, entity_types,
   entity_id, resource_path, value, change_type)`` publishes such a change.
+- The ``Area`` and ``Function`` models gain ``bool available`` (default ``true``), as ``App`` and
+  ``Component`` carry it: ``false`` while every gateway contributing the entity is silent. It
+  changes their layout in ``IntrospectionInput`` / ``NewEntities``; a plugin that creates them
+  needs no source change.
 - ``register_sampler()`` takes a sampler of ``(SovdEntityType entity_type, entity_id,
   resource_path)``: the type and id of the entity the subscription was created on. A sampler
   written for version 7 does not compile against version 8 headers.
