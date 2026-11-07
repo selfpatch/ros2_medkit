@@ -3095,14 +3095,19 @@ TEST(PeerIdRewrite, relationship_ids_of_x_medkit_are_rewritten_and_references_to
   EXPECT_EQ(xm["hosts"], nlohmann::json::array({"peer_a__shared"}));
 }
 
-TEST(PeerIdRewrite, a_body_that_names_nothing_renamed_is_unchanged) {
+TEST(PeerIdRewrite, a_body_that_names_nothing_renamed_keeps_its_ids) {
   ThreadSafeEntityCache cache;
   cache_with_peer_a_renames(cache);
   nlohmann::json body = {{"id", "other"}, {"type", "app"}, {"self", "/api/v1/apps/other"}};
   const auto before = body;
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
-  EXPECT_EQ(body, before);
-  EXPECT_EQ(rewrite_to_served_ids(body, "", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
+  // The ids stay as sent; the detail takes this gateway's provenance of the entity.
+  auto expected = before;
+  expected["x-medkit"] = {{"source", "peer:peer_a"}, {"contributors", {"peer:peer_a"}}};
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body, expected);
+  nlohmann::json no_peer = before;
+  EXPECT_EQ(rewrite_to_served_ids(no_peer, "", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(no_peer, before);
 }
 
 TEST(PeerIdRewrite, a_body_nested_past_the_bound_is_reported_too_deep) {
