@@ -28,9 +28,10 @@ namespace ros2_medkit_gateway {
 ///
 /// The entity of an event is named by the first reporting source. A source the resolver maps is a node, and the
 /// change is of its App. Any other source names an id by its last path segment, and the feed sends one change per
-/// type the entity-types lookup names for that id; with no lookup set, one change that names no type, which triggers
-/// match by id alone. The resource path is "/" plus the fault code; the value is the fault JSON plus `event_type`.
-/// The feed holds one subscription on the source, so other consumers can subscribe to the same source.
+/// type the entity-types lookup names for that id, or one change of the App of that id when it names none; with no
+/// lookup set, one change that names no type, which triggers match by id alone. The resource path is "/" plus the fault
+/// code; the value is the fault JSON plus `event_type`. The feed holds one subscription on the source, so other
+/// consumers can subscribe to the same source.
 class TriggerFaultFeed {
  public:
   /// Maps a reporting node to the id of its App. Returns an empty string for a source it does not know.
