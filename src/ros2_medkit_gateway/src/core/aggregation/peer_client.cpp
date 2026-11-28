@@ -32,6 +32,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ros2_medkit_gateway/core/aggregation/peer_test_seams.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
 
@@ -2109,17 +2110,28 @@ bool PeerCallRegistry::expired(httplib::Client * cli) {
   return call != calls_.end() && call->second.expired;
 }
 
-std::future<void> PeerCallRegistry::stop_async(httplib::Client * cli, Call & call) {
+std::optional<std::future<void>> PeerCallRegistry::stop_async(httplib::Client * cli, Call & call) {
+  std::future<void> stopping;
+  try {
+    peer_test_seams::check_thread_start();
+    stopping = std::async(std::launch::async, [this, cli]() {
+      cli->stop();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Still registered: remove() waits for this stop() before it erases.
+        --calls_.at(cli).stops;
+      }
+      stopped_.notify_all();
+    });
+  } catch (const std::system_error &) {
+    // No thread could start (the thread limit). The socket shut before this
+    // call ends the request; the reaper tries the stop() again on its next pass.
+    return std::nullopt;
+  }
+  // Counted once the thread runs: it takes mutex_, which the caller holds,
+  // before it uncounts itself.
   ++call.stops;
-  return std::async(std::launch::async, [this, cli]() {
-    cli->stop();
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      // Still registered: remove() waits for this stop() before it erases.
-      --calls_.at(cli).stops;
-    }
-    stopped_.notify_all();
-  });
+  return stopping;
 }
 
 void PeerCallRegistry::stop_all() {
@@ -2129,7 +2141,9 @@ void PeerCallRegistry::stop_all() {
     stops.reserve(calls_.size());
     for (auto & [cli, call] : calls_) {
       shut_socket(call);
-      stops.push_back(stop_async(cli, call));
+      if (auto stop = stop_async(cli, call)) {
+        stops.push_back(std::move(*stop));
+      }
     }
   }
   // Each stop() returns once its client's connect, if one is in progress, is
@@ -2167,7 +2181,9 @@ void PeerCallRegistry::reap() {
         // the lock stop() takes, for as long as the peer keeps it going.
         shut_socket(call);
         if (call.stops == 0) {
-          stops.push_back(stop_async(cli, call));
+          if (auto stop = stop_async(cli, call)) {
+            stops.push_back(std::move(*stop));
+          }
         }
       }
       next = std::min(next, call.deadline);

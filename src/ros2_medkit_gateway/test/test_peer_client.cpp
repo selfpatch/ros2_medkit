@@ -42,6 +42,7 @@
 #include "ros2_medkit_gateway/core/aggregation/peer_client.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_resolver.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_test_seams.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/test_support/refused_port.hpp"
@@ -2135,4 +2136,56 @@ TEST(PeerClientHealthRecheck, a_peer_that_misses_two_checks_in_a_row_is_unhealth
   client.check_health();
   EXPECT_FALSE(client.is_healthy());
   EXPECT_EQ(asked.load(), 2) << "the failed check was not asked again exactly once";
+}
+
+// =============================================================================
+// Conditions a real process cannot produce on demand (peer_test_seams)
+// =============================================================================
+
+namespace {
+
+void refuse_thread_start() {
+  throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "thread limit");
+}
+
+/// Every thread start of the peer clients fails, for the life of the scope.
+class NoThreadCanStart {
+ public:
+  NoThreadCanStart() {
+    peer_test_seams::before_thread_start.store(&refuse_thread_start);
+  }
+  ~NoThreadCanStart() {
+    peer_test_seams::before_thread_start.store(nullptr);
+  }
+  NoThreadCanStart(const NoThreadCanStart &) = delete;
+  NoThreadCanStart & operator=(const NoThreadCanStart &) = delete;
+  NoThreadCanStart(NoThreadCanStart &&) = delete;
+  NoThreadCanStart & operator=(NoThreadCanStart &&) = delete;
+};
+
+}  // namespace
+
+TEST(PeerClientThreadLimit, a_request_past_its_deadline_ends_there_when_no_thread_can_start) {
+  httplib::Server svr;
+  svr.Get("/api/v1/components/drip/data", [](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("application/json", [](size_t /*offset*/, httplib::DataSink & sink) {
+      // One byte well inside every read budget: each read succeeds, the answer never ends.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      return sink.write(" ", 1);
+    });
+  });
+  ScopedServer running(svr);
+  // A deadline of 700 ms: the budgets added up, 200 + 200 + 300 ms.
+  PeerClient client(running.url(), "dripping_peer", PeerTimeouts{200, 300, 300, 200, 100});
+  NoThreadCanStart no_thread;
+
+  const auto started = std::chrono::steady_clock::now();
+  auto result = client.forward_and_get_json("GET", "/api/v1/components/drip/data");
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().kind, PeerFailureKind::kTimeout) << result.error().message;
+  EXPECT_NE(result.error().message.find("aggregation.request_deadline_ms (700ms"), std::string::npos)
+      << result.error().message;
+  EXPECT_LT(elapsed, std::chrono::seconds(10)) << "the call ran on long past its deadline";
 }

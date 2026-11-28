@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -190,7 +191,9 @@ struct PeerTimeouts {
  *
  * Each stop() runs on a thread of its own with the registry mutex released,
  * and one that waits holds up no other request: none is kept from arming,
- * disarming or being stopped at its own deadline. The client is pinned while
+ * disarming or being stopped at its own deadline. When no thread can start
+ * (the thread limit), the socket shutdown alone ends the request, and the
+ * reaper tries the stop() again on its next pass. The client is pinned while
  * a stop() of it runs - remove() and disarm() wait for it - so it is never
  * freed under the stop(), and a late stop() never lands on the client's next
  * request.
@@ -226,7 +229,8 @@ class PeerCallRegistry {
   bool expired(httplib::Client * cli);
   /// Shut the socket of every request in flight, then stop() every client,
   /// each from a thread of its own, and return once every one of those stop()
-  /// calls has.
+  /// calls has. A client whose stop() thread cannot start has its socket shut
+  /// only.
   void stop_all();
 
  private:
@@ -242,8 +246,10 @@ class PeerCallRegistry {
 
   void reap();
   /// stop() `cli` from a thread of its own, `call` pinned until it returns.
-  /// Called with mutex_ held; the stop() runs without it.
-  std::future<void> stop_async(httplib::Client * cli, Call & call);
+  /// Called with mutex_ held; the stop() runs without it. std::nullopt, with
+  /// nothing pinned, when no thread can start: the socket shutdown that comes
+  /// first is then what ends the request.
+  std::optional<std::future<void>> stop_async(httplib::Client * cli, Call & call);
   /// Wait, with `lock` on mutex_, until no stop() of `call` is running.
   void wait_unpinned(std::unique_lock<std::mutex> & lock, const Call & call);
   /// Shut the socket of the request `call` is making, if it has one. A
