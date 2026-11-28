@@ -331,15 +331,18 @@ std::string route_type_name(SovdEntityType type) {
   return "";
 }
 
-/// Replace a forwarded answer with a 502 saying why it is not served. The
-/// peer's headers that describe its body go with it.
+/// Replace a forwarded answer with a 502 saying why it is not served. The peer
+/// answered, and the same request gets the same answer, so the code is
+/// x-medkit-peer-invalid-response: x-medkit-peer-unavailable says nothing
+/// answered, which a client retries. The peer's headers that describe its body
+/// go with it.
 void refuse_forwarded_answer(httplib::Response & res, const std::string & message) {
   for (const char * header : {"ETag", "Cache-Control", "Last-Modified", "Location", "X-Medkit-Local-Only"}) {
     res.headers.erase(header);
   }
   json error_body;
   error_body["error_code"] = ERR_VENDOR_ERROR;
-  error_body["vendor_code"] = "x-medkit-peer-unavailable";
+  error_body["vendor_code"] = ERR_X_MEDKIT_PEER_INVALID_RESPONSE;
   error_body["message"] = message;
   res.status = 502;
   res.set_content(error_body.dump(), "application/json");

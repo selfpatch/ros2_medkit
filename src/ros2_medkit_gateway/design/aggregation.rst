@@ -481,11 +481,12 @@ classification pass over the full Component set:
   gateway, the local ``admin``; the link is removed. The detail itself has to
   describe the entity it was asked for: an ``id`` other than the peer's id for
   it, or a ``type`` other than the route's (a ``type`` that is not a string
-  included), is refused with ``502``. The ``id`` and ``type`` the peer said go
-  into the message, and into the refresh warning of the same check
-  (``detail_mismatch``), through ``quote_peer_text``: printable ASCII as sent,
-  every other byte as ``\xHH``, cut to ``kMaxQuotedPeerTextBytes`` (256), so a
-  newline in a peer's id cannot start a log line of its own. A route is read as the router matched
+  included), is refused with ``502`` (``x-medkit-peer-invalid-response``). The
+  ``id`` and ``type`` the peer said go into the message, and into the refresh
+  warning of the same check (``detail_mismatch``), through
+  ``quote_peer_text``: printable ASCII as sent, every other byte as ``\xHH``,
+  cut to ``kMaxQuotedPeerTextBytes`` (256), so a newline in a peer's id cannot
+  start a log line of its own. A route is read as the router matched
   it: every route takes one trailing slash (``/?$``), so ``/apps/x/`` is the
   detail of ``x`` and ``/apps/y/depends-on/`` its relationship, rewritten and
   checked as such (``without_route_trailing_slash``). Read as sent, the slash
@@ -557,8 +558,8 @@ classification pass over the full Component set:
   The body comes from the peer, so the walk is bounded: a body nested deeper
   than ``kMaxPeerJsonDepth`` (64) levels, or holding more than
   ``kMaxPeerJsonValues`` (1,000,000) values, is judged on its text before it
-  is parsed and refused with ``502`` (``x-medkit-peer-unavailable``, naming
-  the bound). It is not passed through untranslated, which would present the
+  is parsed and refused with ``502`` (``x-medkit-peer-invalid-response``,
+  naming the bound). It is not passed through untranslated, which would present the
   peer's IDs as this gateway's, and it is never translated in part. No
   discovery response comes anywhere near either bound. The dropped references of
   an array are removed in one pass over it, so the work grows with the length
@@ -575,6 +576,14 @@ classification pass over the full Component set:
   pass it is refused with ``502`` and not served in part. A rename adds the
   peer's name and a separator to an ID and a name, so a discovery response
   grows by a fraction of its own size.
+
+  Every refusal of an answer the peer did send - a detail of another entity,
+  a discovery response past a bound, a rewrite past the growth bound - is ``502``
+  ``vendor-error`` with ``vendor_code`` ``x-medkit-peer-invalid-response``.
+  ``x-medkit-peer-unavailable`` says nothing answered, which a client retries;
+  a refused answer comes back the same on every retry. A forwarded answer over
+  the size a peer is read for (10 MB) is not read at all and answers
+  ``x-medkit-peer-unavailable``.
 
 The ``EntityMerger::SEPARATOR`` constant (``__``) is used as the prefix
 separator. The routing table maps ``entity_id -> peer_name`` for

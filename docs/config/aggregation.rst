@@ -615,9 +615,14 @@ entity that is not served (see the taken prefixed ID above), or to an ID the
 peer never declared, is removed from the response, because by the peer's ID it
 would name the local entity that holds that ID here. A forwarded detail has to
 describe the entity asked for: one naming another ``id``, or another ``type``
-(a ``type`` that is not a string included), is refused with ``502``
-(``x-medkit-peer-unavailable``). A detail that names no ``type`` is of the type
-its route asked for, and its ``id`` and ``name`` are rewritten as that type's.
+(a ``type`` that is not a string included), is refused with ``502``. Every
+refusal of an answer the peer did send - such a detail, a discovery response
+nested past 64 levels or holding more than 1,000,000 values, a rewrite past
+10 MB - is ``502`` ``vendor-error`` with ``vendor_code``
+``x-medkit-peer-invalid-response``: the peer answered, and a retry gets the
+same answer. ``x-medkit-peer-unavailable`` means nothing answered. A detail
+that names no ``type`` is of the type its route asked for, and its ``id`` and
+``name`` are rewritten as that type's.
 
 The answers of the resource routes - data, operations, configurations, faults,
 logs, triggers, cyclic subscriptions, scripts - under any method and status,

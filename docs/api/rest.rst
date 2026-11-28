@@ -4279,9 +4279,10 @@ one, which is the whole of what a partial answer is asked.
 When all peers respond successfully, these fields are omitted. See the
 :doc:`aggregation configuration guide </config/aggregation>` for setup details.
 
-**A forwarded request that runs out of time.** ``GET``, ``POST``, ``PUT``,
-``DELETE`` and ``PATCH`` on a resource a peer owns are proxied to that peer.
-Two outcomes that used to be one:
+**A forwarded request that runs out of time, or whose answer is refused.**
+``GET``, ``POST``, ``PUT``, ``DELETE`` and ``PATCH`` on a resource a peer owns
+are proxied to that peer. The answers that come from this gateway rather than
+from the peer:
 
 .. list-table::
    :header-rows: 1
@@ -4299,6 +4300,17 @@ Two outcomes that used to be one:
    * - ``502``
      - ``vendor-error`` / ``x-medkit-peer-unavailable``
      - Nothing answered - refused, no route, or the peer died mid-answer.
+   * - ``502``
+     - ``vendor-error`` / ``x-medkit-peer-unavailable``
+     - The peer's answer was longer than the 10 MB a peer is read for, and was
+       not read.
+   * - ``502``
+     - ``vendor-error`` / ``x-medkit-peer-invalid-response``
+     - The peer answered and the answer is refused: a detail describing
+       another entity than the one asked for, a discovery response nested past
+       64 levels or holding more than 1,000,000 values, or an answer that would
+       grow by more than 10 MB when named by the IDs this gateway serves. A
+       retry gets the same answer.
 
 **A local operation that runs out of time.** ``POST
 /{entity}/operations/{op}/executions`` answers ``504`` ``not-responding`` when

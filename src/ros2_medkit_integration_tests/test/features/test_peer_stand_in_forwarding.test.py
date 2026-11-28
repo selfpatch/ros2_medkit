@@ -202,6 +202,12 @@ class TestPeerStandInForwarding(unittest.TestCase):
             self.assertGreaterEqual(quoted_id, 64, line[:200])
             self.assertLessEqual(quoted_id, QUOTED_BYTES, f'{len(line)} bytes: {line[:200]}')
 
+    def test_a_refused_detail_is_reported_as_an_invalid_answer(self):
+        response = requests.get(f'{AGG_URL}/apps/mismatch_app', timeout=15)
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json().get('vendor_code'), 'x-medkit-peer-invalid-response',
+                         response.text)
+
 
 @launch_testing.post_shutdown_test()
 class TestShutdown(unittest.TestCase):
