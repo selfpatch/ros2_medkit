@@ -29,6 +29,7 @@
 #include <netdb.h>
 
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
+#include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 
 namespace ros2_medkit_gateway {
@@ -227,6 +228,14 @@ AggregationManager::AggregationManager(const AggregationConfig & config, const l
         MEDKIT_LOG_WARN(*logger, "Aggregation: peer '%s' at %s uses cleartext HTTP - consider using HTTPS",
                         peer_cfg.name.c_str(), peer_cfg.url.c_str());
       }
+    }
+
+    // The name is the prefix of a colliding entity's ID, so it has to be a valid ID segment.
+    if (const auto valid = validate_entity_id(peer_cfg.name); !valid) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: peer name '%s' is not a valid entity ID (%s). Entities of this peer whose ID "
+                      "collides cannot be served; use only A-Z, a-z, 0-9, '_' and '-'",
+                      peer_cfg.name.c_str(), valid.error().c_str());
     }
 
     peers_.push_back(std::make_shared<PeerClient>(peer_cfg.url, peer_cfg.name, config_.peer_timeouts(),
@@ -486,9 +495,12 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     std::string reason;
   };
   std::vector<UnreadPeer> unread_peers;
+  // Position of each peer in the configured order.
+  std::unordered_map<std::string, size_t> peer_order;
   {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     for (const auto & peer : peers_) {
+      peer_order.emplace(peer->name(), peer_order.size());
       if (peer->is_healthy()) {
         snapshot.push_back(peer);
       } else {
@@ -583,8 +595,8 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   }
 
   // A peer this cycle could not describe still contributes what it declared.
-  // Merged after the peers that did answer, so a live declaration always wins
-  // over a retained one carrying the same id.
+  // Merged after the peers that did answer. Which peer keeps a bare id does not
+  // depend on that order: see `reserved` below.
   for (const auto & peer : unread_peers) {
     auto retained = replay_declaration(peer.name, peer.reachability);
     if (retained.areas.empty() && retained.components.empty() && retained.apps.empty() && retained.functions.empty()) {
@@ -611,7 +623,33 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   // Every collision met this pass: a stable key and the line that reports it.
   std::vector<std::pair<std::string, std::string>> collisions;
 
-  for (auto & pfr : to_merge) {
+  // The IDs each merge entry declares, to reserve them against peers merged
+  // before it that are configured after it.
+  std::vector<EntityMerger::LocalIds> declared_ids;
+  declared_ids.reserve(to_merge.size());
+  for (const auto & pfr : to_merge) {
+    declared_ids.push_back(EntityMerger::collect_ids(pfr.entities.areas, pfr.entities.components, pfr.entities.apps,
+                                                     pfr.entities.functions));
+  }
+  auto order_of = [&peer_order](const std::string & name) {
+    auto it = peer_order.find(name);
+    return it != peer_order.end() ? it->second : peer_order.size();
+  };
+
+  for (size_t merge_index = 0; merge_index < to_merge.size(); ++merge_index) {
+    auto & pfr = to_merge[merge_index];
+    // The bare ID of a colliding entity stays with the peer configured first,
+    // even while that peer is merged last because it was not read this pass.
+    EntityMerger::LocalIds reserved;
+    for (size_t later = merge_index + 1; later < to_merge.size(); ++later) {
+      if (order_of(to_merge[later].peer_name) < order_of(pfr.peer_name)) {
+        const auto & ids = declared_ids[later];
+        reserved.areas.insert(ids.areas.begin(), ids.areas.end());
+        reserved.components.insert(ids.components.begin(), ids.components.end());
+        reserved.apps.insert(ids.apps.begin(), ids.apps.end());
+        reserved.functions.insert(ids.functions.begin(), ids.functions.end());
+      }
+    }
     // Every ID already in the merged set, whatever its type, before this peer is
     // folded in. The merger keeps the peer's entities out of those IDs unless the
     // two are the same entity merged by design. The peer's own IDs are passed too,
@@ -620,6 +658,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
                         EntityMerger::collect_ids(merged.areas, merged.components, merged.apps, merged.functions),
                         EntityMerger::collect_ids(pfr.entities.areas, pfr.entities.components, pfr.entities.apps,
                                                   pfr.entities.functions));
+    merger.reserve_ids(std::move(reserved));
     // Areas, then Components, then Apps, then Functions: each step reads the
     // renames of the ones before it to keep the peer's references pointing at
     // the IDs its entities are served under.
