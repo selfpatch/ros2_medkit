@@ -1379,10 +1379,14 @@ here and is available again (``serve_here``). ``HandlerContext::validate_entity_
 entity it found and never forwards an unavailable one: an Area or a Function is
 served here, for ``GET`` and ``HEAD`` only, from the declaration on its discovery
 routes (``is_discovery_route``: detail and structure) and from its members on the
-others while one of them can be reached (``has_available_member``) - otherwise,
-and for every write, ``504 not-responding``, the members' own answer (a write
-carried out here would belong to the silent peer, which would not know of it once
-it answers again); an App or a Component answers ``504 not-responding``; and the
+collections it serves from them while one of them can be reached
+(``has_available_member``) - otherwise ``504 not-responding``, the members' own
+answer. The collections a grouping holds itself (``is_own_collection_route``: a
+collection of its type that ``EntityCapabilities`` does not mark aggregated, such
+as ``triggers`` and ``bulk-data``) and every write answer ``504`` too: they are
+held by the silent peer, and a write carried out here would belong to it without
+its knowing once it answers again. An App or a Component answers ``504
+not-responding``; and the
 lifecycle status read takes the entity back (``RetainedAccess::kServeDeclaration``)
 to answer ``notReady``. A middle gateway therefore answers the head's read of a
 grouping its silent leaf declared with 200 and ``available: false``, and the

@@ -848,14 +848,18 @@ it is forwarded to the silent peer:
   ``x-medkit.available: false`` too, on its list item and its detail. Its detail
   and its structural routes - an Area's ``subareas``, ``components`` and
   ``contains``, a Function's ``hosts`` - are served here from the retained
-  declaration, with 200. Its resource collections are its members': while one
-  of them can be reached they are served from the members, each answering for
-  itself (one behind the silent link with ``504 not-responding``); when none
-  can, the collection answers ``504 not-responding``, as the members would.
-  Only reads are served: a write on it (a ``POST``, ``PUT`` or ``DELETE``, such
-  as creating a trigger) answers ``504 not-responding``, because what it
-  created here would belong to the silent peer, which would not know of it once
-  it answers again.
+  declaration, with 200. The collections it serves from its members -
+  ``data``, ``operations``, ``configurations``, ``faults`` and ``logs`` - are
+  its members': while one of them can be reached they are served from the
+  members, each answering for itself (one behind the silent link with ``504
+  not-responding``); when none can, the collection answers ``504
+  not-responding``, as the members would. The collections it holds itself -
+  ``triggers``, ``bulk-data``, ``data-categories``, ``data-groups``, and a
+  Function's ``cyclic-subscriptions`` - are on the silent peer, and every
+  request to them answers ``504 not-responding``. Only reads are served: a
+  write on it (a ``POST``, ``PUT`` or ``DELETE``, such as creating a trigger)
+  answers ``504 not-responding``, because what it created here would belong to
+  the silent peer, which would not know of it once it answers again.
 - An Area or a Function that a live gateway also contributes - this one, or
   another peer - stays available: it is served from the merged view, and only
   the members behind the silent link are marked.
