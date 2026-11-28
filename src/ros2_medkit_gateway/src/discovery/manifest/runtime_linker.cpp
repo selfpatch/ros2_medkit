@@ -202,12 +202,14 @@ LinkingResult RuntimeLinker::link(const std::vector<App> & manifest_apps, const 
   // has, matches nothing.
   const std::string self_fqn = node_ != nullptr ? node_->get_fully_qualified_name() : std::string();
   const std::string param_client_fqn = std::string("/") + ros2_common::kParamClientNodeName;
+  const std::string watchdog_client_fqn = std::string("/") + ros2_common::kGraphWatchdogParamClientNodeName;
   for (const auto & rt_app : runtime_apps) {
     if (!rt_app.bound_fqn.has_value() || matched_nodes.find(rt_app.bound_fqn.value()) != matched_nodes.end()) {
       continue;
     }
     const auto & fqn = rt_app.bound_fqn.value();
-    if (filter_internal_nodes_ && (is_own_gateway_helper_node(fqn, self_fqn) || fqn == param_client_fqn)) {
+    if (filter_internal_nodes_ &&
+        (is_own_gateway_helper_node(fqn, self_fqn) || fqn == param_client_fqn || fqn == watchdog_client_fqn)) {
       continue;
     }
     if (!self_fqn.empty() && fqn == self_fqn) {

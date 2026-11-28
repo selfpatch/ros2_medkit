@@ -35,6 +35,7 @@
 #include "ros2_medkit_gateway/core/providers/introspection_provider.hpp"
 #include "ros2_medkit_gateway/core/transports/parameter_transport.hpp"
 #include "ros2_medkit_gateway/ros2/transports/ros2_parameter_transport.hpp"
+#include "ros2_medkit_gateway/ros2_common/graph_node_list.hpp"
 #include "ros2_medkit_graph_watchdog/aggregated_fault.hpp"
 #include "ros2_medkit_graph_watchdog/detector.hpp"
 #include "ros2_medkit_graph_watchdog/detector_config_keys.hpp"
@@ -597,7 +598,7 @@ class ParamDriftDetector : public Detector {
                                    ctx.gateway_node, kParamServiceTimeoutSec, kNegativeCacheTtlSec,
                                    ros2_medkit_gateway::ros2::Ros2ParameterTransport::kMaxParamClientCacheSize,
                                    ros2_medkit_gateway::ros2::Ros2ParameterTransport::kMaxDefaultsCacheSize,
-                                   "_graph_watchdog_param_client");
+                                   ros2_medkit_gateway::ros2_common::kGraphWatchdogParamClientNodeName);
       reader_thread_ = std::thread(reader_loop, fresh);
       io_ = std::move(fresh);
       // Register a pre-shutdown callback: it runs while the context is STILL valid (before

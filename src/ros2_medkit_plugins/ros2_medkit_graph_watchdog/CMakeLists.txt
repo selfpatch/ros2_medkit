@@ -390,6 +390,11 @@ if(BUILD_TESTING)
     LABELS "integration;e2e"
     ENV "GATEWAY_TEST_PORT=19130" "${_WATCHDOG_E2E_ENV}")
 
+  medkit_add_launch_test(test_e2e_test_orphan_report_hybrid_e2e.test.py test/e2e/test_orphan_report_hybrid_e2e.test.py
+    TIMEOUT 180
+    LABELS "integration;e2e"
+    ENV "GATEWAY_TEST_PORT=19700" "${_WATCHDOG_E2E_ENV}")
+
   # param_drift e2e: the detector's DEFAULT mode. The config-plumbing scenarios below all set
   # baseline: false and none of them asserts a clear, so without this the self-capturing behaviour
   # operators actually get, and the whole healing story the README documents, had no e2e at all.
