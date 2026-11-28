@@ -16,6 +16,7 @@ This section contains design documentation for the ros2_medkit project packages.
    ros2_medkit_graph_provider/index
    ros2_medkit_graph_watchdog/graph_watchdog
    ros2_medkit_integration_tests/index
+   ros2_medkit_lerobot/index
    ros2_medkit_linux_introspection/index
    ros2_medkit_msgs/index
    ros2_medkit_opcua/index
