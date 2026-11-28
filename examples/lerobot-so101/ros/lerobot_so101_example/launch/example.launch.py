@@ -16,10 +16,12 @@
 
 The runner starts `lerobot-medkit-rollout` for each attempt (see
 episode_runner.py): `lerobot-rollout` with lerobot-medkit attached, LeRobot
-driving the arm through the `so101_ros` robot plugin. ros2_medkit is started
-the way a user with a LeRobot of their own starts it, with ros2_medkit_lerobot's
+driving the arm through the `so101_ros` robot plugin. `camera_monitor` watches
+the camera topics from the ROS 2 side. ros2_medkit is started the way a user
+with a LeRobot of their own starts it, with ros2_medkit_lerobot's
 lerobot.launch.py: the gateway with the `lerobot` plugin (each LeRobot that
-lerobot-medkit watches as a component), the fault manager and the bridges.
+lerobot-medkit watches as a component), the fault manager and the bridges, and
+the diagnostic bridge for camera_monitor.
 
 Arguments:
   num_episodes  attempts per campaign (default 10)
@@ -100,8 +102,24 @@ def generate_launch_description():
                     # since authentication is off.
                     'server_host': '0.0.0.0',
                     'allow_unauthenticated_remote': 'true',
+                    # Laid over lerobot.launch.py's own settings.
+                    'extra_params_file': os.path.join(config, 'fault_manager.yaml'),
                 }.items(),
                 condition=IfCondition(LaunchConfiguration('medkit')),
+            ),
+            Node(
+                package='ros2_medkit_diagnostic_bridge',
+                executable='diagnostic_bridge_node',
+                name='diagnostic_bridge',
+                output='screen',
+                parameters=[os.path.join(config, 'diagnostic_bridge.yaml')],
+                condition=IfCondition(LaunchConfiguration('medkit')),
+            ),
+            Node(
+                package='lerobot_so101_example',
+                executable='camera_monitor',
+                name='camera_monitor',
+                output='screen',
             ),
             Node(
                 package='lerobot_so101_example',
@@ -133,6 +151,7 @@ def generate_launch_description():
                         'rollout_command': rollout_command(config),
                         'checkpoint': f'{policy}@{revision}' if revision else policy,
                         'results_file': LaunchConfiguration('results_file'),
+                        'component_id': f"{os.environ.get('ROBOT_ID', 'so101')}-lerobot",
                     }
                 ],
             ),

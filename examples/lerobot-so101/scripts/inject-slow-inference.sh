@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Add a delay to each model inference of the next attempts, until
-# ./scripts/restore-normal.sh. lerobot-medkit raises LEROBOT_INFERENCE_SLOW on
+# ./scripts/restore-normal.sh. lerobot-medkit raises SO101_LEROBOT_INFERENCE_SLOW on
 # the policy app (so101-lerobot-policy) after two slow inferences.
 # Usage: ./scripts/inject-slow-inference.sh [delay_ms]   (default 500)
 set -eu

@@ -11,9 +11,24 @@ RUN apt-get update && apt-get install -y \
     libegl1 libgl1 libgl1-mesa-dri libosmesa6 ffmpeg curl jq \
     && rm -rf /var/lib/apt/lists/*
 
+# LeRobot in a venv that still sees the ROS 2 Python packages (rclpy, messages).
+# Before ros2_medkit: a change there does not download torch again.
+ENV VIRTUAL_ENV=/opt/lerobot_venv
+RUN python3 -m venv --system-site-packages ${VIRTUAL_ENV}
+ENV PATH=${VIRTUAL_ENV}/bin:${PATH}
+# CPU-only torch keeps the image small; ACT inference runs on the CPU in lockstep.
+RUN pip install --no-cache-dir torch==2.15.0 torchvision==0.29.2 \
+      --index-url https://download.pytorch.org/whl/cpu
+COPY examples/lerobot-so101/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# The robot plugin: lerobot-rollout --robot.type=so101_ros
+COPY examples/lerobot-so101/lerobot_robot_so101_ros/ /tmp/lerobot_robot_so101_ros/
+RUN pip install --no-cache-dir /tmp/lerobot_robot_so101_ros && rm -rf /tmp/lerobot_robot_so101_ros
+
 # ros2_medkit from this checkout, only the packages the example runs and what they
-# need: the gateway and its lerobot plugin. Copied one by one, so an edit elsewhere
-# in src/ (src/lerobot-medkit, say) does not rebuild them.
+# need: the gateway with its lerobot plugin, the fault manager and the diagnostic
+# bridge. Copied one by one, so an edit elsewhere in src/ (src/lerobot-medkit, say)
+# does not rebuild them.
 ENV MEDKIT_WS=/opt/medkit_ws
 COPY src/ros2_medkit_cmake/ ${MEDKIT_WS}/src/ros2_medkit_cmake/
 COPY src/ros2_medkit_msgs/ ${MEDKIT_WS}/src/ros2_medkit_msgs/
@@ -27,26 +42,14 @@ COPY src/ros2_medkit_log_bridge/ ${MEDKIT_WS}/src/ros2_medkit_log_bridge/
 COPY src/ros2_medkit_gateway/ ${MEDKIT_WS}/src/ros2_medkit_gateway/
 COPY src/ros2_medkit_plugins/ros2_medkit_lerobot/ ${MEDKIT_WS}/src/ros2_medkit_lerobot/
 WORKDIR ${MEDKIT_WS}
-RUN bash -c "source /opt/ros/jazzy/setup.bash && apt-get update && rosdep update && \
+# Built with the system Python, not the venv above.
+RUN PATH=/usr/sbin:/usr/bin:/sbin:/bin bash -c "source /opt/ros/jazzy/setup.bash && apt-get update && rosdep update && \
     rosdep install --from-paths src --ignore-src -r -y \
       --skip-keys='ament_cmake_clang_format ament_cmake_clang_tidy' && \
     rm -rf /var/lib/apt/lists/* && \
     MAKEFLAGS='-j 4' colcon build --parallel-workers 2 \
       --packages-up-to ros2_medkit_gateway ros2_medkit_lerobot \
       --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release && rm -rf build log src"
-
-# LeRobot in a venv that still sees the ROS 2 Python packages (rclpy, messages).
-ENV VIRTUAL_ENV=/opt/lerobot_venv
-RUN python3 -m venv --system-site-packages ${VIRTUAL_ENV}
-ENV PATH=${VIRTUAL_ENV}/bin:${PATH}
-# CPU-only torch keeps the image small; ACT inference runs on the CPU in lockstep.
-RUN pip install --no-cache-dir torch==2.15.0 torchvision==0.29.2 \
-      --index-url https://download.pytorch.org/whl/cpu
-COPY examples/lerobot-so101/requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt
-# The robot plugin: lerobot-rollout --robot.type=so101_ros
-COPY examples/lerobot-so101/lerobot_robot_so101_ros/ /tmp/lerobot_robot_so101_ros/
-RUN pip install --no-cache-dir /tmp/lerobot_robot_so101_ros && rm -rf /tmp/lerobot_robot_so101_ros
 
 # lerobot-medkit, from this checkout (src/lerobot-medkit).
 COPY src/lerobot-medkit/ /tmp/lerobot-medkit/
