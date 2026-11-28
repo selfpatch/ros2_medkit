@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -26,6 +27,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
+#include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
@@ -497,9 +499,56 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
   // a member the merge dropped, or one the peer never declared, is left out:
   // no id here addresses it. Read against the peer ID index of the generation
   // the request was validated against, which is the one the fan-out targeted.
+  //
+  // A peer whose side of the entity has one node lists its parameters bare
+  // (`gain`, no source), and a bare id is served by the local nodes here: the
+  // write meant for the peer's node changed a local one. Such an item is
+  // qualified with the one member that peer contributes to the entity
+  // (`<member>:gain`), which address_parameter dispatches to the peer. With
+  // more than one, nothing says which member owns it, and it is left out.
+  std::unordered_map<std::string, std::optional<std::string>> sole_members;
+  const auto sole_member_of = [&](const std::string & peer) -> const std::optional<std::string> & {
+    auto [it, inserted] = sole_members.try_emplace(peer);
+    if (!inserted) {
+      return it->second;
+    }
+    size_t count = 0;
+    for (const auto & member : cache.get_members(entity_result->sovd_type(), entity_id)) {
+      // routed_to is the peer the merge routes the entity to (find_owning_peer).
+      std::string owner;
+      if (auto app = cache.get_app(member)) {
+        owner = app->routed_to;
+      } else if (auto component = cache.get_component(member)) {
+        owner = component->routed_to;
+      }
+      if (owner == peer && ++count == 1) {
+        it->second = member;
+      }
+    }
+    if (count != 1) {
+      it->second.reset();
+    }
+    return it->second;
+  };
   for (size_t index = 0; index < fan_out.items.size(); ++index) {
     auto & item = fan_out.items[index];
     const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
+    const auto colon = item.id.find(':');
+    const bool has_member_half =
+        colon != std::string::npos && ::ros2_medkit_gateway::validate_entity_id(item.id.substr(0, colon));
+    if (!peer_name.empty() && !has_member_half && !(item.x_medkit.has_value() && item.x_medkit->source.has_value())) {
+      const auto & member = sole_member_of(peer_name);
+      if (!member) {
+        continue;
+      }
+      item.id = *member + ":" + item.id;
+      if (!item.x_medkit.has_value()) {
+        item.x_medkit.emplace();
+      }
+      item.x_medkit->source = *member;
+      response.items.push_back(std::move(item));
+      continue;
+    }
     if (!peer_name.empty()) {
       if (item.x_medkit.has_value() && item.x_medkit->source.has_value()) {
         auto source = served_member_id(entity_result->peer_ids, peer_name, *item.x_medkit->source);

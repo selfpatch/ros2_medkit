@@ -728,6 +728,11 @@ configuration's ``x-medkit.source`` and in the member half of the item id, so
 ``secondary_gateway__shared_sensor:calibrate`` addresses the peer's copy and
 ``shared_sensor:calibrate`` the local one. An item of a member the merge left
 out, or one the peer never declared, is not listed: no id here addresses it.
+A configuration a peer lists bare - its side of the entity has one node - is
+qualified with the one member that peer contributes to the entity
+(``remote_calibration:calibration_offset``), because the bare id is served by
+the local nodes here; when the peer contributes more than one member, the item
+is not listed.
 
 **Availability on a listed item describes its member.** ``x-medkit.available``
 is emitted only as ``false``, and only when the gateway that owns the item is
