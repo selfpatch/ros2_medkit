@@ -44,12 +44,6 @@ constexpr size_t MAX_PEER_RESPONSE_SIZE = 10 * 1024 * 1024;
 /// before detail fetches are skipped to prevent excessive HTTP requests.
 constexpr size_t MAX_ENTITIES_PER_COLLECTION = 1000;
 
-/// Deepest level of subareas or subcomponents read below a top-level Area or
-/// Component. The top-level lists leave nested entities out, so each level
-/// costs one request per entity of the level above; the bound keeps a deep or
-/// cyclic tree from turning one refresh into an unbounded walk.
-constexpr size_t MAX_NESTING_DEPTH = 8;
-
 /**
  * @brief Percent-encode a query parameter key or value (RFC 3986)
  *
@@ -932,11 +926,13 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() {
     }
 
     // Subareas, read level by level below the top-level Areas (the list leaves
-    // them out), down to MAX_NESTING_DEPTH. Collected into a separate vector so
-    // nothing is pushed into the vector being iterated. A subarea's list item
-    // names no parent, so the route it was read from does: it is a child of the
-    // Area that route belongs to. An id already read is not read again, which
-    // is what ends a tree that loops back on itself.
+    // them out). Each level costs one request per entity of the level above;
+    // MAX_ENTITIES_PER_COLLECTION, checked per level, bounds the walk.
+    // Collected into a separate vector so nothing is pushed into the vector
+    // being iterated. A subarea's list item names no parent, so the route it
+    // was read from does: it is a child of the Area that route belongs to. An
+    // id already read is not read again, which is what ends a tree that loops
+    // back on itself.
     std::vector<Area> all_subareas;
     std::unordered_set<std::string> seen_areas;
     std::vector<std::string> area_level;
@@ -944,7 +940,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() {
       seen_areas.insert(area.id);
       area_level.push_back(area.id);
     }
-    for (size_t depth = 0; depth < MAX_NESTING_DEPTH && !area_level.empty(); ++depth) {
+    while (!area_level.empty()) {
       std::vector<std::string> next_level;
       for (const auto & parent_id : area_level) {
         const std::string route = "/areas/" + parent_id + "/subareas";
@@ -1026,7 +1022,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() {
       comp.source = peer_source;
     }
     // Subcomponents, level by level below the top-level Components (the list
-    // leaves them out), down to MAX_NESTING_DEPTH, the same way as subareas.
+    // leaves them out), the same way as subareas.
     // Collected into a separate vector so nothing is pushed into the vector
     // being iterated.
     std::vector<Component> all_subcomps;
@@ -1036,7 +1032,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() {
       seen_components.insert(comp.id);
       component_level.push_back(comp.id);
     }
-    for (size_t depth = 0; depth < MAX_NESTING_DEPTH && !component_level.empty(); ++depth) {
+    while (!component_level.empty()) {
       std::vector<std::string> next_level;
       for (const auto & parent_id : component_level) {
         const std::string route = "/components/" + parent_id + "/subcomponents";
