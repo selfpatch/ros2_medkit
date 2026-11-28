@@ -406,6 +406,9 @@ Components
 ``GET /api/v1/components/{component_id}``
    Get component capabilities including available resource collections.
 
+   A Component retained from a silent peer (``x-medkit.available: false``)
+   answers ``504 not-responding`` (see :ref:`retained-entities`).
+
    .. note::
 
       **ros2_medkit extension:** When a component carries an asset-identity
@@ -463,6 +466,9 @@ Apps
 
 ``GET /api/v1/apps/{app_id}``
    Get capabilities for a single discovered app.
+
+   An App retained from a silent peer (``x-medkit.available: false``) answers
+   ``504 not-responding`` (see :ref:`retained-entities`).
 
 ``GET /api/v1/apps/{app_id}/is-located-on``
    Return the parent component that hosts this app.

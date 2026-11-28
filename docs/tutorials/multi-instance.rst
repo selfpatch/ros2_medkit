@@ -215,9 +215,9 @@ Step 5: Handle Peer Failures
 
 When a peer goes down, the gateway handles it gracefully:
 
-1. **Health checks detect failure**: The cache refresh cycle
-   (default: 10 seconds) runs ``check_all_health()`` and detects the peer is
-   unreachable, marking it unhealthy.
+1. **Health checks detect failure**: The cache refresh (at least every
+   ``refresh_interval_ms``, default 30000 ms) runs ``check_all_health()`` and
+   detects the peer is unreachable, marking it unhealthy.
 
 2. **Entity collection endpoints serve cached data**: Endpoints like
    ``GET /api/v1/components`` continue to return the last cached entity set.
@@ -230,8 +230,12 @@ When a peer goes down, the gateway handles it gracefully:
    response), the response includes ``x-medkit.partial: true`` and
    ``x-medkit.failed_peers``.
 
-4. **Entity-specific requests return 502**: If a request targets a remote
-   entity whose peer is down, the gateway returns ``502 Bad Gateway``.
+4. **Entity-specific requests**: Once a refresh has marked the peer
+   unhealthy, an entity the peer discovered at runtime is gone and a request
+   for it returns ``404``. An entity the peer declared in its manifest is
+   retained with ``x-medkit.available: false`` and answers ``504
+   not-responding`` (see :ref:`retained-entities`). A request forwarded before
+   that refresh, to a peer that has just gone down, returns ``502 Bad Gateway``.
 
 Test this by stopping Gateway B and querying Gateway A:
 
@@ -249,7 +253,7 @@ Test this by stopping Gateway B and querying Gateway A:
 
    # Try accessing a remote entity:
    curl -s http://localhost:8080/api/v1/apps/subsystem_b__some_node/data
-   # Returns 502 Bad Gateway
+   # Returns 404: the app was discovered at runtime and left with its peer
 
 When Gateway B comes back online, it is automatically re-included after the
 next successful health check.
