@@ -203,6 +203,26 @@ bool is_execution_of(const ActionGoalInfo & goal, SovdEntityType entity_type, co
   return started_here && !goal.owner_id.empty() && goal.owner_id == parsed.member_id;
 }
 
+/// The goals tracked here that the execution routes answer under
+/// `operation_id` on the entity of `entity_type` and `entity_id`, whose
+/// operations are `ops`. Each goal is read as owned_goal reads it, so this is
+/// the list of an operation, or of an entity, the cache no longer holds.
+dto::Collection<dto::ExecutionId> tracked_executions(const OperationManager & mgr, SovdEntityType entity_type,
+                                                     const std::string & entity_id, const AggregatedOperations & ops,
+                                                     const std::string & operation_id) {
+  dto::Collection<dto::ExecutionId> tracked;
+  for (const auto & goal : mgr.list_tracked_goals()) {
+    const auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated || !goal.owner_id.empty());
+    if (!is_execution_of(goal, entity_type, entity_id, ops, parsed)) {
+      continue;
+    }
+    dto::ExecutionId item;
+    item.id = goal.goal_id;
+    tracked.items.push_back(std::move(item));
+  }
+  return tracked;
+}
+
 /// The operation an item id resolves to inside one entity's operations.
 struct ResolvedOperation {
   std::optional<ServiceInfo> service;
@@ -1370,10 +1390,22 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
     return tl::make_unexpected(op_id_result.error());
   }
   const std::string operation_id = *op_id_result;
+  auto * operation_mgr = ctx_.services().operation_manager();
 
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
-    return tl::make_unexpected(flatten_validator_error(entity_result.error()));
+    auto error = flatten_validator_error(entity_result.error());
+    // An entity that left the cache, as an App does with its node in runtime
+    // discovery, still has the goals started through it, and its execution
+    // routes answer them.
+    if (error.http_status == 404 && error.code == ERR_ENTITY_NOT_FOUND) {
+      auto tracked =
+          tracked_executions(*operation_mgr, route_entity_type(req), entity_id, AggregatedOperations{}, operation_id);
+      if (!tracked.items.empty()) {
+        return tracked;
+      }
+    }
+    return tl::make_unexpected(std::move(error));
   }
   const auto entity_info = *entity_result;
 
@@ -1430,6 +1462,12 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   // member's namespace is its own, not the aggregate's.
   auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated);
   if (parsed.has_member && !names_a_member(ops, parsed.member_id)) {
+    // A member that left the cache, as an App does with its node in runtime
+    // discovery, still names the goals started through this entity on it.
+    auto tracked = tracked_executions(*operation_mgr, entity_info.sovd_type(), entity_id, ops, operation_id);
+    if (!tracked.items.empty()) {
+      return tracked;
+    }
     return tl::make_unexpected(
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Member not found in entity",
                    json{{"entity_id", entity_id}, {"operation_id", operation_id}, {"member_id", parsed.member_id}}));
@@ -1439,6 +1477,7 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   if (!resolved.found()) {
     // An operation whose action server is gone still has its tracked goals,
     // and the item routes answer them: the list answers them too.
+    auto tracked = tracked_executions(*operation_mgr, entity_info.sovd_type(), entity_id, ops, operation_id);
     if (parsed.has_member) {
       auto dispatch = ctx_.dispatch_to_member(req, parsed.member_id, "operations/" + parsed.item_id + "/executions",
                                               json{{"entity_id", entity_id}, {"operation_id", operation_id}});
@@ -1449,17 +1488,8 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
         return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
       }
     }
-    auto * gone_mgr = ctx_.services().operation_manager();
-    for (const auto & goal : gone_mgr->list_tracked_goals()) {
-      if (!is_execution_of(goal, entity_info.sovd_type(), entity_id, ops, parsed)) {
-        continue;
-      }
-      dto::ExecutionId item;
-      item.id = goal.goal_id;
-      collection.items.push_back(std::move(item));
-    }
-    if (!collection.items.empty()) {
-      return collection;
+    if (!tracked.items.empty()) {
+      return tracked;
     }
     return tl::make_unexpected(make_error(404, ERR_OPERATION_NOT_FOUND, "Operation not found",
                                           json{{"entity_id", entity_id}, {"operation_id", operation_id}}));
@@ -1493,7 +1523,6 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   // to stay different, because a client reading a collection of executions
   // cannot otherwise tell a synchronous operation from a mistyped id.
   if (resolved.action.has_value()) {
-    auto * operation_mgr = ctx_.services().operation_manager();
     for (const auto & goal : operation_mgr->get_goals_for_action(resolved.action->full_path)) {
       // An action reachable through several entities is one action with one
       // set of goals, so the collection has to say whose executions it lists.
