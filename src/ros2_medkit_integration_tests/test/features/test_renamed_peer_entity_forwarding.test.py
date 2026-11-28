@@ -20,8 +20,9 @@ peer's copy as ``secondary_gateway__shared_sensor``. Both declare a Function
 ``line`` with one calibration node each, so the merged Function has one local
 and one peer member, each with one node. The peer's Component ``remote-ecu``
 carries absolute URLs on another host in its ``description`` and ``tags``, and
-hosts four Apps, so its configurations are qualified by member; one of them,
-``idle_sensor``, collides with a primary App and runs no node. Both declare an
+hosts five Apps, so its configurations are qualified by member; two of them
+collide with a primary App and run no node: ``idle_sensor``, and ``door_plc``,
+which is external, so its log scope is its bare id. Both declare an
 Area ``plant``, where the peer's Component ``brake-ecu`` hosts one node, and a
 Function ``aux``, whose peer side is one node with a parameter named
 ``ns:gain``.
@@ -71,6 +72,8 @@ PARAM = 'calibration_offset'
 PEER_COMPONENT = 'remote-ecu'
 IDLE = 'idle_sensor'
 RENAMED_IDLE = f'{PEER_NAME}__{IDLE}'
+PLC = 'door_plc'
+RENAMED_PLC = f'{PEER_NAME}__{PLC}'
 AREA = 'plant'
 PLANT_CAL = 'plant_calibration'
 AUX = 'aux'
@@ -114,6 +117,9 @@ apps:
       namespace: /powertrain/shared
   - id: {IDLE}
     name: "Idle (primary)"
+    is_located_on: primary-ecu
+  - id: {PLC}
+    name: "Door PLC (primary)"
     is_located_on: primary-ecu
   - id: {LOCAL_CAL}
     name: "Local Calibration"
@@ -167,6 +173,10 @@ apps:
   - id: {IDLE}
     name: "Idle (peer)"
     is_located_on: {PEER_COMPONENT}
+  - id: {PLC}
+    name: "Door PLC (peer)"
+    is_located_on: {PEER_COMPONENT}
+    external: true
   - id: {COLON_APP}
     name: "Colon Params"
     is_located_on: {PEER_COMPONENT}
@@ -457,6 +467,15 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         self.assertEqual(missing.status_code, 404, missing.text)
         self.assertEqual(
             missing.json().get('parameters', {}).get('source_app'), RENAMED_IDLE, missing.text)
+
+    def test_a_forwarded_log_list_names_its_sources_as_served(self):
+        response = requests.get(f'{PRIMARY_URL}/components/{PEER_COMPONENT}/logs', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        sources = response.json().get('x-medkit', {}).get('aggregation_sources', [])
+        self.assertIn(RENAMED_PLC, sources)
+        self.assertNotIn(PLC, sources)
+        # A node FQN is not an entity id and is passed on as the peer wrote it.
+        self.assertIn('/chassis/brakes/calibration', sources)
 
     # ------------------------------------------- merged function parameters
 

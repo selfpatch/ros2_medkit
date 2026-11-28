@@ -345,7 +345,8 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
 /// - `/faults`: `x-medkit.entity_id` of the list, and the `bulk_data_uri` of
 ///   each `environment_data.snapshots` entry of a fault, a path below the API
 ///   root;
-/// - `/logs`: `x-medkit.entity_id`;
+/// - `/logs`: `x-medkit.entity_id`, and `x-medkit.aggregation_sources` of the
+///   list;
 /// - `/triggers`, `/cyclic-subscriptions`: `observed_resource` and
 ///   `event_source` of the answer and of each item;
 /// - `/scripts`: `href` and the `_links` values of the answer and of each
@@ -358,7 +359,7 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
 /// `x-medkit.entity_id` names the route entity; entity URIs are read as
 /// served_entity_uri reads them, member IDs as served_member_id does, and an
 /// entry of `source_ids` or `aggregation_sources` names the route entity or a
-/// member.
+/// member; an entry that is a node FQN (starts with `/`) is not read.
 ///
 /// A reference to an entity this gateway does not serve is removed: the field,
 /// or the entry of a list. Each replacement is charged against
