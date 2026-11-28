@@ -20,12 +20,16 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include "ros2_medkit_gateway/core/managers/fault_manager.hpp"
+#include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
+#include "ros2_medkit_gateway/core/sqlite_trigger_store.hpp"
+#include "ros2_medkit_gateway/core/trigger_host.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 #include "ros2_medkit_gateway/ros2/transports/ros2_fault_service_transport.hpp"
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
@@ -619,6 +623,61 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverUsesLastSegment) {
 
   stop_spinning();
   notifier.unsubscribe(subscription_id);
+}
+
+// A trigger on an App can name an id no entity holds: a persistent trigger
+// restored before discovery lists its App. A fault reported under that bare id
+// is the change of the App of that id, so the trigger fires.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresAppTrigger) {
+  node_ = std::make_shared<rclcpp::Node>("test_trigger_unheld_id",
+                                         rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
+  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
+  ResourceChangeNotifier notifier;
+  ros2_medkit_gateway::ConditionRegistry conditions;
+  ros2_medkit_gateway::register_builtin_conditions(conditions);
+  ros2_medkit_gateway::SqliteTriggerStore store(":memory:");
+  ros2_medkit_gateway::TriggerManager triggers(notifier, conditions, store, ros2_medkit_gateway::TriggerConfig{});
+
+  ros2_medkit_gateway::TriggerCreateRequest req;
+  req.entity_id = "ghost_plc";
+  req.entity_type = "apps";
+  req.resource_uri = "/api/v1/apps/ghost_plc/faults";
+  req.collection = "faults";
+  req.condition_type = "OnChange";
+  req.multishot = true;
+  auto trigger = triggers.create(req);
+  ASSERT_TRUE(trigger.has_value()) << trigger.error().message;
+
+  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  subscriber.set_node_to_entity_resolver([](const std::string & /*fqn*/) -> std::string {
+    return "";
+  });
+  subscriber.set_entity_types_resolver([](const std::string & /*entity_id*/) {
+    return std::vector<ros2_medkit_gateway::SovdEntityType>{};
+  });
+
+  auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
+  ASSERT_TRUE(wait_for_subscription_count("/fault_manager/events", 1u));
+  start_spinning();
+
+  ros2_medkit_msgs::msg::FaultEvent event;
+  event.event_type = "fault_confirmed";
+  event.fault.fault_code = "GHOST_FAULT";
+  event.fault.reporting_sources.push_back("ghost_plc");
+  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  publisher->publish(event);
+
+  ASSERT_TRUE(triggers.wait_for_event(trigger->id, std::chrono::milliseconds(2000)))
+      << "a fault under an id no entity holds did not reach the trigger on its App";
+  auto fired = triggers.consume_pending_event(trigger->id);
+  ASSERT_TRUE(fired.has_value());
+  EXPECT_EQ(fired->at("payload").value("fault_code", ""), "GHOST_FAULT");
+
+  stop_spinning();
+  triggers.shutdown();
+  notifier.shutdown();
 }
 
 // @verifies REQ_INTEROP_088

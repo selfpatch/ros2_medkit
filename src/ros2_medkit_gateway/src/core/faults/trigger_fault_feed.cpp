@@ -86,7 +86,13 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
     notifier_.notify("faults", SovdEntityType::UNKNOWN, entity_id, resource_path, fault_json, change_type);
     return;
   }
-  for (auto type : entity_types_(entity_id)) {
+  auto types = entity_types_(entity_id);
+  // An id no entity holds is taken as an App's, one discovery has not listed
+  // yet, so a trigger on that App restored before discovery fires.
+  if (types.empty()) {
+    types.push_back(SovdEntityType::APP);
+  }
+  for (auto type : types) {
     notifier_.notify("faults", type, entity_id, resource_path, fault_json, change_type);
   }
 }
