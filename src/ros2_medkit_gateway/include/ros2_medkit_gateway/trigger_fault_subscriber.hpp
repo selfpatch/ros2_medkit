@@ -49,7 +49,7 @@ class TriggerFaultSubscriber {
   /// Write-once: call it before the ROS executor starts spinning.
   void set_node_to_entity_resolver(NodeToEntityFn resolver);
 
-  /// The types of the entities that hold an id.
+  /// The entity types a fault under a bare id is a change of.
   using EntityTypesFn = TriggerFaultFeed::EntityTypesFn;
 
   /// Set the lookup of the entity types that hold a bare reporting id.

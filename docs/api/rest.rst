@@ -2741,7 +2741,10 @@ A fault is a change of the entity its first reporting source names. A source
 that is a discovered node names that node's app. Any other source is a bare id
 (its last path segment), and the fault is a change of each entity that holds
 that id: a component and an app both named ``x`` both see a fault reported
-under ``x``, and an entity that does not hold the id sees none of it.
+under ``x``, and an entity that does not hold the id sees none of it. Each
+trigger fires once for the fault: when the app ``x`` is one of the apps under
+the component ``x``, the component's trigger gets it through the hierarchy
+only.
 
 **Observable resource collections:**
 
