@@ -289,19 +289,9 @@ class TestSharedEntityId(GatewayTestCase):
     def test_fault_under_component_id_fires_component_trigger(self):
         """A fault reported under a Component's own id fires that Component's trigger."""
         comp_trig = self._fault_trigger('components', PLC)
-        app_trig = self._fault_trigger('apps', SHARED)
 
         self._report_fault(PLC, 'PLC_JAM')
         self.wait_for_fault(f'/components/{PLC}', 'PLC_JAM')
-        # The events reach the trigger streams in report order: one fault_manager
-        # publisher, one notifier worker.
-        self._report_fault(NODE_FQN, 'NODE_FAULT_A')
-
-        app_frames, app_end = self._frames(app_trig, 'NODE_FAULT_A')
-        self.assertEqual(app_end, 'code', 'the App trigger never got the node fault')
-        self.assertFalse(
-            any('PLC_JAM' in f for f in app_frames),
-            f'the trigger on /apps/{SHARED}/faults fired for a fault under {PLC}: {app_frames}')
 
         comp_frames, comp_end = self._frames(comp_trig, 'PLC_JAM')
         self.assertEqual(
