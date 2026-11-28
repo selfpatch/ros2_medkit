@@ -1462,8 +1462,9 @@ a deadline of its own (``FetchDeadline``): ``aggregation.fetch_deadline_ms``
 for each entity the peer's lists name, added as each list and nested list is
 read, because a peer with more entities takes more requests. At the caps (1000
 entities of each type) that is 10 s + 20 s. Each request of the fetch is armed
-with the shorter of its own deadline and what is left of the fetch, and no
-request is made once nothing is left. The fetch then fails like any
+with the shorter of its own deadline and what is left of the fetch, the host
+name is resolved within the shorter of the connect budget and what is left, and
+no request is made once nothing is left. The fetch then fails like any
 incomplete one, with a warning naming the peer, the deadline and both keys: the
 peer is not read further this round, its last complete declaration stays, and
 the local entities are published on time. Each request opens a new connection.
