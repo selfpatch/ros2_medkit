@@ -50,6 +50,8 @@ VERBOSE_PORT = get_test_port(3)
 AGG_URL = f'http://127.0.0.1:{AGG_PORT}{API_BASE_PATH}'
 FORGED = '[WARN] [1700000000.000000000] [forged]: FORGED-LINE'
 LONG_ID = 'z' * 5000
+# The most bytes of a peer's text the aggregator quotes (kMaxQuotedPeerTextBytes).
+QUOTED_BYTES = 256
 
 
 class _Peer(http.server.BaseHTTPRequestHandler):
@@ -163,6 +165,11 @@ class TestPeerStandInForwarding(unittest.TestCase):
             f'{AGG_URL}/apps/camera_driver/operations/{operation}/executions',
             json={}, timeout=15, allow_redirects=False)
 
+    def _log_lines(self, proc_output, aggregator, anchor):
+        proc_output.assertWaitFor(anchor, process=aggregator, timeout=DISCOVERY_TIMEOUT)
+        text = ''.join(out.text.decode(errors='replace') for out in proc_output[aggregator])
+        return text.splitlines()
+
     def test_a_plain_location_is_passed_on(self):
         response = self._execute('plain')
         self.assertEqual(response.status_code, 202, response.text)
@@ -176,6 +183,24 @@ class TestPeerStandInForwarding(unittest.TestCase):
         self.assertEqual(
             response.headers.get('Location'),
             f'{API_BASE_PATH}/apps/camera_driver/operations/encoded/executions/e1')
+
+    def test_a_peer_detail_id_does_not_forge_a_log_line(self, proc_output, aggregator):
+        lines = self._log_lines(proc_output, aggregator, 'FORGED-LINE')
+        forged = [line for line in lines if line.startswith(FORGED)]
+        context = [line for line in lines if 'sensor_y' in line or 'FORGED' in line]
+        self.assertEqual(
+            forged, [], f'a line the peer wrote starts a log line of its own: {context[:4]}')
+
+    def test_a_long_peer_detail_id_is_cut_in_the_log_line(self, proc_output, aggregator):
+        anchor = "answered the detail of Component 'sensor_z' as '"
+        lines = self._log_lines(proc_output, aggregator, anchor)
+        lines = [line for line in lines if anchor in line]
+        self.assertTrue(lines)
+        for line in lines:
+            quoted = line.split(anchor, 1)[1]
+            quoted_id = len(quoted) - len(quoted.lstrip('z'))
+            self.assertGreaterEqual(quoted_id, 64, line[:200])
+            self.assertLessEqual(quoted_id, QUOTED_BYTES, f'{len(line)} bytes: {line[:200]}')
 
 
 @launch_testing.post_shutdown_test()

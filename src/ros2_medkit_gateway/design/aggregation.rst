@@ -481,7 +481,11 @@ classification pass over the full Component set:
   gateway, the local ``admin``; the link is removed. The detail itself has to
   describe the entity it was asked for: an ``id`` other than the peer's id for
   it, or a ``type`` other than the route's (a ``type`` that is not a string
-  included), is refused with ``502``. A route is read as the router matched
+  included), is refused with ``502``. The ``id`` and ``type`` the peer said go
+  into the message, and into the refresh warning of the same check
+  (``detail_mismatch``), through ``quote_peer_text``: printable ASCII as sent,
+  every other byte as ``\xHH``, cut to ``kMaxQuotedPeerTextBytes`` (256), so a
+  newline in a peer's id cannot start a log line of its own. A route is read as the router matched
   it: every route takes one trailing slash (``/?$``), so ``/apps/x/`` is the
   detail of ``x`` and ``/apps/y/depends-on/`` its relationship, rewritten and
   checked as such (``without_route_trailing_slash``). Read as sent, the slash

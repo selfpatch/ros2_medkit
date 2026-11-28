@@ -741,13 +741,15 @@ Function parse_function(const nlohmann::json & j) {
  * `type` other than `type`, a type that is not a string included - would put
  * whatever the peer named in its place: a peer listing Component `sensor`
  * and answering its detail as Component `ecu` was served as `ecu`, under an
- * id its list never declared. `label` names the type in the message.
+ * id its list never declared. `label` names the type in the message. The
+ * detail's id and type are the peer's text and go into the message through
+ * quote_peer_text; `id` is a listed id, already a valid entity id.
  */
 std::string detail_mismatch(const nlohmann::json & detail, const std::string & id, const char * type,
                             const char * label) {
   const std::string said = string_at(detail, "id");
   if (said != id) {
-    return std::string("answered the detail of ") + label + " '" + id + "' as '" + said + "'";
+    return std::string("answered the detail of ") + label + " '" + id + "' as '" + quote_peer_text(said) + "'";
   }
   const auto declared = detail.find("type");
   if (declared == detail.end()) {
@@ -759,7 +761,7 @@ std::string detail_mismatch(const nlohmann::json & detail, const std::string & i
   }
   if (declared->get_ref<const std::string &>() != type) {
     return std::string("answered the detail of ") + label + " '" + id + "' as a " +
-           declared->get_ref<const std::string &>();
+           quote_peer_text(declared->get_ref<const std::string &>());
   }
   return {};
 }

@@ -73,4 +73,14 @@ PeerJsonShape judge_peer_json(const std::string & text, size_t max_depth = kMaxP
 /// 1000000 values". Empty for kAcceptable.
 std::string describe_peer_json_shape(PeerJsonShape shape);
 
+/// Most bytes of a peer's own text quoted in a log line or an error message,
+/// as quote_peer_text writes it: the length of the longest entity ID.
+inline constexpr size_t kMaxQuotedPeerTextBytes = 256;
+
+/// `text`, a string a peer sent (an ID, a type), as it may go into a log line
+/// or an error message: printable ASCII as it is, a backslash and every other
+/// byte as `\xHH`, so a newline cannot start a log line of its own. Cut to
+/// kMaxQuotedPeerTextBytes, never inside an escape, with `...` after a cut.
+std::string quote_peer_text(const std::string & text);
+
 }  // namespace ros2_medkit_gateway
