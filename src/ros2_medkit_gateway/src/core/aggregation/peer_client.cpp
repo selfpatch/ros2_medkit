@@ -2224,6 +2224,10 @@ PeerClient::ScopedClient::ScopedClient(PeerClient & owner, const std::string & u
     case PeerResolver::Outcome::kFailed:
       unresolved_ = "its host name '" + owner.resolver_.host() + "' does not resolve";
       break;
+    case PeerResolver::Outcome::kNoThread:
+      unresolved_ =
+          "no thread could start to look up its host name '" + owner.resolver_.host() + "' (the thread limit)";
+      break;
     case PeerResolver::Outcome::kTimedOut:
       unresolved_ = "its host name '" + owner.resolver_.host() + "' did not resolve within aggregation.timeout_ms (" +
                     std::to_string(connect_ms) + "ms, connect)";

@@ -154,7 +154,7 @@ PeerResolver::Result PeerResolver::resolve(std::chrono::milliseconds timeout) {
         peer_test_seams::check_thread_start();
         std::thread(std::move(look_up)).detach();
       } catch (const std::system_error &) {
-        return {Outcome::kFailed, {}};
+        return {Outcome::kNoThread, {}};
       }
       pending_ = std::move(started);
     }

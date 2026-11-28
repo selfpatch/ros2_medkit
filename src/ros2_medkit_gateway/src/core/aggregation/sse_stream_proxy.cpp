@@ -136,9 +136,14 @@ void SSEStreamProxy::reader_loop() {
       break;
     }
     if (resolved.outcome != PeerResolver::Outcome::kResolved) {
+      const char * why = "does not resolve";
+      if (resolved.outcome == PeerResolver::Outcome::kTimedOut) {
+        why = "did not resolve within 5 s";
+      } else if (resolved.outcome == PeerResolver::Outcome::kNoThread) {
+        why = "could not be looked up: no thread could start (the thread limit)";
+      }
       fprintf(stderr, "[SSEStreamProxy] peer '%s' at %s: its host name %s; retrying\n", peer_name_.c_str(),
-              peer_url_.c_str(),
-              resolved.outcome == PeerResolver::Outcome::kTimedOut ? "did not resolve within 5 s" : "does not resolve");
+              peer_url_.c_str(), why);
       back_off();
       continue;
     }

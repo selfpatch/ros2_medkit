@@ -2163,6 +2163,10 @@ class NoThreadCanStart {
   NoThreadCanStart & operator=(NoThreadCanStart &&) = delete;
 };
 
+std::string port_of(const std::string & url) {
+  return url.substr(url.rfind(':') + 1);
+}
+
 }  // namespace
 
 TEST(PeerClientThreadLimit, a_request_past_its_deadline_ends_there_when_no_thread_can_start) {
@@ -2188,4 +2192,28 @@ TEST(PeerClientThreadLimit, a_request_past_its_deadline_ends_there_when_no_threa
   EXPECT_NE(result.error().message.find("aggregation.request_deadline_ms (700ms"), std::string::npos)
       << result.error().message;
   EXPECT_LT(elapsed, std::chrono::seconds(10)) << "the call ran on long past its deadline";
+}
+
+TEST(PeerClientThreadLimit, a_lookup_thread_that_cannot_start_is_not_reported_as_a_name_that_does_not_resolve) {
+  httplib::Server svr;
+  svr.Get("/api/v1/apps/sensor/data", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  ScopedServer running(svr);
+  // A host name, so the call needs a lookup thread.
+  PeerClient client("http://localhost:" + port_of(running.url()), "named_peer", 1000);
+  NoThreadCanStart no_thread;
+
+  httplib::Request req;
+  req.method = "GET";
+  req.path = "/api/v1/apps/sensor/data";
+  httplib::Response res;
+  client.forward_request(req, res);
+
+  EXPECT_EQ(res.status, 502) << res.body;
+  auto body = nlohmann::json::parse(res.body, nullptr, false);
+  ASSERT_TRUE(body.is_object()) << res.body;
+  const auto message = body.value("message", "");
+  EXPECT_NE(message.find("no thread could start"), std::string::npos) << message;
+  EXPECT_EQ(message.find("does not resolve"), std::string::npos) << message;
 }
