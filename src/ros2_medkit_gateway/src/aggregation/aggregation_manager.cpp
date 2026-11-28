@@ -512,7 +512,7 @@ std::string concat(std::initializer_list<std::string_view> parts) {
 
 }  // namespace
 
-void AggregationManager::remember_declaration(const std::string & peer_name, const PeerEntities & entities) {
+void AggregationManager::remember_declaration(const PeerClient & peer, const PeerEntities & entities) {
   PeerEntities declared;
   declared.areas = declared_only(entities.areas);
   declared.components = declared_only(entities.components);
@@ -520,7 +520,12 @@ void AggregationManager::remember_declaration(const std::string & peer_name, con
   declared.functions = declared_only(entities.functions);
 
   std::unique_lock<std::shared_mutex> lock(mutex_);
-  retained_peer_entities_[peer_name] = std::move(declared);
+  // A peer removed while it was being read has had its declaration erased; a
+  // peer added since under the same name is another PeerClient.
+  if (find_peer(peer.name()) != &peer) {
+    return;
+  }
+  retained_peer_entities_[peer.name()] = std::move(declared);
 }
 
 PeerEntities AggregationManager::replay_declaration(const std::string & peer_name, Reachability reachability) const {
@@ -603,6 +608,8 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     /// what separates a peer that died mid-refresh from one that is answering
     /// but could not be read in full.
     Reachability reachability{Reachability::kReachable};
+    /// The peer read, held so its identity stays its own until the result is recorded.
+    std::shared_ptr<PeerClient> client;
     PeerEntities entities;
   };
 
@@ -614,6 +621,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     futures.push_back(std::async(std::launch::async, [peer, max_entities_per_peer]() {
       PeerFetchResult pfr;
       pfr.peer_name = peer->name();
+      pfr.client = peer;
 
       // Re-checking health only on the failure path answers the one question the
       // caller needs and costs nothing on the path that succeeded: the flag from
@@ -675,7 +683,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
       MEDKIT_LOG_WARN(*logger, "Peer '%s' does not expose %s; aggregating without the members those routes carry",
                       pfr.peer_name.c_str(), routes.c_str());
     }
-    remember_declaration(pfr.peer_name, pfr.entities);
+    remember_declaration(*pfr.client, pfr.entities);
     to_merge.push_back(std::move(pfr));
   }
 

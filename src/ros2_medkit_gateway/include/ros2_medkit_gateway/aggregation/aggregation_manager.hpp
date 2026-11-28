@@ -472,14 +472,15 @@ class AggregationManager {
     kUnreachable,
   };
 
-  /// Record what `peer_name` declared, so it can be replayed while that peer
+  /// Record what `peer` declared, so it can be replayed while that peer
   /// cannot be described. Stored as the peer reported it; the unavailable
   /// marking belongs to the replay, which is where reachability is known.
+  /// Nothing is stored once `peer` is no longer listed.
   ///
   /// Only ever called for a fetch that described the whole peer: a partial
   /// picture recorded here would overwrite the last complete one and outlive
   /// the cycle that failed to read it.
-  void remember_declaration(const std::string & peer_name, const PeerEntities & entities);
+  void remember_declaration(const PeerClient & peer, const PeerEntities & entities);
 
   /// The retained declaration for `peer_name`, empty if none was ever recorded.
   /// Marked unavailable when `reachability` says the peer cannot be reached.
