@@ -482,6 +482,10 @@ class AggregationManager {
   /// the cycle that failed to read it.
   void remember_declaration(const PeerClient & peer, const PeerEntities & entities);
 
+  /// Start the expiry bound of `peer` at `since` if it is a discovered peer
+  /// still listed and its bound has not started yet.
+  void start_expiry_clock(const PeerClient & peer, std::chrono::steady_clock::time_point since);
+
   /// The retained declaration for `peer_name`, empty if none was ever recorded.
   /// Marked unavailable when `reachability` says the peer cannot be reached.
   PeerEntities replay_declaration(const std::string & peer_name, Reachability reachability) const;
@@ -500,8 +504,9 @@ class AggregationManager {
   /// of a live graph this gateway can no longer observe, so it is allowed to
   /// disappear.
   std::unordered_map<std::string, PeerEntities> retained_peer_entities_;
-  /// Discovered peer name -> when expire_discovered_peers() first found it
-  /// unhealthy. Erased once it is healthy again or removed.
+  /// Discovered peer name -> when a refresh first found it unhealthy, at the
+  /// expiry pass or at the health check after a failed read. Erased once it is
+  /// healthy again or removed.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> discovered_unhealthy_since_;
   /// Discovered peer name -> the place it was first added in, kept for the
   /// gateway's lifetime: add_discovered_peer orders the discovered peers by it.

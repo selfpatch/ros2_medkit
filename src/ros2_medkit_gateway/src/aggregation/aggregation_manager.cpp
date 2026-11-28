@@ -528,6 +528,16 @@ void AggregationManager::remember_declaration(const PeerClient & peer, const Pee
   retained_peer_entities_[peer.name()] = std::move(declared);
 }
 
+void AggregationManager::start_expiry_clock(const PeerClient & peer, std::chrono::steady_clock::time_point since) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    if (peers_[i].get() == &peer) {
+      discovered_unhealthy_since_.try_emplace(peer.name(), since);
+      return;
+    }
+  }
+}
+
 PeerEntities AggregationManager::replay_declaration(const std::string & peer_name, Reachability reachability) const {
   PeerEntities replayed;
   {
@@ -608,6 +618,8 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
     /// what separates a peer that died mid-refresh from one that is answering
     /// but could not be read in full.
     Reachability reachability{Reachability::kReachable};
+    /// When the health check after a failed fetch ran.
+    std::chrono::steady_clock::time_point rechecked_at;
     /// The peer read, held so its identity stays its own until the result is recorded.
     std::shared_ptr<PeerClient> client;
     PeerEntities entities;
@@ -632,6 +644,7 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
         pfr.error = std::move(reason);
         peer->check_health();
         pfr.reachability = peer->is_healthy() ? Reachability::kReachable : Reachability::kUnreachable;
+        pfr.rechecked_at = std::chrono::steady_clock::now();
         return pfr;
       };
 
@@ -673,6 +686,11 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
       }
       unread_peers.push_back({pfr.peer_name, pfr.reachability,
                               pfr.reachability == Reachability::kReachable ? "refresh incomplete" : "not answering"});
+      // Found unhealthy after the expiry pass of this refresh ran: its bound
+      // starts now, as it would have at that pass's health check.
+      if (pfr.reachability == Reachability::kUnreachable) {
+        start_expiry_clock(*pfr.client, pfr.rechecked_at);
+      }
       continue;
     }
     if (logger && !pfr.entities.absent_routes.empty()) {
