@@ -6,13 +6,18 @@ The arm's driver is a ROS 2 node with joint states, joint commands and camera
 images on topics, and `lerobot-rollout` drives it through a LeRobot robot
 plugin for those topics (`lerobot_robot_so101_ros`, `--robot.type=so101_ros`).
 
-This is the starting point: LeRobot and ROS 2, nothing from ros2_medkit yet.
+On top of that, `lerobot-medkit` (`src/lerobot-medkit`) is attached to the policy: the
+runner starts `lerobot-medkit-rollout`, which is `lerobot-rollout` with the monitor. The
+stock ros2_medkit gateway, with its `lerobot` plugin, then shows the LeRobot side in the
+entity tree next to the ROS 2 side.
 
 ```
- so101_sim (ROS 2 node, MuJoCo)                lerobot-rollout (one run per attempt)
+ so101_sim (ROS 2 node, MuJoCo)                lerobot-medkit-rollout (one run per attempt)
    ~/joint_states, ~/camera/*/image_raw  --->    robot plugin so101_ros  --->  ACT policy
-   ~/joint_command                       <---                            <---
-   ~/task_status, ~/reset  <-->  episode_runner (resets the scene, starts and stops lerobot-rollout)
+   ~/joint_command                       <---                            <---  lerobot-medkit
+   ~/task_status, ~/reset  <-->  episode_runner                                  |
+                                                     /lerobot_medkit/setup       v
+ gateway (REST, :8080) <-- runtime discovery (ROS 2 side) + plugin lerobot (LeRobot side)
 ```
 
 ## What is learned and what is scripted
@@ -28,22 +33,24 @@ This is the starting point: LeRobot and ROS 2, nothing from ros2_medkit yet.
 
 ## Run it
 
-You need Docker. The checkpoint comes from the Hugging Face Hub at a pinned revision
+You need Docker. The gateway runs without authentication, so its port is published on
+127.0.0.1 only. The checkpoint comes from the Hugging Face Hub at a pinned revision
 (`docker-compose.yml`) and is kept in a volume.
 
 ```bash
 cd examples/lerobot-so101
-docker compose up --build
+docker compose up --build          # gateway on http://localhost:8080
 ./scripts/campaign.sh 10           # 10 attempts, appended to results/attempts.jsonl
 ```
 
 Each attempt is what a person does with a real arm: put the scene back (the runner
 resets the simulation), start `lerobot-rollout`, and stop it with Ctrl-C (SIGINT) when the
 task is over. The runner logs each attempt, and the output of each `lerobot-rollout` run
-goes to `results/logs/`. The command it runs:
+goes to `results/logs/`. The command it runs (`lerobot-rollout` with the same
+arguments works the same, without lerobot-medkit):
 
 ```bash
-lerobot-rollout --robot.type=so101_ros --robot.id=so101 \
+lerobot-medkit-rollout --medkit.config=config/lerobot_medkit.yaml --robot.type=so101_ros --robot.id=so101 \
   --policy.path=<repo or directory> --policy.pretrained_revision=<revision> \
   --policy.pretrained_backbone_weights=null --device=cpu --strategy.type=base \
   --fps=50 --return_to_initial_position=false --task="Pick up the red cube and lift it."
@@ -51,6 +58,27 @@ lerobot-rollout --robot.type=so101_ros --robot.id=so101 \
 
 A clean campaign of 2 attempts in the container (CPU) took 81 s and 70 s per attempt
 and lifted the cube in both (seeds 100000 and 100001).
+
+## In ros2_medkit
+
+Runtime discovery shows the ROS 2 side: the host component `lerobot-so101` (the container's
+fixed host name) and the app `so101_sim`. The plugin `lerobot` adds what lerobot-medkit
+describes:
+
+| Entity | Id |
+|---|---|
+| component | `so101-lerobot` (from `--robot.id=so101`) |
+| app | `so101-lerobot-policy` |
+| app | `so101-lerobot-medkit` |
+
+```bash
+curl -s localhost:8080/api/v1/components/so101-lerobot/hosts | jq '.items[].id'
+curl -s localhost:8080/api/v1/apps | jq '.items[].id'
+```
+
+lerobot-medkit's node and the robot plugin's node start with `_`, so runtime discovery
+does not list them as apps of their own. The LeRobot entities stay when an attempt ends
+and its process exits, with their apps offline.
 
 ## The robot plugin
 
@@ -71,9 +99,21 @@ Options: `--robot.namespace`, `--robot.joint_states_topic`, `--robot.joint_comma
 `--robot.cameras`, `--robot.joints`, `--robot.gripper_limits_rad`, `--robot.node_name`,
 `--robot.connect_timeout_s`, `--robot.step_timeout_s` (`lerobot_robot_so101_ros/config.py`).
 
-Tests: `pip install -e lerobot_robot_so101_ros[test] && pytest lerobot_robot_so101_ros/tests`.
-The tests that need rclpy run against a fake driver in a sourced ROS 2 workspace and skip
-without one.
+## Tests
+
+- `lerobot_robot_so101_ros/tests`: the robot plugin, against a fake driver over rclpy.
+- `tests/e2e`: the example as a user runs it. Each test starts the launch file, runs
+  `lerobot-medkit-rollout` against the ROS 2 simulation with a randomly initialized ACT
+  policy (`tests/e2e/random_policy.py`: no download, no GPU) and short episodes, and
+  checks its step through the gateway's REST API.
+
+Both run in the example's image (CI: `scripts/ci_lerobot_medkit.sh e2e`):
+
+```bash
+docker run --rm -v $PWD:/example lerobot-so101 bash -c \
+  'source /opt/example_ws/install/setup.bash && pip install pytest && cd /example && \
+   pytest lerobot_robot_so101_ros/tests tests/e2e'
+```
 
 ## Simulation
 

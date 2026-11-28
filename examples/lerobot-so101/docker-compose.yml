@@ -1,13 +1,13 @@
 # Run from examples/lerobot-so101/:  docker compose up --build
 services:
-  # SO-101 simulation (ROS 2) + episode runner, which starts lerobot-rollout per attempt
+  # SO-101 simulation (ROS 2) + episode runner (lerobot-medkit-rollout per attempt) + ros2_medkit
   lerobot-so101:
     build:
       context: ../..
       dockerfile: examples/lerobot-so101/Dockerfile
     container_name: ${EXAMPLE_CONTAINER:-lerobot_so101_example}
-    # A fixed host name: anything named after the host stays the same when the
-    # container is created again.
+    # A fixed host name: the gateway names its host component after it, so the
+    # component's id stays the same when the container is created again.
     hostname: lerobot-so101
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}
@@ -17,17 +17,27 @@ services:
       - POLICY_PATH=${POLICY_PATH:-selfpatch/lerobot-so101-act}
       - POLICY_REVISION=${POLICY_REVISION-da213ef03c25be3a4bfc2ec8b1ec9c5624403326}
       - ROBOT_ID=${ROBOT_ID:-so101}
+      # The example gateway runs without authentication (config/gateway.yaml), so
+      # its port is published on this machine only; this says the lack of auth is
+      # on purpose.
+      - MEDKIT_AUTH_DISABLED=1
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
     volumes:
       - ${POLICY_DIR:-./policy}:/opt/policy:ro
       - ./results:/data/results
       # Downloaded checkpoints survive a restart
       - hf-cache:/root/.cache/huggingface
+      # ros2_medkit's state (the LeRobot setups, later faults and recordings) too
+      - medkit-data:/var/lib/ros2_medkit
     # ros2 launch shuts its nodes down cleanly on SIGINT, not on SIGTERM
     stop_signal: SIGINT
     tty: true
     command: >
-      bash -c "source /opt/example_ws/install/setup.bash &&
+      bash -c "mkdir -p /var/lib/ros2_medkit &&
+               source /opt/example_ws/install/setup.bash &&
                exec ros2 launch lerobot_so101_example example.launch.py"
 
 volumes:
   hf-cache:
+  medkit-data:
