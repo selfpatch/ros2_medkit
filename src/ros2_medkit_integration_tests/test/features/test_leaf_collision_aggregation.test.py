@@ -23,6 +23,9 @@ the wire this surfaces as:
   peers under ``peer_names``.
 - ``GET /components/ecu-shared`` from the primary resolves to one of the
   peers (last-writer-wins) and returns 200 - never a local stub.
+- The detail is forwarded, not served from a merged view: each peer tags
+  ``ecu-shared`` with a tag of its own, and the detail carries the tags of
+  exactly one peer, where a merged view would carry both.
 - The forwarded detail carries this gateway's provenance for the leaf, not
   the resolving peer's own: ``x-medkit.contributors`` names both peers, as
   the merge records them, and ``x-medkit.source`` is the one the listing
@@ -73,8 +76,9 @@ def _manifest(name, include_shared_leaf):
     """Render a manifest for one leaf-collision gateway.
 
     Peer manifests both declare ``ecu-shared`` as a top-level leaf
-    Component so the primary's aggregation merge sees the collision.
-    The primary manifest does not declare it - it is peer-owned only.
+    Component so the primary's aggregation merge sees the collision, each
+    with a tag naming the peer. The primary manifest does not declare it -
+    it is peer-owned only.
     """
     lines = [
         'manifest_version: "1.0"',
@@ -95,6 +99,7 @@ def _manifest(name, include_shared_leaf):
             f'  - id: {SHARED_LEAF_ID}',
             '    name: Shared ECU',
             '    type: compute-unit',
+            f'    tags: [{name}_tag]',
         ]
     lines.append('apps: []')
     return '\n'.join(lines) + '\n'
@@ -242,12 +247,13 @@ class TestLeafCollisionAggregation(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         body = r.json()
         self.assertEqual(body.get('id'), SHARED_LEAF_ID)
-        # The detail is the resolving peer's, attributed as the primary
-        # attributes the leaf: peer_b and peer_c run no aggregation and emit
-        # no contributors of their own, and the primary names both peers that
-        # declared it, as its merge records them, with the source its listing
-        # serves. The primary declares no ecu-shared, so it has no view of its
-        # own to serve; the detail is forwarded.
+        # A merged view unions the tags of both peers; the detail of the
+        # resolving peer carries its own tag alone.
+        self.assertIn(body.get('tags'), (['peer_b_tag'], ['peer_c_tag']), body)
+        # The forwarded detail is attributed as the primary attributes the
+        # leaf: peer_b and peer_c run no aggregation and emit no contributors
+        # of their own, and the primary names both peers that declared it, as
+        # its merge records them, with the source its listing serves.
         x_medkit = body.get('x-medkit', {})
         self.assertEqual(x_medkit.get('contributors'), ['peer:peer_b', 'peer:peer_c'], body)
         listing = requests.get(f'{PRIMARY_URL}/components', timeout=5).json()
