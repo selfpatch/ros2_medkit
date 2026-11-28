@@ -1049,7 +1049,10 @@ Execute Operations
    - **200:** Service call completed (sync)
    - **202:** Action goal accepted (async)
    - **400:** Invalid input
-   - **404:** Operation not found
+   - **404:** Operation not found. A qualified id naming a peer-owned member is
+     forwarded to that member even when this gateway's cache does not hold the
+     operation yet, as the listing may already offer it: that member answers
+     the ``404`` itself, naming its own entity.
 
    **Service Example (synchronous):**
 

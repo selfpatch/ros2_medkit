@@ -350,7 +350,7 @@ execution resource), and an id naming no operation is `404` unless goals
 started under it are still tracked, as they are once its action server is
 gone. Goals live on the
 gateway that sent them, so an id naming a peer-owned member is dispatched to
-that member's own route exactly as the `POST` was. The status, stop and
+that member's own route exactly as the `POST` was. That holds for the `POST` itself even before this gateway's cache holds the operation: the member answers, and `404`s an operation it lacks. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a
 Component it contributes as a leaf - are forwarded to that peer as the `POST`
 was, whatever operations this gateway's cache lists for the entity: a plugin
