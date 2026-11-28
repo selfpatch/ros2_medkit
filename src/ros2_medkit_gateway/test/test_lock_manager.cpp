@@ -14,12 +14,18 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <memory>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/gateway_services.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 
 using namespace ros2_medkit_gateway;
 
@@ -765,4 +771,160 @@ TEST_F(LockManagerTest, test_all_valid_scopes) {
   auto result = mgr.acquire(SovdEntityType::COMPONENT, "comp1", "client_a", all_scopes, 300);
   ASSERT_TRUE(result.has_value()) << result.error().message;
   EXPECT_EQ(result->scopes.size(), all_scopes.size());
+}
+
+// =========================================================================
+// Id-only plugin lock calls across cache refreshes
+// =========================================================================
+
+namespace {
+
+/// GatewayServices with an entity cache and a lock manager, and nothing else.
+class CacheAndLockServices final : public GatewayServices {
+ public:
+  CacheAndLockServices(const ThreadSafeEntityCache & cache, LockManager * locks) : cache_(cache), locks_(locks) {
+  }
+  const ThreadSafeEntityCache & entity_cache() const override {
+    return cache_;
+  }
+  PluginManager * plugin_manager() override {
+    return nullptr;
+  }
+  EntityDiscovery * discovery() override {
+    return nullptr;
+  }
+  ScriptManager * script_manager() override {
+    return nullptr;
+  }
+  FaultManager * fault_manager() override {
+    return nullptr;
+  }
+  LockManager * lock_manager() override {
+    return locks_;
+  }
+  ConfigurationManager * configuration_manager() override {
+    return nullptr;
+  }
+  DataAccessManager * data_access_manager() override {
+    return nullptr;
+  }
+  OperationManager * operation_manager() override {
+    return nullptr;
+  }
+  UpdateManager * update_manager() override {
+    return nullptr;
+  }
+  LogManager * log_manager() override {
+    return nullptr;
+  }
+  BulkDataStore * bulk_data_store() override {
+    return nullptr;
+  }
+  FaultTriggerEngine * fault_trigger_engine() override {
+    return nullptr;
+  }
+  FreezeFrameSource * freeze_frames() override {
+    return nullptr;
+  }
+  FaultEventSource * fault_events() override {
+    return nullptr;
+  }
+  TopicDataProvider * topic_data_provider() override {
+    return nullptr;
+  }
+  TriggerManager * trigger_manager() override {
+    return nullptr;
+  }
+  SubscriptionManager * subscription_manager() override {
+    return nullptr;
+  }
+  ResourceSamplerRegistry * sampler_registry() override {
+    return nullptr;
+  }
+  TransportRegistry * transport_registry() override {
+    return nullptr;
+  }
+  TypeSchemaProvider * type_schemas() override {
+    return nullptr;
+  }
+  std::shared_ptr<SSEClientTracker> sse_client_tracker() override {
+    return nullptr;
+  }
+  GatewayNode * ros_node() override {
+    return nullptr;
+  }
+
+ private:
+  const ThreadSafeEntityCache & cache_;
+  LockManager * locks_;
+};
+
+}  // namespace
+
+// Each refresh swaps "x" between {App, Area} and {App, Component}: two types
+// hold it in every snapshot, so an id-only acquire_lock is refused every time.
+// The holders of the id must come from one snapshot; read type by type, a
+// refresh between two reads can show App alone.
+TEST(PluginContextIdOnlyLock, RefusedOnAnIdTwoTypesHoldInEverySnapshot) {
+  ThreadSafeEntityCache cache;
+  App app;
+  app.id = "x";
+  app.name = "x";
+  Area area;
+  area.id = "x";
+  area.name = "x";
+  Component comp;
+  comp.id = "x";
+  comp.name = "x";
+  cache.update_all({area}, {}, {app}, {});
+
+  LockConfig cfg;
+  cfg.enabled = true;
+  cfg.default_max_expiration = 3600;
+  cfg.cleanup_interval = 30;
+  LockManager locks(cache, cfg);
+  CacheAndLockServices services(cache, &locks);
+  auto ctx = make_core_plugin_context(services);
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> refreshes{0};
+  std::thread refresher([&] {
+    bool to_component = true;
+    while (!stop.load()) {
+      if (to_component) {
+        cache.update_all({}, {comp}, {app}, {});
+      } else {
+        cache.update_all({area}, {}, {app}, {});
+      }
+      to_component = !to_component;
+      refreshes.fetch_add(1);
+    }
+  });
+
+  // Enough refreshes for the attempts to cross many generation changes.
+  constexpr uint64_t kRefreshes = 2000;
+  uint64_t attempts = 0;
+  uint64_t refused = 0;
+  uint64_t taken = 0;
+  std::string taken_as;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (refreshes.load() < kRefreshes && taken == 0 && std::chrono::steady_clock::now() < deadline) {
+    ++attempts;
+    auto result = ctx->acquire_lock("x", "client_a", {}, 60);
+    if (result) {
+      ++taken;
+      taken_as = to_string(result->entity_type);
+    } else if (result.error().code == "invalid-parameter") {
+      ++refused;
+    }
+  }
+  stop.store(true);
+  refresher.join();
+
+  EXPECT_EQ(taken, 0u) << "an id-only lock was taken as " << taken_as << " on an id two types hold in every snapshot ("
+                       << attempts << " attempts, " << refreshes.load() << " cache refreshes)";
+  EXPECT_EQ(refused, attempts) << "an id-only acquire_lock was answered other than invalid-parameter";
+  if (taken == 0u) {
+    EXPECT_GE(refreshes.load(), kRefreshes) << "the attempts crossed only " << refreshes.load() << " cache refreshes";
+  }
 }

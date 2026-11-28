@@ -288,6 +288,8 @@ providing access to gateway data and utilities:
      for the allowed pattern and the rationale.
 
 - ``get_entity(type, id)`` - look up the entity of a type (area, component, app, function) from the discovery cache
+- ``entity_types_of(id)`` - the types of the entities that hold an id, in the order component, app, area,
+  function, read from one cache generation: the way to find which typed call a bare id needs
 - ``list_entity_faults(type, entity_id)`` - query faults for an entity: the local ones, plus those of the peers the
   entity names among its ``contributors`` (none for an entity only this gateway holds)
 - ``validate_entity_for_route(req, res, entity_id)`` - validate that the entity of the route's type exists, auto-sending SOVD errors on failure
@@ -1081,6 +1083,9 @@ What version 8 changes for a plugin author:
   while exactly one entity holds it (see `PluginContext`_ above for what a refused id
   answers). The typed calls have defaults that answer through the id-only ones, so a test mock
   that overrides only the id-only forms keeps building.
+- ``PluginContext`` gains ``entity_types_of(id)``, the types of the entities that hold an id. The
+  gateway reads them from one cache generation, so a discovery refresh cannot show one holder of
+  an id that two entities hold. The default asks ``get_entity(type, id)`` once per type.
 - The gateway owns, locks and routes a plugin's entity by its type and id: a plugin entity that
   shares an id with a manifest or runtime entity of another type is a different entity, and the
   plugin's providers are asked only for its own. One plugin may not introspect two entities of

@@ -478,6 +478,28 @@ bool ThreadSafeEntityCache::has_entity(SovdEntityType type, const std::string & 
   }
 }
 
+std::vector<SovdEntityType> ThreadSafeEntityCache::entity_types_of(const std::string & id) const {
+  std::shared_lock lock(mutex_);
+  std::vector<SovdEntityType> types;
+  const uint32_t * slot = component_index_.find(id);
+  if (slot && components_.is_live(*slot)) {
+    types.push_back(SovdEntityType::COMPONENT);
+  }
+  slot = app_index_.find(id);
+  if (slot && apps_.is_live(*slot)) {
+    types.push_back(SovdEntityType::APP);
+  }
+  slot = area_index_.find(id);
+  if (slot && areas_.is_live(*slot)) {
+    types.push_back(SovdEntityType::AREA);
+  }
+  slot = function_index_.find(id);
+  if (slot && functions_.is_live(*slot)) {
+    types.push_back(SovdEntityType::FUNCTION);
+  }
+  return types;
+}
+
 // ============================================================================
 // Relationship queries
 // ============================================================================
