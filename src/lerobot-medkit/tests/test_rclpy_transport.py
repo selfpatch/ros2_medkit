@@ -21,6 +21,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import uuid
 
 import pytest
@@ -166,3 +167,52 @@ def test_signals_keep_their_python_behaviour(sig):
         assert process.returncode == 0 and 'interrupted' in out
     else:
         assert process.returncode == -signal.SIGTERM
+
+
+def test_arrays_images_and_numbers_arrive_as_sent(topic):
+    import numpy as np
+    from sensor_msgs.msg import Image
+    from std_msgs.msg import Float32, Float32MultiArray
+
+    ns = topic.rsplit('/', 1)[0]
+    got = {}
+    cond = threading.Condition()
+    context = rclpy.Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node(f'sub_{uuid.uuid4().hex[:6]}', context=context)
+    for key, kind in (('state', Float32MultiArray), ('image', Image), ('ms', Float32)):
+        def on(msg, key=key):
+            with cond:
+                got[key] = msg
+                cond.notify_all()
+        node.create_subscription(kind, f'{ns}/{key}', on, 10)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    thread = threading.Thread(target=executor.spin, daemon=True)
+    thread.start()
+    transport = RclpyTransport(node_name=name(), setup_topic=topic)
+    image = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)  # C, H, W
+    try:
+        def publish_until_received():
+            transport.publish_array(f'{ns}/state', np.array([1.5, -2.0]), labels=('a', 'b'))
+            transport.publish_image(f'{ns}/image', image)
+            transport.publish_number(f'{ns}/ms', 87.5)
+            with cond:
+                return cond.wait_for(lambda: len(got) == 3, timeout=0.5)
+
+        deadline = time.monotonic() + 15
+        while not publish_until_received():
+            assert time.monotonic() < deadline, f'received only {sorted(got)}'
+        assert list(got['state'].data) == [1.5, -2.0]
+        assert got['state'].layout.dim[0].label == 'a,b'
+        msg = got['image']
+        assert (msg.height, msg.width, msg.encoding, msg.step) == (3, 4, '32FC2', 4 * 2 * 4)
+        hwc = np.frombuffer(bytes(msg.data), dtype=np.float32).reshape(3, 4, 2)
+        assert (np.transpose(hwc, (2, 0, 1)) == image).all()
+        assert got['ms'].data == 87.5
+    finally:
+        transport.close()
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()
+        thread.join(timeout=5)

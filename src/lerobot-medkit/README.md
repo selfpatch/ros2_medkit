@@ -31,9 +31,10 @@ lerobot-medkit-rollout --medkit.config=medkit.yaml <lerobot-rollout arguments>
 ```
 
 It attaches the monitor right after `lerobot-rollout` has loaded the policy
-and connected the robot. The component is named from `--robot.id`; a robot
-without an id is refused unless `component_id` is set, since two arms of one
-type would otherwise share one component. Remote
+and connected the robot, with the policy's postprocessor for the action topic. The
+component is named from `--robot.id`; a robot without an id is refused unless
+`component_id` is set, since two arms of one type would otherwise share one
+component. Remote
 inference has no local policy and is not monitored (one warning).
 
 From your own code:
@@ -41,7 +42,7 @@ From your own code:
 ```python
 import lerobot_medkit
 
-monitor = lerobot_medkit.attach(policy, 'medkit.yaml', robot=robot)
+monitor = lerobot_medkit.attach(policy, 'medkit.yaml', robot=robot, postprocess=postprocessor)
 ...                       # run the policy as usual
 monitor.close()
 ```
@@ -128,7 +129,34 @@ broken input reaches: a mean inference above 1000 ms, 30 identical frames.
 - **Cost.** Every frame of every step is copied and compared with the last one.
   Measured on a Ryzen 7 5800H CPU, identical frames (the worst case), mean over
   300 steps: +0.7 ms per step with 2 cameras at 320x240, +2.0 ms at 640x480
-  (float32).
+  (float32). The topics add their own cost (see "Topics, for the recordings").
+
+## Topics, for the recordings
+
+With `topics.enabled` (the default), what the policy got and did goes on
+topics of the policy app, under `topics.namespace` (default
+`/lerobot/<component id, - as _>`), and the gateway plugin lists them on that
+app:
+
+| Topic | Type | What |
+|---|---|---|
+| `observation/state` | `std_msgs/Float32MultiArray` | the state as `select_action` got it, after LeRobot's preprocessing |
+| `observation/images/<name>` | `sensor_msgs/Image` `32FC3` | each camera, after preprocessing, every `topics.image_every` steps |
+| `action` | `std_msgs/Float32MultiArray` | what `select_action` returned, through the policy's postprocessor: robot units, before the robot plugin turns it into a command |
+| `inference_ms` | `std_msgs/Float32` | the time of each model inference |
+
+A fault manager that records these next to the robot's ROS 2 topics has both
+sides of a fault in one MCAP (the example does). The topics exist only while
+the policy runs: record them with a mode that subscribes to topics as they
+appear (`snapshots.rosbag.topics: all`), not a fixed list. A processed image is
+float32, about 0.9 MB per 320x240 frame: they are sent every
+`image_every` steps (10 by default), and only while something subscribes.
+
+Cost on LeRobot's control thread, measured with the rclpy backend, 2 cameras
+at 320x240 (mean per `select_action` of a stand-in policy, 300 calls, Ryzen 7
+5800H): 0.40 ms with `topics.enabled: false`, 0.54 ms with the defaults and no
+subscriber, 0.83 ms with the defaults and a recorder subscribed, 6.90 ms with
+`image_every: 1` and a recorder subscribed.
 
 ### Report what your own loop knows
 
@@ -177,6 +205,7 @@ lerobot_medkit:
     report_service: /fault_manager/report_fault
   slow_inference: {max_ms: 1000.0, measure: chunk, window: 3, clear_ratio: 0.8, severity: warn}
   frozen_camera: {identical_frames: 30, severity: error, sources: {}}
+  topics: {enabled: true, namespace: "", image_every: 10}
 ```
 
 A bad value (unknown key, wrong type, out of range) raises `ValueError` at
@@ -188,8 +217,9 @@ section of its own, and the rest of the file stays the same.
 ## Transport
 
 `Transport` (`transport.py`) has `describe(setup)`, `report_fault(code,
-severity, description, source)`, `pass_fault(code, source)`, `flush()` and
-`close()`. The monitor calls them from LeRobot's control loop, so a backend
+severity, description, source)`, `pass_fault(code, source)`,
+`publish_array`, `publish_image`, `publish_number`, `flush()` and `close()`. The
+monitor calls them from LeRobot's control loop, so a backend
 must not block.
 
 - `rclpy` (`RclpyTransport`): the setup as JSON on `setup_topic`

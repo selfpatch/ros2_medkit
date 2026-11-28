@@ -83,7 +83,9 @@ def install(config_path, rollout_module=None):
             logger.warning('lerobot_medkit: remote inference, no local policy to monitor')
             return ctx
         robot = ctx.hardware.robot_wrapper.inner
-        holder['monitor'] = monitor = attach(policy, config, robot=robot)
+        holder['monitor'] = monitor = attach(
+            policy, config, robot=robot, postprocess=getattr(ctx.policy, 'postprocessor', None)
+        )
         holder['context'] = ctx
         logger.info(
             'lerobot_medkit: monitoring %s on %s as %s',

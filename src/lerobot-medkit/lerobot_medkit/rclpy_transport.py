@@ -17,7 +17,10 @@
 The setup is described on `setup_topic` (`std_msgs/String`, JSON, reliable,
 transient local), so a gateway that starts later still gets it. Faults go to
 the fault manager's `ReportFault` service, with the entity they belong to as
-`source_id`.
+`source_id`. What the policy got and did goes on plain topics, for the fault
+manager's recordings: arrays as `std_msgs/Float32MultiArray` (one labelled
+dimension), images as `sensor_msgs/Image` `32FC<channels>` (height x width x
+channels), numbers as `std_msgs/Float32`. Each publisher is made on first use.
 
 Fault reports never block the caller. They go into a queue that a timer sends
 one at a time, oldest first, so a fault seen while the fault manager is
@@ -96,6 +99,7 @@ class RclpyTransport(Transport):
             raise ValueError('max_pending must be at least 1')
         self._String = String
         self._ReportFault = ReportFault
+        self._publishers = {}  # topic -> publisher, made on first use
         self._severity = {
             'info': Fault.SEVERITY_INFO,
             'warn': Fault.SEVERITY_WARN,
@@ -170,6 +174,45 @@ class RclpyTransport(Transport):
         described = dict(setup, node=self._node.get_fully_qualified_name())
         self._setup_pub.publish(self._String(data=json.dumps(described, sort_keys=True)))
 
+    def _publisher(self, topic, kind):
+        publisher = self._publishers.get(topic)
+        if publisher is None:
+            publisher = self._publishers[topic] = self._node.create_publisher(kind, topic, 10)
+        return publisher
+
+    def listened(self, topic):
+        from sensor_msgs.msg import Image
+
+        return self._publisher(topic, Image).get_subscription_count() > 0
+
+    def publish_array(self, topic, values, labels=()):
+        from std_msgs.msg import Float32MultiArray, MultiArrayDimension
+
+        flat = [float(v) for v in values]
+        msg = Float32MultiArray()
+        label = ','.join(labels) or 'value'
+        msg.layout.dim = [MultiArrayDimension(label=label, size=len(flat), stride=len(flat))]
+        msg.data = flat
+        self._publisher(topic, Float32MultiArray).publish(msg)
+
+    def publish_image(self, topic, image):
+        import numpy as np
+        from sensor_msgs.msg import Image
+
+        hwc = np.ascontiguousarray(np.transpose(np.asarray(image, dtype=np.float32), (1, 2, 0)))
+        msg = Image()
+        msg.header.stamp = self._node.get_clock().now().to_msg()
+        msg.height, msg.width, channels = (int(n) for n in hwc.shape)
+        msg.encoding = f'32FC{channels}'
+        msg.step = msg.width * channels * 4
+        msg.data = hwc.tobytes()
+        self._publisher(topic, Image).publish(msg)
+
+    def publish_number(self, topic, value):
+        from std_msgs.msg import Float32
+
+        self._publisher(topic, Float32).publish(Float32(data=float(value)))
+
     def report_fault(self, code, severity, description, source):
         request = self._ReportFault.Request.EVENT_FAILED
         self._queue(code, request, self._severity[severity], description, source)
@@ -201,6 +244,8 @@ class RclpyTransport(Transport):
             self._node.destroy_timer(self._timer)
             self._node.destroy_client(self._client)
             self._node.destroy_publisher(self._setup_pub)
+            for publisher in self._publishers.values():
+                self._node.destroy_publisher(publisher)
             return
         self._executor.shutdown(timeout_sec=1.0)
         self._node.destroy_node()

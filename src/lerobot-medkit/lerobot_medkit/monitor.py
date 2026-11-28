@@ -31,6 +31,13 @@ Loops that call `predict_action_chunk` without `select_action` (lerobot's
 chunk and RTC engines) do so from their own thread: their frames and
 inference time are checked there, and the monitor's state is behind a lock.
 
+With `topics.enabled`, what the policy got and did goes on topics of the
+policy app (entities.topic_names), for the fault manager's recordings: each
+observation as `select_action` got it, after LeRobot's preprocessing (images
+every `topics.image_every` steps), the action it returned, through
+`postprocess` (the policy's postprocessor: robot units, before the robot
+plugin turns it into a command), and the time of each model inference.
+
 Each fault is reported on the entity it is about:
 
 - `INFERENCE_SLOW`: the policy app, `<component>-policy`.
@@ -122,11 +129,28 @@ def device_synchronizer(policy):
     return None
 
 
+def _first(value):
+    """Return the first item of a batch, as a float32 numpy array."""
+    import numpy as np
+
+    if hasattr(value, 'detach'):
+        value = value.detach().float().cpu().numpy()
+    array = np.asarray(value, dtype=np.float32)
+    return array[0] if array.ndim in (2, 4) else array
+
+
 class PolicyMonitor:
     """Monitors `policy` (driving `robot`, if given) with `config`, through `transport`."""
 
     def __init__(
-        self, policy, config, transport, robot=None, clock=time.monotonic, synchronize='auto'
+        self,
+        policy,
+        config,
+        transport,
+        robot=None,
+        postprocess=None,
+        clock=time.monotonic,
+        synchronize='auto',
     ):
         from lerobot_medkit import __version__
 
@@ -134,10 +158,13 @@ class PolicyMonitor:
         self._config = config
         self._transport = transport
         self._robot = robot
+        self._postprocess = postprocess
         self._clock = clock
         # Waits for the policy's device before an end time is taken (None: CPU).
         self._synchronize = device_synchronizer(policy) if synchronize == 'auto' else synchronize
         self.setup = entities.describe(policy, config, robot, version=__version__)
+        features = getattr(getattr(policy, 'config', None), 'input_features', None) or {}
+        self._topics = entities.topic_names(config, self.component_id, features)
         self._slow = SlowInference(
             config.slow_inference.max_ms,
             config.slow_inference.window,
@@ -292,6 +319,8 @@ class PolicyMonitor:
                 if self._config.slow_inference.measure == 'step':
                     self._guard('slow_inference', self._check_slow, elapsed_ms)
                 self._note_chunk_in_step(self._local.chunk_in_step)
+                if self._config.topics.enabled:
+                    self._guard('topics', self._publish_step, batch, result)
                 self.step += 1
             self._flush_logs()
             return result
@@ -314,6 +343,13 @@ class PolicyMonitor:
                     self._guard('frozen_camera', self._check_frames, batch)
                 if self._config.slow_inference.measure == 'chunk':
                     self._guard('slow_inference', self._check_slow, elapsed_ms)
+                if self._config.topics.enabled:
+                    self._guard(
+                        'topics',
+                        self._transport.publish_number,
+                        self._topics['inference_ms'],
+                        elapsed_ms,
+                    )
             self._flush_logs()
             return result
 
@@ -377,6 +413,27 @@ class PolicyMonitor:
         self.episode += 1
         self.step = 0
         self._slow.reset_window()
+
+    def _publish_step(self, batch, action):
+        if isinstance(batch, dict):
+            images = self.step % self._config.topics.image_every == 0
+            for key, value in batch.items():
+                topic = self._topics.get(key)
+                if topic is None or not hasattr(value, 'shape'):
+                    continue
+                image = key.startswith(IMAGE_PREFIX)
+                if image and not (images and self._transport.listened(topic)):
+                    continue  # no copy of a large image nobody receives
+                array = _first(value)
+                if key.startswith(IMAGE_PREFIX):
+                    if images and array.ndim == 3:
+                        self._transport.publish_image(topic, array)
+                elif array.ndim == 1:
+                    self._transport.publish_array(topic, array)
+        if self._postprocess is not None:
+            action = self._postprocess(action)
+        values = _first(action.get('action') if isinstance(action, dict) else action)
+        self._transport.publish_array(self._topics['action'], values.reshape(-1))
 
     def _check_slow(self, elapsed_ms):
         change = self._slow.update(elapsed_ms)
@@ -463,7 +520,7 @@ def make_transport(config, component_id):
     )
 
 
-def attach(policy, config, robot=None, transport=None):
+def attach(policy, config, robot=None, transport=None, postprocess=None):
     """Monitor `policy`. `config`: a MedkitConfig, a dict, or a YAML path.
 
     `robot`: the LeRobot `Robot` the policy drives, if any; its `id` names the
@@ -471,6 +528,8 @@ def attach(policy, config, robot=None, transport=None):
     `camera_sources`, if it has them, name the entity of each camera.
     `transport`: a Transport to use instead of the one `config` names, for
     example `RclpyTransport(node=my_node)` to report through a node of your own.
+    `postprocess`: turns what `select_action` returns into robot units for the
+    action topic (the policy's postprocessor); without it the raw action goes.
     """
     from lerobot_medkit import config as config_module
 
@@ -480,4 +539,6 @@ def attach(policy, config, robot=None, transport=None):
         config = config_module.from_dict(config)
     if transport is None:
         transport = make_transport(config, entities.component_id(config, robot))
-    return PolicyMonitor(policy, config, transport, robot=robot).attach()
+    return PolicyMonitor(
+        policy, config, transport, robot=robot, postprocess=postprocess
+    ).attach()

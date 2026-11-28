@@ -30,6 +30,11 @@ import re
 VERSION = 1
 
 
+def _features(policy):
+    features = getattr(getattr(policy, 'config', None), 'input_features', None) or {}
+    return [key for key in features if str(key).startswith('observation.')]
+
+
 def _entity_id(text):
     return re.sub(r'[^A-Za-z0-9_-]+', '_', str(text)).strip('_')[:240]
 
@@ -62,6 +67,20 @@ def component_id(config, robot=None, robot_id=None):
     return f'{name}-lerobot'
 
 
+def topic_namespace(config, component):
+    """Where the policy app's topics go: `topics.namespace`, else /lerobot/<component>."""
+    return config.topics.namespace or '/lerobot/' + re.sub(r'[^A-Za-z0-9_]', '_', component)
+
+
+def topic_names(config, component, input_features):
+    """Topic of each observation key the policy gets, plus action and inference_ms."""
+    ns = topic_namespace(config, component)
+    topics = {key: ns + '/' + key.replace('.', '/') for key in input_features}
+    topics['action'] = f'{ns}/action'
+    topics['inference_ms'] = f'{ns}/inference_ms'
+    return topics
+
+
 def describe(policy, config, robot=None, version=''):
     """Describe the setup of `policy` (and `robot`) as the gateway plugin reads it."""
     component = component_id(config, robot)
@@ -84,6 +103,9 @@ def describe(policy, config, robot=None, version=''):
                 'id': f'{component}-policy',
                 'name': 'policy',
                 'description': f'{policy_type} policy' + (f' from {path}' if path else ''),
+                'topics': sorted(topic_names(config, component, _features(policy)).values())
+                if config.topics.enabled
+                else [],
             },
             {
                 'id': f'{component}-medkit',
