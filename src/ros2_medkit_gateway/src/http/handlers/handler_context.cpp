@@ -262,6 +262,10 @@ using http::detail::tl_forward_response;
 /// whose id merely starts with `<peer>__` under that id.
 std::string path_on_peer(const std::string & path, const EntityInfo & entity) {
   auto segment = locate_entity_segment(path);
+  if (segment && path.compare(segment->id_pos, segment->id_len, entity.id) != 0) {
+    // A nested route names the entity in its child segment; the parent stays as served.
+    segment = locate_nested_entity_segment(path, *segment);
+  }
   if (!segment || path.compare(segment->id_pos, segment->id_len, entity.id) != 0) {
     return path;
   }
