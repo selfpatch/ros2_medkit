@@ -507,6 +507,15 @@ classification pass over the full Component set:
   translated the same way (``served_entity_uri``), and so is the entity a
   relayed fault event is attributed to (below).
 
+  A request body can name the entity too. The ``resource`` of a trigger or a
+  cyclic subscription created on a forwarded entity
+  (``POST <entity>/triggers``, ``POST <entity>/cyclic-subscriptions``) is an
+  entity URI the peer requires to name the entity of its route: sent as the
+  client wrote it, with the ID served here, the peer refuses it
+  (``x-medkit-entity-mismatch``). It is sent naming the entity by the ID the
+  peer knows it by, as the path is (``path_on_peer``); the rest of the body
+  goes as the client sent it.
+
   The body comes from the peer, so the walk is bounded: a body nested deeper
   than ``kMaxPeerJsonDepth`` (64) levels, or holding more than
   ``kMaxPeerJsonValues`` (1,000,000) values, is judged on its text before it

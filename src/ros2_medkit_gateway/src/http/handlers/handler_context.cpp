@@ -277,6 +277,42 @@ std::string path_on_peer(const std::string & path, const EntityInfo & entity) {
   return path;
 }
 
+/// The body `req` goes to the peer `entity` is routed to with, when it is not
+/// the one the client sent. The `resource` of a trigger or a cyclic
+/// subscription it creates (`POST <entity>/triggers`,
+/// `POST <entity>/cyclic-subscriptions`) is an entity URI the peer requires to
+/// name the entity of its route, so it names the entity by the id that peer
+/// knows it by (path_on_peer). std::nullopt when the body goes as it came.
+std::optional<std::string> body_on_peer(const httplib::Request & req, const EntityInfo & entity) {
+  if (req.method != "POST") {
+    return std::nullopt;
+  }
+  const std::string route = without_route_trailing_slash(req.path);
+  const auto segment = locate_entity_segment(route);
+  if (!segment || !segment->has_subpath) {
+    return std::nullopt;
+  }
+  const std::string_view collection = std::string_view(route).substr(segment->id_pos + segment->id_len + 1);
+  if (collection != "triggers" && collection != "cyclic-subscriptions") {
+    return std::nullopt;
+  }
+  // Judged before it is parsed: serializing a deep body recurses once per level.
+  if (judge_peer_json(req.body) != PeerJsonShape::kAcceptable) {
+    return std::nullopt;
+  }
+  auto body = json::parse(req.body, nullptr, false);
+  if (!body.is_object() || !body.contains("resource") || !body["resource"].is_string()) {
+    return std::nullopt;
+  }
+  const std::string resource = body["resource"].get<std::string>();
+  std::string resource_on_peer = path_on_peer(resource, entity);
+  if (resource_on_peer == resource) {
+    return std::nullopt;
+  }
+  body["resource"] = std::move(resource_on_peer);
+  return body.dump();
+}
+
 /// The `type` an entity detail of the collection `type` names itself by.
 std::string route_type_name(SovdEntityType type) {
   switch (type) {
@@ -518,7 +554,13 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     }
     if (tl_forward_response != nullptr) {
       const std::string peer_path = path_on_peer(raw_req.path, entity_info);
-      aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
+      if (auto body = body_on_peer(raw_req, entity_info)) {
+        httplib::Request on_peer = raw_req;
+        on_peer.body = std::move(*body);
+        aggregation_mgr_->forward_request(entity_info.peer_name, on_peer, *tl_forward_response, peer_path);
+      } else {
+        aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
+      }
       rewrite_forwarded_discovery(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
                                   entity_info.peer_ids);
       translate_forwarded_location(*tl_forward_response, entity_info.peer_name, entity_info.peer_url,
