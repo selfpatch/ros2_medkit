@@ -1123,6 +1123,44 @@ TEST(PeerClientHappyPath, fetch_entities_rejects_nested_areas_exceeding_limit) {
   t.join();
 }
 
+TEST(PeerClientHappyPath, fetch_entities_fails_on_a_detail_that_describes_another_entity) {
+  // The id the detail names is the peer's text: a newline in it, and its
+  // length, must not reach the warning the failed fetch is logged with.
+  const std::string said = "admin\n[WARN] [forged]: " + std::string(1000, 'z');
+  httplib::Server svr;
+  svr.Get("/api/v1/components", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[{"id":"ecu_1","name":"ECU 1"}]})", "application/json");
+  });
+  svr.Get("/api/v1/components/ecu_1", [&said](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"id", said}, {"name", "ECU 1"}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/(areas|apps|functions))", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+
+  int port = svr.bind_to_any_port("127.0.0.1");
+  std::thread t([&]() {
+    svr.listen_after_bind();
+  });
+  // stop() only interrupts a server that is already listening.
+  svr.wait_until_ready();
+
+  PeerClient client("http://127.0.0.1:" + std::to_string(port), "test_peer", 5000);
+  auto result = client.fetch_entities();
+
+  ASSERT_FALSE(result.has_value());
+  const std::string & error = result.error();
+  const std::string anchor = "answered the detail of Component 'ecu_1' as 'admin\\x0a[WARN] [forged]: zzz";
+  ASSERT_NE(error.find(anchor), std::string::npos) << error;
+  EXPECT_EQ(error.find('\n'), std::string::npos) << error;
+  const std::string quoted = error.substr(error.find(" as '") + 5);
+  EXPECT_LE(quoted.size(), kMaxQuotedPeerTextBytes + std::string("...'").size()) << error;
+  EXPECT_EQ(quoted.substr(quoted.size() - 4), "...'") << error;
+
+  svr.stop();
+  t.join();
+}
+
 // Asset-identity survives a full peer round-trip: a Component with an identity
 // nameplate is serialized via Component::to_json (as a peer would emit it under
 // x-medkit.identity), parsed back by PeerClient::fetch_entities, then merged into a

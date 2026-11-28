@@ -20,13 +20,17 @@
 
 #include <arpa/inet.h>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
+#include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
@@ -814,6 +818,87 @@ TEST_F(SSEFaultHandlerTest, StreamResolvesRuntimeCollisionRenamedApp) {
   EXPECT_EQ(payload["x-medkit"]["entity_id"], "bridge_diagnostic_bridge");
 
   release_stream(res);
+}
+
+TEST_F(SSEFaultHandlerTest, RelayedPeerEventNamesTheEntityAsItIsServedHere) {
+  // A peer whose stream sends one fault event, attributed by that peer to its
+  // App `shared`, and then stays open until the test ends it.
+  std::mutex stream_mutex;
+  std::condition_variable stream_cv;
+  bool closing = false;
+  httplib::Server peer;
+  peer.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  peer.Get("/api/v1/faults/stream", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("text/event-stream", [&](size_t offset, httplib::DataSink & sink) {
+      if (offset == 0) {
+        const std::string frame =
+            "id: 7\nevent: fault_confirmed\ndata: "
+            R"({"event_type":"fault_confirmed","fault":{"fault_code":"RELAYED"},)"
+            R"("x-medkit":{"entity_type":"apps","entity_id":"shared"}})"
+            "\n\n";
+        sink.write(frame.data(), frame.size());
+      }
+      std::unique_lock<std::mutex> lock(stream_mutex);
+      stream_cv.wait(lock, [&closing] {
+        return closing;
+      });
+      return false;
+    });
+  });
+  const int peer_port = peer.bind_to_any_port("127.0.0.1");
+  std::thread peer_thread([&peer]() {
+    peer.listen_after_bind();
+  });
+  // stop() only interrupts a server that is already listening.
+  peer.wait_until_ready();
+
+  ros2_medkit_gateway::AggregationConfig agg_config;
+  agg_config.enabled = true;
+  agg_config.timeout_ms = 2000;
+  ros2_medkit_gateway::AggregationConfig::PeerConfig peer_config;
+  peer_config.url = "http://127.0.0.1:" + std::to_string(peer_port);
+  peer_config.name = "peer_a";
+  agg_config.peers.push_back(peer_config);
+  ros2_medkit_gateway::AggregationManager aggregation(agg_config);
+  aggregation.check_all_health();
+  ASSERT_EQ(aggregation.healthy_peer_endpoints().size(), 1u);
+  ctx_->set_aggregation_manager(&aggregation);
+
+  // The merge served the peer's `shared` as `peer_a__shared`: here `shared`
+  // names a local App, or nothing.
+  App renamed;
+  renamed.id = "peer_a__shared";
+  renamed.name = "peer_a__shared";
+  renamed.original_id = "shared";
+  renamed.source = "peer:peer_a";
+  renamed.contributors = {"peer:peer_a"};
+  auto index = std::make_shared<const ros2_medkit_gateway::PeerIdIndex>(
+      ros2_medkit_gateway::make_peer_id_index({}, {}, {renamed}, {}, {}));
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_all({}, {}, {renamed}, {}, {}, index);
+
+  // The client attaching opens the relay; its first frame is the peer's event.
+  auto req = make_stream_request("127.0.0.1");
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto payload = parse_sse_payload(read_stream_once(res, 1));
+
+  EXPECT_EQ(payload["fault"]["fault_code"], "RELAYED") << payload.dump();
+  EXPECT_EQ(payload["x-medkit"]["entity_type"], "apps") << payload.dump();
+  EXPECT_EQ(payload["x-medkit"]["entity_id"], "peer_a__shared") << payload.dump();
+  EXPECT_EQ(payload["x-medkit"]["peer"], "peer_a") << payload.dump();
+
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    closing = true;
+  }
+  stream_cv.notify_all();
+  release_stream(res);
+  ctx_->set_aggregation_manager(nullptr);
+  peer.stop();
+  peer_thread.join();
 }
 
 TEST_F(SSEFaultHandlerTest, StreamOmitsXMedkitWhenReportingSourcesEmpty) {

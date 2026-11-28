@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -299,6 +300,32 @@ TEST(EntityMerger, apps_prefix_on_collision) {
   // Remote app preserves its original component_id (the remote component
   // is merged or added separately, so the reference remains valid)
   EXPECT_EQ(result[1].component_id, "perception_comp");
+}
+
+TEST(EntityMerger, a_renamed_entitys_served_name_is_cut_at_a_character_boundary) {
+  const std::string prefix = "subsystem_b__";
+  const auto served_name = [](const std::string & name) {
+    EntityMerger merger("subsystem_b");
+    auto remote_app = make_app("camera_driver");
+    remote_app.name = name;
+    auto result = merger.merge_apps({make_app("camera_driver")}, {remote_app});
+    EXPECT_EQ(result.size(), 2u);
+    return result.size() == 2u ? result[1].name : std::string{};
+  };
+  // At the bound the name is served whole, one byte past it is cut to it.
+  const size_t fits = EntityMerger::kMaxServedNameBytes - prefix.size();
+  EXPECT_EQ(served_name(std::string(fits, 'n')), prefix + std::string(fits, 'n'));
+  EXPECT_EQ(served_name(std::string(fits + 1, 'n')), prefix + std::string(fits, 'n'));
+  // A cut that would split a two-byte character backs off to its start: with
+  // the 13-byte prefix, byte 512 is the second byte of a U+00E9.
+  std::string accented;
+  for (int i = 0; i < 300; ++i) {
+    accented += "\xc3\xa9";
+  }
+  const std::string cut = served_name(accented);
+  EXPECT_EQ(cut.size(), EntityMerger::kMaxServedNameBytes - 1);
+  EXPECT_EQ(cut, prefix + accented.substr(0, EntityMerger::kMaxServedNameBytes - 1 - prefix.size()));
+  EXPECT_NO_THROW(static_cast<void>(nlohmann::json(cut).dump()));
 }
 
 // @verifies REQ_INTEROP_003

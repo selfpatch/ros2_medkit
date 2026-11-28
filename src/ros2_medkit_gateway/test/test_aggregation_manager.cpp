@@ -636,6 +636,181 @@ TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collect
   EXPECT_FALSE(is_discovery_route("/"));
 }
 
+namespace {
+
+/// An App `peer` contributes, served here as `id`; renamed from `original_id` when that is set.
+App peer_app(const std::string & id, const std::string & original_id, const std::string & peer,
+             const std::string & name = "") {
+  App app;
+  app.id = id;
+  app.name = name.empty() ? id : name;
+  app.original_id = original_id;
+  app.source = "peer:" + peer;
+  app.contributors = {"peer:" + peer};
+  return app;
+}
+
+/// The index a refresh publishes with `apps` and the merge's `drops`.
+std::shared_ptr<const PeerIdIndex> index_of(const std::vector<App> & apps,
+                                            const std::unordered_map<std::string, PeerDrops> & drops = {}) {
+  return std::make_shared<const PeerIdIndex>(make_peer_id_index({}, {}, apps, {}, drops));
+}
+
+std::optional<std::string> some(const std::string & text) {
+  return text;
+}
+
+constexpr const char * kPeerUrl = "http://127.0.0.1:9000";
+
+}  // namespace
+
+TEST(PeerIds, rewrite_to_served_ids_removes_references_the_peer_never_declared) {
+  const auto index = index_of({peer_app("sensor", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")});
+  auto body = nlohmann::json::parse(R"({
+    "id": "sensor", "name": "sensor", "type": "app",
+    "_links": {"self": "/api/v1/apps/sensor", "admin": "/api/v1/apps/admin", "shared": "/api/v1/apps/shared/data"},
+    "x-medkit": {"component_id": "ecu", "hosts": ["sensor", "admin"]}
+  })");
+  ASSERT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerUrl, index), ServedIdRewrite::kRewritten);
+  // Through this gateway `admin` and `ecu` name local entities: the peer declared neither.
+  EXPECT_EQ(body["_links"]["self"], "/api/v1/apps/sensor");
+  EXPECT_FALSE(body["_links"].contains("admin")) << body.dump();
+  EXPECT_EQ(body["_links"]["shared"], "/api/v1/apps/peer_a__shared/data");
+  EXPECT_FALSE(body["x-medkit"].contains("component_id")) << body.dump();
+  EXPECT_EQ(body["x-medkit"]["hosts"], nlohmann::json::array({"sensor"}));
+
+  // Before any index is published, every ID is taken as it is.
+  auto unindexed =
+      nlohmann::json::parse(R"({"id": "sensor", "type": "app", "_links": {"admin": "/api/v1/apps/admin"}})");
+  EXPECT_EQ(rewrite_to_served_ids(unindexed, "peer_a", kPeerUrl, nullptr), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(unindexed["_links"]["admin"], "/api/v1/apps/admin");
+}
+
+TEST(PeerIds, served_entity_uri_names_the_entity_of_a_location_as_it_is_served_here) {
+  PeerDrops drops;
+  drops.apps = {"dropped"};
+  const auto index = index_of({peer_app("camera_driver", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")},
+                              {{"peer_a", drops}});
+  const auto served = [&index](const std::string & uri) {
+    return served_entity_uri(index, "peer_a", kPeerUrl, uri);
+  };
+  EXPECT_EQ(served("/api/v1/apps/shared/operations/op/executions/e1"),
+            some("/api/v1/apps/peer_a__shared/operations/op/executions/e1"));
+  EXPECT_EQ(served("/api/v1/apps/shared/locks?owner=/apps/x"), some("/api/v1/apps/peer_a__shared/locks?owner=/apps/x"));
+  EXPECT_EQ(served("/api/v1/apps/camera_driver/locks/l1"), some("/api/v1/apps/camera_driver/locks/l1"));
+  // A dropped entity, or one the peer never declared, has no address here.
+  EXPECT_FALSE(served("/api/v1/apps/dropped/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/admin/locks/l1").has_value());
+  // The ID is read percent-decoded and written back decoded.
+  EXPECT_EQ(served("/api/v1/apps/camera%5Fdriver/locks/l1"), some("/api/v1/apps/camera_driver/locks/l1"));
+  EXPECT_EQ(served("/api/v1/apps/%73hared/locks/l1"), some("/api/v1/apps/peer_a__shared/locks/l1"));
+  // An escape that decodes to no valid entity ID, and a malformed one, name nothing.
+  EXPECT_FALSE(served("/api/v1/apps/camera%2Fdriver/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/camera%5/locks/l1").has_value());
+  EXPECT_FALSE(served("/api/v1/apps/camera%zzdriver/locks/l1").has_value());
+  // A URI that names no entity is passed on as sent.
+  EXPECT_EQ(served("/api/v1/updates/u1/status"), some("/api/v1/updates/u1/status"));
+  EXPECT_EQ(served_entity_uri(index, "", kPeerUrl, "/api/v1/apps/admin"), some("/api/v1/apps/admin"));
+}
+
+TEST(PeerIds, an_absolute_entity_uri_is_the_peers_only_on_its_origin_and_is_served_as_a_path) {
+  const auto index =
+      index_of({peer_app("camera_driver", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")});
+  const auto served = [&index](const std::string & peer_url, const std::string & uri) {
+    return served_entity_uri(index, "peer_a", peer_url, uri);
+  };
+  EXPECT_EQ(served(kPeerUrl, "http://127.0.0.1:9000/api/v1/apps/shared/x?q=1"),
+            some("/api/v1/apps/peer_a__shared/x?q=1"));
+  EXPECT_EQ(served(kPeerUrl, "http://127.0.0.1:9000/api/v1/apps/camera_driver/x"),
+            some("/api/v1/apps/camera_driver/x"));
+  EXPECT_EQ(served(kPeerUrl, "HTTP://127.0.0.1:09000/api/v1/apps/shared"), some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("http://peer.local", "http://PEER.local:80/api/v1/apps/shared"),
+            some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("https://peer.local:443/", "https://peer.local/api/v1/apps/shared"),
+            some("/api/v1/apps/peer_a__shared"));
+  EXPECT_EQ(served("http://[::1]:9000", "http://[::1]:9000/api/v1/apps/shared"), some("/api/v1/apps/peer_a__shared"));
+  // On another port, scheme or host, behind a user, or past the API root of the
+  // path, an absolute URI is a link elsewhere and is left as sent, even when
+  // its path names an ID the peer never declared.
+  for (const std::string other :
+       {"http://127.0.0.1:9001/api/v1/apps/admin", "https://127.0.0.1:9000/api/v1/apps/admin",
+        "https://vendor.example/api/v1/components/ecu/manual", "http://user@127.0.0.1:9000/api/v1/apps/admin",
+        "http://127.0.0.1:9000/docs/api/v1/apps/admin", "ftp://127.0.0.1:9000/api/v1/apps/admin"}) {
+    EXPECT_EQ(served(kPeerUrl, other), some(other)) << other;
+  }
+  // With no base URL for the peer, no absolute URI is its own.
+  EXPECT_EQ(served("", "http://127.0.0.1:9000/api/v1/apps/admin"), some("http://127.0.0.1:9000/api/v1/apps/admin"));
+
+  // The walk over a discovery response reads every string the same way.
+  auto body = nlohmann::json::parse(R"({
+    "id": "camera_driver", "type": "app",
+    "description": "https://vendor.example/api/v1/apps/admin/manual",
+    "_links": {"self": "http://127.0.0.1:9000/api/v1/apps/camera_driver", "shared": "http://127.0.0.1:9000/api/v1/apps/shared"}
+  })");
+  ASSERT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerUrl, index), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(body["description"], "https://vendor.example/api/v1/apps/admin/manual");
+  EXPECT_EQ(body["_links"]["self"], "/api/v1/apps/camera_driver");
+  EXPECT_EQ(body["_links"]["shared"], "/api/v1/apps/peer_a__shared");
+}
+
+TEST(PeerIds, a_rewrite_that_would_grow_past_the_bound_is_not_made) {
+  // A renamed App whose served name, and in the second index ID, is 1 MB:
+  // every object that names it grows by about that much.
+  constexpr size_t kLong = 1024 * 1024;
+  constexpr size_t kFits = kMaxServedIdRewriteGrowth / kLong - 1;
+  constexpr size_t kPast = kMaxServedIdRewriteGrowth / kLong + 1;
+  const auto by_name = index_of({peer_app("peer_a__shared", "shared", "peer_a", std::string(kLong, 'n'))});
+  const auto naming = [](size_t objects) {
+    nlohmann::json items = nlohmann::json::array();
+    for (size_t i = 0; i < objects; ++i) {
+      items.push_back({{"id", "shared"}, {"type", "app"}, {"name", "x"}});
+    }
+    return nlohmann::json{{"items", items}};
+  };
+  auto fits = naming(kFits);
+  EXPECT_EQ(rewrite_to_served_ids(fits, "peer_a", kPeerUrl, by_name), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(fits["items"][kFits - 1]["name"].get_ref<const std::string &>().size(), kLong);
+  auto past = naming(kPast);
+  EXPECT_EQ(rewrite_to_served_ids(past, "peer_a", kPeerUrl, by_name), ServedIdRewrite::kTooLarge);
+
+  // A resource answer is charged the same way, per field it rewrites.
+  const auto by_id = index_of({peer_app("peer_a__" + std::string(kLong, 'i'), "shared", "peer_a")});
+  const auto entity_ids = [](size_t items) {
+    nlohmann::json list = nlohmann::json::array();
+    for (size_t i = 0; i < items; ++i) {
+      list.push_back({{"id", "t" + std::to_string(i)}, {"x-medkit", {{"entity_id", "shared"}}}});
+    }
+    return nlohmann::json{{"items", list}};
+  };
+  auto answer_fits = entity_ids(kFits);
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_fits, "/api/v1/apps/shared/data", "peer_a", kPeerUrl, by_id),
+            ServedIdRewrite::kRewritten);
+  auto answer_past = entity_ids(kPast);
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_past, "/api/v1/apps/shared/data", "peer_a", kPeerUrl, by_id),
+            ServedIdRewrite::kTooLarge);
+}
+
+TEST(PeerIds, served_member_qualified_id_names_the_member_half_as_it_is_served_here) {
+  PeerDrops drops;
+  drops.apps = {"dropped"};
+  const auto index = index_of({peer_app("calibration", "", "peer_a"), peer_app("peer_a__shared", "shared", "peer_a")},
+                              {{"peer_a", drops}});
+  const auto qualified = [&index](const std::string & id) {
+    return served_member_qualified_id(index, "peer_a", id);
+  };
+  EXPECT_EQ(qualified("shared:gain"), some("peer_a__shared:gain"));
+  EXPECT_EQ(qualified("calibration:gain"), some("calibration:gain"));
+  // Split at the first colon: the rest is the item's own name.
+  EXPECT_EQ(qualified("shared:qos:depth"), some("peer_a__shared:qos:depth"));
+  // A member the merge dropped, or one the peer never declared, addresses nothing here.
+  EXPECT_FALSE(qualified("dropped:gain").has_value());
+  EXPECT_FALSE(qualified("admin:gain").has_value());
+  // No member half: a bare name, and a colon after text that is no entity ID.
+  EXPECT_EQ(qualified("gain"), some("gain"));
+  EXPECT_EQ(qualified("ns.a:b"), some("ns.a:b"));
+  EXPECT_EQ(served_member_qualified_id(index, "", "shared:gain"), some("shared:gain"));
+}
+
 TEST(AggregationManager, peer_targets_skip_contributors_that_name_no_peer) {
   Area area;
   area.id = "with_peers";
