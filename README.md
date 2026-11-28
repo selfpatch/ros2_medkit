@@ -55,7 +55,7 @@ to see its faults, replay the rosbag around each one and find the cause, without
 ```bash
 git clone https://github.com/selfpatch/selfpatch_demos.git
 cd selfpatch_demos/demos/sensor_diagnostics
-./run-demo.sh     # web UI on http://localhost:3000
+./run-demo.sh     # start the demo robot
 ./inject-nan.sh   # break a sensor, then watch the fault appear
 ```
 
@@ -88,25 +88,13 @@ curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVI
 </details>
 
 <details>
-<summary>Watch faults live, or run a local dashboard</summary>
+<summary>Watch faults live</summary>
 
 <br>
 
 ```bash
-# Faults as they happen
 curl -N localhost:8080/api/v1/faults/stream
-
-# A local dashboard: open http://localhost:3000, click Connect, enter http://localhost:8080
-docker run -p 3000:80 ghcr.io/selfpatch/ros2_medkit_web_ui:latest
 ```
-
-The browser calls the gateway from a different origin, so the gateway must allow that origin via
-CORS. The Docker image and `bringup.launch.py` allow `http://localhost:3000` and
-`http://localhost:5173`. The origin must match exactly: `http://127.0.0.1:3000` is not
-`http://localhost:3000`. To allow other origins, pass the full list, for example
-`cors_allowed_origins:=http://localhost:3000,http://127.0.0.1:3000` (it replaces the defaults).
-
-See the [web UI tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/web-ui.html).
 
 </details>
 
@@ -190,7 +178,6 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 ## Ecosystem
 
 - [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit) - your robots' faults, recordings and root cause in the browser
-- [ros2_medkit_web_ui](https://github.com/selfpatch/ros2_medkit_web_ui) - see your robot and its faults in the browser
 - [ros2_medkit_mcp](https://github.com/selfpatch/ros2_medkit_mcp) - let an AI assistant look into your robot
 - [ros2_medkit_clients](https://github.com/selfpatch/ros2_medkit_clients) - Python and TypeScript clients
 - [selfpatch_demos](https://github.com/selfpatch/selfpatch_demos) - ready-made demo robots, from a mobile robot to an arm
