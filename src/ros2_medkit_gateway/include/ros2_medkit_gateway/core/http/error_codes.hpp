@@ -102,6 +102,11 @@ constexpr const char * ERR_X_MEDKIT_ROS2_ACTION_UNAVAILABLE = "x-medkit-ros2-act
 /// Gateway is shutting down; request cannot be served
 constexpr const char * ERR_X_MEDKIT_GATEWAY_SHUTDOWN = "x-medkit-gateway-shutdown";
 
+/// A peer answered a forwarded request and the answer is refused (502): it
+/// describes another entity, or cannot be named by the IDs served here. A
+/// retry gets the same answer, unlike x-medkit-peer-unavailable.
+constexpr const char * ERR_X_MEDKIT_PEER_INVALID_RESPONSE = "x-medkit-peer-invalid-response";
+
 /// Subscription creation in Ros2SubscriptionExecutor failed (rcl-level error)
 constexpr const char * ERR_X_MEDKIT_SUBSCRIBE_FAILED = "x-medkit-subscribe-failed";
 
