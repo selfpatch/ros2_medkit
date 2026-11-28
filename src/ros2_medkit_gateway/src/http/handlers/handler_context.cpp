@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <unordered_set>
+#include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
@@ -249,8 +250,24 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
   auto client_id_opt = req.header("X-Client-Id");
   std::string client_id = client_id_opt.value_or(std::string{});
 
-  // Phase 3: Check lock access.
-  auto result = lock_mgr->check_access(entity.sovd_type(), entity.id, client_id, collection);
+  // Phase 3: Check lock access. Bulk data and log configuration are stored by
+  // id alone, so the entities that share an id share them: a lock on any of
+  // those entities guards them.
+  std::vector<SovdEntityType> types{entity.sovd_type()};
+  if (collection == "bulk-data" || collection == "logs") {
+    for (auto type : services_.entity_cache().entity_types_of(entity.id)) {
+      if (type != entity.sovd_type()) {
+        types.push_back(type);
+      }
+    }
+  }
+  LockAccessResult result;
+  for (auto type : types) {
+    result = lock_mgr->check_access(type, entity.id, client_id, collection);
+    if (!result.allowed) {
+      break;
+    }
+  }
   if (result.allowed) {
     return {};
   }
