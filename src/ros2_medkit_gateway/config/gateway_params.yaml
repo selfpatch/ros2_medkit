@@ -665,18 +665,30 @@ ros2_medkit_gateway:
       # Default: 30000
       request_deadline_ms: 30000
 
-      # The longest this gateway spends reading one peer's entities in one
-      # refresh, all requests together. The refresh publishes this gateway's
-      # own entities only after it has read its peers, so an overloaded ECU
-      # that answers every request slowly would otherwise delay them for as
-      # long as it takes. At the limit the peer is not read further this
-      # round: its last complete entity list stays, a warning names the peer
-      # and the limit, and the local entities are published on time. A healthy
-      # peer is read in well under a second. Raise it when a very large peer
-      # needs longer to be read whole.
+      # The fixed part of the longest this gateway spends reading one peer's
+      # entities in one refresh, all requests together; the limit is this plus
+      # fetch_deadline_per_entity_ms for each entity the peer lists. The
+      # refresh publishes this gateway's own entities only after it has read
+      # its peers, so an overloaded ECU that answers every request slowly would
+      # otherwise delay them for as long as it takes. At the limit the peer is
+      # not read further this round: its last complete entity list stays, a
+      # warning names the peer and the limit, and the local entities are
+      # published on time. Reading a peer takes one request per entity detail
+      # and nested list; measured on an unthrottled x86 host, a peer at the
+      # caps (1000 entities of each type) took 5-6.5 s, and 13 s with the peer
+      # at 0.35 CPU. Raise either key when a very large or slow peer needs
+      # longer to be read whole.
       # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
       # Default: 10000
       fetch_deadline_ms: 10000
+
+      # The part of the fetch limit that grows with the peer: this much more
+      # for each entity (Area, Component, App, Function, nested ones included)
+      # the peer's lists name, counted as the lists are read. At the caps the
+      # default adds 20 s. 0 leaves the fixed fetch_deadline_ms.
+      # Milliseconds. Range 0-1000, clamped to the nearest end with a warning.
+      # Default: 5
+      fetch_deadline_per_entity_ms: 5
 
       # Announce this gateway's presence via mDNS
       # Default: false (opt-in to avoid surprising network behavior)

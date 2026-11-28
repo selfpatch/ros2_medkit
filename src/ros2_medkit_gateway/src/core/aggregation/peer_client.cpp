@@ -773,9 +773,10 @@ struct PeerReply {
   bool too_large{false};                  ///< The read stopped at the limit; `result` is then empty
   bool past_deadline{false};              ///< The request ran into its deadline and was stopped; `result` is empty
   std::chrono::milliseconds deadline{0};  ///< The deadline the request was armed with
-  /// The deadline of the fetch this request belongs to, when what was left of
-  /// it, not the request's own deadline, bounded the request. Zero otherwise.
-  std::chrono::milliseconds fetch_deadline{0};
+  /// The deadline of the fetch this request belongs to, described, when what
+  /// was left of it, not the request's own deadline, bounded the request.
+  /// Empty otherwise.
+  std::string fetch_deadline;
   /// Why no request was made: the host name did not resolve. Empty otherwise.
   std::string unresolved;
 };
@@ -785,15 +786,41 @@ std::string describe_deadline(std::chrono::milliseconds deadline) {
   return "aggregation.request_deadline_ms (" + std::to_string(deadline.count()) + "ms for this request)";
 }
 
-/// The key a fetch deadline is configured by and its value, for a message.
-std::string describe_fetch_deadline(std::chrono::milliseconds deadline) {
-  return "aggregation.fetch_deadline_ms (" + std::to_string(deadline.count()) + "ms for the whole fetch)";
-}
+/// When the entity fetch a request belongs to must be over: a fixed part from
+/// its start, and a part per entity the peer's lists name, which grows as the
+/// lists are read (PeerTimeouts::fetch_deadline_ms and
+/// fetch_deadline_per_entity_ms).
+class FetchDeadline {
+ public:
+  FetchDeadline(std::chrono::milliseconds fixed, std::chrono::milliseconds per_entity)
+    : started_(std::chrono::steady_clock::now()), fixed_(fixed), per_entity_(per_entity) {
+  }
 
-/// When the entity fetch a request belongs to must be over, and its deadline.
-struct FetchDeadline {
-  std::chrono::steady_clock::time_point ends;
-  std::chrono::milliseconds deadline;
+  /// The lists read so far name `entities` more.
+  void count(size_t entities) {
+    entities_ += entities;
+  }
+
+  std::chrono::milliseconds deadline() const {
+    return fixed_ + per_entity_ * static_cast<int64_t>(entities_);
+  }
+
+  std::chrono::steady_clock::time_point ends() const {
+    return started_ + deadline();
+  }
+
+  /// The deadline and the keys it is made of, for a message.
+  std::string describe() const {
+    return std::to_string(deadline().count()) + "ms (aggregation.fetch_deadline_ms " + std::to_string(fixed_.count()) +
+           " plus aggregation.fetch_deadline_per_entity_ms " + std::to_string(per_entity_.count()) + " for each of " +
+           std::to_string(entities_) + " entities)";
+  }
+
+ private:
+  std::chrono::steady_clock::time_point started_;
+  std::chrono::milliseconds fixed_;
+  std::chrono::milliseconds per_entity_;
+  size_t entities_{0};
 };
 
 /// What a call against the peer is admitted by: the owner's admission mutex
@@ -850,11 +877,11 @@ PeerReply send_capped(const PeerLink & link, httplib::Request & req, const Admis
   PeerReply reply;
   reply.deadline = admission.deadline;
   if (admission.fetch != nullptr) {
-    const auto left =
-        std::chrono::duration_cast<std::chrono::milliseconds>(admission.fetch->ends - std::chrono::steady_clock::now());
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(admission.fetch->ends() -
+                                                                            std::chrono::steady_clock::now());
     if (left < reply.deadline) {
       reply.deadline = left;
-      reply.fetch_deadline = admission.fetch->deadline;
+      reply.fetch_deadline = admission.fetch->describe();
     }
     if (left <= std::chrono::milliseconds(0)) {
       reply.past_deadline = true;
@@ -973,9 +1000,9 @@ SubResponse read_sub_response(const PeerReply & reply, const std::string & peer_
     return out;
   }
   if (reply.past_deadline) {
-    out.error = reply.fetch_deadline.count() > 0
-                    ? "Peer '" + peer_name + "' was not read in full within " +
-                          describe_fetch_deadline(reply.fetch_deadline) + ": " + path + " was not answered in time"
+    out.error = !reply.fetch_deadline.empty()
+                    ? "Peer '" + peer_name + "' was not read in full within its fetch deadline, " +
+                          reply.fetch_deadline + ": " + path + " was not answered in time"
                     : "Peer '" + peer_name + "' did not finish answering " + path + " within " +
                           describe_deadline(reply.deadline);
     return out;
@@ -1323,9 +1350,10 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
   }
   // Every request below runs inside what is left of this: a peer answering
   // each request just inside its own deadline holds the refresh, the local
-  // entities included, no longer than the fetch deadline.
-  const auto fetch_deadline = std::chrono::milliseconds(timeouts_.fetch_deadline_ms);
-  const FetchDeadline fetch{std::chrono::steady_clock::now() + fetch_deadline, fetch_deadline};
+  // entities included, no longer than the fetch deadline. It grows by the
+  // budget per entity as each list below names entities.
+  FetchDeadline fetch(std::chrono::milliseconds(timeouts_.fetch_deadline_ms),
+                      std::chrono::milliseconds(timeouts_.fetch_deadline_per_entity_ms));
   // A dedicated client for this call, as for every call against the peer.
   // ScopedClient registers with the active-client registry so shutdown() can
   // stop() the in-flight call.
@@ -1374,6 +1402,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
                                          " areas (max " + std::to_string(MAX_ENTITIES_PER_COLLECTION) + ")");
     }
     entities.areas = std::move(*areas);
+    fetch.count(entities.areas.size());
     for (auto & area : entities.areas) {
       area.declared_source = area.source;
       area.source = peer_source;
@@ -1435,6 +1464,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
           subarea.source = peer_source;
           next_level.push_back(subarea.id);
           all_subareas.push_back(std::move(subarea));
+          fetch.count(1);
         }
       }
       area_level = std::move(next_level);
@@ -1457,6 +1487,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
                                          " components (max " + std::to_string(MAX_ENTITIES_PER_COLLECTION) + ")");
     }
     auto comp_list = std::move(*components);
+    fetch.count(comp_list.size());
     // The detail response carries the relationships (parent, dependencies,
     // identity) the list omits, so a Component built from the list alone is a
     // Component asserted to have none.
@@ -1526,6 +1557,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
           }
           auto subcomp = parse_component(item);
           budget.charge(subcomp);
+          fetch.count(1);
           // Fetch detail for each subcomponent to get full relationships
           const std::string sub_id = subcomp.id;
           const std::string detail_route = "/components/" + sub_id;
@@ -1572,6 +1604,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
                                          " apps (max " + std::to_string(MAX_ENTITIES_PER_COLLECTION) + ")");
     }
     entities.apps = std::move(*apps);
+    fetch.count(entities.apps.size());
     for (auto & app : entities.apps) {
       app.declared_source = app.source;
       app.source = peer_source;
@@ -1642,6 +1675,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
                                          " functions (max " + std::to_string(MAX_ENTITIES_PER_COLLECTION) + ")");
     }
     auto func_list = std::move(*functions);
+    fetch.count(func_list.size());
     // A Function's hosts live only in its detail response: the list carries
     // none. A Function built from the list alone is a Function asserted to
     // group nothing, which is a statement the peer never made.

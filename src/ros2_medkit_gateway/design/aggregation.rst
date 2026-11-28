@@ -1457,15 +1457,23 @@ the operations and data of each App and the detail of each Function. The
 refresh waits for it before it publishes this gateway's own entities. An
 overloaded ECU that answers every request slowly, each one inside its own
 deadline, would delay those entities for the whole read. The fetch therefore has
-a deadline of its own, ``aggregation.fetch_deadline_ms`` (10 s): each request of
-the fetch is armed with the shorter of its own deadline and what is left of the
-fetch, and none is made once nothing is left. The fetch then fails like any
-incomplete one, with a warning naming the peer and the key: the peer is not read
-further this round, its last complete declaration stays, and the local entities
-are published on time. A healthy peer is read in well under a second; a very
-large one that needs longer is read whole once the key is raised. The deadline
-is wall-clock time, so parsing the answers between requests counts against it
-too.
+a deadline of its own (``FetchDeadline``): ``aggregation.fetch_deadline_ms``
+(10 s) from its start, plus ``aggregation.fetch_deadline_per_entity_ms`` (5 ms)
+for each entity the peer's lists name, added as each list and nested list is
+read, because a peer with more entities takes more requests. At the caps (1000
+entities of each type) that is 10 s + 20 s. Each request of the fetch is armed
+with the shorter of its own deadline and what is left of the fetch, and no
+request is made once nothing is left. The fetch then fails like any
+incomplete one, with a warning naming the peer, the deadline and both keys: the
+peer is not read further this round, its last complete declaration stays, and
+the local entities are published on time. Each request opens a new connection.
+Measured on an x86 host, a peer at the caps (6004 requests) was read in 5-6.5 s
+unthrottled, about 1 ms per request, and in 13 s, about 2 ms per request, with
+the peer limited to 0.35 CPU. A peer that needs longer is read whole once either key is raised. The deadline is
+wall-clock time, so parsing the answers between requests counts against it too.
+It bounds the requests, not the parse of the last answer: a fetch whose last
+answer arrives just before the deadline is parsed and kept although that ends
+after it.
 
 Per-Peer Entity Limits
 ~~~~~~~~~~~~~~~~~~~~~~
