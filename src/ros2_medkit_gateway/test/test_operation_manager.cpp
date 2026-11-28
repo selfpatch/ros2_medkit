@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
+#include <string>
 
 #include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/discovery/discovery_manager.hpp"
@@ -304,6 +305,27 @@ TEST_F(TestOperationManager, test_cleanup_old_goals_evicts_stuck_non_terminal) {
   auto remaining = operation_manager_->list_tracked_goals();
   ASSERT_EQ(remaining.size(), 1u);
   EXPECT_EQ(remaining[0].goal_id, fresh.goal_id);
+}
+
+TEST_F(TestOperationManager, test_forwarded_goal_records_drop_the_oldest_past_the_cap) {
+  const size_t cap = OperationManager::kMaxForwardedGoals;
+  for (size_t index = 0; index <= cap; ++index) {
+    ForwardedGoalInfo record;
+    record.goal_id = "goal_" + std::to_string(index);
+    record.entity_type = SovdEntityType::FUNCTION;
+    record.entity_id = "vehicle_health";
+    record.member_id = "peer_long_calibration";
+    record.operation_name = "long_calibration";
+    operation_manager_->record_forwarded_goal(record);
+  }
+
+  EXPECT_FALSE(operation_manager_->get_forwarded_goal("goal_0").has_value());
+  EXPECT_TRUE(operation_manager_->get_forwarded_goal("goal_1").has_value());
+  EXPECT_TRUE(operation_manager_->get_forwarded_goal("goal_" + std::to_string(cap)).has_value());
+  const auto records = operation_manager_->list_forwarded_goals();
+  ASSERT_EQ(records.size(), cap);
+  EXPECT_EQ(records.front().goal_id, "goal_1");
+  EXPECT_EQ(records.back().goal_id, "goal_" + std::to_string(cap));
 }
 
 TEST_F(TestOperationManager, test_update_goal_status_nonexistent) {
