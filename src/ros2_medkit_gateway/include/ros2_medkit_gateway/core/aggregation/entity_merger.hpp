@@ -87,6 +87,11 @@ class EntityMerger {
   /// says the peer declares. The merge pass over a whole peer uses this one.
   EntityMerger(const std::string & peer_name, LocalIds local_ids, LocalIds peer_ids = {});
 
+  /// IDs of a peer configured before this one but merged after it. Its entities
+  /// keep their bare IDs, so a remote entity of another type under such an ID is
+  /// prefixed, and so is a remote App under an App ID of it.
+  void reserve_ids(LocalIds ids);
+
   /// The IDs of the given entities, ready to pass to the constructor.
   static LocalIds collect_ids(const std::vector<Area> & areas, const std::vector<Component> & components,
                               const std::vector<App> & apps, const std::vector<Function> & functions);
@@ -162,6 +167,7 @@ class EntityMerger {
   std::string peer_name_;
   LocalIds local_ids_;
   LocalIds peer_ids_;
+  LocalIds reserved_;
   std::unordered_map<std::string, std::string> routing_table_;
   Renames renames_;
   std::vector<std::string> dropped_;

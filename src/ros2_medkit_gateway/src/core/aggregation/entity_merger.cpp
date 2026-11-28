@@ -30,6 +30,10 @@ EntityMerger::EntityMerger(const std::string & peer_name, LocalIds local_ids, Lo
   : peer_name_(peer_name), local_ids_(std::move(local_ids)), peer_ids_(std::move(peer_ids)) {
 }
 
+void EntityMerger::reserve_ids(LocalIds ids) {
+  reserved_ = std::move(ids);
+}
+
 EntityMerger::LocalIds EntityMerger::collect_ids(const std::vector<Area> & areas,
                                                  const std::vector<Component> & components,
                                                  const std::vector<App> & apps,
@@ -64,12 +68,15 @@ bool EntityMerger::held_by_other_type(const std::string & id, Kind kind) const {
            (kind != Kind::kComponent && ids.components.count(id) > 0u) ||
            (kind != Kind::kApp && ids.apps.count(id) > 0u) || (kind != Kind::kFunction && ids.functions.count(id) > 0u);
   };
-  return held(local_ids_) || held(added_);
+  return held(local_ids_) || held(added_) || held(reserved_);
 }
 
 bool EntityMerger::held_by_any_type(const std::string & id) const {
-  return local_ids_.areas.count(id) > 0u || local_ids_.components.count(id) > 0u || local_ids_.apps.count(id) > 0u ||
-         local_ids_.functions.count(id) > 0u;
+  auto held = [&id](const LocalIds & ids) {
+    return ids.areas.count(id) > 0u || ids.components.count(id) > 0u || ids.apps.count(id) > 0u ||
+           ids.functions.count(id) > 0u;
+  };
+  return held(local_ids_) || held(reserved_);
 }
 
 bool EntityMerger::can_generate(const std::string & id, Kind kind, const std::string & original_id) const {
@@ -486,7 +493,8 @@ std::vector<App> EntityMerger::merge_apps(const std::vector<App> & local, const 
     // x-medkit metadata via the source field for traceability.
     resolve_reference(added.component_id, renames_.components, drops_.components);
 
-    if (local_ids.count(remote_app.id) > 0u || held_by_other_type(remote_app.id, Kind::kApp)) {
+    if (local_ids.count(remote_app.id) > 0u || reserved_.apps.count(remote_app.id) > 0u ||
+        held_by_other_type(remote_app.id, Kind::kApp)) {
       // Collision: prefix the remote entity ID, preserve original for clients
       added.original_id = remote_app.id;
       added.id = prefix_id(remote_app.id);
