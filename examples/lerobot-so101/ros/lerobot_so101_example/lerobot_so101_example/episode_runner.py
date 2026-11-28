@@ -24,6 +24,20 @@ on `~/attempts`. The output of each `lerobot-rollout` run goes to its own log
 file next to it. An attempt that cannot run to the end (the rollout exits on
 its own, or the robot stops stepping) is `aborted`, not a failure of the
 policy. Start and end are wall-clock times.
+
+A failed attempt is reported to the ros2_medkit fault manager as
+EPISODE_FAILED, on the LeRobot component (`component_id`): the attempt is a
+run of the LeRobot policy on this robot, and the runner only reports it. The
+start and end of the attempt are in the description, so the faults of the
+camera, the robot and the policy in the same time window can be read next to
+it. EPISODE_FAILED is cleared at the start of every attempt (the fault manager's
+`clear_fault`; recordings are kept, config/fault_manager.yaml), so each failed
+attempt is a new occurrence: `occurrence_count` counts the failed attempts.
+Reports go through lerobot-medkit's queued, retried ROS 2 transport.
+
+`inference_delay_ms` above 0 (./scripts/inject-slow-inference.sh), or
+`robot_failure_after_steps` above 0, starts the next attempts through
+`faulty_rollout.py`, which injects that fault.
 """
 
 import collections
@@ -35,12 +49,17 @@ import subprocess
 import threading
 import time
 
+from lerobot_medkit.rclpy_transport import RclpyTransport
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from ros2_medkit_msgs.srv import ClearFault
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+
+EPISODE_FAILED = 'EPISODE_FAILED'
+FAULTY_ROLLOUT = ['python3', '-m', 'lerobot_so101_example.faulty_rollout']
 
 
 class EpisodeRunner(Node):
@@ -62,6 +81,10 @@ class EpisodeRunner(Node):
         self.declare_parameter('checkpoint', '')
         self.declare_parameter('results_file', '/data/results/attempts.jsonl')
         self.declare_parameter('history_size', 50)
+        # The LeRobot component in ros2_medkit (lerobot-medkit names it <robot id>-lerobot)
+        self.declare_parameter('component_id', 'so101-lerobot')
+        self.declare_parameter('inference_delay_ms', 0)
+        self.declare_parameter('robot_failure_after_steps', 0)
 
         ns = self.get_parameter('robot_ns').value
         self._calls = ReentrantCallbackGroup()
@@ -70,6 +93,11 @@ class EpisodeRunner(Node):
             String, f'{ns}/task_status', self._on_status, 10, callback_group=self._calls
         )
         self._attempts_pub = self.create_publisher(String, '~/attempts', 10)
+        self._faults = RclpyTransport(node=self)
+        self._clear = self.create_client(
+            ClearFault, '/fault_manager/clear_fault', callback_group=self._calls
+        )
+        self._clear_warned = False
         self.create_service(
             Trigger,
             '~/start_campaign',
@@ -114,6 +142,29 @@ class EpisodeRunner(Node):
         self._last_status_time = time.monotonic()
         if status.get('done'):
             self._done.set()
+
+    def _clear_episode_failed(self):
+        """Clear EPISODE_FAILED, so a failure of this attempt is a new occurrence."""
+        reason = None
+        # The last attempt's failure first: reports are queued, the clear is not.
+        if not self._faults.flush(timeout_sec=10.0):
+            reason = 'the last EPISODE_FAILED is not delivered yet'
+        elif not self._clear.wait_for_service(timeout_sec=5.0):
+            reason = 'clear_fault is not available'
+        else:
+            future = self._clear.call_async(ClearFault.Request(fault_code=EPISODE_FAILED))
+            deadline = time.monotonic() + 5.0
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not future.done():
+                self._clear.remove_pending_request(future)
+                reason = 'clear_fault did not answer'
+        # Not found (no failure yet) is fine. Without the service, failures still go out.
+        if reason and not self._clear_warned:
+            self._clear_warned = True
+            self.get_logger().warning(f'{reason}: EPISODE_FAILED not cleared between attempts')
+        elif not reason:
+            self._clear_warned = False
 
     def _reset_sim(self):
         if not self._sim_reset.wait_for_service(timeout_sec=60.0):
@@ -165,6 +216,8 @@ class EpisodeRunner(Node):
         }
         self._done.clear()
         self._last_status = None
+        component = self.get_parameter('component_id').value
+        self._clear_episode_failed()
         rollout = None
         try:
             info = self._reset_sim()
@@ -187,6 +240,11 @@ class EpisodeRunner(Node):
                 attempt['rollout_exit_code'] = self._stop_rollout(rollout)
                 self._rollout = None
         attempt['end'] = time.time()
+        if attempt['outcome'] == 'failure':
+            fields = ('episode_id', 'number', 'seed', 'start', 'end', 'checkpoint')
+            self._faults.report_fault(
+                EPISODE_FAILED, 'error', json.dumps({k: attempt[k] for k in fields}), component
+            )
         summary = (
             f"attempt {number} ({attempt['episode_id']}): {attempt['outcome']} after "
             f"{attempt['steps']} steps, {attempt['end'] - attempt['start']:.1f} s"
@@ -200,17 +258,29 @@ class EpisodeRunner(Node):
 
     def _start_rollout(self, log_path):
         command = shlex.split(self.get_parameter('rollout_command').value)
+        env = dict(os.environ)
+        delay_ms = int(self.get_parameter('inference_delay_ms').value)
+        fail_after = int(self.get_parameter('robot_failure_after_steps').value)
+        if delay_ms > 0 or fail_after > 0:
+            command = FAULTY_ROLLOUT + command[1:]
+            env['INFERENCE_DELAY_MS'] = str(delay_ms)
+            env['ROBOT_FAILURE_AFTER_STEPS'] = str(fail_after)
+            self.get_logger().warning(
+                f'injected: +{delay_ms} ms per model inference, robot failure after '
+                f'{fail_after or "no"} steps'
+            )
         with open(log_path, 'w') as log:
             # A process group of its own: SIGINT reaches lerobot-rollout only, as Ctrl-C would.
             return subprocess.Popen(
-                command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+                command, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True
             )
 
     def close(self):
-        """Stop the attempt's lerobot-rollout: it has a process group of its own."""
+        """Stop the attempt's lerobot-rollout (a process group of its own), send what is queued."""
         rollout = self._rollout
         if rollout is not None:
             self._stop_rollout(rollout)
+        self._faults.close()
 
     def _stop_rollout(self, rollout):
         if rollout.poll() is None:

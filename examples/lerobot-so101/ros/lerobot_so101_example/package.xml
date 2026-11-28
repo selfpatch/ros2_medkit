@@ -15,6 +15,10 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2_medkit_gateway</exec_depend>
   <exec_depend>ros2_medkit_lerobot</exec_depend>
+  <exec_depend>ros2_medkit_fault_manager</exec_depend>
+  <exec_depend>ros2_medkit_diagnostic_bridge</exec_depend>
+  <exec_depend>ros2_medkit_msgs</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
   <!-- LeRobot, torch, MuJoCo, so101-nexus, the so101_ros robot plugin and lerobot-medkit
        come from pip (../../requirements.txt, ../../lerobot_robot_so101_ros,
        src/lerobot-medkit) -->

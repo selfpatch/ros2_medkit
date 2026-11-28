@@ -1,0 +1,15 @@
+# /diagnostics -> faults. Only the names below become faults.
+diagnostic_bridge:
+  ros__parameters:
+    diagnostics_topic: "/diagnostics"
+    auto_generate_codes: false
+    # camera_monitor puts, as hardware_id, the node that publishes the camera's
+    # images, so the fault is listed on that node's app (so101_sim), not on the
+    # monitor that saw it.
+    use_hardware_id_as_source_id: true
+    # The monitor publishes a failing status once, when it starts. The reporter's
+    # local filter would hold a single ERROR back (it forwards after 3 reports in
+    # 10 s), so it is off.
+    fault_reporter.local_filtering.enabled: false
+    "name_to_code.camera_monitor: wrist frozen": "CAMERA_WRIST_FROZEN"
+    "name_to_code.camera_monitor: overhead frozen": "CAMERA_OVERHEAD_FROZEN"

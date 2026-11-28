@@ -1,0 +1,11 @@
+# Fault manager settings for the LeRobot SO-101 example.
+fault_manager:
+  ros__parameters:
+    storage_type: sqlite
+    database_path: /var/lib/ros2_medkit/faults.db
+
+    # Every fault confirms on its first FAILED report and heals on the first
+    # PASSED, so each occurrence is its own event and occurrence_count counts them.
+    confirmation_threshold: -1
+    healing_enabled: true
+    healing_threshold: 0

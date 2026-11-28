@@ -86,6 +86,44 @@ plugin's state file). A setup no longer used (a robot id changed) is removed wit
 `curl -X DELETE localhost:8080/api/v1/components/<id>/x-medkit-lerobot`; while its
 lerobot-medkit runs, that is refused (409).
 
+## Faults
+
+Each fault is reported on the entity it is about, and confirms on its first report:
+
+| Fault code | On | Raised by | When |
+|---|---|---|---|
+| `EPISODE_FAILED` | `so101-lerobot` | `episode_runner` | an attempt ends without the cube lifted 5 cm; the attempt, its start and end are in the description |
+| `CAMERA_WRIST_FROZEN`, `CAMERA_OVERHEAD_FROZEN` | `so101_sim` | `camera_monitor` on `/diagnostics`, via `diagnostic_bridge` | 10 identical frames in a row on the camera's topic |
+| `SO101_LEROBOT_CAMERA_WRIST_FROZEN`, `SO101_LEROBOT_CAMERA_OVERHEAD_FROZEN` | `so101_sim` | lerobot-medkit | 10 identical frames in a row, as the policy received them |
+| `SO101_LEROBOT_INFERENCE_SLOW` | `so101-lerobot-policy` | lerobot-medkit | two model inferences in a row above 300 ms |
+| `SO101_LEROBOT_ROLLOUT_FAILED` | `so101-lerobot` | lerobot-medkit | `lerobot-rollout` ends on a failure: its inference engine, a robot I/O error, an exception |
+
+A camera fault belongs to the camera: `camera_monitor` and lerobot-medkit both name the
+node that publishes the images (the robot plugin finds it in the ROS graph), not the node
+that saw the problem. A failed attempt is a run of the LeRobot policy on this robot, so it
+is on the LeRobot component, next to the faults of the camera and the policy in the same
+time window. The component also lists its apps' faults.
+
+`EPISODE_FAILED` is cleared when each attempt starts (the fault manager's `clear_fault`) and
+failed when it ends, so each failed attempt is a new occurrence: `occurrence_count` counts
+the failed attempts, and each has its own recording. lerobot-medkit's codes start with the
+component id (`SO101_LEROBOT_`): the fault manager keys faults by code, so two LeRobots on
+one fault manager keep apart.
+
+```bash
+./scripts/check-faults.sh                       # every fault, with its entity
+./scripts/inject-camera-fault.sh overhead 40    # freeze the overhead camera from step 40
+./scripts/inject-slow-inference.sh 500          # +500 ms per model inference, next attempt on
+./scripts/restore-normal.sh
+curl -s localhost:8080/api/v1/apps/so101_sim/faults?status=all | jq '.items[].fault_code'
+```
+
+Slow inference and a robot failure are injected by starting the next attempts through
+`lerobot_so101_example/faulty_rollout.py`: `lerobot-medkit-rollout` with a sleep added
+inside each model inference (`inference_delay_ms`), or with the robot's `send_action`
+raising `ConnectionError` after some steps (`robot_failure_after_steps`, a runner
+parameter: `ros2 param set /episode_runner robot_failure_after_steps 10`).
+
 ## The robot plugin
 
 `lerobot_robot_so101_ros` is a pip package whose name starts with `lerobot_robot_`, so
@@ -99,7 +137,9 @@ this kind (`ycheng517/lerobot-ros`) is pinned to LeRobot 0.4; this one is writte
 | Pairing | joint states and images with the same stamp make one observation; each action carries the stamp of the observation it answers |
 | Waiting | after an action, `get_observation()` waits up to `step_timeout_s` (2 s) for the next observation, then returns the last one again with one warning |
 | rclpy | a context and a thread of its own, without signal handlers: Ctrl-C still reaches `lerobot-rollout` |
-| Node | `_lerobot_so101_ros`: the leading `_` hides it from tools that list a robot's nodes |
+| Node | `_lerobot_so101_ros`: the leading `_` keeps it out of runtime discovery |
+| Cameras' entities | `camera_sources`: the node that publishes each camera's images, from the ROS graph (looked up again until the graph knows the node) |
+| Repeats | `observation_repeated` is true while `get_observation()` returns its last observation again: lerobot-medkit does not count those frames as a frozen camera |
 
 Options: `--robot.namespace`, `--robot.joint_states_topic`, `--robot.joint_command_topic`,
 `--robot.cameras`, `--robot.joints`, `--robot.gripper_limits_rad`, `--robot.node_name`,

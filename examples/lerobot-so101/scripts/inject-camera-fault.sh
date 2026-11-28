@@ -15,7 +15,7 @@
 
 # Freeze one simulated camera from a given step of every following attempt,
 # until ./scripts/restore-normal.sh. camera_monitor raises CAMERA_<CAMERA>_FROZEN
-# (through the diagnostic bridge) and lerobot-medkit LEROBOT_CAMERA_<CAMERA>_FROZEN,
+# (through the diagnostic bridge) and lerobot-medkit SO101_LEROBOT_CAMERA_<CAMERA>_FROZEN,
 # both on the app of the node that publishes the images (so101_sim).
 # Usage: ./scripts/inject-camera-fault.sh [wrist|overhead] [start_step]
 set -eu

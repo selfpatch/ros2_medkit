@@ -2,3 +2,14 @@
 # The component is named from the robot: --robot.id=so101 gives so101-lerobot.
 lerobot_medkit:
   transport: rclpy
+  slow_inference:
+    # One ACT inference takes 79-90 ms on a laptop CPU: two in a row above 300 ms
+    # is a slow model. The policy re-plans every 50 steps, so each inference is
+    # timed, not each step.
+    max_ms: 300.0
+    measure: chunk
+    window: 2
+  frozen_camera:
+    # Next to camera_monitor's view of the same topics. The robot plugin names the
+    # node that publishes each camera (robot.camera_sources): the fault goes there.
+    identical_frames: 10

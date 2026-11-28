@@ -19,5 +19,6 @@ CONTAINER="${EXAMPLE_CONTAINER:-lerobot_so101_example}"
 ROS="source /opt/example_ws/install/setup.bash"
 docker exec "$CONTAINER" bash -c "$ROS && \
   ros2 param set /so101/so101_sim camera_fault none && \
-  ros2 param set /episode_runner inference_delay_ms 0"
+  ros2 param set /episode_runner inference_delay_ms 0 && \
+  ros2 param set /episode_runner robot_failure_after_steps 0"
 echo "Cameras and policy back to normal."

@@ -39,6 +39,7 @@ setup(
         'console_scripts': [
             'so101_sim_node = lerobot_so101_example.so101_sim_node:main',
             'episode_runner = lerobot_so101_example.episode_runner:main',
+            'camera_monitor = lerobot_so101_example.camera_monitor:main',
         ],
     },
 )
