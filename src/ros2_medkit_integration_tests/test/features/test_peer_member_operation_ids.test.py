@@ -23,11 +23,13 @@ records every answer:
 
 1. Before the aggregator's cache holds the peer operation, its listing offers
    it through the fan-out. A bare id POST, a POST while two peer members list
-   the id, and an Area POST qualified by the peer Component.
+   the id, and Area POSTs qualified by the peer Component and by each peer
+   member.
 2. After a refresh, while the cache holds it: the Area POST again, and ids
    with an empty item half.
 3. A bare id POST, then the server goes and the cache drops the operation:
-   the execution, its list and its cancel by the bare id.
+   the execution, its list and its cancel by the bare id, and the Area's list
+   by the bare id its goals went to several members under.
 
 A local graph change refreshes the aggregator (``refresh_interval_ms`` is the
 60 s maximum), so a node bound to the local member without the action is
@@ -339,6 +341,10 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
         _poll(function_lists([f'{PEER_APP}:{OPERATION}', f'{SECOND_PEER_APP}:{OPERATION}']),
               'Function lists both qualified ids through the fan-out')
         answers['bare_post_two_members'] = _start(FUNCTION_PATH, OPERATION)
+        # With the Component-qualified start above, the Area forwards goals
+        # under the one bare id to three members.
+        answers['area_member_posts'] = [
+            _start(AREA_PATH, f'{app}:{OPERATION}') for app in (PEER_APP, SECOND_PEER_APP)]
         # The cache only gains the operation while the servers run, so a 404
         # here proves it lacked the operation for every answer above.
         answers['detail_after'] = [
@@ -386,6 +392,8 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
 
         answers['bare_execution_gone'] = requests.get(goal_url, timeout=20)
         answers['bare_list_gone'] = _list(OPERATION)
+        answers['area_bare_list_gone'] = requests.get(
+            _executions_url(PRIMARY_URL, AREA_PATH, OPERATION), timeout=20)
         answers['bare_cancel_gone'] = requests.delete(goal_url, timeout=30)
         answers['member_cancel_gone'] = requests.delete(
             _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, cls.goal), timeout=30)
@@ -470,6 +478,14 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
         listed = self.answers['bare_list_gone']
         self.assertEqual(listed.status_code, 200, _describe(listed))
         self.assertIn(self.goal, _item_ids(listed))
+
+    def test_bare_id_list_of_goals_on_several_members_is_the_grouping_404(self):
+        for post in [self.answers['component_post_uncached']] + self.answers['area_member_posts']:
+            self.assertEqual(post.status_code, 202, _describe(post))
+        listed = self.answers['area_bare_list_gone']
+        self.assertEqual(listed.status_code, 404, _describe(listed))
+        self.assertEqual(listed.json().get('error_code'), 'operation-not-found', listed.text)
+        self.assertEqual(_parameters(listed).get('entity_id'), AREA, listed.text)
 
     def test_bare_id_cancel_is_answered_by_the_member_after_server_gone(self):
         through = self.answers['bare_cancel_gone']
