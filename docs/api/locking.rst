@@ -166,6 +166,16 @@ Each row applies to all four entity types (``areas``, ``components``, ``apps``,
 ``functions``) except bulk-data, which only exists for ``components`` and
 ``apps``.
 
+Bulk data and log configuration are stored by entity id alone, so entities of
+different types that share an id (a component and an app both named ``x``) share
+them: a file uploaded through ``/components/x/bulk-data`` is listed and deleted
+through ``/apps/x/bulk-data``, and both routes read and write one log
+configuration. A ``bulk-data`` or ``logs`` lock on any of those entities
+therefore blocks these writes through every one of them, and when the lock
+configuration of one of them requires a lock for the collection, a write
+through any of them needs the lock on that entity. Scripts are stored by id
+alone too: a script uploaded to ``/components/x`` is listed on ``/apps/x``.
+
 .. list-table::
    :header-rows: 1
    :widths: 45 20 35
