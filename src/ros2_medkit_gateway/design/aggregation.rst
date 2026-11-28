@@ -1885,9 +1885,11 @@ refresh, after its health checks, ``AggregationHost::merge_peers`` calls
 discovered peer that has been unhealthy for ``discovered_peer_expiry_ms``
 (default: 240000) or longer, with its retained declaration. The time is
 counted from the first refresh that finds the peer unhealthy
-(``discovered_unhealthy_since_``) and reset by one that finds it healthy. A
-removed peer frees its ``max_discovered_peers`` slot, and is added again when it
-announces itself again. Static peers are never removed: the operator named them.
+(``discovered_unhealthy_since_``): at its health check, or when a read of the
+peer fails and the health check made after it fails too. A refresh that finds
+the peer healthy resets it. A removed peer frees its ``max_discovered_peers``
+slot, and is added again when it announces itself again. Static peers are never
+removed: the operator named them.
 
 A discovered peer keeps the place it was first added in, by name, for the
 gateway's lifetime (``discovered_place_``): ``add_discovered_peer`` inserts it

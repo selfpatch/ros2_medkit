@@ -308,13 +308,14 @@ for peer communication.
        :ref:`Peer Refresh Completeness <aggregation-peer-refresh-completeness>`)
        is removed with it. Range: 1000-86400000, clamped with a warning. The
        default is twice the 120 s TTL of the mDNS records a peer announces.
-       Counted from the first refresh that finds the peer unhealthy; a refresh
-       that finds it healthy resets it. The removal is logged at WARN. The peer
-       then leaves ``/health`` and the fan-outs, and its entities leave the
-       tree. A removed peer that announces itself again is added again, in the
-       place it had before, so it keeps the bare IDs it held (see
-       :ref:`Entity Merge Behavior <aggregation-entity-merge>`). Static peers
-       are never removed.
+       Counted from the first refresh that finds the peer unhealthy, at its
+       health check or when a read of it fails and a second health check fails
+       too; a refresh that finds it healthy resets it. The removal is logged at
+       WARN. The peer then leaves ``/health`` and the fan-outs, and its
+       entities leave the tree. A removed peer that announces itself again is
+       added again, in the place it had before, so it keeps the bare IDs it
+       held (see :ref:`Entity Merge Behavior <aggregation-entity-merge>`).
+       Static peers are never removed.
 
 .. warning::
 
