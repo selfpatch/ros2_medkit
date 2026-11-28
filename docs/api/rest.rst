@@ -3853,6 +3853,12 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``x-medkit-unsupported-protocol``
      - 400
      - The requested subscription ``protocol`` has no registered transport
+   * - ``x-medkit-peer-invalid-response``
+     - 502
+     - A peer answered a forwarded request and the answer is not served: a
+       detail that describes another entity or type, a discovery answer past
+       the JSON bounds, or an answer whose rewrite to the IDs served here grows
+       by more than 10 MB. ``x-medkit-peer-unavailable`` says no peer answered
 
 The table is kept complete by a check rather than by review:
 ``scripts/check_error_codes_documented.py`` (ctest
