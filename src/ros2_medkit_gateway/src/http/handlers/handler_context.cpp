@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
+#include "ros2_medkit_gateway/core/http/entity_path_utils.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_capabilities.hpp"
@@ -52,6 +53,22 @@ bool entity_available(const Entity & entity) {
 /// this gateway holds.
 bool is_grouping(SovdEntityType type) {
   return type == SovdEntityType::AREA || type == SovdEntityType::FUNCTION;
+}
+
+/// True when `path` addresses a resource collection an entity of `type` holds
+/// itself (triggers, bulk data), not one it serves from its members.
+bool is_own_collection_route(const std::string & path, SovdEntityType type) {
+  const auto parsed = parse_entity_path(path);
+  if (!parsed || parsed->resource_path.size() < 2u) {
+    return false;
+  }
+  const std::string & rest = parsed->resource_path;
+  const auto collection = parse_resource_collection(rest.substr(1, rest.find('/', 1) - 1));
+  if (!collection) {
+    return false;
+  }
+  const auto caps = EntityCapabilities::for_type(type);
+  return caps.supports_collection(*collection) && !caps.is_aggregated(*collection);
 }
 
 }  // namespace
@@ -729,15 +746,17 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     // is the found entity's own, so an App sharing the id cannot stand in for it.
     //
     // A grouping is served here instead, for reads only. Its detail and its
-    // structure come from the retained declaration. Its resources are its
-    // members' resources: while one of its members can be reached they are
-    // served from the members, each answering for itself, and when none can the
-    // grouping answers as they would - "not responding". A write is refused the
-    // same way: what it creates here belongs to the silent peer, which would not
-    // know of it once it answers again. A handler that answers a leaf from the
-    // declaration says so, and is handed the entity too.
+    // structure come from the retained declaration. The collections it serves
+    // from its members are its members' resources: while one of its members can
+    // be reached they are served from the members, each answering for itself,
+    // and when none can the grouping answers as they would - "not responding".
+    // The collections it holds itself, and every write, are refused the same
+    // way: they are held by the silent peer, and this gateway's own store holds
+    // none of it. A handler that answers a leaf from the declaration says so,
+    // and is handed the entity too.
     const bool read = raw_req.method == "GET" || raw_req.method == "HEAD";
     if (!entity_info.available && read && is_grouping(entity_info.sovd_type()) &&
+        !is_own_collection_route(raw_req.path, entity_info.sovd_type()) &&
         (is_discovery_route(raw_req.path) || has_available_member(entity_info))) {
       return entity_info;
     }

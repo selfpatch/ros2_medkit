@@ -30,10 +30,14 @@ itself.
 4 A shared Function's data list still lists the peer's retained topic, marked
   ``available: false``, and the answer is ``partial``.
 5 A write on the retained Area or Function answers 504 ``not-responding``; a
-  read is still served.
+  read of a collection its members serve is still served.
 6 The replacement peer answers; the groupings are available again.
 7 Nothing was created on the groupings while the peer was silent, and a trigger
   created on them now reaches the peer: it can be read and removed.
+8 A trigger is created on each grouping while the peer answers, and the peer
+  is killed. The collections a grouping holds itself - its triggers and its
+  bulk data - are on the peer, so each read of them answers 504
+  ``not-responding``.
 """
 
 import os
@@ -201,7 +205,7 @@ def generate_test_description():
                                extra_env=peer_env),
             launch_testing.actions.ReadyToTest(),
         ]),
-        {'gateway_node': primary, 'peer_gateway': peer},
+        {'gateway_node': primary, 'peer_gateway': peer, 'replacement_gateway': replacement},
     )
 
 
@@ -333,9 +337,9 @@ class TestSilentPeerRetainedGroupings(unittest.TestCase):
             self.assertEqual(r.status_code, 504,
                              f'POST {collection}/{entity_id}/triggers: {r.text}')
             self.assertEqual(r.json().get('error_code'), 'not-responding', r.text)
-            listed = _get(f'/{collection}/{entity_id}/triggers')
-            self.assertEqual(listed.status_code, 200,
-                             f'GET {collection}/{entity_id}/triggers: {listed.text}')
+            served = _get(f'/{collection}/{entity_id}/data')
+            self.assertEqual(served.status_code, 200,
+                             f'GET {collection}/{entity_id}/data: {served.text}')
 
     def test_6_peer_returns(self):
         self.assertTrue(self.silent_observed)
@@ -378,6 +382,41 @@ class TestSilentPeerRetainedGroupings(unittest.TestCase):
             deleted = requests.delete(f'{PRIMARY_URL}/{collection}/{entity_id}/triggers/{trig_id}',
                                       timeout=15)
             self.assertEqual(deleted.status_code, 204, deleted.text)
+
+    def test_8_a_retained_groupings_own_collections_answer_504(self, replacement_gateway):
+        """A grouping's triggers and bulk data are held by its peer, not by its members."""
+        self.assertTrue(self.recovered)
+        created = {}
+        for collection, entity_id in (('areas', PEER_ZONE), ('functions', PEER_ONLY_FN)):
+            r = requests.post(f'{PRIMARY_URL}/{collection}/{entity_id}/triggers',
+                              json=_trigger_body(collection, entity_id), timeout=15)
+            self.assertEqual(r.status_code, 201,
+                             f'POST {collection}/{entity_id}/triggers: {r.text}')
+            created[(collection, entity_id)] = r.json()['id']
+
+        pid = replacement_gateway.process_details['pid']
+        _KILLED_PIDS.add(pid)
+        os.kill(pid, signal.SIGKILL)
+        marked = _poll(lambda: True if (
+            (_x_medkit(f'/areas/{PEER_ZONE}') or {}).get('available') is False
+            and (_x_medkit(f'/functions/{PEER_ONLY_FN}') or {}).get('available') is False)
+            else None)
+        self.assertTrue(marked, f'zone={_get(f"/areas/{PEER_ZONE}").text}')
+
+        for (collection, entity_id), trig_id in created.items():
+            base = f'/{collection}/{entity_id}'
+            for path in (f'{base}/triggers/{trig_id}', f'{base}/triggers', f'{base}/bulk-data'):
+                r = _get(path)
+                self.assertEqual(r.status_code, 504, f'GET {path}: {r.text}')
+                self.assertEqual(r.json().get('error_code'), 'not-responding', r.text)
+            events = requests.get(f'{PRIMARY_URL}{base}/triggers/{trig_id}/events',
+                                  stream=True, timeout=15)
+            try:
+                self.assertEqual(events.status_code, 504, f'GET {base}/triggers/{trig_id}/events')
+            finally:
+                events.close()
+            served = _get(f'{base}/data')
+            self.assertEqual(served.status_code, 200, f'GET {base}/data: {served.text}')
 
 
 @launch_testing.post_shutdown_test()
