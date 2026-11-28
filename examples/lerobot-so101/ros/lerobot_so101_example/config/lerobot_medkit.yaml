@@ -13,3 +13,7 @@ lerobot_medkit:
     # Next to camera_monitor's view of the same topics. The robot plugin names the
     # node that publishes each camera (robot.camera_sources): the fault goes there.
     identical_frames: 10
+  topics:
+    # The processed images are float32, 0.9 MB per camera per step: one in ten
+    # goes to the recordings, the state, action and inference time every step.
+    image_every: 10
