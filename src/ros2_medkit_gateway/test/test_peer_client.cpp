@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -2245,6 +2246,50 @@ TEST(PeerClientThreadLimit, a_request_past_its_deadline_ends_there_when_no_threa
   EXPECT_NE(result.error().message.find("aggregation.request_deadline_ms (700ms"), std::string::npos)
       << result.error().message;
   EXPECT_LT(elapsed, std::chrono::seconds(10)) << "the call ran on long past its deadline";
+}
+
+TEST(PeerClientThreadLimit, shutdown_ends_a_request_in_flight_when_no_thread_can_start) {
+  Event entered;
+  Event released;
+  httplib::Server svr;
+  svr.Get("/api/v1/apps/held/data", [&](const httplib::Request &, httplib::Response & res) {
+    // A peer that has the request and does not answer it.
+    entered.set();
+    released.wait_for(std::chrono::seconds(60));
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  ScopedServer running(svr);
+  // Budgets and a deadline far longer than the test may take: only the shutdown ends the call.
+  auto client = std::make_unique<PeerClient>(running.url(), "held_peer", PeerTimeouts{1000, 30000, 30000, 1000, 60000});
+
+  Event finished;
+  httplib::Response held;
+  std::thread call([&]() {
+    httplib::Request req;
+    req.method = "GET";
+    req.path = "/api/v1/apps/held/data";
+    client->forward_request(req, held);
+    finished.set();
+  });
+  const bool reached = entered.wait_for(std::chrono::seconds(10));
+  {
+    NoThreadCanStart no_thread;
+    EXPECT_NO_THROW(client->shutdown());
+  }
+  const bool ended = finished.wait_for(std::chrono::seconds(10));
+  // The held handler returns before the server is stopped.
+  released.set();
+  if (ended) {
+    call.join();
+  } else {
+    // The call waits in the registry for good: it and its client are left as they are.
+    call.detach();
+    static_cast<void>(client.release());
+  }
+
+  ASSERT_TRUE(reached) << "premise: the peer never received the request";
+  ASSERT_TRUE(ended) << "the call never ended: it waits for a stop() that never started";
+  EXPECT_EQ(held.status, 503) << held.body;
 }
 
 TEST(PeerClientThreadLimit, a_lookup_thread_that_cannot_start_is_not_reported_as_a_name_that_does_not_resolve) {
