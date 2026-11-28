@@ -2477,16 +2477,30 @@ TEST(AggregationManager, retains_nothing_for_a_peer_that_never_answered) {
 // The ID a peer entity is served under when another peer declares the same ID.
 namespace {
 
-/// Mock peer declaring `apps` and `functions` (manifest source). `/apps` answers 500 while `fail_apps` is set.
+/// Mock peer declaring `apps`, `functions` and `components` (manifest source). `/apps` answers 500 while
+/// `fail_apps` is set.
 void install_declaring_peer(httplib::Server & svr, const nlohmann::json & apps, const nlohmann::json & functions,
-                            const std::atomic<bool> & fail_apps) {
+                            const std::atomic<bool> & fail_apps,
+                            const nlohmann::json & components = nlohmann::json::array()) {
   svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
     res.set_content(R"({"status":"healthy"})", "application/json");
   });
   svr.Get("/api/v1/areas", [](const httplib::Request &, httplib::Response & res) {
     res.set_content(R"({"items":[]})", "application/json");
   });
-  svr.Get("/api/v1/components", [](const httplib::Request &, httplib::Response & res) {
+  svr.Get("/api/v1/components", [components](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", components}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/components/([^/]+))", [components](const httplib::Request & req, httplib::Response & res) {
+    for (const auto & c : components) {
+      if (c.value("id", "") == req.matches[1].str()) {
+        res.set_content(c.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+  });
+  svr.Get(R"(/api/v1/components/([^/]+)/subcomponents)", [](const httplib::Request &, httplib::Response & res) {
     res.set_content(R"({"items":[]})", "application/json");
   });
   svr.Get("/api/v1/apps", [apps, &fail_apps](const httplib::Request &, httplib::Response & res) {
@@ -2590,6 +2604,134 @@ TEST(AggregationManagerBareId, a_cross_type_id_two_peers_declare_stays_with_the_
   EXPECT_NE(find_by_id(second.apps, "x"), nullptr) << "peer_a's App 'x' is no longer served as 'x'";
   EXPECT_NE(find_by_id(second.functions, "peer_b__x"), nullptr) << "peer_b's Function is no longer peer_b__x";
   EXPECT_EQ(find_by_id(second.functions, "x"), nullptr) << "peer_b's Function took the id 'x'";
+}
+
+TEST(AggregationManagerBareId, a_component_merged_with_a_local_one_stays_merged_while_an_earlier_peer_is_replayed) {
+  // peer_a's App `x` is served as peer_a__x, so it does not keep peer_b's Component off the local Component `x`.
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("x")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array(), nlohmann::json::array(), b_fails,
+                         nlohmann::json::array({declared("x")}));
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+  Component local;
+  local.id = "x";
+  local.name = "x";
+  local.source = "manifest";
+  const std::vector<Component> locals{local};
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, locals, {}, {});
+  const Component * x = find_by_id(first.components, "x");
+  ASSERT_NE(x, nullptr);
+  ASSERT_EQ(x->routed_to, "peer_b");
+  ASSERT_NE(find_by_id(first.apps, "peer_a__x"), nullptr);
+
+  // peer_a stays reachable; one read of its /apps fails.
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, locals, {}, {});
+  x = find_by_id(second.components, "x");
+  ASSERT_NE(x, nullptr);
+  EXPECT_EQ(x->routed_to, "peer_b") << "Component 'x' is routed to '" << x->routed_to << "'";
+  EXPECT_EQ(find_by_id(second.components, "peer_b__x"), nullptr) << "peer_b's Component was moved to peer_b__x";
+  EXPECT_NE(find_by_id(second.apps, "peer_a__x"), nullptr) << "peer_a's App is no longer peer_a__x";
+}
+
+TEST(AggregationManagerBareId,
+     a_component_merged_with_an_earlier_peers_one_stays_merged_while_another_earlier_peer_is_replayed) {
+  std::atomic<bool> no_fail{false};
+  std::atomic<bool> a_fails{false};
+  MockPeerServer z;
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(z.server(), nlohmann::json::array(), nlohmann::json::array(), no_fail,
+                         nlohmann::json::array({declared("x")}));
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("x")}), nlohmann::json::array(), a_fails);
+  install_declaring_peer(b.server(), nlohmann::json::array(), nlohmann::json::array(), no_fail,
+                         nlohmann::json::array({declared("x")}));
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 2000;
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(z.start()), "peer_z"});
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(a.start()), "peer_a"});
+  config.peers.push_back({"http://127.0.0.1:" + std::to_string(b.start()), "peer_b"});
+  AggregationManager manager(config);
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 3u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Component * x = find_by_id(first.components, "x");
+  ASSERT_NE(x, nullptr);
+  ASSERT_NE(std::find(x->contributors.begin(), x->contributors.end(), "peer:peer_b"), x->contributors.end());
+  const std::string first_route = x->routed_to;
+  ASSERT_NE(find_by_id(first.apps, "peer_a__x"), nullptr);
+
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 3u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  x = find_by_id(second.components, "x");
+  ASSERT_NE(x, nullptr);
+  EXPECT_NE(std::find(x->contributors.begin(), x->contributors.end(), "peer:peer_b"), x->contributors.end())
+      << "peer_b no longer contributes to Component 'x'";
+  EXPECT_EQ(x->routed_to, first_route) << "Component 'x' moved from '" << first_route << "' to '" << x->routed_to
+                                       << "'";
+  EXPECT_EQ(find_by_id(second.components, "peer_b__x"), nullptr) << "peer_b's Component was moved to peer_b__x";
+  EXPECT_NE(find_by_id(second.apps, "peer_a__x"), nullptr) << "peer_a's App is no longer peer_a__x";
+}
+
+TEST(AggregationManagerBareId, a_prefixed_id_stays_with_its_peer_while_that_peer_is_replayed) {
+  // Local Apps hold `camera` and `arm`, so peer_a's App `camera` and Component `arm` are served as peer_a__camera
+  // and peer_a__arm, and peer_b's own App `peer_a__camera` and Component `peer_a__arm` are prefixed in turn.
+  std::atomic<bool> a_fails{false};
+  std::atomic<bool> b_fails{false};
+  MockPeerServer a;
+  MockPeerServer b;
+  install_declaring_peer(a.server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(), a_fails,
+                         nlohmann::json::array({declared("arm")}));
+  install_declaring_peer(b.server(), nlohmann::json::array({declared("peer_a__camera")}), nlohmann::json::array(),
+                         b_fails, nlohmann::json::array({declared("peer_a__arm")}));
+  AggregationManager manager(two_peer_config(a.start(), b.start()));
+  std::vector<App> locals;
+  for (const char * id : {"camera", "arm"}) {
+    App local;
+    local.id = id;
+    local.name = id;
+    local.source = "manifest";
+    locals.push_back(local);
+  }
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, locals, {});
+  const App * pa = find_by_id(first.apps, "peer_a__camera");
+  ASSERT_NE(pa, nullptr);
+  ASSERT_EQ(pa->source, "peer:peer_a");
+  ASSERT_NE(find_by_id(first.apps, "peer_b__peer_a__camera"), nullptr);
+  const Component * pa_arm = find_by_id(first.components, "peer_a__arm");
+  ASSERT_NE(pa_arm, nullptr);
+  ASSERT_EQ(pa_arm->source, "peer:peer_a");
+  ASSERT_NE(find_by_id(first.components, "peer_b__peer_a__arm"), nullptr);
+
+  a_fails = true;
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto second = manager.fetch_and_merge_peer_entities({}, {}, locals, {});
+  pa = find_by_id(second.apps, "peer_a__camera");
+  ASSERT_NE(pa, nullptr) << "peer_a's App 'camera' is no longer served";
+  EXPECT_EQ(pa->source, "peer:peer_a") << "peer_a__camera moved to " << pa->source;
+  EXPECT_NE(find_by_id(second.apps, "peer_b__peer_a__camera"), nullptr)
+      << "peer_b's App is no longer peer_b__peer_a__camera";
+  pa_arm = find_by_id(second.components, "peer_a__arm");
+  ASSERT_NE(pa_arm, nullptr) << "peer_a's Component 'arm' is no longer served";
+  EXPECT_EQ(pa_arm->source, "peer:peer_a") << "peer_a__arm moved to " << pa_arm->source;
+  EXPECT_NE(find_by_id(second.components, "peer_b__peer_a__arm"), nullptr)
+      << "peer_b's Component is no longer peer_b__peer_a__arm";
 }
 
 // =============================================================================

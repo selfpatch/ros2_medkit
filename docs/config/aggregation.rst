@@ -476,12 +476,15 @@ When aggregation is enabled, entities from peers are merged with local entities:
   declares as another type, the peer configured first keeps the bare ID and the
   later one is served as ``peername__id``. The order is the one of the peer
   list (static peers in ``aggregation.peer_urls`` order, discovered peers after
-  them), never the order in which peers answered a refresh. A peer that is
-  unreachable or could not be read in full keeps its bare ID for as long as its
-  declaration is retained: while the peer is unreachable a request for the
-  entity answers ``504`` instead of reaching the other peer's entity. An entity a peer
-  only discovers at runtime is not retained, so while that peer is silent its
-  ID is free and the other peer's entity takes it.
+  them), never the order in which peers answered a refresh: every entity is
+  served under the ID, bare or prefixed, that a merge in that order gives it,
+  and a peer Component that merges into the Component holding its ID in that
+  order still does. A peer that is unreachable or could not be read in full
+  keeps its IDs for as long as its declaration is retained: while the peer is
+  unreachable a request for the entity answers ``504`` instead of reaching the
+  other peer's entity. An entity a peer only discovers at runtime is not
+  retained, so while that peer is silent its ID is free and the other peer's
+  entity takes it.
 
 - **Upgrading**: The IDs of entities that are already aggregated can change
   with the rules above. A peer Area, Component or Function whose ID another

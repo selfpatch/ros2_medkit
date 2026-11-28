@@ -595,8 +595,8 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   }
 
   // A peer this cycle could not describe still contributes what it declared.
-  // Merged after the peers that did answer. Which peer keeps a bare id does not
-  // depend on that order: see `reserved` below.
+  // Merged after the peers that did answer. The ID an entity is served under
+  // does not depend on that order: see `reserved` below.
   for (const auto & peer : unread_peers) {
     auto retained = replay_declaration(peer.name, peer.reachability);
     if (retained.areas.empty() && retained.components.empty() && retained.apps.empty() && retained.functions.empty()) {
@@ -623,31 +623,75 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   // Every collision met this pass: a stable key and the line that reports it.
   std::vector<std::pair<std::string, std::string>> collisions;
 
-  // The IDs each merge entry declares, to reserve them against peers merged
-  // before it that are configured after it.
-  std::vector<EntityMerger::LocalIds> declared_ids;
-  declared_ids.reserve(to_merge.size());
-  for (const auto & pfr : to_merge) {
-    declared_ids.push_back(EntityMerger::collect_ids(pfr.entities.areas, pfr.entities.components, pfr.entities.apps,
-                                                     pfr.entities.functions));
-  }
   auto order_of = [&peer_order](const std::string & name) {
     auto it = peer_order.find(name);
     return it != peer_order.end() ? it->second : peer_order.size();
   };
 
+  // The IDs each merge entry adds to the merged set when the entries are merged
+  // in configured order: bare or prefixed, with their type. An ID it merges into
+  // is not among them; the local side or an earlier peer adds it. Computed only
+  // when an entry is merged before one configured earlier.
+  std::vector<EntityMerger::LocalIds> served_ids(to_merge.size());
+  bool out_of_order = false;
+  for (size_t i = 1; i < to_merge.size() && !out_of_order; ++i) {
+    out_of_order = order_of(to_merge[i].peer_name) < order_of(to_merge[i - 1].peer_name);
+  }
+  if (out_of_order) {
+    std::vector<size_t> configured(to_merge.size());
+    for (size_t i = 0; i < configured.size(); ++i) {
+      configured[i] = i;
+    }
+    std::stable_sort(configured.begin(), configured.end(), [&](size_t lhs, size_t rhs) {
+      return order_of(to_merge[lhs].peer_name) < order_of(to_merge[rhs].peer_name);
+    });
+    auto areas = local_areas;
+    auto components = local_components;
+    auto apps = local_apps;
+    auto functions = local_functions;
+    auto added = [](const std::unordered_set<std::string> & old_ids, const std::unordered_set<std::string> & new_ids,
+                    std::unordered_set<std::string> & out) {
+      for (const auto & id : new_ids) {
+        if (old_ids.count(id) == 0u) {
+          out.insert(id);
+        }
+      }
+    };
+    auto before = EntityMerger::collect_ids(areas, components, apps, functions);
+    for (auto index : configured) {
+      const auto & entities = to_merge[index].entities;
+      EntityMerger merger(
+          to_merge[index].peer_name, before,
+          EntityMerger::collect_ids(entities.areas, entities.components, entities.apps, entities.functions));
+      areas = merger.merge_areas(areas, entities.areas);
+      components = merger.merge_components(components, entities.components);
+      apps = merger.merge_apps(apps, entities.apps);
+      functions = merger.merge_functions(functions, entities.functions);
+      auto after = EntityMerger::collect_ids(areas, components, apps, functions);
+      auto & served = served_ids[index];
+      added(before.areas, after.areas, served.areas);
+      added(before.components, after.components, served.components);
+      added(before.apps, after.apps, served.apps);
+      added(before.functions, after.functions, served.functions);
+      added(before.generated, after.generated, served.generated);
+      before = std::move(after);
+    }
+  }
+
   for (size_t merge_index = 0; merge_index < to_merge.size(); ++merge_index) {
     auto & pfr = to_merge[merge_index];
-    // The bare ID of a colliding entity stays with the peer configured first,
-    // even while that peer is merged last because it was not read this pass.
+    // Every entity keeps the ID the configured order gives it, even while a peer
+    // configured earlier is merged after this one because it was not read this
+    // pass: the IDs that peer's entities are served under are reserved here.
     EntityMerger::LocalIds reserved;
     for (size_t later = merge_index + 1; later < to_merge.size(); ++later) {
       if (order_of(to_merge[later].peer_name) < order_of(pfr.peer_name)) {
-        const auto & ids = declared_ids[later];
+        const auto & ids = served_ids[later];
         reserved.areas.insert(ids.areas.begin(), ids.areas.end());
         reserved.components.insert(ids.components.begin(), ids.components.end());
         reserved.apps.insert(ids.apps.begin(), ids.apps.end());
         reserved.functions.insert(ids.functions.begin(), ids.functions.end());
+        reserved.generated.insert(ids.generated.begin(), ids.generated.end());
       }
     }
     // Every ID already in the merged set, whatever its type, before this peer is
