@@ -79,6 +79,31 @@ inline std::optional<EntitySegment> locate_entity_segment(const std::string & pa
   return EntitySegment{best_type, best, id_pos, id_len, has_subpath};
 }
 
+/// The child segment of a nested route: `/areas/<parent>/subareas/<child>` or
+/// `/components/<parent>/subcomponents/<child>`, read after `parent`. std::nullopt
+/// when the path continues otherwise. The result has the child's type and offsets.
+inline std::optional<EntitySegment> locate_nested_entity_segment(const std::string & path,
+                                                                 const EntitySegment & parent) {
+  if (!parent.has_subpath || (parent.type != SovdEntityType::AREA && parent.type != SovdEntityType::COMPONENT)) {
+    return std::nullopt;
+  }
+  const std::string_view relation = parent.type == SovdEntityType::AREA ? "/subareas/" : "/subcomponents/";
+  const size_t path_end = std::min(path.find('?'), path.find('#'));
+  const size_t start = parent.id_pos + parent.id_len;
+  if (path.compare(start, relation.size(), relation) != 0) {
+    return std::nullopt;
+  }
+  const size_t id_pos = start + relation.size();
+  const size_t slash = path.find('/', id_pos);
+  const size_t end = std::min(slash, path_end);
+  const size_t id_len = (end == std::string::npos ? path.size() : end) - id_pos;
+  if (id_len == 0 || (path_end != std::string::npos && id_pos > path_end)) {
+    return std::nullopt;
+  }
+  const bool has_subpath = slash != std::string::npos && (path_end == std::string::npos || slash < path_end);
+  return EntitySegment{parent.type, start, id_pos, id_len, has_subpath};
+}
+
 /// `path` with the id of the entity segment `segment` replaced by `id`.
 inline std::string with_entity_id(const std::string & path, const EntitySegment & segment, const std::string & id) {
   std::string out = path.substr(0, segment.id_pos);
