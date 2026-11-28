@@ -632,6 +632,11 @@ entity URI, is left as the peer sent it. An ID the peer percent-encoded
 (``camera%5Fdriver``) is read, and passed on, decoded. A
 ``Location`` naming an entity this gateway does not serve is removed.
 
+The ``resource`` a trigger or a cyclic subscription is created with on a
+forwarded entity is translated the other way: a client names the entity by the
+ID served here (``/api/v1/apps/arm__camera/faults``), and the peer receives its
+own (``/api/v1/apps/camera/faults``).
+
 An entity that draws its resources from members - an Area, a merged Function, a
 hierarchical parent Component - is deliberately absent from that table, because
 its members can sit on different gateways and routing it whole would discard

@@ -240,6 +240,37 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
                 pass
             time.sleep(DISCOVERY_INTERVAL)
 
+    # ------------------------------------------------------- request bodies
+
+    def _create(self, collection, resource, extra):
+        response = requests.post(
+            f'{PRIMARY_URL}/apps/{RENAMED}/{collection}',
+            json={'resource': resource, **extra}, timeout=15)
+        if response.status_code == 201:
+            self.addCleanup(
+                requests.delete,
+                f'{PRIMARY_URL}/apps/{RENAMED}/{collection}/{response.json()["id"]}',
+                timeout=15)
+        return response
+
+    def _create_trigger(self):
+        return self._create(
+            'triggers', f'{API_BASE_PATH}/apps/{RENAMED}/faults',
+            {'trigger_condition': {'condition_type': 'OnChange'}, 'multishot': True})
+
+    def _create_subscription(self):
+        return self._create(
+            'cyclic-subscriptions', f'{API_BASE_PATH}/apps/{RENAMED}/faults',
+            {'interval': 'normal', 'duration': 60})
+
+    def test_a_trigger_on_the_renamed_app_is_created_with_its_served_resource(self):
+        response = self._create_trigger()
+        self.assertEqual(response.status_code, 201, response.text)
+
+    def test_a_subscription_on_the_renamed_app_is_created_with_its_served_resource(self):
+        response = self._create_subscription()
+        self.assertEqual(response.status_code, 201, response.text)
+
     # -------------------------------------------------- external absolute URL
 
     def test_an_external_absolute_url_in_a_forwarded_detail_is_left_as_sent(self):
