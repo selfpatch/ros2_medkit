@@ -28,6 +28,18 @@ class Transport(abc.ABC):
     def describe(self, setup):
         """Announce the LeRobot setup to ros2_medkit (see entities.describe)."""
 
+    @abc.abstractmethod
+    def report_fault(self, code, severity, description, source):
+        """Raise `code` on the entity `source` (severity: info, warn, error or critical)."""
+
+    @abc.abstractmethod
+    def clear_fault(self, code, source):
+        """Pass `code` on the entity `source`: the condition is gone."""
+
+    def flush(self, timeout_sec):
+        """Wait up to `timeout_sec` until what was reported is delivered. False if not."""
+        return True
+
     def close(self):
         """Release what the backend holds."""
 
@@ -38,16 +50,30 @@ class NullTransport(Transport):
     def describe(self, setup):
         pass
 
+    def report_fault(self, code, severity, description, source):
+        pass
+
+    def clear_fault(self, code, source):
+        pass
+
 
 class MemoryTransport(Transport):
     """Keeps every call, in order. For tests."""
 
     def __init__(self):
         self.setups = []
+        # ('raise', code, severity, description, source) / ('clear', code, source)
+        self.events = []
         self.closed = False
 
     def describe(self, setup):
         self.setups.append(setup)
+
+    def report_fault(self, code, severity, description, source):
+        self.events.append(('raise', code, severity, description, source))
+
+    def clear_fault(self, code, source):
+        self.events.append(('clear', code, source))
 
     def close(self):
         self.closed = True
