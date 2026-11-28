@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Launch the LeRobot SO-101 example: the simulated arm and the episode runner.
+"""Launch the LeRobot SO-101 example: the simulated arm, the episode runner, ros2_medkit.
 
-The runner starts `lerobot-rollout` for each attempt (see episode_runner.py),
-with LeRobot driving the arm through the `so101_ros` robot plugin.
+The runner starts `lerobot-medkit-rollout` for each attempt (see
+episode_runner.py): `lerobot-rollout` with lerobot-medkit attached, LeRobot
+driving the arm through the `so101_ros` robot plugin. ros2_medkit is the stock
+gateway with the `lerobot` plugin, which shows each LeRobot lerobot-medkit
+watches as a component.
 
 Arguments:
   num_episodes  attempts per campaign (default 10)
   autostart     start a campaign at launch (default false)
+  medkit        start ros2_medkit (default true)
+  max_steps     steps before an episode ends without success (default 300)
+  results_file  where the runner appends each attempt (default /data/results/attempts.jsonl)
 
 Environment (docker-compose.yml sets them):
   POLICY_PATH      Hugging Face repo id or local directory of the checkpoint
@@ -30,8 +36,10 @@ Environment (docker-compose.yml sets them):
 import os
 import shlex
 
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -39,11 +47,12 @@ from launch_ros.parameter_descriptions import ParameterValue
 TASK = 'Pick up the red cube and lift it.'
 
 
-def rollout_command():
+def rollout_command(config):
     policy = os.environ.get('POLICY_PATH', '/opt/policy')
     revision = os.environ.get('POLICY_REVISION', '')
     args = [
-        'lerobot-rollout',
+        'lerobot-medkit-rollout',
+        f"--medkit.config={os.path.join(config, 'lerobot_medkit.yaml')}",
         '--robot.type=so101_ros',
         f"--robot.id={os.environ.get('ROBOT_ID', 'so101')}",
         f'--policy.path={policy}',
@@ -59,23 +68,49 @@ def rollout_command():
         f'--task={TASK}',
     ]
     if revision:
-        args.insert(4, f'--policy.pretrained_revision={revision}')
+        args.insert(5, f'--policy.pretrained_revision={revision}')
     return shlex.join(args)
 
 
 def generate_launch_description():
     policy = os.environ.get('POLICY_PATH', '/opt/policy')
     revision = os.environ.get('POLICY_REVISION', '')
+    config = os.path.join(get_package_share_directory('lerobot_so101_example'), 'config')
+    gateway_share = get_package_share_directory('ros2_medkit_gateway')
     return LaunchDescription(
         [
             DeclareLaunchArgument('num_episodes', default_value='10'),
             DeclareLaunchArgument('autostart', default_value='false'),
+            DeclareLaunchArgument('medkit', default_value='true'),
+            DeclareLaunchArgument('max_steps', default_value='300'),
+            DeclareLaunchArgument('results_file', default_value='/data/results/attempts.jsonl'),
+            Node(
+                package='ros2_medkit_gateway',
+                executable='gateway_node',
+                name='ros2_medkit_gateway',
+                output='screen',
+                # Restarted if it dies; the lerobot plugin reads back the setups it knew.
+                respawn=True,
+                respawn_delay=2.0,
+                parameters=[
+                    os.path.join(gateway_share, 'config', 'gateway_params.yaml'),
+                    os.path.join(config, 'gateway.yaml'),
+                ],
+                condition=IfCondition(LaunchConfiguration('medkit')),
+            ),
             Node(
                 package='lerobot_so101_example',
                 executable='so101_sim_node',
                 name='so101_sim',
                 namespace='so101',
                 output='screen',
+                parameters=[
+                    {
+                        'max_steps': ParameterValue(
+                            LaunchConfiguration('max_steps'), value_type=int
+                        ),
+                    }
+                ],
             ),
             Node(
                 package='lerobot_so101_example',
@@ -90,8 +125,9 @@ def generate_launch_description():
                         'autostart': ParameterValue(
                             LaunchConfiguration('autostart'), value_type=bool
                         ),
-                        'rollout_command': rollout_command(),
+                        'rollout_command': rollout_command(config),
                         'checkpoint': f'{policy}@{revision}' if revision else policy,
+                        'results_file': LaunchConfiguration('results_file'),
                     }
                 ],
             ),

@@ -1,0 +1,4 @@
+# lerobot-medkit for this example (src/lerobot-medkit/config/medkit.yaml lists every key).
+# The component is named from the robot: --robot.id=so101 gives so101-lerobot.
+lerobot_medkit:
+  transport: rclpy

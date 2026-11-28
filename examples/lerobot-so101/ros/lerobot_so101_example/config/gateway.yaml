@@ -1,0 +1,15 @@
+# Gateway settings for this example. Runtime discovery shows the ROS 2 side (the
+# simulation's node, under the host component). The plugin "lerobot" adds the
+# LeRobot side: one component per LeRobot that lerobot-medkit watches, with its
+# policy and monitor apps. The gateway's own defaults apply to everything else.
+ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["lerobot"]
+    plugins.lerobot.path: "/opt/medkit_ws/install/ros2_medkit_lerobot/lib/ros2_medkit_lerobot/libros2_medkit_lerobot.so"
+    # The LeRobot setups heard so far, so the entities (and the faults reported on
+    # them) are still there after the gateway restarts.
+    plugins.lerobot.state_file: "/var/lib/ros2_medkit/lerobot_setups.json"
+    # All interfaces inside the container, for Docker's port mapping; the port is
+    # published on 127.0.0.1 only (docker-compose.yml), since auth is off.
+    server.host: "0.0.0.0"
+    server.port: 8080
