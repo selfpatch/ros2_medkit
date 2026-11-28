@@ -837,7 +837,12 @@ bool names_component_and_app(const std::string & line) {
 
 }  // namespace
 
+bool names_area_pair(const std::string & line) {
+  return line.find("Area and Component") != std::string::npos || line.find("Area and App") != std::string::npos;
+}
+
 // A Component-App pair that stays is logged once, even while an Area with the same id comes and goes.
+// The Area's own pairs are logged when it arrives and again when it comes back.
 TEST_F(MergePipelineTest, CrossTypePairIsNotLoggedAgainWhenAThirdTypeLeaves) {
   CrossTypeLogCapture capture;
   LayerOutput output;
@@ -853,6 +858,8 @@ TEST_F(MergePipelineTest, CrossTypePairIsNotLoggedAgainWhenAThirdTypeLeaves) {
   output.areas.push_back(make_area("x"));
   pipeline_.execute();
   auto with_area = capture.take();
+  EXPECT_EQ(with_area.size(), 2u) << joined(with_area);
+  EXPECT_TRUE(std::all_of(with_area.begin(), with_area.end(), names_area_pair)) << joined(with_area);
 
   output.areas.clear();
   pipeline_.execute();
@@ -860,6 +867,12 @@ TEST_F(MergePipelineTest, CrossTypePairIsNotLoggedAgainWhenAThirdTypeLeaves) {
   EXPECT_TRUE(after_area.empty()) << "the Component-App pair never went away, yet logged again:\n"
                                   << joined(after_area) << "lines while the Area was present:\n"
                                   << joined(with_area);
+
+  output.areas.push_back(make_area("x"));
+  pipeline_.execute();
+  auto area_back = capture.take();
+  EXPECT_EQ(area_back.size(), 2u) << "the Area came back, so its pairs are logged again:\n" << joined(area_back);
+  EXPECT_TRUE(std::all_of(area_back.begin(), area_back.end(), names_area_pair)) << joined(area_back);
 }
 
 // Three types on one id from the first run: the Component-App pair is logged too.

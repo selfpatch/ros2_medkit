@@ -235,7 +235,7 @@ Server Capabilities
    **Example Response.** A hybrid gateway with the graph_watchdog plugin
    loaded, two undeclared ROS nodes and ``unmanifested_nodes: error``, captured
    from a running gateway. The gateway's own node and its helper and parameter
-   client nodes are not listed. The three ``x-medkit-*`` statistics objects are
+   client nodes are not listed. The four ``x-medkit-*`` statistics objects are
    omitted here for length; ``peers`` appears only when aggregation is enabled.
 
    .. code-block:: json

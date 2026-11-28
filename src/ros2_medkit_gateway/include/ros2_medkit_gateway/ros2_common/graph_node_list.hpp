@@ -69,6 +69,10 @@ inline constexpr const char * kParamClientNodeName = "_param_client_node";
 /// "/_graph_watchdog_param_client" on every gateway that loads the watchdog.
 inline constexpr const char * kGraphWatchdogParamClientNodeName = "_graph_watchdog_param_client";
 
+/// Name of param_beacon's parameter client node. Created without the process's remaps, so it sits
+/// at "/_param_beacon_node" on every gateway that loads param_beacon.
+inline constexpr const char * kParamBeaconNodeName = "_param_beacon_node";
+
 /**
  * @brief Is this FQN one of the gateway's in-process helper nodes?
  *
