@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "reserve_local_port.hpp"
+#include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -304,6 +305,78 @@ TEST_F(LifecycleHandlersTest, TransitionUnknownEntityReturns404) {
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().http_status, 404);
   EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_ENTITY_NOT_FOUND);
+}
+
+// An App and a Component retained from a silent peer: routed to it, unavailable.
+namespace {
+
+std::unique_ptr<ros2_medkit_gateway::AggregationManager> seed_retained_entities(ThreadSafeEntityCache & cache) {
+  App retained_app;
+  retained_app.id = "retained_node";
+  retained_app.name = "RetainedNode";
+  retained_app.source = "peer:silent_peer";
+  retained_app.contributors = {"peer:silent_peer"};
+  retained_app.routed_to = "silent_peer";
+  retained_app.available = false;
+
+  Component retained_comp;
+  retained_comp.id = "retained_ecu";
+  retained_comp.name = "RetainedEcu";
+  retained_comp.source = "peer:silent_peer";
+  retained_comp.contributors = {"peer:silent_peer"};
+  retained_comp.routed_to = "silent_peer";
+  retained_comp.available = false;
+
+  cache.update_all({}, {retained_comp}, {retained_app}, {});
+
+  ros2_medkit_gateway::AggregationConfig config;
+  config.enabled = true;
+  ros2_medkit_gateway::AggregationConfig::PeerConfig peer;
+  peer.name = "silent_peer";
+  peer.url = "http://127.0.0.1:1";
+  config.peers.push_back(peer);
+  return std::make_unique<ros2_medkit_gateway::AggregationManager>(config);
+}
+
+}  // namespace
+
+// The status of a retained App or Component is answered here from what it
+// declared: it is not running anywhere this gateway can reach.
+TEST_F(LifecycleHandlersTest, GetStatusOfARetainedEntityIsNotReady) {
+  auto aggregation =
+      seed_retained_entities(const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache()));
+  ctx_->set_aggregation_manager(aggregation.get());
+
+  auto app_raw = make_request_with_match("/api/v1/apps/retained_node/status", R"(/api/v1/apps/([^/]+)/status)");
+  auto app = handlers_->handle_get_status(http::TypedRequest(app_raw));
+  auto comp_raw =
+      make_request_with_match("/api/v1/components/retained_ecu/status", R"(/api/v1/components/([^/]+)/status)");
+  auto comp = handlers_->handle_get_status(http::TypedRequest(comp_raw));
+  ctx_->set_aggregation_manager(nullptr);
+
+  ASSERT_TRUE(app.has_value()) << app.error().http_status << " " << app.error().code;
+  EXPECT_EQ(app->status, "notReady");
+  EXPECT_FALSE(app->restart.has_value());
+  ASSERT_TRUE(comp.has_value()) << comp.error().http_status << " " << comp.error().code;
+  EXPECT_EQ(comp->status, "notReady");
+  EXPECT_FALSE(comp->restart.has_value());
+}
+
+// A transition has nowhere to go while the gateway that would carry it out is silent.
+TEST_F(LifecycleHandlersTest, TransitionOfARetainedEntityAnswers504) {
+  auto aggregation =
+      seed_retained_entities(const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache()));
+  ctx_->set_aggregation_manager(aggregation.get());
+
+  auto raw =
+      make_request_with_match("/api/v1/apps/retained_node/status/restart", R"(/api/v1/apps/([^/]+)/status/restart)");
+  raw.method = "PUT";
+  auto result = handlers_->handle_transition(http::TypedRequest(raw), "restart");
+  ctx_->set_aggregation_manager(nullptr);
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().http_status, 504);
+  EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_NOT_RESPONDING);
 }
 
 // =============================================================================

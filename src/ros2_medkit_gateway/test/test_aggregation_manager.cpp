@@ -3193,3 +3193,238 @@ TEST(AggregationManager, a_static_peer_name_that_is_not_a_valid_entity_id_is_log
   EXPECT_NE(text.find("cannot be served"), std::string::npos) << text;
   EXPECT_EQ(text.find("valid_peer"), std::string::npos) << text;
 }
+
+// =============================================================================
+// Retained declarations merged with the peers that still answer
+// =============================================================================
+
+namespace {
+
+/// A peer declaring the given Areas, Components and Functions (all manifest).
+/// Component and Function bodies are served as their detail; a Component with
+/// `parentComponentId` is served under its parent's subcomponents route
+/// instead of the top-level list. `fail_reads` makes /functions answer 500
+/// while /health still answers. `answering` false makes every route answer 503,
+/// /health included. The declaration may change while the server runs.
+struct ScriptedPeer {
+  std::mutex mutex;
+  nlohmann::json areas = nlohmann::json::array();
+  nlohmann::json components = nlohmann::json::array();
+  nlohmann::json functions = nlohmann::json::array();
+  std::atomic<bool> fail_reads{false};
+  std::atomic<bool> answering{true};
+};
+
+nlohmann::json listed(const nlohmann::json & entity) {
+  return {{"id", entity["id"]}, {"name", entity["name"]}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+void install_scripted_peer(httplib::Server & svr, ScriptedPeer & peer) {
+  svr.set_pre_routing_handler([&peer](const httplib::Request &, httplib::Response & res) {
+    if (peer.answering.load()) {
+      return httplib::Server::HandlerResponse::Unhandled;
+    }
+    res.status = 503;
+    return httplib::Server::HandlerResponse::Handled;
+  });
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  svr.Get("/api/v1/areas", [&peer](const httplib::Request &, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    res.set_content(nlohmann::json({{"items", peer.areas}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/areas/([^/]+)/subareas)", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/components", [&peer](const httplib::Request &, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto & comp : peer.components) {
+      if (!comp["x-medkit"].contains("parentComponentId")) {
+        items.push_back(listed(comp));
+      }
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/components/([^/]+)/subcomponents)",
+          [&peer](const httplib::Request & req, httplib::Response & res) {
+            std::lock_guard<std::mutex> lock(peer.mutex);
+            nlohmann::json items = nlohmann::json::array();
+            for (const auto & comp : peer.components) {
+              if (comp["x-medkit"].value("parentComponentId", "") == req.matches[1].str()) {
+                items.push_back(listed(comp));
+              }
+            }
+            res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+          });
+  svr.Get(R"(/api/v1/components/([^/]+))", [&peer](const httplib::Request & req, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    for (const auto & comp : peer.components) {
+      if (comp["id"] == req.matches[1].str()) {
+        res.set_content(comp.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+    res.set_content(R"({"error_code":"entity-not-found","message":"no"})", "application/json");
+  });
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/functions", [&peer](const httplib::Request &, httplib::Response & res) {
+    if (peer.fail_reads.load()) {
+      res.status = 500;
+      return;
+    }
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto & func : peer.functions) {
+      items.push_back(listed(func));
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/functions/([^/]+))", [&peer](const httplib::Request & req, httplib::Response & res) {
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    for (const auto & func : peer.functions) {
+      if (func["id"] == req.matches[1].str()) {
+        res.set_content(func.dump(), "application/json");
+        return;
+      }
+    }
+    res.status = 404;
+    res.set_content(R"({"error_code":"entity-not-found","message":"no"})", "application/json");
+  });
+}
+
+nlohmann::json declared_area(const std::string & id) {
+  return {{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+nlohmann::json declared_function(const std::string & id) {
+  return {{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
+}
+
+}  // namespace
+
+// The Area and the Function a peer alone declared stay in the tree while it is
+// silent, routed to it and marked unavailable.
+TEST(AggregationManager, a_silent_peers_own_area_and_function_are_retained_as_unavailable) {
+  ScriptedPeer x;
+  x.areas.push_back(declared_area("zone"));
+  x.functions.push_back(declared_function("fn"));
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * live_zone = find_entity(live.areas, "zone");
+  const Function * live_fn = find_entity(live.functions, "fn");
+  ASSERT_NE(live_zone, nullptr);
+  ASSERT_NE(live_fn, nullptr);
+  EXPECT_TRUE(live_zone->available);
+  EXPECT_TRUE(live_fn->available);
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * zone = find_entity(silent.areas, "zone");
+  const Function * fn = find_entity(silent.functions, "fn");
+  ASSERT_NE(zone, nullptr) << "the Area the peer declared left the tree";
+  ASSERT_NE(fn, nullptr) << "the Function the peer declared left the tree";
+  EXPECT_FALSE(zone->available);
+  EXPECT_FALSE(fn->available);
+  EXPECT_EQ(zone->routed_to, "X");
+  EXPECT_EQ(fn->routed_to, "X");
+}
+
+// A peer that answers again is described by what it answers: the declaration
+// retained while it was silent is not merged beside it, and the next silence
+// retains the new declaration.
+TEST(AggregationManager, a_peer_that_answers_again_replaces_the_declaration_retained_for_it) {
+  ScriptedPeer x;
+  x.areas.push_back(declared_area("old_zone"));
+  x.functions.push_back(declared_function("old_fn"));
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+
+  x.answering.store(false);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(silent.areas, "old_zone"), nullptr);
+  ASSERT_NE(find_entity(silent.functions, "old_fn"), nullptr);
+
+  {
+    std::lock_guard<std::mutex> lock(x.mutex);
+    x.areas = nlohmann::json::array({declared_area("new_zone")});
+    x.functions = nlohmann::json::array();
+  }
+  x.answering.store(true);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_entity(back.areas, "old_zone"), nullptr) << "the retained Area was merged beside the live answer";
+  EXPECT_EQ(find_entity(back.functions, "old_fn"), nullptr)
+      << "the retained Function was merged beside the live answer";
+  const Area * new_zone = find_entity(back.areas, "new_zone");
+  ASSERT_NE(new_zone, nullptr);
+  EXPECT_TRUE(new_zone->available);
+
+  x.answering.store(false);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent_again = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_entity(silent_again.areas, "old_zone"), nullptr) << "an older declaration came back";
+  const Area * retained = find_entity(silent_again.areas, "new_zone");
+  ASSERT_NE(retained, nullptr) << "the declaration the peer answered with last is not retained";
+  EXPECT_FALSE(retained->available);
+}
+
+// A parent Component this gateway declares is served here from the merged
+// view, so it stays available while the peer merged into it is silent. The
+// child the peer alone declared is that peer's and is marked.
+TEST(AggregationManager, a_local_parent_component_stays_available_while_the_peer_merged_into_it_is_silent) {
+  ScriptedPeer x;
+  const nlohmann::json parent = {{"id", "P"}, {"name", "P"}, {"x-medkit", {{"source", "manifest"}}}};
+  const nlohmann::json child = {
+      {"id", "S"}, {"name", "S"}, {"x-medkit", {{"source", "manifest"}, {"parentComponentId", "P"}}}};
+  x.components = nlohmann::json::array({parent, child});
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  Component local_parent;
+  local_parent.id = "P";
+  local_parent.name = "P";
+  local_parent.source = "manifest";
+
+  AggregationManager manager(config_for("X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {local_parent}, {}, {});
+  ASSERT_NE(find_entity(live.components, "S"), nullptr);
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {local_parent}, {}, {});
+  const Component * p = find_entity(silent.components, "P");
+  const Component * s = find_entity(silent.components, "S");
+  ASSERT_NE(p, nullptr);
+  ASSERT_NE(s, nullptr);
+  EXPECT_TRUE(p->routed_to.empty()) << "a parent is served here, not by the peer; routed_to=" << p->routed_to;
+  EXPECT_TRUE(p->available) << "the parent this gateway serves took the silent peer's reachability";
+  EXPECT_EQ(s->routed_to, "X");
+  EXPECT_FALSE(s->available);
+}
