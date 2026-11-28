@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -294,11 +295,14 @@ class ServedIdWalk {
   }
 
   /// What a resource answer is read against: the route entity's type, the ID
-  /// the peer knows it by, and the collection after it in the route.
+  /// the peer knows it by, the collection after it in the route, what follows
+  /// the collection, and whether the answer is an error.
   struct ResourceRoute {
     SovdEntityType type{SovdEntityType::UNKNOWN};
     std::string id;
     std::string collection;
+    std::string item;  ///< After `/<collection>/`; empty for the collection itself
+    bool error{false};
   };
 
   /// The fields rewrite_resource_to_served_ids lists, and no others.
@@ -306,61 +310,12 @@ class ServedIdWalk {
     if (!body.is_object()) {
       return ServedIdRewrite::kUnchanged;
     }
-    const bool configurations = route.collection == "configurations";
-    resource_record(body, route, false);
-    if (body.contains("items") && body["items"].is_array()) {
-      for (auto & item : body["items"]) {
-        if (item.is_object() && !halted()) {
-          resource_record(item, route, configurations);
-        }
+    if (route.error) {
+      if (body.contains("parameters") && body["parameters"].is_object()) {
+        error_parameters(body["parameters"], route);
       }
-    }
-    if (body.contains("x-medkit") && body["x-medkit"].is_object()) {
-      auto & xm = body["x-medkit"];
-      if (configurations && xm.contains("parameters") && xm["parameters"].is_array()) {
-        for (auto & parameter : xm["parameters"]) {
-          if (parameter.is_object() && parameter.contains("x-medkit") && parameter["x-medkit"].is_object()) {
-            field(parameter["x-medkit"], "source", [this](nlohmann::json & value) {
-              return member(value);
-            });
-          }
-        }
-      }
-      if (configurations || route.collection == "data") {
-        const char * key = configurations ? "source_ids" : "aggregation_sources";
-        if (xm.contains(key)) {
-          erase_from(xm[key], [this, &route](nlohmann::json & entry) {
-            return !halted() && route_or_member(entry, route);
-          });
-        }
-      }
-    }
-    if (configurations) {
-      field(body, "entity_id", [this, &route](nlohmann::json & value) {
-        return id(value, route.type);
-      });
-      if (body.contains("results") && body["results"].is_array()) {
-        for (auto & result : body["results"]) {
-          if (result.is_object()) {
-            field(result, "app_id", [this](nlohmann::json & value) {
-              return id(value, SovdEntityType::APP);
-            });
-          }
-        }
-      }
-    }
-    if (route.collection == "faults" && body.contains("environment_data") && body["environment_data"].is_object() &&
-        body["environment_data"].contains("snapshots") && body["environment_data"]["snapshots"].is_array()) {
-      for (auto & snapshot : body["environment_data"]["snapshots"]) {
-        if (snapshot.is_object()) {
-          field(snapshot, "bulk_data_uri", [this](nlohmann::json & value) {
-            return api_relative_uri(value);
-          });
-        }
-      }
-    }
-    if (body.contains("error_code") && body.contains("parameters") && body["parameters"].is_object()) {
-      error_parameters(body["parameters"], route);
+    } else {
+      envelope(body, route);
     }
     if (too_large_) {
       return ServedIdRewrite::kTooLarge;
@@ -378,48 +333,211 @@ class ServedIdWalk {
     }
   }
 
-  /// The entity URIs, the route entity's ID and the member IDs of one record
-  /// of a resource answer: the body, or an object of its `items`. The
-  /// `x-medkit.source` of a configuration item names its member; elsewhere it
-  /// names no entity (`runtime`, `ros2_medkit_gateway`).
-  void resource_record(nlohmann::json & record, const ResourceRoute & route, bool configuration_item) {
-    for (const char * key : {"observed_resource", "event_source", "href"}) {
+  /// The `x-medkit` object of `record`, or nullptr.
+  static nlohmann::json * x_medkit_of(nlohmann::json & record) {
+    return record.is_object() && record.contains("x-medkit") && record["x-medkit"].is_object() ? &record["x-medkit"]
+                                                                                               : nullptr;
+  }
+
+  /// Call `read` on each object of the `items` array of `body`.
+  template <class Read>
+  void for_each_item(nlohmann::json & body, Read read) {
+    if (!body.contains("items") || !body["items"].is_array()) {
+      return;
+    }
+    for (auto & item : body["items"]) {
+      if (item.is_object() && !halted()) {
+        read(item);
+      }
+    }
+  }
+
+  /// True for an execution route below an operation or a script:
+  /// `<id>/executions` and what follows it.
+  static bool is_execution(const std::string & item) {
+    static constexpr std::string_view kExecutions = "/executions";
+    const size_t at = item.find(kExecutions);
+    return at != std::string::npos && (at + kExecutions.size() == item.size() || item[at + kExecutions.size()] == '/');
+  }
+
+  /// The SOVD envelope fields of a successful answer, by its route.
+  void envelope(nlohmann::json & body, const ResourceRoute & route) {
+    const std::string & collection = route.collection;
+    const bool list = route.item.empty();
+    const auto entity_ids = [this, &route](nlohmann::json & record, bool with_members) {
+      if (auto * xm = x_medkit_of(record)) {
+        field(*xm, "entity_id", [this, &route](nlohmann::json & value) {
+          return id(value, route.type);
+        });
+        if (with_members && xm->contains("member_ids")) {
+          erase_from((*xm)["member_ids"], [this](nlohmann::json & entry) {
+            return !halted() && member(entry);
+          });
+        }
+      }
+    };
+    const auto members_of = [&entity_ids](nlohmann::json & record) {
+      entity_ids(record, true);
+    };
+    if (collection == "data") {
+      entity_ids(body, false);
+      if (list) {
+        related_list(body, "aggregation_sources", route);
+        for_each_item(body, members_of);
+      }
+    } else if (collection == "operations") {
+      if (list) {
+        entity_ids(body, false);
+        for_each_item(body, members_of);
+      } else if (!is_execution(route.item) && body.contains("item") && body["item"].is_object()) {
+        entity_ids(body["item"], true);
+      }
+    } else if (collection == "configurations") {
+      entity_ids(body, false);
+      if (list) {
+        configuration_list(body, route);
+      } else if (auto * xm = x_medkit_of(body)) {
+        field(*xm, "source_app", [this](nlohmann::json & value) {
+          return member(value);
+        });
+      }
+    } else if (collection == "faults") {
+      entity_ids(body, false);
+      if (!list) {
+        snapshots(body);
+      }
+    } else if (collection == "logs") {
+      entity_ids(body, false);
+    } else if (collection == "triggers" || collection == "cyclic-subscriptions") {
+      const auto resources = [this](nlohmann::json & record) {
+        uri_fields(record, {"observed_resource", "event_source"});
+      };
+      resources(body);
+      for_each_item(body, resources);
+    } else if (collection == "scripts" && !is_execution(route.item)) {
+      const auto links = [this](nlohmann::json & record) {
+        uri_fields(record, {"href"});
+        link_values(record);
+      };
+      links(body);
+      for_each_item(body, links);
+    }
+  }
+
+  /// The entity URIs `keys` of `record`.
+  void uri_fields(nlohmann::json & record, std::initializer_list<const char *> keys) {
+    for (const char * key : keys) {
       field(record, key, [this](nlohmann::json & value) {
         return value.is_string() && uri(value);
       });
     }
-    if (record.contains("_links") && record["_links"].is_object()) {
-      auto & links = record["_links"];
-      std::vector<std::string> removed;
-      for (auto it = links.begin(); it != links.end() && !halted(); ++it) {
-        if (it.value().is_string() && uri(it.value())) {
-          removed.push_back(it.key());
-        }
-      }
-      for (const auto & key : removed) {
-        links.erase(key);
+  }
+
+  /// The entity URIs a `_links` object of `record` holds.
+  void link_values(nlohmann::json & record) {
+    if (!record.contains("_links") || !record["_links"].is_object()) {
+      return;
+    }
+    auto & links = record["_links"];
+    std::vector<std::string> removed;
+    for (auto it = links.begin(); it != links.end() && !halted(); ++it) {
+      if (it.value().is_string() && uri(it.value())) {
+        removed.push_back(it.key());
       }
     }
-    if (record.contains("x-medkit") && record["x-medkit"].is_object()) {
-      auto & xm = record["x-medkit"];
-      field(xm, "entity_id", [this, &route](nlohmann::json & value) {
-        return id(value, route.type);
-      });
-      if (xm.contains("member_ids")) {
-        erase_from(xm["member_ids"], [this](nlohmann::json & entry) {
-          return !halted() && member(entry);
-        });
+    for (const auto & key : removed) {
+      links.erase(key);
+    }
+  }
+
+  /// The entries of `x-medkit.<key>` of `record` that name the route entity or a member.
+  void related_list(nlohmann::json & record, const char * key, const ResourceRoute & route) {
+    auto * xm = x_medkit_of(record);
+    if (xm == nullptr || !xm->contains(key)) {
+      return;
+    }
+    erase_from((*xm)[key], [this, &route](nlohmann::json & entry) {
+      return !halted() && route_or_member(entry, route);
+    });
+  }
+
+  /// A configuration list: its `x-medkit.parameters` and `x-medkit.source_ids`,
+  /// each item, and the fields of a reset's multi-status.
+  void configuration_list(nlohmann::json & body, const ResourceRoute & route) {
+    if (auto * xm = x_medkit_of(body); xm != nullptr && xm->contains("parameters") && (*xm)["parameters"].is_array()) {
+      for (auto & parameter : (*xm)["parameters"]) {
+        if (auto * parameter_xm = x_medkit_of(parameter)) {
+          field(*parameter_xm, "source", [this](nlohmann::json & value) {
+            return member(value);
+          });
+        }
       }
-      if (configuration_item) {
-        field(xm, "source", [this](nlohmann::json & value) {
-          return member(value);
+    }
+    related_list(body, "source_ids", route);
+    for_each_item(body, [this](nlohmann::json & item) {
+      configuration_item(item);
+    });
+    field(body, "entity_id", [this, &route](nlohmann::json & value) {
+      return id(value, route.type);
+    });
+    if (body.contains("results") && body["results"].is_array()) {
+      for (auto & result : body["results"]) {
+        if (result.is_object()) {
+          field(result, "app_id", [this](nlohmann::json & value) {
+            return id(value, SovdEntityType::APP);
+          });
+        }
+      }
+    }
+  }
+
+  /// A configuration item: `x-medkit.source` names its member, and an `id`
+  /// qualified by that source (`<source>:<name>`) names it in its member half,
+  /// which takes the served member too: the single-item routes split the id the
+  /// same way.
+  void configuration_item(nlohmann::json & item) {
+    auto * xm = x_medkit_of(item);
+    if (xm == nullptr || !xm->contains("source") || !(*xm)["source"].is_string()) {
+      return;
+    }
+    const std::string source = (*xm)["source"].get<std::string>();
+    if (member((*xm)["source"])) {
+      xm->erase("source");
+      return;
+    }
+    const std::string & served = (*xm)["source"].get_ref<const std::string &>();
+    if (served == source || !item.contains("id") || !item["id"].is_string()) {
+      return;
+    }
+    const std::string & qualified = item["id"].get_ref<const std::string &>();
+    if (qualified.size() <= source.size() || qualified.compare(0, source.size(), source) != 0 ||
+        qualified[source.size()] != ':') {
+      return;
+    }
+    std::string served_id = served + qualified.substr(source.size());
+    if (!charge(qualified, served_id)) {
+      return;
+    }
+    item["id"] = std::move(served_id);
+  }
+
+  /// The `bulk_data_uri` of each snapshot of a fault's `environment_data`.
+  void snapshots(nlohmann::json & body) {
+    if (!body.contains("environment_data") || !body["environment_data"].is_object() ||
+        !body["environment_data"].contains("snapshots") || !body["environment_data"]["snapshots"].is_array()) {
+      return;
+    }
+    for (auto & snapshot : body["environment_data"]["snapshots"]) {
+      if (snapshot.is_object()) {
+        field(snapshot, "bulk_data_uri", [this](nlohmann::json & value) {
+          return api_relative_uri(value);
         });
       }
     }
   }
 
   /// The IDs an error body's `parameters` carry: the route entity's, those
-  /// named by their type, and members.
+  /// named by their type, members, and the echo of a refused `resource`.
   void error_parameters(nlohmann::json & parameters, const ResourceRoute & route) {
     field(parameters, "entity_id", [this, &route](nlohmann::json & value) {
       return id(value, route.type);
@@ -435,13 +553,18 @@ class ServedIdWalk {
         return id(value, key_type);
       });
     }
-    field(parameters, "member_id", [this](nlohmann::json & value) {
-      return member(value);
-    });
+    for (const char * key : {"member_id", "source_app"}) {
+      field(parameters, key, [this](nlohmann::json & value) {
+        return member(value);
+      });
+    }
     if (parameters.contains("member_ids")) {
       erase_from(parameters["member_ids"], [this](nlohmann::json & entry) {
         return !halted() && member(entry);
       });
+    }
+    if (parameters.contains("parameter") && parameters["parameter"] == "resource") {
+      uri_fields(parameters, {"value"});
     }
   }
 
@@ -930,19 +1053,29 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
   return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url), root_type, items).run(body);
 }
 
-ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path,
+ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path, int status,
                                                const std::string & peer, const std::string & peer_url,
                                                const std::shared_ptr<const PeerIdIndex> & peer_ids) {
-  const auto segment = locate_entity_segment(peer_path);
+  auto segment = locate_entity_segment(peer_path);
   if (peer.empty() || !segment) {
     return ServedIdRewrite::kUnchanged;
+  }
+  // A nested route (`/components/<parent>/subcomponents/<child>/...`) is a route of the child.
+  if (auto nested = locate_nested_entity_segment(peer_path, *segment)) {
+    segment = nested;
   }
   ServedIdWalk::ResourceRoute route;
   route.type = segment->type;
   route.id = peer_path.substr(segment->id_pos, segment->id_len);
+  route.error = status >= 400;
   if (segment->has_subpath) {
+    const size_t path_end = std::min(peer_path.find_first_of("?#"), peer_path.size());
     const size_t start = segment->id_pos + segment->id_len + 1;
-    route.collection = peer_path.substr(start, peer_path.find_first_of("/?#", start) - start);
+    const size_t slash = std::min(peer_path.find('/', start), path_end);
+    route.collection = peer_path.substr(start, slash - start);
+    if (slash < path_end) {
+      route.item = peer_path.substr(slash + 1, path_end - slash - 1);
+    }
   }
   return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url)).run_resource(body, route);
 }

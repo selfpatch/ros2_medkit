@@ -626,15 +626,19 @@ that names no ``type`` is of the type its route asked for, and its ``id`` and
 
 The answers of the resource routes - data, operations, configurations, faults,
 logs, triggers, cyclic subscriptions, scripts - under any method and status,
-errors included, are rewritten the same way in the fields that name an entity:
-``observed_resource`` and ``event_source`` of a trigger or a subscription,
-``href`` and ``_links`` of a script, ``bulk_data_uri`` of a fault's rosbag
-snapshot, ``x-medkit.entity_id``, the member IDs (``x-medkit.member_ids``,
-``x-medkit.source`` of a configuration item, ``source_ids``,
-``aggregation_sources``) and the IDs of an error's ``parameters``
+errors included, are rewritten the same way in the SOVD envelope fields that
+name an entity, chosen by the route: ``observed_resource`` and
+``event_source`` of a trigger or a subscription, ``href`` and ``_links`` of a
+script, ``bulk_data_uri`` of a fault's rosbag snapshot, ``x-medkit.entity_id``
+(of an operation detail's ``item`` too), the member IDs
+(``x-medkit.member_ids``, ``x-medkit.source`` and ``x-medkit.source_app`` of a
+configuration, the member half of a configuration id, ``source_ids``, a data
+list's ``aggregation_sources``) and the IDs of an error's ``parameters``
 (``entity_id``, ``app_id``, ``component_id``, ``area_id``, ``function_id``,
-``member_id``, ``member_ids``). The full list is in the aggregation design
-document. ``POST /apps/arm__camera/triggers`` answers with
+``member_id``, ``member_ids``, ``source_app``, and the echo of a refused
+``resource``). A payload is not read: a data value, a parameter value, an
+execution's parameters and result, or any other key of a plugin's answer. The
+full list is in the aggregation design document. ``POST /apps/arm__camera/triggers`` answers with
 ``event_source: /api/v1/apps/arm__camera/triggers/<id>/events``, not the
 peer's ``/api/v1/apps/camera/...``. The ``resource`` a trigger or a cyclic
 subscription is created with is translated the other way: a client names the

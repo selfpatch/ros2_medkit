@@ -277,6 +277,46 @@ std::string path_on_peer(const std::string & path, const EntityInfo & entity) {
   return path;
 }
 
+/// `peer_path` with the member half of a configuration id
+/// (`<entity>/configurations/<member>:<name>`) named by the id `peer` knows the
+/// member by. A forwarded configuration list names the member by its served id
+/// (rewrite_resource_to_served_ids), and the peer splits the id against its
+/// own members. A half that names no member routed to `peer` goes as it came.
+std::string configuration_on_peer(const std::string & peer_path, const std::string & peer,
+                                  const ThreadSafeEntityCache & cache) {
+  auto segment = locate_entity_segment(peer_path);
+  if (segment) {
+    if (auto nested = locate_nested_entity_segment(peer_path, *segment)) {
+      segment = nested;
+    }
+  }
+  static constexpr std::string_view kConfigurations = "/configurations/";
+  if (!segment || !segment->has_subpath ||
+      peer_path.compare(segment->id_pos + segment->id_len, kConfigurations.size(), kConfigurations) != 0) {
+    return peer_path;
+  }
+  const size_t member_pos = segment->id_pos + segment->id_len + kConfigurations.size();
+  const size_t colon = peer_path.find(':', member_pos);
+  if (colon == std::string::npos) {
+    return peer_path;
+  }
+  const std::string member = peer_path.substr(member_pos, colon - member_pos);
+  if (!validate_entity_id(member)) {
+    return peer_path;
+  }
+  // routed_to is the peer the merge routes the entity to (find_owning_peer).
+  std::string on_peer;
+  if (auto app = cache.get_app(member); app && app->routed_to == peer) {
+    on_peer = peer_entity_id(*app, peer);
+  } else if (auto component = cache.get_component(member); component && component->routed_to == peer) {
+    on_peer = peer_entity_id(*component, peer);
+  }
+  if (on_peer.empty() || on_peer == member) {
+    return peer_path;
+  }
+  return peer_path.substr(0, member_pos) + on_peer + peer_path.substr(colon);
+}
+
 /// The body `req` goes to the peer `entity` is routed to with, when it is not
 /// the one the client sent. The `resource` of a trigger or a cyclic
 /// subscription it creates (`POST <entity>/triggers`,
@@ -464,9 +504,15 @@ void translate_forwarded_location(httplib::Response & res, const std::string & p
   }
 }
 
-/// True for a route under an entity's `bulk-data`.
+/// True for a route under an entity's `bulk-data`, the entity of a nested
+/// route (`/components/<parent>/subcomponents/<child>/bulk-data/...`) included.
 bool is_bulk_data_route(const std::string & path) {
-  const auto segment = locate_entity_segment(path);
+  auto segment = locate_entity_segment(path);
+  if (segment) {
+    if (auto nested = locate_nested_entity_segment(path, *segment)) {
+      segment = nested;
+    }
+  }
   if (!segment || !segment->has_subpath) {
     return false;
   }
@@ -498,7 +544,7 @@ void rewrite_forwarded_resource(const std::string & peer_path, const std::string
   if (body.is_discarded()) {
     return;
   }
-  switch (rewrite_resource_to_served_ids(body, peer_path, peer, peer_url, peer_ids)) {
+  switch (rewrite_resource_to_served_ids(body, peer_path, res.status, peer, peer_url, peer_ids)) {
     case ServedIdRewrite::kUnchanged:
     case ServedIdRewrite::kTooDeep:
       return;
@@ -625,7 +671,8 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
       return tl::unexpected(ErrorVariant{std::move(err)});
     }
     if (tl_forward_response != nullptr) {
-      const std::string peer_path = path_on_peer(raw_req.path, entity_info);
+      const std::string peer_path =
+          configuration_on_peer(path_on_peer(raw_req.path, entity_info), entity_info.peer_name, cache);
       if (auto body = body_on_peer(raw_req, entity_info)) {
         httplib::Request on_peer = raw_req;
         on_peer.body = std::move(*body);

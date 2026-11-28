@@ -336,6 +336,21 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         response = self._create_subscription()
         self.assertEqual(response.status_code, 201, response.text)
 
+    def test_a_trigger_created_with_the_peers_own_id_is_accepted(self):
+        response = self._create(
+            'triggers', f'{API_BASE_PATH}/apps/{SHARED}/faults',
+            {'trigger_condition': {'condition_type': 'OnChange'}, 'multishot': True})
+        self.assertEqual(response.status_code, 201, response.text)
+
+    def test_a_refused_resource_is_echoed_as_the_client_sent_it(self):
+        sent = f'{API_BASE_PATH}/apps/{RENAMED}'
+        response = self._create(
+            'triggers', sent, {'trigger_condition': {'condition_type': 'OnChange'}})
+        self.assertEqual(response.status_code, 400, response.text)
+        body = response.json()
+        self.assertEqual(body.get('vendor_code'), 'x-medkit-invalid-resource-uri', body)
+        self.assertEqual(body.get('parameters', {}).get('value'), sent, body)
+
     # -------------------------------------------------------- answer bodies
 
     def test_a_trigger_answer_names_the_served_entity(self):
@@ -383,6 +398,17 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         self.assertEqual(
             response.json().get('parameters', {}).get('entity_id'), RENAMED, response.text)
 
+    def test_an_operation_detail_names_the_served_entity(self):
+        listed = requests.get(f'{PRIMARY_URL}/apps/{RENAMED}/operations', timeout=15).json()
+        ids = [item.get('id') for item in listed.get('items', [])]
+        self.assertTrue(ids, listed)
+        response = requests.get(
+            f'{PRIMARY_URL}/apps/{RENAMED}/operations/{quote(ids[0], safe="")}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json().get('item', {}).get('x-medkit', {}).get('entity_id'), RENAMED,
+            response.text)
+
     def test_a_data_read_names_the_served_entity(self):
         items = requests.get(f'{PRIMARY_URL}/apps/{RENAMED}/data', timeout=15).json()
         ids = [i.get('id') for i in items.get('items', [])]
@@ -393,6 +419,44 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(
             response.json().get('x-medkit', {}).get('entity_id'), RENAMED, response.text)
+
+    # ------------------------------------ configurations of a forwarded entity
+
+    def _remote_ecu_item(self, source):
+        response = requests.get(
+            f'{PRIMARY_URL}/components/{PEER_COMPONENT}/configurations', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        # A name with a slash is not one path segment.
+        items = [
+            item for item in response.json().get('items', [])
+            if item.get('x-medkit', {}).get('source') == source
+            and '/' not in item.get('name', '/')]
+        self.assertTrue(items, response.text)
+        return items[0]
+
+    def _remote_ecu_value(self, config_id):
+        return requests.get(
+            f'{PRIMARY_URL}/components/{PEER_COMPONENT}/configurations/'
+            f'{quote(config_id, safe="")}', timeout=15)
+
+    def test_a_forwarded_configuration_id_names_its_member_as_served_and_addresses_it(self):
+        item = self._remote_ecu_item(RENAMED)
+        self.assertEqual(item.get('id'), f'{RENAMED}:{item.get("name")}', item)
+        response = self._remote_ecu_value(item['id'])
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_a_forwarded_configuration_value_names_its_app_as_served(self):
+        name = self._remote_ecu_item(RENAMED).get('name')
+        # A member half in the peer's own id is sent as it is and names the peer's App.
+        response = self._remote_ecu_value(f'{SHARED}:{name}')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json().get('x-medkit', {}).get('source_app'), RENAMED, response.text)
+        # A member of the Component that runs no node: the peer names it in its refusal.
+        missing = self._remote_ecu_value(f'{RENAMED_IDLE}:{PARAM}')
+        self.assertEqual(missing.status_code, 404, missing.text)
+        self.assertEqual(
+            missing.json().get('parameters', {}).get('source_app'), RENAMED_IDLE, missing.text)
 
     # ------------------------------------------- merged function parameters
 

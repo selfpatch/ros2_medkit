@@ -13,14 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A real aggregator against three stand-in peers in this process.
+"""A real aggregator against five stand-in peers in this process.
 
 ``vendor_peer`` declares App ``camera_driver`` and answers its executions with a
-``Location`` whose id is percent-encoded or plain. It declares App
-``mismatch_app`` whose forwarded detail names another entity.
+``Location`` whose id is percent-encoded or plain; it answers a data read and an
+execution whose payloads hold ``id``, ``href`` and ``entity_id`` keys, and a data
+read of more than a million values. It declares App ``mismatch_app`` whose
+forwarded detail names another entity, and App ``dup``.
 ``hostile_peer`` lists Component ``sensor_y`` and answers its detail with an id
 that holds a newline. ``verbose_peer`` lists Component ``sensor_z`` and answers
-its detail with an id of several kilobytes.
+its detail with an id of several kilobytes. ``file_peer`` lists Component
+``cabinet`` with subcomponent ``drawer``, which stores a JSON file as bulk data.
+The peer with a 200-character name declares App ``dup`` too, so its copy is
+served renamed, and lists its configurations naming it in each item.
 """
 
 import http.server
@@ -47,11 +52,32 @@ AGG_PORT = get_test_port(0)
 VENDOR_PORT = get_test_port(1)
 HOSTILE_PORT = get_test_port(2)
 VERBOSE_PORT = get_test_port(3)
+FILE_PORT = get_test_port(4)
+LONG_PORT = get_test_port(5)
 AGG_URL = f'http://127.0.0.1:{AGG_PORT}{API_BASE_PATH}'
 FORGED = '[WARN] [1700000000.000000000] [forged]: FORGED-LINE'
 LONG_ID = 'z' * 5000
 # The most bytes of a peer's text the aggregator quotes (kMaxQuotedPeerTextBytes).
 QUOTED_BYTES = 256
+
+# A link to an entity no peer declares: the answer rewrite removes it where it reads it.
+GHOST_LINK = f'{API_BASE_PATH}/apps/ghost/manual'
+PAYLOAD = {'id': 'ghost', 'href': GHOST_LINK, 'entity_id': 'ghost'}
+DATA_ANSWER = {'id': 'payload', 'data': PAYLOAD, 'href': GHOST_LINK}
+EXECUTION_ANSWER = {'parameters': PAYLOAD, 'href': GHOST_LINK, 'x-medkit': {'entity_id': 'ghost'}}
+# More values than the aggregator reads (kMaxPeerJsonValues); its x-medkit names an unknown id.
+BIG_ANSWER = json.dumps(
+    {'id': 'big', 'data': [0] * 1_100_000, 'x-medkit': {'entity_id': 'ghost'}}).encode()
+STORED_FILE = {'href': GHOST_LINK, 'note': 'a JSON file stored as bulk data',
+               'x-medkit': {'entity_id': 'ghost'}}
+NESTED_FILE = f'{API_BASE_PATH}/components/cabinet/subcomponents/drawer/bulk-data/files/f1'
+LONG_PEER = 'p' * 200
+DUP_SERVED = f'{LONG_PEER}__dup'
+# Each item names `dup` twice, and each name grows by the peer name and the separator
+# when served: 60,000 items grow past kMaxServedIdRewriteGrowth (10 MB).
+GROWING_CONFIGURATIONS = json.dumps({'items': [
+    {'id': f'dup:p{i}', 'name': f'p{i}', 'x-medkit': {'source': 'dup'}} for i in range(60_000)
+]}).encode()
 
 
 class _Peer(http.server.BaseHTTPRequestHandler):
@@ -66,7 +92,7 @@ class _Peer(http.server.BaseHTTPRequestHandler):
             self._send(200, {'items': []})
 
     def _send(self, status, body, headers=()):
-        data = json.dumps(body).encode()
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
@@ -84,10 +110,14 @@ class _VendorPeer(_Peer):
         f'{API_BASE_PATH}/apps': {'items': [
             {'id': 'camera_driver', 'name': 'Camera Driver'},
             {'id': 'mismatch_app', 'name': 'Mismatch'},
+            {'id': 'dup', 'name': 'Dup'},
         ]},
         f'{API_BASE_PATH}/apps/camera_driver': {
             'id': 'camera_driver', 'name': 'Camera Driver', 'type': 'app'},
         f'{API_BASE_PATH}/apps/mismatch_app': {'id': 'admin', 'name': 'Admin', 'type': 'app'},
+        f'{API_BASE_PATH}/apps/dup': {'id': 'dup', 'name': 'Dup', 'type': 'app'},
+        f'{API_BASE_PATH}/apps/camera_driver/data/payload': DATA_ANSWER,
+        f'{API_BASE_PATH}/apps/camera_driver/data/big': BIG_ANSWER,
     }
 
     def do_POST(self):  # noqa: N802
@@ -100,6 +130,8 @@ class _VendorPeer(_Peer):
         elif self.path == prefix + 'plain/executions':
             location = f'{API_BASE_PATH}/apps/camera_driver/operations/plain/executions/e2'
             self._send(202, {'id': 'e2', 'status': 'running'}, (('Location', location),))
+        elif self.path == prefix + 'payload/executions':
+            self._send(200, EXECUTION_ANSWER)
         else:
             self._send(404, {'error_code': 'resource-not-found', 'message': self.path})
 
@@ -118,9 +150,32 @@ class _VerbosePeer(_Peer):
     }
 
 
+class _FilePeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/components': {'items': [{'id': 'cabinet', 'name': 'Cabinet'}]},
+        f'{API_BASE_PATH}/components/cabinet': {
+            'id': 'cabinet', 'name': 'Cabinet', 'type': 'component'},
+        f'{API_BASE_PATH}/components/cabinet/subcomponents': {
+            'items': [{'id': 'drawer', 'name': 'Drawer'}]},
+        f'{API_BASE_PATH}/components/drawer': {
+            'id': 'drawer', 'name': 'Drawer', 'type': 'component',
+            'x-medkit': {'parentComponentId': 'cabinet'}},
+        NESTED_FILE: STORED_FILE,
+    }
+
+
+class _LongNamedPeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/apps': {'items': [{'id': 'dup', 'name': 'Dup'}]},
+        f'{API_BASE_PATH}/apps/dup': {'id': 'dup', 'name': 'Dup', 'type': 'app'},
+        f'{API_BASE_PATH}/apps/dup/configurations': GROWING_CONFIGURATIONS,
+    }
+
+
 def generate_test_description():
     for port, handler in ((VENDOR_PORT, _VendorPeer), (HOSTILE_PORT, _HostilePeer),
-                          (VERBOSE_PORT, _VerbosePeer)):
+                          (VERBOSE_PORT, _VerbosePeer), (FILE_PORT, _FilePeer),
+                          (LONG_PORT, _LongNamedPeer)):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
     aggregator = create_gateway_node(
@@ -134,8 +189,11 @@ def generate_test_description():
             'aggregation.discover': False,
             'aggregation.peer_urls': [f'http://127.0.0.1:{VENDOR_PORT}',
                                       f'http://127.0.0.1:{HOSTILE_PORT}',
-                                      f'http://127.0.0.1:{VERBOSE_PORT}'],
-            'aggregation.peer_names': ['vendor_peer', 'hostile_peer', 'verbose_peer'],
+                                      f'http://127.0.0.1:{VERBOSE_PORT}',
+                                      f'http://127.0.0.1:{FILE_PORT}',
+                                      f'http://127.0.0.1:{LONG_PORT}'],
+            'aggregation.peer_names': ['vendor_peer', 'hostile_peer', 'verbose_peer',
+                                       'file_peer', LONG_PEER],
         })
     return launch.LaunchDescription([
         aggregator, launch_testing.actions.ReadyToTest(),
@@ -159,6 +217,19 @@ class TestPeerStandInForwarding(unittest.TestCase):
                 pass
             time.sleep(DISCOVERY_INTERVAL)
         raise AssertionError(f'vendor_peer never merged: {ids}')
+
+    def _until(self, path, check):
+        """Poll `path` on the aggregator until `check` holds for its 200 answer."""
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        body = None
+        while time.monotonic() < deadline:
+            response = requests.get(f'{AGG_URL}{path}', timeout=5)
+            if response.status_code == 200:
+                body = response.json()
+                if check(body):
+                    return
+            time.sleep(DISCOVERY_INTERVAL)
+        self.fail(f'{path} never matched: {body}')
 
     def _execute(self, operation):
         return requests.post(
@@ -201,6 +272,36 @@ class TestPeerStandInForwarding(unittest.TestCase):
             quoted_id = len(quoted) - len(quoted.lstrip('z'))
             self.assertGreaterEqual(quoted_id, 64, line[:200])
             self.assertLessEqual(quoted_id, QUOTED_BYTES, f'{len(line)} bytes: {line[:200]}')
+
+    def test_a_data_payload_is_passed_on_as_sent(self):
+        response = requests.get(f'{AGG_URL}/apps/camera_driver/data/payload', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), DATA_ANSWER)
+
+    def test_an_execution_answer_is_passed_on_as_sent(self):
+        response = self._execute('payload')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), EXECUTION_ANSWER)
+
+    def test_an_answer_past_the_value_bound_is_passed_on_as_sent(self):
+        response = requests.get(f'{AGG_URL}/apps/camera_driver/data/big', timeout=30)
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        self.assertEqual(response.content, BIG_ANSWER)
+
+    def test_a_json_file_under_a_nested_bulk_data_route_is_served_as_stored(self):
+        self._until('/components/cabinet/subcomponents',
+                    lambda body: 'drawer' in {i.get('id') for i in body.get('items', [])})
+        response = requests.get(f'http://127.0.0.1:{AGG_PORT}{NESTED_FILE}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), STORED_FILE)
+
+    def test_an_answer_that_would_grow_past_the_bound_is_refused(self):
+        self._until('/apps',
+                    lambda body: DUP_SERVED in {i.get('id') for i in body.get('items', [])})
+        response = requests.get(f'{AGG_URL}/apps/{DUP_SERVED}/configurations', timeout=30)
+        self.assertEqual(response.status_code, 502, response.text[:300])
+        self.assertEqual(response.json().get('vendor_code'), 'x-medkit-peer-invalid-response',
+                         response.text)
 
     def test_a_refused_detail_is_reported_as_an_invalid_answer(self):
         response = requests.get(f'{AGG_URL}/apps/mismatch_app', timeout=15)

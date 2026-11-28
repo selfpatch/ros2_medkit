@@ -508,32 +508,50 @@ classification pass over the full Component set:
   entities it is about in the peer's IDs too: a trigger created on
   ``peer__x`` comes back from the peer with
   ``event_source: /api/v1/apps/x/triggers/t/events``, which through this
-  gateway names the local ``x``. Its fields that name an
-  entity are rewritten (``rewrite_resource_to_served_ids``), and no others, so
-  a value a resource carries - a ROS message, a parameter value - is never
-  walked. "Record" is the body and each object of its ``items``:
+  gateway names the local ``x``. The fields of the SOVD envelope that name an
+  entity are rewritten (``rewrite_resource_to_served_ids``), chosen by the
+  route - the collection after the entity, the child entity of a nested
+  route, and whether an item follows - and no others. A payload is not
+  read: a data value, a parameter value, an execution's parameters and
+  result, or any other key of a plugin's answer, whatever it holds
+  (``href``, ``id``, ``entity_id``):
 
-  - entity URIs: ``observed_resource`` and ``event_source`` of a record
-    (triggers, cyclic subscriptions), ``href`` and every ``_links`` value of a
-    record (scripts), and ``bulk_data_uri`` of each
-    ``environment_data.snapshots`` entry of a fault, a path below the API root;
-  - the route entity's ID: ``x-medkit.entity_id`` of a record (data,
-    operations, configurations, faults, logs), and ``entity_id`` of a
-    configuration reset's multi-status;
-  - member IDs: ``x-medkit.member_ids`` of a record, ``x-medkit.source`` of a
-    configuration item and of each entry of a configuration list's
-    ``x-medkit.parameters``, and ``app_id`` of each ``results`` entry of a
-    configuration reset's multi-status;
-  - the route entity's or a member's ID: the entries of a configuration list's
-    ``x-medkit.source_ids`` and of a data list's
-    ``x-medkit.aggregation_sources``;
-  - in an error body (one with an ``error_code``): ``parameters.entity_id``,
-    ``app_id``, ``component_id``, ``area_id``, ``function_id``, ``member_id``
-    and ``member_ids``.
+  - ``/data``: ``x-medkit.entity_id`` and ``x-medkit.aggregation_sources`` of
+    the list, ``x-medkit.entity_id`` and ``x-medkit.member_ids`` of each item,
+    ``x-medkit.entity_id`` of an item read or written;
+  - ``/operations``: ``x-medkit.entity_id`` of the list,
+    ``x-medkit.entity_id`` and ``x-medkit.member_ids`` of each item and of the
+    ``item`` of a detail; nothing of an execution;
+  - ``/configurations``: ``x-medkit.entity_id`` and ``x-medkit.source_ids`` of
+    the list, ``x-medkit.source`` of each entry of its
+    ``x-medkit.parameters``, and of each item ``x-medkit.source`` with the
+    member half of an ``id`` qualified by that source (``<source>:<name>``);
+    ``entity_id`` and each ``results`` entry's ``app_id`` of a reset's
+    multi-status; ``x-medkit.entity_id`` and ``x-medkit.source_app`` of a
+    value;
+  - ``/faults``: ``x-medkit.entity_id`` of the list, ``bulk_data_uri`` of each
+    ``environment_data.snapshots`` entry of a fault, a path below the API
+    root;
+  - ``/logs``: ``x-medkit.entity_id``;
+  - ``/triggers``, ``/cyclic-subscriptions``: ``observed_resource`` and
+    ``event_source`` of the answer and of each item;
+  - ``/scripts``: ``href`` and the ``_links`` values of the answer and of
+    each item; nothing of an execution;
+  - an error (status 400 or above), on any route: ``parameters.entity_id``,
+    ``app_id``, ``component_id``, ``area_id`` and ``function_id`` as IDs of
+    that type, ``member_id``, ``source_app`` and the entries of
+    ``member_ids`` as member IDs, and ``value`` when ``parameter`` is
+    ``resource``, the echo of the entity URI the peer was sent.
 
+  ``x-medkit.entity_id`` names the route entity, the entries of
+  ``source_ids`` and ``aggregation_sources`` the route entity or a member.
   A reference to an entity not served here is removed: the field, or the
-  entry of a list. Only a JSON body is read, and under ``bulk-data`` only an
-  error: a download is the peer's file, which may itself be JSON. A body past
+  entry of a list. A configuration id a client sends back with a served member
+  half (``peer__x:gain``) is sent to the peer with the peer's id for the
+  member (``x:gain``, ``configuration_on_peer``), so the id the list names
+  addresses the item. Only a JSON body is read, its media type matched in any
+  case, and under ``bulk-data`` only an error, a nested route's included: a
+  download is the peer's file, which may itself be JSON. A body past
   the depth or value bound below is passed on as sent: it cannot be parsed and
   serialized safely, and a large ROS message value, an image read, is an
   answer that reaches the value bound. A body whose rewrite would pass the
