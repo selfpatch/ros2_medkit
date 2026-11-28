@@ -2744,8 +2744,10 @@ that id: a component and an app both named ``x`` both see a fault reported
 under ``x``, and an entity that does not hold the id sees none of it. Each
 trigger fires once for the fault: when the app ``x`` is one of the apps under
 the component ``x``, the component's trigger gets it through the hierarchy
-only. A bare id no entity holds is taken as the id of an app discovery has not
-listed yet, so a trigger on that app, restored before discovery, fires.
+only. A fault under a bare id no entity holds, such as the id of an entity
+discovery has not listed yet, names no entity type and is matched by its id
+alone: a trigger on that id restored before discovery fires, whatever the type
+of its entity.
 
 **Observable resource collections:**
 
