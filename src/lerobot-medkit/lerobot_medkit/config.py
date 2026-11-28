@@ -131,6 +131,27 @@ class FrozenCameraConfig:
 
 
 @dataclasses.dataclass
+class TopicsConfig:
+    """What the policy got and did, on ROS 2 topics of the policy app, for the recordings."""
+
+    enabled: bool = True
+    # Empty: /lerobot/<component id, - as _>. Under it: observation/state,
+    # observation/images/<name>, action, inference_ms.
+    namespace: str = ''
+    # Processed camera images are float32 (about 0.9 MB per 320x240 frame): send
+    # one every this many steps, and only while something subscribes. The state,
+    # the action and the inference time go every step.
+    image_every: int = 10
+
+    def validate(self, where):
+        _expect(f'{where}.enabled', self.enabled, bool)
+        _expect(f'{where}.namespace', self.namespace, str)
+        if self.namespace and not TOPIC.fullmatch(self.namespace):
+            raise ValueError(f'{where}.namespace {self.namespace!r}: an absolute topic name')
+        _integer(f'{where}.image_every', self.image_every, 1, MAX_WINDOW)
+
+
+@dataclasses.dataclass
 class MedkitConfig:
     # The id of the LeRobot component in ros2_medkit. Empty: `<robot id>-lerobot`,
     # from the robot given to attach() (`--robot.id` of lerobot-rollout); attach()
@@ -145,6 +166,7 @@ class MedkitConfig:
     rclpy: RclpyConfig = dataclasses.field(default_factory=RclpyConfig)
     slow_inference: SlowInferenceConfig = dataclasses.field(default_factory=SlowInferenceConfig)
     frozen_camera: FrozenCameraConfig = dataclasses.field(default_factory=FrozenCameraConfig)
+    topics: TopicsConfig = dataclasses.field(default_factory=TopicsConfig)
 
     def __post_init__(self):
         _expect('component_id', self.component_id, str)
@@ -159,6 +181,7 @@ class MedkitConfig:
         self.rclpy.validate('rclpy')
         self.slow_inference.validate('slow_inference')
         self.frozen_camera.validate('frozen_camera')
+        self.topics.validate('topics')
 
 
 def _build(cls, values, where):

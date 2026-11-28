@@ -26,3 +26,10 @@ lerobot_medkit:
     # camera name -> source_id. A camera a ROS 2 node publishes: the node's full name
     # (/so101/so101_sim). Empty: robot.camera_sources, else the component.
     sources: {}
+  # What the policy got and did, on topics of the policy app, for recordings:
+  # observation/state, observation/images/<name> (float32 after preprocessing),
+  # action (robot units), inference_ms, under /lerobot/<component id, - as _>.
+  topics:
+    enabled: true
+    namespace: ""
+    image_every: 10         # processed images are ~0.9 MB per 320x240 frame
