@@ -362,6 +362,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("aggregation.write_timeout_ms", 5000);
   declare_parameter("aggregation.request_deadline_ms", 30000);
   declare_parameter("aggregation.fetch_deadline_ms", 10000);
+  declare_parameter("aggregation.fetch_deadline_per_entity_ms", 5);
   declare_parameter("aggregation.announce", false);
   declare_parameter("aggregation.discover", false);
   declare_parameter("aggregation.mdns_service", std::string("_medkit._tcp.local"));
@@ -1287,25 +1288,29 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   if (get_parameter("aggregation.enabled").as_bool()) {
     AggregationConfig agg_config;
     agg_config.enabled = true;
-    // Documented range 100-600000 ms for every budget and both deadlines. A ROS parameter is
-    // int64 and `declare_parameter<int>` narrows silently, so a value above
-    // INT_MAX wraps back into the legal band and passes any check made after
-    // the narrowing - clamp on the int64 first, narrow second.
-    auto clamp_budget_ms = [this](const char * key) {
-      constexpr int64_t kMinBudgetMs = 100;
-      constexpr int64_t kMaxBudgetMs = 600000;
+    // Documented range 100-600000 ms for every budget and both deadlines, 0-1000 ms for the fetch deadline per
+    // entity. A ROS parameter is int64 and `declare_parameter<int>` narrows silently, so a value above INT_MAX
+    // wraps back into the legal band and passes any check made after the narrowing - clamp on the int64 first,
+    // narrow second.
+    auto clamp_ms = [this](const char * key, int64_t lo, int64_t hi) {
       const int64_t raw = get_parameter(key).as_int();
-      const int64_t used = std::clamp<int64_t>(raw, kMinBudgetMs, kMaxBudgetMs);
+      const int64_t used = std::clamp<int64_t>(raw, lo, hi);
       if (used != raw) {
         RCLCPP_WARN(get_logger(), "%s %" PRId64 " clamped to %" PRId64, key, raw, used);
       }
       return static_cast<int>(used);
+    };
+    auto clamp_budget_ms = [&clamp_ms](const char * key) {
+      constexpr int64_t kMinBudgetMs = 100;
+      constexpr int64_t kMaxBudgetMs = 600000;
+      return clamp_ms(key, kMinBudgetMs, kMaxBudgetMs);
     };
     agg_config.timeout_ms = clamp_budget_ms("aggregation.timeout_ms");
     agg_config.forward_timeout_ms = clamp_budget_ms("aggregation.forward_timeout_ms");
     agg_config.write_timeout_ms = clamp_budget_ms("aggregation.write_timeout_ms");
     agg_config.request_deadline_ms = clamp_budget_ms("aggregation.request_deadline_ms");
     agg_config.fetch_deadline_ms = clamp_budget_ms("aggregation.fetch_deadline_ms");
+    agg_config.fetch_deadline_per_entity_ms = clamp_ms("aggregation.fetch_deadline_per_entity_ms", 0, 1000);
     // A forward budget below the metadata budget inverts what the split is for:
     // the path carrying the peer's real work would be cut off before the path
     // that only reads its description. Report it rather than serve it, because

@@ -18,10 +18,12 @@
 A stand-in peer lists APP_COUNT apps and answers each app's operations and data
 after APP_DELAY_S, as an overloaded ECU answers every request slowly. Each
 request is well inside its read budget and its deadline; a whole read of the
-peer takes 2 * APP_COUNT * APP_DELAY_S, far past the default
-``aggregation.fetch_deadline_ms``. A local node starts while a gateway with the
-default reads the peer. A second gateway reads the same peer with the key set
-lower, and a third reads a peer that answers at once.
+peer takes 2 * APP_COUNT * APP_DELAY_S, far past the default fetch deadline of
+10 s plus 5 ms for each of its APP_COUNT apps. A local node starts while a
+gateway with the defaults reads the peer. Two more gateways read the same peer,
+one with ``aggregation.fetch_deadline_ms`` set lower and one with
+``aggregation.fetch_deadline_per_entity_ms`` at 0, and a fourth reads a peer
+that answers at once.
 
 Each case waits for its own condition: the time the local node is first served
 is recorded by a watcher that runs from launch on.
@@ -57,20 +59,25 @@ EXPLICIT_GATEWAY_PORT = get_test_port(1)
 NORMAL_GATEWAY_PORT = get_test_port(2)
 SLOW_PEER_PORT = get_test_port(3)
 NORMAL_PEER_PORT = get_test_port(4)
+FIXED_GATEWAY_PORT = get_test_port(5)
 SLOW_GATEWAY_URL = f'http://127.0.0.1:{SLOW_GATEWAY_PORT}{API_BASE_PATH}'
 NORMAL_GATEWAY_URL = f'http://127.0.0.1:{NORMAL_GATEWAY_PORT}{API_BASE_PATH}'
 APP_COUNT = 80
 APP_DELAY_S = 0.3
-# The default of aggregation.fetch_deadline_ms, far below the
-# 2 * APP_COUNT * APP_DELAY_S = 48 s a whole read of the slow peer takes.
+# The defaults of aggregation.fetch_deadline_ms and aggregation.fetch_deadline_per_entity_ms.
 DEFAULT_FETCH_DEADLINE_MS = 10000
+DEFAULT_PER_ENTITY_MS = 5
 EXPLICIT_FETCH_DEADLINE_MS = 3000
+# The deadline of one fetch of the slow peer under the defaults, which names
+# APP_COUNT entities: far below the 2 * APP_COUNT * APP_DELAY_S = 48 s a whole
+# read of it takes.
+SLOW_PEER_DEADLINE_MS = DEFAULT_FETCH_DEADLINE_MS + APP_COUNT * DEFAULT_PER_ENTITY_MS
 DEMO_START_S = 8.0
 # A refresh reads the local graph before it reads its peers and publishes after.
 # A node that appears during one refresh is published by the next: each of the
 # two ends within the fetch deadline. The slack covers the node's own start and
 # the rest of both refreshes.
-SERVED_WITHIN_S = DEMO_START_S + 2 * DEFAULT_FETCH_DEADLINE_MS / 1000.0 + 10.0 * get_time_scale()
+SERVED_WITHIN_S = DEMO_START_S + 2 * SLOW_PEER_DEADLINE_MS / 1000.0 + 10.0 * get_time_scale()
 LOCAL_APP = 'temp_sensor'
 REMOTE_APP_PREFIX = 'remote_app_'
 NORMAL_APPS = {f'normal_app_{i}' for i in range(20)}
@@ -198,21 +205,41 @@ def generate_test_description():
     explicit_gateway = _aggregator(
         'explicit_gateway', EXPLICIT_GATEWAY_PORT, 'slow_peer', SLOW_PEER_PORT,
         {'aggregation.fetch_deadline_ms': EXPLICIT_FETCH_DEADLINE_MS})
+    fixed_gateway = _aggregator(
+        'fixed_gateway', FIXED_GATEWAY_PORT, 'slow_peer', SLOW_PEER_PORT,
+        {'aggregation.fetch_deadline_per_entity_ms': 0})
     normal_gateway = _aggregator(
         'normal_gateway', NORMAL_GATEWAY_PORT, 'normal_peer', NORMAL_PEER_PORT)
     FIRST_SERVED.start(time.monotonic(), SERVED_WITHIN_S + DISCOVERY_TIMEOUT)
     return launch.LaunchDescription([
         slow_gateway,
         explicit_gateway,
+        fixed_gateway,
         normal_gateway,
         TimerAction(period=DEMO_START_S, actions=create_demo_nodes([LOCAL_APP])),
         launch_testing.actions.ReadyToTest(),
-    ]), {'slow_gateway': slow_gateway, 'explicit_gateway': explicit_gateway}
+    ]), {'slow_gateway': slow_gateway, 'explicit_gateway': explicit_gateway,
+         'fixed_gateway': fixed_gateway}
 
 
-def _deadline_warning(deadline_ms):
-    return re.compile(r"\[WARN\].*Failed to fetch entities from peer 'slow_peer': .*"
-                      rf'aggregation\.fetch_deadline_ms \({deadline_ms}ms')
+CUT_LINE = re.compile(
+    r"\[WARN\].*Failed to fetch entities from peer 'slow_peer': .*was not read in full")
+
+
+def _deadline_text(base_ms, per_entity_ms):
+    """Return the pattern of the fetch deadline a cut fetch of the slow peer names."""
+    total_ms = base_ms + APP_COUNT * per_entity_ms
+    return (rf'within its fetch deadline, {total_ms}ms \(aggregation\.fetch_deadline_ms {base_ms} '
+            rf'plus aggregation\.fetch_deadline_per_entity_ms {per_entity_ms} for each of '
+            rf'{APP_COUNT} entities\)')
+
+
+def _first_cut_line(proc_output, process, deadline_ms):
+    """Wait for the first fetch of the slow peer that `process` cut, and return its line."""
+    proc_output.assertWaitFor(CUT_LINE, process=process,
+                              timeout=GATEWAY_STARTUP_TIMEOUT + 2 * deadline_ms / 1000.0)
+    text = ''.join(out.text.decode(errors='replace') for out in proc_output[process])
+    return next(line for line in text.splitlines() if CUT_LINE.search(line))
 
 
 class TestPeerFetchDeadline(unittest.TestCase):
@@ -234,14 +261,16 @@ class TestPeerFetchDeadline(unittest.TestCase):
 
     def test_the_default_fetch_deadline_warns_naming_the_peer_and_the_limit(
             self, proc_output, slow_gateway):
-        proc_output.assertWaitFor(
-            _deadline_warning(DEFAULT_FETCH_DEADLINE_MS), process=slow_gateway,
-            timeout=GATEWAY_STARTUP_TIMEOUT + 2 * DEFAULT_FETCH_DEADLINE_MS / 1000.0)
+        line = _first_cut_line(proc_output, slow_gateway, SLOW_PEER_DEADLINE_MS)
+        self.assertRegex(line, _deadline_text(DEFAULT_FETCH_DEADLINE_MS, DEFAULT_PER_ENTITY_MS))
 
     def test_a_set_fetch_deadline_replaces_the_default(self, proc_output, explicit_gateway):
-        proc_output.assertWaitFor(
-            _deadline_warning(EXPLICIT_FETCH_DEADLINE_MS), process=explicit_gateway,
-            timeout=GATEWAY_STARTUP_TIMEOUT + 2 * EXPLICIT_FETCH_DEADLINE_MS / 1000.0)
+        line = _first_cut_line(proc_output, explicit_gateway, EXPLICIT_FETCH_DEADLINE_MS)
+        self.assertRegex(line, _deadline_text(EXPLICIT_FETCH_DEADLINE_MS, DEFAULT_PER_ENTITY_MS))
+
+    def test_no_budget_per_entity_leaves_the_fixed_deadline(self, proc_output, fixed_gateway):
+        line = _first_cut_line(proc_output, fixed_gateway, DEFAULT_FETCH_DEADLINE_MS)
+        self.assertRegex(line, _deadline_text(DEFAULT_FETCH_DEADLINE_MS, 0))
 
     def test_the_default_fetch_deadline_merges_a_normal_peer_whole(self):
         deadline = time.monotonic() + DISCOVERY_TIMEOUT

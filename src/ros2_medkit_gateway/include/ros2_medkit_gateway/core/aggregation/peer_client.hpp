@@ -154,12 +154,18 @@ struct PeerTimeouts {
   /// capped connect and read budgets.
   int request_deadline_ms{30000};
 
-  /// The longest one entity fetch may run, all its requests together, however
-  /// promptly the peer answers each inside its own deadline. The refresh waits
-  /// for the fetch before it publishes the local entities, so this bounds how
-  /// long an overloaded peer delays them. When it runs out the fetch fails like
-  /// any incomplete one.
+  /// The fixed part of the longest one entity fetch may run, all its requests
+  /// together, however promptly the peer answers each inside its own
+  /// deadline. The refresh waits for the fetch before it publishes the local
+  /// entities, so this bounds how long an overloaded peer delays them. When it
+  /// runs out the fetch fails like any incomplete one.
   int fetch_deadline_ms{10000};
+
+  /// The part of the fetch deadline that grows with the peer: this much more
+  /// for each entity its lists name, counted as the lists are read. A fetch
+  /// makes requests per entity, so a larger peer needs longer. 0 leaves the
+  /// fixed part.
+  int fetch_deadline_per_entity_ms{5};
 
   /// Every read, connect and write budget set to the same value - the
   /// pre-split shape, for a caller that is not testing the split. The request
@@ -347,8 +353,9 @@ class PeerClient {
    * would keep more of the peer than its bounds allow: more than 1000
    * operations or data items for one App, more than 250,000 records or 16 MiB
    * of text in all. So does a fetch still running at its deadline
-   * (PeerTimeouts::fetch_deadline_ms): the request it is making then is
-   * stopped, and no other is started. Two statuses do carry a meaning of their
+   * (PeerTimeouts::fetch_deadline_ms, plus fetch_deadline_per_entity_ms for
+   * each entity the lists name): the request it is making then is stopped,
+   * and no other is started. Two statuses do carry a meaning of their
    * own and are read rather than failed:
    *
    * - 404 on a nested collection route: the peer predates the route. Those

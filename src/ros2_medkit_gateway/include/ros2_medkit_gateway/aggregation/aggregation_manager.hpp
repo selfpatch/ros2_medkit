@@ -88,9 +88,13 @@ struct AggregationConfig {
   /// keeps sending (PeerTimeouts::request_deadline_ms).
   int request_deadline_ms{30000};
 
-  /// The longest one entity fetch from a peer may run, all its requests
-  /// together (PeerTimeouts::fetch_deadline_ms).
+  /// The fixed part of the longest one entity fetch from a peer may run, all
+  /// its requests together (PeerTimeouts::fetch_deadline_ms).
   int fetch_deadline_ms{10000};
+
+  /// The part of the fetch deadline per entity the peer's lists name
+  /// (PeerTimeouts::fetch_deadline_per_entity_ms).
+  int fetch_deadline_per_entity_ms{5};
 
   /// The budgets above in the shape PeerClient takes them.
   ///
@@ -109,7 +113,8 @@ struct AggregationConfig {
                         forward_timeout_ms,
                         write_timeout_ms,
                         request_deadline_ms,
-                        fetch_deadline_ms};
+                        fetch_deadline_ms,
+                        fetch_deadline_per_entity_ms};
   }
 
   bool announce{false};

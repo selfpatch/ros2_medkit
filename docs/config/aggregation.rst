@@ -115,20 +115,40 @@ Core Parameters
    * - ``aggregation.fetch_deadline_ms``
      - int
      - ``10000``
-     - The longest this gateway spends reading one peer's entities in one
-       refresh, all its requests together. A refresh publishes this gateway's
-       own entities only after it has read every peer, and reading a peer
-       takes a request per entity, so an overloaded ECU that answers every
-       request slowly, each one inside ``aggregation.request_deadline_ms``,
-       would otherwise delay this gateway's own entities for as long as the
-       whole read takes. At the limit the request in progress is stopped and
-       the peer is not read further this round: its last complete entity list
-       stays (see Peer Refresh Completeness), a warning names the peer and the
-       limit, and the local entities are published on time. A healthy peer is
-       read in well under a second. Raise the value when a very large peer
-       needs longer to be read whole: the warning comes back on every refresh
-       while it does. Time spent reading the answers counts too: the limit is
-       wall-clock time. Range 100-600000, clamped and logged as above.
+     - The fixed part of the longest this gateway spends reading one peer's
+       entities in one refresh, all its requests together; the limit is this
+       plus ``aggregation.fetch_deadline_per_entity_ms`` for each entity the
+       peer lists. A refresh publishes this gateway's own entities only after
+       it has read every peer, so an overloaded ECU that answers every request
+       slowly, each one inside ``aggregation.request_deadline_ms``, would
+       otherwise delay this gateway's own entities for as long as the whole
+       read takes. At the limit the request in progress is stopped and the
+       peer is not read further this round: its last complete entity list
+       stays (see Peer Refresh Completeness), a warning names the peer, the
+       limit and both keys, and the local entities are published on time.
+       Reading a peer takes one request per entity detail and nested list,
+       each on a new connection. Measured on an x86 host, a peer at the caps
+       (1000 entities of each type, 6004 requests) was read in 5-6.5 s
+       unthrottled, about 1 ms per request, and in 13 s, about 2 ms per
+       request, with the peer limited to 0.35 CPU.
+       With the defaults the limit for a peer at the caps is 30 s. Raise
+       either key when a very large or slow peer needs longer to be read
+       whole: the warning comes back on every refresh while it does. The
+       limit is wall-clock time, so reading the answers between requests
+       counts too. It bounds the requests: one still running at the limit is
+       stopped and none starts after it, but the answer that arrived last is
+       still parsed, so a fetch can end after the limit by the time that
+       parse takes. Range 100-600000, clamped and logged as above.
+   * - ``aggregation.fetch_deadline_per_entity_ms``
+     - int
+     - ``5``
+     - The part of the fetch limit that grows with the peer: this much more
+       for each entity the peer's lists name, Areas, Components, Apps and
+       Functions, nested ones included, counted as the lists are read. A
+       fetch makes requests per entity, so a peer with more entities needs
+       longer; at the caps (1000 entities of each type) the default adds
+       20 s to ``aggregation.fetch_deadline_ms``. ``0`` leaves the fixed
+       limit. Range 0-1000, clamped and logged as above.
 
 .. note::
 
@@ -694,7 +714,8 @@ the route has no other meaning for, an oversized body, a body nested more than
 64 levels deep or holding more than 1,000,000 values, a refresh keeping more of the
 peer than its bounds allow (both in Peer Response Limits), unparsable JSON, a field of the wrong type (a name that is a number, a tag that
 is not a string), a request still unanswered at ``aggregation.request_deadline_ms``,
-a fetch still running at ``aggregation.fetch_deadline_ms`` -
+a fetch still running at its deadline (``aggregation.fetch_deadline_ms`` plus
+``aggregation.fetch_deadline_per_entity_ms`` for each entity the peer lists) -
 the refresh for that peer is discarded whole. A partial picture is never published
 as a complete one, and the peer's last complete declaration is left in place.
 
