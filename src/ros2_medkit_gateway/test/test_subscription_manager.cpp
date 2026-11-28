@@ -123,6 +123,24 @@ TEST_F(SubscriptionManagerTest, GeneratesUniqueIds) {
   EXPECT_NE(r1->id, r2->id);
 }
 
+// --- Entities sharing an id ---
+
+// An App and a Component share the id "x": list() names the entity by type and id.
+TEST_F(SubscriptionManagerTest, ListReturnsOnlyTheSubscriptionsOfTheNamedType) {
+  auto on_app = mgr_.create("x", "apps", "/api/v1/apps/x/data/t", "data", "/t", "sse", CyclicInterval::FAST, 60);
+  auto on_comp =
+      mgr_.create("x", "components", "/api/v1/components/x/data/t", "data", "/t", "sse", CyclicInterval::FAST, 60);
+  ASSERT_TRUE(on_app.has_value());
+  ASSERT_TRUE(on_comp.has_value());
+
+  auto app_list = mgr_.list(SovdEntityType::APP, "x");
+  ASSERT_EQ(app_list.size(), 1u);
+  EXPECT_EQ(app_list[0].id, on_app->id);
+  auto comp_list = mgr_.list(SovdEntityType::COMPONENT, "x");
+  ASSERT_EQ(comp_list.size(), 1u);
+  EXPECT_EQ(comp_list[0].id, on_comp->id);
+}
+
 // --- Expiry edge cases ---
 
 TEST_F(SubscriptionManagerTest, CleanupExpiredRemovesOnlyExpired) {

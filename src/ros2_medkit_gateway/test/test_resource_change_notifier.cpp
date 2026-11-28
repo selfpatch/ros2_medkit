@@ -175,6 +175,33 @@ TEST(ResourceChangeNotifier, SpecificEntityIdFilters) {
   EXPECT_EQ(result.value, expected_val);
 }
 
+// --- Filter by entity_type: an id held by two types ---
+
+// An App and a Component share the id "x": a filter set to the App receives the
+// App's change and not the Component's.
+TEST(ResourceChangeNotifier, EntityTypeFilterSelectsOneOfTwoEntitiesSharingAnId) {
+  std::promise<ResourceChange> promise;
+  auto future = promise.get_future();
+
+  ResourceChangeNotifier notifier;
+
+  notifier.subscribe({"data", "x", "", SovdEntityType::APP}, [&promise](const ResourceChange & change) {
+    promise.set_value(change);
+  });
+
+  // Should NOT match - same id, other type
+  notifier.notify("data", SovdEntityType::COMPONENT, "x", "temp", {{"v", 1}}, ChangeType::UPDATED);
+
+  // Should match
+  nlohmann::json expected_val = {{"v", 2}};
+  notifier.notify("data", SovdEntityType::APP, "x", "temp", expected_val, ChangeType::UPDATED);
+
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  auto result = future.get();
+  EXPECT_EQ(result.entity_type, SovdEntityType::APP);
+  EXPECT_EQ(result.value, expected_val);
+}
+
 // --- Filter by resource_path: empty = all resources ---
 
 TEST(ResourceChangeNotifier, EmptyResourcePathMatchesAll) {

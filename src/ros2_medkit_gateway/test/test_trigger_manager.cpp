@@ -440,6 +440,37 @@ TEST_F(TriggerManagerTest, Hierarchy_NoMatchForUnrelatedEntity) {
   EXPECT_FALSE(event.has_value());
 }
 
+// An App and a Component share the id "x": a change of the App fires the App's
+// trigger and not the Component's.
+TEST_F(TriggerManagerTest, ChangeOfAppDoesNotFireComponentSharingItsId) {
+  auto app_req = make_request("x", "OnChange");
+  app_req.multishot = true;
+  auto app_trig = manager_->create(app_req);
+  ASSERT_TRUE(app_trig.has_value()) << app_trig.error().message;
+
+  auto comp_req = make_request("x", "OnChange");
+  comp_req.entity_type = "components";
+  comp_req.resource_uri = "/api/v1/components/x/data/temperature";
+  comp_req.multishot = true;
+  auto comp_trig = manager_->create(comp_req);
+  ASSERT_TRUE(comp_trig.has_value()) << comp_trig.error().message;
+
+  // The notifier delivers changes in order, so the Component trigger's first
+  // event comes from the first change that matches it.
+  notifier_.notify("data", SovdEntityType::APP, "x", "/temperature", json(42.0));
+  notifier_.notify("data", SovdEntityType::COMPONENT, "x", "/temperature", json(7.0));
+
+  ASSERT_TRUE(manager_->wait_for_event(app_trig->id, std::chrono::milliseconds(2000)));
+  auto app_event = manager_->consume_pending_event(app_trig->id);
+  ASSERT_TRUE(app_event.has_value());
+  EXPECT_EQ(app_event->at("payload"), json(42.0));
+
+  ASSERT_TRUE(manager_->wait_for_event(comp_trig->id, std::chrono::milliseconds(2000)));
+  auto comp_event = manager_->consume_pending_event(comp_trig->id);
+  ASSERT_TRUE(comp_event.has_value());
+  EXPECT_EQ(comp_event->at("payload"), json(7.0)) << "the App's change fired the Component's trigger";
+}
+
 // ===========================================================================
 // Callback Tests
 // ===========================================================================
