@@ -30,4 +30,8 @@ void TriggerFaultSubscriber::set_node_to_entity_resolver(NodeToEntityFn resolver
   feed_.set_node_to_entity_resolver(std::move(resolver));
 }
 
+void TriggerFaultSubscriber::set_entity_types_resolver(EntityTypesFn entity_types) {
+  feed_.set_entity_types_resolver(std::move(entity_types));
+}
+
 }  // namespace ros2_medkit_gateway

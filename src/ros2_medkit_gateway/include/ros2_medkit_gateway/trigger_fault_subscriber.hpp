@@ -49,6 +49,13 @@ class TriggerFaultSubscriber {
   /// Write-once: call it before the ROS executor starts spinning.
   void set_node_to_entity_resolver(NodeToEntityFn resolver);
 
+  /// The types of the entities that hold an id.
+  using EntityTypesFn = TriggerFaultFeed::EntityTypesFn;
+
+  /// Set the lookup of the entity types that hold a bare reporting id.
+  /// Write-once: call it before the ROS executor starts spinning.
+  void set_entity_types_resolver(EntityTypesFn entity_types);
+
   ~TriggerFaultSubscriber() = default;
   TriggerFaultSubscriber(const TriggerFaultSubscriber &) = delete;
   TriggerFaultSubscriber & operator=(const TriggerFaultSubscriber &) = delete;
