@@ -59,7 +59,8 @@ class PeerResolver {
  public:
   enum class Outcome : uint8_t {
     kResolved,  ///< `addresses` holds the host's addresses; empty when no lookup was needed.
-    kFailed,    ///< The resolver answered that the name does not resolve, or no thread could start to ask it.
+    kFailed,    ///< The resolver answered that the name does not resolve.
+    kNoThread,  ///< No thread could start to ask the resolver (the thread limit).
     kTimedOut,  ///< The resolver did not answer in the time the caller allowed.
     kCanceled,  ///< cancel() was called; no lookup is waited for any more.
   };
