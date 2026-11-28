@@ -15,6 +15,8 @@
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 
 namespace ros2_medkit_gateway {
 
@@ -107,6 +109,16 @@ std::string quote_peer_text(const std::string & text) {
     }
   }
   return quoted;
+}
+
+bool is_json_media_type(const std::string & content_type) {
+  static constexpr std::string_view kJson = "json";
+  const auto lower = [](char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  };
+  return std::search(content_type.begin(), content_type.end(), kJson.begin(), kJson.end(), [&lower](char a, char b) {
+           return lower(a) == b;
+         }) != content_type.end();
 }
 
 }  // namespace ros2_medkit_gateway
