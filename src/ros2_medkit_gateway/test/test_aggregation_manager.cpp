@@ -783,10 +783,10 @@ TEST(PeerIds, a_rewrite_that_would_grow_past_the_bound_is_not_made) {
     return nlohmann::json{{"items", list}};
   };
   auto answer_fits = entity_ids(kFits);
-  EXPECT_EQ(rewrite_resource_to_served_ids(answer_fits, "/api/v1/apps/shared/data", "peer_a", kPeerUrl, by_id),
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_fits, "/api/v1/apps/shared/data", 200, "peer_a", kPeerUrl, by_id),
             ServedIdRewrite::kRewritten);
   auto answer_past = entity_ids(kPast);
-  EXPECT_EQ(rewrite_resource_to_served_ids(answer_past, "/api/v1/apps/shared/data", "peer_a", kPeerUrl, by_id),
+  EXPECT_EQ(rewrite_resource_to_served_ids(answer_past, "/api/v1/apps/shared/data", 200, "peer_a", kPeerUrl, by_id),
             ServedIdRewrite::kTooLarge);
 }
 

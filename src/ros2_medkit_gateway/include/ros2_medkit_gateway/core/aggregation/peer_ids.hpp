@@ -319,38 +319,52 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
                                       std::optional<SovdEntityType> root_type = std::nullopt,
                                       std::optional<RelationshipItems> items = std::nullopt);
 
-/// Rewrite the answer `peer` gave to a forwarded request on a resource of an
-/// entity - any route but a discovery one - so that the fields that name an
-/// entity name it by the ID this gateway serves it under. `peer_path` is the
-/// path the request was sent to on the peer; the entity it names is the route
-/// entity, and the collection after it says what the answer is.
+/// Rewrite the answer `peer` gave, with HTTP `status`, to a forwarded request
+/// on a resource of an entity - any route but a discovery one - so that the
+/// fields of the SOVD envelope that name an entity name it by the ID this
+/// gateway serves it under. `peer_path` is the path the request was sent to on
+/// the peer. The entity it names (the child of a nested route) is the route
+/// entity; the collection after it, and the item after that, say what the
+/// answer is.
 ///
-/// Only these fields are read; a value a resource carries (a ROS message, a
-/// parameter value) is never walked. "Record" is the body and each object of
-/// its `items`:
-/// - entity URIs (served_entity_uri): `observed_resource` and `event_source`
-///   of a record (triggers, cyclic subscriptions), `href` and every `_links`
-///   value of a record (scripts), and `bulk_data_uri` of each
-///   `environment_data.snapshots` entry of a fault, a path below the API root;
-/// - the route entity's ID: `x-medkit.entity_id` of a record, and the
-///   `entity_id` of a configuration reset's multi-status;
-/// - member IDs (served_member_id): `x-medkit.member_ids` of a record, the
-///   `x-medkit.source` of a configuration item and of each entry of a
-///   configuration list's `x-medkit.parameters`, and `app_id` of each entry of
-///   a configuration reset's `results`;
-/// - the route entity's or a member's ID: the entries of a configuration
-///   list's `x-medkit.source_ids` and of a data list's
-///   `x-medkit.aggregation_sources`;
-/// - in an error body (one with an `error_code`), `parameters.entity_id` as the
-///   route entity's ID, `app_id`, `component_id`, `area_id` and `function_id`
-///   as IDs of that type, and `member_id` and the entries of `member_ids` as
-///   member IDs.
+/// Only these fields are read; a payload - a data value, a parameter value, an
+/// execution's parameters and result, any other key of a plugin's answer - is
+/// not read:
+/// - `/data`: `x-medkit.entity_id` and `x-medkit.aggregation_sources` of the
+///   list, `x-medkit.entity_id` and `x-medkit.member_ids` of each item, and
+///   `x-medkit.entity_id` of an item read or written;
+/// - `/operations`: `x-medkit.entity_id` of the list, `x-medkit.entity_id` and
+///   `x-medkit.member_ids` of each item and of the `item` of a detail; nothing
+///   of an execution;
+/// - `/configurations`: `x-medkit.entity_id` and `x-medkit.source_ids` of the
+///   list, `x-medkit.source` of each entry of its `x-medkit.parameters`, and of
+///   each item `x-medkit.source` and the member half of an `id` qualified by
+///   that source (`<source>:<name>`); `entity_id` and the `app_id` of each
+///   `results` entry of a reset's multi-status; `x-medkit.entity_id` and
+///   `x-medkit.source_app` of a value;
+/// - `/faults`: `x-medkit.entity_id` of the list, and the `bulk_data_uri` of
+///   each `environment_data.snapshots` entry of a fault, a path below the API
+///   root;
+/// - `/logs`: `x-medkit.entity_id`;
+/// - `/triggers`, `/cyclic-subscriptions`: `observed_resource` and
+///   `event_source` of the answer and of each item;
+/// - `/scripts`: `href` and the `_links` values of the answer and of each
+///   item; nothing of an execution;
+/// - an error (`status` 400 or above), on any route: `parameters.entity_id`,
+///   `app_id`, `component_id`, `area_id` and `function_id` as IDs of that
+///   type, `member_id`, `source_app` and the entries of `member_ids` as member
+///   IDs, and `value` when `parameter` is `resource`, the echo of the entity
+///   URI the peer was sent.
+/// `x-medkit.entity_id` names the route entity; entity URIs are read as
+/// served_entity_uri reads them, member IDs as served_member_id does, and an
+/// entry of `source_ids` or `aggregation_sources` names the route entity or a
+/// member.
 ///
 /// A reference to an entity this gateway does not serve is removed: the field,
 /// or the entry of a list. Each replacement is charged against
 /// kMaxServedIdRewriteGrowth as in rewrite_to_served_ids; kTooLarge leaves
 /// `body` partly rewritten and not to be served. Never returns kTooDeep.
-ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path,
+ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path, int status,
                                                const std::string & peer, const std::string & peer_url,
                                                const std::shared_ptr<const PeerIdIndex> & peer_ids);
 
