@@ -18,9 +18,10 @@ alone: their requests carry no entity type. An id is unique within its entity ty
 one entity (an app and a component sharing it, say) is refused: `success` is false and `error_message` names the
 types holding it. An id one entity holds is answered for that entity.
 
-A manifest cannot declare one id under two types: the manifest validator refuses it. An id is shared only when
+A manifest cannot declare one id under two types: the manifest validator refuses it. An id is shared when
 runtime, plugin or peer entities mix with the manifest's, for example an undeclared node named like a manifest
-component. The REST API names the entity type in its routes (`/apps/{id}/faults`, `/components/{id}/faults`), so a
+component. Runtime discovery alone shares one too: a node named like the first segment of its namespace
+(`/powertrain/powertrain`) gives an app and a function of one id. The REST API names the entity type in its routes (`/apps/{id}/faults`, `/components/{id}/faults`), so a
 client reaches each of those entities there.
 
 ## Usage
