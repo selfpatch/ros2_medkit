@@ -716,3 +716,202 @@ TEST(EntityMerger, multi_peer_overlapping_app_ids_no_data_loss) {
   EXPECT_EQ(combined_routing.at("peer_a__camera_driver"), "peer_a");
   EXPECT_EQ(combined_routing.at("peer_b__camera_driver"), "peer_b");
 }
+
+// =============================================================================
+// Cross-type prefixing and drops, merged as the aggregation manager merges a peer
+// =============================================================================
+
+namespace {
+
+struct Merged {
+  std::vector<Area> areas;
+  std::vector<Component> components;
+  std::vector<App> apps;
+  std::vector<Function> functions;
+  EntityMerger merger;
+};
+
+/// Areas, Components, Apps, Functions of `remote` folded into `local`, in the manager's order.
+Merged merge_peer(const std::string & peer, const Merged & local, const Merged & remote) {
+  EntityMerger merger(peer, EntityMerger::collect_ids(local.areas, local.components, local.apps, local.functions),
+                      EntityMerger::collect_ids(remote.areas, remote.components, remote.apps, remote.functions));
+  Merged out{{}, {}, {}, {}, EntityMerger("unused")};
+  out.areas = merger.merge_areas(local.areas, remote.areas);
+  out.components = merger.merge_components(local.components, remote.components);
+  out.apps = merger.merge_apps(local.apps, remote.apps);
+  out.functions = merger.merge_functions(local.functions, remote.functions);
+  out.merger = std::move(merger);
+  return out;
+}
+
+Merged nothing() {
+  return Merged{{}, {}, {}, {}, EntityMerger("unused")};
+}
+
+template <class Entity>
+bool has_id(const std::vector<Entity> & entities, const std::string & id) {
+  return std::any_of(entities.begin(), entities.end(), [&id](const Entity & e) {
+    return e.id == id;
+  });
+}
+
+}  // namespace
+
+TEST(EntityMergerCrossType, a_remote_entity_is_prefixed_when_a_local_entity_of_another_type_holds_its_id) {
+  {
+    Merged local = nothing();
+    local.apps = {make_app("x")};
+    Merged remote = nothing();
+    remote.areas = {make_area("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.areas, "peer__x"));
+    EXPECT_FALSE(has_id(out.areas, "x"));
+  }
+  {
+    Merged local = nothing();
+    local.components = {make_component("x")};
+    Merged remote = nothing();
+    remote.functions = {make_function("x", {})};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.functions, "peer__x"));
+    EXPECT_FALSE(has_id(out.functions, "x"));
+  }
+  {
+    Merged local = nothing();
+    local.areas = {make_area("x")};
+    Merged remote = nothing();
+    remote.components = {make_component("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.components, "peer__x"));
+  }
+  {
+    // The local Component and a local App both hold `x`: merging into the Component would route the App too.
+    Merged local = nothing();
+    local.components = {make_component("x")};
+    local.apps = {make_app("x")};
+    Merged remote = nothing();
+    remote.components = {make_component("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.components, "peer__x"));
+    EXPECT_EQ(out.components.size(), 2u);
+  }
+  {
+    Merged local = nothing();
+    local.functions = {make_function("x", {})};
+    Merged remote = nothing();
+    remote.apps = {make_app("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.apps, "peer__x"));
+  }
+}
+
+TEST(EntityMergerCrossType, a_component_is_prefixed_when_the_same_peer_declares_an_area_under_its_id) {
+  Merged remote = nothing();
+  remote.areas = {make_area("x")};
+  remote.components = {make_component("x")};
+  auto out = merge_peer("peer", nothing(), remote);
+  EXPECT_TRUE(has_id(out.areas, "x"));
+  EXPECT_TRUE(has_id(out.components, "peer__x"));
+}
+
+TEST(EntityMergerCrossType, a_remote_entity_is_dropped_when_its_prefixed_id_is_taken) {
+  {
+    // A local entity holds `peer__x`.
+    Merged local = nothing();
+    local.apps = {make_app("x"), make_app("peer__x")};
+    Merged remote = nothing();
+    remote.apps = {make_app("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_EQ(out.apps.size(), 2u);
+    EXPECT_EQ(out.merger.get_drops().apps.count("x"), 1u);
+  }
+  {
+    // The peer itself declares `peer__x`.
+    Merged local = nothing();
+    local.apps = {make_app("x")};
+    Merged remote = nothing();
+    remote.apps = {make_app("x"), make_app("peer__x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_EQ(out.merger.get_drops().apps.count("x"), 1u);
+    EXPECT_TRUE(has_id(out.apps, "peer__x"));
+  }
+  {
+    // Two remote entities of different types both collide: the one merged first takes `peer__x`.
+    Merged local = nothing();
+    local.apps = {make_app("x")};
+    local.functions = {make_function("x", {})};
+    Merged remote = nothing();
+    remote.areas = {make_area("x")};
+    remote.components = {make_component("x")};
+    auto out = merge_peer("peer", local, remote);
+    EXPECT_TRUE(has_id(out.areas, "peer__x"));
+    EXPECT_EQ(out.merger.get_drops().components.count("x"), 1u);
+    EXPECT_FALSE(has_id(out.components, "peer__x"));
+  }
+}
+
+TEST(EntityMergerCrossType, a_prefixed_id_over_the_length_limit_or_with_an_invalid_character_drops_the_entity) {
+  const std::string kept_id(256 - std::string("peer__").size(), 'a');
+  const std::string dropped_id(256 - std::string("peer__").size() + 1, 'a');
+  Merged local = nothing();
+  local.apps = {make_app(kept_id), make_app(dropped_id)};
+  Merged remote = nothing();
+  remote.apps = {make_app(kept_id), make_app(dropped_id)};
+  auto out = merge_peer("peer", local, remote);
+  EXPECT_TRUE(has_id(out.apps, "peer__" + kept_id));
+  EXPECT_EQ(out.merger.get_drops().apps.count(dropped_id), 1u);
+  EXPECT_EQ(out.merger.get_drops().apps.count(kept_id), 0u);
+
+  Merged local_one = nothing();
+  local_one.apps = {make_app("x")};
+  Merged remote_one = nothing();
+  remote_one.apps = {make_app("x")};
+  auto dotted = merge_peer("arm.controller", local_one, remote_one);
+  EXPECT_EQ(dotted.merger.get_drops().apps.count("x"), 1u);
+  EXPECT_EQ(dotted.apps.size(), 1u);
+}
+
+TEST(EntityMergerCrossType, references_to_a_dropped_entity_are_removed) {
+  // A local App holds `x` and `peer__x`: a remote entity `x` of any type cannot be served.
+  Merged local = nothing();
+  local.apps = {make_app("x"), make_app("peer__x")};
+  Merged remote = nothing();
+  Area child = make_area("child");
+  child.parent_area_id = "x";
+  remote.areas = {make_area("x"), child};
+  Component comp = make_component("c", "x");
+  comp.depends_on = {"x", "other"};
+  remote.components = {comp, make_component("x"), make_component("other")};
+  App app = make_app("a", "x");
+  app.depends_on = {"x"};
+  remote.apps = {make_app("x"), app};
+  Function fn = make_function("f", {"x", "a"});
+  fn.depends_on = {"x"};
+  remote.functions = {make_function("x", {}), fn};
+  auto out = merge_peer("peer", local, remote);
+  const auto & drops = out.merger.get_drops();
+  ASSERT_EQ(drops.areas.count("x"), 1u);
+  ASSERT_EQ(drops.components.count("x"), 1u);
+  ASSERT_EQ(drops.apps.count("x"), 1u);
+  ASSERT_EQ(drops.functions.count("x"), 1u);
+  auto find = [](const auto & entities, const std::string & id) {
+    return std::find_if(entities.begin(), entities.end(), [&id](const auto & e) {
+      return e.id == id;
+    });
+  };
+  auto sub = find(out.areas, "child");
+  ASSERT_NE(sub, out.areas.end());
+  EXPECT_EQ(sub->parent_area_id, "");
+  auto c = find(out.components, "c");
+  ASSERT_NE(c, out.components.end());
+  EXPECT_EQ(c->area, "");
+  EXPECT_EQ(c->depends_on, std::vector<std::string>{"other"});
+  auto a = find(out.apps, "a");
+  ASSERT_NE(a, out.apps.end());
+  EXPECT_EQ(a->component_id, "");
+  EXPECT_TRUE(a->depends_on.empty());
+  auto f = find(out.functions, "f");
+  ASSERT_NE(f, out.functions.end());
+  EXPECT_EQ(f->hosts, std::vector<std::string>{"a"});
+  EXPECT_TRUE(f->depends_on.empty());
+}

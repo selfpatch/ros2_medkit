@@ -19,6 +19,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
@@ -777,6 +778,92 @@ TEST_F(HandlerContextForwardingTest, TypedDeleteAlternatesWrapperForwardsRemoteE
   httplib::Client cli("127.0.0.1", s.port);
   auto r = cli.Delete("/api/v1/components/remote_sensor/faults/bar");
   expect_proxied_peer_unavailable(r);
+}
+
+namespace {
+
+/// A peer that records the path of the one request it gets.
+struct RecordingPeer {
+  httplib::Server server;
+  std::thread thread;
+  std::mutex mutex;
+  std::string path;
+  int port{0};
+
+  RecordingPeer() {
+    server.Delete(".*", [this](const httplib::Request & req, httplib::Response & res) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        path = req.path;
+      }
+      res.set_content("{}", "application/json");
+    });
+    port = server.bind_to_any_port("127.0.0.1");
+    thread = std::thread([this]() {
+      server.listen_after_bind();
+    });
+    server.wait_until_ready();
+  }
+
+  ~RecordingPeer() {
+    server.stop();
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+  std::string seen_path() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return path;
+  }
+};
+
+}  // namespace
+
+// The peer is asked for an entity under the ID it knows it by: the original ID of a renamed one, the served ID of
+// one it declares under a name that merely starts with the peer prefix.
+TEST_F(HandlerContextForwardingTest, ForwardAsksThePeerForARenamedEntityUnderItsOwnId) {
+  RecordingPeer peer;
+  AggregationConfig agg_config;
+  agg_config.enabled = true;
+  agg_config.timeout_ms = 2000;
+  agg_config.peers.push_back({"http://127.0.0.1:" + std::to_string(peer.port), "peer_subsystem"});
+  AggregationManager manager(agg_config);
+
+  auto app = [](const std::string & id, const std::string & original_id) {
+    App a;
+    a.id = id;
+    a.name = id;
+    a.original_id = original_id;
+    a.source = "peer:peer_subsystem";
+    a.contributors = {"peer:peer_subsystem"};
+    a.routed_to = "peer_subsystem";
+    return a;
+  };
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_all({}, {}, {app("peer_subsystem__camera", "camera"), app("peer_subsystem__lidar", "")}, {});
+
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(&manager);
+  openapi::RouteRegistry reg;
+  for (const std::string id : {"peer_subsystem__camera", "peer_subsystem__lidar"}) {
+    std::function<http::Result<std::variant<dto::FwdAck>>(http::TypedRequest)> handler =
+        [&ctx, id](const http::TypedRequest & req) -> http::Result<std::variant<dto::FwdAck>> {
+      auto entity = ctx.validate_entity_for_route(req, id);
+      if (!entity) {
+        return tl::unexpected(forwarded_or_error(entity.error()));
+      }
+      return std::variant<dto::FwdAck>{dto::FwdAck{"ok"}};
+    };
+    reg.del_alternates<dto::FwdAck>("/apps/" + id + "/faults/{fid}", std::move(handler)).tag("Test").summary("forward");
+  }
+
+  auto s = start_fwd_server(reg);
+  httplib::Client cli("127.0.0.1", s.port);
+  ASSERT_TRUE(cli.Delete("/api/v1/apps/peer_subsystem__camera/faults/f1"));
+  EXPECT_EQ(peer.seen_path(), "/api/v1/apps/camera/faults/f1");
+  ASSERT_TRUE(cli.Delete("/api/v1/apps/peer_subsystem__lidar/faults/f1"));
+  EXPECT_EQ(peer.seen_path(), "/api/v1/apps/peer_subsystem__lidar/faults/f1");
 }
 
 TEST_F(HandlerContextForwardingTest, TypedMultipartWrapperForwardsRemoteEntityUpload) {
