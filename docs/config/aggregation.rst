@@ -479,12 +479,16 @@ When aggregation is enabled, entities from peers are merged with local entities:
   them), never the order in which peers answered a refresh: every entity is
   served under the ID, bare or prefixed, that a merge in that order gives it,
   and a peer Component that merges into the Component holding its ID in that
-  order still does. A peer that is unreachable or could not be read in full
-  keeps its IDs for as long as its declaration is retained: while the peer is
-  unreachable a request for the entity answers ``504`` instead of reaching the
-  other peer's entity. An entity a peer only discovers at runtime is not
-  retained, so while that peer is silent its ID is free and the other peer's
-  entity takes it.
+  order still does. A peer that is unreachable or could not be read in full is
+  replayed from its retained declaration and keeps its IDs for as long as that
+  declaration is retained. While the peer is unreachable, a request for one of
+  its Apps or Components answers ``504`` instead of reaching the other peer's
+  entity; a request for an Area or Function routed to it is forwarded and
+  answers what the forward gets (``502`` on a refused connection, ``504`` on a
+  timeout). An entity a peer only discovers at runtime is not retained, so
+  while that peer is silent or could not be read in full its ID is free and
+  another peer's entity can take it: the ID of a runtime entity can change on
+  such a refresh.
 
 - **Upgrading**: The IDs of entities that are already aggregated can change
   with the rules above. A peer Area, Component or Function whose ID another
