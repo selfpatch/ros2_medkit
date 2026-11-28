@@ -280,7 +280,8 @@ are ignored.
      - List of human-readable names for peers (e.g.,
        ``["arm_controller", "base_platform"]``).
        Used as prefix for collision resolution (e.g., ``peername__entity_id``)
-       and in the routing table. Must be unique across all peers.
+       and in the routing table. Must be unique across all peers and a valid
+       entity ID (``A-Z``, ``a-z``, ``0-9``, ``_``, ``-``).
 
 Scenario Examples
 -----------------
@@ -470,11 +471,39 @@ When aggregation is enabled, entities from peers are merged with local entities:
   ID would share one route. References the peer's entities make to a prefixed
   entity (an Area, a parent, a host, a dependency) name the prefixed ID.
 
+- **Which peer keeps the bare ID**: When two peers declare an App under the
+  same ID, or an Area, Component, App or Function under an ID the other
+  declares as another type, the peer configured first keeps the bare ID and the
+  later one is served as ``peername__id``. The order is the one of the peer
+  list (static peers in ``aggregation.peer_urls`` order, discovered peers after
+  them), never the order in which peers answered a refresh. A peer that is
+  unreachable or could not be read in full keeps its bare ID for as long as its
+  declaration is retained: while the peer is unreachable a request for the
+  entity answers ``504`` instead of reaching the other peer's entity. An entity a peer
+  only discovers at runtime is not retained, so while that peer is silent its
+  ID is free and the other peer's entity takes it.
+
+- **Upgrading**: The IDs of entities that are already aggregated can change
+  with the rules above. A peer Area, Component or Function whose ID another
+  type holds, locally or in the same peer's declaration, is now served as
+  ``peername__id``; before, only Apps were. In runtime discovery a node whose
+  name equals the first segment of its namespace (node ``/camera/camera``)
+  gives an App and a Function with the same ID, and the peer's Function is
+  served as ``peername__camera`` while its App keeps ``camera``. A client
+  that kept the old ID gets ``400`` with ``Invalid entity type for route``,
+  not ``404``, because the bare ID still names an entity of another type here.
+  Each rename is logged once as ``Entity ID collision: ... prefixed to ...``;
+  list those lines after the upgrade to find the IDs that moved.
+
 - **A prefixed ID that is taken, or too long**: The prefixed ID must be free of
   every ID already served, whatever its type, of every ID the peer itself
   declares, and of every ID generated for another entity, whatever its type,
-  and it must be a valid entity ID: at most 256 characters, so a peer ID of 250
-  characters cannot be prefixed by a peer name of 5 or more. When it is not,
+  and it must be a valid entity ID: only ``A-Z``, ``a-z``, ``0-9``, ``_`` and
+  ``-``, and at most 256 characters, so a peer ID of 250 characters cannot be
+  prefixed by a peer name of 5 or more. A static peer name is not checked
+  against the character rule by itself: one that breaks it (``arm.controller``,
+  ``Arm 1``) is logged at startup and the gateway starts, but every colliding
+  entity of that peer is left out. When it is not,
   the remote entity is not served, a warning names it, and the peer's
   references to it (an Area, a parent, a host, a dependency, a Component an App
   is located on) are removed rather than left to name the local entity that
@@ -489,7 +518,9 @@ The routing table maps entity IDs to peer names, and the merge records each
 entry on the entity the peer contributed. A request reads it off the entity it
 looked up, so a local entity never takes the route of a peer entity that
 shares its ID, and the route always belongs to the same refresh as the entity.
-A prefixed entity is forwarded under the ID its peer knows it by, and the
+A prefixed entity is forwarded under the ID its peer knows it by (on a nested
+route such as ``/areas/{parent}/subareas/{child}`` it is the child's ID that is
+translated; the parent segment is sent as served), and the
 discovery responses that come back (its detail, its relationship collections)
 are rewritten to the IDs this gateway serves: the entity's own ID and its name
 (``arm__Camera driver``, as the listings show it), its self, resource and

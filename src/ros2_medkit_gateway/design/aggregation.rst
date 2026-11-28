@@ -397,6 +397,17 @@ classification pass over the full Component set:
   each drop is logged once, when it first appears, and again only after it has
   gone away and come back.
 
+  **Which peer keeps the bare ID.** The merge compares a peer with everything
+  merged before it, and peers that were not read in a pass are merged after
+  those that were. The rule does not follow that order: the entities of a
+  peer configured earlier are reserved against the peers merged before it
+  (``EntityMerger::reserve_ids``). A later peer's App under an ID an earlier
+  peer declares as an App, or its entity under an ID the earlier peer
+  declares as another type, is prefixed even while the earlier peer is merged
+  last from its retained declaration. An ID therefore stays with one peer
+  across refreshes; a retained peer that is unreachable answers ``504`` for it.
+  Runtime-discovered entities are not retained, so they reserve nothing.
+
   A prefixed entity keeps its references valid: a subarea names its prefixed
   parent, a Component its prefixed Area, parent or dependency, an App its
   prefixed Component, and a Function its prefixed hosts and dependencies.
@@ -954,9 +965,9 @@ peer's ``/areas/{id}/subareas`` route, which serves its description and tags
 the way the top-level ``/areas`` list does, and takes that route's Area as its
 parent: the list item names none. The top-level ``/areas`` and ``/components``
 lists leave nested entities out, so subareas and subcomponents are read level
-by level, each level from the routes of the one above, down to eight levels
-below the top-level entity. An id already read is not read again, so a tree
-that loops back on itself ends there. A subcomponent takes its parent from its
+by level, each level from the routes of the one above. An id already read is
+not read again, so a tree that loops back on itself ends there, and the total
+per collection is bounded by the per-collection entity limit. A subcomponent takes its parent from its
 detail, and from the route when the detail names none or cannot be read. A
 Function's dependencies come from
 the ``_links["depends-on"]`` references its detail serves, each reduced to the
