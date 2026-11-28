@@ -70,6 +70,8 @@ class AggregationHost {
    * Otherwise it checks the peers' health, replaces the four vectors with the merged entities - each one carrying
    * the peer its requests are forwarded to (`routed_to`) and, if the merge renamed it, the id it was renamed from -
    * publishes the routing table and the leaf warnings to the manager, and returns the routing table and the drops.
+   * Between the health checks and the merge it removes the discovered peers unhealthy past
+   * `discovered_peer_expiry_ms` (AggregationManager::expire_discovered_peers).
    */
   std::optional<MergedPeers> merge_peers(std::vector<Area> & areas, std::vector<Component> & components,
                                          std::vector<App> & apps, std::vector<Function> & functions);

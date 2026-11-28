@@ -1869,12 +1869,26 @@ The ``max_discovered_peers`` config (default: 50) limits the number of peers
 that can be added via mDNS discovery. Static peers do not count against this
 limit.
 
+Discovered Peer Expiry
+~~~~~~~~~~~~~~~~~~~~~~
+
+A peer that leaves without an mDNS goodbye is never removed by discovery. Each
+refresh, after its health checks, ``AggregationHost::merge_peers`` calls
+``AggregationManager::expire_discovered_peers()``, which removes every
+discovered peer that has been unhealthy for ``discovered_peer_expiry_ms``
+(default: 240000) or longer, with its retained declaration. The time is
+counted from the first refresh that finds the peer unhealthy
+(``discovered_unhealthy_since_``) and reset by one that finds it healthy. A
+removed peer frees its ``max_discovered_peers`` slot, and is added again when it
+announces itself again. Static peers are never removed: the operator named them.
+
 Static Peer Protection
 ~~~~~~~~~~~~~~~~~~~~~~
 
 ``remove_discovered_peer()`` only iterates discovered peers, never static peers.
 This prevents a rogue mDNS goodbye message from removing a statically configured
-peer by matching its name.
+peer by matching its name. It removes the declaration retained for the peer with
+it, and only when a discovered peer of that name was removed.
 
 Auth Header Forwarding
 ~~~~~~~~~~~~~~~~~~~~~~
