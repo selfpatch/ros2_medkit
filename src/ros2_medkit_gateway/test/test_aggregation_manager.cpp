@@ -2878,6 +2878,9 @@ TEST(AggregationManagerBareId, a_prefixed_id_stays_with_its_peer_while_that_peer
 
 namespace {
 
+/// peer_a's base URL: an absolute link is peer_a's entity URI on this origin only.
+constexpr const char * kPeerAUrl = "http://peer:8080";
+
 /// A cache that publishes what the merge did to peer_a's IDs: App `shared` and Area `zone` renamed, Component
 /// `gone` dropped, and Component `keep` and App `other` served under peer_a's own ids.
 ThreadSafeEntityCache & cache_with_peer_a_renames(ThreadSafeEntityCache & cache) {
@@ -2920,7 +2923,7 @@ TEST(PeerIdRewrite, a_renamed_entity_takes_its_served_id_and_name) {
   ThreadSafeEntityCache cache;
   cache_with_peer_a_renames(cache);
   nlohmann::json body = {{"id", "shared"}, {"name", "Shared"}, {"type", "app"}};
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
   EXPECT_EQ(body["id"], "peer_a__shared");
   EXPECT_EQ(body["name"], "peer_a__Shared");
 }
@@ -2929,7 +2932,7 @@ TEST(PeerIdRewrite, a_dropped_entity_is_removed_from_a_collection) {
   ThreadSafeEntityCache cache;
   cache_with_peer_a_renames(cache);
   nlohmann::json body = {{"items", {{{"id", "gone"}, {"type", "component"}}, {{"id", "keep"}, {"type", "component"}}}}};
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
   ASSERT_EQ(body["items"].size(), 1u);
   EXPECT_EQ(body["items"][0]["id"], "keep");
 }
@@ -2941,7 +2944,7 @@ TEST(PeerIdRewrite, entity_uris_are_rewritten_only_when_they_start_with_the_api_
                          {"absolute", "http://peer:8080/api/v1/areas/zone"},
                          {"inside_text", "see /api/v1/apps/shared"},
                          {"after_other_prefix", "x/api/v1/apps/shared"}};
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
   EXPECT_EQ(body["self"], "/api/v1/apps/peer_a__shared/data");
   EXPECT_EQ(body["absolute"], "/api/v1/areas/peer_a__zone");
   EXPECT_EQ(body["inside_text"], "see /api/v1/apps/shared");
@@ -2958,7 +2961,7 @@ TEST(PeerIdRewrite, relationship_ids_of_x_medkit_are_rewritten_and_references_to
                            {"parentComponentId", "gone"},
                            {"dependsOn", {"gone", "keep"}},
                            {"hosts", {"shared", "gone"}}}}};
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kRewritten);
   const auto & xm = body["x-medkit"];
   EXPECT_EQ(xm["parent_area_id"], "peer_a__zone");
   EXPECT_EQ(xm["area"], "peer_a__zone");
@@ -2973,9 +2976,9 @@ TEST(PeerIdRewrite, a_body_that_names_nothing_renamed_is_unchanged) {
   cache_with_peer_a_renames(cache);
   nlohmann::json body = {{"id", "other"}, {"type", "app"}, {"self", "/api/v1/apps/other"}};
   const auto before = body;
-  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
   EXPECT_EQ(body, before);
-  EXPECT_EQ(rewrite_to_served_ids(body, "", cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
+  EXPECT_EQ(rewrite_to_served_ids(body, "", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kUnchanged);
 }
 
 TEST(PeerIdRewrite, a_body_nested_past_the_bound_is_reported_too_deep) {
@@ -2986,8 +2989,9 @@ TEST(PeerIdRewrite, a_body_nested_past_the_bound_is_reported_too_deep) {
     at_bound = nlohmann::json::array({std::move(at_bound)});
   }
   nlohmann::json past_bound = nlohmann::json::array({at_bound});
-  EXPECT_NE(rewrite_to_served_ids(at_bound, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kTooDeep);
-  EXPECT_EQ(rewrite_to_served_ids(past_bound, "peer_a", cache.get_peer_id_index()), ServedIdRewrite::kTooDeep);
+  EXPECT_NE(rewrite_to_served_ids(at_bound, "peer_a", kPeerAUrl, cache.get_peer_id_index()), ServedIdRewrite::kTooDeep);
+  EXPECT_EQ(rewrite_to_served_ids(past_bound, "peer_a", kPeerAUrl, cache.get_peer_id_index()),
+            ServedIdRewrite::kTooDeep);
 }
 
 TEST(PeerIdRewrite, is_discovery_route_accepts_entity_details_and_relationship_collections_only) {

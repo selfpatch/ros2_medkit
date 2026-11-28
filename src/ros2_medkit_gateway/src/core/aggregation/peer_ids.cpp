@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -97,18 +98,86 @@ const PeerIdIndex::Ids * ids_of(const PeerIdIndex::Peer * ids, SovdEntityType ty
   return ids != nullptr ? &ids->of(type) : nullptr;
 }
 
-/// The entity segment of `text` when it is an entity URI - `/api/v1/<collection>/<id>...`,
-/// or the same behind `http(s)://host` - and std::nullopt for any other string.
 /// The API prefix every entity URI carries, on a peer as here.
 constexpr std::string_view kApi = "/api/v1/";
 
-std::optional<EntitySegment> entity_uri_segment(const std::string & text) {
+std::string ascii_lower(std::string_view text) {
+  std::string lower(text);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return lower;
+}
+
+/// Where the path of the absolute http(s) URI `uri` starts, and its origin:
+/// the scheme and host in lower case and the port, the scheme's default when
+/// none is written (`http://Peer:80` is `http://peer:80`). std::nullopt for a
+/// string that is no such URI, or names a user before the host.
+struct UriOrigin {
+  std::string origin;
+  size_t path_pos{0};
+};
+
+std::optional<UriOrigin> uri_origin(std::string_view uri) {
+  const size_t separator = uri.find("://");
+  if (separator == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const std::string scheme = ascii_lower(uri.substr(0, separator));
+  std::string port;
+  if (scheme == "http") {
+    port = "80";
+  } else if (scheme == "https") {
+    port = "443";
+  } else {
+    return std::nullopt;
+  }
+  const size_t authority_pos = separator + 3;
+  const size_t authority_end = std::min(uri.find_first_of("/?#", authority_pos), uri.size());
+  const std::string_view authority = uri.substr(authority_pos, authority_end - authority_pos);
+  if (authority.empty() || authority.find('@') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::string_view host = authority;
+  std::string_view port_text;
+  if (authority.front() == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string_view::npos || (close + 1 < authority.size() && authority[close + 1] != ':')) {
+      return std::nullopt;
+    }
+    host = authority.substr(0, close + 1);
+    port_text = close + 1 < authority.size() ? authority.substr(close + 2) : std::string_view{};
+  } else if (const size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
+    host = authority.substr(0, colon);
+    port_text = authority.substr(colon + 1);
+  }
+  if (host.empty() || !std::all_of(port_text.begin(), port_text.end(), [](unsigned char c) {
+        return std::isdigit(c) != 0;
+      })) {
+    return std::nullopt;
+  }
+  if (!port_text.empty()) {
+    const size_t first = port_text.find_first_not_of('0');
+    port = first == std::string_view::npos ? "0" : std::string(port_text.substr(first));
+  }
+  return UriOrigin{scheme + "://" + ascii_lower(host) + ":" + port, authority_end};
+}
+
+/// The entity segment of `text` when it is an entity URI - `/api/v1/<collection>/<id>...`,
+/// or the same behind the scheme, host and port `peer_origin` holds - and
+/// std::nullopt for any other string. An absolute URI on another origin is a
+/// link elsewhere, an external manual, and is left as sent.
+std::optional<EntitySegment> entity_uri_segment(const std::string & text,
+                                                const std::optional<std::string> & peer_origin) {
   const auto api = text.find(kApi);
   if (api == std::string::npos) {
     return std::nullopt;
   }
-  if (api != 0 && text.rfind("http://", 0) != 0 && text.rfind("https://", 0) != 0) {
-    return std::nullopt;
+  if (api != 0) {
+    const auto origin = peer_origin ? uri_origin(text) : std::nullopt;
+    if (!origin || origin->origin != *peer_origin || origin->path_pos != api) {
+      return std::nullopt;
+    }
   }
   // The collection has to follow the API prefix directly, as in every route.
   auto segment = locate_entity_segment(text);
@@ -116,6 +185,51 @@ std::optional<EntitySegment> entity_uri_segment(const std::string & text) {
     return std::nullopt;
   }
   return segment;
+}
+
+/// The origin of `peer_url`, the peer's base URL, or std::nullopt when it has
+/// none: then no absolute URI is the peer's.
+std::optional<std::string> peer_origin_of(const std::string & peer_url) {
+  auto origin = uri_origin(peer_url);
+  return origin ? std::optional<std::string>(std::move(origin->origin)) : std::nullopt;
+}
+
+/// The entity ID in the segment `segment` of `uri` locates, percent-decoded:
+/// RFC 3986 makes `camera%5Fdriver` and `camera_driver` one ID. std::nullopt
+/// when an escape is malformed or the decoded ID is not a valid entity ID.
+std::optional<std::string> segment_entity_id(const std::string & uri, const EntitySegment & segment) {
+  const std::string_view raw = std::string_view(uri).substr(segment.id_pos, segment.id_len);
+  std::string id;
+  id.reserve(raw.size());
+  const auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') {
+      return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+      return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+      return c - 'A' + 10;
+    }
+    return -1;
+  };
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] != '%') {
+      id += raw[i];
+      continue;
+    }
+    const int high = i + 2 < raw.size() ? hex(raw[i + 1]) : -1;
+    const int low = i + 2 < raw.size() ? hex(raw[i + 2]) : -1;
+    if (high < 0 || low < 0) {
+      return std::nullopt;
+    }
+    id += static_cast<char>(high * 16 + low);
+    i += 2;
+  }
+  if (!validate_entity_id(id)) {
+    return std::nullopt;
+  }
+  return id;
 }
 
 /// Where the API prefix starts in an entity URI entity_uri_segment located
@@ -156,12 +270,14 @@ std::optional<std::string> served(const Fate & fate, const std::string & peer_id
 /// stops the walk and is reported as too deep, never as rewritten in part.
 class ServedIdWalk {
  public:
-  /// `root_type`, when given, is the type of the entity the body describes
-  /// when it names none itself: a detail route's. `items`, when given, is what
-  /// the relationship collection the body is lists.
-  ServedIdWalk(const PeerIdIndex::Peer * ids, std::optional<SovdEntityType> root_type,
-               std::optional<RelationshipItems> items)
-    : ids_(ids), root_type_(root_type), items_(items) {
+  /// `origin` is the peer's (peer_origin_of). `root_type`, when given, is the
+  /// type of the entity the body describes when it names none itself: a detail
+  /// route's. `items`, when given, is what the relationship collection the body
+  /// is lists.
+  ServedIdWalk(const PeerIdIndex::Peer * ids, std::optional<std::string> origin,
+               std::optional<SovdEntityType> root_type = std::nullopt,
+               std::optional<RelationshipItems> items = std::nullopt)
+    : ids_(ids), origin_(std::move(origin)), root_type_(root_type), items_(items) {
   }
 
   ServedIdRewrite run(nlohmann::json & body) {
@@ -258,16 +374,21 @@ class ServedIdWalk {
     return value.is_string() && apply(value, member_fate_of(ids_, value.get<std::string>()));
   }
 
-  /// An entity URI - `/api/v1/<collection>/<id>...`, or the same behind
-  /// `http(s)://host` - named by the served ID; any other string is left
-  /// alone. True when the URI names a dropped entity.
+  /// An entity URI - `/api/v1/<collection>/<id>...`, or the same behind the
+  /// peer's origin - named by the served ID; any other string is left alone.
+  /// True when the URI names a dropped entity, or no valid entity ID.
   bool uri(nlohmann::json & value) {
     const auto & text = value.get_ref<const std::string &>();
-    const auto segment = entity_uri_segment(text);
+    const auto segment = entity_uri_segment(text, origin_);
     if (!segment) {
       return false;
     }
-    const std::string peer_id = text.substr(segment->id_pos, segment->id_len);
+    const auto decoded = segment_entity_id(text, *segment);
+    if (!decoded) {
+      changed_ = true;
+      return true;
+    }
+    const std::string & peer_id = *decoded;
     const auto fate = fate_of(ids_of(ids_, segment->type), peer_id);
     switch (fate.kind) {
       case Fate::kRenamed: {
@@ -291,8 +412,9 @@ class ServedIdWalk {
         return true;
       case Fate::kKept:
         // The ID names the same entity here, so the link is kept - as a path
-        // on this gateway when the peer wrote it absolute (served_path).
-        if (api_offset(*segment) != 0) {
+        // on this gateway when the peer wrote it absolute (served_path), and
+        // with its ID decoded when the peer escaped it.
+        if (api_offset(*segment) != 0 || peer_id.size() != segment->id_len) {
           value = served_path(text, *segment, peer_id);
           changed_ = true;
         }
@@ -460,6 +582,7 @@ class ServedIdWalk {
   }
 
   const PeerIdIndex::Peer * ids_;
+  std::optional<std::string> origin_;
   std::optional<SovdEntityType> root_type_;
   std::optional<RelationshipItems> items_;
   bool changed_{false};
@@ -507,13 +630,20 @@ std::optional<std::string> served_member_qualified_id(const std::shared_ptr<cons
 }
 
 std::optional<std::string> served_entity_uri(const std::shared_ptr<const PeerIdIndex> & peer_ids,
-                                             const std::string & peer, const std::string & uri) {
-  const auto segment = entity_uri_segment(uri);
-  if (peer.empty() || !segment) {
+                                             const std::string & peer, const std::string & peer_url,
+                                             const std::string & uri) {
+  if (peer.empty()) {
     return uri;
   }
-  const std::string peer_id = uri.substr(segment->id_pos, segment->id_len);
-  const auto fate = fate_of(ids_of(peer_ids_of(peer_ids, peer), segment->type), peer_id);
+  const auto segment = entity_uri_segment(uri, peer_origin_of(peer_url));
+  if (!segment) {
+    return uri;
+  }
+  const auto peer_id = segment_entity_id(uri, *segment);
+  if (!peer_id) {
+    return std::nullopt;
+  }
+  const auto fate = fate_of(ids_of(peer_ids_of(peer_ids, peer), segment->type), *peer_id);
   switch (fate.kind) {
     case Fate::kRenamed:
       return served_path(uri, *segment, fate.renamed->id);
@@ -523,7 +653,10 @@ std::optional<std::string> served_entity_uri(const std::shared_ptr<const PeerIdI
     case Fate::kKept:
       break;
   }
-  return api_offset(*segment) == 0 ? uri : served_path(uri, *segment, peer_id);
+  if (api_offset(*segment) == 0 && peer_id->size() == segment->id_len) {
+    return uri;
+  }
+  return served_path(uri, *segment, *peer_id);
 }
 
 namespace {
@@ -606,7 +739,7 @@ std::optional<RelationshipItems> relationship_items(const std::string & path) {
   return items;
 }
 
-ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string & peer,
+ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string & peer, const std::string & peer_url,
                                       const std::shared_ptr<const PeerIdIndex> & peer_ids,
                                       std::optional<SovdEntityType> root_type, std::optional<RelationshipItems> items) {
   if (peer.empty()) {
@@ -614,7 +747,7 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
   }
   // One snapshot for the whole body: every rename and drop it applies is of
   // the same generation.
-  return ServedIdWalk(peer_ids_of(peer_ids, peer), root_type, items).run(body);
+  return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url), root_type, items).run(body);
 }
 
 }  // namespace ros2_medkit_gateway

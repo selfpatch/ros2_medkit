@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A client of an aggregator addresses a renamed peer App by the id served here.
+
+Both gateways declare an App ``shared_sensor``. The aggregator serves the
+peer's copy as ``secondary_gateway__shared_sensor``. Both declare a Function
+``line`` with one calibration node each, so the merged Function has one local
+and one peer member, each with one node. The peer's Component ``remote-ecu``
+carries absolute URLs on another host in its ``description`` and ``tags``.
+"""
+
+import os
+import tempfile
+import time
+import unittest
+
+from launch import LaunchDescription
+from launch.actions import SetEnvironmentVariable, TimerAction
+import launch_ros.actions
+import launch_testing
+import launch_testing.actions
+import requests
+
+from ros2_medkit_test_utils.constants import (
+    ALLOWED_EXIT_CODES,
+    API_BASE_PATH,
+    DISCOVERY_INTERVAL,
+    DISCOVERY_TIMEOUT,
+    get_test_domain_id,
+    get_test_port,
+)
+from ros2_medkit_test_utils.launch_helpers import (
+    create_fault_manager_node,
+    create_gateway_node,
+)
+
+PRIMARY_PORT = get_test_port(0)
+PEER_PORT = get_test_port(1)
+PRIMARY_URL = f'http://localhost:{PRIMARY_PORT}{API_BASE_PATH}'
+PEER_URL = f'http://localhost:{PEER_PORT}{API_BASE_PATH}'
+PRIMARY_DOMAIN_ID = get_test_domain_id(0)
+PEER_DOMAIN_ID = get_test_domain_id(1)
+
+PEER_NAME = 'secondary_gateway'
+SHARED = 'shared_sensor'
+RENAMED = f'{PEER_NAME}__{SHARED}'
+LOCAL_CAL = 'local_calibration'
+REMOTE_CAL = 'remote_calibration'
+FUNCTION = 'line'
+PARAM = 'calibration_offset'
+PEER_COMPONENT = 'remote-ecu'
+# An absolute URL on another host whose path reads like an entity URI.
+EXTERNAL_MANUAL = 'https://vendor.example/api/v1/components/ecu/manual'
+EXTERNAL_SHEET = f'https://vendor.example/api/v1/components/{PEER_COMPONENT}/datasheet'
+
+PRIMARY_MANIFEST = f"""\
+manifest_version: "1.0"
+metadata:
+  name: "Primary"
+  version: "1.0.0"
+config:
+  unmanifested_nodes: ignore
+components:
+  - id: primary-ecu
+    name: "Primary ECU"
+apps:
+  - id: {SHARED}
+    name: "Shared (primary)"
+    is_located_on: primary-ecu
+    ros_binding:
+      node_name: shared_leaf
+      namespace: /powertrain/shared
+  - id: {LOCAL_CAL}
+    name: "Local Calibration"
+    is_located_on: primary-ecu
+    ros_binding:
+      node_name: calibration
+      namespace: /powertrain/engine
+functions:
+  - id: {FUNCTION}
+    name: "Line"
+    hosted_by:
+      - {LOCAL_CAL}
+"""
+
+PEER_MANIFEST = f"""\
+manifest_version: "1.0"
+metadata:
+  name: "Secondary"
+  version: "1.0.0"
+config:
+  unmanifested_nodes: ignore
+components:
+  - id: {PEER_COMPONENT}
+    name: "Remote ECU"
+    description: "{EXTERNAL_MANUAL}"
+    tags:
+      - "{EXTERNAL_SHEET}"
+apps:
+  - id: {SHARED}
+    name: "Shared (peer)"
+    is_located_on: {PEER_COMPONENT}
+    ros_binding:
+      node_name: shared_leaf
+      namespace: /chassis/shared
+  - id: {REMOTE_CAL}
+    name: "Remote Calibration"
+    is_located_on: {PEER_COMPONENT}
+    ros_binding:
+      node_name: calibration
+      namespace: /chassis/brakes
+functions:
+  - id: {FUNCTION}
+    name: "Line"
+    hosted_by:
+      - {REMOTE_CAL}
+"""
+
+
+def _write(content):
+    fd, path = tempfile.mkstemp(suffix='.yaml', prefix='test_renamed_forward_')
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(content)
+    return path
+
+
+def generate_test_description():
+    peer_env = {'ROS_DOMAIN_ID': str(PEER_DOMAIN_ID)}
+    primary = create_gateway_node(
+        port=PRIMARY_PORT,
+        extra_params={
+            'discovery.mode': 'hybrid',
+            'discovery.manifest_path': _write(PRIMARY_MANIFEST),
+            'discovery.manifest_strict_validation': False,
+            'refresh_interval_ms': 1000,
+            'aggregation.enabled': True,
+            'aggregation.timeout_ms': 5000,
+            'aggregation.announce': False,
+            'aggregation.discover': False,
+            'aggregation.peer_urls': [f'http://localhost:{PEER_PORT}'],
+            'aggregation.peer_names': [PEER_NAME],
+        },
+    )
+    peer = create_gateway_node(
+        name='secondary_gateway_node',
+        port=PEER_PORT,
+        extra_params={
+            'discovery.mode': 'hybrid',
+            'discovery.manifest_path': _write(PEER_MANIFEST),
+            'discovery.manifest_strict_validation': False,
+            'refresh_interval_ms': 1000,
+        },
+        extra_env=peer_env,
+    )
+
+    def node(executable, name, namespace, env=None):
+        return launch_ros.actions.Node(
+            package='ros2_medkit_integration_tests', executable=executable, name=name,
+            namespace=namespace, output='screen', additional_env=env or {})
+
+    delayed = TimerAction(period=2.0, actions=[
+        node('demo_shared_leaf', 'shared_leaf', '/powertrain/shared'),
+        node('demo_shared_leaf', 'shared_leaf', '/chassis/shared', peer_env),
+        node('demo_calibration_service', 'calibration', '/powertrain/engine'),
+        node('demo_calibration_service', 'calibration', '/chassis/brakes', peer_env),
+        create_fault_manager_node(rosbag_enabled=False),
+        create_fault_manager_node(rosbag_enabled=False, extra_env=peer_env),
+    ])
+    return (
+        LaunchDescription([
+            SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
+            primary, peer, delayed,
+            launch_testing.actions.ReadyToTest(),
+        ]),
+        {'gateway_node': primary, 'peer_gateway': peer},
+    )
+
+
+def _online(base_url):
+    try:
+        response = requests.get(f'{base_url}/apps', timeout=5)
+    except requests.RequestException:
+        return set()
+    if response.status_code != 200:
+        return set()
+    return {
+        item.get('id') for item in response.json().get('items', [])
+        if item.get('x-medkit', {}).get('is_online')
+    }
+
+
+def _ids(base_url):
+    try:
+        response = requests.get(f'{base_url}/apps', timeout=5)
+    except requests.RequestException:
+        return set()
+    if response.status_code != 200:
+        return set()
+    return {item.get('id') for item in response.json().get('items', [])}
+
+
+class TestRenamedPeerEntityForwarding(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while time.monotonic() < deadline:
+            if ({SHARED, LOCAL_CAL} <= _online(PRIMARY_URL)
+                    and {SHARED, REMOTE_CAL} <= _online(PEER_URL)
+                    and {RENAMED, REMOTE_CAL} <= _ids(PRIMARY_URL)):
+                break
+            time.sleep(DISCOVERY_INTERVAL)
+        else:
+            raise AssertionError(
+                f'not merged: primary {_ids(PRIMARY_URL)}, peer online {_online(PEER_URL)}')
+        # The merged Function lists the peer's parameter one fan-out after the merge.
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                response = requests.get(
+                    f'{PRIMARY_URL}/functions/{FUNCTION}/configurations', timeout=15)
+                if response.status_code == 200:
+                    names = [item.get('name') for item in response.json().get('items', [])]
+                    if names.count(PARAM) >= 2:
+                        break
+            except requests.RequestException:
+                pass
+            time.sleep(DISCOVERY_INTERVAL)
+
+    # -------------------------------------------------- external absolute URL
+
+    def test_an_external_absolute_url_in_a_forwarded_detail_is_left_as_sent(self):
+        peer = requests.get(f'{PEER_URL}/components/{PEER_COMPONENT}', timeout=15)
+        self.assertEqual(peer.status_code, 200, peer.text)
+        self.assertEqual(peer.json().get('description'), EXTERNAL_MANUAL, peer.text)
+        response = requests.get(f'{PRIMARY_URL}/components/{PEER_COMPONENT}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body.get('description'), EXTERNAL_MANUAL, body)
+        self.assertEqual(body.get('tags'), [EXTERNAL_SHEET], body)
+
+
+@launch_testing.post_shutdown_test()
+class TestShutdown(unittest.TestCase):
+
+    def test_exit_codes(self, proc_info):
+        for info in proc_info:
+            self.assertIn(info.returncode, ALLOWED_EXIT_CODES,
+                          f'{info.process_name} exited with code {info.returncode}')
