@@ -64,7 +64,10 @@ namespace ros2_medkit_gateway {
 ///       no lock (entity-not-found; check_lock: allowed). The
 ///       gateway owns a plugin's entities by type and id, and drops the later
 ///       of two entities one plugin introspects under one id with different
-///       types. As for every bump, a pre-compiled v7 `.so` is rejected.
+///       types. LockInfo gains entity_type after entity_id. Area, Component
+///       and Function gain original_id, and all four entity models gain
+///       routed_to (layout change of IntrospectionInput / NewEntities). As for
+///       every bump, a pre-compiled v7 `.so` is rejected.
 ///
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type

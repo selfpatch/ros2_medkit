@@ -453,9 +453,9 @@ entity:
 .. code-block:: cpp
 
    ctx_->register_sampler("x-medkit-metrics",
-     [this](const std::string& entity_id, const std::string& /*resource_path*/)
-         -> tl::expected<nlohmann::json, std::string> {
-       auto data = collect_metrics(entity_id);
+     [this](SovdEntityType entity_type, const std::string& entity_id,
+            const std::string& /*resource_path*/) -> tl::expected<nlohmann::json, std::string> {
+       auto data = collect_metrics(entity_type, entity_id);
        if (!data) return tl::make_unexpected("no data for: " + entity_id);
        return *data;
      });
@@ -583,9 +583,9 @@ on the ``GatewayNode``:
 
    auto* sampler_registry = node->get_sampler_registry();
    sampler_registry->register_sampler("x-medkit-metrics",
-     [this](const std::string& entity_id, const std::string& resource_path)
+     [this](SovdEntityType entity_type, const std::string& entity_id, const std::string& resource_path)
        -> tl::expected<nlohmann::json, std::string> {
-       return get_metrics(entity_id, resource_path);
+       return get_metrics(entity_type, entity_id, resource_path);
      });
 
 Once registered, clients can create cyclic subscriptions on the ``x-medkit-metrics``
@@ -1092,6 +1092,14 @@ What version 8 changes for a plugin author:
   different types under one id, because its providers are called with the id alone: the first in
   the order Areas, Components, Apps, Functions keeps the id, the later one is not served, and the
   gateway logs one WARN naming the plugin, both types and the id. The plugin itself still loads.
+- ``LockInfo``, which ``acquire_lock`` returns, gains ``SovdEntityType entity_type`` (the type of
+  the locked entity) between ``entity_id`` and ``client_id``. A ``LockInfo`` initialised by
+  position past ``entity_id`` no longer compiles.
+- The entity models of ``IntrospectionInput`` and ``NewEntities`` change layout. ``Area``,
+  ``Component`` and ``Function`` gain ``original_id`` (the id an entity had before the
+  aggregation merge renamed it on a collision; ``App`` already had it), and all four gain
+  ``routed_to`` (the peer the gateway forwards the entity's requests to, empty when it answers
+  them itself).
 - Every plugin has to be rebuilt against the version 8 headers: the loader refuses a ``.so`` that
   reports version 7. A plugin that does not use the notifier or register a sampler needs no
   source change.
