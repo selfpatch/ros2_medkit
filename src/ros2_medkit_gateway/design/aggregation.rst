@@ -412,9 +412,11 @@ classification pass over the full Component set:
   configured order still does, because a reserved ID of its own type does not
   count as held by another type. Every entity is therefore served under the
   ID the configured order gives it, also while an earlier peer is merged last
-  from its retained declaration; a retained peer that is unreachable answers
-  ``504`` for it. Runtime-discovered entities are not retained, so they
-  reserve nothing.
+  from its retained declaration. While that peer is unreachable, its retained
+  Apps and Components answer ``504`` (``is_entity_available``); a request for
+  a retained Area or Function routed to it is forwarded and answers what the
+  forward gets. Runtime-discovered entities are not retained, so a peer that
+  is silent or could not be read in full reserves none of them.
 
   A prefixed entity keeps its references valid: a subarea names its prefixed
   parent, a Component its prefixed Area, parent or dependency, an App its
