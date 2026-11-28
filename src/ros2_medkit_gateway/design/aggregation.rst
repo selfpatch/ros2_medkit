@@ -1237,7 +1237,9 @@ Key Classes
     resolves the name itself. A name that does not resolve in time makes no
     request: the call fails as the peer being unreachable, naming the host
     and the budget (a forward answers ``502``, a fetch fails, the health check
-    counts as failed). ``shutdown()`` cancels the wait, and an IP address is
+    counts as failed). A lookup whose thread cannot start (the thread limit)
+    fails the same way, and the next call starts a lookup again.
+    ``shutdown()`` cancels the wait, and an IP address is
     not looked up. ``SSEStreamProxy`` resolves the same way before each
     connect, within its own 5 s connect budget, waiting in 100 ms slices so
     ``close()`` is noticed.
