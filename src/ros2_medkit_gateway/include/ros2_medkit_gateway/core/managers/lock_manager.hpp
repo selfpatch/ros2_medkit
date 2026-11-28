@@ -234,6 +234,16 @@ class LockManager {
                                 const std::string & client_id, const std::string & collection) const;
 
   /**
+   * @brief Check access to a collection that the entities of `entity_types` with id `entity_id` share
+   *
+   * For a collection stored by id alone (bulk-data, logs). Lock required: when one of the entities requires a
+   * lock for the collection, a valid lock of the client on any of them meets it. Lock conflict: checked on each
+   * of them as check_access() does. With one type it is check_access().
+   */
+  LockAccessResult check_shared_access(const std::vector<SovdEntityType> & entity_types, const std::string & entity_id,
+                                       const std::string & client_id, const std::string & collection) const;
+
+  /**
    * @brief Remove expired locks
    * @return List of expired locks that were removed
    */
