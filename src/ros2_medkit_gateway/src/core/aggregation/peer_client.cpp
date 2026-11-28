@@ -52,6 +52,11 @@ constexpr size_t MAX_PEER_RESPONSE_SIZE = 10 * 1024 * 1024;
 /// before detail fetches are skipped to prevent excessive HTTP requests.
 constexpr size_t MAX_ENTITIES_PER_COLLECTION = 1000;
 
+/// Most requests one fetch_entities makes: the four lists, then for each of at
+/// most MAX_ENTITIES_PER_COLLECTION Areas its subareas, Components its detail
+/// and subcomponents, Apps its operations and data, Functions its detail.
+constexpr size_t MAX_PEER_FETCH_REQUESTS = 4 + 6 * MAX_ENTITIES_PER_COLLECTION;
+
 /// Most operations, and most data items naming a topic, kept for one App a
 /// peer reports. Each data item names one topic, so an App records at most
 /// this many topics it publishes and this many it subscribes to. The largest
@@ -772,6 +777,9 @@ struct PeerReply {
   bool too_large{false};                  ///< The read stopped at the limit; `result` is then empty
   bool past_deadline{false};              ///< The request ran into its deadline and was stopped; `result` is empty
   std::chrono::milliseconds deadline{0};  ///< The deadline the request was armed with
+  /// The deadline of the fetch this request belongs to, when what was left of
+  /// it, not the request's own deadline, bounded the request. Zero otherwise.
+  std::chrono::milliseconds fetch_deadline{0};
   /// Why no request was made: the host name did not resolve. Empty otherwise.
   std::string unresolved;
 };
@@ -781,14 +789,28 @@ std::string describe_deadline(std::chrono::milliseconds deadline) {
   return "aggregation.request_deadline_ms (" + std::to_string(deadline.count()) + "ms for this request)";
 }
 
+/// The key a fetch deadline is configured by and its value, for a message.
+std::string describe_fetch_deadline(std::chrono::milliseconds deadline) {
+  return "aggregation.fetch_deadline_ms (" + std::to_string(deadline.count()) + "ms for the whole fetch)";
+}
+
+/// When the entity fetch a request belongs to must be over, and its deadline.
+struct FetchDeadline {
+  std::chrono::steady_clock::time_point ends;
+  std::chrono::milliseconds deadline;
+};
+
 /// What a call against the peer is admitted by: the owner's admission mutex
 /// and its shutdown flag (see PeerClient::admission_mutex_), and the registry
-/// that stops a request still running at `deadline`.
+/// that stops a request still running at `deadline`, or at the end of
+/// `fetch`, when that comes first.
 struct Admission {
   std::shared_mutex & mutex;
   const std::atomic<bool> & shutdown_requested;
   PeerCallRegistry & calls;
   std::chrono::milliseconds deadline;
+  /// The fetch the request belongs to; nullptr for a request of its own.
+  const FetchDeadline * fetch{nullptr};
 };
 
 /// The client a call is made on, with what its host name resolved to (see
@@ -817,7 +839,9 @@ struct PeerLink {
  * it on return.
  *
  * The request is armed with the admission's deadline as it starts, before it
- * connects, and stopped by the registry if it is still running then.
+ * connects, and stopped by the registry if it is still running then. A
+ * request of a fetch gets no more than what is left of the fetch, and none is
+ * made once nothing is.
  *
  * A host name that did not resolve makes no request at all. One that
  * resolved to several addresses is tried at each in turn, the way cpp-httplib
@@ -829,6 +853,18 @@ struct PeerLink {
 PeerReply send_capped(const PeerLink & link, httplib::Request & req, const Admission & admission) {
   PeerReply reply;
   reply.deadline = admission.deadline;
+  if (admission.fetch != nullptr) {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(admission.fetch->ends - std::chrono::steady_clock::now());
+    if (left < reply.deadline) {
+      reply.deadline = left;
+      reply.fetch_deadline = admission.fetch->deadline;
+    }
+    if (left <= std::chrono::milliseconds(0)) {
+      reply.past_deadline = true;
+      return reply;
+    }
+  }
   std::string body;
   req.content_receiver = [&body, &reply](const char * data, size_t length, uint64_t /*offset*/, uint64_t /*total*/) {
     if (length > MAX_PEER_RESPONSE_SIZE - body.size()) {
@@ -863,7 +899,7 @@ PeerReply send_capped(const PeerLink & link, httplib::Request & req, const Admis
       }
     });
     if (!armed) {
-      admission.calls.arm(&cli, admission.deadline);
+      admission.calls.arm(&cli, reply.deadline);
       armed = true;
     }
     sent = cli.send(req, *res, error);
@@ -941,8 +977,11 @@ SubResponse read_sub_response(const PeerReply & reply, const std::string & peer_
     return out;
   }
   if (reply.past_deadline) {
-    out.error =
-        "Peer '" + peer_name + "' did not finish answering " + path + " within " + describe_deadline(reply.deadline);
+    out.error = reply.fetch_deadline.count() > 0
+                    ? "Peer '" + peer_name + "' was not read in full within " +
+                          describe_fetch_deadline(reply.fetch_deadline) + ": " + path + " was not answered in time"
+                    : "Peer '" + peer_name + "' did not finish answering " + path + " within " +
+                          describe_deadline(reply.deadline);
     return out;
   }
   if (!reply.unresolved.empty()) {
@@ -1286,6 +1325,10 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
   if (shutdown_requested_.load(std::memory_order_acquire)) {
     return tl::unexpected<std::string>("Peer '" + name_ + "': fetch_entities skipped, shutdown in progress");
   }
+  // Every request below runs inside what is left of this: a peer answering
+  // each request just inside its own deadline holds the refresh, the local
+  // entities included, no longer than the fetch deadline.
+  const FetchDeadline fetch{std::chrono::steady_clock::now() + fetch_deadline(), fetch_deadline()};
   // A dedicated client for this call, as for every call against the peer.
   // ScopedClient registers with the active-client registry so shutdown() can
   // stop() the in-flight call.
@@ -1294,8 +1337,8 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
   const PeerLink link{cli, scoped.unresolved(), [&scoped]() {
                         return scoped.next_address();
                       }};
-  const Admission admission{admission_mutex_, shutdown_requested_, calls_,
-                            request_deadline(timeouts_.metadata_read_ms)};
+  const Admission admission{admission_mutex_, shutdown_requested_, calls_, request_deadline(timeouts_.metadata_read_ms),
+                            &fetch};
   // Fetching the peer's entities is this gateway asking on its own behalf, so
   // it carries the gateway's own credential. Set once on the client rather
   // than on each of the requests below - that is also what stops the next
@@ -1955,6 +1998,14 @@ void PeerClient::shutdown() {
 std::chrono::milliseconds PeerClient::request_deadline(int read_ms) const {
   return std::chrono::milliseconds(
       std::max(timeouts_.request_deadline_ms, timeouts_.connect_ms + timeouts_.write_ms + read_ms));
+}
+
+std::chrono::milliseconds PeerClient::fetch_deadline() const {
+  if (timeouts_.fetch_deadline_ms > 0) {
+    return std::chrono::milliseconds(timeouts_.fetch_deadline_ms);
+  }
+  // In int64 milliseconds: at the longest budgets the product passes INT_MAX.
+  return request_deadline(timeouts_.metadata_read_ms) * static_cast<int64_t>(MAX_PEER_FETCH_REQUESTS);
 }
 
 PeerCallRegistry::PeerCallRegistry()

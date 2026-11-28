@@ -153,9 +153,16 @@ struct PeerTimeouts {
   /// capped connect and read budgets.
   int request_deadline_ms{30000};
 
+  /// The longest one entity fetch may run, all its requests together, however
+  /// promptly the peer answers each inside its own deadline. When it runs out
+  /// the fetch fails like any incomplete one. 0 derives it: the most requests
+  /// one fetch makes times the deadline of each, which is as long as the
+  /// requests of a fetch could run before this bound existed.
+  int fetch_deadline_ms{0};
+
   /// Every read, connect and write budget set to the same value - the
   /// pre-split shape, for a caller that is not testing the split. The request
-  /// deadline keeps its default.
+  /// and fetch deadlines keep their defaults.
   static PeerTimeouts uniform(int ms) {
     return PeerTimeouts{ms, ms, ms, ms};
   }
@@ -333,8 +340,10 @@ class PeerClient {
    * the wire from a peer that does not have that branch. So does a refresh that
    * would keep more of the peer than its bounds allow: more than 1000
    * operations or data items for one App, more than 250,000 records or 16 MiB
-   * of text in all. Two statuses do carry a meaning of their own and are read
-   * rather than failed:
+   * of text in all. So does a fetch still running at its deadline
+   * (PeerTimeouts::fetch_deadline_ms): the request it is making then is
+   * stopped, and no other is started. Two statuses do carry a meaning of their
+   * own and are read rather than failed:
    *
    * - 404 on a nested collection route: the peer predates the route. Those
    *   members are omitted and the route is named in
@@ -450,6 +459,10 @@ class PeerClient {
   /// PeerTimeouts::request_deadline_ms, or the request's connect, write and
   /// read budgets added up when that is longer.
   std::chrono::milliseconds request_deadline(int read_ms) const;
+
+  /// The deadline of one fetch_entities: PeerTimeouts::fetch_deadline_ms, or
+  /// the derived one when that is 0.
+  std::chrono::milliseconds fetch_deadline() const;
 
   std::string url_;
   std::string name_;

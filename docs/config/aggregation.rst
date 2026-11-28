@@ -112,6 +112,28 @@ Core Parameters
        health check keeps its own: its connect and read budgets added up,
        each capped at 1000 ms. The default leaves the 15 s forward budget room for a 10 MB
        answer over a slow link. Range 100-600000, clamped and logged as above.
+   * - ``aggregation.fetch_deadline_ms``
+     - int
+     - ``0``
+     - The longest one entity fetch from a peer may run, all its requests
+       together, however promptly the peer answers each one inside
+       ``aggregation.request_deadline_ms``. A refresh waits for the fetch of
+       every peer before it publishes anything, the local entities included,
+       so a peer that answers each of a few thousand requests just inside its
+       deadline otherwise holds the refresh for as long as those requests take.
+       At the deadline the request in progress is stopped, no other is made,
+       and the fetch fails like any incomplete one (see Peer Refresh
+       Completeness): the peer's last complete declaration stays and the
+       refresh goes on. ``0`` derives it: 6004, the most requests one fetch
+       makes (the four entity lists, then for each of at most 1000 entities
+       of a kind the subareas of an Area, the detail and subcomponents of a
+       Component, the operations and data of an App, the detail of a
+       Function), times the deadline of one fetch request: as long as the
+       requests of a fetch could take before this key existed, each run to its
+       deadline. With the default budgets that is about 50 hours. The time
+       this gateway spends reading the answers between requests counts
+       against the deadline too. Set a value to bound how long a slow peer
+       holds the refresh. ``0``, or 100-600000, clamped and logged as above.
 
 .. note::
 
@@ -676,7 +698,8 @@ that carries a Component's relationships and a Function's hosts, and each app's
 the route has no other meaning for, an oversized body, a body nested more than
 64 levels deep or holding more than 1,000,000 values, a refresh keeping more of the
 peer than its bounds allow (both in Peer Response Limits), unparsable JSON, a field of the wrong type (a name that is a number, a tag that
-is not a string), a request still unanswered at ``aggregation.request_deadline_ms`` -
+is not a string), a request still unanswered at ``aggregation.request_deadline_ms``,
+a fetch still running at ``aggregation.fetch_deadline_ms`` -
 the refresh for that peer is discarded whole. A partial picture is never published
 as a complete one, and the peer's last complete declaration is left in place.
 
