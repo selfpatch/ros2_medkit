@@ -839,6 +839,10 @@ it is forwarded to the silent peer:
   of them can be reached they are served from the members, each answering for
   itself (one behind the silent link with ``504 not-responding``); when none
   can, the collection answers ``504 not-responding``, as the members would.
+  Only reads are served: a write on it (a ``POST``, ``PUT`` or ``DELETE``, such
+  as creating a trigger) answers ``504 not-responding``, because what it
+  created here would belong to the silent peer, which would not know of it once
+  it answers again.
 - An Area or a Function that a live gateway also contributes - this one, or
   another peer - stays available: it is served from the merged view, and only
   the members behind the silent link are marked.
