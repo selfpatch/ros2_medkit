@@ -529,7 +529,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaultsNoAgg_ReturnsEmptyArrayWithoutFau
   auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), nullptr, nullptr);
   ASSERT_NE(ctx, nullptr);
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("brakes");
+#pragma GCC diagnostic pop
   EXPECT_TRUE(faults.is_array());
   EXPECT_EQ(faults.size(), 0u);
 }
@@ -580,7 +583,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaultsNoAgg_UnknownEntityReturnsEmpty) 
   ASSERT_NE(ctx, nullptr);
 
   // "nonexistent" is not in the manifest -> empty array
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("nonexistent");
+#pragma GCC diagnostic pop
   EXPECT_TRUE(faults.is_array());
   EXPECT_EQ(faults.size(), 0u);
 }
@@ -597,7 +603,10 @@ TEST_F(PluginContextWithPeerTest, ListEntityFaults_IncludesPeerFault) {
   // "braking" is in the local manifest and the peer declares it too. No local
   // fault manager (null), but the peer returns a PROTECTIVE_STOP fault via
   // /api/v1/functions/braking/faults.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
 
   ASSERT_TRUE(faults.is_array());
   ASSERT_GE(faults.size(), 1u) << "peer fault should be included in the result";
@@ -677,7 +686,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_LocalFaultManager_IncludesScoped
 
   // App "brakes" resolves to /vehicle/brakes. The local fault reported by that
   // node must be present; the out-of-scope /other/sensor fault must NOT be.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("brakes");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "local fault for app 'brakes' must be returned (regression guard for the .data shape bug)";
@@ -693,7 +705,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_AreaResolvesToDescendantApps) {
 
   // Area "vehicle" -> component "brakes_ecu" -> app "brakes" (/vehicle/brakes).
   // The brakes fault must surface for the area; /other/sensor must not leak in.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("vehicle");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "area 'vehicle' must aggregate faults from its descendant app 'brakes'";
@@ -710,7 +725,10 @@ TEST_F(PluginContextWithPeerTest, ListEntityFaults_MergesLocalAndPeerFaults) {
   // Function "braking" hosts the local app "brakes" and is contributed by the
   // peer: the local /vehicle/brakes fault AND the peer's PROTECTIVE_STOP must
   // both appear.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT")) << "local fault missing from merged result";
   EXPECT_TRUE(contains_fault_code(faults, "PROTECTIVE_STOP")) << "peer fault missing from merged result";
@@ -745,7 +763,10 @@ TEST_F(PluginContextNoAggTest, ListEntityFaults_FunctionResolvesToHostAppFaults)
 
   // Function "braking" hosts app "brakes" (/vehicle/brakes); its fault must
   // surface, and the unrelated /other/sensor fault must not.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "function must aggregate faults from its host app 'brakes'";
@@ -762,7 +783,10 @@ TEST_F(PluginContextFailingPeerTest, ListEntityFaults_FailingPeerPreservesLocalF
   // The peer contributes "braking" but 503s on its fault query (partial
   // fan-out), so it adds nothing - but the local fault of the host app must
   // still be returned, not silently lost.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   auto faults = ctx->list_entity_faults("braking");
+#pragma GCC diagnostic pop
   ASSERT_TRUE(faults.is_array());
   EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"))
       << "local faults must survive when a peer fails the fan-out";

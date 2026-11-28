@@ -91,7 +91,10 @@ class TestDataProviderPlugin : public GatewayPlugin,
 
     if (ctx_ != nullptr) {
       ctx_->register_entity_capability(SovdEntityType::APP, kAppId, "x-test-plc-typed");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
       ctx_->register_entity_capability(kAppId, "x-test-plc-by-id");
+#pragma GCC diagnostic pop
     }
 
     if (cross_type_duplicate_) {

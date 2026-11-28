@@ -77,7 +77,8 @@ class PluginContext {
 
   /// Look up an entity by ID. Returns nullopt if not found, or if more than
   /// one entity holds the id (prefer get_entity(type, id)).
-  virtual std::optional<PluginEntityInfo> get_entity(const std::string & id) const = 0;
+  [[deprecated("name the entity type: get_entity(type, id)")]] virtual std::optional<PluginEntityInfo>
+  get_entity(const std::string & id) const = 0;
 
   /// Look up the entity of `type` with this ID. Returns nullopt if not found.
   std::optional<PluginEntityInfo> get_entity(SovdEntityType type, const std::string & id) const {
@@ -107,7 +108,8 @@ class PluginContext {
   /// more than one entity holds the id, returns an error object instead:
   /// {"error_code": "invalid-parameter", "message": ..., "entity_types": [...]}
   /// (prefer list_entity_faults(type, id)).
-  virtual nlohmann::json list_entity_faults(const std::string & entity_id) const = 0;
+  [[deprecated("name the entity type: list_entity_faults(type, id)")]] virtual nlohmann::json
+  list_entity_faults(const std::string & entity_id) const = 0;
 
   /// List faults of the entity of `type` with this ID, as list_entity_faults(id)
   /// does.
@@ -158,7 +160,8 @@ class PluginContext {
    * @param entity_id Specific entity ID
    * @param capability_name Capability name (use x- prefix for vendor extensions)
    */
-  virtual void register_entity_capability(const std::string & entity_id, const std::string & capability_name) = 0;
+  [[deprecated("name the entity type: register_entity_capability(type, id, name)")]] virtual void
+  register_entity_capability(const std::string & entity_id, const std::string & capability_name) = 0;
 
   /// Register a custom capability for the entity of `entity_type` with this ID.
   void register_entity_capability(SovdEntityType entity_type, const std::string & entity_id,
@@ -173,7 +176,8 @@ class PluginContext {
 
   /// Get plugin-registered capabilities for a specific entity. Empty when more
   /// than one entity holds the id (prefer get_entity_capabilities(type, id)).
-  virtual std::vector<std::string> get_entity_capabilities(const std::string & entity_id) const = 0;
+  [[deprecated("name the entity type: get_entity_capabilities(type, id)")]] virtual std::vector<std::string>
+  get_entity_capabilities(const std::string & entity_id) const = 0;
 
   /// Get plugin-registered capabilities for the entity of `entity_type` with
   /// this ID.
@@ -197,8 +201,8 @@ class PluginContext {
    * @return LockAccessResult with allowed/denied status and details; denied when
    *         more than one entity holds the id
    */
-  virtual LockAccessResult check_lock(const std::string & entity_id, const std::string & client_id,
-                                      const std::string & collection) const = 0;
+  [[deprecated("name the entity type: check_lock(type, id, client_id, collection)")]] virtual LockAccessResult
+  check_lock(const std::string & entity_id, const std::string & client_id, const std::string & collection) const = 0;
 
   /// check_lock for the entity of `entity_type` with this id.
   LockAccessResult check_lock(SovdEntityType entity_type, const std::string & entity_id, const std::string & client_id,
@@ -216,9 +220,9 @@ class PluginContext {
    * @return LockInfo on success, LockError on failure (also when more than one
    *         entity holds the id)
    */
-  virtual tl::expected<LockInfo, LockError> acquire_lock(const std::string & entity_id, const std::string & client_id,
-                                                         const std::vector<std::string> & scopes,
-                                                         int expiration_seconds) = 0;
+  [[deprecated("name the entity type: acquire_lock(type, id, ...)")]] virtual tl::expected<LockInfo, LockError>
+  acquire_lock(const std::string & entity_id, const std::string & client_id, const std::vector<std::string> & scopes,
+               int expiration_seconds) = 0;
 
   /// acquire_lock on the entity of `entity_type` with this id.
   tl::expected<LockInfo, LockError> acquire_lock(SovdEntityType entity_type, const std::string & entity_id,
@@ -235,7 +239,8 @@ class PluginContext {
    * @return void on success, LockError on failure (also when more than one
    *         entity holds the id)
    */
-  virtual tl::expected<void, LockError> release_lock(const std::string & entity_id, const std::string & client_id) = 0;
+  [[deprecated("name the entity type: release_lock(type, id, client_id)")]] virtual tl::expected<void, LockError>
+  release_lock(const std::string & entity_id, const std::string & client_id) = 0;
 
   /// release_lock on the entity of `entity_type` with this id.
   tl::expected<void, LockError> release_lock(SovdEntityType entity_type, const std::string & entity_id,
@@ -351,8 +356,11 @@ class PluginContext {
   // these. They have other names than the calls, so a context that overrides
   // only an id-only call hides no virtual function. Each default answers through
   // the id-only call, for a context (a test mock) that implements only that one;
-  // the gateway's context overrides them all.
+  // the gateway's context overrides them all. They call the deprecated id-only
+  // forms for that reason, so the warning is off for them.
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   virtual std::optional<PluginEntityInfo> get_entity_typed(SovdEntityType type, const std::string & id) const {
     auto entity = get_entity(id);
     if (entity && entity->type == type) {
@@ -384,6 +392,7 @@ class PluginContext {
   release_lock_typed(SovdEntityType /*entity_type*/, const std::string & entity_id, const std::string & client_id) {
     return release_lock(entity_id, client_id);
   }
+#pragma GCC diagnostic pop
 };
 
 }  // namespace ros2_medkit_gateway

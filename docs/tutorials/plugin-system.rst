@@ -301,6 +301,9 @@ the type; use those. Each call also has an id-only form (``get_entity(id)``,
 ``list_entity_faults(id)``, ``register_entity_capability(id, name)``,
 ``get_entity_capabilities(id)``, ``check_lock(id, ...)``, ``acquire_lock(id, ...)``,
 ``release_lock(id, ...)``), kept so that plugins written against it still build. The id-only
+forms are marked ``[[deprecated]]``, so a rebuild warns at each call site
+(``-Wdeprecated-declarations``); a plugin built with ``-Werror`` and that warning on must move
+to the typed forms. Overriding an id-only form, as a test mock does, does not warn. The id-only
 form resolves a bare id only while exactly one entity holds it. An id more than one entity holds
 is refused, and the gateway logs one WARN naming the id and the types, again only after the
 ambiguity has gone away and come back: ``get_entity`` returns ``std::nullopt``,
@@ -1079,8 +1082,8 @@ What version 8 changes for a plugin author:
 - ``PluginContext`` gains typed entity calls: ``get_entity(type, id)``,
   ``list_entity_faults(type, id)``, ``register_entity_capability(type, id, name)``,
   ``get_entity_capabilities(type, id)``, ``check_lock(type, ...)``, ``acquire_lock(type, ...)``
-  and ``release_lock(type, ...)``. Use them. The id-only forms stay and resolve a bare id only
-  while exactly one entity holds it (see `PluginContext`_ above for what a refused id
+  and ``release_lock(type, ...)``. Use them. The id-only forms stay, are ``[[deprecated]]``, and
+  resolve a bare id only while exactly one entity holds it (see `PluginContext`_ above for what a refused id
   answers). The typed calls have defaults that answer through the id-only ones, so a test mock
   that overrides only the id-only forms keeps building.
 - ``PluginContext`` gains ``entity_types_of(id)``, the types of the entities that hold an id. The
