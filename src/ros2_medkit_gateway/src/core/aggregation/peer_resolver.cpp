@@ -24,6 +24,8 @@
 #include <thread>
 #include <utility>
 
+#include "ros2_medkit_gateway/core/aggregation/peer_test_seams.hpp"
+
 namespace ros2_medkit_gateway {
 
 /// One getaddrinfo call, shared by the thread that makes it and every caller
@@ -129,7 +131,8 @@ PeerResolver::Result PeerResolver::resolve(std::chrono::milliseconds timeout) {
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         addrinfo * found = nullptr;
-        const int status = getaddrinfo(host.c_str(), port.c_str(), &hints, &found);
+        const auto seam = peer_test_seams::lookup.load();
+        const int status = (seam != nullptr ? seam : &getaddrinfo)(host.c_str(), port.c_str(), &hints, &found);
         std::vector<std::string> addresses;
         for (auto * entry = found; status == 0 && entry != nullptr; entry = entry->ai_next) {
           char text[NI_MAXHOST];
@@ -148,6 +151,7 @@ PeerResolver::Result PeerResolver::resolve(std::chrono::milliseconds timeout) {
         lookup->answered.notify_all();
       };
       try {
+        peer_test_seams::check_thread_start();
         std::thread(std::move(look_up)).detach();
       } catch (const std::system_error &) {
         return {Outcome::kFailed, {}};
