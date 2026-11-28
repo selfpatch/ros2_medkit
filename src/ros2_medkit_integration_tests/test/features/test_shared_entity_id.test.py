@@ -24,7 +24,8 @@ plugin introspects an App ``plc_unit`` that sits on it.
 - A fault reported under an id fires the triggers of the entities that hold
   the id, each once, and no trigger of an entity that does not hold it.
 - Bulk data and log configuration are stored by id, so the App and the
-  Component share them, and a lock on either guards them.
+  Component share them: a lock on either guards them, and meets the
+  Component's lock requirement for them.
 - Scripts are stored by id, so a script uploaded to the Component is listed
   on the App.
 """
@@ -93,6 +94,14 @@ def _plugin_path(so_name):
     return os.path.join(prefix, 'lib', 'ros2_medkit_gateway', so_name)
 
 
+def _error_code(response):
+    """Return the error_code of an error body, or None for a body without one."""
+    try:
+        return response.json().get('error_code')
+    except ValueError:
+        return None
+
+
 def generate_test_description():
     return create_test_launch(
         demo_nodes=['temp_sensor'],
@@ -105,6 +114,9 @@ def generate_test_description():
             'bulk_data.storage_dir': os.path.join(WORKDIR, 'bulk'),
             'bulk_data.categories': ['calibration'],
             'scripts.scripts_dir': os.path.join(WORKDIR, 'scripts'),
+            # A write of a Component's logs needs a lock: the Component and the
+            # App share their log configuration, so a lock on either meets it.
+            'locking.defaults.components.lock_required_scopes': ['logs'],
             # A trigger stream the test has closed holds its SSE slot until the
             # gateway's next write to it, and one case reads three streams.
             'sse.max_clients': 6,
@@ -363,6 +375,9 @@ class TestSharedEntityId(GatewayTestCase):
         """A logs lock on the App blocks the Component's log configuration, which it shares."""
         before = self.get_json(f'/apps/{SHARED}/logs/configuration')
         self._lock('apps', SHARED, 'client-a', ['logs'])
+        # client-b's own lock meets the Component's lock requirement, so only
+        # client-a's lock can refuse its writes.
+        self._lock('components', SHARED, 'client-b', ['logs'])
         own = requests.put(
             f'{self.BASE_URL}/apps/{SHARED}/logs/configuration',
             json={'severity_filter': 'fatal'}, headers={'X-Client-Id': 'client-b'}, timeout=5)
@@ -372,14 +387,40 @@ class TestSharedEntityId(GatewayTestCase):
             headers={'X-Client-Id': 'client-b'}, timeout=5)
         after = self.get_json(f'/apps/{SHARED}/logs/configuration')
 
-        self.assertEqual(own.status_code, 409, 'the App lock does not block its own route')
         self.assertEqual(
-            via_comp.status_code, 409,
+            (own.status_code, _error_code(own)), (409, 'lock-broken'),
+            f'PUT /apps/{SHARED}/logs/configuration by client-b: {own.text}')
+        self.assertEqual(
+            (via_comp.status_code, _error_code(via_comp)), (409, 'lock-broken'),
             f'PUT /components/{SHARED}/logs/configuration by client-b: {via_comp.text}')
         self.assertEqual(
             after, before,
             f'PUT /components/{SHARED}/logs/configuration by client-b changed the configuration '
             f'client-a holds a logs lock on')
+
+    def test_logs_lock_on_app_meets_component_lock_requirement(self):
+        """A logs lock on the App meets the Component's logs lock requirement."""
+        self._lock('apps', SHARED, 'client-r', ['logs'])
+        writes = {
+            route: requests.put(
+                f'{self.BASE_URL}/{route}/{SHARED}/logs/configuration',
+                json={'severity_filter': 'warning'}, headers={'X-Client-Id': 'client-r'},
+                timeout=5)
+            for route in ('apps', 'components')
+        }
+        unlocked = requests.put(
+            f'{self.BASE_URL}/apps/{SHARED}/logs/configuration',
+            json={'severity_filter': 'fatal'}, headers={'X-Client-Id': 'client-x'}, timeout=5)
+
+        for route, r in writes.items():
+            self.assertEqual(
+                r.status_code, 204,
+                f'PUT /{route}/{SHARED}/logs/configuration by client-r, which holds the logs lock '
+                f'on /apps/{SHARED}: {r.text}')
+        self.assertEqual(
+            unlocked.status_code, 409,
+            f'PUT /apps/{SHARED}/logs/configuration by client-x, which holds no lock: '
+            f'{unlocked.text}')
 
     def test_component_bulk_data_lock_guards_app_route(self):
         """A bulk-data lock on the Component blocks a DELETE of its file through the App."""

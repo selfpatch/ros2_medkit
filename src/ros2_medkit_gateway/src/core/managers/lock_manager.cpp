@@ -264,34 +264,36 @@ std::optional<LockInfo> LockManager::get_lock_by_id(const std::string & lock_id)
 
 LockAccessResult LockManager::check_access(SovdEntityType entity_type, const std::string & entity_id,
                                            const std::string & client_id, const std::string & collection) const {
+  return check_shared_access({entity_type}, entity_id, client_id, collection);
+}
+
+LockAccessResult LockManager::check_shared_access(const std::vector<SovdEntityType> & entity_types,
+                                                  const std::string & entity_id, const std::string & client_id,
+                                                  const std::string & collection) const {
   if (!config_.enabled) {
     return LockAccessResult{true, "", "", ""};
   }
 
   std::shared_lock<std::shared_mutex> read_lock(mutex_);
+  const auto now = std::chrono::steady_clock::now();
 
-  // Phase 1: Check lock_required - if the entity's config requires a lock for this collection,
-  // the client must hold a lock to proceed. Enforcement is opt-in via manifest lock: section
+  // Phase 1: Check lock_required - if the config of one of the entities requires a lock for this collection,
+  // the client must hold a lock on one of them to proceed. Enforcement is opt-in via manifest lock: section
   // (no default required_scopes in gateway_params.yaml).
-  const MemberRef key{entity_type, entity_id};
-  auto entity_cfg = get_entity_config(key);
-  if (!entity_cfg.required_scopes.empty()) {
-    bool collection_requires_lock = std::find(entity_cfg.required_scopes.begin(), entity_cfg.required_scopes.end(),
-                                              collection) != entity_cfg.required_scopes.end();
-    if (collection_requires_lock) {
-      auto now_phase1 = std::chrono::steady_clock::now();
-      auto it = locks_.find(key);
-      bool has_valid_lock =
-          it != locks_.end() && it->second.client_id == client_id && it->second.expires_at > now_phase1;
-      if (!has_valid_lock) {
-        return LockAccessResult{false, "", "A lock is required for " + collection + " on this entity", "lock-required"};
-      }
-    }
+  const auto requires_lock = [&](SovdEntityType type) {
+    const auto cfg = get_entity_config(MemberRef{type, entity_id});
+    return std::find(cfg.required_scopes.begin(), cfg.required_scopes.end(), collection) != cfg.required_scopes.end();
+  };
+  const auto holds_lock = [&](SovdEntityType type) {
+    auto it = locks_.find(MemberRef{type, entity_id});
+    return it != locks_.end() && it->second.client_id == client_id && it->second.expires_at > now;
+  };
+  if (std::any_of(entity_types.begin(), entity_types.end(), requires_lock) &&
+      std::none_of(entity_types.begin(), entity_types.end(), holds_lock)) {
+    return LockAccessResult{false, "", "A lock is required for " + collection + " on this entity", "lock-required"};
   }
 
-  // Phase 2: Check lock conflict - walk up parent chain
-  // Check the entity itself
-  auto now = std::chrono::steady_clock::now();
+  // Phase 2: Check lock conflict on each entity - walk up parent chain
   auto check_entity = [&](const MemberRef & checked) -> std::optional<LockAccessResult> {
     auto it = locks_.find(checked);
     if (it == locks_.end()) {
@@ -318,12 +320,7 @@ LockAccessResult LockManager::check_access(SovdEntityType entity_type, const std
     return std::nullopt;
   };
 
-  // Check direct entity
-  if (auto result = check_entity(key)) {
-    return *result;
-  }
-
-  // Walk up the parent chain of the entity the route names, by its type:
+  // Walk up the parent chain of each entity by its type:
   // App -> Component -> Area, Component -> Area. A Component sharing an App's
   // id is not the App, and is not walked from it.
   auto check_area_of_component = [&](const std::string & component_id) -> std::optional<LockAccessResult> {
@@ -333,19 +330,24 @@ LockAccessResult LockManager::check_access(SovdEntityType entity_type, const std
     }
     return std::nullopt;
   };
-  if (entity_type == SovdEntityType::APP) {
-    auto app = cache_.get_app(entity_id);
-    if (app.has_value() && !app->component_id.empty()) {
-      if (auto result = check_entity(MemberRef{SovdEntityType::COMPONENT, app->component_id})) {
-        return *result;
-      }
-      if (auto result = check_area_of_component(app->component_id)) {
-        return *result;
-      }
-    }
-  } else if (entity_type == SovdEntityType::COMPONENT) {
-    if (auto result = check_area_of_component(entity_id)) {
+  for (auto entity_type : entity_types) {
+    if (auto result = check_entity(MemberRef{entity_type, entity_id})) {
       return *result;
+    }
+    if (entity_type == SovdEntityType::APP) {
+      auto app = cache_.get_app(entity_id);
+      if (app.has_value() && !app->component_id.empty()) {
+        if (auto result = check_entity(MemberRef{SovdEntityType::COMPONENT, app->component_id})) {
+          return *result;
+        }
+        if (auto result = check_area_of_component(app->component_id)) {
+          return *result;
+        }
+      }
+    } else if (entity_type == SovdEntityType::COMPONENT) {
+      if (auto result = check_area_of_component(entity_id)) {
+        return *result;
+      }
     }
   }
 

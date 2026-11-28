@@ -171,9 +171,11 @@ different types that share an id (a component and an app both named ``x``) share
 them: a file uploaded through ``/components/x/bulk-data`` is listed and deleted
 through ``/apps/x/bulk-data``, and both routes read and write one log
 configuration. A ``bulk-data`` or ``logs`` lock on any of those entities
-therefore blocks these writes through every one of them, and when the lock
-configuration of one of them requires a lock for the collection, a write
-through any of them needs the lock on that entity. Scripts are stored by id
+therefore blocks these writes through every one of them by other clients. When
+the lock configuration of one of them requires a lock for the collection, a
+write through any of them needs a lock of the writer on one of them: a client
+that holds the ``logs`` lock on ``/apps/x`` writes the log configuration through
+``/apps/x`` and ``/components/x``. Scripts are stored by id
 alone too: a script uploaded to ``/components/x`` is listed on ``/apps/x``.
 
 .. list-table::
