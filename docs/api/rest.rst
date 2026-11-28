@@ -232,26 +232,26 @@ Server Capabilities
       authenticating reverse proxy or restrict the peer-name field to
       admin-gated callers at the ingress.
 
-   **Example Response.** A hybrid gateway with one declared app, three
-   undeclared ROS nodes and ``unmanifested_nodes: error``, captured from a
-   running gateway. The three ``x-medkit-*`` statistics objects are omitted
-   here for length; ``peers`` appears only when aggregation is enabled.
+   **Example Response.** A hybrid gateway with the graph_watchdog plugin
+   loaded, two undeclared ROS nodes and ``unmanifested_nodes: error``, captured
+   from a running gateway. The gateway's own node and its helper and parameter
+   client nodes are not listed. The three ``x-medkit-*`` statistics objects are
+   omitted here for length; ``peers`` appears only when aggregation is enabled.
 
    .. code-block:: json
 
       {
         "status": "healthy",
-        "timestamp": 1786538411000000000,
+        "timestamp": 1795874659925727485,
         "warning_schema_version": 2,
         "warnings": [
           {
             "code": "unmanifested_nodes",
-            "message": "3 running ROS node(s) are not declared in the manifest while unmanifested_nodes is set to 'error' (listed in ros_node_fqns). The gateway keeps serving. Declare them in the manifest, or relax the policy to 'warn' or 'ignore'.",
+            "message": "2 running ROS node(s) are not declared in the manifest while unmanifested_nodes is set to 'error' (listed in ros_node_fqns). The gateway keeps serving. Declare them in the manifest, or relax the policy to 'warn' or 'ignore'.",
             "entity_ids": [],
             "ros_node_fqns": [
-              "/powertrain/engine/rpm_sensor",
-              "/ros2_medkit_gateway",
-              "/_param_client_node"
+              "/orphan_report_graph_reader",
+              "/orphan_report_late_probe"
             ],
             "peer_names": []
           }
@@ -260,8 +260,8 @@ Server Capabilities
           "mode": "hybrid",
           "strategy": "hybrid",
           "pipeline": {
-            "layers": ["manifest", "runtime"],
-            "total_entities": 9,
+            "layers": ["manifest", "runtime", "graph_watchdog"],
+            "total_entities": 48,
             "enriched_count": 0,
             "conflict_count": 0,
             "conflicts": [],
@@ -269,8 +269,8 @@ Server Capabilities
             "filtered_by_gap_fill": 0
           },
           "linking": {
-            "linked_count": 1,
-            "orphan_count": 3,
+            "linked_count": 0,
+            "orphan_count": 2,
             "binding_conflicts": 0,
             "unmanifested_policy": "error"
           }
