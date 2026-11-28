@@ -1450,19 +1450,21 @@ deadline: a stream has no last byte. The deadline is armed once the peer's host
 name has resolved, which ``PeerResolver`` bounds by the connect budget (see Key
 Classes), so a call runs for at most that budget plus its deadline.
 
-An entity fetch makes up to 6004 requests one after another
-(``MAX_PEER_FETCH_REQUESTS``: the four lists, then per entity the subareas of an
-Area, the detail and subcomponents of a Component, the operations and data of an
-App, the detail of a Function), and the refresh waits for it before it publishes
-the local entities. A peer answering each request just inside its own deadline
-would hold the refresh for the sum. The fetch therefore has a deadline of its
-own, ``aggregation.fetch_deadline_ms``: each request of the fetch is armed with
-the shorter of its own deadline and what is left of the fetch, none is made once
-nothing is left, and the fetch then fails like any incomplete one, naming the
-key. ``0``, the default, derives it as 6004 times the deadline of one fetch
-request: as long as the requests of a fetch could take before the bound existed,
-each run to its deadline. The deadline is wall-clock time, so parsing the
-answers between requests counts against it too.
+An entity fetch makes a request per entity, one after another: the four lists,
+then the subareas of each Area, the detail and subcomponents of each Component,
+the operations and data of each App and the detail of each Function. The
+refresh waits for it before it publishes this gateway's own entities. An
+overloaded ECU that answers every request slowly, each one inside its own
+deadline, would delay those entities for the whole read. The fetch therefore has
+a deadline of its own, ``aggregation.fetch_deadline_ms`` (10 s): each request of
+the fetch is armed with the shorter of its own deadline and what is left of the
+fetch, and none is made once nothing is left. The fetch then fails like any
+incomplete one, with a warning naming the peer and the key: the peer is not read
+further this round, its last complete declaration stays, and the local entities
+are published on time. A healthy peer is read in well under a second; a very
+large one that needs longer is read whole once the key is raised. The deadline
+is wall-clock time, so parsing the answers between requests counts against it
+too.
 
 Per-Peer Entity Limits
 ~~~~~~~~~~~~~~~~~~~~~~

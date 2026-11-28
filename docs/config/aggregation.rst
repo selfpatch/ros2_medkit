@@ -114,26 +114,21 @@ Core Parameters
        answer over a slow link. Range 100-600000, clamped and logged as above.
    * - ``aggregation.fetch_deadline_ms``
      - int
-     - ``0``
-     - The longest one entity fetch from a peer may run, all its requests
-       together, however promptly the peer answers each one inside
-       ``aggregation.request_deadline_ms``. A refresh waits for the fetch of
-       every peer before it publishes anything, the local entities included,
-       so a peer that answers each of a few thousand requests just inside its
-       deadline otherwise holds the refresh for as long as those requests take.
-       At the deadline the request in progress is stopped, no other is made,
-       and the fetch fails like any incomplete one (see Peer Refresh
-       Completeness): the peer's last complete declaration stays and the
-       refresh goes on. ``0`` derives it: 6004, the most requests one fetch
-       makes (the four entity lists, then for each of at most 1000 entities
-       of a kind the subareas of an Area, the detail and subcomponents of a
-       Component, the operations and data of an App, the detail of a
-       Function), times the deadline of one fetch request: as long as the
-       requests of a fetch could take before this key existed, each run to its
-       deadline. With the default budgets that is about 50 hours. The time
-       this gateway spends reading the answers between requests counts
-       against the deadline too. Set a value to bound how long a slow peer
-       holds the refresh. ``0``, or 100-600000, clamped and logged as above.
+     - ``10000``
+     - The longest this gateway spends reading one peer's entities in one
+       refresh, all its requests together. A refresh publishes this gateway's
+       own entities only after it has read every peer, and reading a peer
+       takes a request per entity, so an overloaded ECU that answers every
+       request slowly, each one inside ``aggregation.request_deadline_ms``,
+       would otherwise delay this gateway's own entities for as long as the
+       whole read takes. At the limit the request in progress is stopped and
+       the peer is not read further this round: its last complete entity list
+       stays (see Peer Refresh Completeness), a warning names the peer and the
+       limit, and the local entities are published on time. A healthy peer is
+       read in well under a second. Raise the value when a very large peer
+       needs longer to be read whole: the warning comes back on every refresh
+       while it does. Time spent reading the answers counts too: the limit is
+       wall-clock time. Range 100-600000, clamped and logged as above.
 
 .. note::
 

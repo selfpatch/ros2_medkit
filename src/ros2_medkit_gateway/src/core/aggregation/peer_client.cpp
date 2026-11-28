@@ -52,11 +52,6 @@ constexpr size_t MAX_PEER_RESPONSE_SIZE = 10 * 1024 * 1024;
 /// before detail fetches are skipped to prevent excessive HTTP requests.
 constexpr size_t MAX_ENTITIES_PER_COLLECTION = 1000;
 
-/// Most requests one fetch_entities makes: the four lists, then for each of at
-/// most MAX_ENTITIES_PER_COLLECTION Areas its subareas, Components its detail
-/// and subcomponents, Apps its operations and data, Functions its detail.
-constexpr size_t MAX_PEER_FETCH_REQUESTS = 4 + 6 * MAX_ENTITIES_PER_COLLECTION;
-
 /// Most operations, and most data items naming a topic, kept for one App a
 /// peer reports. Each data item names one topic, so an App records at most
 /// this many topics it publishes and this many it subscribes to. The largest
@@ -1328,7 +1323,8 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
   // Every request below runs inside what is left of this: a peer answering
   // each request just inside its own deadline holds the refresh, the local
   // entities included, no longer than the fetch deadline.
-  const FetchDeadline fetch{std::chrono::steady_clock::now() + fetch_deadline(), fetch_deadline()};
+  const auto fetch_deadline = std::chrono::milliseconds(timeouts_.fetch_deadline_ms);
+  const FetchDeadline fetch{std::chrono::steady_clock::now() + fetch_deadline, fetch_deadline};
   // A dedicated client for this call, as for every call against the peer.
   // ScopedClient registers with the active-client registry so shutdown() can
   // stop() the in-flight call.
@@ -1998,14 +1994,6 @@ void PeerClient::shutdown() {
 std::chrono::milliseconds PeerClient::request_deadline(int read_ms) const {
   return std::chrono::milliseconds(
       std::max(timeouts_.request_deadline_ms, timeouts_.connect_ms + timeouts_.write_ms + read_ms));
-}
-
-std::chrono::milliseconds PeerClient::fetch_deadline() const {
-  if (timeouts_.fetch_deadline_ms > 0) {
-    return std::chrono::milliseconds(timeouts_.fetch_deadline_ms);
-  }
-  // In int64 milliseconds: at the longest budgets the product passes INT_MAX.
-  return request_deadline(timeouts_.metadata_read_ms) * static_cast<int64_t>(MAX_PEER_FETCH_REQUESTS);
 }
 
 PeerCallRegistry::PeerCallRegistry()

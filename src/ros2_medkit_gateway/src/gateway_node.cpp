@@ -361,8 +361,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("aggregation.forward_timeout_ms", 15000);
   declare_parameter("aggregation.write_timeout_ms", 5000);
   declare_parameter("aggregation.request_deadline_ms", 30000);
-  // 0 derives it from the request deadline (PeerTimeouts::fetch_deadline_ms).
-  declare_parameter("aggregation.fetch_deadline_ms", 0);
+  declare_parameter("aggregation.fetch_deadline_ms", 10000);
   declare_parameter("aggregation.announce", false);
   declare_parameter("aggregation.discover", false);
   declare_parameter("aggregation.mdns_service", std::string("_medkit._tcp.local"));
@@ -1288,7 +1287,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   if (get_parameter("aggregation.enabled").as_bool()) {
     AggregationConfig agg_config;
     agg_config.enabled = true;
-    // Documented range 100-600000 ms for every budget and the request deadline. A ROS parameter is
+    // Documented range 100-600000 ms for every budget and both deadlines. A ROS parameter is
     // int64 and `declare_parameter<int>` narrows silently, so a value above
     // INT_MAX wraps back into the legal band and passes any check made after
     // the narrowing - clamp on the int64 first, narrow second.
@@ -1306,10 +1305,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     agg_config.forward_timeout_ms = clamp_budget_ms("aggregation.forward_timeout_ms");
     agg_config.write_timeout_ms = clamp_budget_ms("aggregation.write_timeout_ms");
     agg_config.request_deadline_ms = clamp_budget_ms("aggregation.request_deadline_ms");
-    // 0 keeps the derived fetch deadline; any other value is a budget like the others.
-    if (get_parameter("aggregation.fetch_deadline_ms").as_int() != 0) {
-      agg_config.fetch_deadline_ms = clamp_budget_ms("aggregation.fetch_deadline_ms");
-    }
+    agg_config.fetch_deadline_ms = clamp_budget_ms("aggregation.fetch_deadline_ms");
     // A forward budget below the metadata budget inverts what the split is for:
     // the path carrying the peer's real work would be cut off before the path
     // that only reads its description. Report it rather than serve it, because

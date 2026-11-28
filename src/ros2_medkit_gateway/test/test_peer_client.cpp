@@ -1860,6 +1860,18 @@ TEST(PeerJsonValues, the_default_bound_admits_a_million_values_and_no_more) {
 // What one refresh keeps of a peer (FetchBudget)
 // =============================================================================
 
+namespace {
+
+/// Budgets of 10 s each and a fetch deadline of 10 minutes. These cases are
+/// about other bounds of a fetch, so the fetch deadline is kept out of their way.
+PeerTimeouts without_fetch_deadline() {
+  auto timeouts = PeerTimeouts::uniform(10000);
+  timeouts.fetch_deadline_ms = 600000;
+  return timeouts;
+}
+
+}  // namespace
+
 TEST(PeerFetchBudget, a_refresh_past_the_record_bound_fails_the_fetch) {
   // 1000 Apps of 250 tags each are 251,000 records, past 250,000. Every
   // answer stays inside the size and value bounds.
@@ -1874,7 +1886,7 @@ TEST(PeerFetchBudget, a_refresh_past_the_record_bound_fails_the_fetch) {
   });
   install_empty_roots(svr);
   ScopedServer running(svr);
-  PeerClient client(running.url(), "tagged_peer", 10000);
+  PeerClient client(running.url(), "tagged_peer", without_fetch_deadline());
 
   auto result = client.fetch_entities();
   ASSERT_FALSE(result.has_value());
@@ -1895,7 +1907,7 @@ TEST(PeerFetchBudget, a_refresh_past_the_text_bound_fails_the_fetch) {
   });
   install_empty_roots(svr);
   ScopedServer running(svr);
-  PeerClient client(running.url(), "wordy_peer", 10000);
+  PeerClient client(running.url(), "wordy_peer", without_fetch_deadline());
 
   auto result = client.fetch_entities();
   ASSERT_FALSE(result.has_value());
@@ -1919,7 +1931,7 @@ TEST(PeerFetchBudget, a_detail_that_replaces_its_list_entry_is_charged_once) {
   });
   install_empty_roots(svr);
   ScopedServer running(svr);
-  PeerClient client(running.url(), "detailed_peer", 10000);
+  PeerClient client(running.url(), "detailed_peer", without_fetch_deadline());
 
   auto result = client.fetch_entities();
   ASSERT_TRUE(result.has_value()) << result.error();

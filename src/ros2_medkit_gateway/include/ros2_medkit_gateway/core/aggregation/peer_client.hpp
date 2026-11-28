@@ -154,11 +154,11 @@ struct PeerTimeouts {
   int request_deadline_ms{30000};
 
   /// The longest one entity fetch may run, all its requests together, however
-  /// promptly the peer answers each inside its own deadline. When it runs out
-  /// the fetch fails like any incomplete one. 0 derives it: the most requests
-  /// one fetch makes times the deadline of each, which is as long as the
-  /// requests of a fetch could run before this bound existed.
-  int fetch_deadline_ms{0};
+  /// promptly the peer answers each inside its own deadline. The refresh waits
+  /// for the fetch before it publishes the local entities, so this bounds how
+  /// long an overloaded peer delays them. When it runs out the fetch fails like
+  /// any incomplete one.
+  int fetch_deadline_ms{10000};
 
   /// Every read, connect and write budget set to the same value - the
   /// pre-split shape, for a caller that is not testing the split. The request
@@ -459,10 +459,6 @@ class PeerClient {
   /// PeerTimeouts::request_deadline_ms, or the request's connect, write and
   /// read budgets added up when that is longer.
   std::chrono::milliseconds request_deadline(int read_ms) const;
-
-  /// The deadline of one fetch_entities: PeerTimeouts::fetch_deadline_ms, or
-  /// the derived one when that is 0.
-  std::chrono::milliseconds fetch_deadline() const;
 
   std::string url_;
   std::string name_;
