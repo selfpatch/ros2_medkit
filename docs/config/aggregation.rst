@@ -304,15 +304,15 @@ for peer communication.
      - int
      - ``240000``
      - How long a peer added via mDNS discovery may stay unhealthy before it
-       is removed, with the declaration retained for it (see
-       :ref:`Peer Refresh Completeness <aggregation-peer-refresh-completeness>`).
-       Range: 1000-86400000, clamped with a warning. The default is twice the
-       120 s TTL of the mDNS records a peer announces. Counted from the first
-       refresh that finds the peer unhealthy; a refresh that finds it healthy
-       resets it. The removal is logged at WARN. The peer then leaves
-       ``/health`` and the fan-outs, and its entities leave the tree. A removed
-       peer that announces itself again is added again. Static peers are never
-       removed.
+       is removed. The declaration retained for it (see
+       :ref:`Peer Refresh Completeness <aggregation-peer-refresh-completeness>`)
+       is removed with it. Range: 1000-86400000, clamped with a warning. The
+       default is twice the 120 s TTL of the mDNS records a peer announces.
+       Counted from the first refresh that finds the peer unhealthy; a refresh
+       that finds it healthy resets it. The removal is logged at WARN. The peer
+       then leaves ``/health`` and the fan-outs, and its entities leave the
+       tree. A removed peer that announces itself again is added again. Static
+       peers are never removed.
 
 .. warning::
 
@@ -894,14 +894,15 @@ whole while the leaf is down.
 A peer that starts answering again is read again on the next refresh, and a
 retained declaration is replayed only for a peer that could not be read - so
 the live answer replaces the retained one rather than being merged beside it.
-A configured peer's declaration is retained for as long as the gateway runs. A
-peer found over mDNS is removed with its declaration once it has been unhealthy
-for ``aggregation.discovered_peer_expiry_ms``.
 ``x-medkit.available`` clears on that refresh, and the entities the peer only
 discovered at runtime, dropped while it was silent, are merged again with it.
 ``x-medkit.is_online`` is the peer's own account of an App rather than a
 statement about the link, so after a gateway restart it stays ``false`` until
 that gateway has relinked its ROS graph.
+
+A configured peer's declaration is retained for as long as the gateway runs. A
+peer found over mDNS is removed with its declaration once it has been unhealthy
+for ``aggregation.discovered_peer_expiry_ms``, and by an mDNS goodbye.
 
 Two statuses are read rather than treated as failures:
 
