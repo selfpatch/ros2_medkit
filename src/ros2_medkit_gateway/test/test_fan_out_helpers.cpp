@@ -628,6 +628,43 @@ TEST(FanOutHelpers, merge_peer_items_fans_out_only_to_routed_leaf_owner) {
   EXPECT_TRUE(ext.empty()) << "peer_a and peer_c must not be asked";
 }
 
+TEST(FanOutHelpers, merge_peer_items_asks_the_peer_for_a_renamed_entity_under_its_own_id) {
+  // The entity is served as `peer__shared`; the peer answers only for `shared`.
+  MockServer owner;
+  owner.server().Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.status = 200;
+  });
+  owner.server().Get("/api/v1/apps/shared/logs", [](const httplib::Request &, httplib::Response & res) {
+    json body = {{"items", {{{"id", "peer_log"}}}}};
+    res.set_content(body.dump(), "application/json");
+  });
+  int owner_port = owner.start();
+
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 5000;
+  AggregationConfig::PeerConfig p;
+  p.url = "http://127.0.0.1:" + std::to_string(owner_port);
+  p.name = "peer";
+  config.peers.push_back(p);
+
+  AggregationManager agg(config);
+  agg.check_all_health();
+  const std::vector<PeerTarget> targets{{"peer", "shared"}};
+
+  httplib::Request req;
+  req.path = "/api/v1/apps/peer__shared/logs";
+  json result;
+  result["items"] = json::array();
+  json ext;
+
+  merge_peer_items(&agg, req, result, ext, &targets);
+
+  ASSERT_EQ(result["items"].size(), 1u);
+  EXPECT_EQ(result["items"][0]["id"], "peer_log");
+  EXPECT_TRUE(ext.empty());
+}
+
 TEST(FanOutHelpers, merge_peer_items_fans_out_only_to_listed_contributors) {
   // Merged Area with contributors peer_a and peer_c but NOT peer_b. peer_b
   // has no handler and would return 404 if asked. Target-filter fan-out
