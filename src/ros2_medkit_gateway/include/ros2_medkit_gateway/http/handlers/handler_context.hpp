@@ -325,6 +325,11 @@ class HandlerContext {
                                                   const std::string & member_resource_path,
                                                   nlohmann::json error_params) const;
 
+  /// The answer a forward of the current request put on the wire, as this
+  /// gateway serves it. Nullptr when the framework installed no response sink.
+  /// Meaningful only after a call that returned kForwarded.
+  const httplib::Response * forwarded_answer() const;
+
   /**
    * @brief Build the framework-internal sentinel error that typed handlers
    *        return after the validator's Forwarded path already committed the

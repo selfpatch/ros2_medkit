@@ -131,4 +131,18 @@ struct ActionGoalInfo {
   std::chrono::system_clock::time_point last_update;
 };
 
+/// A goal whose start a grouping entity forwarded to a member another gateway
+/// owns. That gateway tracks the goal; this record names the member, so a bare
+/// operation id through the grouping still reaches the goal once the grouping
+/// stops listing the operation.
+struct ForwardedGoalInfo {
+  std::string goal_id;
+  /// The grouping the goal was started through, by type and id.
+  SovdEntityType entity_type{SovdEntityType::UNKNOWN};
+  std::string entity_id;
+  std::string member_id;       ///< The member the start was forwarded to.
+  std::string operation_name;  ///< Short name of the operation.
+  std::string action_path;     ///< ROS path of the action; empty when the start named none.
+};
+
 }  // namespace ros2_medkit_gateway

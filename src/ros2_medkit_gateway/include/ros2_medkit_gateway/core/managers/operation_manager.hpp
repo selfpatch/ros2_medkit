@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -169,6 +170,23 @@ class OperationManager {
   /// request to the action transport for each path that becomes empty.
   void cleanup_old_goals(std::chrono::seconds max_age = std::chrono::seconds(300));
 
+  // ==================== FORWARDED GOALS ====================
+
+  /// Most forwarded-goal records kept. The oldest is dropped first.
+  static constexpr size_t kMaxForwardedGoals = 1024;
+
+  /// Record the member a grouping forwarded a goal's start to. A record for
+  /// the same goal id is replaced. The record only routes a follow-up to the
+  /// member, which answers it, so a record of a goal the member has since
+  /// dropped is answered by the member's 404.
+  void record_forwarded_goal(ForwardedGoalInfo info);
+
+  /// The record of a forwarded goal, by goal id.
+  std::optional<ForwardedGoalInfo> get_forwarded_goal(const std::string & goal_id) const;
+
+  /// The records of forwarded goals, oldest first.
+  std::vector<ForwardedGoalInfo> list_forwarded_goals() const;
+
   /// Subscribe (idempotently) to action status updates. Wires the transport
   /// callback into update_goal_status() so external status changes update
   /// the tracking map on the transport's executor thread.
@@ -254,6 +272,12 @@ class OperationManager {
   /// Used so cleanup_old_goals can issue a single unsubscribe per path.
   mutable std::mutex subscriptions_mutex_;
   std::map<std::string, bool> subscribed_paths_;
+
+  /// Records of forwarded goals by goal id, and their ids oldest first.
+  /// Guarded by forwarded_goals_mutex_, which no other lock is taken under.
+  mutable std::mutex forwarded_goals_mutex_;
+  std::map<std::string, ForwardedGoalInfo> forwarded_goals_;
+  std::deque<std::string> forwarded_goal_order_;
 };
 
 }  // namespace ros2_medkit_gateway
