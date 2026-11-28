@@ -625,10 +625,11 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverUsesLastSegment) {
   notifier.unsubscribe(subscription_id);
 }
 
-// A trigger on an App can name an id no entity holds: a persistent trigger
-// restored before discovery lists its App. A fault reported under that bare id
-// is the change of the App of that id, so the trigger fires.
-TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresAppTrigger) {
+// A trigger can name an id no entity holds: a persistent trigger restored
+// before discovery lists its entity. A fault reported under that bare id names
+// no entity type, so it is matched by id alone and fires the trigger of every
+// type on that id, here one on an App and one on a Component.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresTriggersOfEveryType) {
   node_ = std::make_shared<rclcpp::Node>("test_trigger_unheld_id",
                                          rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
@@ -640,15 +641,20 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresAppTrigger
   ros2_medkit_gateway::SqliteTriggerStore store(":memory:");
   ros2_medkit_gateway::TriggerManager triggers(notifier, conditions, store, ros2_medkit_gateway::TriggerConfig{});
 
-  ros2_medkit_gateway::TriggerCreateRequest req;
-  req.entity_id = "ghost_plc";
-  req.entity_type = "apps";
-  req.resource_uri = "/api/v1/apps/ghost_plc/faults";
-  req.collection = "faults";
-  req.condition_type = "OnChange";
-  req.multishot = true;
-  auto trigger = triggers.create(req);
-  ASSERT_TRUE(trigger.has_value()) << trigger.error().message;
+  const auto create_fault_trigger = [&triggers](const std::string & collection) {
+    ros2_medkit_gateway::TriggerCreateRequest req;
+    req.entity_id = "ghost_plc";
+    req.entity_type = collection;
+    req.resource_uri = "/api/v1/" + collection + "/ghost_plc/faults";
+    req.collection = "faults";
+    req.condition_type = "OnChange";
+    req.multishot = true;
+    return triggers.create(req);
+  };
+  auto app_trigger = create_fault_trigger("apps");
+  ASSERT_TRUE(app_trigger.has_value()) << app_trigger.error().message;
+  auto component_trigger = create_fault_trigger("components");
+  ASSERT_TRUE(component_trigger.has_value()) << component_trigger.error().message;
 
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
   subscriber.set_node_to_entity_resolver([](const std::string & /*fqn*/) -> std::string {
@@ -669,11 +675,14 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresAppTrigger
   event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
   publisher->publish(event);
 
-  ASSERT_TRUE(triggers.wait_for_event(trigger->id, std::chrono::milliseconds(2000)))
-      << "a fault under an id no entity holds did not reach the trigger on its App";
-  auto fired = triggers.consume_pending_event(trigger->id);
-  ASSERT_TRUE(fired.has_value());
-  EXPECT_EQ(fired->at("payload").value("fault_code", ""), "GHOST_FAULT");
+  for (const auto & [name, trigger] :
+       {std::make_pair("App", &*app_trigger), std::make_pair("Component", &*component_trigger)}) {
+    ASSERT_TRUE(triggers.wait_for_event(trigger->id, std::chrono::milliseconds(2000)))
+        << "a fault under an id no entity holds did not reach the trigger on the " << name << " of that id";
+    auto fired = triggers.consume_pending_event(trigger->id);
+    ASSERT_TRUE(fired.has_value());
+    EXPECT_EQ(fired->at("payload").value("fault_code", ""), "GHOST_FAULT") << name;
+  }
 
   stop_spinning();
   triggers.shutdown();

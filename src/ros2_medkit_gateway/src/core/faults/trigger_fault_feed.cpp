@@ -15,6 +15,7 @@
 #include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
 
 #include <utility>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/faults/fault_json.hpp"
 
@@ -82,15 +83,15 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
     return;
   }
   // A bare id names no type: the fault is of each entity that holds the id.
-  if (!entity_types_) {
-    notifier_.notify("faults", SovdEntityType::UNKNOWN, entity_id, resource_path, fault_json, change_type);
-    return;
+  // For an id no entity holds, or with no lookup, one change names no type and
+  // is matched by id alone: a trigger restored before discovery lists its
+  // entity fires, whatever the entity's type.
+  std::vector<SovdEntityType> types;
+  if (entity_types_) {
+    types = entity_types_(entity_id);
   }
-  auto types = entity_types_(entity_id);
-  // An id no entity holds is taken as an App's, one discovery has not listed
-  // yet, so a trigger on that App restored before discovery fires.
   if (types.empty()) {
-    types.push_back(SovdEntityType::APP);
+    types.push_back(SovdEntityType::UNKNOWN);
   }
   for (auto type : types) {
     notifier_.notify("faults", type, entity_id, resource_path, fault_json, change_type);
