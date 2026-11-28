@@ -76,6 +76,8 @@ class CorePluginContext : public RosPluginContext {
   using PluginContext::release_lock;
 
   std::optional<PluginEntityInfo> get_entity(const std::string & id) const override;
+  /// One cache call, so the types come from one cache generation.
+  std::vector<SovdEntityType> entity_types_of(const std::string & id) const override;
   std::vector<PluginEntityInfo> get_child_apps(const std::string & component_id) const override;
   nlohmann::json list_entity_faults(const std::string & entity_id) const override;
   std::optional<PluginEntityInfo> validate_entity_for_route(const PluginRequest & req, PluginResponse & res,
@@ -117,9 +119,6 @@ class CorePluginContext : public RosPluginContext {
                                                    const std::string & client_id) override;
 
  private:
-  /// The types of the entities that hold `id` in the cache, in the order Component, App, Area, Function.
-  std::vector<SovdEntityType> holders_of(const std::string & id) const;
-
   /// The type of the one entity that holds a bare `id`, for the id-only calls. Nullopt when none holds it, or when
   /// more than one does: that is logged once per id (naming `call`, the id and the types), and again only after the
   /// id has been held by at most one entity in between. `holders` receives the types found.

@@ -111,23 +111,16 @@ rclcpp::Node * CorePluginContext::node() const {
   return nullptr;
 }
 
-std::vector<SovdEntityType> CorePluginContext::holders_of(const std::string & id) const {
-  std::vector<SovdEntityType> holders;
+std::vector<SovdEntityType> CorePluginContext::entity_types_of(const std::string & id) const {
   if (!services_) {
-    return holders;
+    return {};
   }
-  const auto & cache = services_->entity_cache();
-  for (auto type : {SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::AREA, SovdEntityType::FUNCTION}) {
-    if (cache.has_entity(type, id)) {
-      holders.push_back(type);
-    }
-  }
-  return holders;
+  return services_->entity_cache().entity_types_of(id);
 }
 
 std::optional<SovdEntityType> CorePluginContext::resolve_bare_id(const std::string & id, const char * call,
                                                                  std::vector<SovdEntityType> & holders) const {
-  holders = holders_of(id);
+  holders = entity_types_of(id);
   bool newly_ambiguous = false;
   {
     std::lock_guard<std::mutex> lock(ambiguity_mutex_);
@@ -317,7 +310,7 @@ std::optional<PluginEntityInfo> CorePluginContext::validate_entity_for_route(con
     }
   }
 
-  const auto holders = holders_of(entity_id);
+  const auto holders = entity_types_of(entity_id);
   if (holders.empty()) {
     res.send_error(404, ERR_ENTITY_NOT_FOUND, to_string(expected_type) + " not found: " + entity_id);
     return std::nullopt;

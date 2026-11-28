@@ -68,22 +68,21 @@ std::string entity_type_name(SovdEntityType type) {
 /// is. On refusal `error` says why.
 std::optional<PluginEntityInfo> resolve_request_entity(const PluginContext & context, const std::string & id,
                                                        std::string & error) {
-  std::vector<PluginEntityInfo> holders;
-  for (auto type : {SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::AREA, SovdEntityType::FUNCTION}) {
-    if (auto entity = context.get_entity(type, id)) {
-      holders.push_back(std::move(*entity));
+  // The holders are read in one call: read type by type, a refresh between two
+  // reads can show one holder of an id two entities hold.
+  const auto holders = context.entity_types_of(id);
+  if (holders.size() == 1u) {
+    if (auto entity = context.get_entity(holders.front(), id)) {
+      return entity;
     }
   }
-  if (holders.size() == 1u) {
-    return std::move(holders.front());
-  }
-  if (holders.empty()) {
+  if (holders.size() <= 1u) {
     error = "Entity not found: " + id;
     return std::nullopt;
   }
   std::string types;
-  for (const auto & holder : holders) {
-    types += types.empty() ? entity_type_name(holder.type) : ", " + entity_type_name(holder.type);
+  for (auto holder : holders) {
+    types += types.empty() ? entity_type_name(holder) : ", " + entity_type_name(holder);
   }
   error = "Entity id '" + id + "' is held by " + types + "; the request names no entity type";
   return std::nullopt;

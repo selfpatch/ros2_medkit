@@ -56,6 +56,8 @@ namespace ros2_medkit_gateway {
 ///       release_lock(type, ...) - which plugins should use; they answer
 ///       through protected *_typed hooks (vtable change) whose defaults call
 ///       the id-only forms, so mocks that override only those still build.
+///       PluginContext::entity_types_of(id) names the types that hold an id,
+///       read from one cache generation (default: get_entity(type, id) per type).
 ///       The id-only forms resolve a bare id only while exactly one entity
 ///       holds it and refuse it otherwise (one WARN per ambiguity); a lock
 ///       call on an id no entity holds, or typed with no entity type, takes

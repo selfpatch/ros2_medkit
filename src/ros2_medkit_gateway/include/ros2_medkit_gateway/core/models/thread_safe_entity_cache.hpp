@@ -365,6 +365,9 @@ class ThreadSafeEntityCache {
   bool has_function(const std::string & id) const;
   /// The entity of `type` with this id exists. False for SERVER and UNKNOWN.
   bool has_entity(SovdEntityType type, const std::string & id) const;
+  /// The types of the entities that hold this id, in the order Component, App,
+  /// Area, Function. Read under one shared_lock, so from one cache generation.
+  std::vector<SovdEntityType> entity_types_of(const std::string & id) const;
 
   // --- Topic type lookup (O(1)) ---
   /**

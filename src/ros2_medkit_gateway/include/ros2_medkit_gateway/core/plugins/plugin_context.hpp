@@ -84,6 +84,19 @@ class PluginContext {
     return get_entity_typed(type, id);
   }
 
+  /// The types of the entities that hold this id, in the order Component, App,
+  /// Area, Function. The gateway reads them from one cache generation. This
+  /// default asks get_entity(type, id) once per type.
+  virtual std::vector<SovdEntityType> entity_types_of(const std::string & id) const {
+    std::vector<SovdEntityType> types;
+    for (auto type : {SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::AREA, SovdEntityType::FUNCTION}) {
+      if (get_entity_typed(type, id)) {
+        types.push_back(type);
+      }
+    }
+    return types;
+  }
+
   /// Get all Apps belonging to a Component (for aggregation endpoints)
   virtual std::vector<PluginEntityInfo> get_child_apps(const std::string & component_id) const = 0;
 
