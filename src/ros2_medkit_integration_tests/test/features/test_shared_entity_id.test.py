@@ -26,8 +26,8 @@ plugin introspects an App ``plc_unit`` that sits on it.
 - A plugin's notifier filter without a type gets a fault under the shared id
   once, and a filter of a type that holds the id gets it once.
 - Bulk data and log configuration are stored by id, so the App and the
-  Component share them: a lock on either guards them, and meets the
-  Component's lock requirement for them.
+  Component share them: a lock on either guards them, and meets the lock
+  requirement of the other for them.
 - Scripts are stored by id, so a script uploaded to the Component is listed
   on the App.
 """
@@ -119,9 +119,11 @@ def generate_test_description():
             'bulk_data.storage_dir': os.path.join(WORKDIR, 'bulk'),
             'bulk_data.categories': ['calibration'],
             'scripts.scripts_dir': os.path.join(WORKDIR, 'scripts'),
-            # A write of a Component's logs needs a lock: the Component and the
-            # App share their log configuration, so a lock on either meets it.
+            # A write of a Component's logs, and of an App's bulk data, needs a
+            # lock: the Component and the App share both, so a lock on either
+            # meets it.
             'locking.defaults.components.lock_required_scopes': ['logs'],
+            'locking.defaults.apps.lock_required_scopes': ['bulk-data'],
             # A trigger stream the test has closed holds its SSE slot until the
             # gateway's next write to it, and one case reads three streams.
             'sse.max_clients': 6,
@@ -464,6 +466,9 @@ class TestSharedEntityId(GatewayTestCase):
         item = up.json()['id']
         app_list = [i['id'] for i in
                     self.get_json(f'/apps/{SHARED}/bulk-data/calibration').get('items', [])]
+        # client-b's own lock meets the App's lock requirement, so only
+        # client-a's lock can refuse its writes.
+        self._lock('apps', SHARED, 'client-b', ['bulk-data'])
         own = requests.delete(
             f'{self.BASE_URL}/components/{SHARED}/bulk-data/calibration/{item}',
             headers={'X-Client-Id': 'client-b'}, timeout=5)
@@ -474,13 +479,45 @@ class TestSharedEntityId(GatewayTestCase):
                      self.get_json(f'/components/{SHARED}/bulk-data/calibration').get('items', [])]
 
         self.assertIn(item, app_list, "the Component's upload is not listed on the App")
-        self.assertEqual(own.status_code, 409, 'the Component lock does not block its own route')
         self.assertEqual(
-            via_app.status_code, 409,
+            (own.status_code, _error_code(own)), (409, 'lock-broken'),
+            f'DELETE /components/{SHARED}/bulk-data/calibration/{item} by client-b: {own.text}')
+        self.assertEqual(
+            (via_app.status_code, _error_code(via_app)), (409, 'lock-broken'),
             f'DELETE /apps/{SHARED}/bulk-data/calibration/{item} by client-b: {via_app.text}')
         self.assertIn(
             item, comp_list,
             f'DELETE through /apps/{SHARED} removed the file client-a uploaded under its lock')
+
+    def test_bulk_data_lock_on_component_meets_app_lock_requirement(self):
+        """A bulk-data lock on the Component meets the App's bulk-data lock requirement."""
+        self._lock('components', SHARED, 'client-r', ['bulk-data'])
+        uploads = {}
+        for route in ('components', 'apps'):
+            r = requests.post(
+                f'{self.BASE_URL}/{route}/{SHARED}/bulk-data/calibration',
+                files={'file': (f'{route}.bin', b'\x04\x05', 'application/octet-stream')},
+                headers={'X-Client-Id': 'client-r'}, timeout=5)
+            uploads[route] = r
+            if r.status_code == 201:
+                self.addCleanup(
+                    requests.delete,
+                    f'{self.BASE_URL}/{route}/{SHARED}/bulk-data/calibration/{r.json()["id"]}',
+                    headers={'X-Client-Id': 'client-r'}, timeout=5)
+        unlocked = requests.post(
+            f'{self.BASE_URL}/components/{SHARED}/bulk-data/calibration',
+            files={'file': ('x.bin', b'\x06', 'application/octet-stream')},
+            headers={'X-Client-Id': 'client-x'}, timeout=5)
+
+        for route, r in uploads.items():
+            self.assertEqual(
+                r.status_code, 201,
+                f'POST /{route}/{SHARED}/bulk-data/calibration by client-r, which holds the '
+                f'bulk-data lock on /components/{SHARED}: {r.text}')
+        self.assertEqual(
+            unlocked.status_code, 409,
+            f'POST /components/{SHARED}/bulk-data/calibration by client-x, which holds no lock: '
+            f'{unlocked.text}')
 
     def test_component_script_is_listed_on_app(self):
         """A script uploaded to the Component is listed on the App: scripts are stored by id."""
