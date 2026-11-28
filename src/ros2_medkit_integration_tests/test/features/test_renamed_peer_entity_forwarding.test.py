@@ -330,6 +330,51 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         self.assertEqual(
             response.json().get('x-medkit', {}).get('entity_id'), RENAMED, response.text)
 
+    # ------------------------------------------- merged function parameters
+
+    def _put(self, base, entity_path, config_id, value):
+        return requests.put(
+            f'{base}/{entity_path}/configurations/{quote(config_id, safe="")}',
+            json={'data': value}, timeout=15)
+
+    def _get(self, base, entity_path, config_id):
+        response = requests.get(
+            f'{base}/{entity_path}/configurations/{quote(config_id, safe="")}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json().get('data')
+
+    def _listed(self):
+        response = requests.get(f'{PRIMARY_URL}/functions/{FUNCTION}/configurations', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        return [item for item in response.json().get('items', []) if item.get('name') == PARAM]
+
+    def test_a_merged_function_lists_one_id_per_parameter(self):
+        ids = [item.get('id') for item in self._listed()]
+        self.assertEqual(len(ids), 2, ids)
+        self.assertEqual(len(set(ids)), 2, f'one id offered for two parameters: {ids}')
+
+    def test_each_listed_configuration_id_writes_the_node_that_listed_it(self):
+        listed = self._listed()
+        peer_items = [
+            item for item in listed if item.get('x-medkit', {}).get('source') == REMOTE_CAL]
+        self.assertEqual(len(peer_items), 1, f'the peer item names no member: {listed}')
+        self.assertEqual(peer_items[0].get('id'), f'{REMOTE_CAL}:{PARAM}', listed)
+        local_ids = [item.get('id') for item in listed if item is not peer_items[0]]
+        self.assertEqual(len(local_ids), 1, listed)
+
+        self.assertEqual(self._put(PEER_URL, f'apps/{REMOTE_CAL}', PARAM, 1.0).status_code, 200)
+        self.assertEqual(self._put(PRIMARY_URL, f'apps/{LOCAL_CAL}', PARAM, 2.0).status_code, 200)
+
+        response = self._put(PRIMARY_URL, f'functions/{FUNCTION}', peer_items[0]['id'], 9.5)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._get(PEER_URL, f'apps/{REMOTE_CAL}', PARAM), 9.5)
+        self.assertEqual(self._get(PRIMARY_URL, f'apps/{LOCAL_CAL}', PARAM), 2.0)
+
+        response = self._put(PRIMARY_URL, f'functions/{FUNCTION}', local_ids[0], 7.5)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._get(PRIMARY_URL, f'apps/{LOCAL_CAL}', PARAM), 7.5)
+        self.assertEqual(self._get(PEER_URL, f'apps/{REMOTE_CAL}', PARAM), 9.5)
+
     # -------------------------------------------------- external absolute URL
 
     def test_an_external_absolute_url_in_a_forwarded_detail_is_left_as_sent(self):

@@ -741,7 +741,14 @@ text before its first colon, read as a member only when it can be an entity id
 (``served_member_qualified_id``), which is how ``address_parameter`` and
 ``address_data_item`` read it here; an item whose member half or source names a
 member the merge dropped, or one the peer never declared, is left out, because
-no id here addresses it. ``/data``, ``/operations`` and ``/configurations`` are
+no id here addresses it. A peer whose side of the entity has one node lists its
+configurations bare, with no source (``make_meta_item``), and a bare id is
+served by the local nodes here: ``PUT .../configurations/gain`` wrote the local
+node, and no listed id reached the peer's. Such an item is qualified with the
+one member that peer contributes to the entity (``<member>:gain``, its source
+set to it), which ``address_parameter`` dispatches to the peer; when the peer
+contributes more than one member, nothing says which owns it, and the item is
+left out. ``/data``, ``/operations`` and ``/configurations`` are
 the collections whose items carry member ids. A log entry names its node by
 ROS FQN and a fault its code and the FQNs that reported it, so ``/logs`` and
 ``/faults`` items carry none; bulk data, triggers, cyclic subscriptions,
