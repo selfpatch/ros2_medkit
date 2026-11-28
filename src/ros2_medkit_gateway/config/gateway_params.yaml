@@ -751,7 +751,7 @@ ros2_medkit_gateway:
       # How long (ms) a peer added via mDNS discovery may stay unhealthy before
       # it is removed; the declaration retained for it is removed with it. Static
       # peers are never removed. A removed peer that announces itself again is
-      # added again.
+      # added again, in the place it had before.
       # Valid range: 1000-86400000
       # Default: 240000 (twice the 120 s TTL of the mDNS records a peer announces)
       discovered_peer_expiry_ms: 240000

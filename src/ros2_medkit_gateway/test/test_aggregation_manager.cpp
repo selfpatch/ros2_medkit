@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <future>
 #include <memory>
@@ -2995,6 +3000,131 @@ TEST(AggregationManagerBareId, a_prefixed_id_stays_with_its_peer_while_that_peer
   EXPECT_EQ(pa_arm->source, "peer:peer_a") << "peer_a__arm moved to " << pa_arm->source;
   EXPECT_NE(find_by_id(second.components, "peer_b__peer_a__arm"), nullptr)
       << "peer_b's Component is no longer peer_b__peer_a__arm";
+}
+
+// Discovered peers: a peer found over mDNS needs an address other than
+// loopback, so these peers listen on every interface and are addressed by the
+// first non-loopback IPv4 address of this host.
+namespace {
+
+std::string non_loopback_ipv4() {
+  struct ifaddrs * interfaces = nullptr;
+  std::string found;
+  if (getifaddrs(&interfaces) != 0) {
+    return found;
+  }
+  for (auto * it = interfaces; it != nullptr && found.empty(); it = it->ifa_next) {
+    if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) {
+      continue;
+    }
+    std::array<char, INET_ADDRSTRLEN> text{};
+    const auto * address = reinterpret_cast<const struct sockaddr_in *>(it->ifa_addr);
+    if (inet_ntop(AF_INET, &address->sin_addr, text.data(), text.size()) != nullptr &&
+        std::string(text.data()).rfind("127.", 0) != 0) {
+      found = text.data();
+    }
+  }
+  freeifaddrs(interfaces);
+  return found;
+}
+
+/// A mock peer listening on every interface, stopped once.
+class DiscoveredPeerServer {
+ public:
+  DiscoveredPeerServer() = default;
+  ~DiscoveredPeerServer() {
+    stop();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+  DiscoveredPeerServer(const DiscoveredPeerServer &) = delete;
+  DiscoveredPeerServer & operator=(const DiscoveredPeerServer &) = delete;
+  DiscoveredPeerServer(DiscoveredPeerServer &&) = delete;
+  DiscoveredPeerServer & operator=(DiscoveredPeerServer &&) = delete;
+
+  httplib::Server & server() {
+    return server_;
+  }
+  /// Starts listening and returns the URL a discovered peer is added with.
+  std::string start(const std::string & ip) {
+    const int port = server_.bind_to_any_port("0.0.0.0");
+    thread_ = std::thread([this]() {
+      server_.listen_after_bind();
+    });
+    server_.wait_until_ready();
+    return "http://" + ip + ":" + std::to_string(port);
+  }
+  void stop() {
+    if (!stop_issued_) {
+      stop_issued_ = true;
+      server_.stop();
+    }
+  }
+
+ private:
+  httplib::Server server_;
+  std::thread thread_;
+  bool stop_issued_{false};
+};
+
+}  // namespace
+
+// A discovered peer keeps its first-seen place in the peer order, through an
+// expiry and through a goodbye, so the bare ID it held comes back to it.
+TEST(AggregationManagerBareId, a_discovered_peer_that_announces_again_gets_its_bare_id_back) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  const std::atomic<bool> no_failure{false};
+  DiscoveredPeerServer a;
+  DiscoveredPeerServer b;
+  DiscoveredPeerServer a_again;
+  DiscoveredPeerServer a_third;
+  for (auto * peer : {&a, &b, &a_again, &a_third}) {
+    install_declaring_peer(peer->server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(),
+                           no_failure);
+  }
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 1000;
+  config.discovered_peer_expiry_ms = 0;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(a.start(ip), "d_a");
+  manager.add_discovered_peer(b.start(ip), "d_b");
+  ASSERT_EQ(manager.peer_count(), 2u);
+
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const App * camera = find_by_id(first.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_a");
+
+  a.stop();
+  manager.check_all_health();
+  manager.expire_discovered_peers();
+  ASSERT_EQ(manager.peer_count(), 1u) << "d_a was not removed";
+  auto during = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(during.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_b");
+
+  manager.add_discovered_peer(a_again.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(back.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "after an expiry, 'camera' stays with " << camera->source;
+
+  manager.remove_discovered_peer("d_a");
+  manager.add_discovered_peer(a_third.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto after_goodbye = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(after_goodbye.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "after a goodbye, 'camera' stays with " << camera->source;
 }
 
 // =============================================================================

@@ -311,8 +311,10 @@ for peer communication.
        Counted from the first refresh that finds the peer unhealthy; a refresh
        that finds it healthy resets it. The removal is logged at WARN. The peer
        then leaves ``/health`` and the fan-outs, and its entities leave the
-       tree. A removed peer that announces itself again is added again. Static
-       peers are never removed.
+       tree. A removed peer that announces itself again is added again, in the
+       place it had before, so it keeps the bare IDs it held (see
+       :ref:`Entity Merge Behavior <aggregation-entity-merge>`). Static peers
+       are never removed.
 
 .. warning::
 
@@ -517,6 +519,8 @@ Production deployment with TLS enforcement and auth forwarding:
          peer_urls: ["https://gateway-b:8080"]
          peer_names: ["subsystem_b"]
 
+.. _aggregation-entity-merge:
+
 Entity Merge Behavior
 ---------------------
 
@@ -562,19 +566,22 @@ When aggregation is enabled, entities from peers are merged with local entities:
   declares as another type, the peer configured first keeps the bare ID and the
   later one is served as ``peername__id``. The order is the one of the peer
   list (static peers in ``aggregation.peer_urls`` order, discovered peers after
-  them), never the order in which peers answered a refresh: every entity is
-  served under the ID, bare or prefixed, that a merge in that order gives it,
-  and a peer Component that merges into the Component holding its ID in that
-  order still does. A peer that is unreachable or could not be read in full is
-  replayed from its retained declaration and keeps its IDs for as long as that
-  declaration is retained. While the peer is unreachable, a request for one of
-  its Apps or Components answers ``504`` instead of reaching the other peer's
-  entity; a request for an Area or Function routed to it is forwarded and
-  answers what the forward gets (``502`` on a refused connection, ``504`` on a
-  timeout). An entity a peer only discovers at runtime is not retained, so
-  while that peer is silent or could not be read in full its ID is free and
-  another peer's entity can take it: the ID of a runtime entity can change on
-  such a refresh.
+  them in the order they were first added), never the order in which peers
+  answered a refresh: every entity is served under the ID, bare or prefixed,
+  that a merge in that order gives it, and a peer Component that merges into the
+  Component holding its ID in that order still does. A discovered peer keeps its
+  place, by name, for as long as the gateway runs: one removed by
+  ``aggregation.discovered_peer_expiry_ms`` or by an mDNS goodbye takes the same
+  place when it announces itself again, and with it the IDs it held. A peer that
+  is unreachable or could not be read in full is replayed from its retained
+  declaration and keeps its IDs for as long as that declaration is retained.
+  While the peer is unreachable, a request for one of its Apps or Components
+  answers ``504`` instead of reaching the other peer's entity; a request for an
+  Area or Function routed to it is forwarded and answers what the forward gets
+  (``502`` on a refused connection, ``504`` on a timeout). An entity a peer only
+  discovers at runtime is not retained, so while that peer is silent or could
+  not be read in full its ID is free and another peer's entity can take it: the
+  ID of a runtime entity can change on such a refresh.
 
 - **Upgrading**: The IDs of entities that are already aggregated can change
   with the rules above. A peer Area, Component or Function whose ID another
