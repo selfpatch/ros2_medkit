@@ -1,0 +1,9 @@
+# lerobot-medkit configuration: every key, with its default.
+lerobot_medkit:
+  # The id of the LeRobot component in ros2_medkit. Empty: <robot id>-lerobot,
+  # from the robot (lerobot-rollout --robot.id).
+  component_id: ""
+  transport: rclpy          # rclpy, or none
+  rclpy:
+    node_name: ""           # empty: _lerobot_medkit_<component id>
+    setup_topic: /lerobot_medkit/setup
