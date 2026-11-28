@@ -41,7 +41,7 @@ case "${1:-}" in
     python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("rclpy") is not None)'
     cd src/lerobot-medkit
     python -m pytest -p no:cacheprovider -rs tests/test_config.py tests/test_monitor.py \
-      tests/test_rollout.py | tee /tmp/lm_plain.log
+      tests/test_rollout.py tests/test_checks.py tests/test_faults.py | tee /tmp/lm_plain.log
     no_skips /tmp/lm_plain.log
     ;;
   ros)
@@ -50,7 +50,14 @@ case "${1:-}" in
     source /opt/ros/jazzy/setup.bash
     set -u
     apt-get update
-    apt-get install -y --no-install-recommends python3-pip python3-venv
+    apt-get install -y --no-install-recommends python3-pip python3-venv \
+      python3-colcon-common-extensions
+    # The fault reports need ros2_medkit_msgs, from this checkout.
+    colcon build --base-paths src --packages-up-to ros2_medkit_msgs \
+      --build-base /tmp/lm_build --install-base /tmp/lm_install --event-handlers console_direct-
+    set +u
+    source /tmp/lm_install/setup.bash
+    set -u
     python3 -m venv --system-site-packages /tmp/lm_venv
     source /tmp/lm_venv/bin/activate
     pip install --no-cache-dir -e 'src/lerobot-medkit[test]' "${FLAKE8[@]}"
