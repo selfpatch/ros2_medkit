@@ -42,7 +42,7 @@ def test_backend_settings_are_in_their_section():
     'values, message',
     [
         ({'node_name': 'x'}, 'unknown key'),  # moved into rclpy:
-        ({'rclpy': {'report_service': '/x'}}, 'unknown key'),
+        ({'rclpy': {'bogus': '/x'}}, 'unknown key'),
         ({'component_id': 'my arm'}, 'component_id'),
         ({'component_id': 'a/b'}, 'component_id'),
         ({'component_id': 5}, 'component_id'),

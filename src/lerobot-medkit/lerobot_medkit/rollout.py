@@ -20,6 +20,15 @@ Every other argument goes to `lerobot-rollout` unchanged. The monitor is
 attached right after `lerobot-rollout` has loaded the policy and connected
 the robot, with both. Remote inference has no local policy: the monitor is
 then not attached, with a warning.
+
+When the run ends on a failure once the monitor is attached (an exit code
+other than 0, or an exception), the monitor raises `<PREFIX>_ROLLOUT_FAILED` on
+the component and waits up to `FLUSH_SEC` for the fault manager to take it
+before the process exits. The description says why, from the most precise
+source LeRobot keeps: the inference engine's traceback (`lerobot-rollout` then
+ends with `SystemExit(1)`), the robot's first I/O failure
+(`robot_wrapper.hardware_failure`), the exception, or the exit code. The next
+run of the same component passes it when it attaches. Ctrl-C is not a failure.
 """
 
 import logging
@@ -27,6 +36,7 @@ import sys
 
 logger = logging.getLogger('lerobot_medkit')
 CONFIG_ARG = '--medkit.config'
+FLUSH_SEC = 5.0
 
 
 def _split_args(argv):
@@ -82,12 +92,43 @@ def main(argv=None):
     from lerobot.scripts import lerobot_rollout
 
     sys.argv = [sys.argv[0]] + rest
+    flush_sec = 1.0
     try:
         lerobot_rollout.main()
+    except SystemExit as exit_:
+        if exit_.code not in (None, 0) and _report_failure(holder, f'exited with {exit_.code}'):
+            flush_sec = FLUSH_SEC
+        raise
+    except KeyboardInterrupt:
+        raise
+    except Exception as error:  # noqa: B902 - reported, then raised again unchanged
+        if _report_failure(holder, f'{type(error).__name__}: {error}'):
+            flush_sec = FLUSH_SEC
+        raise
     finally:
         monitor = holder.get('monitor')
         if monitor is not None:
-            monitor.close()
+            monitor.close(flush_timeout_sec=flush_sec)
+
+
+def _report_failure(holder, how):
+    """Report how the run ended. True if it was reported (the monitor was attached)."""
+    monitor, ctx = holder.get('monitor'), holder.get('context')
+    if monitor is None:
+        return False
+    engine = getattr(getattr(ctx, 'policy', None), 'inference', None)
+    robot = getattr(getattr(ctx, 'hardware', None), 'robot_wrapper', None)
+    hardware = getattr(robot, 'hardware_failure', None)
+    if getattr(engine, 'failed', False):
+        trace = str(getattr(engine, 'failure_traceback', '') or 'no traceback')
+        lines = [line for line in trace.strip().splitlines() if line.strip()]
+        why = 'a terminal fault of its inference engine: ' + ' | '.join(lines[-3:])
+    elif hardware:
+        why = f'a robot failure: {hardware}'
+    else:
+        why = how
+    monitor.report_rollout_failed(f'lerobot-rollout ended on {why}'[:1000])
+    return True
 
 
 if __name__ == '__main__':

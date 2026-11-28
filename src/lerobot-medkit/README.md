@@ -13,8 +13,10 @@ it as entities next to the ROS 2 part of the robot:
 
 All three are external entities: their ids are what faults are reported
 against. They stay after the process ends (the apps then show offline), so
-what was reported for them stays reachable. Used by `examples/lerobot-so101`.
-Not on PyPI.
+what was reported for them stays reachable. From inside LeRobot, it reports
+slow inference, frozen camera frames as the policy received them, and a
+rollout that ends on a fault, each on the entity it is about. Used by
+`examples/lerobot-so101`. Not on PyPI.
 
 Supported: ROS 2 Jazzy or newer with Python 3.12 (LeRobot 0.7 needs 3.12,
 and rclpy and LeRobot must share one interpreter). The core (configuration,
@@ -51,6 +53,68 @@ missing component id. An empty section is the defaults. To send
 through an rclpy node of your own, pass
 `transport=lerobot_medkit.rclpy_transport.RclpyTransport(node=my_node)`.
 
+## How it hooks in
+
+`attach()` wraps three methods every LeRobot policy (`PreTrainedPolicy`) has
+and every LeRobot loop calls (`lerobot-rollout`'s inference engines,
+`lerobot-record`, `lerobot-eval`, `predict_action`):
+
+| Method | Means | Checked |
+|---|---|---|
+| `reset()` | a new episode | |
+| `select_action(batch)` | one control step | step time, camera frames |
+| `predict_action_chunk(batch)` | one model inference | inference time |
+
+The wrappers call the original first and return its result unchanged. Each
+check runs on its own: an error inside one is logged once (and counted in a
+warning at `close()`), and reaches neither the other checks nor the policy's
+caller. In lerobot 0.7, 23 policies call `predict_action_chunk` from
+`select_action` (read from their source; ACT and diffusion were run). SmolVLA,
+gaussian_actor, lingbot_va and longwam do not: use `measure: step` with a
+window of at least `n_action_steps` for them (one warning says so).
+lerobot's chunk and RTC engines call `predict_action_chunk` from their own
+thread; their frames and inference time are checked there.
+
+## Faults
+
+`<PREFIX>` is `code_prefix`, by default the component id in capitals with `_`
+(`so101-lerobot`: `SO101_LEROBOT`). The fault manager keys faults by code, so
+two LeRobots with one prefix would heal each other's faults: a prefix you set
+must be unique to the component.
+
+| Code | On | Raised | Passed |
+|---|---|---|---|
+| `<PREFIX>_INFERENCE_SLOW` | `<component>-policy` | mean time over `window` readings above `max_ms` | mean below `clear_ratio * max_ms` |
+| `<PREFIX>_CAMERA_<NAME>_FROZEN` | the camera's entity | `identical_frames` identical frames in a row on `observation.images.<name>` | first frame that differs |
+| `<PREFIX>_ROLLOUT_FAILED` | `<component>` | `lerobot-rollout` ends on a failure once attached: the inference engine's traceback, the robot's first I/O failure (`hardware_failure`), the exception, or the exit code, in the description. Ctrl-C is not a failure | the next run of the component |
+
+The camera's entity is `frozen_camera.sources[<name>]` when set, else what the
+robot names (`robot.camera_sources`, a camera name to source id map: the
+example's robot plugin gives the ROS 2 node that publishes each camera's
+images), else the component. Frames the robot marks as a repeat of its last
+observation (`robot.observation_repeated`: a stalled driver) are not counted.
+Each check also reports its first state when it is fine (the first full window, the first frame), so a process that restarts
+passes a fault the previous one left raised.
+
+Both checks are on in the shipped config, at values that only a clearly
+broken input reaches: a mean inference above 1000 ms, 30 identical frames.
+
+- **Slow inference.** `measure: chunk` times each model inference.
+  `measure: step` times each `select_action`, which is what the control loop
+  waits for. With a chunked policy most steps only pop a queue: a step mean
+  over fewer than `n_action_steps` steps rises and falls with each inference
+  (the monitor warns at `attach()`). Use `chunk` for a slow model, `step` with
+  a window of at least `n_action_steps` for a slow loop. One ACT inference took
+  79-90 ms on a laptop CPU.
+- **Frozen camera.** A camera slower than the control loop repeats frames on
+  purpose (15 fps at 30 Hz: 2 in a row): set `identical_frames` well above that
+  ratio. Two image keys that map to the same code (`wrist-left`,
+  `wrist_left`) are refused with an error; the second is not checked.
+- **Cost.** Every frame of every step is copied and compared with the last one.
+  Measured on a Ryzen 7 5800H CPU, identical frames (the worst case), mean over
+  300 steps: +0.7 ms per step with 2 cameras at 320x240, +2.0 ms at 640x480
+  (float32).
+
 ## Configuration
 
 `config/medkit.yaml` lists every key with its default:
@@ -58,19 +122,28 @@ through an rclpy node of your own, pass
 ```yaml
 lerobot_medkit:
   component_id: ""          # empty: <robot id>-lerobot
+  code_prefix: ""           # empty: from the component id
   transport: rclpy          # rclpy, or none
   rclpy:
     node_name: ""           # empty: _lerobot_medkit_<component id>
     setup_topic: /lerobot_medkit/setup
+    report_service: /fault_manager/report_fault
+  slow_inference: {max_ms: 1000.0, measure: chunk, window: 3, clear_ratio: 0.8, severity: warn}
+  frozen_camera: {identical_frames: 30, severity: error, sources: {}}
 ```
+
+A bad value (unknown key, wrong type, out of range) raises `ValueError` at
+`attach()`.
 
 The settings of a backend are in its own section: another backend adds a
 section of its own, and the rest of the file stays the same.
 
 ## Transport
 
-`Transport` (`transport.py`) has `describe(setup)` and `close()`. The monitor
-calls them from LeRobot's control loop, so a backend must not block.
+`Transport` (`transport.py`) has `describe(setup)`, `report_fault(code,
+severity, description, source)`, `clear_fault(code, source)`, `flush()` and
+`close()`. The monitor calls them from LeRobot's control loop, so a backend
+must not block.
 
 - `rclpy` (`RclpyTransport`): the setup as JSON on `setup_topic`
   (`std_msgs/String`, reliable, transient local, so a gateway started later
@@ -80,9 +153,24 @@ calls them from LeRobot's control loop, so a backend must not block.
   and Ctrl-C on `lerobot-rollout` all keep working. The node's name starts
   with `_`, so ros2_medkit's runtime discovery does not list it as an app of
   its own (`filter_internal_nodes`): the plugin's entities stand for it.
+  Faults go to `ros2_medkit_msgs/srv/ReportFault` with the entity as
+  `source_id`. Reports are queued and sent in order, so faults seen while the
+  fault manager is down are reported late, not lost:
+  - a refused report (`accepted` false) is sent again every `retry_sec`, at
+    most `max_attempts` times, then dropped with a warning;
+  - a report still unanswered when the service disappears goes to the next
+    fault manager. One unanswered for `ack_timeout_sec` (30 s) is sent again:
+    if the first copy was only late, the event is counted twice;
+  - nothing is sent in the first `settle_sec` (1 s) after the service
+    appears: the graph lists it before its request topic is matched, and a
+    request sent then was lost (seen in a test: delivered only after the 30 s
+    ack timeout);
+  - the queue keeps the newest `max_pending` reports;
+  - each problem is logged once when it starts and once when it ends.
 - `none`: drops everything.
 
-rclpy and `std_msgs` come from a sourced ROS 2 workspace, not from pip.
+rclpy, `std_msgs` and `ros2_medkit_msgs` come from a sourced ROS 2
+workspace, not from pip.
 
 ## Tests
 

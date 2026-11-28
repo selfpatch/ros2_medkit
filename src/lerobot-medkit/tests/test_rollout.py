@@ -75,3 +75,90 @@ def test_install_skips_remote_inference(config_file):
 def test_main_requires_the_config():
     with pytest.raises(SystemExit):
         rollout.main(['--robot.type=x'])
+
+
+def run_main(monkeypatch, config_file, engine_failed, exit_code, raise_=None, hardware=None):
+    """rollout.main() with a stand-in lerobot_rollout whose run ends with `exit_code`."""
+    transport = MemoryTransport()
+    monkeypatch.setattr('lerobot_medkit.monitor.make_transport', lambda c, cid: transport)
+    module = fake_rollout_module(FakePolicy(), robot())
+    engine = types.SimpleNamespace(
+        failed=engine_failed, failure_traceback='Traceback\nboom\nRuntimeError: dead'
+    )
+
+    def fake_main():
+        ctx = module.build_rollout_context('cfg', None)
+        ctx.policy.inference = engine
+        ctx.hardware.robot_wrapper.hardware_failure = hardware
+        if raise_ is not None:
+            raise raise_
+        if exit_code is not None:
+            raise SystemExit(exit_code)
+
+    module.main = fake_main
+    lerobot = types.ModuleType('lerobot')
+    scripts = types.ModuleType('lerobot.scripts')
+    scripts.lerobot_rollout = module
+    lerobot.scripts = scripts
+    monkeypatch.setitem(__import__('sys').modules, 'lerobot', lerobot)
+    monkeypatch.setitem(__import__('sys').modules, 'lerobot.scripts', scripts)
+    monkeypatch.setitem(__import__('sys').modules, 'lerobot.scripts.lerobot_rollout', module)
+    if raise_ is not None:
+        with pytest.raises(type(raise_)):
+            rollout.main([f'--medkit.config={config_file}'])
+    elif exit_code:
+        with pytest.raises(SystemExit) as exit_:
+            rollout.main([f'--medkit.config={config_file}'])
+        assert exit_.value.code == exit_code
+    else:
+        rollout.main([f'--medkit.config={config_file}'])
+    return transport
+
+
+def test_a_failed_engine_raises_rollout_failed_on_the_component(monkeypatch, config_file):
+    transport = run_main(monkeypatch, config_file, engine_failed=True, exit_code=1)
+    raised = [e for e in transport.events if e[0] == 'raise']
+    assert raised == [(
+        'raise', 'SO101_LEROBOT_ROLLOUT_FAILED', 'error',
+        'lerobot-rollout ended on a terminal fault of its inference engine: '
+        'Traceback | boom | RuntimeError: dead',
+        'so101-lerobot',
+    )]
+    assert transport.closed
+
+
+def test_a_clean_run_raises_nothing(monkeypatch, config_file):
+    transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None)
+    assert not [e for e in transport.events if e[0] == 'raise']
+    assert transport.closed
+
+
+def raised(transport):
+    return [e[3] for e in transport.events if e[0] == 'raise']
+
+
+def test_a_robot_failure_is_reported_with_what_failed(monkeypatch, config_file):
+    error = ConnectionError('driver gone')
+    transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None,
+                         raise_=error, hardware='send_action: ConnectionError: driver gone')
+    assert raised(transport) == [
+        'lerobot-rollout ended on a robot failure: send_action: ConnectionError: driver gone'
+    ]
+
+
+def test_an_exception_is_reported(monkeypatch, config_file):
+    transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None,
+                         raise_=RuntimeError('bad'))
+    assert raised(transport) == ['lerobot-rollout ended on RuntimeError: bad']
+
+
+def test_another_exit_code_is_reported(monkeypatch, config_file):
+    # --interactive takes its failure from the session's controller: only the code is seen.
+    transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=1)
+    assert raised(transport) == ['lerobot-rollout ended on exited with 1']
+
+
+def test_ctrl_c_is_not_a_failure(monkeypatch, config_file):
+    transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None,
+                         raise_=KeyboardInterrupt())
+    assert raised(transport) == []
