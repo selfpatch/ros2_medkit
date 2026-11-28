@@ -1080,14 +1080,18 @@ Execute Operations
    the request path plus the execution id, so it stays inside the collection
    the caller addressed: a POST to ``/api/v1/functions/powertrain/...`` is
    answered with a ``/api/v1/functions/powertrain/...`` execution URI, never a
-   ``/components/`` one.
+   ``/components/`` one. The exception is a POST that a grouping entity
+   dispatches to a member a peer gateway owns: it is answered with the
+   member's own route, ``/api/v1/apps/{member}/operations/.../executions/{id}``.
 
 ``GET /api/v1/components/{id}/operations/{operation_id}/executions``
    List all executions for an operation. Available on every entity type that
    lists the operation - areas, components, apps and functions. Actions return
    the goals started through this entity; a service returns an empty ``items``
    array, because a service call leaves no execution resource behind. An id
-   naming no operation is ``404``.
+   naming no operation is ``404``, unless goals started under it are still
+   tracked: while an action's server is gone the list answers those goals, as
+   the execution routes below do.
 
 ``GET /api/v1/components/{id}/operations/{operation_id}/executions/{execution_id}``
    Get execution status and result.

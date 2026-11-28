@@ -346,7 +346,9 @@ request for it is dispatched to the member's own route.
 a member-qualified id and a ROS-path id both work, and has three distinct
 answers: an action returns its goals, a service returns `200` with an empty
 `items` array (a service call completes inside its `POST` and leaves no
-execution resource), and an id naming no operation is `404`. Goals live on the
+execution resource), and an id naming no operation is `404` unless goals
+started under it are still tracked, as they are once its action server is
+gone. Goals live on the
 gateway that sent them, so an id naming a peer-owned member is dispatched to
 that member's own route exactly as the `POST` was. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a

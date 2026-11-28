@@ -409,6 +409,13 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
 
   auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated);
   auto resolved = resolve_operation(ops, parsed);
+  if (!resolved.found() && parsed.has_member && names_a_member(ops, parsed.member_id)) {
+    // The operation left the cache, for instance with its action server, but
+    // the execution lives on the member the id names.
+    return ctx.dispatch_to_member(
+        req, parsed.member_id, "operations/" + parsed.item_id + "/executions/" + execution_id,
+        json{{"entity_id", entity_id}, {"operation_id", operation_id}, {"execution_id", execution_id}});
+  }
   if (!resolved.found() || refuse_if_ambiguous(ops, parsed, entity_id, operation_id).has_value()) {
     return MemberDispatch::kServeLocally;
   }
@@ -1418,6 +1425,30 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
 
   auto resolved = resolve_operation(ops, parsed);
   if (!resolved.found()) {
+    // An operation whose action server is gone still has its tracked goals,
+    // and the item routes answer them: the list answers them too.
+    if (parsed.has_member) {
+      auto dispatch = ctx_.dispatch_to_member(req, parsed.member_id, "operations/" + parsed.item_id + "/executions",
+                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+      if (!dispatch) {
+        return tl::make_unexpected(dispatch.error());
+      }
+      if (*dispatch == MemberDispatch::kForwarded) {
+        return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
+      }
+    }
+    auto * gone_mgr = ctx_.services().operation_manager();
+    for (const auto & goal : gone_mgr->list_tracked_goals()) {
+      if (!is_execution_of(goal, entity_info.sovd_type(), entity_id, ops, parsed)) {
+        continue;
+      }
+      dto::ExecutionId item;
+      item.id = goal.goal_id;
+      collection.items.push_back(std::move(item));
+    }
+    if (!collection.items.empty()) {
+      return collection;
+    }
     return tl::make_unexpected(make_error(404, ERR_OPERATION_NOT_FOUND, "Operation not found",
                                           json{{"entity_id", entity_id}, {"operation_id", operation_id}}));
   }
