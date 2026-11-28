@@ -532,7 +532,8 @@ classification pass over the full Component set:
   - ``/faults``: ``x-medkit.entity_id`` of the list, ``bulk_data_uri`` of each
     ``environment_data.snapshots`` entry of a fault, a path below the API
     root;
-  - ``/logs``: ``x-medkit.entity_id``;
+  - ``/logs``: ``x-medkit.entity_id``, and ``x-medkit.aggregation_sources``
+    of the list;
   - ``/triggers``, ``/cyclic-subscriptions``: ``observed_resource`` and
     ``event_source`` of the answer and of each item;
   - ``/scripts``: ``href`` and the ``_links`` values of the answer and of
@@ -544,7 +545,8 @@ classification pass over the full Component set:
     ``resource``, the echo of the entity URI the peer was sent.
 
   ``x-medkit.entity_id`` names the route entity, the entries of
-  ``source_ids`` and ``aggregation_sources`` the route entity or a member.
+  ``source_ids`` and ``aggregation_sources`` the route entity or a member. An
+  entry that is a node FQN (``/ns/node``, a log source) is passed on as sent.
   A reference to an entity not served here is removed: the field, or the
   entry of a list. A configuration id a client sends back with a served member
   half (``peer__x:gain``) is sent to the peer with the peer's id for the
@@ -780,8 +782,8 @@ that peer contributes to the entity (``<app>:gain``, its source set to it),
 which ``address_parameter`` dispatches to the peer. A parameter belongs to a
 node, and a node is an App, so the Components of a merged Area or Component
 are not counted. When the peer contributes more than one App, nothing says
-which owns the parameter, and the item is left out. ``/data``, ``/operations`` and ``/configurations`` are
-the collections whose items carry member ids. A log entry names its node by
+which owns the parameter, and the item is left out. ``/data``, ``/operations``
+and ``/configurations`` are the collections whose items carry member ids. A log entry names its node by
 ROS FQN and a fault its code and the FQNs that reported it, so ``/logs`` and
 ``/faults`` items carry none; bulk data, triggers, cyclic subscriptions,
 scripts and updates are not fanned out: a request for an entity a peer owns is

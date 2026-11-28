@@ -408,6 +408,9 @@ class ServedIdWalk {
       }
     } else if (collection == "logs") {
       entity_ids(body, false);
+      if (list) {
+        related_list(body, "aggregation_sources", route);
+      }
     } else if (collection == "triggers" || collection == "cyclic-subscriptions") {
       const auto resources = [this](nlohmann::json & record) {
         uri_fields(record, {"observed_resource", "event_source"});
@@ -450,13 +453,17 @@ class ServedIdWalk {
     }
   }
 
-  /// The entries of `x-medkit.<key>` of `record` that name the route entity or a member.
+  /// The entries of `x-medkit.<key>` of `record` that name the route entity or
+  /// a member. A node FQN (`/ns/node`, a log source) is no entity ID and stays.
   void related_list(nlohmann::json & record, const char * key, const ResourceRoute & route) {
     auto * xm = x_medkit_of(record);
     if (xm == nullptr || !xm->contains(key)) {
       return;
     }
     erase_from((*xm)[key], [this, &route](nlohmann::json & entry) {
+      if (entry.is_string() && entry.get_ref<const std::string &>().rfind('/', 0) == 0) {
+        return false;
+      }
       return !halted() && route_or_member(entry, route);
     });
   }
