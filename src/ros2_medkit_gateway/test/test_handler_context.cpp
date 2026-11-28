@@ -749,6 +749,26 @@ TEST_F(HandlerContextForwardingTest, RetainedAppIsHandedBackOnlyToAHandlerThatSe
   EXPECT_FALSE(served->available);
 }
 
+// A write on a retained grouping would be carried out here, by an entity the
+// silent peer owns, and the peer would not know of it once it answers again.
+TEST_F(HandlerContextForwardingTest, RetainedGroupingRefusesWritesWhileAMemberIsReachable) {
+  seed_retained_entities(const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache()));
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(agg_mgr_.get());
+
+  const std::pair<const char *, const char *> writes[] = {
+      {"POST", "/api/v1/areas/mixed_zone/triggers"},
+      {"DELETE", "/api/v1/areas/mixed_zone/triggers/t1"},
+      {"POST", "/api/v1/functions/mixed_fn/cyclic-subscriptions"},
+      {"PUT", "/api/v1/functions/mixed_fn/cyclic-subscriptions/s1"},
+  };
+  for (const auto & [method, path] : writes) {
+    auto req = make_request(method, path);
+    const std::string id = std::string(path).find("/areas/") != std::string::npos ? "mixed_zone" : "mixed_fn";
+    expect_not_responding(ctx.validate_entity_for_route(http::TypedRequest(req), id), std::string(method) + " " + path);
+  }
+}
+
 // =============================================================================
 // Aggregation forwarding through the typed wrappers (regression).
 //

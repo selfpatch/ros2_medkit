@@ -295,6 +295,7 @@ if(BUILD_TESTING)
     test_aggregated_function_hosts
     test_fan_out_unhealthy_peer
     test_peer_recovery
+    test_silent_peer_retained_groupings
     test_triggers_restore_before_discovery
     test_aggregator_fault_stream
     test_aggregated_colliding_node_names

@@ -1373,10 +1373,12 @@ because its requests go to that peer (the classification's last-writer-wins), no
 the combination of every contributor's; a merged Component the classification makes a parent is served
 here and is available again (``serve_here``). ``HandlerContext::validate_entity_for_route`` reads the flag off the
 entity it found and never forwards an unavailable one: an Area or a Function is
-served here from the declaration on its discovery routes (``is_discovery_route``:
-detail and structure) and from its members on the others while one of them can
-be reached (``has_available_member``) - otherwise ``504 not-responding``, the
-members' own answer; an App or a Component answers ``504 not-responding``; and the
+served here, for ``GET`` and ``HEAD`` only, from the declaration on its discovery
+routes (``is_discovery_route``: detail and structure) and from its members on the
+others while one of them can be reached (``has_available_member``) - otherwise,
+and for every write, ``504 not-responding``, the members' own answer (a write
+carried out here would belong to the silent peer, which would not know of it once
+it answers again); an App or a Component answers ``504 not-responding``; and the
 lifecycle status read takes the entity back (``RetainedAccess::kServeDeclaration``)
 to answer ``notReady``. A middle gateway therefore answers the head's read of a
 grouping its silent leaf declared with 200 and ``available: false``, and the
