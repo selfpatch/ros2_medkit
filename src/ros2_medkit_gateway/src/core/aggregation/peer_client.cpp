@@ -1356,8 +1356,12 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
                       std::chrono::milliseconds(timeouts_.fetch_deadline_per_entity_ms));
   // A dedicated client for this call, as for every call against the peer.
   // ScopedClient registers with the active-client registry so shutdown() can
-  // stop() the in-flight call.
-  ScopedClient scoped(*this, url_, timeouts_.metadata_read_ms);
+  // stop() the in-flight call. The host name is resolved within the connect
+  // budget or what is left of the fetch, whichever is shorter.
+  const auto fetch_left =
+      std::chrono::duration_cast<std::chrono::milliseconds>(fetch.ends() - std::chrono::steady_clock::now());
+  ScopedClient scoped(*this, url_, timeouts_.metadata_read_ms,
+                      static_cast<int>(std::clamp<int64_t>(fetch_left.count(), 0, timeouts_.connect_ms)));
   auto & cli = *scoped;
   const PeerLink link{cli, scoped.unresolved(), [&scoped]() {
                         return scoped.next_address();

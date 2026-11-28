@@ -2195,6 +2195,27 @@ class NoThreadCanStart {
   NoThreadCanStart & operator=(NoThreadCanStart &&) = delete;
 };
 
+int lookup_after_a_stall(const char * host, const char * port, const addrinfo * hints, addrinfo ** found) {
+  // A resolver that is slow to answer.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  return getaddrinfo(host, port, hints, found);
+}
+
+/// Every host name lookup answers after 500 ms, for the life of the scope.
+class StalledResolver {
+ public:
+  StalledResolver() {
+    peer_test_seams::lookup.store(&lookup_after_a_stall);
+  }
+  ~StalledResolver() {
+    peer_test_seams::lookup.store(nullptr);
+  }
+  StalledResolver(const StalledResolver &) = delete;
+  StalledResolver & operator=(const StalledResolver &) = delete;
+  StalledResolver(StalledResolver &&) = delete;
+  StalledResolver & operator=(StalledResolver &&) = delete;
+};
+
 std::string port_of(const std::string & url) {
   return url.substr(url.rfind(':') + 1);
 }
@@ -2248,4 +2269,24 @@ TEST(PeerClientThreadLimit, a_lookup_thread_that_cannot_start_is_not_reported_as
   const auto message = body.value("message", "");
   EXPECT_NE(message.find("no thread could start"), std::string::npos) << message;
   EXPECT_EQ(message.find("does not resolve"), std::string::npos) << message;
+}
+
+TEST(PeerClientFetchDeadline, a_stalled_lookup_ends_with_the_fetch_deadline) {
+  httplib::Server svr;
+  install_empty_roots(svr);
+  ScopedServer running(svr);
+  // Connect budget 1000 ms; the fetch has 100 ms.
+  auto timeouts = PeerTimeouts::uniform(1000);
+  timeouts.fetch_deadline_ms = 100;
+  PeerClient client("http://localhost:" + port_of(running.url()), "slow_dns_peer", timeouts);
+  StalledResolver stalled;
+
+  const auto started = std::chrono::steady_clock::now();
+  auto result = client.fetch_entities();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_NE(result.error().find("fetch deadline"), std::string::npos) << result.error();
+  EXPECT_LT(elapsed_ms, 400) << "the fetch waited for the stalled lookup past its 100 ms deadline";
 }
