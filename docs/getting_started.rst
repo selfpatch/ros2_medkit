@@ -25,7 +25,7 @@ Prerequisites
 
 - ros2_medkit installed (see :doc:`installation`)
 - Terminal with ROS 2 environment sourced
-- ``curl`` or a REST client (Postman recommended)
+- ``curl`` or any REST client
 
 Step 1: Launch the Gateway
 --------------------------
@@ -509,24 +509,6 @@ Connect your LLM to the gateway using ros2_medkit_mcp:
    poetry run ros2-medkit-mcp-stdio
 
 See :doc:`tutorials/mcp-server` for Claude Desktop and VS Code integration.
-
-Using with Postman
-------------------
-
-For interactive API testing, import our Postman collection:
-
-1. Import ``postman/collections/ros2-medkit-gateway.postman_collection.json``
-2. Import ``postman/environments/local.postman_environment.json``
-3. Select "ROS 2 Medkit Gateway - Local" environment
-
-.. figure:: /_static/images/15_postman_collection.png
-   :alt: Postman collection
-   :align: center
-   :width: 600px
-
-   Postman collection with organized endpoint folders.
-
-See ``postman/README.md`` for detailed instructions.
 
 Next Steps
 ----------

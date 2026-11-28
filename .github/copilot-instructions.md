@@ -328,7 +328,6 @@ Sphinx-based docs in `docs/`. Published to GitHub Pages.
 - `docs/api/` - REST API endpoint documentation
 - `src/ros2_medkit_gateway/design/` - Package-level design docs
 - `src/ros2_medkit_gateway/README.md` - Package overview and usage
-- `postman/` - API collections for manual testing
 
 **Documentation is part of every change, not a follow-up task.** User-facing docs (API reference, design docs, README) must be updated in the same PR as the code change. A feature is not complete until its documentation is shipped.
 
@@ -336,8 +335,7 @@ When adding or modifying endpoints, features, or architectural components, updat
 1. REST API docs in `docs/api/` (endpoint behavior, request/response schemas)
 2. Design docs in `docs/design/` or `src/ros2_medkit_gateway/design/` if architecture changes
 3. Package README if public interface changes
-4. Postman collections if API surface changes
-5. Requirements traceability - link tests to specs via `// @verifies REQ_XXX`
+4. Requirements traceability - link tests to specs via `// @verifies REQ_XXX`
 
 ## Discovery Modes
 

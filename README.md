@@ -46,6 +46,9 @@ No changes to your code.
 > [!TIP]
 > That's it. ros2_medkit is now watching your robot, and every new failure shows up as a fault.
 
+**See it in the browser.** Connect the robot to the [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit)
+to see its faults, replay the rosbag around each one and find the cause, without SSH or a VPN.
+
 **No robot at hand?** The sensor demo runs on any laptop and lets you break things on purpose
 (it needs `curl` and `jq`):
 
@@ -85,7 +88,7 @@ curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVI
 </details>
 
 <details>
-<summary>Watch faults live, or add the web UI</summary>
+<summary>Watch faults live, or run a local dashboard</summary>
 
 <br>
 
@@ -93,7 +96,7 @@ curl -O -J localhost:8080/api/v1/apps/bt_navigator/bulk-data/rosbags/ACTION_NAVI
 # Faults as they happen
 curl -N localhost:8080/api/v1/faults/stream
 
-# A dashboard in the browser: open http://localhost:3000, click Connect, enter http://localhost:8080
+# A local dashboard: open http://localhost:3000, click Connect, enter http://localhost:8080
 docker run -p 3000:80 ghcr.io/selfpatch/ros2_medkit_web_ui:latest
 ```
 
@@ -103,8 +106,7 @@ CORS. The Docker image and `bringup.launch.py` allow `http://localhost:3000` and
 `http://localhost:3000`. To allow other origins, pass the full list, for example
 `cors_allowed_origins:=http://localhost:3000,http://127.0.0.1:3000` (it replaces the defaults).
 
-See the [web UI tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/web-ui.html) and the
-[Postman collection](postman/).
+See the [web UI tutorial](https://selfpatch.github.io/ros2_medkit/tutorials/web-ui.html).
 
 </details>
 
@@ -187,6 +189,7 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 
 ## Ecosystem
 
+- [selfpatch platform](https://app.selfpatch.ai?utm_source=github&utm_medium=readme&utm_campaign=ros2_medkit) - your robots' faults, recordings and root cause in the browser
 - [ros2_medkit_web_ui](https://github.com/selfpatch/ros2_medkit_web_ui) - see your robot and its faults in the browser
 - [ros2_medkit_mcp](https://github.com/selfpatch/ros2_medkit_mcp) - let an AI assistant look into your robot
 - [ros2_medkit_clients](https://github.com/selfpatch/ros2_medkit_clients) - Python and TypeScript clients
@@ -195,7 +198,7 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 ## Documentation
 
 - [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
-- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html) and the [Postman collection](postman/)
+- [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
 
 ## Contributing
 
