@@ -21,8 +21,13 @@
 #include "ros2_medkit_gateway/discovery/merge_pipeline.hpp"
 
 #include <gtest/gtest.h>
+#include <rcutils/logging.h>
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 using namespace ros2_medkit_gateway::discovery;
 using namespace ros2_medkit_gateway;
@@ -747,6 +752,130 @@ TEST_F(MergePipelineTest, SameTypeIdIsNotCollision) {
   auto result = pipeline_.execute();
   EXPECT_EQ(result.report.id_collision_count, 0u);
   EXPECT_EQ(result.areas.size(), 1u);  // merged, not duplicated
+}
+
+namespace {
+
+// Layer that returns whatever the test holds in `output` at the time of the call.
+class SwitchableLayer : public DiscoveryLayer {
+ public:
+  explicit SwitchableLayer(const LayerOutput * output) : output_(output) {
+  }
+  std::string name() const override {
+    return "switchable";
+  }
+  LayerOutput discover() override {
+    return *output_;
+  }
+  MergePolicy policy_for(FieldGroup /*group*/) const override {
+    return MergePolicy::ENRICHMENT;
+  }
+
+ private:
+  const LayerOutput * output_;
+};
+
+std::vector<std::string> g_cross_type_lines;
+
+void capture_cross_type_line(const rcutils_log_location_t * /*location*/, int /*severity*/, const char * /*name*/,
+                             rcutils_time_point_value_t /*timestamp*/, const char * format, va_list * args) {
+  va_list copy;
+  va_copy(copy, *args);
+  char buffer[1024];
+  // The format comes from the logging call site. clang reports -Wformat-nonliteral here, GCC does not.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+  std::vsnprintf(buffer, sizeof(buffer), format, copy);
+#pragma GCC diagnostic pop
+  va_end(copy);
+  std::string line(buffer);
+  if (line.find("is held by two entity types") != std::string::npos) {
+    g_cross_type_lines.push_back(line);
+  }
+}
+
+// Routes rcutils log output to capture_cross_type_line while in scope.
+class CrossTypeLogCapture {
+ public:
+  CrossTypeLogCapture() {
+    const rcutils_ret_t init_ret = rcutils_logging_initialize();
+    EXPECT_EQ(init_ret, RCUTILS_RET_OK);
+    previous_ = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(capture_cross_type_line);
+    g_cross_type_lines.clear();
+  }
+  ~CrossTypeLogCapture() {
+    rcutils_logging_set_output_handler(previous_);
+  }
+  CrossTypeLogCapture(const CrossTypeLogCapture &) = delete;
+  CrossTypeLogCapture & operator=(const CrossTypeLogCapture &) = delete;
+  CrossTypeLogCapture(CrossTypeLogCapture &&) = delete;
+  CrossTypeLogCapture & operator=(CrossTypeLogCapture &&) = delete;
+
+  /// Lines captured since the last call.
+  std::vector<std::string> take() {
+    auto lines = std::move(g_cross_type_lines);
+    g_cross_type_lines.clear();
+    return lines;
+  }
+
+ private:
+  rcutils_logging_output_handler_t previous_{nullptr};
+};
+
+std::string joined(const std::vector<std::string> & lines) {
+  std::string out;
+  for (const auto & l : lines) {
+    out += l + "\n";
+  }
+  return out;
+}
+
+bool names_component_and_app(const std::string & line) {
+  return line.find("Component and App") != std::string::npos || line.find("App and Component") != std::string::npos;
+}
+
+}  // namespace
+
+// A Component-App pair that stays is logged once, even while an Area with the same id comes and goes.
+TEST_F(MergePipelineTest, CrossTypePairIsNotLoggedAgainWhenAThirdTypeLeaves) {
+  CrossTypeLogCapture capture;
+  LayerOutput output;
+  output.components.push_back(make_component("x"));
+  output.apps.push_back(make_app("x"));
+  pipeline_.add_layer(std::make_unique<SwitchableLayer>(&output));
+
+  pipeline_.execute();
+  auto first = capture.take();
+  ASSERT_EQ(first.size(), 1u) << joined(first);
+  EXPECT_TRUE(names_component_and_app(first[0])) << first[0];
+
+  output.areas.push_back(make_area("x"));
+  pipeline_.execute();
+  auto with_area = capture.take();
+
+  output.areas.clear();
+  pipeline_.execute();
+  auto after_area = capture.take();
+  EXPECT_TRUE(after_area.empty()) << "the Component-App pair never went away, yet logged again:\n"
+                                  << joined(after_area) << "lines while the Area was present:\n"
+                                  << joined(with_area);
+}
+
+// Three types on one id from the first run: the Component-App pair is logged too.
+TEST_F(MergePipelineTest, CrossTypeIdOfThreeTypesLogsTheComponentAppPair) {
+  CrossTypeLogCapture capture;
+  LayerOutput output;
+  output.areas.push_back(make_area("x"));
+  output.components.push_back(make_component("x"));
+  output.apps.push_back(make_app("x"));
+  pipeline_.add_layer(std::make_unique<SwitchableLayer>(&output));
+
+  pipeline_.execute();
+  auto lines = capture.take();
+  EXPECT_TRUE(std::any_of(lines.begin(), lines.end(), names_component_and_app))
+      << "no line names the Component-App pair:\n"
+      << joined(lines);
 }
 
 // --- M5: FALLBACK policy behavior ---

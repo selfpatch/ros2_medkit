@@ -23,6 +23,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 namespace discovery {
@@ -597,22 +598,28 @@ MergeResult MergePipeline::execute() {
   // route names the entity type, so each entity is served on its own. They are
   // counted on every run, and each pair is logged once when it appears and
   // again only after it went away and came back.
-  std::unordered_map<std::string, std::string> global_ids;
+  std::unordered_map<std::string, std::vector<std::string>> types_by_id;
   std::set<std::string> cross_type_ids;
   auto check_ids = [&](const auto & entities, const std::string & type) {
     for (const auto & e : entities) {
-      auto [it, inserted] = global_ids.emplace(e.id, type);
-      if (!inserted && it->second != type) {
+      auto & seen = types_by_id[e.id];
+      if (std::find(seen.begin(), seen.end(), type) != seen.end()) {
+        continue;
+      }
+      if (!seen.empty()) {
         report.id_collision_count++;
-        auto key = e.id + ' ' + it->second + ' ' + type;
+      }
+      for (const auto & earlier : seen) {
+        auto key = e.id + ' ' + earlier + ' ' + type;
         if (logged_cross_type_ids_.count(key) == 0) {
           RCLCPP_INFO(logger_,
                       "Entity id '%s' is held by two entity types, %s and %s; requests name the entity type, so "
                       "both are served",
-                      e.id.c_str(), it->second.c_str(), type.c_str());
+                      e.id.c_str(), earlier.c_str(), type.c_str());
         }
         cross_type_ids.insert(std::move(key));
       }
+      seen.push_back(type);
     }
   };
   check_ids(result.areas, "Area");
