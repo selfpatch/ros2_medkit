@@ -617,7 +617,28 @@ would name the local entity that holds that ID here. A forwarded detail has to
 describe the entity asked for: one naming another ``id``, or another ``type``
 (a ``type`` that is not a string included), is refused with ``502``
 (``x-medkit-peer-unavailable``). A detail that names no ``type`` is of the type
-its route asked for, and its ``id`` and ``name`` are rewritten as that type's. The ``Location`` header of any forwarded answer - an async
+its route asked for, and its ``id`` and ``name`` are rewritten as that type's.
+
+The answers of the resource routes - data, operations, configurations, faults,
+logs, triggers, cyclic subscriptions, scripts - under any method and status,
+errors included, are rewritten the same way in the fields that name an entity:
+``observed_resource`` and ``event_source`` of a trigger or a subscription,
+``href`` and ``_links`` of a script, ``bulk_data_uri`` of a fault's rosbag
+snapshot, ``x-medkit.entity_id``, the member IDs (``x-medkit.member_ids``,
+``x-medkit.source`` of a configuration item, ``source_ids``,
+``aggregation_sources``) and the IDs of an error's ``parameters``
+(``entity_id``, ``app_id``, ``component_id``, ``area_id``, ``function_id``,
+``member_id``, ``member_ids``). The full list is in the aggregation design
+document. ``POST /apps/arm__camera/triggers`` answers with
+``event_source: /api/v1/apps/arm__camera/triggers/<id>/events``, not the
+peer's ``/api/v1/apps/camera/...``. The ``resource`` a trigger or a cyclic
+subscription is created with is translated the other way: a client names the
+entity by the ID served here (``/api/v1/apps/arm__camera/faults``), and the
+peer receives its own (``/api/v1/apps/camera/faults``). A resource answer
+nested past 64 levels or holding more than 1,000,000 values, such as a read of
+a large image topic, is passed on as the peer sent it.
+
+The ``Location`` header of any forwarded answer - an async
 execution, a lock, a created resource - is translated the same way, whether the
 entity was forwarded whole or a member was reached through a grouping entity
 (below): ``POST /apps/arm__camera/operations/calibrate/executions`` comes back
@@ -631,11 +652,6 @@ address; an absolute URL on any other host or port, and a link that is not an
 entity URI, is left as the peer sent it. An ID the peer percent-encoded
 (``camera%5Fdriver``) is read, and passed on, decoded. A
 ``Location`` naming an entity this gateway does not serve is removed.
-
-The ``resource`` a trigger or a cyclic subscription is created with on a
-forwarded entity is translated the other way: a client names the entity by the
-ID served here (``/api/v1/apps/arm__camera/faults``), and the peer receives its
-own (``/api/v1/apps/camera/faults``).
 
 An entity that draws its resources from members - an Area, a merged Function, a
 hierarchical parent Component - is deliberately absent from that table, because

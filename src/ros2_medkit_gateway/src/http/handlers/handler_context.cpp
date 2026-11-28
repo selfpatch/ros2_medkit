@@ -331,19 +331,24 @@ std::string route_type_name(SovdEntityType type) {
   return "";
 }
 
-/// Replace a forwarded discovery response with a 502 naming why it is not
-/// served: `what` the body does, after the peer's name. The peer's headers
-/// that describe its body go with it.
-void refuse_forwarded_discovery(httplib::Response & res, const std::string & peer, const std::string & what) {
+/// Replace a forwarded answer with a 502 saying why it is not served. The
+/// peer's headers that describe its body go with it.
+void refuse_forwarded_answer(httplib::Response & res, const std::string & message) {
   for (const char * header : {"ETag", "Cache-Control", "Last-Modified", "Location", "X-Medkit-Local-Only"}) {
     res.headers.erase(header);
   }
   json error_body;
   error_body["error_code"] = ERR_VENDOR_ERROR;
   error_body["vendor_code"] = "x-medkit-peer-unavailable";
-  error_body["message"] = "Discovery response from peer '" + peer + "' " + what + " and is not served";
+  error_body["message"] = message;
   res.status = 502;
   res.set_content(error_body.dump(), "application/json");
+}
+
+/// refuse_forwarded_answer for a discovery response: `what` the body does,
+/// after the peer's name.
+void refuse_forwarded_discovery(httplib::Response & res, const std::string & peer, const std::string & what) {
+  refuse_forwarded_answer(res, "Discovery response from peer '" + peer + "' " + what + " and is not served");
 }
 
 /// A discovery response `peer` answered for a forwarded GET, with every entity
@@ -372,12 +377,8 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
 /// saying it is App `admin` would present as this gateway's account of
 /// whichever entity holds `admin` here. A detail that names no type is of the
 /// route's, and its `id` and `name` are rewritten as that type's.
-void rewrite_forwarded_discovery(const httplib::Request & req, const std::string & peer_path, const std::string & peer,
-                                 const std::string & peer_url, httplib::Response & res,
-                                 const std::shared_ptr<const PeerIdIndex> & peer_ids) {
-  if (req.method != "GET" || res.status != 200 || !is_discovery_route(req.path)) {
-    return;
-  }
+void rewrite_forwarded_discovery(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
+                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   if (const auto shape = judge_peer_json(res.body); shape != PeerJsonShape::kAcceptable) {
     refuse_forwarded_discovery(res, peer, describe_peer_json_shape(shape));
     return;
@@ -457,6 +458,74 @@ void translate_forwarded_location(httplib::Response & res, const std::string & p
   if (served) {
     res.set_header("Location", *served);
   }
+}
+
+/// True for a route under an entity's `bulk-data`.
+bool is_bulk_data_route(const std::string & path) {
+  const auto segment = locate_entity_segment(path);
+  if (!segment || !segment->has_subpath) {
+    return false;
+  }
+  static constexpr std::string_view kBulkData = "/bulk-data";
+  const std::string_view rest = std::string_view(path).substr(segment->id_pos + segment->id_len);
+  return rest.substr(0, kBulkData.size()) == kBulkData &&
+         (rest.size() == kBulkData.size() || rest[kBulkData.size()] == '/');
+}
+
+/// The answer `peer` gave to a forwarded request on a resource route, sent to
+/// `peer_path` there, with the fields that name an entity naming it by the id
+/// this gateway serves it under (rewrite_resource_to_served_ids lists them).
+/// By the peer's id, an entity this gateway renamed on collision is the local
+/// namesake here: a trigger's `event_source` followed through this gateway
+/// reached the local entity. Only a JSON body is read, and under `bulk-data`
+/// only an error: a download is the peer's file, which may itself be JSON. A
+/// body past kMaxPeerJsonDepth or kMaxPeerJsonValues is passed on as sent: it
+/// cannot be parsed and serialized safely, and a large ROS message value, an
+/// image read, is an answer that reaches them. One whose rewrite would add more
+/// than kMaxServedIdRewriteGrowth is refused (502). A rewritten body loses the
+/// peer's ETag.
+void rewrite_forwarded_resource(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
+                                httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+  const auto content_type = res.get_header_value("Content-Type");
+  if (content_type.find("json") == std::string::npos || (res.status < 400 && is_bulk_data_route(peer_path)) ||
+      judge_peer_json(res.body) != PeerJsonShape::kAcceptable) {
+    return;
+  }
+  auto body = nlohmann::json::parse(res.body, nullptr, false);
+  if (body.is_discarded()) {
+    return;
+  }
+  switch (rewrite_resource_to_served_ids(body, peer_path, peer, peer_url, peer_ids)) {
+    case ServedIdRewrite::kUnchanged:
+    case ServedIdRewrite::kTooDeep:
+      return;
+    case ServedIdRewrite::kTooLarge:
+      refuse_forwarded_answer(res, "Response from peer '" + peer + "' would grow by more than " +
+                                       std::to_string(kMaxServedIdRewriteGrowth) +
+                                       " bytes when named by the IDs served here and is not served");
+      return;
+    case ServedIdRewrite::kRewritten:
+      break;
+  }
+  res.set_content(body.dump(), content_type);
+  res.headers.erase("ETag");
+}
+
+/// The answer `peer` gave to the forward of `req`, sent to `peer_path` there,
+/// made this gateway's: a discovery response (a GET of a discovery route
+/// answered 200) through rewrite_forwarded_discovery, any other answer through
+/// rewrite_forwarded_resource, and the `Location` through
+/// translate_forwarded_location. `peer_url` is the peer's base URL: an
+/// absolute URI is the peer's entity URI only on its scheme, host and port.
+void serve_forwarded_answer(const httplib::Request & req, const std::string & peer_path, const std::string & peer,
+                            const std::string & peer_url, httplib::Response & res,
+                            const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+  if (req.method == "GET" && res.status == 200 && is_discovery_route(req.path)) {
+    rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids);
+  } else {
+    rewrite_forwarded_resource(peer_path, peer, peer_url, res, peer_ids);
+  }
+  translate_forwarded_location(res, peer, peer_url, peer_ids);
 }
 
 }  // namespace
@@ -561,10 +630,8 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
       } else {
         aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
       }
-      rewrite_forwarded_discovery(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
-                                  entity_info.peer_ids);
-      translate_forwarded_location(*tl_forward_response, entity_info.peer_name, entity_info.peer_url,
-                                   entity_info.peer_ids);
+      serve_forwarded_answer(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
+                             entity_info.peer_ids);
     }
     return tl::unexpected(ErrorVariant{http::Forwarded{}});
   }
@@ -647,9 +714,10 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
   if (tl_forward_response != nullptr) {
-    aggregation_mgr_->forward_request(*peer, raw_req, *tl_forward_response,
-                                      api_path("/" + collection + "/" + member_on_peer + "/" + member_resource_path));
-    translate_forwarded_location(*tl_forward_response, *peer, aggregation_mgr_->get_peer_url(*peer), peer_ids);
+    const std::string peer_path = api_path("/" + collection + "/" + member_on_peer + "/" + member_resource_path);
+    aggregation_mgr_->forward_request(*peer, raw_req, *tl_forward_response, peer_path);
+    serve_forwarded_answer(raw_req, peer_path, *peer, aggregation_mgr_->get_peer_url(*peer), *tl_forward_response,
+                           peer_ids);
   }
   return MemberDispatch::kForwarded;
 }

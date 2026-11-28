@@ -497,9 +497,43 @@ classification pass over the full Component set:
   while the peer answers can rename or drop the entity the request named, and
   the newest snapshot would then map the peer's id to the local entity that
   took its place. A rewritten body drops the peer's ``ETag``.
-  Responses of the resource collections (data, faults, operations and the
-  rest) are passed through as the peer sent them, except for the member IDs a
-  fan-out reads off them (see the member-qualified items below): a dropped
+
+  The answer to any other forwarded request - a resource route under any
+  method, or a discovery route that did not answer ``200`` - names the
+  entities it is about in the peer's IDs too: a trigger created on
+  ``peer__x`` comes back from the peer with
+  ``event_source: /api/v1/apps/x/triggers/t/events``, which through this
+  gateway names the local ``x``. Its fields that name an
+  entity are rewritten (``rewrite_resource_to_served_ids``), and no others, so
+  a value a resource carries - a ROS message, a parameter value - is never
+  walked. "Record" is the body and each object of its ``items``:
+
+  - entity URIs: ``observed_resource`` and ``event_source`` of a record
+    (triggers, cyclic subscriptions), ``href`` and every ``_links`` value of a
+    record (scripts), and ``bulk_data_uri`` of each
+    ``environment_data.snapshots`` entry of a fault, a path below the API root;
+  - the route entity's ID: ``x-medkit.entity_id`` of a record (data,
+    operations, configurations, faults, logs), and ``entity_id`` of a
+    configuration reset's multi-status;
+  - member IDs: ``x-medkit.member_ids`` of a record, ``x-medkit.source`` of a
+    configuration item and of each entry of a configuration list's
+    ``x-medkit.parameters``, and ``app_id`` of each ``results`` entry of a
+    configuration reset's multi-status;
+  - the route entity's or a member's ID: the entries of a configuration list's
+    ``x-medkit.source_ids`` and of a data list's
+    ``x-medkit.aggregation_sources``;
+  - in an error body (one with an ``error_code``): ``parameters.entity_id``,
+    ``app_id``, ``component_id``, ``area_id``, ``function_id``, ``member_id``
+    and ``member_ids``.
+
+  A reference to an entity not served here is removed: the field, or the
+  entry of a list. Only a JSON body is read, and under ``bulk-data`` only an
+  error: a download is the peer's file, which may itself be JSON. A body past
+  the depth or value bound below is passed on as sent: it cannot be parsed and
+  serialized safely, and a large ROS message value, an image read, is an
+  answer that reaches the value bound. A body whose rewrite would pass the
+  growth bound below is refused with ``502``. The fan-outs read the member IDs
+  off the items they merge (see the member-qualified items below): a dropped
   member, or one the peer never declared, is removed from a data or
   operation item's ``x-medkit.member_ids``, and an item none of whose members
   is served here, or whose id or ``x-medkit.source`` names such a member, is

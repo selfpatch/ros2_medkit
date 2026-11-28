@@ -856,10 +856,12 @@ class GroupingAggregationTest(unittest.TestCase):
         )
         self.assertTrue(body.get('data'), 'the peer member returned an empty payload')
         # The member's own gateway answered, which is the only place that topic
-        # exists. Served here the answer would name the aggregating entity.
+        # exists. Served here the answer would name the aggregating entity. It
+        # names the member by the id served here: the peer's own id is the
+        # local leaf's.
         self.assertEqual(
-            body.get('x-medkit', {}).get('entity_id'), COLLIDING_LEAF,
-            f'the aggregating entity answered for a member it does not run: {body}',
+            body.get('x-medkit', {}).get('entity_id'), RENAMED_LEAF,
+            f'the answer does not name the member that answered as it is served here: {body}',
         )
 
     # ---------------------------------------------------------------------- R7
