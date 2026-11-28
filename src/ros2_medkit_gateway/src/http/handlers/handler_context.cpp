@@ -790,6 +790,10 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   return MemberDispatch::kForwarded;
 }
 
+const httplib::Response * HandlerContext::forwarded_answer() const {
+  return tl_forward_response;
+}
+
 /// False when the entity is present only because its peer's declaration is
 /// being retained. An entity this gateway has never heard of is not "not
 /// available" - it is absent, and the caller already got a 404 for it.

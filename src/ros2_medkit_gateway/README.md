@@ -348,9 +348,19 @@ answers: an action returns its goals, a service returns `200` with an empty
 `items` array (a service call completes inside its `POST` and leaves no
 execution resource), and an id naming no operation is `404` unless goals
 started under it are still tracked, as they are once its action server is
-gone, or its node and with it the App runtime discovery made for it. Goals live on the
-gateway that sent them, so an id naming a peer-owned member is dispatched to
-that member's own route exactly as the `POST` was. That holds for the `POST` itself even before this gateway's cache holds the operation: the member answers, and `404`s an operation it lacks. The status, stop and
+gone, or its node and with it the App runtime discovery made for it. Goals live
+on the gateway that sent them, so an id naming a peer-owned member is
+dispatched to that member's own route exactly as the `POST` was. The `POST`
+itself reaches a peer member whose operation this gateway's cache does not hold
+yet, as the listing offers it through the fan-out: a qualified id goes to the
+member it names, unless the cache holds an operation of that name under that
+member (its own, or one of an App the named Component hosts); a bare id goes to
+the one member the peers list it under, read from them on that miss, and is
+`400` when two members list it. The member answers, and `404`s an operation it
+lacks. A grouping records the member it forwarded a goal's start to, so the
+status, stop and cancel by the bare id still reach the goal once the cache
+drops the operation, and the list by the bare id goes to that member when every
+goal the grouping started under the id went to it. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a
 Component it contributes as a leaf - are forwarded to that peer as the `POST`
 was, whatever operations this gateway's cache lists for the entity: a plugin

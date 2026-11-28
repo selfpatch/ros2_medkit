@@ -77,6 +77,12 @@ void OperationManager::shutdown() {
     }
   }
 
+  {
+    std::lock_guard<std::mutex> lock(forwarded_goals_mutex_);
+    forwarded_goals_.clear();
+    forwarded_goal_order_.clear();
+  }
+
   // Clear tracked goals.
   std::lock_guard<std::mutex> lock(goals_mutex_);
   tracked_goals_.clear();
@@ -393,6 +399,41 @@ std::vector<ActionGoalInfo> OperationManager::list_tracked_goals() const {
     goals.push_back(info);
   }
   return goals;
+}
+
+void OperationManager::record_forwarded_goal(ForwardedGoalInfo info) {
+  std::lock_guard<std::mutex> lock(forwarded_goals_mutex_);
+  auto existing = forwarded_goals_.find(info.goal_id);
+  if (existing != forwarded_goals_.end()) {
+    existing->second = std::move(info);
+    return;
+  }
+  while (forwarded_goal_order_.size() >= kMaxForwardedGoals) {
+    forwarded_goals_.erase(forwarded_goal_order_.front());
+    forwarded_goal_order_.pop_front();
+  }
+  forwarded_goal_order_.push_back(info.goal_id);
+  const std::string goal_id = info.goal_id;
+  forwarded_goals_.emplace(goal_id, std::move(info));
+}
+
+std::optional<ForwardedGoalInfo> OperationManager::get_forwarded_goal(const std::string & goal_id) const {
+  std::lock_guard<std::mutex> lock(forwarded_goals_mutex_);
+  auto it = forwarded_goals_.find(goal_id);
+  if (it != forwarded_goals_.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+std::vector<ForwardedGoalInfo> OperationManager::list_forwarded_goals() const {
+  std::lock_guard<std::mutex> lock(forwarded_goals_mutex_);
+  std::vector<ForwardedGoalInfo> records;
+  records.reserve(forwarded_goal_order_.size());
+  for (const auto & goal_id : forwarded_goal_order_) {
+    records.push_back(forwarded_goals_.at(goal_id));
+  }
+  return records;
 }
 
 std::vector<ActionGoalInfo> OperationManager::get_goals_for_action(const std::string & action_path) const {

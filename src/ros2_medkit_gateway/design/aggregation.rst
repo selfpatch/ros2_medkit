@@ -860,6 +860,28 @@ Answering that from the aggregator's own goal tracking returns an empty
 collection for goals that exist, which reads as "this operation has never been
 run".
 
+A start can also name an operation the cache does not hold yet. The listing
+reads the peers live (the fan-out), so it offers a peer member's operation from
+the moment that peer lists it, and the cache holds it only after the next
+refresh. A ``POST`` through a grouping that the cache does not resolve
+therefore goes to a member as a fallback. A qualified id goes to the member it
+names, unless the cache already holds an operation of that item name under that
+member: its own, or one of an App the named Component hosts. A bare id goes to
+the one member the peers list it under, read by one fan-out of the grouping's
+operations made only on that miss (``live_peer_operations``). Two members
+listing the bare id get the ``400`` the cache gives an ambiguous id, built by
+the same ``refuse_if_ambiguous``; none gets the local ``404``. A member half
+followed by nothing is no member half and is never forwarded. The member
+answers for itself, its ``404`` included.
+
+Each goal a grouping forwards is recorded with the member it went to
+(``OperationManager::record_forwarded_goal``, the id read from the ``202`` the
+member answered; at most ``kMaxForwardedGoals`` are kept, the oldest dropped
+first). The goal lives on the member's gateway, so the record only routes. Once
+the cache drops the operation, as it does when the action's server goes, a bare
+id names no owner here, and the record is what still names the member that a
+follow-up of the goal goes to.
+
 Every verb that takes one of those execution ids back resolves it the same way,
 for the same reason - ``GET`` for its status, ``PUT`` to apply a capability and
 ``DELETE`` to cancel:
@@ -882,7 +904,11 @@ member holds the execution. The entity is the one the route names, looked up
 by the route's type: an Area and a Function may share an id (a namespace
 Function beside a manifest Area of that name), and by id alone a Function's
 follow-up was resolved against the Area and dispatched to the Area's peer
-member. There, an id that does not resolve to exactly
+member. There, an id the cache does not resolve, as once the operation's
+server is gone, still goes to the member that holds the execution: the member a
+qualified id names, or for a bare id the member recorded when the grouping
+forwarded the start (``OperationManager::get_forwarded_goal``). Any other id
+that does not resolve to exactly
 one owned operation is left to the local path, which finds the goal by the
 execution id and answers it only through the entity it was started through,
 by type and id, or through the member a qualified id names, by its own type
@@ -901,7 +927,9 @@ here that these routes answer under its id (``tracked_executions`` reads each
 goal as ``owned_goal`` does), so it answers while the item routes do. It does
 so before refusing a member half the entity no longer has - in runtime
 discovery an App leaves the cache with its node - and for an entity the cache no
-longer holds at all. A qualified id still goes to the member it names.
+longer holds at all. A qualified id still goes to the member it names, and a
+bare id goes to the one member the grouping forwarded goals under it to when no
+goal under it is tracked here.
 
 The peer's ``Location`` header is carried back through the forward, because it
 is the only address of a resource that lives on the other side. The peer builds

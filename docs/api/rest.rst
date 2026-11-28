@@ -1051,10 +1051,16 @@ Execute Operations
    - **200:** Service call completed (sync)
    - **202:** Action goal accepted (async)
    - **400:** Invalid input
-   - **404:** Operation not found. A qualified id naming a peer-owned member is
-     forwarded to that member even when this gateway's cache does not hold the
-     operation yet, as the listing may already offer it: that member answers
-     the ``404`` itself, naming its own entity.
+   - **404:** Operation not found. Through a grouping entity the listing can
+     offer a peer member's operation before this gateway's cache holds it, so
+     such a start goes to that member, which answers the ``404`` itself,
+     naming its own entity. A qualified id goes to the member it names, unless
+     the cache already holds an operation of that name under that member (its
+     own, or one of an app the named component hosts). A bare id goes to the
+     one member the peers list it under, read from them on that miss; a bare
+     id two members list is ``400``, as it is when the cache holds both. An id
+     whose member half is followed by nothing (``{member}:``) is ``404``,
+     naming the grouping.
 
    **Service Example (synchronous):**
 
@@ -1087,7 +1093,9 @@ Execute Operations
    answered with a ``/api/v1/functions/powertrain/...`` execution URI, never a
    ``/components/`` one. The exception is a POST that a grouping entity
    dispatches to a member a peer gateway owns: it is answered with the
-   member's own route, ``/api/v1/apps/{member}/operations/.../executions/{id}``.
+   member's own route, ``/api/v1/apps/{member}/operations/.../executions/{id}``
+   for an app, ``/api/v1/components/{member}/operations/.../executions/{id}``
+   for a component.
 
 ``GET /api/v1/components/{id}/operations/{operation_id}/executions``
    List all executions for an operation. Available on every entity type that
@@ -1118,7 +1126,10 @@ Execute Operations
    ``404`` under any other, even on the entity it was started through. This
    holds while the operation's server is gone, so its status and a cancel stay
    answerable there, under a qualified id as well: the member that holds the
-   operation is recorded when the execution is started.
+   operation is recorded when the execution is started. A grouping that
+   forwards a start to a peer member records that member too, so the bare id
+   keeps reaching the execution there. The list by the bare id goes to that
+   member when every goal the grouping started under the id went to it.
 
    **Example Response (completed action):**
 
@@ -1209,9 +1220,12 @@ Execute Operations
    id the listing hands out is addressable through the same path it was listed
    under, and the ``Location`` a dispatched ``PUT`` or ``POST`` returns names
    the member's own route, which this gateway resolves to the same member. An
-   operation id that does not resolve to exactly one owned operation is answered
-   locally, keyed on the execution id alone, so a locally-owned execution is
-   unaffected and an id naming no goal still gets ``404``. A member whose
+   operation id the cache no longer resolves still reaches the member that
+   holds the execution: the member a qualified id names, or for a bare id the
+   member the grouping forwarded the start to. Any other operation id that does
+   not resolve to exactly one owned operation is answered locally, keyed on the
+   execution id alone, so a locally-owned execution is unaffected and an id
+   naming no goal still gets ``404``. A member whose
    gateway is silent answers ``504 not-responding`` before anything is
    forwarded.
 
