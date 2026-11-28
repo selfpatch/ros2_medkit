@@ -14,16 +14,34 @@
 
 #include <gtest/gtest.h>
 #include <httplib.h>
+#include <poll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_client.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_resolver.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/test_support/refused_port.hpp"
@@ -1508,4 +1526,445 @@ TEST(PeerClientTopics, a_data_route_that_says_not_responding_does_not_abort_the_
   ASSERT_EQ(result->apps.size(), 1u);
   EXPECT_FALSE(result->apps[0].available);
   EXPECT_TRUE(result->apps[0].topics.publishes.empty());
+}
+
+// =============================================================================
+// Response size limit and request deadline
+// =============================================================================
+
+namespace {
+
+/// MAX_PEER_RESPONSE_SIZE in peer_client.cpp.
+constexpr size_t kResponseLimit = 10 * 1024 * 1024;
+
+/// Set once by one thread, waited for with a deadline by another.
+class Event {
+ public:
+  void set() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      set_ = true;
+    }
+    changed_.notify_all();
+  }
+
+  bool wait_for(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_for(lock, timeout, [this]() {
+      return set_;
+    });
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool set_{false};
+};
+
+}  // namespace
+
+TEST(PeerResponseLimit, a_chunked_answer_without_a_length_is_cut_at_the_limit) {
+  // Far past the limit: a read that does not stop at it takes all of it.
+  constexpr size_t kOffered = 96 * 1024 * 1024;
+  std::atomic<size_t> written{0};
+  Event finished;
+  httplib::Server svr;
+  svr.Get("/api/v1/components/big/data", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider(
+        "application/json",
+        [&](size_t /*offset*/, httplib::DataSink & sink) {
+          const std::string chunk(64 * 1024, 'a');
+          if (written.load() >= kOffered) {
+            sink.done();
+            return true;
+          }
+          if (!sink.write(chunk.data(), chunk.size())) {
+            return false;
+          }
+          written += chunk.size();
+          return true;
+        },
+        // Runs however the response ends: cpp-httplib stops calling the
+        // provider once the socket is no longer writable.
+        [&](bool /*success*/) {
+          finished.set();
+        });
+  });
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "chunked_peer", 10000);
+
+  auto result = client.forward_and_get_json("GET", "/api/v1/components/big/data");
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().kind, PeerFailureKind::kTooLarge) << result.error().message;
+  ASSERT_TRUE(finished.wait_for(std::chrono::seconds(30))) << "the peer could still send after the call returned";
+  // The socket buffers of both ends hold some MB on top of what the gateway read.
+  EXPECT_LT(written.load(), kResponseLimit + 38u * 1024 * 1024)
+      << "the gateway took " << written.load() << " bytes of an answer it refuses past " << kResponseLimit;
+}
+
+TEST(PeerResponseLimit, an_answer_of_exactly_the_limit_is_read_and_one_byte_more_is_not) {
+  // A JSON string, so a body of any length is valid JSON.
+  const auto body_of = [](size_t size) {
+    return "\"" + std::string(size - 2, 'a') + "\"";
+  };
+  httplib::Server svr;
+  svr.Get("/api/v1/components/at/data", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_content(body_of(kResponseLimit), "application/json");
+  });
+  svr.Get("/api/v1/components/past/data", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_content(body_of(kResponseLimit + 1), "application/json");
+  });
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "limit_peer", 10000);
+
+  auto at = client.forward_and_get_json("GET", "/api/v1/components/at/data");
+  ASSERT_TRUE(at.has_value()) << at.error().message;
+  ASSERT_TRUE(at->is_string());
+  EXPECT_EQ(at->get_ref<const std::string &>().size(), kResponseLimit - 2);
+
+  auto past = client.forward_and_get_json("GET", "/api/v1/components/past/data");
+  ASSERT_FALSE(past.has_value());
+  EXPECT_EQ(past.error().kind, PeerFailureKind::kTooLarge) << past.error().message;
+}
+
+TEST(PeerRequestDeadline, a_peer_that_keeps_sending_is_stopped_at_the_deadline) {
+  httplib::Server svr;
+  svr.Get("/api/v1/components/drip/data", [](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("application/json", [](size_t /*offset*/, httplib::DataSink & sink) {
+      // One byte well inside every read budget: each read succeeds, the answer never ends.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      return sink.write(" ", 1);
+    });
+  });
+  ScopedServer running(svr);
+  // Connect, metadata read, forward read, write, request deadline. The deadline
+  // of a metadata request is then its budgets added up, 200 + 200 + 300 ms.
+  PeerClient client(running.url(), "dripping_peer", PeerTimeouts{200, 300, 300, 200, 100});
+
+  const auto started = std::chrono::steady_clock::now();
+  auto result = client.forward_and_get_json("GET", "/api/v1/components/drip/data");
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().kind, PeerFailureKind::kTimeout) << result.error().message;
+  EXPECT_NE(result.error().message.find("aggregation.request_deadline_ms (700ms"), std::string::npos)
+      << result.error().message;
+  EXPECT_GE(elapsed, std::chrono::milliseconds(700)) << "the call ended before its deadline";
+  EXPECT_LT(elapsed, std::chrono::seconds(10)) << "the call ran on long past its deadline";
+}
+
+// =============================================================================
+// PeerCallRegistry
+// =============================================================================
+
+namespace {
+
+/// A connected pair of sockets, closed with the scope. One end stands for the
+/// socket of a request.
+class SocketPair {
+ public:
+  SocketPair() {
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds_.data()) != 0) {
+      throw std::system_error(errno, std::generic_category(), "socketpair");
+    }
+  }
+
+  ~SocketPair() {
+    ::close(fds_[0]);
+    ::close(fds_[1]);
+  }
+
+  SocketPair(const SocketPair &) = delete;
+  SocketPair & operator=(const SocketPair &) = delete;
+  SocketPair(SocketPair &&) = delete;
+  SocketPair & operator=(SocketPair &&) = delete;
+
+  int request_end() const {
+    return fds_[0];
+  }
+
+ private:
+  std::array<int, 2> fds_{-1, -1};
+};
+
+/// True once `sock` has been shut down, waiting for it at most `timeout`. No
+/// one writes to the pair, so a readable end is one that reads end of file.
+bool shut_within(int sock, std::chrono::milliseconds timeout) {
+  pollfd watched{};
+  watched.fd = sock;
+  watched.events = static_cast<decltype(watched.events)>(POLLIN | POLLRDHUP);
+  if (::poll(&watched, 1, static_cast<int>(timeout.count())) <= 0) {
+    return false;
+  }
+  char byte = 0;
+  return ::recv(sock, &byte, 1, MSG_DONTWAIT) == 0;
+}
+
+}  // namespace
+
+TEST(PeerCallRegistry, a_request_still_running_at_its_deadline_has_its_socket_shut) {
+  PeerCallRegistry registry;
+  httplib::Client cli("http://127.0.0.1:1");
+  SocketPair socket;
+  registry.add(&cli);
+  registry.arm(&cli, std::chrono::milliseconds(50));
+  registry.attach_socket(&cli, socket.request_end());
+
+  EXPECT_TRUE(shut_within(socket.request_end(), std::chrono::seconds(10)));
+  EXPECT_TRUE(registry.expired(&cli));
+  EXPECT_TRUE(registry.disarm(&cli)) << "a request stopped at its deadline is not reported as such";
+  registry.remove(&cli);
+}
+
+TEST(PeerCallRegistry, a_request_that_returns_before_its_deadline_is_not_stopped) {
+  PeerCallRegistry registry;
+  httplib::Client cli("http://127.0.0.1:1");
+  SocketPair socket;
+  registry.add(&cli);
+  registry.arm(&cli, std::chrono::hours(1));
+  registry.attach_socket(&cli, socket.request_end());
+
+  EXPECT_FALSE(registry.expired(&cli));
+  EXPECT_FALSE(registry.disarm(&cli));
+  EXPECT_FALSE(shut_within(socket.request_end(), std::chrono::milliseconds(0)))
+      << "disarming shut the socket of a request that ended in time";
+  registry.remove(&cli);
+}
+
+TEST(PeerCallRegistry, a_socket_attached_after_the_deadline_is_shut_at_once) {
+  PeerCallRegistry registry;
+  httplib::Client cli("http://127.0.0.1:1");
+  SocketPair socket;
+  registry.add(&cli);
+  registry.arm(&cli, std::chrono::milliseconds(1));
+  // The reaper marks the request when the deadline passes.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!registry.expired(&cli) && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(registry.expired(&cli)) << "premise: the deadline passed before the socket existed";
+
+  registry.attach_socket(&cli, socket.request_end());
+  EXPECT_TRUE(shut_within(socket.request_end(), std::chrono::milliseconds(0)));
+  EXPECT_TRUE(registry.disarm(&cli));
+  registry.remove(&cli);
+}
+
+TEST(PeerCallRegistry, stop_all_shuts_the_socket_of_every_request_in_flight) {
+  PeerCallRegistry registry;
+  httplib::Client first("http://127.0.0.1:1");
+  httplib::Client second("http://127.0.0.1:1");
+  SocketPair first_socket;
+  SocketPair second_socket;
+  for (auto [cli, sock] : {std::pair<httplib::Client *, int>{&first, first_socket.request_end()},
+                           std::pair<httplib::Client *, int>{&second, second_socket.request_end()}}) {
+    registry.add(cli);
+    registry.arm(cli, std::chrono::hours(1));
+    registry.attach_socket(cli, sock);
+  }
+
+  registry.stop_all();
+  EXPECT_TRUE(shut_within(first_socket.request_end(), std::chrono::milliseconds(0)));
+  EXPECT_TRUE(shut_within(second_socket.request_end(), std::chrono::milliseconds(0)));
+  // Stopped for shutdown, which a caller answers differently from a deadline.
+  EXPECT_FALSE(registry.disarm(&first));
+  EXPECT_FALSE(registry.disarm(&second));
+  registry.remove(&first);
+  registry.remove(&second);
+}
+
+// =============================================================================
+// Shutdown
+// =============================================================================
+
+TEST(PeerClientShutdown, a_forward_in_flight_is_canceled_and_a_later_one_never_reaches_the_peer) {
+  Event entered;
+  Event released;
+  std::atomic<int> later_calls{0};
+  httplib::Server svr;
+  svr.Get("/api/v1/apps/held/data", [&](const httplib::Request &, httplib::Response & res) {
+    // A peer that has the request and does not answer it.
+    entered.set();
+    released.wait_for(std::chrono::seconds(60));
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/apps/later/data", [&](const httplib::Request &, httplib::Response & res) {
+    ++later_calls;
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  ScopedServer running(svr);
+  // Read budgets far longer than the test may take.
+  PeerClient client(running.url(), "held_peer", PeerTimeouts{1000, 30000, 30000, 1000, 60000});
+
+  httplib::Response held;
+  std::thread call([&]() {
+    httplib::Request req;
+    req.method = "GET";
+    req.path = "/api/v1/apps/held/data";
+    client.forward_request(req, held);
+  });
+  const bool reached = entered.wait_for(std::chrono::seconds(10));
+  const auto started = std::chrono::steady_clock::now();
+  client.shutdown();
+  call.join();
+  const auto waited = std::chrono::steady_clock::now() - started;
+  // The held handler returns before the server is stopped.
+  released.set();
+
+  ASSERT_TRUE(reached) << "premise: the peer never received the request";
+  EXPECT_LT(waited, std::chrono::seconds(10)) << "shutdown waited for the peer's answer";
+  EXPECT_EQ(held.status, 503) << held.body;
+  auto body = nlohmann::json::parse(held.body, nullptr, false);
+  ASSERT_TRUE(body.is_object()) << held.body;
+  EXPECT_EQ(body.value("vendor_code", ""), "x-medkit-peer-unavailable");
+
+  httplib::Request later;
+  later.method = "GET";
+  later.path = "/api/v1/apps/later/data";
+  httplib::Response refused;
+  client.forward_request(later, refused);
+  EXPECT_EQ(refused.status, 503);
+  EXPECT_EQ(later_calls.load(), 0) << "a forward after shutdown reached the peer";
+}
+
+// =============================================================================
+// judge_peer_json: the value bound
+// =============================================================================
+
+TEST(PeerJsonValues, values_are_counted_at_every_level_up_to_the_bound) {
+  EXPECT_EQ(judge_peer_json("[1,2,3]", kMaxPeerJsonDepth, 3), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json("[1,2,3,4]", kMaxPeerJsonDepth, 3), PeerJsonShape::kTooManyValues);
+  // The member a, the element 1, the member b.
+  EXPECT_EQ(judge_peer_json(R"({"a":[1],"b":2})", kMaxPeerJsonDepth, 3), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(R"({"a":[1,2],"b":2})", kMaxPeerJsonDepth, 3), PeerJsonShape::kTooManyValues);
+  // An empty container holds no value; a comma inside a string separates none.
+  EXPECT_EQ(judge_peer_json("[[],{},[]]", kMaxPeerJsonDepth, 3), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(R"(["a,b,c,d"])", kMaxPeerJsonDepth, 1), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(R"(["a\",b"])", kMaxPeerJsonDepth, 1), PeerJsonShape::kAcceptable);
+}
+
+TEST(PeerJsonValues, the_default_bound_admits_a_million_values_and_no_more) {
+  const auto list_of = [](size_t values) {
+    std::string text = "[0";
+    for (size_t i = 1; i < values; ++i) {
+      text += ",0";
+    }
+    return text + "]";
+  };
+  EXPECT_EQ(judge_peer_json(list_of(kMaxPeerJsonValues)), PeerJsonShape::kAcceptable);
+  EXPECT_EQ(judge_peer_json(list_of(kMaxPeerJsonValues + 1)), PeerJsonShape::kTooManyValues);
+  EXPECT_EQ(describe_peer_json_shape(PeerJsonShape::kTooManyValues), "holds more than 1000000 values");
+}
+
+// =============================================================================
+// What one refresh keeps of a peer (FetchBudget)
+// =============================================================================
+
+TEST(PeerFetchBudget, a_refresh_past_the_record_bound_fails_the_fetch) {
+  // 1000 Apps of 250 tags each are 251,000 records, past 250,000. Every
+  // answer stays inside the size and value bounds.
+  httplib::Server svr;
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    nlohmann::json items = nlohmann::json::array();
+    const nlohmann::json tags(std::vector<std::string>(250, "t"));
+    for (int i = 0; i < 1000; ++i) {
+      items.push_back({{"id", "app_" + std::to_string(i)}, {"name", "app"}, {"tags", tags}});
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+  install_empty_roots(svr);
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "tagged_peer", 10000);
+
+  auto result = client.fetch_entities();
+  ASSERT_FALSE(result.has_value());
+  EXPECT_NE(result.error().find("more than 250000 records"), std::string::npos) << result.error();
+}
+
+TEST(PeerFetchBudget, a_refresh_past_the_text_bound_fails_the_fetch) {
+  // 9 MiB of description on an Area and 8 MiB on an App, each answer inside
+  // the 10 MB limit, 17 MiB in one refresh.
+  httplib::Server svr;
+  svr.Get("/api/v1/areas", [](const httplib::Request &, httplib::Response & res) {
+    const nlohmann::json area{{"id", "area_a"}, {"name", "a"}, {"description", std::string(9 * 1024 * 1024, 'd')}};
+    res.set_content(nlohmann::json({{"items", {area}}}).dump(), "application/json");
+  });
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    const nlohmann::json app{{"id", "app_a"}, {"name", "a"}, {"description", std::string(8 * 1024 * 1024, 'd')}};
+    res.set_content(nlohmann::json({{"items", {app}}}).dump(), "application/json");
+  });
+  install_empty_roots(svr);
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "wordy_peer", 10000);
+
+  auto result = client.fetch_entities();
+  ASSERT_FALSE(result.has_value());
+  EXPECT_NE(result.error().find("more than 16 MiB of text"), std::string::npos) << result.error();
+}
+
+TEST(PeerFetchBudget, a_detail_that_replaces_its_list_entry_is_charged_once) {
+  // 200,001 records in the list and the same in the detail: charged twice they
+  // pass the 250,000 bound.
+  const nlohmann::json component{
+      {"id", "ecu"}, {"name", "ecu"}, {"tags", nlohmann::json(std::vector<std::string>(200000, "t"))}};
+  httplib::Server svr;
+  svr.Get("/api/v1/components", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", {component}}}).dump(), "application/json");
+  });
+  svr.Get("/api/v1/components/ecu", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_content(component.dump(), "application/json");
+  });
+  svr.Get("/api/v1/components/ecu/subcomponents", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  install_empty_roots(svr);
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "detailed_peer", 10000);
+
+  auto result = client.fetch_entities();
+  ASSERT_TRUE(result.has_value()) << result.error();
+  ASSERT_EQ(result->components.size(), 1u);
+  EXPECT_EQ(result->components[0].tags.size(), 200000u);
+}
+
+// =============================================================================
+// PeerResolver
+// =============================================================================
+
+TEST(PeerResolver, peer_host_port_reads_a_peer_url_as_the_http_client_does) {
+  const auto expect_host_port = [](const std::string & url, const std::string & host, int port) {
+    const auto read = peer_host_port(url);
+    ASSERT_TRUE(read.has_value()) << url;
+    EXPECT_EQ(read->host, host) << url;
+    EXPECT_EQ(read->port, port) << url;
+  };
+  expect_host_port("http://peer.local:8081", "peer.local", 8081);
+  expect_host_port("http://peer.local", "peer.local", 80);
+  expect_host_port("https://peer.local", "peer.local", 443);
+  expect_host_port("http://[::1]:9000", "::1", 9000);
+  expect_host_port("peer.local:7000", "peer.local", 7000);
+  EXPECT_FALSE(peer_host_port("http://[::1").has_value());
+  EXPECT_FALSE(peer_host_port("http://:8080").has_value());
+}
+
+TEST(PeerResolver, an_ip_address_is_not_looked_up_and_localhost_resolves_to_loopback) {
+  PeerResolver by_address("http://127.0.0.1:8080");
+  const auto address = by_address.resolve(std::chrono::seconds(1));
+  EXPECT_TRUE(address.outcome == PeerResolver::Outcome::kResolved);
+  EXPECT_TRUE(address.addresses.empty()) << "an IP address was looked up";
+
+  PeerResolver by_name("http://localhost:8080");
+  EXPECT_EQ(by_name.host(), "localhost");
+  const auto name = by_name.resolve(std::chrono::seconds(5));
+  ASSERT_TRUE(name.outcome == PeerResolver::Outcome::kResolved);
+  ASSERT_FALSE(name.addresses.empty());
+  for (const auto & resolved : name.addresses) {
+    EXPECT_TRUE(resolved.rfind("127.", 0) == 0 || resolved == "::1") << resolved;
+  }
+}
+
+TEST(PeerResolver, after_cancel_a_lookup_is_not_waited_for) {
+  PeerResolver resolver("http://localhost:8080");
+  resolver.cancel();
+  EXPECT_TRUE(resolver.resolve(std::chrono::seconds(10)).outcome == PeerResolver::Outcome::kCanceled);
 }
