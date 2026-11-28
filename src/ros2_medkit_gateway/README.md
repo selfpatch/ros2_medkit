@@ -1873,18 +1873,10 @@ Topic names in URLs use standard percent-encoding (`%2F`) for the forward slash 
 > **Note:** Component IDs do not require encoding (they are simple names like `temp_sensor`).
 > The leading slash is stripped before encoding.
 
-## Manual API Testing with Postman
+## Manual API Testing
 
-We provide a Postman collection for easy API testing:
-
-1. **Import collection:** `postman/collections/ros2-medkit-gateway.postman_collection.json`
-2. **Import environment:** `postman/environments/local.postman_environment.json`
-3. **Activate environment:** Select "ROS 2 Medkit Gateway - Local" in Postman
-4. **Start gateway:** `ros2 launch ros2_medkit_gateway gateway.launch.py`
-5. **Start demo nodes:** `ros2 launch ros2_medkit_integration_tests demo_nodes.launch.py`
-6. **Test:** Send requests from Postman!
-
-See [postman/README.md](postman/README.md) for detailed instructions.
+The gateway serves its OpenAPI description at `http://localhost:8080/api/v1/docs`. Open it in a
+browser, or import that URL into any OpenAPI-aware REST client to get every endpoint as a request.
 
 ## Multi-Instance Aggregation
 
