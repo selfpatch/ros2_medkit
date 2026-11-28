@@ -773,6 +773,40 @@ TEST_F(LockManagerTest, test_all_valid_scopes) {
   EXPECT_EQ(result->scopes.size(), all_scopes.size());
 }
 
+// An App and a Component share the id "x", neither the parent of the other:
+// each has its own lock, and a lock on one does not guard the other.
+TEST(LockManagerSharedIdTest, AppAndComponentWithOneIdLockSeparately) {
+  ThreadSafeEntityCache cache;
+  App app;
+  app.id = "x";
+  app.name = "x";
+  Component comp;
+  comp.id = "x";
+  comp.name = "x";
+  cache.update_all({}, {comp}, {app}, {});
+  LockConfig cfg;
+  cfg.enabled = true;
+  cfg.default_max_expiration = 3600;
+  cfg.cleanup_interval = 30;
+  LockManager mgr(cache, cfg);
+
+  auto comp_lock = mgr.acquire(SovdEntityType::COMPONENT, "x", "client_a", {}, 300);
+  ASSERT_TRUE(comp_lock.has_value()) << comp_lock.error().message;
+  EXPECT_TRUE(mgr.check_access(SovdEntityType::APP, "x", "client_c", "configurations").allowed)
+      << "the Component's lock guards the App that shares its id";
+  EXPECT_FALSE(mgr.check_access(SovdEntityType::COMPONENT, "x", "client_c", "configurations").allowed);
+
+  auto app_lock = mgr.acquire(SovdEntityType::APP, "x", "client_b", {}, 300);
+  ASSERT_TRUE(app_lock.has_value()) << app_lock.error().message;
+
+  auto app_by_a = mgr.check_access(SovdEntityType::APP, "x", "client_a", "configurations");
+  EXPECT_FALSE(app_by_a.allowed);
+  EXPECT_EQ(app_by_a.denied_by_lock_id, app_lock->lock_id);
+  auto comp_by_b = mgr.check_access(SovdEntityType::COMPONENT, "x", "client_b", "configurations");
+  EXPECT_FALSE(comp_by_b.allowed);
+  EXPECT_EQ(comp_by_b.denied_by_lock_id, comp_lock->lock_id);
+}
+
 // =========================================================================
 // Id-only plugin lock calls across cache refreshes
 // =========================================================================

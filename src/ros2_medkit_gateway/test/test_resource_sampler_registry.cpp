@@ -18,7 +18,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/resource_sampler.hpp"
@@ -51,6 +53,27 @@ TEST(ResourceSamplerRegistryTest, RegisterAndLookupVendorExtensionSampler) {
       });
 
   EXPECT_TRUE(registry.has_sampler("x-medkit-metrics"));
+}
+
+// An App and a Component share the id "x": the registered sampler receives the
+// type of the entity it is called for.
+TEST(ResourceSamplerRegistryTest, SamplerReceivesTheEntityTypeItIsCalledFor) {
+  ResourceSamplerRegistry registry;
+  std::vector<std::pair<SovdEntityType, std::string>> calls;
+  registry.register_sampler("x-medkit-metrics",
+                            [&calls](SovdEntityType type, const std::string & id,
+                                     const std::string &) -> tl::expected<nlohmann::json, std::string> {
+                              calls.emplace_back(type, id);
+                              return nlohmann::json::object();
+                            });
+  auto sampler = registry.get_sampler("x-medkit-metrics");
+  ASSERT_TRUE(sampler.has_value());
+
+  ASSERT_TRUE((*sampler)(SovdEntityType::APP, "x", "").has_value());
+  ASSERT_TRUE((*sampler)(SovdEntityType::COMPONENT, "x", "").has_value());
+  const std::vector<std::pair<SovdEntityType, std::string>> expected{{SovdEntityType::APP, "x"},
+                                                                     {SovdEntityType::COMPONENT, "x"}};
+  EXPECT_EQ(calls, expected);
 }
 
 TEST(ResourceSamplerRegistryTest, HasSamplerReturnsFalseForUnregistered) {
