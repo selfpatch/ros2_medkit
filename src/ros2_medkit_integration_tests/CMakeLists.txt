@@ -299,7 +299,8 @@ if(BUILD_TESTING)
     test_forward_auth_across_gateways
     test_peer_reduced_health
     test_nested_peer_route_ids
-    test_renamed_peer_entity_forwarding)
+    test_renamed_peer_entity_forwarding
+    test_execution_follow_up_after_server_gone)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # One gateway, plus a node of the same name in a second domain of the test's own.
