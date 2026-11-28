@@ -754,6 +754,9 @@ It consists of five main components:
    - ``notify()`` is non-blocking - pushes to an internal queue processed by a dedicated worker thread
    - A change names its entity by type (``SovdEntityType``) and id; filters support collection, entity type, entity_id,
      and resource_path matching
+   - ``notify_shared_id()`` sends one change of the entities several types hold under one id (a fault under a bare
+     id): a filter without a type gets it once, as a change of ``UNKNOWN`` that lists the types in
+     ``entity_types``, and a filter of one of those types gets it once, as a change of its type
    - ``unsubscribe(id)`` from another thread returns once that callback is not running, and the callback is never
      called again, so an observer can be destroyed right after it unsubscribes. From inside a notifier callback it
      returns at once, the current invocation continues, and the callback is not called again after it returns.

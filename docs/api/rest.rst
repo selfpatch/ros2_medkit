@@ -2743,9 +2743,9 @@ the FQN of a runtime node included, is a bare id (its last path segment), and
 the fault is a change of each entity that holds that id: a component and an
 app both named ``x`` both see a fault reported under ``x`` or under
 ``/ns/x``, and an entity that does not hold the id sees none of it. Each
-trigger fires once for the fault: when the app ``x`` is one of the apps under
-the component ``x``, the component's trigger gets it through the hierarchy
-only. A fault under a bare id no entity holds, such as the id of an entity
+trigger fires once for the fault, also when it matches it both directly and
+through the hierarchy, as the component ``x`` does when the app ``x`` is one of
+its apps. A fault under a bare id no entity holds, such as the id of an entity
 discovery has not listed yet, names no entity type and is matched by its id
 alone: a trigger on that id restored before discovery fires, whatever the type
 of its entity.

@@ -47,6 +47,11 @@ namespace ros2_medkit_gateway {
 ///       shares its id. Source-incompatible for a plugin that calls notify():
 ///       pass the type of the entity the change is of (UNKNOWN for a change
 ///       that names no entity type, which triggers match by id alone).
+///       ResourceChange gains entity_types, and ResourceChangeNotifier gains
+///       notify_shared_id(): one change of the entities several types hold
+///       under one id, such as a fault under a bare id. A filter without a type
+///       gets it once, as a change of UNKNOWN that lists the types; a filter of
+///       one of them gets it once, as a change of its type.
 ///       PluginContext::register_sampler takes a sampler of (SovdEntityType,
 ///       entity_id, resource_path): the entity the subscription was created
 ///       on, by type and id (source-incompatible for a sampler). PluginContext

@@ -50,24 +50,6 @@ std::vector<std::string> apps_under(const ThreadSafeEntityCache & cache, const s
   return {};
 }
 
-/// The trigger collection name of `type`, as apps_under() takes it. Empty for SERVER and UNKNOWN.
-std::string trigger_collection_of(SovdEntityType type) {
-  switch (type) {
-    case SovdEntityType::APP:
-      return "apps";
-    case SovdEntityType::COMPONENT:
-      return "components";
-    case SovdEntityType::AREA:
-      return "areas";
-    case SovdEntityType::FUNCTION:
-      return "functions";
-    case SovdEntityType::SERVER:
-    case SovdEntityType::UNKNOWN:
-    default:
-      return "";
-  }
-}
-
 /// The data of the entity of `entity_type` ("apps", "components", "areas",
 /// "functions") and `entity_id`. Ids are unique per type only, so the lookup is
 /// by both: by id alone, a trigger on a Function read the topics of the Area
@@ -121,20 +103,6 @@ std::string resolve_trigger_entity(const ThreadSafeEntityCache & cache, const st
     entity_id = cache.resolve_node_to_app(node_fqn.substr(1));
   }
   return entity_id;
-}
-
-std::vector<SovdEntityType> trigger_fault_entity_types(const ThreadSafeEntityCache & cache,
-                                                       const std::string & entity_id) {
-  auto types = cache.entity_types_of(entity_id);
-  if (std::find(types.begin(), types.end(), SovdEntityType::APP) == types.end()) {
-    return types;
-  }
-  const auto app_is_under = [&](SovdEntityType type) {
-    const auto apps = apps_under(cache, entity_id, trigger_collection_of(type));
-    return std::find(apps.begin(), apps.end(), entity_id) != apps.end();
-  };
-  types.erase(std::remove_if(types.begin(), types.end(), app_is_under), types.end());
-  return types;
 }
 
 std::string resolve_trigger_topic(const ThreadSafeEntityCache & cache, const std::string & entity_id,
@@ -219,7 +187,7 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
           return resolve_trigger_entity(*cache, node_fqn);
         },
         [cache](const std::string & entity_id) {
-          return trigger_fault_entity_types(*cache, entity_id);
+          return cache->entity_types_of(entity_id);
         });
   }
   return host;

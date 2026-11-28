@@ -332,19 +332,24 @@ void TriggerManager::sweep_orphaned_triggers() {
 bool TriggerManager::matches_entity(const TriggerState & state, const ResourceChange & change) const {
   // An id names an entity within its type only: an Area and a Function may
   // share one, and by id alone a change of the Area fired the Function's
-  // triggers. A change that names no type (an update's status, by its update
-  // id) is matched by its id.
-  const bool untyped = change.entity_type == SovdEntityType::UNKNOWN;
+  // triggers. A change of several entities that share the id lists their
+  // types, and is one change: a trigger it matches directly and through the
+  // hierarchy fires once. A change that names no type (an update's status, by
+  // its update id) is matched by its id.
+  const bool untyped = change.entity_type == SovdEntityType::UNKNOWN && change.entity_types.empty();
+  const auto is_of = [&change](SovdEntityType type) {
+    return change.entity_type == type ||
+           std::find(change.entity_types.begin(), change.entity_types.end(), type) != change.entity_types.end();
+  };
 
   // Direct match
-  if ((untyped || change.entity_type == trigger_entity_type(state.info.entity_type)) &&
-      state.info.entity_id == change.entity_id) {
+  if ((untyped || is_of(trigger_entity_type(state.info.entity_type))) && state.info.entity_id == change.entity_id) {
     return true;
   }
 
   // Hierarchy match: check if the changed entity is a descendant. The
   // descendants are the Apps under the trigger's entity.
-  if (!untyped && change.entity_type != SovdEntityType::APP) {
+  if (!untyped && !is_of(SovdEntityType::APP)) {
     return false;
   }
   std::lock_guard<std::mutex> lock(hierarchy_mutex_);

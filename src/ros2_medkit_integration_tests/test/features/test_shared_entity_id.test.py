@@ -23,6 +23,8 @@ plugin introspects an App ``plc_unit`` that sits on it.
 
 - A fault reported under an id fires the triggers of the entities that hold
   the id, each once, and no trigger of an entity that does not hold it.
+- A plugin's notifier filter without a type gets a fault under the shared id
+  once, and a filter of a type that holds the id gets it once.
 - Bulk data and log configuration are stored by id, so the App and the
   Component share them: a lock on either guards them, and meets the
   Component's lock requirement for them.
@@ -56,6 +58,9 @@ UNIT = 'plc_unit'
 # Registered by the test data provider plugin: fires on every evaluation, also
 # of an unchanged value, so a trigger gets one event per change it matches.
 EVERY_CHANGE = 'x-test-every-change'
+# Served by the test data provider plugin: the "faults" changes its notifier
+# filters got, one filter without a type and one per App, Component, Function.
+FAULT_CHANGES = '/x-test/fault-changes'
 
 MANIFEST = """
 manifest_version: "1.0"
@@ -125,6 +130,7 @@ def generate_test_description():
             'plugins.test_data_provider.path': _plugin_path('libtest_data_provider_plugin.so'),
             'plugins.test_data_provider.app_id': UNIT,
             'plugins.test_data_provider.app_component_id': UNIT,
+            'plugins.test_data_provider.record_fault_changes': True,
         },
     )
 
@@ -358,6 +364,41 @@ class TestSharedEntityId(GatewayTestCase):
             len(comp_events), len(app_events),
             f'the Component trigger got {len(comp_events)} frames for the {len(app_events)} '
             f'fault events the App trigger got: {comp_events}')
+
+    def test_fault_under_shared_id_reaches_each_plugin_filter_once(self):
+        """A plugin filter gets a fault under the shared id once: untyped, or of a holder type."""
+        self.poll_endpoint_until(FAULT_CHANGES, lambda d: d.get('subscribed'), timeout=30.0)
+
+        self._report_fault(SHARED, 'PLUGIN_SHARED_FAULT')
+        # The changes reach the filters in report order: a later fault under the
+        # Component-only id ends what the shared-id fault could have sent.
+        self._report_fault(PLC, 'PLUGIN_MARKER')
+        changes = self.poll_endpoint_until(
+            FAULT_CHANGES,
+            lambda d: d['changes'] if any(
+                c['code'] == 'PLUGIN_MARKER' for c in d['changes']['untyped']) else None,
+            timeout=30.0)
+        got = {name: [c for c in items if c['code'] == 'PLUGIN_SHARED_FAULT']
+               for name, items in changes.items()}
+
+        self.assertGreaterEqual(len(got['app']), 1, f'the App filter got no change: {changes}')
+        self.assertEqual(
+            len(got['untyped']), len(got['app']),
+            f'the filter without a type got {len(got["untyped"])} changes for the '
+            f'{len(got["app"])} fault events the App filter got: {got["untyped"]}')
+        self.assertEqual(
+            len(got['component']), len(got['app']),
+            f'the Component filter got {len(got["component"])} changes for the '
+            f'{len(got["app"])} fault events the App filter got: {got["component"]}')
+        self.assertEqual(got['function'], [], 'the Function filter got a fault no Function holds')
+        self.assertEqual({c['entity_type'] for c in got['app']}, {'App'}, got['app'])
+        self.assertEqual(
+            {c['entity_type'] for c in got['component']}, {'Component'}, got['component'])
+        # Without a type a filter gets the change of both entities: it names no
+        # type and lists the two.
+        self.assertEqual(
+            {(c['entity_type'], tuple(c['entity_types'])) for c in got['untyped']},
+            {('Unknown', ('Component', 'App'))}, got['untyped'])
 
     # -- id-keyed stores --------------------------------------------------
 

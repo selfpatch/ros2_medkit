@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/plugins/gateway_plugin.hpp"
@@ -24,6 +28,7 @@
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
 #include "ros2_medkit_gateway/core/providers/fault_provider.hpp"
 #include "ros2_medkit_gateway/core/providers/introspection_provider.hpp"
+#include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 
 using namespace ros2_medkit_gateway;
 
@@ -49,6 +54,10 @@ using namespace ros2_medkit_gateway;
  * sit on a manifest Component of its own id. It registers the trigger condition
  * x-test-every-change, which fires on every evaluation, also of an unchanged
  * value: a trigger with it gets one event per change it matches.
+ *
+ * With `record_fault_changes: true` it subscribes to the "faults" changes of
+ * the notifier with a filter without a type and one per App, Component and
+ * Function, and serves what each got on GET x-test/fault-changes.
  */
 class TestDataProviderPlugin : public GatewayPlugin,
                                public IntrospectionProvider,
@@ -66,6 +75,25 @@ class TestDataProviderPlugin : public GatewayPlugin,
     cross_type_duplicate_ = config.value("cross_type_duplicate", false);
     app_id_ = config.value("app_id", std::string(kAppId));
     app_component_id_ = config.value("app_component_id", std::string("test_plc"));
+    record_fault_changes_ = config.value("record_fault_changes", false);
+  }
+
+  std::vector<PluginRoute> get_routes() override {
+    if (!record_fault_changes_) {
+      return {};
+    }
+    return {{"GET", "x-test/fault-changes", [this](const PluginRequest &, PluginResponse & res) {
+               std::lock_guard<std::mutex> lock(changes_mutex_);
+               res.send_json({{"subscribed", subscribed_.load()}, {"changes", fault_changes_}});
+             }}};
+  }
+
+  void shutdown() override {
+    std::lock_guard<std::mutex> lock(subscribe_mutex_);
+    for (auto id : fault_subscriptions_) {
+      notifier_->unsubscribe(id);
+    }
+    fault_subscriptions_.clear();
   }
 
   void set_context(PluginContext & context) override {
@@ -81,6 +109,10 @@ class TestDataProviderPlugin : public GatewayPlugin,
     auto * conditions = ctx_ != nullptr ? ctx_->get_condition_registry() : nullptr;
     if (conditions != nullptr && !conditions->get(kEveryChangeCondition)) {
       conditions->register_condition(kEveryChangeCondition, std::make_shared<EveryChangeEvaluator>());
+    }
+    // The notifier is created after set_context() too.
+    if (record_fault_changes_) {
+      subscribe_to_fault_changes();
     }
 
     Area area;
@@ -201,6 +233,61 @@ class TestDataProviderPlugin : public GatewayPlugin,
   }
 
  private:
+  /// Subscribes the fault filters once the notifier exists.
+  void subscribe_to_fault_changes() {
+    std::lock_guard<std::mutex> lock(subscribe_mutex_);
+    auto * notifier = ctx_ != nullptr ? ctx_->get_resource_change_notifier() : nullptr;
+    if (notifier == nullptr || !fault_subscriptions_.empty()) {
+      return;
+    }
+    const std::vector<std::pair<std::string, SovdEntityType>> filters{{"untyped", SovdEntityType::UNKNOWN},
+                                                                      {"app", SovdEntityType::APP},
+                                                                      {"component", SovdEntityType::COMPONENT},
+                                                                      {"function", SovdEntityType::FUNCTION}};
+    {
+      std::lock_guard<std::mutex> changes_lock(changes_mutex_);
+      for (const auto & filter : filters) {
+        fault_changes_[filter.first] = nlohmann::json::array();
+      }
+    }
+    for (const auto & [name, type] : filters) {
+      NotifierFilter filter;
+      filter.collection = "faults";
+      filter.entity_type = type;
+      fault_subscriptions_.push_back(notifier->subscribe(filter, [this, label = name](const ResourceChange & change) {
+        nlohmann::json types = nlohmann::json::array();
+        for (auto holder : change.entity_types) {
+          types.push_back(type_name(holder));
+        }
+        std::lock_guard<std::mutex> changes_lock(changes_mutex_);
+        fault_changes_[label].push_back({{"entity_id", change.entity_id},
+                                         {"entity_type", type_name(change.entity_type)},
+                                         {"entity_types", std::move(types)},
+                                         {"code", change.value.value("fault_code", "")}});
+      }));
+    }
+    notifier_ = notifier;
+    subscribed_ = true;
+  }
+
+  static std::string type_name(SovdEntityType type) {
+    switch (type) {
+      case SovdEntityType::AREA:
+        return "Area";
+      case SovdEntityType::COMPONENT:
+        return "Component";
+      case SovdEntityType::APP:
+        return "App";
+      case SovdEntityType::FUNCTION:
+        return "Function";
+      case SovdEntityType::SERVER:
+        return "Server";
+      case SovdEntityType::UNKNOWN:
+        break;
+    }
+    return "Unknown";
+  }
+
   /// Fires on every evaluation.
   class EveryChangeEvaluator : public ConditionEvaluator {
    public:
@@ -228,6 +315,15 @@ class TestDataProviderPlugin : public GatewayPlugin,
   bool cross_type_duplicate_{false};
   std::string app_id_{kAppId};
   std::string app_component_id_{"test_plc"};
+  bool record_fault_changes_{false};
+  /// Guards notifier_ and fault_subscriptions_.
+  std::mutex subscribe_mutex_;
+  ResourceChangeNotifier * notifier_{nullptr};
+  std::vector<NotifierSubscriptionId> fault_subscriptions_;
+  std::atomic<bool> subscribed_{false};
+  /// What each fault filter got, by filter name.
+  std::mutex changes_mutex_;
+  nlohmann::json fault_changes_ = nlohmann::json::object();
 };
 
 // --- Plugin exports ---
