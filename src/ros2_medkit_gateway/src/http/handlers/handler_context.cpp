@@ -480,10 +480,9 @@ bool is_bulk_data_route(const std::string & path) {
 /// `peer_path` there, with the fields that name an entity naming it by the id
 /// this gateway serves it under (rewrite_resource_to_served_ids lists them).
 /// By the peer's id, an entity this gateway renamed on collision is the local
-/// namesake here: a trigger's `event_source` followed through this gateway
-/// reached the local entity. Only a JSON body is read, and under `bulk-data`
-/// only an error: a download is the peer's file, which may itself be JSON. A
-/// body past kMaxPeerJsonDepth or kMaxPeerJsonValues is passed on as sent: it
+/// namesake here. Only a JSON body is read (is_json_media_type), and under
+/// `bulk-data` only an error: a download is the peer's file, which may itself
+/// be JSON. A body past kMaxPeerJsonDepth or kMaxPeerJsonValues is passed on as sent: it
 /// cannot be parsed and serialized safely, and a large ROS message value, an
 /// image read, is an answer that reaches them. One whose rewrite would add more
 /// than kMaxServedIdRewriteGrowth is refused (502). A rewritten body loses the
@@ -491,7 +490,7 @@ bool is_bulk_data_route(const std::string & path) {
 void rewrite_forwarded_resource(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   const auto content_type = res.get_header_value("Content-Type");
-  if (content_type.find("json") == std::string::npos || (res.status < 400 && is_bulk_data_route(peer_path)) ||
+  if (!is_json_media_type(content_type) || (res.status < 400 && is_bulk_data_route(peer_path)) ||
       judge_peer_json(res.body) != PeerJsonShape::kAcceptable) {
     return;
   }

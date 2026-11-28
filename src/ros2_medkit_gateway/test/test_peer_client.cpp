@@ -1898,6 +1898,18 @@ TEST(PeerJsonValues, the_default_bound_admits_a_million_values_and_no_more) {
 }
 
 // =============================================================================
+// is_json_media_type
+// =============================================================================
+
+TEST(PeerJsonMediaType, a_json_media_type_is_recognised_in_any_case) {
+  EXPECT_TRUE(is_json_media_type("application/json"));
+  EXPECT_TRUE(is_json_media_type("Application/JSON; charset=utf-8"));
+  EXPECT_TRUE(is_json_media_type("APPLICATION/PROBLEM+JSON"));
+  EXPECT_FALSE(is_json_media_type("application/octet-stream"));
+  EXPECT_FALSE(is_json_media_type(""));
+}
+
+// =============================================================================
 // What one refresh keeps of a peer (FetchBudget)
 // =============================================================================
 
