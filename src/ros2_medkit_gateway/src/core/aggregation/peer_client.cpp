@@ -76,9 +76,9 @@ constexpr size_t MAX_PEER_DEPENDENCIES = MAX_ENTITIES_PER_COLLECTION;
 constexpr size_t MAX_PEER_FETCH_RECORDS = 250 * 1000;
 constexpr size_t MAX_PEER_FETCH_TEXT = 16 * 1024 * 1024;
 
-/// A peer's answer that is past one of the bounds above: what it does, after
-/// the peer's name. Thrown by the parsers, where the bound is reached, and
-/// turned into the fetch's failure by fetch_entities.
+/// A peer's answer that is past one of the bounds above, or lists an item of
+/// the wrong type: what it does, after the peer's name. Thrown by the parsers,
+/// where it is found, and turned into the fetch's failure by fetch_entities.
 class PeerFetchRefused : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
@@ -272,17 +272,26 @@ const nlohmann::json * items_of(const nlohmann::json & response_json) {
 }
 
 /// The entity id an item of a peer's collection names, as the entity parsers
-/// read it, or nullptr when it names none.
+/// read it, or nullptr when it has none. An item that is not an object, or
+/// whose id is not a string, has a field of the wrong type and fails the
+/// fetch, as a name that is not a string does.
 const std::string * item_id(const nlohmann::json & item) {
   if (!item.is_object()) {
-    return nullptr;
+    throw PeerFetchRefused("lists an item that is not an object");
   }
   const auto id = item.find("id");
-  return id != item.end() && id->is_string() ? &id->get_ref<const std::string &>() : nullptr;
+  if (id == item.end()) {
+    return nullptr;
+  }
+  if (!id->is_string()) {
+    throw PeerFetchRefused("lists an item whose id is not a string");
+  }
+  return &id->get_ref<const std::string &>();
 }
 
 /// True for an item of a peer's collection that names a valid entity id. No
-/// entity is built for any other item.
+/// entity is built for any other item; one of the wrong type fails the fetch
+/// (item_id).
 bool names_valid_entity(const nlohmann::json & item) {
   const auto * id = item_id(item);
   return id != nullptr && is_valid_entity_id(*id);
@@ -1603,8 +1612,9 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
 } catch (const nlohmann::json::exception & e) {
   return tl::unexpected<std::string>("Response from peer '" + name_ + "' could not be read: " + e.what());
 } catch (const PeerFetchRefused & e) {
-  // Past a bound on what one refresh keeps of a peer: refused like an
-  // oversized answer, and the last complete declaration stays.
+  // Past a bound on what one refresh keeps of a peer, or an item of the wrong
+  // type: refused like an oversized answer, and the last complete declaration
+  // stays.
   return tl::unexpected<std::string>("Peer '" + name_ + "' " + e.what());
 }
 
