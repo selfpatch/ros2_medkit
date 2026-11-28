@@ -1,0 +1,66 @@
+name: lerobot-medkit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/lerobot-medkit/**'
+      - 'src/ros2_medkit_plugins/ros2_medkit_lerobot/**'
+      - 'examples/lerobot-so101/**'
+      - 'scripts/ci_lerobot_medkit.sh'
+      - '.github/workflows/lerobot-medkit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/lerobot-medkit/**'
+      - 'src/ros2_medkit_plugins/ros2_medkit_lerobot/**'
+      - 'examples/lerobot-so101/**'
+      - 'scripts/ci_lerobot_medkit.sh'
+      - '.github/workflows/lerobot-medkit.yml'
+
+concurrency:
+  group: lerobot-medkit-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# src/lerobot-medkit and the example are pip packages and a COLCON_IGNOREd
+# directory: the colcon jobs never see them. Each job fails on a skipped test.
+jobs:
+  # The core works without ROS: installed and tested in a Python image with no rclpy.
+  plain:
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Test lerobot-medkit without ROS
+        run: ./scripts/ci_lerobot_medkit.sh plain
+
+  ros:
+    runs-on: ubuntu-latest
+    container:
+      image: ros:jazzy-ros-base
+    timeout-minutes: 30
+    env:
+      # Keep the tests' DDS traffic inside the container.
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Lint and test lerobot-medkit with rclpy
+        run: ./scripts/ci_lerobot_medkit.sh ros
+
+  # The example as a user runs it: its image, lerobot-medkit-rollout against the ROS 2
+  # simulation (a random policy, no download), and each step checked through REST.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build the example and run its end-to-end tests
+        run: ./scripts/ci_lerobot_medkit.sh e2e
