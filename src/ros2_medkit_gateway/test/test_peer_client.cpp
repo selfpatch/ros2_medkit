@@ -2054,3 +2054,34 @@ TEST(PeerResolverDeathTest, a_lookup_thread_that_cannot_start_fails_the_call_and
   ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
   EXPECT_EXIT(std::exit(check_a_named_peer_while_no_thread_can_start()), ::testing::ExitedWithCode(0), "");
 }
+
+// =============================================================================
+// A field of the wrong type
+// =============================================================================
+
+TEST(PeerClientFieldTypes, an_item_whose_id_is_not_a_string_fails_the_fetch) {
+  httplib::Server svr;
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[{"id":42,"name":"wrong_type"}]})", "application/json");
+  });
+  install_empty_roots(svr);
+
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "typed_peer", 5000);
+  auto result = client.fetch_entities();
+  EXPECT_FALSE(result.has_value()) << "a wrong-typed id was dropped and the fetch published as complete, with "
+                                   << (result ? result->apps.size() : 0u) << " apps";
+}
+
+TEST(PeerClientFieldTypes, an_item_whose_name_is_not_a_string_fails_the_fetch) {
+  httplib::Server svr;
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[{"id":"typed_app","name":42}]})", "application/json");
+  });
+  install_empty_roots(svr);
+
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "typed_peer", 5000);
+  auto result = client.fetch_entities();
+  EXPECT_FALSE(result.has_value());
+}
