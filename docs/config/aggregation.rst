@@ -633,7 +633,7 @@ script, ``bulk_data_uri`` of a fault's rosbag snapshot, ``x-medkit.entity_id``
 (of an operation detail's ``item`` too), the member IDs
 (``x-medkit.member_ids``, ``x-medkit.source`` and ``x-medkit.source_app`` of a
 configuration, the member half of a configuration id, ``source_ids``, and the
-``aggregation_sources`` of a data or log list other than node FQNs) and the IDs
+``aggregation_sources`` of a data, log or fault list other than node FQNs) and the IDs
 of an error's ``parameters``
 (``entity_id``, ``app_id``, ``component_id``, ``area_id``, ``function_id``,
 ``member_id``, ``member_ids``, ``source_app``, and the echo of a refused

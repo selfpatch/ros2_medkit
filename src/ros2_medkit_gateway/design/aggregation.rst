@@ -529,9 +529,9 @@ classification pass over the full Component set:
     ``entity_id`` and each ``results`` entry's ``app_id`` of a reset's
     multi-status; ``x-medkit.entity_id`` and ``x-medkit.source_app`` of a
     value;
-  - ``/faults``: ``x-medkit.entity_id`` of the list, ``bulk_data_uri`` of each
-    ``environment_data.snapshots`` entry of a fault, a path below the API
-    root;
+  - ``/faults``: ``x-medkit.entity_id`` and ``x-medkit.aggregation_sources``
+    of the list, ``bulk_data_uri`` of each ``environment_data.snapshots``
+    entry of a fault, a path below the API root;
   - ``/logs``: ``x-medkit.entity_id``, and ``x-medkit.aggregation_sources``
     of the list;
   - ``/triggers``, ``/cyclic-subscriptions``: ``observed_resource`` and
@@ -546,7 +546,8 @@ classification pass over the full Component set:
 
   ``x-medkit.entity_id`` names the route entity, the entries of
   ``source_ids`` and ``aggregation_sources`` the route entity or a member. An
-  entry that is a node FQN (``/ns/node``, a log source) is passed on as sent.
+  entry that is a node FQN (``/ns/node``, a log or fault source) is passed on
+  as sent.
   A reference to an entity not served here is removed: the field, or the
   entry of a list. A configuration id a client sends back with a served member
   half (``peer__x:gain``) is sent to the peer with the peer's id for the

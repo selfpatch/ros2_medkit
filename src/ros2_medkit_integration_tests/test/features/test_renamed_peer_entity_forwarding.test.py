@@ -477,6 +477,14 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         # A node FQN is not an entity id and is passed on as the peer wrote it.
         self.assertIn('/chassis/brakes/calibration', sources)
 
+    def test_a_forwarded_fault_list_names_its_sources_as_served(self):
+        response = requests.get(f'{PRIMARY_URL}/components/{PEER_COMPONENT}/faults', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        sources = response.json().get('x-medkit', {}).get('aggregation_sources', [])
+        self.assertIn(RENAMED_PLC, sources)
+        self.assertNotIn(PLC, sources)
+        self.assertIn('/chassis/brakes/calibration', sources)
+
     # ------------------------------------------- merged function parameters
 
     def _put(self, base, entity_path, config_id, value):
