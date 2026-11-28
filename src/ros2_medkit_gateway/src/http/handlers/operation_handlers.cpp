@@ -1216,6 +1216,18 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
   }
 
   auto resolved = resolve_operation(ops, parsed);
+  if (!resolved.found() && parsed.has_member) {
+    // The listing offers a peer's operation before this cache holds it. The
+    // member the id names decides: a peer answers 404 itself for one it lacks.
+    auto dispatch = ctx_.dispatch_to_member(req, parsed.member_id, "operations/" + parsed.item_id + "/executions",
+                                            json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+    if (!dispatch) {
+      return tl::make_unexpected(dispatch.error());
+    }
+    if (*dispatch == MemberDispatch::kForwarded) {
+      return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
+    }
+  }
   if (!resolved.found()) {
     return tl::make_unexpected(make_error(404, ERR_OPERATION_NOT_FOUND, "Operation not found",
                                           json{{"entity_id", entity_id}, {"operation_id", operation_id}}));

@@ -137,6 +137,7 @@ def generate_test_description():
     primary_gateway = create_gateway_node(
         port=PRIMARY_PORT,
         extra_params={
+            'refresh_interval_ms': 60000,
             'discovery.mode': 'hybrid',
             'discovery.manifest_path': _write_manifest(PRIMARY_MANIFEST),
             'discovery.manifest_strict_validation': False,
@@ -214,19 +215,6 @@ def _poll(predicate, what, timeout=60.0):
     raise AssertionError(f'{what} not reached within {timeout}s; last: {last}')
 
 
-def _start_goal(function_path, qualified):
-    """POST a goal, retrying while the operation is not resolvable (no goal is created)."""
-    holder = {}
-
-    def post():
-        holder['response'] = requests.post(
-            _executions_url(PRIMARY_URL, function_path, qualified),
-            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
-        return holder['response'].status_code != 404 or holder['response'].text
-    _poll(post, f'{qualified} resolvable for a POST', 30.0)
-    return holder['response']
-
-
 def _operation_ids(base_url, entity_path):
     response = requests.get(f'{base_url}/{entity_path}/operations', timeout=10)
     if response.status_code != 200:
@@ -250,10 +238,14 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
             return True if ids.get(LOCAL_QUALIFIED) and ids.get(PEER_QUALIFIED) else ids
         _poll(both_usable, 'both qualified operations listed with a type on the Function', 90.0)
 
-        cls.peer_post = _start_goal(function_path, PEER_QUALIFIED)
+        cls.peer_post = requests.post(
+            _executions_url(PRIMARY_URL, function_path, PEER_QUALIFIED),
+            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
         assert cls.peer_post.status_code == 202, cls.peer_post.text
         cls.peer_id = cls.peer_post.json()['id']
-        cls.local_post = _start_goal(function_path, LOCAL_QUALIFIED)
+        cls.local_post = requests.post(
+            _executions_url(PRIMARY_URL, function_path, LOCAL_QUALIFIED),
+            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
         assert cls.local_post.status_code == 202, cls.local_post.text
         cls.local_id = cls.local_post.json()['id']
 
@@ -277,13 +269,15 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
             assert listed.status_code == 200, listed.text
             assert goal in [i.get('id') for i in listed.json().get('items', [])], listed.text
 
-        _terminate(cls.local_proc)
+        # The peer goes first: stopping the local server is what makes the
+        # aggregator refresh, and by then the peer must already be gone.
         _terminate(cls.peer_proc)
 
         def peer_dropped():
             ids = _operation_ids(PEER_URL, f'apps/{PEER_APP}')
             return True if ids is not None and OPERATION not in ids else ids
         _poll(peer_dropped, 'peer App stops listing the operation')
+        _terminate(cls.local_proc)
 
         def aggregator_dropped():
             ids = _operation_ids(PRIMARY_URL, function_path)
@@ -346,6 +340,12 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
 
     # ---- the list answers as the item does
 
+    def test_list_peer_executions_through_function_qualified_id(self):
+        response = requests.get(
+            _executions_url(PRIMARY_URL, f'functions/{FUNCTION}', PEER_QUALIFIED), timeout=20)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn(self.peer_id, [i.get('id') for i in response.json().get('items', [])])
+
     def test_get_local_execution_through_function_qualified_id(self):
         response = requests.get(
             _execution_url(PRIMARY_URL, f'functions/{FUNCTION}', LOCAL_QUALIFIED, self.local_id),
@@ -368,6 +368,62 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
             _executions_url(PEER_URL, f'apps/{PEER_APP}', OPERATION), timeout=20)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn(self.peer_id, [i.get('id') for i in response.json().get('items', [])])
+
+
+class PostBeforeCacheRefreshTest(unittest.TestCase):
+    """The peer lists an operation that this gateway's cache does not hold yet.
+
+    Only the peer's graph changes, so nothing refreshes the aggregator's cache
+    (refresh_interval_ms is set far above the test's length).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # The local server first: its operation is in the cache before the peer's
+        # exists, so the peer's is the only one the cache lacks.
+        cls.local_proc = _spawn_action_server(PRIMARY_DOMAIN_ID, LOCAL_NAMESPACE)
+
+        def local_cached():
+            response = requests.get(
+                f'{PRIMARY_URL}/functions/{FUNCTION}/operations/{OPERATION}', timeout=10)
+            return True if response.status_code == 200 else response.text
+        _poll(local_cached, 'local operation held by the cache', 90.0)
+        cls.peer_proc = _spawn_action_server(PEER_DOMAIN_ID, PEER_NAMESPACE)
+
+        def listed_through_fan_out():
+            ids = _operation_ids(PRIMARY_URL, f'functions/{FUNCTION}') or {}
+            return True if ids.get(PEER_QUALIFIED) else ids
+        _poll(listed_through_fan_out, 'peer operation listed on the Function', 90.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        _terminate(cls.local_proc)
+        _terminate(cls.peer_proc)
+
+    def test_post_starts_the_goal_on_the_peer_before_the_cache_holds_the_operation(self):
+        function_path = f'functions/{FUNCTION}'
+        item = requests.get(
+            f'{PRIMARY_URL}/{function_path}/operations/{quote(PEER_QUALIFIED, safe="")}',
+            timeout=20)
+        self.assertEqual(
+            item.status_code, 404, 'the cache already holds the operation: ' + item.text)
+
+        post = requests.post(
+            _executions_url(PRIMARY_URL, function_path, PEER_QUALIFIED),
+            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
+        self.assertEqual(post.status_code, 202, post.text)
+        on_peer = requests.get(
+            _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, post.json()['id']), timeout=20)
+        self.assertEqual(on_peer.status_code, 200, on_peer.text)
+
+    def test_post_of_an_operation_the_peer_lacks_is_answered_by_the_peer(self):
+        response = requests.post(
+            _executions_url(PRIMARY_URL, f'functions/{FUNCTION}', f'{PEER_APP}:no_such_operation'),
+            json={'parameters': {}}, timeout=20)
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(response.json().get('error_code'), 'operation-not-found', response.text)
+        self.assertEqual(
+            response.json().get('parameters', {}).get('entity_id'), PEER_APP, response.text)
 
 
 @launch_testing.post_shutdown_test()
