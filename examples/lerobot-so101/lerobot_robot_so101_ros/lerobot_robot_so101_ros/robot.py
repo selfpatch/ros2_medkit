@@ -25,6 +25,10 @@ observation it answers. A driver that steps only when that command arrives
 rclpy runs in a context of its own, on a thread of its own: an `rclpy.init()`
 elsewhere in the process, before or after, is not touched, and neither are
 the process's signal handlers.
+
+`camera_sources` names, for each camera, the ROS 2 node that publishes its
+images (from the ROS graph, looked up until the graph knows it). lerobot-medkit
+reports a frozen camera on that node's app.
 """
 
 import logging
@@ -81,7 +85,12 @@ class SO101ROS(Robot):
         self._returned = None  # the observation get_observation() returned last
         self._commanded = False  # an action was sent since then: the driver owes a new observation
         self._repeating = False
+        # True while get_observation() returns its last observation again: frames that
+        # repeat on purpose, which lerobot-medkit does not count as a frozen camera.
+        self.observation_repeated = False
         self._logged = set()
+        self._camera_topics = {}
+        self._camera_sources = {}  # camera name -> fully qualified name of its publisher
 
     # -- features --
     @property
@@ -137,6 +146,7 @@ class SO101ROS(Robot):
                 10,
             )
             for name, camera in self.config.cameras.items():
+                self._camera_topics[name] = topic(camera.topic)
                 node.create_subscription(
                     Image, topic(camera.topic), lambda msg, n=name: self._on_part(n, msg), 10
                 )
@@ -161,6 +171,32 @@ class SO101ROS(Robot):
             self.disconnect()
             raise
         logger.info('%s connected to %s', self, ns)
+
+    @property
+    def camera_sources(self):
+        """Name, for each camera, the one node that publishes its images.
+
+        A camera is left out while the graph shows no publisher, several, or one
+        whose node it does not know yet (`_NODE_NAME_UNKNOWN_`): it is looked up
+        again on the next read.
+        """
+        if self._node is not None:
+            for name, topic in self._camera_topics.items():
+                if name in self._camera_sources:
+                    continue
+                nodes = {
+                    f"{info.node_namespace.rstrip('/')}/{info.node_name}"
+                    for info in self._node.get_publishers_info_by_topic(topic)
+                }
+                if len(nodes) == 1 and '_UNKNOWN_' not in next(iter(nodes)):
+                    self._camera_sources[name] = nodes.pop()
+                elif len(nodes) > 1:
+                    self._log_once(
+                        f'sources-{name}', logging.WARNING,
+                        'camera %s: %d publishers on %s, its entity is not known',
+                        name, len(nodes), topic,
+                    )
+        return dict(self._camera_sources)
 
     def _spin(self):
         from rclpy.executors import ExternalShutdownException
@@ -265,6 +301,7 @@ class SO101ROS(Robot):
         elif fresh and self._repeating:
             self._repeating = False
             logger.info('observations come again')
+        self.observation_repeated = not fresh
         self._returned = latest
         _, _, positions, images = latest
         observation = {f'{j}.pos': float(v) for j, v in zip(self._joints, positions)}
