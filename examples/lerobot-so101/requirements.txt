@@ -1,0 +1,6 @@
+# Python packages for the example image and for training (pinned).
+# torch / torchvision are installed separately (CPU wheels in the image, CUDA for training).
+# lerobot-rollout needs LeRobot's dataset extra.
+lerobot[dataset]==0.7.0
+so101-nexus==0.12.1
+mujoco==3.17.0

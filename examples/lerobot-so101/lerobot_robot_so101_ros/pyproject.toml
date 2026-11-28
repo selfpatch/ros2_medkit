@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+# LeRobot imports every installed distribution whose name starts with
+# "lerobot_robot_" (register_third_party_plugins), so the name keeps the underscores.
+name = "lerobot_robot_so101_ros"
+version = "0.1.0"
+description = "LeRobot robot plugin: an SO-101 arm whose driver speaks ROS 2 topics"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+# rclpy and the ROS messages come from the sourced ROS 2 workspace, not from pip.
+dependencies = ["lerobot>=0.7,<0.8", "numpy"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["lerobot_robot_so101_ros"]

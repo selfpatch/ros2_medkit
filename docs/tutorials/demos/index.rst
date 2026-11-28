@@ -9,6 +9,7 @@ of increasing complexity.
 
    demo-sensor
    demo-turtlebot3
+   demo-lerobot-so101
 
 Learning Path
 -------------
@@ -48,6 +49,13 @@ Then explore these demos:
    - 🚀 Production-like complexity
    - 🖥️ GPU recommended
 
+3. :doc:`demo-lerobot-so101` — **LeRobot on a ROS 2 robot** 🦾
+
+   A LeRobot policy drives a simulated ROS 2 SO-101 arm through ``lerobot-rollout``.
+
+   - 🐳 Docker Compose deployment
+   - 🧠 LeRobot ACT policy, MuJoCo simulation
+
 Choose Your Demo
 ----------------
 
@@ -56,4 +64,5 @@ Choose Your Demo
 - 🚀 **Get started quickly** → :doc:`/getting_started`
 - 🔍 **Learn fault management** → :doc:`demo-sensor`
 - 🤖 **Test with realistic robotics** → :doc:`demo-turtlebot3`
-- 📚 **Understand the full API** → Start with :doc:`/getting_started`, then explore both demos
+- 🦾 **Run an AI policy on a ROS 2 robot** → :doc:`demo-lerobot-so101`
+- 📚 **Understand the full API** → Start with :doc:`/getting_started`, then explore the demos
