@@ -68,7 +68,7 @@ bool EntityMerger::held_by_other_type(const std::string & id, Kind kind) const {
            (kind != Kind::kComponent && ids.components.count(id) > 0u) ||
            (kind != Kind::kApp && ids.apps.count(id) > 0u) || (kind != Kind::kFunction && ids.functions.count(id) > 0u);
   };
-  return held(local_ids_) || held(added_) || held(reserved_);
+  return held(local_ids_) || held(added_) || held(reserved_) || reserved_.generated.count(id) > 0u;
 }
 
 bool EntityMerger::held_by_any_type(const std::string & id) const {

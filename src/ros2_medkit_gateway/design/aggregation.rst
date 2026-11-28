@@ -399,14 +399,22 @@ classification pass over the full Component set:
 
   **Which peer keeps the bare ID.** The merge compares a peer with everything
   merged before it, and peers that were not read in a pass are merged after
-  those that were. The rule does not follow that order: the entities of a
-  peer configured earlier are reserved against the peers merged before it
-  (``EntityMerger::reserve_ids``). A later peer's App under an ID an earlier
-  peer declares as an App, or its entity under an ID the earlier peer
-  declares as another type, is prefixed even while the earlier peer is merged
-  last from its retained declaration. An ID therefore stays with one peer
-  across refreshes; a retained peer that is unreachable answers ``504`` for it.
-  Runtime-discovered entities are not retained, so they reserve nothing.
+  those that were. The IDs do not follow that order. When a peer is merged
+  before one configured earlier, a first pass merges the peers in configured
+  order and records the IDs each one adds, bare or prefixed, with their type.
+  An ID a peer's entity merges into is not recorded for it: the local side or
+  an earlier peer adds it. The merge then reserves against each peer the IDs
+  recorded for the peers configured earlier and merged after it
+  (``EntityMerger::reserve_ids``). A remote entity of another type under a
+  reserved ID, a remote App under a reserved App ID and a remote entity of any
+  type under a reserved prefixed ID are prefixed, and an entity whose prefixed
+  ID is reserved is dropped. A Component that merges into a Component in
+  configured order still does, because a reserved ID of its own type does not
+  count as held by another type. Every entity is therefore served under the
+  ID the configured order gives it, also while an earlier peer is merged last
+  from its retained declaration; a retained peer that is unreachable answers
+  ``504`` for it. Runtime-discovered entities are not retained, so they
+  reserve nothing.
 
   A prefixed entity keeps its references valid: a subarea names its prefixed
   parent, a Component its prefixed Area, parent or dependency, an App its

@@ -87,9 +87,11 @@ class EntityMerger {
   /// says the peer declares. The merge pass over a whole peer uses this one.
   EntityMerger(const std::string & peer_name, LocalIds local_ids, LocalIds peer_ids = {});
 
-  /// IDs of a peer configured before this one but merged after it. Its entities
-  /// keep their bare IDs, so a remote entity of another type under such an ID is
-  /// prefixed, and so is a remote App under an App ID of it.
+  /// The IDs the entities of peers configured before this one but merged after
+  /// it are served under when the peers are merged in configured order, bare or
+  /// prefixed. A remote entity of another type under such an ID is prefixed, and
+  /// so is a remote App under an App ID of them and a remote entity of any type
+  /// under a prefixed one (`generated`).
   void reserve_ids(LocalIds ids);
 
   /// The IDs of the given entities, ready to pass to the constructor.
@@ -189,8 +191,9 @@ class EntityMerger {
   /// Create the source tag for remote entities: "peer:<name>"
   std::string peer_source() const;
 
-  /// True when a local entity, or a remote one this merger added, of a type
-  /// other than `kind` holds `id`.
+  /// True when a local entity, a remote one this merger added, or a reserved
+  /// one, of a type other than `kind` holds `id`, or `id` is reserved as a
+  /// prefixed ID, which names another entity whatever its type.
   bool held_by_other_type(const std::string & id, Kind kind) const;
 
   /// True when a local entity of any type holds `id`.
