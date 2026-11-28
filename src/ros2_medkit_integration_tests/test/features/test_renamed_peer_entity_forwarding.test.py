@@ -26,6 +26,7 @@ import os
 import tempfile
 import time
 import unittest
+from urllib.parse import quote
 
 from launch import LaunchDescription
 from launch.actions import SetEnvironmentVariable, TimerAction
@@ -270,6 +271,64 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
     def test_a_subscription_on_the_renamed_app_is_created_with_its_served_resource(self):
         response = self._create_subscription()
         self.assertEqual(response.status_code, 201, response.text)
+
+    # -------------------------------------------------------- answer bodies
+
+    def test_a_trigger_answer_names_the_served_entity(self):
+        response = self._create_trigger()
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(
+            response.headers.get('Location'),
+            f'{API_BASE_PATH}/apps/{RENAMED}/triggers/{body["id"]}')
+        self.assertEqual(
+            body.get('observed_resource'), f'{API_BASE_PATH}/apps/{RENAMED}/faults', body)
+        self.assertEqual(
+            body.get('event_source'),
+            f'{API_BASE_PATH}/apps/{RENAMED}/triggers/{body["id"]}/events', body)
+
+    def test_a_subscription_answer_names_the_served_entity(self):
+        response = self._create_subscription()
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(
+            body.get('observed_resource'), f'{API_BASE_PATH}/apps/{RENAMED}/faults', body)
+        self.assertEqual(
+            body.get('event_source'),
+            f'{API_BASE_PATH}/apps/{RENAMED}/cyclic-subscriptions/{body["id"]}/events', body)
+
+    def test_collection_answers_name_the_served_entity(self):
+        # An App's log list names no entity (log_handlers), the others do.
+        for collection in ('data', 'operations', 'configurations', 'faults', 'logs'):
+            with self.subTest(collection=collection):
+                response = requests.get(f'{PRIMARY_URL}/apps/{RENAMED}/{collection}', timeout=15)
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                named = [body.get('x-medkit', {}).get('entity_id')] + [
+                    item.get('x-medkit', {}).get('entity_id')
+                    for item in body.get('items', []) if isinstance(item, dict)]
+                named = [entity for entity in named if entity is not None]
+                if collection != 'logs':
+                    self.assertTrue(named, f'the {collection} answer names no entity: {body}')
+                self.assertEqual(set(named) - {RENAMED}, set(), body)
+
+    def test_an_error_answer_names_the_served_entity(self):
+        response = requests.get(
+            f'{PRIMARY_URL}/apps/{RENAMED}/configurations/no_such_parameter', timeout=15)
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(
+            response.json().get('parameters', {}).get('entity_id'), RENAMED, response.text)
+
+    def test_a_data_read_names_the_served_entity(self):
+        items = requests.get(f'{PRIMARY_URL}/apps/{RENAMED}/data', timeout=15).json()
+        ids = [i.get('id') for i in items.get('items', [])]
+        reading = [i for i in ids if i and i.endswith('reading')]
+        self.assertTrue(reading, ids)
+        response = requests.get(
+            f'{PRIMARY_URL}/apps/{RENAMED}/data/{quote(reading[0], safe="")}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json().get('x-medkit', {}).get('entity_id'), RENAMED, response.text)
 
     # -------------------------------------------------- external absolute URL
 

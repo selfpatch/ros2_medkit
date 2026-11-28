@@ -352,9 +352,11 @@ that member's own route exactly as the `POST` was. So is the status, stop and
 cancel of an execution on a peer's own App, and the `Location` a forwarded
 `201` or `202` comes back with names the entity by the id it is served under
 here, as a path on this gateway - for an App renamed on collision,
-`<peer>__<id>`, not the peer's own id, which names the local namesake. The
-`resource` a trigger or a cyclic subscription is created with reaches the peer
-in the peer's own id.
+`<peer>__<id>`, not the peer's own id, which names the local namesake. So do
+the fields of a forwarded answer that name an entity (`x-medkit.entity_id`, a
+trigger's `event_source`, an error's `parameters.entity_id`; the list is in
+`design/aggregation.rst`), and the `resource` a trigger or a cyclic
+subscription is created with reaches the peer in the peer's own id.
 
 A member-qualified request is served by the gateway that owns that member, on
 the member's own entity route. An aggregating entity holds nothing itself and
