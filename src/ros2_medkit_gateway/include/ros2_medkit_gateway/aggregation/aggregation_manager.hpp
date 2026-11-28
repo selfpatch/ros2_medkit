@@ -88,6 +88,10 @@ struct AggregationConfig {
   /// keeps sending (PeerTimeouts::request_deadline_ms).
   int request_deadline_ms{30000};
 
+  /// The longest one entity fetch from a peer may run, all its requests
+  /// together; 0 derives it (PeerTimeouts::fetch_deadline_ms).
+  int fetch_deadline_ms{0};
+
   /// The budgets above in the shape PeerClient takes them.
   ///
   /// The connect budget is capped at kConnectCapMs rather than following
@@ -100,8 +104,12 @@ struct AggregationConfig {
   /// slower than the cap fails as a connect timeout, which is named correctly.
   PeerTimeouts peer_timeouts() const {
     constexpr int kConnectCapMs = 1000;
-    return PeerTimeouts{std::min(timeout_ms, kConnectCapMs), timeout_ms, forward_timeout_ms, write_timeout_ms,
-                        request_deadline_ms};
+    return PeerTimeouts{std::min(timeout_ms, kConnectCapMs),
+                        timeout_ms,
+                        forward_timeout_ms,
+                        write_timeout_ms,
+                        request_deadline_ms,
+                        fetch_deadline_ms};
   }
 
   bool announce{false};
