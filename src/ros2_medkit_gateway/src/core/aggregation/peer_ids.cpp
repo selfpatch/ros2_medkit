@@ -403,7 +403,9 @@ class ServedIdWalk {
       }
     } else if (collection == "faults") {
       entity_ids(body, false);
-      if (!list) {
+      if (list) {
+        related_list(body, "aggregation_sources", route);
+      } else {
         snapshots(body);
       }
     } else if (collection == "logs") {
@@ -454,7 +456,8 @@ class ServedIdWalk {
   }
 
   /// The entries of `x-medkit.<key>` of `record` that name the route entity or
-  /// a member. A node FQN (`/ns/node`, a log source) is no entity ID and stays.
+  /// a member. A node FQN (`/ns/node`, a log or fault source) is no entity ID
+  /// and stays.
   void related_list(nlohmann::json & record, const char * key, const ResourceRoute & route) {
     auto * xm = x_medkit_of(record);
     if (xm == nullptr || !xm->contains(key)) {
