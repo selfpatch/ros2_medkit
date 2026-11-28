@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 
+#include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/plugins/gateway_plugin.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_types.hpp"
@@ -40,6 +43,12 @@ using namespace ros2_medkit_gateway;
  * It registers two capabilities on its App: x-test-plc-typed through the typed
  * call, and x-test-plc-by-id through the id-only one, which the gateway applies
  * only while one entity holds the id.
+ *
+ * `app_id` and `app_component_id` in its config rename its App and the
+ * Component it sits on (defaults "test_plc_app" and "test_plc"), so the App can
+ * sit on a manifest Component of its own id. It registers the trigger condition
+ * x-test-every-change, which fires on every evaluation, also of an unchanged
+ * value: a trigger with it gets one event per change it matches.
  */
 class TestDataProviderPlugin : public GatewayPlugin,
                                public IntrospectionProvider,
@@ -47,6 +56,7 @@ class TestDataProviderPlugin : public GatewayPlugin,
                                public FaultProvider {
  public:
   static constexpr const char * kAppId = "test_plc_app";
+  static constexpr const char * kEveryChangeCondition = "x-test-every-change";
 
   std::string name() const override {
     return "test_data_provider";
@@ -54,6 +64,8 @@ class TestDataProviderPlugin : public GatewayPlugin,
 
   void configure(const nlohmann::json & config) override {
     cross_type_duplicate_ = config.value("cross_type_duplicate", false);
+    app_id_ = config.value("app_id", std::string(kAppId));
+    app_component_id_ = config.value("app_component_id", std::string("test_plc"));
   }
 
   void set_context(PluginContext & context) override {
@@ -63,6 +75,13 @@ class TestDataProviderPlugin : public GatewayPlugin,
   // --- IntrospectionProvider ---
   IntrospectionResult introspect(const IntrospectionInput & /*input*/) override {
     IntrospectionResult result;
+
+    // The gateway node creates its condition registry after set_context(), so
+    // the condition is registered on the first refresh that finds it.
+    auto * conditions = ctx_ != nullptr ? ctx_->get_condition_registry() : nullptr;
+    if (conditions != nullptr && !conditions->get(kEveryChangeCondition)) {
+      conditions->register_condition(kEveryChangeCondition, std::make_shared<EveryChangeEvaluator>());
+    }
 
     Area area;
     area.id = "test_plc_area";
@@ -81,19 +100,19 @@ class TestDataProviderPlugin : public GatewayPlugin,
     result.new_entities.components.push_back(std::move(comp));
 
     App app;
-    app.id = kAppId;
+    app.id = app_id_;
     app.name = "Test PLC Process";
-    app.component_id = "test_plc";
+    app.component_id = app_component_id_;
     app.external = true;  // faults report under the bare app id, not a ROS FQN
     app.is_online = true;
     app.source = "plugin";
     result.new_entities.apps.push_back(std::move(app));
 
     if (ctx_ != nullptr) {
-      ctx_->register_entity_capability(SovdEntityType::APP, kAppId, "x-test-plc-typed");
+      ctx_->register_entity_capability(SovdEntityType::APP, app_id_, "x-test-plc-typed");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-      ctx_->register_entity_capability(kAppId, "x-test-plc-by-id");
+      ctx_->register_entity_capability(app_id_, "x-test-plc-by-id");
 #pragma GCC diagnostic pop
     }
 
@@ -101,7 +120,7 @@ class TestDataProviderPlugin : public GatewayPlugin,
       Function func;
       func.id = "test_plc";
       func.name = "Test PLC Function";
-      func.hosts = {kAppId};
+      func.hosts = {app_id_};
       func.source = "plugin";
       result.new_entities.functions.push_back(std::move(func));
     }
@@ -111,7 +130,7 @@ class TestDataProviderPlugin : public GatewayPlugin,
 
   // --- DataProvider ---
   tl::expected<dto::DataListResult, DataProviderErrorInfo> list_data(const std::string & entity_id) override {
-    if (entity_id != kAppId) {
+    if (entity_id != app_id_) {
       return tl::make_unexpected(
           DataProviderErrorInfo{DataProviderError::EntityNotFound, "No data for entity: " + entity_id, 404});
     }
@@ -182,6 +201,18 @@ class TestDataProviderPlugin : public GatewayPlugin,
   }
 
  private:
+  /// Fires on every evaluation.
+  class EveryChangeEvaluator : public ConditionEvaluator {
+   public:
+    bool evaluate(const std::optional<nlohmann::json> & /*previous*/, const nlohmann::json & /*current*/,
+                  const nlohmann::json & /*params*/) const override {
+      return true;
+    }
+    tl::expected<void, std::string> validate_params(const nlohmann::json & /*params*/) const override {
+      return {};
+    }
+  };
+
   /// The type of this plugin's entity `entity_id`: one id names one of them.
   static SovdEntityType own_entity_type(const std::string & entity_id) {
     if (entity_id == "test_plc_area") {
@@ -195,6 +226,8 @@ class TestDataProviderPlugin : public GatewayPlugin,
 
   PluginContext * ctx_{nullptr};
   bool cross_type_duplicate_{false};
+  std::string app_id_{kAppId};
+  std::string app_component_id_{"test_plc"};
 };
 
 // --- Plugin exports ---

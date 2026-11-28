@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
@@ -79,6 +80,12 @@ void register_builtin_conditions(ConditionRegistry & conditions);
 
 /// The entity a reporting source (a node FQN) belongs to, or an empty string. A leading slash is optional.
 std::string resolve_trigger_entity(const ThreadSafeEntityCache & cache, const std::string & node_fqn);
+
+/// The entity types a fault reported under the bare id `entity_id` is a change of: each type that holds the id, less
+/// a type whose entity has the App `entity_id` among its Apps. A trigger on that entity gets the App's change through
+/// the hierarchy, so a change of its own would fire it a second time for one fault.
+std::vector<SovdEntityType> trigger_fault_entity_types(const ThreadSafeEntityCache & cache,
+                                                       const std::string & entity_id);
 
 /// The topic of the entity of `entity_type` ("apps", "components", "areas", "functions") and `entity_id` a data
 /// trigger on `resource_path` binds to: the first one whose name equals the path or ends with it. Empty when there is

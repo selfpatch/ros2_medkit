@@ -1275,7 +1275,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     if (trigger_fault_subscriber_) {
       trigger_fault_subscriber_->set_node_to_entity_resolver(node_resolver);
       trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & entity_id) {
-        return thread_safe_cache_.entity_types_of(entity_id);
+        return trigger_fault_entity_types(thread_safe_cache_, entity_id);
       });
     }
     if (log_mgr_) {

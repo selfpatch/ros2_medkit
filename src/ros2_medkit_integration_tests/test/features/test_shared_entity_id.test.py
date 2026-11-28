@@ -17,10 +17,12 @@
 
 Hybrid discovery. The manifest declares the external Components ``s7-plc``
 and ``temp_sensor``. The demo node ``temp_sensor`` is not declared, so it is
-served as the runtime App ``temp_sensor``: one id, two entity types.
+served as the runtime App ``temp_sensor``: one id, two entity types. The
+manifest also declares the Component ``plc_unit``, and the test data provider
+plugin introspects an App ``plc_unit`` that sits on it.
 
 - A fault reported under an id fires the triggers of the entities that hold
-  the id, and no trigger of an entity that does not hold it.
+  the id, each once, and no trigger of an entity that does not hold it.
 - Bulk data and log configuration are stored by id, so the App and the
   Component share them, and a lock on either guards them.
 - Scripts are stored by id, so a script uploaded to the Component is listed
@@ -31,8 +33,10 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 
+from ament_index_python.packages import get_package_prefix
 import launch_testing
 import rclpy
 from rclpy.node import Node
@@ -40,13 +44,17 @@ import requests
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ReportFault
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, FAULT_TIMEOUT
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
 SHARED = 'temp_sensor'
 PLC = 's7-plc'
 NODE_FQN = '/powertrain/engine/temp_sensor'
+UNIT = 'plc_unit'
+# Registered by the test data provider plugin: fires on every evaluation, also
+# of an unchanged value, so a trigger gets one event per change it matches.
+EVERY_CHANGE = 'x-test-every-change'
 
 MANIFEST = """
 manifest_version: "1.0"
@@ -69,12 +77,20 @@ components:
     name: "Temp sensor housing"
     area: cell
     external: true
+  - id: plc_unit
+    name: "PLC unit"
+    area: cell
 """
 
 WORKDIR = tempfile.mkdtemp(prefix='medkit_shared_entity_id_')
 MANIFEST_PATH = os.path.join(WORKDIR, 'manifest.yaml')
 with open(MANIFEST_PATH, 'w', encoding='utf-8') as manifest_file:
     manifest_file.write(MANIFEST)
+
+
+def _plugin_path(so_name):
+    prefix = get_package_prefix('ros2_medkit_gateway')
+    return os.path.join(prefix, 'lib', 'ros2_medkit_gateway', so_name)
 
 
 def generate_test_description():
@@ -93,6 +109,10 @@ def generate_test_description():
             # gateway's next write to it, and one case reads three streams.
             'sse.max_clients': 6,
             'server.http_thread_pool_size': 16,
+            'plugins': ['test_data_provider'],
+            'plugins.test_data_provider.path': _plugin_path('libtest_data_provider_plugin.so'),
+            'plugins.test_data_provider.app_id': UNIT,
+            'plugins.test_data_provider.app_component_id': UNIT,
         },
     )
 
@@ -100,8 +120,8 @@ def generate_test_description():
 class TestSharedEntityId(GatewayTestCase):
     """One id, an App and a Component."""
 
-    MIN_EXPECTED_APPS = 1
-    REQUIRED_APPS = {SHARED}
+    MIN_EXPECTED_APPS = 2
+    REQUIRED_APPS = {SHARED, UNIT}
     REQUIRED_AREAS = {'cell'}
 
     @classmethod
@@ -114,6 +134,54 @@ class TestSharedEntityId(GatewayTestCase):
         cls._node = Node('shared_entity_id_fault_reporter')
         cls._report = cls._node.create_client(ReportFault, '/fault_manager/report_fault')
         assert cls._report.wait_for_service(timeout_sec=15.0), 'report_fault not available'
+        cls._prime_trigger_faults()
+
+    @classmethod
+    def _prime_trigger_faults(cls):
+        """Block until a reported fault demonstrably reaches a trigger.
+
+        /fault_manager/events is reliable but volatile: an event published
+        before the gateway's subscription has matched the fault manager's
+        publisher is lost, and under sanitizer load that match can come after
+        the first report. A sacrificial fault is reported again until a trigger
+        stream carries it.
+        """
+        r = requests.post(f'{cls.BASE_URL}/components/{PLC}/triggers', json={
+            'resource': f'{API_BASE_PATH}/components/{PLC}/faults',
+            'trigger_condition': {'condition_type': 'OnChange'},
+            'multishot': True,
+            'lifetime': 300,
+        }, timeout=5)
+        assert r.status_code == 201, f'priming trigger: {r.text}'
+        trig = r.json()
+        url = f'{cls.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
+        primed = threading.Event()
+
+        def read():
+            try:
+                with requests.get(url, stream=True, timeout=FAULT_TIMEOUT) as resp:
+                    for line in resp.iter_lines(decode_unicode=True):
+                        if line and line.startswith('data: ') and 'TRIGGER_FEED_PRIME' in line:
+                            primed.set()
+                            return
+            except requests.exceptions.RequestException:
+                pass
+
+        threading.Thread(target=read, daemon=True).start()
+        deadline = time.monotonic() + FAULT_TIMEOUT
+        while not primed.is_set() and time.monotonic() < deadline:
+            req = ReportFault.Request()
+            req.fault_code = 'TRIGGER_FEED_PRIME'
+            req.event_type = ReportFault.Request.EVENT_FAILED
+            req.severity = Fault.SEVERITY_ERROR
+            req.source_id = PLC
+            future = cls._report.call_async(req)
+            rclpy.spin_until_future_complete(cls._node, future, timeout_sec=10.0)
+            primed.wait(timeout=1.0)
+        # Ends the stream and frees its SSE slot.
+        requests.delete(f'{cls.BASE_URL}/components/{PLC}/triggers/{trig["id"]}', timeout=5)
+        assert primed.is_set(), (
+            f'no fault reached a trigger within {FAULT_TIMEOUT}s: fault events never went live')
 
     @classmethod
     def tearDownClass(cls):
@@ -136,10 +204,10 @@ class TestSharedEntityId(GatewayTestCase):
             self.assertTrue(
                 future.result().accepted, f'report_fault {code} under {source_id}: refused')
 
-    def _fault_trigger(self, collection, entity_id):
+    def _fault_trigger(self, collection, entity_id, condition_type='OnChange'):
         body = {
             'resource': f'{API_BASE_PATH}/{collection}/{entity_id}/faults',
-            'trigger_condition': {'condition_type': 'OnChange'},
+            'trigger_condition': {'condition_type': condition_type},
             'multishot': True,
             'lifetime': 300,
         }
@@ -260,6 +328,34 @@ class TestSharedEntityId(GatewayTestCase):
             any('SHARED_ID_FAULT' in f for f in plc_frames),
             f'the trigger on /components/{PLC}/faults fired for a fault under {SHARED}: '
             f'{plc_frames}')
+
+    def test_fault_under_app_and_its_component_id_fires_each_trigger_once(self):
+        """A fault under the id of an App and the Component it sits on fires each trigger once."""
+        app = self.get_json(f'/apps/{UNIT}')
+        located_on = app.get('is-located-on') or app.get('_links', {}).get('is-located-on', '')
+        self.assertTrue(located_on.endswith(f'/components/{UNIT}'),
+                        f'the App {UNIT} does not sit on the Component {UNIT}: {app}')
+        comp_trig = self._fault_trigger('components', UNIT, EVERY_CHANGE)
+        app_trig = self._fault_trigger('apps', UNIT, EVERY_CHANGE)
+
+        self._report_fault(UNIT, 'UNIT_FAULT')
+        self.wait_for_fault('', 'UNIT_FAULT')
+        # A later fault on both streams marks the end of the first one's events.
+        self._report_fault(UNIT, 'UNIT_MARKER')
+
+        app_frames, app_end = self._frames(app_trig, 'UNIT_MARKER')
+        comp_frames, comp_end = self._frames(comp_trig, 'UNIT_MARKER')
+        self.assertEqual(app_end, 'code', f'the App trigger never got the marker: {app_frames}')
+        self.assertEqual(
+            comp_end, 'code', f'the Component trigger never got the marker: {comp_frames}')
+        app_events = [f for f in app_frames if 'UNIT_FAULT' in f]
+        comp_events = [f for f in comp_frames if 'UNIT_FAULT' in f]
+        self.assertGreaterEqual(
+            len(app_events), 1, f'the App trigger got no fault event: {app_frames}')
+        self.assertEqual(
+            len(comp_events), len(app_events),
+            f'the Component trigger got {len(comp_events)} frames for the {len(app_events)} '
+            f'fault events the App trigger got: {comp_events}')
 
     # -- id-keyed stores --------------------------------------------------
 
