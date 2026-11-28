@@ -1968,7 +1968,8 @@ void PeerCallRegistry::add(httplib::Client * cli) {
 
 void PeerCallRegistry::wait_unpinned(std::unique_lock<std::mutex> & lock, const Call & call) {
   // Elements of an unordered_map keep their address when others are added or
-  // removed, so `call` stays valid across the wait.
+  // removed, so `call` stays valid across the wait. An iterator to it does
+  // not: an add() during the wait can rehash, which invalidates iterators.
   stopped_.wait(lock, [&call]() {
     return call.stops == 0;
   });
@@ -1980,8 +1981,9 @@ void PeerCallRegistry::remove(httplib::Client * cli) {
   if (call == calls_.end()) {
     return;
   }
-  wait_unpinned(lock, call->second);
-  release_socket(call->second);
+  Call & entry = call->second;
+  wait_unpinned(lock, entry);
+  release_socket(entry);
   calls_.erase(cli);
 }
 
@@ -2042,11 +2044,12 @@ bool PeerCallRegistry::disarm(httplib::Client * cli) {
   }
   // The request has returned, so a stop() still running has nothing left to
   // wait for and ends at once; waiting for it keeps it off the next request.
-  wait_unpinned(lock, call->second);
-  release_socket(call->second);
-  const bool expired = call->second.expired;
-  call->second.deadline = std::chrono::steady_clock::time_point::max();
-  call->second.expired = false;
+  Call & entry = call->second;
+  wait_unpinned(lock, entry);
+  release_socket(entry);
+  const bool expired = entry.expired;
+  entry.deadline = std::chrono::steady_clock::time_point::max();
+  entry.expired = false;
   return expired;
 }
 
