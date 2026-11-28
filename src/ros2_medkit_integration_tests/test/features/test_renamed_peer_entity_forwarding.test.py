@@ -19,17 +19,23 @@ Both gateways declare an App ``shared_sensor``. The aggregator serves the
 peer's copy as ``secondary_gateway__shared_sensor``. Both declare a Function
 ``line`` with one calibration node each, so the merged Function has one local
 and one peer member, each with one node. The peer's Component ``remote-ecu``
-carries absolute URLs on another host in its ``description`` and ``tags``.
+carries absolute URLs on another host in its ``description`` and ``tags``, and
+hosts four Apps, so its configurations are qualified by member; one of them,
+``idle_sensor``, collides with a primary App and runs no node. Both declare an
+Area ``plant``, where the peer's Component ``brake-ecu`` hosts one node, and a
+Function ``aux``, whose peer side is one node with a parameter named
+``ns:gain``.
 """
 
 import os
+import sys
 import tempfile
 import time
 import unittest
 from urllib.parse import quote
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import ExecuteProcess, SetEnvironmentVariable, TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -63,6 +69,25 @@ REMOTE_CAL = 'remote_calibration'
 FUNCTION = 'line'
 PARAM = 'calibration_offset'
 PEER_COMPONENT = 'remote-ecu'
+IDLE = 'idle_sensor'
+RENAMED_IDLE = f'{PEER_NAME}__{IDLE}'
+AREA = 'plant'
+PLANT_CAL = 'plant_calibration'
+AUX = 'aux'
+COLON_APP = 'colon_params'
+COLON_PARAM = 'ns:gain'
+# A ROS 2 node whose one parameter name holds a colon, which rclpy and rclcpp accept.
+COLON_NODE = f"""
+import rclpy
+from rclpy.executors import ExternalShutdownException
+rclpy.init()
+node = rclpy.create_node('{COLON_APP}')
+node.declare_parameter('{COLON_PARAM}', 2.5)
+try:
+    rclpy.spin(node)
+except (KeyboardInterrupt, ExternalShutdownException):
+    pass
+"""
 # An absolute URL on another host whose path reads like an entity URI.
 EXTERNAL_MANUAL = 'https://vendor.example/api/v1/components/ecu/manual'
 EXTERNAL_SHEET = f'https://vendor.example/api/v1/components/{PEER_COMPONENT}/datasheet'
@@ -74,6 +99,9 @@ metadata:
   version: "1.0.0"
 config:
   unmanifested_nodes: ignore
+areas:
+  - id: {AREA}
+    name: "Plant"
 components:
   - id: primary-ecu
     name: "Primary ECU"
@@ -84,6 +112,9 @@ apps:
     ros_binding:
       node_name: shared_leaf
       namespace: /powertrain/shared
+  - id: {IDLE}
+    name: "Idle (primary)"
+    is_located_on: primary-ecu
   - id: {LOCAL_CAL}
     name: "Local Calibration"
     is_located_on: primary-ecu
@@ -95,6 +126,10 @@ functions:
     name: "Line"
     hosted_by:
       - {LOCAL_CAL}
+  - id: {AUX}
+    name: "Aux"
+    hosted_by:
+      - {LOCAL_CAL}
 """
 
 PEER_MANIFEST = f"""\
@@ -104,12 +139,18 @@ metadata:
   version: "1.0.0"
 config:
   unmanifested_nodes: ignore
+areas:
+  - id: {AREA}
+    name: "Plant"
 components:
   - id: {PEER_COMPONENT}
     name: "Remote ECU"
     description: "{EXTERNAL_MANUAL}"
     tags:
       - "{EXTERNAL_SHEET}"
+  - id: brake-ecu
+    name: "Brake ECU"
+    area: {AREA}
 apps:
   - id: {SHARED}
     name: "Shared (peer)"
@@ -123,11 +164,30 @@ apps:
     ros_binding:
       node_name: calibration
       namespace: /chassis/brakes
+  - id: {IDLE}
+    name: "Idle (peer)"
+    is_located_on: {PEER_COMPONENT}
+  - id: {COLON_APP}
+    name: "Colon Params"
+    is_located_on: {PEER_COMPONENT}
+    ros_binding:
+      node_name: {COLON_APP}
+      namespace: /chassis/aux
+  - id: {PLANT_CAL}
+    name: "Plant Calibration"
+    is_located_on: brake-ecu
+    ros_binding:
+      node_name: calibration
+      namespace: /chassis/plant
 functions:
   - id: {FUNCTION}
     name: "Line"
     hosted_by:
       - {REMOTE_CAL}
+  - id: {AUX}
+    name: "Aux"
+    hosted_by:
+      - {COLON_APP}
 """
 
 
@@ -177,6 +237,10 @@ def generate_test_description():
         node('demo_shared_leaf', 'shared_leaf', '/chassis/shared', peer_env),
         node('demo_calibration_service', 'calibration', '/powertrain/engine'),
         node('demo_calibration_service', 'calibration', '/chassis/brakes', peer_env),
+        node('demo_calibration_service', 'calibration', '/chassis/plant', peer_env),
+        ExecuteProcess(
+            cmd=[sys.executable, '-c', COLON_NODE, '--ros-args', '-r', '__ns:=/chassis/aux'],
+            additional_env=peer_env, output='screen'),
         create_fault_manager_node(rosbag_enabled=False),
         create_fault_manager_node(rosbag_enabled=False, extra_env=peer_env),
     ])
@@ -352,6 +416,39 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         ids = [item.get('id') for item in self._listed()]
         self.assertEqual(len(ids), 2, ids)
         self.assertEqual(len(set(ids)), 2, f'one id offered for two parameters: {ids}')
+
+    def _listed_by(self, entity_path, source):
+        """Poll the configurations of `entity_path` until it lists an item of `source`."""
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        items = []
+        while time.monotonic() < deadline:
+            response = requests.get(f'{PRIMARY_URL}/{entity_path}/configurations', timeout=15)
+            if response.status_code == 200:
+                items = response.json().get('items', [])
+                mine = [i for i in items if i.get('x-medkit', {}).get('source') == source]
+                if mine:
+                    return mine
+            time.sleep(DISCOVERY_INTERVAL)
+        self.fail(f'{entity_path} lists nothing of {source}: {[i.get("id") for i in items]}')
+
+    def _value(self, entity_path, config_id):
+        response = requests.get(
+            f'{PRIMARY_URL}/{entity_path}/configurations/{quote(config_id, safe="")}', timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_a_merged_area_lists_the_parameters_of_a_one_node_peer(self):
+        ids = [item.get('id') for item in self._listed_by(f'areas/{AREA}', PLANT_CAL)]
+        self.assertIn(f'{PLANT_CAL}:{PARAM}', ids)
+        value = self._value(f'areas/{AREA}', f'{PLANT_CAL}:{PARAM}')
+        node = value.get('x-medkit', {}).get('ros2', {}).get('node')
+        self.assertEqual(node, '/chassis/plant/calibration', value)
+
+    def test_a_colon_named_parameter_of_a_one_node_peer_is_listed_and_addressed(self):
+        ids = [item.get('id') for item in self._listed_by(f'functions/{AUX}', COLON_APP)]
+        self.assertIn(f'{COLON_APP}:{COLON_PARAM}', ids)
+        value = self._value(f'functions/{AUX}', f'{COLON_APP}:{COLON_PARAM}')
+        self.assertEqual(value.get('data'), 2.5, value)
 
     def test_each_listed_configuration_id_writes_the_node_that_listed_it(self):
         listed = self._listed()
