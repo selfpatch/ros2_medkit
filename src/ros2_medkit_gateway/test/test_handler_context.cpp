@@ -892,6 +892,66 @@ TEST_F(HandlerContextForwardingTest, TypedMultipartWrapperForwardsRemoteEntityUp
   expect_proxied_peer_unavailable(r);
 }
 
+TEST_F(HandlerContextForwardingTest, AForwardedDetailOfAnotherEntityIsRefusedAsAnInvalidAnswer) {
+  // The peer answers the detail of its Component `remote_sensor` as an App,
+  // and the detail of its App `remote_driver` as the App `admin`.
+  httplib::Server peer;
+  peer.Get("/api/v1/components/remote_sensor", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"id":"remote_sensor","name":"Remote Sensor","type":"app"})", "application/json");
+  });
+  peer.Get("/api/v1/apps/remote_driver", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"id":"admin","name":"Admin","type":"app"})", "application/json");
+  });
+  const int peer_port = peer.bind_to_any_port("127.0.0.1");
+  std::thread peer_thread([&peer]() {
+    peer.listen_after_bind();
+  });
+  // stop() only interrupts a server that is already listening.
+  peer.wait_until_ready();
+
+  AggregationConfig agg_config;
+  agg_config.enabled = true;
+  agg_config.timeout_ms = 2000;
+  AggregationConfig::PeerConfig peer_config;
+  peer_config.url = "http://127.0.0.1:" + std::to_string(peer_port);
+  peer_config.name = "peer_subsystem";
+  agg_config.peers.push_back(peer_config);
+  AggregationManager answering(agg_config);
+
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(&answering);
+
+  openapi::RouteRegistry reg;
+  for (const std::string collection : {"components", "apps"}) {
+    std::function<http::Result<dto::FwdAck>(http::TypedRequest)> handler =
+        [&ctx, collection](const http::TypedRequest & req) -> http::Result<dto::FwdAck> {
+      auto entity = ctx.validate_entity_for_route(req, collection == "apps" ? "remote_driver" : "remote_sensor");
+      if (!entity) {
+        return tl::unexpected(forwarded_or_error(entity.error()));
+      }
+      return dto::FwdAck{"ok"};
+    };
+    reg.get<dto::FwdAck>("/" + collection + "/{id}", std::move(handler)).tag("Test").summary("forwarded detail");
+  }
+
+  auto s = start_fwd_server(reg);
+  httplib::Client cli("127.0.0.1", s.port);
+  const auto expect_refused = [](const httplib::Result & r, const std::string & said) {
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->status, 502) << r->body;
+    auto body = nlohmann::json::parse(r->body, nullptr, false);
+    ASSERT_FALSE(body.is_discarded()) << r->body;
+    EXPECT_EQ(body.value("error_code", ""), ERR_VENDOR_ERROR);
+    EXPECT_EQ(body.value("vendor_code", ""), ERR_X_MEDKIT_PEER_INVALID_RESPONSE);
+    EXPECT_NE(body.value("message", "").find(said), std::string::npos) << r->body;
+  };
+  expect_refused(cli.Get("/api/v1/components/remote_sensor"), "as 'app' rather than 'component'");
+  expect_refused(cli.Get("/api/v1/apps/remote_driver"), "describes entity 'admin'");
+
+  peer.stop();
+  peer_thread.join();
+}
+
 TEST_F(HandlerContextForwardingTest, TypedValidateCollectionAccess_SupportedReturnsSuccess) {
   EntityInfo entity;
   entity.type = EntityType::COMPONENT;
