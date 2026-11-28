@@ -66,7 +66,11 @@ Core Parameters
        a client waits on across every peer at once. Increase for high-latency
        networks. The health check caps its read budget at 1000 ms too, because
        an unresponsive peer is unhealthy whether the gateway waits one second
-       or five. A peer's host name is resolved within the connect budget, by
+       or five. A ``/health`` that fails is asked once more at once, and only
+       a second failure in a row marks the peer offline: one late answer from
+       a peer with every worker busy would otherwise drop it from every
+       fan-out until the next refresh. A failing check therefore takes up to
+       twice its budget. A peer's host name is resolved within the connect budget, by
        this gateway before the call rather than by its HTTP client inside it,
        so a resolver that does not answer costs a call at most that budget: the
        call fails as the peer being unreachable, naming the host. A read budget

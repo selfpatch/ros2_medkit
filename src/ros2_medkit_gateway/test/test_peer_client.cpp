@@ -2085,3 +2085,42 @@ TEST(PeerClientFieldTypes, an_item_whose_name_is_not_a_string_fails_the_fetch) {
   auto result = client.fetch_entities();
   EXPECT_FALSE(result.has_value());
 }
+
+// =============================================================================
+// Health check: one missed check
+// =============================================================================
+
+TEST(PeerClientHealthRecheck, a_peer_that_misses_one_check_and_answers_the_next_stays_healthy) {
+  std::atomic<int> asked{0};
+  httplib::Server svr;
+  svr.Get("/api/v1/health", [&asked](const httplib::Request &, httplib::Response & res) {
+    if (asked.fetch_add(1) == 0) {
+      // Every worker of the peer busy: the first answer comes after the read budget.
+      std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    }
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  ScopedServer running(svr);
+  // Health read budget 300 ms.
+  PeerClient client(running.url(), "busy_peer", 300);
+
+  client.check_health();
+  EXPECT_TRUE(client.is_healthy()) << "one late /health marked a live peer unhealthy";
+  EXPECT_EQ(asked.load(), 2);
+}
+
+TEST(PeerClientHealthRecheck, a_peer_that_misses_two_checks_in_a_row_is_unhealthy) {
+  std::atomic<int> asked{0};
+  httplib::Server svr;
+  svr.Get("/api/v1/health", [&asked](const httplib::Request &, httplib::Response & res) {
+    ++asked;
+    res.status = 503;
+    res.set_content(R"({"status":"busy"})", "application/json");
+  });
+  ScopedServer running(svr);
+  PeerClient client(running.url(), "failing_peer", 300);
+
+  client.check_health();
+  EXPECT_FALSE(client.is_healthy());
+  EXPECT_EQ(asked.load(), 2) << "the failed check was not asked again exactly once";
+}
