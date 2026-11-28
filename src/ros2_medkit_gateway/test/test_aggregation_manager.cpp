@@ -2803,13 +2803,17 @@ TEST(PeerIdRewrite, relationship_ids_of_x_medkit_are_rewritten_and_references_to
   cache_with_peer_a_renames(cache);
   nlohmann::json body = {{"x-medkit",
                           {{"parent_area_id", "zone"},
+                           {"area", "zone"},
                            {"component_id", "gone"},
+                           {"parentComponentId", "gone"},
                            {"dependsOn", {"gone", "keep"}},
                            {"hosts", {"shared", "gone"}}}}};
   EXPECT_EQ(rewrite_to_served_ids(body, "peer_a", cache), ServedIdRewrite::kRewritten);
   const auto & xm = body["x-medkit"];
   EXPECT_EQ(xm["parent_area_id"], "peer_a__zone");
+  EXPECT_EQ(xm["area"], "peer_a__zone");
   EXPECT_FALSE(xm.contains("component_id"));
+  EXPECT_FALSE(xm.contains("parentComponentId"));
   EXPECT_EQ(xm["dependsOn"], nlohmann::json::array({"keep"}));
   EXPECT_EQ(xm["hosts"], nlohmann::json::array({"peer_a__shared"}));
 }

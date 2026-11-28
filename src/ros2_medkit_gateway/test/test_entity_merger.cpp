@@ -881,7 +881,9 @@ TEST(EntityMergerCrossType, references_to_a_dropped_entity_are_removed) {
   remote.areas = {make_area("x"), child};
   Component comp = make_component("c", "x");
   comp.depends_on = {"x", "other"};
-  remote.components = {comp, make_component("x"), make_component("other")};
+  Component subcomp = make_component("sub");
+  subcomp.parent_component_id = "x";
+  remote.components = {comp, make_component("x"), make_component("other"), subcomp};
   App app = make_app("a", "x");
   app.depends_on = {"x"};
   remote.apps = {make_app("x"), app};
@@ -906,6 +908,9 @@ TEST(EntityMergerCrossType, references_to_a_dropped_entity_are_removed) {
   ASSERT_NE(c, out.components.end());
   EXPECT_EQ(c->area, "");
   EXPECT_EQ(c->depends_on, std::vector<std::string>{"other"});
+  auto s = find(out.components, "sub");
+  ASSERT_NE(s, out.components.end());
+  EXPECT_EQ(s->parent_component_id, "");
   auto a = find(out.apps, "a");
   ASSERT_NE(a, out.apps.end());
   EXPECT_EQ(a->component_id, "");
