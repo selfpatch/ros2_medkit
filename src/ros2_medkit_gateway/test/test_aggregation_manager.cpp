@@ -3127,6 +3127,65 @@ TEST(AggregationManagerBareId, a_discovered_peer_that_announces_again_gets_its_b
   EXPECT_EQ(camera->source, "peer:d_a") << "after a goodbye, 'camera' stays with " << camera->source;
 }
 
+// A goodbye can arrive while a refresh is reading the peer. No real process
+// can order the two, so the peer's read is held open until the goodbye is in.
+TEST(AggregationManager, a_peer_removed_while_a_refresh_reads_it_leaves_no_declaration_behind) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  std::atomic<bool> hold{true};
+  DiscoveredPeerServer peer;
+  auto & svr = peer.server();
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  for (const char * route : {"/api/v1/areas", "/api/v1/components"}) {
+    svr.Get(route, [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"items":[]})", "application/json");
+    });
+  }
+  svr.Get("/api/v1/apps", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(nlohmann::json({{"items", {declared("old_app")}}}).dump(), "application/json");
+  });
+  svr.Get(R"(/api/v1/apps/([^/]+)/(operations|data))", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+  svr.Get("/api/v1/functions", [&](const httplib::Request &, httplib::Response & res) {
+    if (hold.exchange(false)) {
+      entered.set_value();
+      released.wait();
+    }
+    res.set_content(R"({"items":[]})", "application/json");
+  });
+
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 5000;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(peer.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+
+  auto refresh = std::async(std::launch::async, [&manager]() {
+    return manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  });
+  ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  manager.remove_discovered_peer("d_a");
+  release.set_value();
+  auto during = refresh.get();
+  ASSERT_NE(find_by_id(during.apps, "old_app"), nullptr) << "precondition: the held read completed";
+
+  // A peer of that name announces again and cannot be reached.
+  test_support::RefusedPort refused;
+  manager.add_discovered_peer("http://" + ip + ":" + std::to_string(refused.port()), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 0u);
+  auto after = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  EXPECT_EQ(find_by_id(after.apps, "old_app"), nullptr) << "the removed peer's declaration was replayed";
+}
+
 // =============================================================================
 // Peer ID rewrite of discovery responses
 // =============================================================================

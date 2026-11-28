@@ -1896,6 +1896,11 @@ a goodbye too. The peer order decides which peer keeps a colliding bare ID, so a
 peer that comes back gets its bare IDs back rather than finding them with a peer
 discovered after it. The map holds one entry per name ever added.
 
+A read of a peer that is in flight when the peer is removed still completes, and
+its result is merged into that refresh. ``remember_declaration`` records it only
+while the same ``PeerClient`` is still listed, under the lock that removal takes,
+so a removed peer's declaration is never recorded after its removal erased it.
+
 Static Peer Protection
 ~~~~~~~~~~~~~~~~~~~~~~
 
