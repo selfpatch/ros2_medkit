@@ -1068,6 +1068,40 @@ TEST(PeerClientHappyPath, fetch_entities_rejects_collection_exceeding_limit) {
   t.join();
 }
 
+TEST(PeerClientHappyPath, fetch_entities_rejects_nested_areas_exceeding_limit) {
+  httplib::Server svr;
+  svr.Get("/api/v1/areas", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"items":[{"id":"top","name":"Top"}]})", "application/json");
+  });
+  // One top-level Area plus 1000 subareas is 1001 areas, past MAX_ENTITIES_PER_COLLECTION = 1000.
+  svr.Get(R"(/api/v1/areas/([^/]+)/subareas)", [](const httplib::Request & req, httplib::Response & res) {
+    nlohmann::json items = nlohmann::json::array();
+    if (req.matches[1].str() == "top") {
+      for (int i = 0; i < 1000; ++i) {
+        items.push_back({{"id", "sub_" + std::to_string(i)}, {"name", "Sub " + std::to_string(i)}});
+      }
+    }
+    res.set_content(nlohmann::json({{"items", items}}).dump(), "application/json");
+  });
+
+  int port = svr.bind_to_any_port("127.0.0.1");
+  std::thread t([&]() {
+    svr.listen_after_bind();
+  });
+  svr.wait_until_ready();
+
+  PeerClient client("http://127.0.0.1:" + std::to_string(port), "oversized_peer", 5000);
+  auto result = client.fetch_entities();
+
+  ASSERT_FALSE(result.has_value());
+  EXPECT_TRUE(result.error().find("1001") != std::string::npos);
+  EXPECT_TRUE(result.error().find("subareas") != std::string::npos);
+  EXPECT_TRUE(result.error().find("1000") != std::string::npos);
+
+  svr.stop();
+  t.join();
+}
+
 // Asset-identity survives a full peer round-trip: a Component with an identity
 // nameplate is serialized via Component::to_json (as a peer would emit it under
 // x-medkit.identity), parsed back by PeerClient::fetch_entities, then merged into a
