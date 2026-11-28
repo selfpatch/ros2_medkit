@@ -207,19 +207,24 @@ std::optional<std::string> served_member_qualified_id(const std::shared_ptr<cons
                                                       const std::string & peer, const std::string & item_id);
 
 /// `uri`, an entity URI `peer` reported - `/api/v1/<collection>/<id>...`, or
-/// the same behind `http(s)://host` - with the entity it names named by the
+/// the same behind the scheme, host and port of `peer_url`, the peer's base
+/// URL - with the entity it names named by the
 /// ID this gateway serves it under (served_entity_id), read from `peer_ids`,
 /// the index of the generation the request was validated against, and always
 /// as a path on this gateway: an absolute URI loses the peer's scheme and
 /// authority, whether its ID is renamed or kept, so it resolves through this
 /// gateway - with the peer's authority, a served ID reached a peer that does
-/// not know it. Returns `uri` as it is when it names no entity, or is a path
-/// naming one the merge left alone, and std::nullopt when it names one this
-/// gateway does not serve: its ID there names another entity. For a header such
-/// as `Location`, which a peer builds from the route it received - a route in
-/// its own IDs.
+/// not know it. An absolute URI on any other host or port is no entity URI of
+/// the peer's. The ID segment is percent-decoded before it is looked up
+/// (`camera%5Fdriver` is `camera_driver`) and written back decoded. Returns
+/// `uri` as it is when it names no entity, or is a path naming one the merge
+/// left alone, and std::nullopt when it names one this gateway does not serve,
+/// or its ID segment does not decode to a valid entity ID: its ID there names
+/// another entity, or none. For a header such as `Location`, which a peer
+/// builds from the route it received - a route in its own IDs.
 std::optional<std::string> served_entity_uri(const std::shared_ptr<const PeerIdIndex> & peer_ids,
-                                             const std::string & peer, const std::string & uri);
+                                             const std::string & peer, const std::string & peer_url,
+                                             const std::string & uri);
 
 /// `path` without the one trailing slash every route accepts, a query or
 /// fragment after it kept: the registry ends each route's pattern with `/?$`
@@ -266,8 +271,9 @@ std::optional<RelationshipItems> relationship_items(const std::string & path);
 /// the entity a detail route asked for - together with its `name`, which
 /// takes the served one as the listings show it; every
 /// entity URI - the self link, the resource collection links, the relationship
-/// links, relative or absolute, an absolute one written as a path on this
-/// gateway (served_entity_uri); and the relationship IDs `x-medkit` carries
+/// links, relative or absolute on `peer_url`'s scheme, host and port, an
+/// absolute one written as a path on this gateway (served_entity_uri); and the
+/// relationship IDs `x-medkit` carries
 /// (`parent_area_id`, `parentComponentId`, `dependsOn`, `area`,
 /// `component_id`, `hosts`). On a relationship collection (`items`, given),
 /// an item that names no type the walk recognizes - none, one that is not a
@@ -308,7 +314,7 @@ enum class ServedIdRewrite {
 /// grows by a fraction of its own size; only a body that names one renamed
 /// entity far more often than its own size would explain comes near it.
 inline constexpr size_t kMaxServedIdRewriteGrowth = 10 * 1024 * 1024;
-ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string & peer,
+ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string & peer, const std::string & peer_url,
                                       const std::shared_ptr<const PeerIdIndex> & peer_ids,
                                       std::optional<SovdEntityType> root_type = std::nullopt,
                                       std::optional<RelationshipItems> items = std::nullopt);

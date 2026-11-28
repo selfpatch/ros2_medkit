@@ -337,7 +337,8 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
 /// whichever entity holds `admin` here. A detail that names no type is of the
 /// route's, and its `id` and `name` are rewritten as that type's.
 void rewrite_forwarded_discovery(const httplib::Request & req, const std::string & peer_path, const std::string & peer,
-                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+                                 const std::string & peer_url, httplib::Response & res,
+                                 const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   if (req.method != "GET" || res.status != 200 || !is_discovery_route(req.path)) {
     return;
   }
@@ -379,7 +380,7 @@ void rewrite_forwarded_discovery(const httplib::Request & req, const std::string
   }
   // The items of a relationship collection are of the type the relationship
   // lists when they name none the walk recognizes.
-  switch (rewrite_to_served_ids(body, peer, peer_ids, detail_type, relationship_items(peer_path))) {
+  switch (rewrite_to_served_ids(body, peer, peer_url, peer_ids, detail_type, relationship_items(peer_path))) {
     case ServedIdRewrite::kUnchanged:
       return;
     case ServedIdRewrite::kTooDeep:
@@ -406,13 +407,13 @@ void rewrite_forwarded_discovery(const httplib::Request & req, const std::string
 /// collision that id is the local namesake's here, and an async execution or
 /// a lock followed through it would be looked up on the wrong entity. A
 /// `Location` naming an entity this gateway does not serve is removed.
-void translate_forwarded_location(httplib::Response & res, const std::string & peer,
+void translate_forwarded_location(httplib::Response & res, const std::string & peer, const std::string & peer_url,
                                   const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   if (!res.has_header("Location")) {
     return;
   }
   const auto location = res.get_header_value("Location");
-  auto served = served_entity_uri(peer_ids, peer, location);
+  auto served = served_entity_uri(peer_ids, peer, peer_url, location);
   if (served && *served == location) {
     return;
   }
@@ -518,9 +519,10 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     if (tl_forward_response != nullptr) {
       const std::string peer_path = path_on_peer(raw_req.path, entity_info);
       aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
-      rewrite_forwarded_discovery(raw_req, peer_path, entity_info.peer_name, *tl_forward_response,
+      rewrite_forwarded_discovery(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
                                   entity_info.peer_ids);
-      translate_forwarded_location(*tl_forward_response, entity_info.peer_name, entity_info.peer_ids);
+      translate_forwarded_location(*tl_forward_response, entity_info.peer_name, entity_info.peer_url,
+                                   entity_info.peer_ids);
     }
     return tl::unexpected(ErrorVariant{http::Forwarded{}});
   }
@@ -605,7 +607,7 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   if (tl_forward_response != nullptr) {
     aggregation_mgr_->forward_request(*peer, raw_req, *tl_forward_response,
                                       api_path("/" + collection + "/" + member_on_peer + "/" + member_resource_path));
-    translate_forwarded_location(*tl_forward_response, *peer, peer_ids);
+    translate_forwarded_location(*tl_forward_response, *peer, aggregation_mgr_->get_peer_url(*peer), peer_ids);
   }
   return MemberDispatch::kForwarded;
 }

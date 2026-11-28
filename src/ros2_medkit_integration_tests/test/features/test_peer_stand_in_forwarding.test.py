@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A real aggregator against three stand-in peers in this process.
+
+``vendor_peer`` declares App ``camera_driver`` and answers its executions with a
+``Location`` whose id is percent-encoded or plain. It declares App
+``mismatch_app`` whose forwarded detail names another entity.
+``hostile_peer`` lists Component ``sensor_y`` and answers its detail with an id
+that holds a newline. ``verbose_peer`` lists Component ``sensor_z`` and answers
+its detail with an id of several kilobytes.
+"""
+
+import http.server
+import json
+import threading
+import time
+import unittest
+
+import launch
+import launch_testing
+import launch_testing.actions
+import requests
+
+from ros2_medkit_test_utils.constants import (
+    ALLOWED_EXIT_CODES,
+    API_BASE_PATH,
+    DISCOVERY_INTERVAL,
+    DISCOVERY_TIMEOUT,
+    get_test_port,
+)
+from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+
+AGG_PORT = get_test_port(0)
+VENDOR_PORT = get_test_port(1)
+HOSTILE_PORT = get_test_port(2)
+VERBOSE_PORT = get_test_port(3)
+AGG_URL = f'http://127.0.0.1:{AGG_PORT}{API_BASE_PATH}'
+FORGED = '[WARN] [1700000000.000000000] [forged]: FORGED-LINE'
+LONG_ID = 'z' * 5000
+
+
+class _Peer(http.server.BaseHTTPRequestHandler):
+    GETS = {}
+
+    def do_GET(self):  # noqa: N802
+        if self.path == f'{API_BASE_PATH}/health':
+            self._send(200, {'status': 'healthy', 'timestamp': 0})
+        elif self.path in self.GETS:
+            self._send(200, self.GETS[self.path])
+        else:
+            self._send(200, {'items': []})
+
+    def _send(self, status, body, headers=()):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class _VendorPeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/apps': {'items': [
+            {'id': 'camera_driver', 'name': 'Camera Driver'},
+            {'id': 'mismatch_app', 'name': 'Mismatch'},
+        ]},
+        f'{API_BASE_PATH}/apps/camera_driver': {
+            'id': 'camera_driver', 'name': 'Camera Driver', 'type': 'app'},
+        f'{API_BASE_PATH}/apps/mismatch_app': {'id': 'admin', 'name': 'Admin', 'type': 'app'},
+    }
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get('Content-Length', '0'))
+        self.rfile.read(length)
+        prefix = f'{API_BASE_PATH}/apps/camera_driver/operations/'
+        if self.path == prefix + 'encoded/executions':
+            location = f'{API_BASE_PATH}/apps/camera%5Fdriver/operations/encoded/executions/e1'
+            self._send(202, {'id': 'e1', 'status': 'running'}, (('Location', location),))
+        elif self.path == prefix + 'plain/executions':
+            location = f'{API_BASE_PATH}/apps/camera_driver/operations/plain/executions/e2'
+            self._send(202, {'id': 'e2', 'status': 'running'}, (('Location', location),))
+        else:
+            self._send(404, {'error_code': 'resource-not-found', 'message': self.path})
+
+
+class _HostilePeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/components': {'items': [{'id': 'sensor_y', 'name': 'Y'}]},
+        f'{API_BASE_PATH}/components/sensor_y': {'id': 'sensor_y\n' + FORGED, 'name': 'Y'},
+    }
+
+
+class _VerbosePeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/components': {'items': [{'id': 'sensor_z', 'name': 'Z'}]},
+        f'{API_BASE_PATH}/components/sensor_z': {'id': LONG_ID, 'name': 'Z'},
+    }
+
+
+def generate_test_description():
+    for port, handler in ((VENDOR_PORT, _VendorPeer), (HOSTILE_PORT, _HostilePeer),
+                          (VERBOSE_PORT, _VerbosePeer)):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    aggregator = create_gateway_node(
+        port=AGG_PORT, name='stand_in_aggregator',
+        extra_params={
+            'server.host': '127.0.0.1',
+            'refresh_interval_ms': 1000,
+            'aggregation.enabled': True,
+            'aggregation.timeout_ms': 5000,
+            'aggregation.announce': False,
+            'aggregation.discover': False,
+            'aggregation.peer_urls': [f'http://127.0.0.1:{VENDOR_PORT}',
+                                      f'http://127.0.0.1:{HOSTILE_PORT}',
+                                      f'http://127.0.0.1:{VERBOSE_PORT}'],
+            'aggregation.peer_names': ['vendor_peer', 'hostile_peer', 'verbose_peer'],
+        })
+    return launch.LaunchDescription([
+        aggregator, launch_testing.actions.ReadyToTest(),
+    ]), {'aggregator': aggregator}
+
+
+class TestPeerStandInForwarding(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        ids = set()
+        while time.monotonic() < deadline:
+            try:
+                response = requests.get(f'{AGG_URL}/apps', timeout=5)
+                if response.status_code == 200:
+                    ids = {i.get('id') for i in response.json().get('items', [])}
+                    if {'camera_driver', 'mismatch_app'} <= ids:
+                        return
+            except requests.RequestException:
+                pass
+            time.sleep(DISCOVERY_INTERVAL)
+        raise AssertionError(f'vendor_peer never merged: {ids}')
+
+    def _execute(self, operation):
+        return requests.post(
+            f'{AGG_URL}/apps/camera_driver/operations/{operation}/executions',
+            json={}, timeout=15, allow_redirects=False)
+
+    def test_a_plain_location_is_passed_on(self):
+        response = self._execute('plain')
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(
+            response.headers.get('Location'),
+            f'{API_BASE_PATH}/apps/camera_driver/operations/plain/executions/e2')
+
+    def test_a_percent_encoded_location_keeps_its_address(self):
+        response = self._execute('encoded')
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(
+            response.headers.get('Location'),
+            f'{API_BASE_PATH}/apps/camera_driver/operations/encoded/executions/e1')
+
+
+@launch_testing.post_shutdown_test()
+class TestShutdown(unittest.TestCase):
+
+    def test_exit_codes(self, proc_info):
+        for info in proc_info:
+            self.assertIn(info.returncode, ALLOWED_EXIT_CODES,
+                          f'{info.process_name} exited with code {info.returncode}')

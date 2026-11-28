@@ -298,7 +298,8 @@ if(BUILD_TESTING)
     test_aggregated_colliding_node_names
     test_forward_auth_across_gateways
     test_peer_reduced_health
-    test_nested_peer_route_ids)
+    test_nested_peer_route_ids
+    test_renamed_peer_entity_forwarding)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # One gateway, plus a node of the same name in a second domain of the test's own.
@@ -403,7 +404,9 @@ if(BUILD_TESTING)
     test_procfs_domain_filter_switch 300
     # Several gateways and a demo node, with cases that wait for tokens, revoked
     # records and open streams to expire.
-    test_token_semantics 300)
+    test_token_semantics 300
+    test_renamed_peer_entity_forwarding 300
+    test_peer_stand_in_forwarding 300)
   # Names actually matched against a discovered test_name in the two loops
   # below. Checked against _MEDKIT_TEST_TIMEOUT_OVERRIDES itself after both
   # loops finish - see the FATAL_ERROR check at the end of this block - so a

@@ -463,8 +463,14 @@ classification pass over the full Component set:
   resolve through this gateway. With the peer's authority kept, a renamed
   link reached the peer with an ID it does not know, and a kept one bypassed
   this gateway for a peer a client may not reach, or may not be allowed to
-  call. An absolute URI that is not an entity URI - an external manual - is
-  left as sent. A reference to an
+  call. An absolute URI is the peer's entity URI only when its scheme, host
+  and port are those of the peer's base URL (``aggregation.peer_urls``, the
+  default port of the scheme when none is written); any other absolute URI -
+  an external manual, ``https://vendor.example/api/v1/components/ecu/manual``
+  - is no entity URI and is left as sent. The ID segment of an entity URI is
+  percent-decoded before it is looked up (RFC 3986 makes ``camera%5Fdriver``
+  and ``camera_driver`` one ID) and written back decoded; a segment that does
+  not decode to a valid entity ID names nothing here and is removed. A reference to an
   entity the merge dropped is removed - the collection item that describes
   it, the link or relationship field that names it, the entry of a list of
   IDs - because by the peer's ID it would name the local entity that took its
@@ -778,10 +784,16 @@ peer's id names the local namesake here, and a client following the
 same applies to every forwarded request, a member dispatched through a
 grouping entity or an entity forwarded whole, and a ``Location`` naming an
 entity this gateway does not serve is removed. A ``Location`` the peer wrote
-absolute (``http://peer:8080/api/v1/...``) is passed on as a path on this
-gateway (``/api/v1/...``), renamed or not: with the peer's authority and the
-served id it reached the peer with an id the peer does not know, and with the
-peer's own id it went round this gateway, to a peer a client may not reach.
+absolute on its own base URL (``http://peer:8080/api/v1/...``) is passed on as
+a path on this gateway (``/api/v1/...``), renamed or not: with the peer's
+authority and the served id it reached the peer with an id the peer does not
+know, and with the peer's own id it went round this gateway, to a peer a client
+may not reach. One on another host or port is no entity URI of the peer's and
+is passed on as sent. The id is read percent-decoded: a peer that writes
+``/apps/camera%5Fdriver/...`` for its ``camera_driver`` gets the ``Location``
+passed on as ``/apps/camera_driver/...``; read undecoded, the id names no
+entity the peer declared, and the only address of the execution would be
+removed.
 
 The member's own gateway is the only one that can answer: the ROS service, the
 topic and the parameter behind the id exist on its graph and nowhere else. What
