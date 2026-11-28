@@ -181,6 +181,7 @@ def test_after_an_action_waits_for_a_newer_observation_then_repeats(setup):
     obs = robot.get_observation()
     assert time.monotonic() - start >= 0.45
     assert obs['cam'][0, 0, 0] == 0  # still the first one
+    assert robot.observation_repeated
 
     robot.send_action(ACTION)
     threading.Timer(0.1, driver.publish, args=(3, 7.0)).start()
@@ -188,6 +189,7 @@ def test_after_an_action_waits_for_a_newer_observation_then_repeats(setup):
     obs = robot.get_observation()
     assert time.monotonic() - start < 0.45
     assert obs['cam'][0, 0, 0] == 7
+    assert not robot.observation_repeated
 
 
 def test_without_an_action_returns_at_once(setup):
@@ -239,3 +241,10 @@ def test_values_round_trip_through_the_wire(setup):
     assert np.degrees(sent[:5]) == pytest.approx([10.0, -20.0, 30.0, 0.0, 5.0])
     low, high = -0.17453292519943295, 1.7453292519943295
     assert sent[5] == pytest.approx(low + 0.5 * (high - low))
+
+
+def test_camera_sources_name_the_publishing_node(setup):
+    driver, robot = setup
+    connect(driver, robot)
+    expected = {'cam': driver.node.get_fully_qualified_name()}
+    assert wait_for(lambda: robot.camera_sources == expected), robot.camera_sources
