@@ -621,6 +621,135 @@ TEST_F(HandlerContextForwardingTest, TypedValidateEntityForRoute_ForwardedWhenRe
 }
 
 // =============================================================================
+// Entities retained from a silent peer
+//
+// The retained Areas and the Function are routed to peer_subsystem and
+// unavailable. silent_zone has only a retained member; mixed_zone and mixed_fn
+// have a member this gateway serves.
+// =============================================================================
+
+namespace {
+
+void seed_retained_entities(ThreadSafeEntityCache & cache) {
+  const std::string peer = "peer_subsystem";
+  const std::string tag = "peer:" + peer;
+
+  Area silent_zone;
+  silent_zone.id = "silent_zone";
+  silent_zone.name = "Silent Zone";
+  Area mixed_zone;
+  mixed_zone.id = "mixed_zone";
+  mixed_zone.name = "Mixed Zone";
+  for (Area * area : {&silent_zone, &mixed_zone}) {
+    area->source = tag;
+    area->contributors = {tag};
+    area->routed_to = peer;
+    area->available = false;
+  }
+
+  Component retained_ecu;
+  retained_ecu.id = "silent_zone_ecu";
+  retained_ecu.name = "Silent Zone ECU";
+  retained_ecu.area = "silent_zone";
+  retained_ecu.source = tag;
+  retained_ecu.contributors = {tag};
+  retained_ecu.routed_to = peer;
+  retained_ecu.available = false;
+
+  Component local_ecu;
+  local_ecu.id = "mixed_zone_ecu";
+  local_ecu.name = "Mixed Zone ECU";
+  local_ecu.area = "mixed_zone";
+  local_ecu.source = "manifest";
+  local_ecu.contributors = {"local"};
+
+  Function mixed_fn;
+  mixed_fn.id = "mixed_fn";
+  mixed_fn.name = "Mixed Function";
+  mixed_fn.hosts = {"mixed_zone_ecu"};
+  mixed_fn.source = tag;
+  mixed_fn.contributors = {tag};
+  mixed_fn.routed_to = peer;
+  mixed_fn.available = false;
+
+  App retained_app;
+  retained_app.id = "retained_app";
+  retained_app.name = "Retained App";
+  retained_app.component_id = "silent_zone_ecu";
+  retained_app.source = tag;
+  retained_app.contributors = {tag};
+  retained_app.routed_to = peer;
+  retained_app.available = false;
+
+  cache.update_all({silent_zone, mixed_zone}, {retained_ecu, local_ecu}, {retained_app}, {mixed_fn});
+}
+
+httplib::Request make_request(const std::string & method, const std::string & path) {
+  httplib::Request req = make_request_with_path(path);
+  req.method = method;
+  return req;
+}
+
+void expect_not_responding(const http::ValidatorResult<EntityInfo> & result, const std::string & what) {
+  ASSERT_FALSE(result.has_value()) << what << " was served";
+  ASSERT_TRUE(std::holds_alternative<ErrorInfo>(result.error())) << what << " was forwarded";
+  const auto & err = std::get<ErrorInfo>(result.error());
+  EXPECT_EQ(err.http_status, 504) << what;
+  EXPECT_EQ(err.code, ERR_NOT_RESPONDING) << what;
+}
+
+}  // namespace
+
+TEST_F(HandlerContextForwardingTest, RetainedGroupingWithoutAReachableMemberAnswers504OnAResourceRoute) {
+  seed_retained_entities(const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache()));
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(agg_mgr_.get());
+
+  auto data_req = make_request("GET", "/api/v1/areas/silent_zone/data");
+  expect_not_responding(ctx.validate_entity_for_route(http::TypedRequest(data_req), "silent_zone"),
+                        "GET areas/silent_zone/data");
+
+  auto detail_req = make_request("GET", "/api/v1/areas/silent_zone");
+  auto detail = ctx.validate_entity_for_route(http::TypedRequest(detail_req), "silent_zone");
+  ASSERT_TRUE(detail.has_value()) << "the detail of a retained Area is served from its declaration";
+  EXPECT_FALSE(detail->available);
+}
+
+TEST_F(HandlerContextForwardingTest, RetainedGroupingIsServedForReadsWhileAMemberIsReachable) {
+  seed_retained_entities(const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache()));
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(agg_mgr_.get());
+
+  for (const char * method : {"GET", "HEAD"}) {
+    auto area_req = make_request(method, "/api/v1/areas/mixed_zone/data");
+    auto area = ctx.validate_entity_for_route(http::TypedRequest(area_req), "mixed_zone");
+    ASSERT_TRUE(area.has_value()) << method << " areas/mixed_zone/data was not served from its members";
+    EXPECT_FALSE(area->available);
+    auto fn_req = make_request(method, "/api/v1/functions/mixed_fn/data");
+    auto fn = ctx.validate_entity_for_route(http::TypedRequest(fn_req), "mixed_fn");
+    ASSERT_TRUE(fn.has_value()) << method << " functions/mixed_fn/data was not served from its hosts";
+    EXPECT_FALSE(fn->available);
+  }
+}
+
+TEST_F(HandlerContextForwardingTest, RetainedAppIsHandedBackOnlyToAHandlerThatServesTheDeclaration) {
+  seed_retained_entities(const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache()));
+  HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+  ctx.set_aggregation_manager(agg_mgr_.get());
+
+  auto refused_req = make_request("GET", "/api/v1/apps/retained_app/status");
+  expect_not_responding(ctx.validate_entity_for_route(http::TypedRequest(refused_req), "retained_app"),
+                        "GET apps/retained_app/status with the default access");
+
+  auto served_req = make_request("GET", "/api/v1/apps/retained_app/status");
+  auto served =
+      ctx.validate_entity_for_route(http::TypedRequest(served_req), "retained_app", RetainedAccess::kServeDeclaration);
+  ASSERT_TRUE(served.has_value()) << "kServeDeclaration did not hand the retained App back";
+  EXPECT_EQ(served->type, EntityType::APP);
+  EXPECT_FALSE(served->available);
+}
+
+// =============================================================================
 // Aggregation forwarding through the typed wrappers (regression).
 //
 // validate_entity_for_route only streams a remote-peer response when the typed
