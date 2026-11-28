@@ -1968,3 +1968,89 @@ TEST(PeerResolver, after_cancel_a_lookup_is_not_waited_for) {
   resolver.cancel();
   EXPECT_TRUE(resolver.resolve(std::chrono::seconds(10)).outcome == PeerResolver::Outcome::kCanceled);
 }
+
+namespace {
+
+/// A peer named by host name that answers /health; thread starts refused
+/// through RLIMIT_NPROC for one check. The exit status says what happened.
+int check_a_named_peer_while_no_thread_can_start() {
+  // The thread limit counts per real user and does not hold for root.
+  if (::geteuid() == 0) {
+    constexpr uid_t kNobody = 65534;
+    if (::setresuid(kNobody, kNobody, kNobody) != 0) {
+      std::fprintf(stderr, "premise: could not leave root: %s\n", std::strerror(errno));
+      return 2;
+    }
+    // A change of user makes the process undumpable, which stops a sanitizer's
+    // leak check at exit from attaching to its own threads.
+    ::prctl(PR_SET_DUMPABLE, 1);
+  }
+  httplib::Server svr;
+  svr.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  ScopedServer running(svr);
+  const auto port = running.url().substr(running.url().rfind(':') + 1);
+  PeerClient client("http://localhost:" + port, "named_peer", 1000);
+  client.check_health();
+  if (!client.is_healthy()) {
+    std::fprintf(stderr, "premise: the peer resolves and answers\n");
+    return 3;
+  }
+
+  rlimit saved{};
+  if (::getrlimit(RLIMIT_NPROC, &saved) != 0) {
+    std::fprintf(stderr, "premise: getrlimit: %s\n", std::strerror(errno));
+    return 4;
+  }
+  rlimit none = saved;
+  none.rlim_cur = 1;
+  if (::setrlimit(RLIMIT_NPROC, &none) != 0) {
+    std::fprintf(stderr, "premise: setrlimit: %s\n", std::strerror(errno));
+    return 4;
+  }
+  bool started = true;
+  try {
+    std::thread([]() {}).join();
+  } catch (const std::system_error &) {
+    started = false;
+  }
+  std::string threw;
+  if (!started) {
+    try {
+      client.check_health();
+    } catch (const std::system_error & e) {
+      threw = e.what();
+    }
+  }
+  const bool healthy_without_threads = client.is_healthy();
+  ::setrlimit(RLIMIT_NPROC, &saved);
+  if (started) {
+    std::fprintf(stderr, "premise: a thread started under the limit\n");
+    return 5;
+  }
+  if (!threw.empty()) {
+    std::fprintf(stderr, "check_health threw when no lookup thread could start: %s\n", threw.c_str());
+    return 6;
+  }
+  if (healthy_without_threads) {
+    std::fprintf(stderr, "the peer was healthy although its name could not be looked up\n");
+    return 7;
+  }
+
+  client.check_health();
+  if (!client.is_healthy()) {
+    std::fprintf(stderr, "the peer is unreachable after the thread limit was lifted\n");
+    return 8;
+  }
+  return 0;
+}
+
+}  // namespace
+
+// The case changes the process's thread limit, and as root its user, so it
+// runs in a child of its own: the binary is re-executed for it.
+TEST(PeerResolverDeathTest, a_lookup_thread_that_cannot_start_fails_the_call_and_the_next_call_looks_up_again) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(std::exit(check_a_named_peer_while_no_thread_can_start()), ::testing::ExitedWithCode(0), "");
+}

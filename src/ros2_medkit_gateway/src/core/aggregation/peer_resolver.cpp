@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -115,11 +116,15 @@ PeerResolver::Result PeerResolver::resolve(std::chrono::milliseconds timeout) {
       start = pending_->done;
     }
     if (start) {
-      pending_ = std::make_shared<Lookup>();
+      auto started = std::make_shared<Lookup>();
       // Detached on purpose: a lookup the resolver does not answer cannot be
       // interrupted, and joining it is the wait this class exists to bound.
       // The thread owns its share of the lookup and touches nothing else.
-      std::thread([lookup = pending_, host = host_, port = port_]() {
+      //
+      // pending_ names the lookup only once its thread runs. A thread that
+      // cannot start (the thread limit) fails this call, and the next call
+      // starts a lookup again rather than wait for one nobody makes.
+      auto look_up = [lookup = started, host = host_, port = port_]() {
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -141,7 +146,13 @@ PeerResolver::Result PeerResolver::resolve(std::chrono::milliseconds timeout) {
         lookup->addresses = std::move(addresses);
         lookup->done = true;
         lookup->answered.notify_all();
-      }).detach();
+      };
+      try {
+        std::thread(std::move(look_up)).detach();
+      } catch (const std::system_error &) {
+        return {Outcome::kFailed, {}};
+      }
+      pending_ = std::move(started);
     }
     lookup = pending_;
   }
