@@ -19,8 +19,9 @@ Two gateways in hybrid mode. Both declare Function ``vehicle_health``, so the
 aggregator serves a merged Function with one local member and one peer member,
 each running ``long_calibration``. Both action servers are subprocesses, so the
 test can stop them while a goal runs. setUpClass starts one goal on each member
-through the Function, stops both servers, and waits until both gateways stop
-listing the operations.
+through the Function and one through another entity of each gateway (the
+aggregator's Area, the peer's own Function), stops both servers, and waits
+until both gateways stop listing the operations.
 """
 
 import os
@@ -249,6 +250,19 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
         assert cls.local_post.status_code == 202, cls.local_post.text
         cls.local_id = cls.local_post.json()['id']
 
+        # One goal on another entity of each gateway, on the same action: no
+        # list below may hold it.
+        area_post = requests.post(
+            _executions_url(PRIMARY_URL, 'areas/vehicle', LOCAL_QUALIFIED),
+            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
+        assert area_post.status_code == 202, area_post.text
+        cls.local_foreign_id = area_post.json()['id']
+        peer_function_post = requests.post(
+            _executions_url(PEER_URL, function_path, OPERATION),
+            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
+        assert peer_function_post.status_code == 202, peer_function_post.text
+        cls.peer_foreign_id = peer_function_post.json()['id']
+
         def executing(url):
             def check():
                 response = requests.get(url, timeout=10)
@@ -344,7 +358,9 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
         response = requests.get(
             _executions_url(PRIMARY_URL, f'functions/{FUNCTION}', PEER_QUALIFIED), timeout=20)
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertIn(self.peer_id, [i.get('id') for i in response.json().get('items', [])])
+        listed = [i.get('id') for i in response.json().get('items', [])]
+        self.assertIn(self.peer_id, listed)
+        self.assertNotIn(self.peer_foreign_id, listed)
 
     def test_get_local_execution_through_function_qualified_id(self):
         response = requests.get(
@@ -356,7 +372,9 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
         response = requests.get(
             _executions_url(PRIMARY_URL, f'functions/{FUNCTION}', LOCAL_QUALIFIED), timeout=20)
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertIn(self.local_id, [i.get('id') for i in response.json().get('items', [])])
+        listed = [i.get('id') for i in response.json().get('items', [])]
+        self.assertIn(self.local_id, listed)
+        self.assertNotIn(self.local_foreign_id, listed)
 
     def test_get_execution_on_peer_app(self):
         response = requests.get(
@@ -367,7 +385,9 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
         response = requests.get(
             _executions_url(PEER_URL, f'apps/{PEER_APP}', OPERATION), timeout=20)
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertIn(self.peer_id, [i.get('id') for i in response.json().get('items', [])])
+        listed = [i.get('id') for i in response.json().get('items', [])]
+        self.assertIn(self.peer_id, listed)
+        self.assertNotIn(self.peer_foreign_id, listed)
 
 
 class PostBeforeCacheRefreshTest(unittest.TestCase):
