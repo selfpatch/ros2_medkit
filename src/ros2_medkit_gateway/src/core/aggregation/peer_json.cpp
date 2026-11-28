@@ -14,6 +14,8 @@
 
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
 
+#include <algorithm>
+
 namespace ros2_medkit_gateway {
 
 PeerJsonShape judge_peer_json(const std::string & text, size_t max_depth, size_t max_values) {
@@ -83,6 +85,28 @@ std::string describe_peer_json_shape(PeerJsonShape shape) {
       break;
   }
   return {};
+}
+
+std::string quote_peer_text(const std::string & text) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string quoted;
+  quoted.reserve(std::min(text.size(), kMaxQuotedPeerTextBytes) + 3);
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    const bool printable = byte >= 0x20 && byte < 0x7f && c != '\\';
+    if (quoted.size() + (printable ? 1 : 4) > kMaxQuotedPeerTextBytes) {
+      quoted += "...";
+      break;
+    }
+    if (printable) {
+      quoted += c;
+    } else {
+      quoted += "\\x";
+      quoted += kHex[byte >> 4];
+      quoted += kHex[byte & 0x0f];
+    }
+  }
+  return quoted;
 }
 
 }  // namespace ros2_medkit_gateway

@@ -376,7 +376,8 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
 /// included - is refused (502). Served, a detail of the peer's App `sensor`
 /// saying it is App `admin` would present as this gateway's account of
 /// whichever entity holds `admin` here. A detail that names no type is of the
-/// route's, and its `id` and `name` are rewritten as that type's.
+/// route's, and its `id` and `name` are rewritten as that type's. The id and
+/// type the peer said go into the message through quote_peer_text.
 void rewrite_forwarded_discovery(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
                                  httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   if (const auto shape = judge_peer_json(res.body); shape != PeerJsonShape::kAcceptable) {
@@ -396,8 +397,8 @@ void rewrite_forwarded_discovery(const std::string & peer_path, const std::strin
     if (said != asked) {
       refuse_forwarded_discovery(res, peer,
                                  said.empty() ? "names no entity for '" + asked + "'"
-                                              : "describes entity '" + said + "' rather than the '" + asked +
-                                                    "' it was asked for");
+                                              : "describes entity '" + quote_peer_text(said) + "' rather than the '" +
+                                                    asked + "' it was asked for");
       return;
     }
     const auto type = body.find("type");
@@ -409,8 +410,8 @@ void rewrite_forwarded_discovery(const std::string & peer_path, const std::strin
     }
     if (type != body.end() && type->get<std::string>() != route_type_name(segment->type)) {
       refuse_forwarded_discovery(res, peer,
-                                 "describes '" + asked + "' as '" + type->get<std::string>() + "' rather than '" +
-                                     route_type_name(segment->type) + "'");
+                                 "describes '" + asked + "' as '" + quote_peer_text(type->get<std::string>()) +
+                                     "' rather than '" + route_type_name(segment->type) + "'");
       return;
     }
     detail_type = segment->type;
