@@ -63,8 +63,10 @@ struct Component {
   /// entity is being retained from its last known declaration. A retained
   /// entity stays addressable and reports why it cannot be reached.
   bool available{true};
-  std::vector<ServiceInfo> services;  ///< Services exposed by this component
-  std::vector<ActionInfo> actions;    ///< Actions exposed by this component
+  /// Services and actions of the component itself. Only plugin introspection
+  /// fills them, and such a component is plugin-owned: its executions are the plugin's.
+  std::vector<ServiceInfo> services;
+  std::vector<ActionInfo> actions;
   ComponentTopics topics;             ///< Topics this component publishes/subscribes
   std::optional<json> host_metadata;  ///< Host system metadata (for runtime default component)
   AssetIdentity identity;             ///< Asset-identity nameplate (merged across sources, per-field provenance)
