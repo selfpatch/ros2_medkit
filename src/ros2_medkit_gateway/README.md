@@ -348,7 +348,7 @@ answers: an action returns its goals, a service returns `200` with an empty
 `items` array (a service call completes inside its `POST` and leaves no
 execution resource), and an id naming no operation is `404` unless goals
 started under it are still tracked, as they are once its action server is
-gone. Goals live on the
+gone, or its node and with it the App runtime discovery made for it. Goals live on the
 gateway that sent them, so an id naming a peer-owned member is dispatched to
 that member's own route exactly as the `POST` was. That holds for the `POST` itself even before this gateway's cache holds the operation: the member answers, and `404`s an operation it lacks. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a

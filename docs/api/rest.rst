@@ -789,7 +789,9 @@ three distinct forms:
   executions is read from ``asynchronous_execution`` on the operation itself;
 - an id that names **no operation** is ``404 operation-not-found``, and an
   unknown member half is ``404 resource-not-found`` naming that half - so a typo
-  is never answered as an operation that simply has not been run.
+  is never answered as an operation that simply has not been run. Either id
+  answers the goals started under it that are still tracked instead, as the
+  execution routes do, once the action's server or the member's node is gone.
 
 Goals live on the gateway that sent them, so an id naming a peer-owned member is
 dispatched to that member's own route exactly as the ``POST`` was. A goal
@@ -1093,8 +1095,9 @@ Execute Operations
    the goals started through this entity; a service returns an empty ``items``
    array, because a service call leaves no execution resource behind. An id
    naming no operation is ``404``, unless goals started under it are still
-   tracked: while an action's server is gone the list answers those goals, as
-   the execution routes below do.
+   tracked: while an action's server is gone, or its node is, and with it the
+   app that runtime discovery made for it, the list answers those goals, as the
+   execution routes below do.
 
 ``GET /api/v1/components/{id}/operations/{operation_id}/executions/{execution_id}``
    Get execution status and result.

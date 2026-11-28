@@ -896,6 +896,13 @@ is found, not a second place for these routes to refuse a request. So a
 locally-owned execution is answered here exactly as before, and an id naming no
 goal gets the same ``404`` it always did.
 
+The list of an operation the cache does not resolve answers the goals tracked
+here that these routes answer under its id (``tracked_executions`` reads each
+goal as ``owned_goal`` does), so it answers while the item routes do. It does
+so before refusing a member half the entity no longer has - in runtime
+discovery an App leaves the cache with its node - and for an entity the cache no
+longer holds at all. A qualified id still goes to the member it names.
+
 The peer's ``Location`` header is carried back through the forward, because it
 is the only address of a resource that lives on the other side. The peer builds
 it from the route it received, which names the member by the peer's own id, so
