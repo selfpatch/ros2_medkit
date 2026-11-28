@@ -32,6 +32,11 @@ proves the record survives is used to prove the subscription attempt does: it
 is longer than any budget the trigger subsystem gives a single attempt, and at
 the end of it the trigger is required to deliver a real event.
 
+The window also holds a fault. Reported under the bare id of the trigger's
+entity while no entity holds that id, it names no entity type and is matched by
+id alone, so the restored trigger fires for it; its stream delivers the event
+once the entity is discovered and the stream can be opened.
+
 Nothing here is raced or timed. The restarted gateway lives on a DDS domain of
 its own, the only node that can put its entity on that domain is started by the
 test rather than by a clock, and the sweep cadence is pinned to the fastest the
@@ -51,7 +56,13 @@ from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
 from launch.event_handlers import OnProcessExit
 import launch_testing
 import launch_testing.actions
+import rclpy
+from rclpy.context import Context
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
 import requests
+from ros2_medkit_msgs.msg import Fault
+from ros2_medkit_msgs.srv import ReportFault
 
 from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
@@ -60,7 +71,11 @@ from ros2_medkit_test_utils.constants import (
     get_test_port,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
-from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
+from ros2_medkit_test_utils.launch_helpers import (
+    create_demo_nodes,
+    create_fault_manager_node,
+    create_gateway_node,
+)
 
 PORT_PRIMARY = get_test_port(0)
 PORT_RESTARTED = get_test_port(1)
@@ -113,6 +128,15 @@ RESOURCE_URI = f'/api/v1/apps/{APP_ID}/faults'
 DATA_TOPIC = '/powertrain/engine/temperature'
 DATA_RESOURCE_URI = f'/api/v1/apps/{APP_ID}/data{DATA_TOPIC}'
 
+# Reported under the bare id APP_ID on the restarted gateway's domain while no
+# entity there holds that id.
+UNHELD_ID_FAULT = 'UNHELD_ID_FAULT'
+
+# The topic the fault manager publishes fault events on, and the name of the
+# restarted gateway's node.
+FAULT_EVENTS_TOPIC = '/fault_manager/events'
+RESTARTED_GATEWAY_NODE = f'ros2_medkit_gateway_{PORT_RESTARTED}'
+
 
 def _gate_process(name, path):
     """Return a process that exits once ``path`` exists."""
@@ -161,12 +185,19 @@ def generate_test_description():
         actions=primary_demo + [launch_testing.actions.ReadyToTest()],
     )
 
+    # The restarted gateway's fault manager: the unheld-id fault goes through it.
+    restarted_fault_manager = create_fault_manager_node(
+        rosbag_enabled=False,
+        extra_env={'ROS_DOMAIN_ID': str(RESTARTED_DOMAIN)},
+    )
+
     restart_gate = _gate_process('restart_gate', GATE_RESTART)
     entity_gate = _gate_process('entity_gate', GATE_ENTITY)
 
     return (
         LaunchDescription([
             primary,
+            restarted_fault_manager,
             restart_gate,
             RegisterEventHandler(
                 OnProcessExit(target_action=restart_gate, on_exit=[restarted]),
@@ -246,6 +277,40 @@ def _wait_for_data_items(base_url, app_id, *, timeout=60.0):
     raise AssertionError(
         f'App {app_id!r} exposed no data items at {base_url} after {timeout}s'
     )
+
+
+def _wait_for_events_subscriber(node, node_name, *, timeout=30.0):
+    """Poll the graph until ``node_name`` subscribes to the fault events.
+
+    The fault manager publishes each event once, to the subscribers it has
+    matched at that moment. A gateway that has just started is not matched
+    yet, so a fault reported straight after its health check can be published
+    to nobody.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        subscribers = node.get_subscriptions_info_by_topic(FAULT_EVENTS_TOPIC)
+        if any(info.node_name == node_name for info in subscribers):
+            return
+        time.sleep(0.1)
+    raise AssertionError(
+        f'{node_name} does not subscribe to {FAULT_EVENTS_TOPIC} after {timeout}s'
+    )
+
+
+def _wait_for_fault_listed(base_url, fault_code, *, timeout=30.0):
+    """Poll /faults until the fault manager lists ``fault_code``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            r = requests.get(f'{base_url}/faults', timeout=5)
+            if r.status_code == 200 and any(
+                    f.get('fault_code') == fault_code for f in r.json().get('items', [])):
+                return
+        except requests.exceptions.RequestException:
+            pass
+        time.sleep(0.5)
+    raise AssertionError(f'Fault {fault_code!r} not listed at {base_url} after {timeout}s')
 
 
 def _collect_trigger_events(events_url, wanted, *, timeout):
@@ -342,6 +407,47 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
         # Both rows are in the shared store, which is the precondition the
         # restore path needs. Opening this gate starts the restarted gateway.
         _open_gate(GATE_RESTART)
+
+    def test_01_fault_reported_under_unheld_id(self):
+        """Report a fault under the trigger's entity id while no entity holds it.
+
+        test_05 reads what the restored trigger made of it.
+        """
+        _wait_for_health(BASE_URL_RESTARTED, timeout=60.0)
+        r = requests.get(f'{BASE_URL_RESTARTED}/apps/{APP_ID}', timeout=5)
+        self.assertEqual(
+            r.status_code, 404,
+            f'{APP_ID!r} must not exist on the restarted gateway when the fault is '
+            f'reported, got {r.status_code}',
+        )
+
+        context = Context()
+        rclpy.init(context=context, domain_id=RESTARTED_DOMAIN)
+        self.addCleanup(rclpy.shutdown, context=context)
+        node = Node('unheld_id_fault_reporter', context=context)
+        self.addCleanup(node.destroy_node)
+        executor = SingleThreadedExecutor(context=context)
+        executor.add_node(node)
+        self.addCleanup(executor.shutdown)
+        client = node.create_client(ReportFault, '/fault_manager/report_fault')
+        self.assertTrue(client.wait_for_service(timeout_sec=30.0), 'report_fault not available')
+        _wait_for_events_subscriber(node, RESTARTED_GATEWAY_NODE)
+        req = ReportFault.Request()
+        req.fault_code = UNHELD_ID_FAULT
+        req.event_type = ReportFault.Request.EVENT_FAILED
+        req.severity = Fault.SEVERITY_ERROR
+        req.source_id = APP_ID
+        future = client.call_async(req)
+        executor.spin_until_future_complete(future, timeout_sec=10.0)
+        self.assertTrue(future.done() and future.result().accepted, 'report_fault refused')
+
+        _wait_for_fault_listed(BASE_URL_RESTARTED, UNHELD_ID_FAULT)
+        r = requests.get(f'{BASE_URL_RESTARTED}/apps/{APP_ID}', timeout=5)
+        self.assertEqual(
+            r.status_code, 404,
+            f'{APP_ID!r} appeared on the restarted gateway while its fault was '
+            f'reported, got {r.status_code}',
+        )
 
     # @verifies REQ_INTEROP_096
     def test_02_restored_trigger_survives_until_entity_is_discovered(self):
@@ -479,6 +585,37 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
         self.assertTrue(
             any(self._data_trigger_id in line for line in notices),
             f'The notice does not name the trigger that is waiting: {notices}',
+        )
+
+    def test_05_restored_trigger_fired_for_fault_under_unheld_id(self):
+        """The restored trigger fired for the fault reported while no entity held its id.
+
+        The fault names no entity type, so it is matched by id alone. Its event
+        waits on the trigger until test_02's discovery lets the stream open.
+        """
+        self.assertTrue(
+            self._trigger_id,
+            'test_01 must set _trigger_id before test_05 runs',
+        )
+        _wait_for_app(BASE_URL_RESTARTED, APP_ID, timeout=60.0)
+        r = requests.get(
+            f'{BASE_URL_RESTARTED}/apps/{APP_ID}/triggers/{self._trigger_id}',
+            timeout=5,
+        )
+        self.assertEqual(r.status_code, 200, f'restored trigger: {r.status_code}: {r.text}')
+        events_url = (
+            f'{BASE_URL_RESTARTED}'
+            f'{r.json()["event_source"].removeprefix(API_BASE_PATH)}'
+        )
+        # A pending event is on the stream at once; 20 s outlasts the stream's
+        # 15 s keepalive, so an empty read means "never fired".
+        events = _collect_trigger_events(events_url, 1, timeout=20)
+
+        codes = [event.get('payload', {}).get('fault_code') for event in events]
+        self.assertIn(
+            UNHELD_ID_FAULT, codes,
+            f'The trigger restored on /apps/{APP_ID}/faults did not fire for the fault '
+            f'reported under {APP_ID!r} while no entity held that id: {events}',
         )
 
 
