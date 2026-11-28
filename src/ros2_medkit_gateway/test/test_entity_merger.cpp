@@ -947,3 +947,38 @@ TEST(EntityMergerCrossType, references_to_a_dropped_entity_are_removed) {
   EXPECT_EQ(f->hosts, std::vector<std::string>{"a"});
   EXPECT_TRUE(f->depends_on.empty());
 }
+
+// A replayed declaration of a silent peer yields a Component a live peer
+// contributes: it neither takes the route nor sets the reachability, and what
+// it declared of the Component is still merged. Without a live contributor it
+// claims the Component as any merge does.
+TEST(EntityMerger, replay_yields_a_component_only_to_a_live_contributor) {
+  Component retained = make_component("ecu", "zone", "peer:silent");
+  retained.tags = {"silent_tag"};
+  retained.description = "declared by silent";
+  retained.available = false;
+
+  Component live_peers = make_component("ecu", "", "peer:live");
+  live_peers.contributors = {"peer:live"};
+  EntityMerger yielding("silent");
+  yielding.set_replay({"peer:live"});
+  auto yielded = yielding.merge_components({live_peers}, {retained});
+  ASSERT_EQ(yielded.size(), 1u);
+  EXPECT_EQ(yielding.get_routing_table().count("ecu"), 0u) << "the replay took the route from the live peer";
+  EXPECT_TRUE(yielded[0].available) << "the replay set the reachability of a Component the live peer serves";
+  EXPECT_NE(std::find(yielded[0].contributors.begin(), yielded[0].contributors.end(), "peer:silent"),
+            yielded[0].contributors.end());
+  EXPECT_EQ(yielded[0].area, "zone");
+  EXPECT_NE(std::find(yielded[0].tags.begin(), yielded[0].tags.end(), "silent_tag"), yielded[0].tags.end());
+  EXPECT_EQ(yielded[0].description, "declared by silent");
+
+  Component local_only = make_component("ecu", "", "manifest");
+  local_only.contributors = {"local"};
+  EntityMerger claiming("silent");
+  claiming.set_replay({"peer:live"});
+  auto claimed = claiming.merge_components({local_only}, {retained});
+  ASSERT_EQ(claimed.size(), 1u);
+  ASSERT_EQ(claiming.get_routing_table().count("ecu"), 1u);
+  EXPECT_EQ(claiming.get_routing_table().at("ecu"), "silent");
+  EXPECT_FALSE(claimed[0].available);
+}

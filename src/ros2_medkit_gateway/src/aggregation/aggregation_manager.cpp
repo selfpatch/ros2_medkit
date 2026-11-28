@@ -635,7 +635,12 @@ AggregationManager::MergedPeerResult AggregationManager::fetch_and_merge_peer_en
   // A peer this cycle could not describe still contributes what it declared.
   // Merged after the peers that did answer. The ID an entity is served under
   // does not depend on that order: see `reserved` below. A Component a live
-  // peer serves stays routed to it (EntityMerger::set_replay).
+  // peer serves stays routed to it (EntityMerger::set_replay). A peer that can
+  // still be reached is replayed before one that cannot, so an entity both
+  // declare is routed to the reachable one.
+  std::stable_partition(unread_peers.begin(), unread_peers.end(), [](const UnreadPeer & peer) {
+    return peer.reachability == Reachability::kReachable;
+  });
   std::unordered_set<std::string> silent_replays;
   for (const auto & peer : unread_peers) {
     auto retained = replay_declaration(peer.name, peer.reachability);
