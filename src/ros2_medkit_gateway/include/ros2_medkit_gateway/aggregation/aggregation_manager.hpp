@@ -154,8 +154,9 @@ struct AggregationConfig {
   size_t max_discovered_peers{50};
 
   /// How long a peer added via mDNS discovery may stay unhealthy before it is
-  /// removed, with the declaration retained for it. Static peers are never
-  /// removed. A removed peer that announces itself again is added again.
+  /// removed; the declaration retained for it is removed with it. Static peers
+  /// are never removed. A removed peer that announces itself again is added
+  /// again.
   /// Default: twice the 120 s TTL of the mDNS records a peer announces.
   int discovered_peer_expiry_ms{240000};
 
