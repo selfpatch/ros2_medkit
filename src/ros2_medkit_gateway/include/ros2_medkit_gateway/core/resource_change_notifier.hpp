@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -42,8 +43,12 @@ struct ResourceChange {
   /// The type of the entity the change is of. An id names an entity within
   /// its type only - an Area and a Function may share one - so a change names
   /// its entity by both. UNKNOWN for a change that names no entity type, such
-  /// as an update's status by its update id.
+  /// as an update's status by its update id, and for a change of several
+  /// entities that share the id, as a filter without a type gets it.
   SovdEntityType entity_type{SovdEntityType::UNKNOWN};
+  /// For a change of several entities that share the id (notify_shared_id()),
+  /// the types of those entities. Empty for a change of one entity or none.
+  std::vector<SovdEntityType> entity_types;
   std::string entity_id;      ///< "temp_sensor"
   std::string resource_path;  ///< "fault_003" or "temperature"
   nlohmann::json value;       ///< The changed item (not full collection)
@@ -56,8 +61,9 @@ struct NotifierFilter {
   std::string collection;     ///< Optional - empty = all collections (catch-all)
   std::string entity_id;      ///< Optional - empty = all entities
   std::string resource_path;  ///< Optional - empty = all resources
-  /// Optional - UNKNOWN = all types. Set, a change has to be of this type: an
-  /// `entity_id` names an entity within its type only.
+  /// Optional - UNKNOWN = all types. Set, a change has to be of this type, or
+  /// list it in `entity_types`: an `entity_id` names an entity within its type
+  /// only.
   SovdEntityType entity_type{SovdEntityType::UNKNOWN};
 };
 
@@ -102,6 +108,16 @@ class ResourceChangeNotifier {
               const std::string & resource_path, const nlohmann::json & value,
               ChangeType change_type = ChangeType::UPDATED);
 
+  /// Report one change of the entities of `entity_types` that share `entity_id`,
+  /// such as a fault reported under a bare id. A subscriber whose filter names
+  /// one of those types gets it once, as a change of that type. A subscriber
+  /// whose filter names no type gets it once: as a change of the one type, or,
+  /// for several, as a change of UNKNOWN that lists them in `entity_types`.
+  /// With no type it is notify() with UNKNOWN. Non-blocking, as notify().
+  void notify_shared_id(const std::string & collection, std::vector<SovdEntityType> entity_types,
+                        const std::string & entity_id, const std::string & resource_path, const nlohmann::json & value,
+                        ChangeType change_type = ChangeType::UPDATED);
+
   /// Shut down the worker thread. After this, notify() is a no-op.
   /// Safe to call multiple times.
   void shutdown();
@@ -119,8 +135,11 @@ class ResourceChangeNotifier {
     NotifierCallback callback;
   };
 
-  /// Check if a change matches a filter.
-  static bool matches_filter(const NotifierFilter & filter, const ResourceChange & change);
+  /// The entity type `change` reaches a subscriber of `filter` as, or nullopt when it does not match.
+  static std::optional<SovdEntityType> delivered_type(const NotifierFilter & filter, const ResourceChange & change);
+
+  /// Queues `change` for the worker, unless shut down.
+  void push(ResourceChange change);
 
   /// Worker thread loop - processes queued changes.
   void worker_loop();

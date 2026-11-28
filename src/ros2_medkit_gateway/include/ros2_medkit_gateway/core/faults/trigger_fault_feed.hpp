@@ -27,16 +27,16 @@ namespace ros2_medkit_gateway {
 /// Turns the events of a `FaultEventSource` into "faults" notifications for the trigger manager.
 ///
 /// The entity of an event is named by the first reporting source. A source the resolver maps is a node, and the
-/// change is of its App. Any other source names an id by its last path segment, and the feed sends one change per
-/// type the entity-types lookup names for that id. When it names none, or no lookup is set, the feed sends one change
-/// that names no type, which triggers match by id alone. The resource path is "/" plus the fault code; the value is
-/// the fault JSON plus `event_type`. The feed holds one subscription on the source, so other consumers can subscribe
-/// to the same source.
+/// change is of its App. Any other source names an id by its last path segment, and the feed sends one change of
+/// the types the entity-types lookup names for that id (ResourceChangeNotifier::notify_shared_id()). When it names
+/// none, or no lookup is set, the change names no type, and triggers match it by id alone. The resource path is "/"
+/// plus the fault code; the value is the fault JSON plus `event_type`. The feed holds one subscription on the source,
+/// so other consumers can subscribe to the same source.
 class TriggerFaultFeed {
  public:
   /// Maps a reporting node to the id of its App. Returns an empty string for a source it does not know.
   using NodeToEntityFn = std::function<std::string(const std::string &)>;
-  /// The entity types a fault under a bare id is a change of (trigger_fault_entity_types() in the gateway).
+  /// The types of the entities that hold a bare id (ThreadSafeEntityCache::entity_types_of() in the gateway).
   using EntityTypesFn = std::function<std::vector<SovdEntityType>(const std::string &)>;
 
   /// Subscribes to `source` at once. `source` and `notifier` must outlive the feed.

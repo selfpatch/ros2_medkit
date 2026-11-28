@@ -1076,6 +1076,15 @@ What version 8 changes for a plugin author:
   alone. A call written for version 7 does not compile against version 8 headers.
 - A ``NotifierFilter`` left at ``SovdEntityType::UNKNOWN`` matches every type, as a filter
   written for version 7 did; set it to receive the changes of one type only.
+- A fault reported under a bare id that entities of several types hold, a component and an app
+  both named ``x`` say, is one change of those entities. A filter left at
+  ``SovdEntityType::UNKNOWN`` gets it once, as on version 7: a change of ``SovdEntityType::UNKNOWN``
+  whose new ``ResourceChange::entity_types`` lists the types (``Component``, ``App``). A filter of
+  one of those types gets it once, as a change of its type, and a filter of another type does not
+  get it. A fault under an id one entity holds is a change of that entity's type, and one under an
+  id no entity holds a change of ``SovdEntityType::UNKNOWN`` with no types, which only a filter
+  without a type gets. ``ResourceChangeNotifier::notify_shared_id(collection, entity_types,
+  entity_id, resource_path, value, change_type)`` publishes such a change.
 - ``register_sampler()`` takes a sampler of ``(SovdEntityType entity_type, entity_id,
   resource_path)``: the type and id of the entity the subscription was created on. A sampler
   written for version 7 does not compile against version 8 headers.

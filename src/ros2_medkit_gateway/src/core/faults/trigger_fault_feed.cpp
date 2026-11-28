@@ -82,20 +82,15 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
     notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
     return;
   }
-  // A bare id names no type: the fault is of each entity that holds the id.
-  // For an id no entity holds, or with no lookup, one change names no type and
-  // is matched by id alone: a trigger restored before discovery lists its
-  // entity fires, whatever the entity's type.
+  // A bare id names no type: the fault is one change of the entities that hold
+  // the id. For an id no entity holds, or with no lookup, the change names no
+  // type and is matched by id alone: a trigger restored before discovery lists
+  // its entity fires, whatever the entity's type.
   std::vector<SovdEntityType> types;
   if (entity_types_) {
     types = entity_types_(entity_id);
   }
-  if (types.empty()) {
-    types.push_back(SovdEntityType::UNKNOWN);
-  }
-  for (auto type : types) {
-    notifier_.notify("faults", type, entity_id, resource_path, fault_json, change_type);
-  }
+  notifier_.notify_shared_id("faults", std::move(types), entity_id, resource_path, fault_json, change_type);
 }
 
 }  // namespace ros2_medkit_gateway
