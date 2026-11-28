@@ -665,17 +665,18 @@ ros2_medkit_gateway:
       # Default: 30000
       request_deadline_ms: 30000
 
-      # The longest one entity fetch from a peer may run, all its requests
-      # together, however promptly the peer answers each inside its deadline.
-      # A refresh waits for the fetch, the local entities included. At it the
-      # fetch fails like any incomplete one and the peer's last complete
-      # declaration stays. 0 derives it: 6004 (the most requests one fetch
-      # makes) times the deadline of one request, as long as the requests of a
-      # fetch could already run. Set it to bound how long a slow peer holds the
-      # refresh.
-      # Milliseconds. 0, or 100-600000 clamped to the nearest end with a warning.
-      # Default: 0
-      fetch_deadline_ms: 0
+      # The longest this gateway spends reading one peer's entities in one
+      # refresh, all requests together. The refresh publishes this gateway's
+      # own entities only after it has read its peers, so an overloaded ECU
+      # that answers every request slowly would otherwise delay them for as
+      # long as it takes. At the limit the peer is not read further this
+      # round: its last complete entity list stays, a warning names the peer
+      # and the limit, and the local entities are published on time. A healthy
+      # peer is read in well under a second. Raise it when a very large peer
+      # needs longer to be read whole.
+      # Milliseconds. Range 100-600000, clamped to the nearest end with a warning.
+      # Default: 10000
+      fetch_deadline_ms: 10000
 
       # Announce this gateway's presence via mDNS
       # Default: false (opt-in to avoid surprising network behavior)

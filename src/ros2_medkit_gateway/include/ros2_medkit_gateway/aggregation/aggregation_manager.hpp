@@ -89,8 +89,8 @@ struct AggregationConfig {
   int request_deadline_ms{30000};
 
   /// The longest one entity fetch from a peer may run, all its requests
-  /// together; 0 derives it (PeerTimeouts::fetch_deadline_ms).
-  int fetch_deadline_ms{0};
+  /// together (PeerTimeouts::fetch_deadline_ms).
+  int fetch_deadline_ms{10000};
 
   /// The budgets above in the shape PeerClient takes them.
   ///

@@ -13,14 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A slow peer holds the refresh no longer than ``aggregation.fetch_deadline_ms``.
+"""An overloaded peer delays this gateway's own entities no longer than the fetch deadline.
 
 A stand-in peer lists APP_COUNT apps and answers each app's operations and data
-after APP_DELAY_S. Each request is well inside its read budget and its
-deadline; a whole fetch takes 2 * APP_COUNT * APP_DELAY_S. One gateway reads it
-with a fetch deadline far below that, and a local node starts while it does.
-A second gateway reads a stand-in that answers at once, under the default
-fetch deadline.
+after APP_DELAY_S, as an overloaded ECU answers every request slowly. Each
+request is well inside its read budget and its deadline; a whole read of the
+peer takes 2 * APP_COUNT * APP_DELAY_S, far past the default
+``aggregation.fetch_deadline_ms``. A local node starts while a gateway with the
+default reads the peer. A second gateway reads the same peer with the key set
+lower, and a third reads a peer that answers at once.
+
+Each case waits for its own condition: the time the local node is first served
+is recorded by a watcher that runs from launch on.
 """
 
 import http.server
@@ -44,23 +48,32 @@ from ros2_medkit_test_utils.constants import (
     DISCOVERY_TIMEOUT,
     GATEWAY_STARTUP_TIMEOUT,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
 
-DEADLINE_GATEWAY_PORT = get_test_port(0)
-DEFAULT_GATEWAY_PORT = get_test_port(1)
-SLOW_PEER_PORT = get_test_port(2)
-NORMAL_PEER_PORT = get_test_port(3)
-DEADLINE_GATEWAY_URL = f'http://127.0.0.1:{DEADLINE_GATEWAY_PORT}{API_BASE_PATH}'
-DEFAULT_GATEWAY_URL = f'http://127.0.0.1:{DEFAULT_GATEWAY_PORT}{API_BASE_PATH}'
+SLOW_GATEWAY_PORT = get_test_port(0)
+EXPLICIT_GATEWAY_PORT = get_test_port(1)
+NORMAL_GATEWAY_PORT = get_test_port(2)
+SLOW_PEER_PORT = get_test_port(3)
+NORMAL_PEER_PORT = get_test_port(4)
+SLOW_GATEWAY_URL = f'http://127.0.0.1:{SLOW_GATEWAY_PORT}{API_BASE_PATH}'
+NORMAL_GATEWAY_URL = f'http://127.0.0.1:{NORMAL_GATEWAY_PORT}{API_BASE_PATH}'
 APP_COUNT = 80
 APP_DELAY_S = 0.3
-# Far below the 2 * APP_COUNT * APP_DELAY_S = 48 s a whole fetch of the slow peer takes.
-FETCH_DEADLINE_MS = 4000
+# The default of aggregation.fetch_deadline_ms, far below the
+# 2 * APP_COUNT * APP_DELAY_S = 48 s a whole read of the slow peer takes.
+DEFAULT_FETCH_DEADLINE_MS = 10000
+EXPLICIT_FETCH_DEADLINE_MS = 3000
 DEMO_START_S = 8.0
+# A refresh reads the local graph before it reads its peers and publishes after.
+# A node that appears during one refresh is published by the next: each of the
+# two ends within the fetch deadline. The slack covers the node's own start and
+# the rest of both refreshes.
+SERVED_WITHIN_S = DEMO_START_S + 2 * DEFAULT_FETCH_DEADLINE_MS / 1000.0 + 10.0 * get_time_scale()
 LOCAL_APP = 'temp_sensor'
 REMOTE_APP_PREFIX = 'remote_app_'
-NORMAL_APPS = {'normal_app_0', 'normal_app_1', 'normal_app_2'}
+NORMAL_APPS = {f'normal_app_{i}' for i in range(20)}
 
 
 class _StandInPeer(http.server.BaseHTTPRequestHandler):
@@ -104,7 +117,7 @@ class _SlowPeer(_StandInPeer):
             self._send({'items': [{'id': app, 'name': app} for app in ids]})
         elif self.app_route.match(path):
             _SlowPeer.reading_apps.set()
-            time.sleep(APP_DELAY_S)  # a slow peer, inside every per-request budget
+            time.sleep(APP_DELAY_S)  # an overloaded peer, inside every per-request budget
             self._send({'items': []})
         else:
             if path == f'{API_BASE_PATH}/functions' and _SlowPeer.reading_apps.is_set():
@@ -120,6 +133,47 @@ class _NormalPeer(_StandInPeer):
             self._send({'items': [{'id': app, 'name': app} for app in sorted(NORMAL_APPS)]})
         else:
             super().do_GET()
+
+
+def _app_ids(base_url):
+    """Return the ids /apps lists, or None while the gateway does not answer."""
+    try:
+        response = requests.get(f'{base_url}/apps', timeout=5)
+    except requests.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    return {item.get('id') for item in response.json().get('items', [])}
+
+
+class _FirstServed:
+    """Records when LOCAL_APP first appears in a gateway's /apps, and what else it lists then."""
+
+    def __init__(self, base_url):
+        self.base_url = base_url
+        self.seen = threading.Event()
+        self.origin = None
+        self.after_s = None
+        self.ids = set()
+        self.peer_read_whole = None
+
+    def start(self, origin, limit_s):
+        self.origin = origin
+        threading.Thread(target=self._watch, args=(origin, limit_s), daemon=True).start()
+
+    def _watch(self, origin, limit_s):
+        while time.monotonic() - origin < limit_s:
+            ids = _app_ids(self.base_url) or set()
+            if LOCAL_APP in ids:
+                self.after_s = time.monotonic() - origin
+                self.ids = ids
+                self.peer_read_whole = _SlowPeer.read_every_app.is_set()
+                self.seen.set()
+                return
+            time.sleep(DISCOVERY_INTERVAL)
+
+
+FIRST_SERVED = _FirstServed(SLOW_GATEWAY_URL)
 
 
 def _aggregator(name, port, peer_name, peer_port, extra=None):
@@ -140,70 +194,64 @@ def generate_test_description():
     for port, handler in ((SLOW_PEER_PORT, _SlowPeer), (NORMAL_PEER_PORT, _NormalPeer)):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    deadline_gateway = _aggregator(
-        'deadline_gateway', DEADLINE_GATEWAY_PORT, 'slow_peer', SLOW_PEER_PORT,
-        {'aggregation.fetch_deadline_ms': FETCH_DEADLINE_MS})
-    default_gateway = _aggregator(
-        'default_gateway', DEFAULT_GATEWAY_PORT, 'normal_peer', NORMAL_PEER_PORT)
+    slow_gateway = _aggregator('slow_gateway', SLOW_GATEWAY_PORT, 'slow_peer', SLOW_PEER_PORT)
+    explicit_gateway = _aggregator(
+        'explicit_gateway', EXPLICIT_GATEWAY_PORT, 'slow_peer', SLOW_PEER_PORT,
+        {'aggregation.fetch_deadline_ms': EXPLICIT_FETCH_DEADLINE_MS})
+    normal_gateway = _aggregator(
+        'normal_gateway', NORMAL_GATEWAY_PORT, 'normal_peer', NORMAL_PEER_PORT)
+    FIRST_SERVED.start(time.monotonic(), SERVED_WITHIN_S + DISCOVERY_TIMEOUT)
     return launch.LaunchDescription([
-        deadline_gateway,
-        default_gateway,
+        slow_gateway,
+        explicit_gateway,
+        normal_gateway,
         TimerAction(period=DEMO_START_S, actions=create_demo_nodes([LOCAL_APP])),
         launch_testing.actions.ReadyToTest(),
-    ]), {'deadline_gateway': deadline_gateway, 'default_gateway': default_gateway}
+    ]), {'slow_gateway': slow_gateway, 'explicit_gateway': explicit_gateway}
 
 
-def _app_ids(base_url):
-    """Return the ids /apps lists, or None while the gateway does not answer."""
-    try:
-        response = requests.get(f'{base_url}/apps', timeout=5)
-    except requests.RequestException:
-        return None
-    if response.status_code != 200:
-        return None
-    return {item.get('id') for item in response.json().get('items', [])}
+def _deadline_warning(deadline_ms):
+    return re.compile(r"\[WARN\].*Failed to fetch entities from peer 'slow_peer': .*"
+                      rf'aggregation\.fetch_deadline_ms \({deadline_ms}ms')
 
 
 class TestPeerFetchDeadline(unittest.TestCase):
 
-    def test_a_local_node_is_served_while_a_slow_peer_is_read(self):
-        self.assertTrue(_SlowPeer.reading_apps.wait(GATEWAY_STARTUP_TIMEOUT),
-                        'premise: the gateway never began reading the slow peer')
-        deadline = time.monotonic() + DISCOVERY_TIMEOUT
-        while LOCAL_APP not in (_app_ids(DEADLINE_GATEWAY_URL) or set()):
-            self.assertFalse(_SlowPeer.read_every_app.is_set(),
-                             f'{LOCAL_APP} was not served before a fetch of the slow peer read '
-                             f'all {APP_COUNT} apps ({2 * APP_COUNT} requests of {APP_DELAY_S} s)')
-            self.assertLess(time.monotonic(), deadline, f'{LOCAL_APP} was never served')
-            time.sleep(DISCOVERY_INTERVAL)
+    def test_a_local_node_is_served_on_time_while_an_overloaded_peer_is_read(self):
+        left_s = FIRST_SERVED.origin + SERVED_WITHIN_S - time.monotonic()
+        self.assertTrue(FIRST_SERVED.seen.wait(max(left_s, 0.0) + DISCOVERY_INTERVAL),
+                        f'{LOCAL_APP} was not served within {SERVED_WITHIN_S:.1f} s of launch: '
+                        f'the slow peer held the refresh')
+        self.assertLessEqual(
+            FIRST_SERVED.after_s, SERVED_WITHIN_S,
+            f'{LOCAL_APP} was served {FIRST_SERVED.after_s:.1f} s after launch, past '
+            f'{SERVED_WITHIN_S:.1f} s: the slow peer held the refresh')
+        self.assertEqual(sorted(i for i in FIRST_SERVED.ids if i.startswith(REMOTE_APP_PREFIX)),
+                         [], 'a fetch cut at its deadline published part of the peer')
+        self.assertTrue(_SlowPeer.reading_apps.is_set(), 'premise: the slow peer was read')
+        self.assertFalse(FIRST_SERVED.peer_read_whole,
+                         'premise: no fetch of the slow peer had finished')
 
-    def test_a_fetch_past_its_deadline_fails_and_keeps_nothing_of_the_peer(
-            self, proc_output, deadline_gateway):
+    def test_the_default_fetch_deadline_warns_naming_the_peer_and_the_limit(
+            self, proc_output, slow_gateway):
         proc_output.assertWaitFor(
-            re.compile(r"Failed to fetch entities from peer 'slow_peer': .*"
-                       rf'aggregation\.fetch_deadline_ms \({FETCH_DEADLINE_MS}ms'),
-            process=deadline_gateway, timeout=GATEWAY_STARTUP_TIMEOUT)
-        deadline = time.monotonic() + DISCOVERY_TIMEOUT
-        ids = set()
-        while LOCAL_APP not in ids:
-            self.assertLess(time.monotonic(), deadline,
-                            f'{LOCAL_APP} was never served; /apps: {sorted(ids)}')
-            time.sleep(DISCOVERY_INTERVAL)
-            ids = _app_ids(DEADLINE_GATEWAY_URL) or set()
-        self.assertEqual(sorted(i for i in ids if i.startswith(REMOTE_APP_PREFIX)), [],
-                         'a fetch cut at its deadline published part of the peer')
-        self.assertFalse(_SlowPeer.read_every_app.is_set(),
-                         'premise: no fetch of the slow peer finished')
+            _deadline_warning(DEFAULT_FETCH_DEADLINE_MS), process=slow_gateway,
+            timeout=GATEWAY_STARTUP_TIMEOUT + 2 * DEFAULT_FETCH_DEADLINE_MS / 1000.0)
 
-    def test_the_default_fetch_deadline_merges_a_normal_peer(self):
+    def test_a_set_fetch_deadline_replaces_the_default(self, proc_output, explicit_gateway):
+        proc_output.assertWaitFor(
+            _deadline_warning(EXPLICIT_FETCH_DEADLINE_MS), process=explicit_gateway,
+            timeout=GATEWAY_STARTUP_TIMEOUT + 2 * EXPLICIT_FETCH_DEADLINE_MS / 1000.0)
+
+    def test_the_default_fetch_deadline_merges_a_normal_peer_whole(self):
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
         ids = set()
         while not NORMAL_APPS <= ids:
             self.assertLess(time.monotonic(), deadline,
-                            f'the default gateway never merged {sorted(NORMAL_APPS)}; '
-                            f'/apps: {sorted(ids)}')
+                            f'the gateway never merged all {len(NORMAL_APPS)} apps of the normal '
+                            f'peer; /apps: {sorted(ids)}')
             time.sleep(DISCOVERY_INTERVAL)
-            ids = _app_ids(DEFAULT_GATEWAY_URL) or set()
+            ids = _app_ids(NORMAL_GATEWAY_URL) or set()
 
 
 @launch_testing.post_shutdown_test()
