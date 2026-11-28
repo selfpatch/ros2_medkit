@@ -187,6 +187,23 @@ class TestFanOutUnhealthyPeer(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text[:400])
         return response.json()
 
+    @staticmethod
+    def _send_while_live_is_marked(send):
+        """Return send()'s answer once it does not name the live gateway unreachable.
+
+        Under load the aggregator can mark the live gateway unhealthy for a
+        refresh cycle. It does not ask it then and names it unreachable.
+        """
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while True:
+            response = send()
+            failures = response.json().get('x-medkit', {}).get('peer_failures', []) \
+                if response.status_code == 200 else []
+            live_marked = {'peer': LIVE, 'reason': 'unreachable'} in failures
+            if not live_marked or time.monotonic() >= deadline:
+                return response
+            time.sleep(DISCOVERY_INTERVAL)
+
     def _assert_names(self, x_medkit, peer):
         self.assertIs(x_medkit.get('partial'), True, x_medkit)
         self.assertEqual(x_medkit.get('failed_peers'), [peer], x_medkit)
@@ -196,15 +213,17 @@ class TestFanOutUnhealthyPeer(unittest.TestCase):
     def test_1_the_global_fault_list_names_a_peer_it_did_not_ask(self):
         """R1."""
         self._wait_for_peers({LIVE: 'online', GHOST: 'offline'})
-        response = requests.get(f'{AGG_URL}/faults', timeout=30)
+        response = self._send_while_live_is_marked(
+            lambda: requests.get(f'{AGG_URL}/faults', timeout=30))
         self.assertEqual(response.status_code, 200, response.text[:400])
         self._assert_names(response.json().get('x-medkit', {}), GHOST)
 
     def test_2_a_full_visited_path_names_every_peer(self):
         """R2."""
         self._wait_for_peers({LIVE: 'online', GHOST: 'offline'})
-        response = requests.get(f'{AGG_URL}/faults', timeout=30,
-                                headers={'X-Medkit-Fan-Out-Visited': FULL_VISITED_PATH})
+        response = self._send_while_live_is_marked(
+            lambda: requests.get(f'{AGG_URL}/faults', timeout=30,
+                                 headers={'X-Medkit-Fan-Out-Visited': FULL_VISITED_PATH}))
         self.assertEqual(response.status_code, 200, response.text[:400])
         x_medkit = response.json().get('x-medkit', {})
         self.assertIs(x_medkit.get('partial'), True, x_medkit)
@@ -216,14 +235,22 @@ class TestFanOutUnhealthyPeer(unittest.TestCase):
     def test_3_an_entity_route_names_no_peer_it_had_no_reason_to_ask(self):
         """R3: the ghost contributes nothing to the Function."""
         self._wait_for_peers({LIVE: 'online', GHOST: 'offline'})
+
+        # While the live gateway is marked unhealthy its topic is still listed,
+        # from its retained declaration, with x-medkit.available false.
+        def answered_by_live(body):
+            return any(item.get('id') == LIVE_TOPIC
+                       and item.get('x-medkit', {}).get('available') is not False
+                       for item in body.get('items', []))
+
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
         body = {}
         while time.monotonic() < deadline:
             body = self._function_data()
-            if any(item.get('id') == LIVE_TOPIC for item in body.get('items', [])):
+            if answered_by_live(body):
                 break
             time.sleep(DISCOVERY_INTERVAL)
-        self.assertTrue(any(item.get('id') == LIVE_TOPIC for item in body.get('items', [])),
+        self.assertTrue(answered_by_live(body),
                         f'the live gateway never answered for {MERGED_FUNCTION}: {body}')
         x_medkit = body.get('x-medkit', {})
         for key in ('partial', 'failed_peers', 'peer_failures'):
