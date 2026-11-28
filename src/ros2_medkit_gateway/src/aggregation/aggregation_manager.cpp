@@ -16,6 +16,7 @@
 #include "ros2_medkit_gateway/core/logging.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <initializer_list>
 #include <optional>
@@ -341,14 +342,51 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
 
 void AggregationManager::remove_discovered_peer(const std::string & name) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
+  erase_discovered_peer(name);
+}
 
+bool AggregationManager::erase_discovered_peer(const std::string & name) {
   // Only iterate discovered peers [static_peer_count_, end) to protect
   // static peers from removal by mDNS goodbye messages or other dynamic events.
+  // A name that matches no discovered peer removes nothing, a static peer's
+  // retained declaration included.
   auto discovered_begin = peers_.begin() + static_cast<ptrdiff_t>(static_peer_count_);
   auto it = std::remove_if(discovered_begin, peers_.end(), [&name](const std::shared_ptr<PeerClient> & peer) {
     return peer->name() == name;
   });
+  if (it == peers_.end()) {
+    return false;
+  }
   peers_.erase(it, peers_.end());
+  retained_peer_entities_.erase(name);
+  discovered_unhealthy_since_.erase(name);
+  return true;
+}
+
+void AggregationManager::expire_discovered_peers() {
+  const auto now = std::chrono::steady_clock::now();
+  const auto bound = std::chrono::milliseconds(config_.discovered_peer_expiry_ms);
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  std::vector<std::string> expired;
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    const auto & peer = peers_[i];
+    if (peer->is_healthy()) {
+      discovered_unhealthy_since_.erase(peer->name());
+      continue;
+    }
+    const auto since = discovered_unhealthy_since_.try_emplace(peer->name(), now).first->second;
+    if (now - since >= bound) {
+      expired.push_back(peer->name());
+    }
+  }
+  for (const auto & name : expired) {
+    if (erase_discovered_peer(name)) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: discovered peer '%s' unhealthy for %d ms or more, removed with its retained "
+                      "declaration",
+                      name.c_str(), config_.discovered_peer_expiry_ms);
+    }
+  }
 }
 
 void AggregationManager::check_all_health() {

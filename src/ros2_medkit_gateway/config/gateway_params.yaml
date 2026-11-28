@@ -748,6 +748,13 @@ ros2_medkit_gateway:
       # Default: 50
       max_discovered_peers: 50
 
+      # How long (ms) a peer added via mDNS discovery may stay unhealthy before
+      # it is removed, with the declaration retained for it. Static peers are
+      # never removed. A removed peer that announces itself again is added again.
+      # Valid range: 1000-86400000
+      # Default: 240000 (twice the 120 s TTL of the mDNS records a peer announces)
+      discovered_peer_expiry_ms: 240000
+
       # Static peers (override or supplement mDNS discovery):
       # Parallel arrays: peer_urls[i] pairs with peer_names[i]
       # peer_urls: ["http://localhost:8081"]

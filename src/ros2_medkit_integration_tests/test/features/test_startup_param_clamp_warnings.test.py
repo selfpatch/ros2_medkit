@@ -124,6 +124,7 @@ CLAMPED_PARAMS = [
     ('aggregation.fetch_deadline_ms', 100, 600000, 0, 4294967296),
     # Its own range: 0 leaves the fixed fetch deadline.
     ('aggregation.fetch_deadline_per_entity_ms', 0, 1000, -1, 4294967296),
+    ('aggregation.discovered_peer_expiry_ms', 1000, 86400000, 999, 4294967296),
     # fault_triggers.* - gateway_node.cpp, only read once a plugin is loaded.
     # The ceiling is INT_MAX because the value is narrowed to int for the timer;
     # it is a type boundary, not a tuning choice.
@@ -162,6 +163,7 @@ IN_RANGE_PARAMS = {
     'aggregation.request_deadline_ms': 30000,
     'aggregation.fetch_deadline_ms': 10000,
     'aggregation.fetch_deadline_per_entity_ms': 5,
+    'aggregation.discovered_peer_expiry_ms': 240000,
     'fault_triggers.poll_interval_ms': 1000,
 }
 

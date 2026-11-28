@@ -17,6 +17,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -152,6 +153,12 @@ struct AggregationConfig {
   /// Default: 50.
   size_t max_discovered_peers{50};
 
+  /// How long a peer added via mDNS discovery may stay unhealthy before it is
+  /// removed, with the declaration retained for it. Static peers are never
+  /// removed. A removed peer that announces itself again is added again.
+  /// Default: twice the 120 s TTL of the mDNS records a peer announces.
+  int discovered_peer_expiry_ms{240000};
+
   struct PeerConfig {
     std::string url;
     std::string name;
@@ -268,13 +275,22 @@ class AggregationManager {
   void add_discovered_peer(const std::string & url, const std::string & name);
 
   /**
-   * @brief Remove a dynamically discovered peer by name
+   * @brief Remove a dynamically discovered peer by name, with its retained declaration
    *
-   * Thread-safe. If the peer is not found, this is a no-op.
+   * Thread-safe. If no discovered peer has that name, this is a no-op.
    *
    * @param name Peer name to remove
    */
   void remove_discovered_peer(const std::string & name);
+
+  /**
+   * @brief Remove every discovered peer unhealthy for `discovered_peer_expiry_ms` or longer
+   *
+   * Thread-safe. Reads the health of the last check_all_health(): a peer is
+   * counted unhealthy from the first call that finds it so, and a call that
+   * finds it healthy resets the count. Static peers are never removed.
+   */
+  void expire_discovered_peers();
 
   /**
    * @brief Check health of all peers
@@ -482,6 +498,9 @@ class AggregationManager {
   /// of a live graph this gateway can no longer observe, so it is allowed to
   /// disappear.
   std::unordered_map<std::string, PeerEntities> retained_peer_entities_;
+  /// Discovered peer name -> when expire_discovered_peers() first found it
+  /// unhealthy. Erased once it is healthy again or removed.
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> discovered_unhealthy_since_;
   /// Keys of the entity-id and leaf collisions the last merge pass met, so each
   /// is logged once until it goes away. Own lock: written only by the merge pass.
   std::mutex logged_collisions_mutex_;
@@ -505,6 +524,10 @@ class AggregationManager {
    * @return shared_ptr to PeerClient, or nullptr if not found
    */
   std::shared_ptr<PeerClient> find_peer_shared(const std::string & name) const;
+
+  /// Remove the discovered peer `name` with its retained declaration (caller
+  /// must hold the lock exclusively). True if one was removed.
+  bool erase_discovered_peer(const std::string & name);
 };
 
 }  // namespace ros2_medkit_gateway

@@ -376,6 +376,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("aggregation.peer_scheme", std::string("http"));
   // Maximum number of mDNS-discovered peers (prevents unbounded growth from rogue announcements)
   declare_parameter("aggregation.max_discovered_peers", 50);
+  // How long an mDNS-discovered peer may stay unhealthy before it is removed
+  declare_parameter("aggregation.discovered_peer_expiry_ms", 240000);
   // Static peers: parallel arrays of URLs and names.
   // Example: peer_urls=["http://localhost:8081"], peer_names=["subsystem_b"]
   declare_parameter("aggregation.peer_urls", std::vector<std::string>{""});
@@ -1349,6 +1351,14 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                   max_peers_used);
     }
     agg_config.max_discovered_peers = static_cast<size_t>(max_peers_used);
+    // Documented range 1000-86400000 ms, clamped on the int64 before narrowing.
+    const int64_t expiry_raw = get_parameter("aggregation.discovered_peer_expiry_ms").as_int();
+    const int64_t expiry_used = std::clamp<int64_t>(expiry_raw, 1000, 86400000);
+    if (expiry_used != expiry_raw) {
+      RCLCPP_WARN(get_logger(), "aggregation.discovered_peer_expiry_ms %" PRId64 " clamped to %" PRId64, expiry_raw,
+                  expiry_used);
+    }
+    agg_config.discovered_peer_expiry_ms = static_cast<int>(expiry_used);
 
     // Parse static peers from parallel arrays
     auto peer_urls = get_parameter("aggregation.peer_urls").as_string_array();

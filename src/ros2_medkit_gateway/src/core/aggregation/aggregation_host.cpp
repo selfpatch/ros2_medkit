@@ -99,10 +99,11 @@ AggregationHost::AggregationHost(const AggregationConfig & config, int listen_po
 
   MEDKIT_LOG_INFO(logger_,
                   "Aggregation: enabled (timeout=%dms, announce=%s, discover=%s, "
-                  "forward_auth=%s, require_tls=%s, peer_scheme=%s, max_discovered_peers=%zu)",
+                  "forward_auth=%s, require_tls=%s, peer_scheme=%s, max_discovered_peers=%zu, "
+                  "discovered_peer_expiry_ms=%d)",
                   config.timeout_ms, config.announce ? "true" : "false", config.discover ? "true" : "false",
                   config.forward_auth ? "true" : "false", config.require_tls ? "true" : "false",
-                  config.peer_scheme.c_str(), config.max_discovered_peers);
+                  config.peer_scheme.c_str(), config.max_discovered_peers, config.discovered_peer_expiry_ms);
 }
 
 AggregationHost::~AggregationHost() {
@@ -128,6 +129,7 @@ std::optional<AggregationHost::MergedPeers> AggregationHost::merge_peers(std::ve
     return std::nullopt;
   }
   manager_->check_all_health();
+  manager_->expire_discovered_peers();
   auto merged = manager_->fetch_and_merge_peer_entities(areas, components, apps, functions, 10000, &logger_);
   areas = std::move(merged.areas);
   components = std::move(merged.components);

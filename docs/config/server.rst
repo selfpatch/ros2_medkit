@@ -28,7 +28,8 @@ range and the gateway logs both values. This applies to the thread and pool knob
 (``server.executor_threads``, ``server.http_thread_pool_size``,
 ``server.keep_alive_timeout_sec``, ``sse.max_clients``,
 ``service_call_timeout_sec``, ``logs.buffer_size``, ``entity_cache.capacity``,
-``aggregation.max_discovered_peers``, ``fault_triggers.poll_interval_ms``) and to
+``aggregation.max_discovered_peers``, ``aggregation.discovered_peer_expiry_ms``,
+``fault_triggers.poll_interval_ms``) and to
 the ``subscription_executor.*`` and ``data_provider.*`` knobs:
 
 .. code-block:: text
