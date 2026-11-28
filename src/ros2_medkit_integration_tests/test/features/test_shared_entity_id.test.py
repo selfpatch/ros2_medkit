@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""An App and a Component that share an id: fault triggers and id-keyed stores.
+
+Hybrid discovery. The manifest declares the external Components ``s7-plc``
+and ``temp_sensor``. The demo node ``temp_sensor`` is not declared, so it is
+served as the runtime App ``temp_sensor``: one id, two entity types.
+
+- A fault reported under an id fires the triggers of the entities that hold
+  the id, and no trigger of an entity that does not hold it.
+- Bulk data and log configuration are stored by id, so the App and the
+  Component share them, and a lock on either guards them.
+- Scripts are stored by id, so a script uploaded to the Component is listed
+  on the App.
+"""
+
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+
+import launch_testing
+import rclpy
+from rclpy.node import Node
+import requests
+from ros2_medkit_msgs.msg import Fault
+from ros2_medkit_msgs.srv import ReportFault
+
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
+from ros2_medkit_test_utils.launch_helpers import create_test_launch
+
+SHARED = 'temp_sensor'
+PLC = 's7-plc'
+NODE_FQN = '/powertrain/engine/temp_sensor'
+
+MANIFEST = """
+manifest_version: "1.0"
+metadata:
+  name: "shared-entity-id"
+  version: "1.0.0"
+config:
+  unmanifested_nodes: warn
+  inherit_runtime_resources: true
+areas:
+  - id: cell
+    name: "Cell"
+    namespace: /cell
+components:
+  - id: s7-plc
+    name: "PLC"
+    area: cell
+    external: true
+  - id: temp_sensor
+    name: "Temp sensor housing"
+    area: cell
+    external: true
+"""
+
+WORKDIR = tempfile.mkdtemp(prefix='medkit_shared_entity_id_')
+MANIFEST_PATH = os.path.join(WORKDIR, 'manifest.yaml')
+with open(MANIFEST_PATH, 'w', encoding='utf-8') as manifest_file:
+    manifest_file.write(MANIFEST)
+
+
+def generate_test_description():
+    return create_test_launch(
+        demo_nodes=['temp_sensor'],
+        fault_manager=True,
+        fault_manager_params={'confirmation_threshold': -2},
+        gateway_params={
+            'discovery.mode': 'hybrid',
+            'discovery.manifest_path': MANIFEST_PATH,
+            'discovery.manifest_strict_validation': False,
+            'bulk_data.storage_dir': os.path.join(WORKDIR, 'bulk'),
+            'bulk_data.categories': ['calibration'],
+            'scripts.scripts_dir': os.path.join(WORKDIR, 'scripts'),
+            # A trigger stream the test has closed holds its SSE slot until the
+            # gateway's next write to it, and one case reads three streams.
+            'sse.max_clients': 6,
+            'server.http_thread_pool_size': 16,
+        },
+    )
+
+
+class TestSharedEntityId(GatewayTestCase):
+    """One id, an App and a Component."""
+
+    MIN_EXPECTED_APPS = 1
+    REQUIRED_APPS = {SHARED}
+    REQUIRED_AREAS = {'cell'}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        comps = [c['id'] for c in
+                 requests.get(f'{cls.BASE_URL}/components', timeout=5).json().get('items', [])]
+        assert SHARED in comps and PLC in comps, f'manifest components missing: {comps}'
+        rclpy.init()
+        cls._node = Node('shared_entity_id_fault_reporter')
+        cls._report = cls._node.create_client(ReportFault, '/fault_manager/report_fault')
+        assert cls._report.wait_for_service(timeout_sec=15.0), 'report_fault not available'
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._node.destroy_node()
+        rclpy.shutdown()
+        shutil.rmtree(WORKDIR, ignore_errors=True)
+
+    # -- helpers --------------------------------------------------------
+
+    def _report_fault(self, source_id, code, times=4):
+        for _ in range(times):
+            req = ReportFault.Request()
+            req.fault_code = code
+            req.event_type = ReportFault.Request.EVENT_FAILED
+            req.severity = Fault.SEVERITY_ERROR
+            req.source_id = source_id
+            future = self._report.call_async(req)
+            rclpy.spin_until_future_complete(self._node, future, timeout_sec=10.0)
+            self.assertTrue(future.done(), f'report_fault {code} under {source_id}: no answer')
+            self.assertTrue(
+                future.result().accepted, f'report_fault {code} under {source_id}: refused')
+
+    def _fault_trigger(self, collection, entity_id):
+        body = {
+            'resource': f'{API_BASE_PATH}/{collection}/{entity_id}/faults',
+            'trigger_condition': {'condition_type': 'OnChange'},
+            'multishot': True,
+            'lifetime': 300,
+        }
+        r = requests.post(
+            f'{self.BASE_URL}/{collection}/{entity_id}/triggers', json=body, timeout=5)
+        self.assertEqual(r.status_code, 201, f'trigger on {collection}/{entity_id}: {r.text}')
+        trig = r.json()
+        self.addCleanup(
+            requests.delete,
+            f'{self.BASE_URL}/{collection}/{entity_id}/triggers/{trig["id"]}', timeout=5)
+        return trig
+
+    def _frames(self, trig, stop_on_code, deadline_s=40.0):
+        """Return the data frames of a trigger stream up to `stop_on_code`, and why the read ended.
+
+        The read ends with 'code' when a frame carries `stop_on_code`, and with
+        'keepalive' when the stream found nothing pending for 15 s.
+        """
+        url = f'{self.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
+        frames = []
+        ended_by = 'deadline'
+        done = threading.Event()
+
+        def read():
+            nonlocal ended_by
+            try:
+                with requests.get(url, stream=True, timeout=deadline_s) as resp:
+                    if resp.status_code != 200:
+                        ended_by = f'status {resp.status_code}: {resp.text}'
+                        return
+                    for line in resp.iter_lines(decode_unicode=True):
+                        if not line:
+                            continue
+                        if line.startswith(':'):
+                            ended_by = 'keepalive'
+                            break
+                        if line.startswith('data: '):
+                            frames.append(line[6:])
+                            if stop_on_code in line:
+                                ended_by = 'code'
+                                break
+                    else:
+                        ended_by = 'end of stream'
+            except requests.exceptions.RequestException as exc:
+                ended_by = f'error: {exc}'
+            finally:
+                done.set()
+
+        threading.Thread(target=read, daemon=True).start()
+        done.wait(timeout=deadline_s + 5)
+        return frames, ended_by
+
+    def _lock(self, collection, entity_id, client, scopes):
+        r = requests.post(
+            f'{self.BASE_URL}/{collection}/{entity_id}/locks',
+            json={'lock_expiration': 300, 'scopes': scopes},
+            headers={'X-Client-Id': client}, timeout=5)
+        self.assertEqual(r.status_code, 201, f'lock {collection}/{entity_id}: {r.text}')
+        lock_id = r.json()['id']
+        self.addCleanup(
+            requests.delete, f'{self.BASE_URL}/{collection}/{entity_id}/locks/{lock_id}',
+            headers={'X-Client-Id': client}, timeout=5)
+        return lock_id
+
+    # -- fault triggers -------------------------------------------------
+
+    def test_fault_under_component_id_fires_component_trigger(self):
+        """A fault reported under a Component's own id fires that Component's trigger."""
+        comp_trig = self._fault_trigger('components', PLC)
+        app_trig = self._fault_trigger('apps', SHARED)
+
+        self._report_fault(PLC, 'PLC_JAM')
+        self.wait_for_fault(f'/components/{PLC}', 'PLC_JAM')
+        # The events reach the trigger streams in report order: one fault_manager
+        # publisher, one notifier worker.
+        self._report_fault(NODE_FQN, 'NODE_FAULT_A')
+
+        app_frames, app_end = self._frames(app_trig, 'NODE_FAULT_A')
+        self.assertEqual(app_end, 'code', 'the App trigger never got the node fault')
+        self.assertFalse(
+            any('PLC_JAM' in f for f in app_frames),
+            f'the trigger on /apps/{SHARED}/faults fired for a fault under {PLC}: {app_frames}')
+
+        comp_frames, comp_end = self._frames(comp_trig, 'PLC_JAM')
+        self.assertEqual(
+            comp_end, 'code',
+            f'trigger on /components/{PLC}/faults did not fire for a fault reported under {PLC} '
+            f'(frames {comp_frames})')
+
+    def test_fault_under_shared_id_fires_every_holder_trigger(self):
+        """A fault under the shared id fires the App's and the Component's triggers, no other."""
+        comp_trig = self._fault_trigger('components', SHARED)
+        app_trig = self._fault_trigger('apps', SHARED)
+        plc_trig = self._fault_trigger('components', PLC)
+
+        self._report_fault(SHARED, 'SHARED_ID_FAULT')
+        self.wait_for_fault(f'/components/{SHARED}', 'SHARED_ID_FAULT')
+        # A later fault on each stream marks the end of what the shared-id fault could have fired.
+        self._report_fault(NODE_FQN, 'NODE_FAULT_B')
+        self._report_fault(PLC, 'PLC_MARKER')
+
+        comp_frames, comp_end = self._frames(comp_trig, 'SHARED_ID_FAULT')
+        self.assertEqual(
+            comp_end, 'code',
+            f'trigger on /components/{SHARED}/faults did not fire (frames {comp_frames})')
+
+        app_frames, app_end = self._frames(app_trig, 'NODE_FAULT_B')
+        self.assertEqual(app_end, 'code', 'the App trigger never got the node fault')
+        self.assertTrue(
+            any('SHARED_ID_FAULT' in f for f in app_frames),
+            f'trigger on /apps/{SHARED}/faults did not fire for a fault under its id '
+            f'(frames {app_frames})')
+
+        plc_frames, plc_end = self._frames(plc_trig, 'PLC_MARKER')
+        self.assertEqual(
+            plc_end, 'code', f'the trigger on /components/{PLC}/faults never got its own fault')
+        self.assertFalse(
+            any('SHARED_ID_FAULT' in f for f in plc_frames),
+            f'the trigger on /components/{PLC}/faults fired for a fault under {SHARED}: '
+            f'{plc_frames}')
+
+    # -- id-keyed stores --------------------------------------------------
+
+    def test_app_logs_lock_guards_component_log_configuration(self):
+        """A logs lock on the App blocks the Component's log configuration, which it shares."""
+        before = self.get_json(f'/apps/{SHARED}/logs/configuration')
+        self._lock('apps', SHARED, 'client-a', ['logs'])
+        own = requests.put(
+            f'{self.BASE_URL}/apps/{SHARED}/logs/configuration',
+            json={'severity_filter': 'fatal'}, headers={'X-Client-Id': 'client-b'}, timeout=5)
+        via_comp = requests.put(
+            f'{self.BASE_URL}/components/{SHARED}/logs/configuration',
+            json={'severity_filter': 'error', 'max_entries': 7},
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+        after = self.get_json(f'/apps/{SHARED}/logs/configuration')
+
+        self.assertEqual(own.status_code, 409, 'the App lock does not block its own route')
+        self.assertEqual(
+            via_comp.status_code, 409,
+            f'PUT /components/{SHARED}/logs/configuration by client-b: {via_comp.text}')
+        self.assertEqual(
+            after, before,
+            f'PUT /components/{SHARED}/logs/configuration by client-b changed the configuration '
+            f'client-a holds a logs lock on')
+
+    def test_component_bulk_data_lock_guards_app_route(self):
+        """A bulk-data lock on the Component blocks a DELETE of its file through the App."""
+        self._lock('components', SHARED, 'client-a', ['bulk-data'])
+        up = requests.post(
+            f'{self.BASE_URL}/components/{SHARED}/bulk-data/calibration',
+            files={'file': ('cal.bin', b'\x01\x02\x03', 'application/octet-stream')},
+            headers={'X-Client-Id': 'client-a'}, timeout=5)
+        self.assertEqual(up.status_code, 201, up.text)
+        item = up.json()['id']
+        app_list = [i['id'] for i in
+                    self.get_json(f'/apps/{SHARED}/bulk-data/calibration').get('items', [])]
+        own = requests.delete(
+            f'{self.BASE_URL}/components/{SHARED}/bulk-data/calibration/{item}',
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+        via_app = requests.delete(
+            f'{self.BASE_URL}/apps/{SHARED}/bulk-data/calibration/{item}',
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+        comp_list = [i['id'] for i in
+                     self.get_json(f'/components/{SHARED}/bulk-data/calibration').get('items', [])]
+
+        self.assertIn(item, app_list, "the Component's upload is not listed on the App")
+        self.assertEqual(own.status_code, 409, 'the Component lock does not block its own route')
+        self.assertEqual(
+            via_app.status_code, 409,
+            f'DELETE /apps/{SHARED}/bulk-data/calibration/{item} by client-b: {via_app.text}')
+        self.assertIn(
+            item, comp_list,
+            f'DELETE through /apps/{SHARED} removed the file client-a uploaded under its lock')
+
+    def test_component_script_is_listed_on_app(self):
+        """A script uploaded to the Component is listed on the App: scripts are stored by id."""
+        up = requests.post(
+            f'{self.BASE_URL}/components/{SHARED}/scripts',
+            files={'file': ('probe.py', b'print(1)\n', 'application/octet-stream')},
+            timeout=5)
+        self.assertEqual(up.status_code, 201, f'upload: {up.text}')
+        script_id = up.json()['id']
+        self.addCleanup(
+            requests.delete, f'{self.BASE_URL}/components/{SHARED}/scripts/{script_id}', timeout=5)
+        listed = [s['id'] for s in self.get_json(f'/apps/{SHARED}/scripts').get('items', [])]
+        self.assertIn(script_id, listed,
+                      f'a script uploaded to /components/{SHARED} is not listed on /apps/{SHARED}')
+
+
+@launch_testing.post_shutdown_test()
+class TestShutdown(unittest.TestCase):
+
+    def test_exit_codes(self, proc_info):
+        for info in proc_info:
+            self.assertIn(
+                info.returncode, ALLOWED_EXIT_CODES,
+                f'{info.process_name} exited with code {info.returncode}')

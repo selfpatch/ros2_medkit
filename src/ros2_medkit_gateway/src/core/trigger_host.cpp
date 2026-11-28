@@ -181,9 +181,13 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
   host.restored = host.manager->load_persistent_triggers();
 
   if (wiring.fault_events != nullptr) {
-    host.fault_feed =
-        std::make_unique<TriggerFaultFeed>(*wiring.fault_events, notifier, [cache](const std::string & node_fqn) {
+    host.fault_feed = std::make_unique<TriggerFaultFeed>(
+        *wiring.fault_events, notifier,
+        [cache](const std::string & node_fqn) {
           return resolve_trigger_entity(*cache, node_fqn);
+        },
+        [cache](const std::string & entity_id) {
+          return cache->entity_types_of(entity_id);
         });
   }
   return host;

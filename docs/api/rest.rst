@@ -2737,6 +2737,12 @@ list nor read, change or delete the area's. Through the hierarchy a trigger
 catches the changes of the apps under its entity. A software update's status
 names no entity of a type - only its update id - and is matched by that id.
 
+A fault is a change of the entity its first reporting source names. A source
+that is a discovered node names that node's app. Any other source is a bare id
+(its last path segment), and the fault is a change of each entity that holds
+that id: a component and an app both named ``x`` both see a fault reported
+under ``x``, and an entity that does not hold the id sees none of it.
+
 **Observable resource collections:**
 
 - ``data`` - Topic data changes (driven by ``TriggerTopicSubscriber``)
