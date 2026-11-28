@@ -465,15 +465,13 @@ std::vector<Component> EntityMerger::merge_components(const std::vector<Componen
 
       // A retained declaration is merged after every peer that answered, so
       // last-writer-wins would hand it a Component a live peer serves, and
-      // route the Component's requests to a gateway that is silent. It stays
-      // the live peer's.
-      if (replay_yields_to_ &&
-          std::any_of(merged.contributors.begin(), merged.contributors.end(), [this](const std::string & tag) {
-            return replay_yields_to_->count(tag) > 0u;
-          })) {
-        append_contributor_unique(merged.contributors, peer_source());
-        continue;
-      }
+      // route the Component's requests to a gateway that is silent. The route
+      // and the reachability stay the live peer's; what the silent peer
+      // declared of the Component is merged below as any merge does.
+      const bool yields = replay_yields_to_ && std::any_of(merged.contributors.begin(), merged.contributors.end(),
+                                                           [this](const std::string & tag) {
+                                                             return replay_yields_to_->count(tag) > 0u;
+                                                           });
 
       // Merge tags without duplicates
       std::unordered_set<std::string> tag_set(merged.tags.begin(), merged.tags.end());
@@ -504,6 +502,11 @@ std::vector<Component> EntityMerger::merge_components(const std::vector<Componen
       discovery::stamp_identity_provenance(merged.identity, merged.source);
       discovery::merge_identity(merged.identity, remote_comp.identity, peer_source(), kIdentityConfig);
 
+      append_contributor_unique(merged.contributors, peer_source());
+      if (yields) {
+        continue;
+      }
+
       // Note the deliberate divergence between the two attributions below: the
       // peer is the LEAST authoritative source for *identity* (gap-fill only,
       // above) yet the authoritative owner of *runtime state* (routing, below).
@@ -514,7 +517,6 @@ std::vector<Component> EntityMerger::merge_components(const std::vector<Componen
       // for the merged Component to the peer; the primary only aggregates its
       // presence in discovery listings.
       routing_table_[merged.id] = peer_name_;
-      append_contributor_unique(merged.contributors, peer_source());
       // Its requests go to this peer, so this peer's account of whether it can be
       // reached is the Component's: a middle gateway reports one its silent leaf
       // holds as unavailable. Taken over, not combined with what an earlier

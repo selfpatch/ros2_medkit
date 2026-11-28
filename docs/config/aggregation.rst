@@ -853,9 +853,12 @@ it is forwarded to the silent peer:
   warning), and it is that peer's account that counts: another peer reporting
   the Component unavailable does not mark it while the peer it is routed to
   serves it. A peer that stops answering yields the Component to the peers that
-  still do: its retained declaration keeps it in the contributors but does not
-  take its requests. A parent Component, which this gateway serves from the merged
-  view, stays available.
+  still do: its retained declaration keeps it in the contributors, and what it
+  declared of it (its Area, tags, description and identity) is still merged, but
+  it does not take its requests. A peer that answers its health check but could
+  not be read is replayed before a silent one, so an entity both declare is
+  routed to the peer that can be reached. A parent Component, which this gateway
+  serves from the merged view, stays available.
 
 An Area keeps its place in ``/areas`` (or under its parent's ``subareas``) as
 the peer declared it. A Component the peer declared in it is listed under

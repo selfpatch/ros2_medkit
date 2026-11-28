@@ -3305,6 +3305,21 @@ nlohmann::json declared_function(const std::string & id) {
   return {{"id", id}, {"name", id}, {"x-medkit", {{"source", "manifest"}}}};
 }
 
+AggregationConfig two_peer_config(const std::string & first, int first_port, const std::string & second,
+                                  int second_port) {
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 2000;
+  const std::vector<std::pair<std::string, int>> peers = {{first, first_port}, {second, second_port}};
+  for (const auto & entry : peers) {
+    AggregationConfig::PeerConfig peer;
+    peer.name = entry.first;
+    peer.url = "http://127.0.0.1:" + std::to_string(entry.second);
+    config.peers.push_back(peer);
+  }
+  return config;
+}
+
 }  // namespace
 
 // The Area and the Function a peer alone declared stay in the tree while it is
@@ -3427,4 +3442,80 @@ TEST(AggregationManager, a_local_parent_component_stays_available_while_the_peer
   EXPECT_TRUE(p->available) << "the parent this gateway serves took the silent peer's reachability";
   EXPECT_EQ(s->routed_to, "X");
   EXPECT_FALSE(s->available);
+}
+
+// X is silent, and Z answers its health check but could not be read this
+// refresh, so both are replayed. Z can still be reached, so the Area both
+// declare is Z's to route and stays available.
+TEST(AggregationManager, area_declared_by_a_silent_and_a_reachable_unread_peer_stays_available) {
+  ScriptedPeer x;
+  ScriptedPeer z;
+  x.areas.push_back(declared_area("G"));
+  z.areas.push_back(declared_area("G"));
+  MockPeerServer z_mock;
+  install_scripted_peer(z_mock.server(), z);
+  const int z_port = z_mock.start();
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(two_peer_config("X", x_port, "Z", z_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(live.areas, "G"), nullptr);
+
+  x_mock.stop();
+  z.fail_reads.store(true);
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u) << "Z must still answer its health check";
+  auto mixed = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Area * g = find_entity(mixed.areas, "G");
+  ASSERT_NE(g, nullptr);
+  EXPECT_TRUE(g->available) << "G is contributed by reachable peer Z and was marked unavailable; routed_to="
+                            << g->routed_to;
+}
+
+// A Component shared by live Z (no Area) and silent X, where only X declared
+// its Area A, tags and description. The replay of X yields the route to Z and
+// still merges what X declared of the Component.
+TEST(AggregationManager, replay_that_yields_a_component_keeps_what_the_silent_peer_declared_of_it) {
+  ScriptedPeer x;
+  ScriptedPeer z;
+  x.areas.push_back(declared_area("A"));
+  x.components.push_back({{"id", "C"},
+                          {"name", "C"},
+                          {"description", "declared by x"},
+                          {"tags", {"x_tag"}},
+                          {"x-medkit", {{"source", "manifest"}, {"area", "A"}}}});
+  z.components.push_back({{"id", "C"}, {"name", "C"}, {"tags", {"z_tag"}}, {"x-medkit", {{"source", "manifest"}}}});
+  MockPeerServer z_mock;
+  install_scripted_peer(z_mock.server(), z);
+  const int z_port = z_mock.start();
+  MockPeerServer x_mock;
+  install_scripted_peer(x_mock.server(), x);
+  const int x_port = x_mock.start();
+
+  AggregationManager manager(two_peer_config("Z", z_port, "X", x_port));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto live = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const Component * before = find_entity(live.components, "C");
+  ASSERT_NE(before, nullptr);
+  ASSERT_EQ(before->area, "A") << "precondition: while both answer, C is placed in X's Area";
+  ASSERT_NE(std::find(before->tags.begin(), before->tags.end(), "x_tag"), before->tags.end());
+  ASSERT_EQ(before->description, "declared by x");
+
+  x_mock.stop();
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 1u);
+  auto silent = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  ASSERT_NE(find_entity(silent.areas, "A"), nullptr) << "X's Area A is retained";
+  const Component * after = find_entity(silent.components, "C");
+  ASSERT_NE(after, nullptr);
+  EXPECT_EQ(after->routed_to, "Z") << "the yield itself: C stays routed to the live peer";
+  EXPECT_TRUE(after->available);
+  EXPECT_EQ(after->area, "A") << "C left Area A when X went silent, so /areas/A/components no longer lists it";
+  EXPECT_NE(std::find(after->tags.begin(), after->tags.end(), "x_tag"), after->tags.end()) << "X's tag on C is gone";
+  EXPECT_EQ(after->description, "declared by x") << "X's description of C is gone";
 }

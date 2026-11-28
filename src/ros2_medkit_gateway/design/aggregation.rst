@@ -330,7 +330,11 @@ classification pass over the full Component set:
     claiming the Component. Its declaration is retained and replayed
     after the live peers, but a replay yields a Component a live peer
     contributes (``EntityMerger::set_replay``): it is listed as a
-    contributor and claims no route. The remaining peer becomes the new
+    contributor and what it declared of the Component (Area, tags,
+    description, identity) is merged, but it claims no route and sets no
+    reachability. Replays of peers that still answer their health check
+    are merged before replays of silent ones, so a reachable peer's replay
+    is one a silent replay yields to. The remaining peer becomes the new
     last-writer and routing silently flips to it. The request itself
     cannot fail (the dead peer cannot serve it), so this flip is
     required behaviour - but the ``/health.warnings`` entry also

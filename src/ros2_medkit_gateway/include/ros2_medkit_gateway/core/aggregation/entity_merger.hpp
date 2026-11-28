@@ -107,10 +107,11 @@ class EntityMerger {
   /// Make this merge the replay of a declaration retained for a peer that did
   /// not answer this refresh. `live_sources` are the `peer:<name>` tags of the
   /// peers that did. A Component one of them already contributes stays that
-  /// peer's: the replay is added as a contributor, but neither claims the
-  /// Component's route nor sets its reachability, so its requests keep going to
-  /// a gateway that answers. Without a live contributor the replay claims it as
-  /// any merge does.
+  /// peer's: the replay is added as a contributor and what it declared of the
+  /// Component (tags, description, Area, identity) is merged, but it neither
+  /// claims the Component's route nor sets its reachability, so its requests
+  /// keep going to a gateway that answers. Without a live contributor the
+  /// replay claims it as any merge does.
   void set_replay(std::unordered_set<std::string> live_sources);
 
   /// The IDs of the given entities, ready to pass to the constructor.
