@@ -170,8 +170,9 @@ class _ForbiddingPeer(_StandInPeer):
 class _SequencePeer(_StandInPeer):
     """A peer whose answers follow the health checks of the one aggregator that probes it.
 
-    Check 1: reduced `/health`, `/areas` 401. Check 2: `/health` 503. Then reduced `/health`,
-    `/areas` 429 and the other reads 200, until `full` is set; from then on a full `/health`.
+    Check 1: reduced `/health`, `/areas` 401. Check 2: `/health` 503 twice, since a failed
+    `/health` is asked once more at once. Then reduced `/health`, `/areas` 429 and the other
+    reads 200, until `full` is set; from then on a full `/health`.
     """
 
     full = threading.Event()
@@ -183,7 +184,7 @@ class _SequencePeer(_StandInPeer):
         if self.path == f'{API_BASE_PATH}/health':
             with self.changed:
                 served = len(self.phases)
-                phase = ('refused' if served == 0 else 'failed' if served == 1
+                phase = ('refused' if served == 0 else 'failed' if served in (1, 2)
                          else 'full' if self.full.is_set() else 'inconclusive')
                 self.phases.append(phase)
                 self.changed.notify_all()
@@ -357,7 +358,8 @@ class TestPeerReducedHealth(unittest.TestCase):
                 self.assertEqual(_peer_status(port).get(STAND_IN_PEER), 'online')
 
     def _wait_for_checks(self, count, phase):
-        # A /health starts a new check, so `count` of them mean `count - 1` checks have finished.
+        # An answered /health starts a new check (a failed one is asked again within its
+        # check), so `count` answered ones mean `count - 1` of those checks have finished.
         with _SequencePeer.changed:
             self.assertTrue(
                 _SequencePeer.changed.wait_for(
@@ -367,7 +369,7 @@ class TestPeerReducedHealth(unittest.TestCase):
     def test_05_only_a_conclusive_answer_replaces_a_refusal(self, proc_output, sequence):
         """A failed /health and inconclusive reads after it leave a refused peer offline."""
         self._wait_for_checks(2, 'inconclusive')
-        self.assertEqual(_SequencePeer.phases[:2], ['refused', 'failed'])
+        self.assertEqual(_SequencePeer.phases[:3], ['refused', 'failed', 'failed'])
         self.assertEqual(_peer_status(SEQUENCE_AGG_PORT).get(SEQUENCE_PEER), 'offline')
         notices = _notices(proc_output, sequence, SEQUENCE_PEER)
         self.assertEqual(len(notices), 1, notices)
