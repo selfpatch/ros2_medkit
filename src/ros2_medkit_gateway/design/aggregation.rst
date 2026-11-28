@@ -929,8 +929,11 @@ Health Monitoring
 refresh cycle. Refresh is primarily driven by rclcpp graph events (polled
 every 100 ms), with ``refresh_interval_ms`` (default: 30000 ms) providing a
 safety backstop for the case a graph event is missed. Each ``PeerClient``
-GETs ``/api/v1/health`` on its peer. If the health check fails, the peer is
-marked unhealthy and excluded from fan-out queries and entity fetching.
+GETs ``/api/v1/health`` on its peer. A ``/health`` that fails is asked once
+more at once, and only a second failure in a row counts: a peer with every
+worker busy answers one ``/health`` late, and that one miss would drop a live
+peer from every fan-out until the next refresh. If the health check fails, the
+peer is marked unhealthy and excluded from fan-out queries and entity fetching.
 
 When a peer recovers (health check succeeds again), it is automatically
 re-included: the next refresh fetches it like any other healthy peer, and since

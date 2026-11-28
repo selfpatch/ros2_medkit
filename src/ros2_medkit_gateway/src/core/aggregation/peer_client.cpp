@@ -1166,9 +1166,20 @@ void PeerClient::check_health() {
     headers.emplace("Authorization", peer_auth_header_);
   }
   // A health answer past the size limit is no answer: the peer is unhealthy.
-  const auto reply = get_capped(
-      link, Admission{admission_mutex_, shutdown_requested_, calls_, std::chrono::milliseconds(connect_ms + health_ms)},
-      std::string(API_PREFIX) + "/health", headers);
+  const auto ask_health = [&]() {
+    return get_capped(
+        link,
+        Admission{admission_mutex_, shutdown_requested_, calls_, std::chrono::milliseconds(connect_ms + health_ms)},
+        std::string(API_PREFIX) + "/health", headers);
+  };
+  // A failed check is asked once more at once, and only the second answer
+  // counts: a peer with every worker busy answers one /health late, and that
+  // one miss would drop a live peer from every fan-out until the next refresh.
+  auto reply = ask_health();
+  if (!reply.result || reply.result->status != 200 ||
+      judge_peer_json(reply.result->body) != PeerJsonShape::kAcceptable) {
+    reply = ask_health();
+  }
   const auto & result = reply.result;
   // A health answer whose body nests past the depth bound, or holds more values
   // than the value bound, is no answer either, as an oversized one is not: it
