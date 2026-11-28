@@ -418,10 +418,11 @@ and the write lands on the ROS node that declares the parameter. Peer
 parameters reach the `GET /{entity}/configurations` listing through the
 collection fan-out, and the ids it offers are the ids the single-item routes
 accept. A peer whose side of the entity has one node lists its parameters bare
-(`calibration_offset`), and a bare id is served by the local nodes, so the
-listing qualifies such an item with the one member that peer contributes to the
-entity (`peer_calibration:calibration_offset`); when the peer contributes more
-than one member, nothing says which owns it, and the item is left out.
+(`calibration_offset`, or `ns:gain` - a ROS 2 parameter name may hold colons),
+and a bare id is served by the local nodes, so the listing qualifies such an
+item with the one App that peer contributes to the entity
+(`peer_calibration:calibration_offset`); when the peer contributes more than
+one App, nothing says which owns it, and the item is left out.
 
 The member half is recognised when the text before the first colon names a
 member of the addressed entity. How many ROS nodes this gateway resolves for the
