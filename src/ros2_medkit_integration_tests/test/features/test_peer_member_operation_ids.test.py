@@ -22,9 +22,9 @@ subprocesses the test starts and stops. setUpClass walks one sequence and
 records every answer:
 
 1. Before the aggregator's cache holds the peer operation, its listing offers
-   it through the fan-out. A bare id POST, a POST while two peer members list
-   the id, and Area POSTs qualified by the peer Component and by each peer
-   member.
+   it through the fan-out. A bare id POST, with and without
+   ``X-Medkit-No-Fan-Out``, a POST while two peer members list the id, and
+   Area POSTs qualified by the peer Component and by each peer member.
 2. After a refresh, while the cache holds it: the Area POST again, and ids
    with an empty item half.
 3. A bare id POST, then the server goes and the cache drops the operation:
@@ -333,6 +333,9 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
         uncached_goal = answers['bare_post_uncached'].json().get('id', 'none')
         answers['bare_post_uncached_on_peer'] = requests.get(
             _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, uncached_goal), timeout=20)
+        answers['bare_post_no_fan_out'] = requests.post(
+            _executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION), json=GOAL,
+            headers={'X-Medkit-No-Fan-Out': '1'}, timeout=20)
         answers['component_post_uncached'] = _start(AREA_PATH, COMPONENT_QUALIFIED)
 
         cls.servers.append(
@@ -417,6 +420,12 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
         self.assertEqual(post.status_code, 202, _describe(post))
         on_peer = self.answers['bare_post_uncached_on_peer']
         self.assertEqual(on_peer.status_code, 200, _describe(on_peer))
+
+    def test_bare_id_post_without_fan_out_is_the_local_404(self):
+        post = self.answers['bare_post_no_fan_out']
+        self.assertEqual(post.status_code, 404, _describe(post))
+        self.assertEqual(post.json().get('error_code'), 'operation-not-found', post.text)
+        self.assertEqual(_parameters(post).get('entity_id'), FUNCTION, post.text)
 
     def test_bare_id_post_two_members_list_is_refused_as_ambiguous(self):
         post = self.answers['bare_post_two_members']

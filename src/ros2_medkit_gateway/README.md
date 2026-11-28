@@ -355,7 +355,8 @@ itself reaches a peer member whose operation this gateway's cache does not hold
 yet, as the listing offers it through the fan-out: a qualified id goes to the
 member it names, unless the cache holds an operation of that name under that
 member (its own, or one of an App the named Component hosts); a bare id goes to
-the one member the peers list it under, read from them on that miss, and is
+the one member the peers list it under, read from them on that miss (not with
+`X-Medkit-No-Fan-Out`), and is
 `400` when two members list it. The member answers, and `404`s an operation it
 lacks. A grouping records the member it forwarded a goal's start to, so the
 status, stop and cancel by the bare id still reach the goal once the cache

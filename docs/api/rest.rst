@@ -45,9 +45,16 @@ operations that read them.
 ``X-Medkit-No-Fan-Out``
    Answer from this gateway alone: do not query aggregated peers and do not
    merge their items. Read by the **per-entity** resource-collection list
-   endpoints (data, operations, configurations, faults, logs), by the global
+   endpoints (data, operations, configurations, faults, logs), by
+   ``POST .../operations/{operation_id}/executions``, by the global
    ``GET /api/v1/faults`` and by ``GET /api/v1/version-info`` - exactly the
    operations that declare it in the OpenAPI document.
+
+   On ``POST .../executions`` it stops one read: the peers' operations of a
+   grouping, which a bare operation id the cache does not hold yet is looked
+   up in. With the header such an id is the local ``404``. A start the cache
+   resolves, or one with a qualified id, still goes to its member, as any
+   request naming one member does (see below).
 
    The gateway sets it on its own outbound peer requests, which stops
    bidirectional aggregation from recursing **on the routes that check it**.
@@ -1057,7 +1064,8 @@ Execute Operations
      naming its own entity. A qualified id goes to the member it names, unless
      the cache already holds an operation of that name under that member (its
      own, or one of an app the named component hosts). A bare id goes to the
-     one member the peers list it under, read from them on that miss; a bare
+     one member the peers list it under, read from them on that miss unless
+     the request carries ``X-Medkit-No-Fan-Out``; a bare
      id two members list is ``400``, as it is when the cache holds both. An id
      whose member half is followed by nothing (``{member}:``) is ``404``,
      naming the grouping.

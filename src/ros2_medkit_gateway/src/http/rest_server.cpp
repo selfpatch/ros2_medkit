@@ -1061,6 +1061,13 @@ void RESTServer::setup_routes() {
         // operation - read it from GET .../operations/{operation_id}. The
         // example shows the envelope, which is what every operation shares.
         .body_example(nlohmann::json{{"parameters", nlohmann::json{{"target_temperature", 85.0}}}})
+        // OperationHandlers::create_execution -> live_peer_operations, the one
+        // fan-out this route makes. A start dispatched to its member is not one.
+        .header_param("X-Medkit-No-Fan-Out",
+                      "Present at any value: a bare operation id a grouping's cache does not hold is not "
+                      "looked up on the aggregated peers, and is answered 404 here. A start the cache "
+                      "resolves, or one with a qualified id, still goes to its member.",
+                      false, nlohmann::json{{"type", "string"}})
         // OperationHandlers::create_execution -> validate_lock_access("operations").
         .lock_guarded()
         .operation_id(std::string("execute") + capitalize(et.singular) + "Operation");

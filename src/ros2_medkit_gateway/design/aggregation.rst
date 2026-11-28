@@ -868,7 +868,8 @@ therefore goes to a member as a fallback. A qualified id goes to the member it
 names, unless the cache already holds an operation of that item name under that
 member: its own, or one of an App the named Component hosts. A bare id goes to
 the one member the peers list it under, read by one fan-out of the grouping's
-operations made only on that miss (``live_peer_operations``). Two members
+operations made only on that miss (``live_peer_operations``), and not made
+for a request with ``X-Medkit-No-Fan-Out``. Two members
 listing the bare id get the ``400`` the cache gives an ambiguous id, built by
 the same ``refuse_if_ambiguous``; none gets the local ``404``. A member half
 followed by nothing is no member half and is never forwarded. The member

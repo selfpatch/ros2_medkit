@@ -441,6 +441,7 @@ AggregatedOperations live_peer_operations(const HandlerContext & ctx, const http
   httplib::Request listing;
   listing.method = "GET";
   listing.path = raw_req.path.substr(0, segment->id_pos + segment->id_len) + "/operations";
+  // With `X-Medkit-No-Fan-Out` the fan-out asks no peer, so the read is empty.
   for (const char * header : {"Authorization", "X-Medkit-No-Fan-Out"}) {
     if (raw_req.has_header(header)) {
       listing.set_header(header, raw_req.get_header_value(header));
