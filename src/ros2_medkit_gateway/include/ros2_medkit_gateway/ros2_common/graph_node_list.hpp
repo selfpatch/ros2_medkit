@@ -65,6 +65,10 @@ inline std::string graph_node_fqn(const std::string & name, const std::string & 
 /// process's remaps, so every gateway on a graph has its client node at "/_param_client_node".
 inline constexpr const char * kParamClientNodeName = "_param_client_node";
 
+/// Name of graph_watchdog's parameter client node. Created the same way, so it sits at
+/// "/_graph_watchdog_param_client" on every gateway that loads the watchdog.
+inline constexpr const char * kGraphWatchdogParamClientNodeName = "_graph_watchdog_param_client";
+
 /**
  * @brief Is this FQN one of the gateway's in-process helper nodes?
  *
