@@ -157,11 +157,12 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
           // polls while the FQN cannot. Two things are taken out of it
           // (runtime_linker.cpp): the gateway's own node, whatever
           // discovery.runtime.filter_internal_nodes says, and while that filter
-          // is on, the gateway's in-process helper nodes and parameter client
-          // nodes, which the app filter then removes, so naming them here would
-          // be an instruction to declare something that can never become an
-          // App. With the filter off the helper nodes are served as Apps and
-          // appear here like any other undeclared node.
+          // is on, the gateway's in-process helper nodes and the nodes named
+          // /_param_client_node, /_graph_watchdog_param_client and
+          // /_param_beacon_node, which the app filter then removes, so naming
+          // them here would be an instruction to declare something that can
+          // never become an App. With the filter off the helper nodes are
+          // served as Apps and appear here like any other undeclared node.
           warning.ros_node_fqns = linking->orphan_nodes;
           warnings.push_back(std::move(warning));
         }

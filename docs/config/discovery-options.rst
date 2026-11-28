@@ -126,9 +126,11 @@ While this setting is ``true`` they are also left out of the linking report on
 ``GET /health`` - ``discovery.linking.orphan_count``, and the
 ``ros_node_fqns`` of the ``unmanifested_nodes`` warning raised under
 ``unmanifested_nodes: error`` - and so are the parameter client nodes the gateway
-process creates for itself, ``/_param_client_node`` and, when graph_watchdog is
-loaded, ``/_graph_watchdog_param_client``: a node that can never be an App is not
-a node to declare in a manifest. That report exists only in ``hybrid`` mode, where
+process creates for itself, ``/_param_client_node``, ``/_graph_watchdog_param_client``
+(graph_watchdog) and ``/_param_beacon_node`` (param_beacon): a node that can never
+be an App is not a node to declare in a manifest. These three names are left out
+whoever created them, so ``/_graph_watchdog_param_client`` is also left out on a
+gateway that does not load graph_watchdog. That report exists only in ``hybrid`` mode, where
 manifest apps are linked to runtime nodes; ``runtime_only`` has no linking block
 at all.
 
@@ -164,9 +166,9 @@ discovery and the same configuration, the gateways list the same Apps. A
 declared App bound to another gateway's helper node is judged by its id like
 any other declared App, so it is served, and no warning is logged. In
 ``hybrid`` mode the linking report leaves out the reporting gateway's own node,
-its own helper nodes, ``/_param_client_node`` and
-``/_graph_watchdog_param_client``, which every gateway creates under those fixed
-names. Another gateway's node and helper nodes count as undeclared, like any
+its own helper nodes, ``/_param_client_node``, ``/_graph_watchdog_param_client``
+and ``/_param_beacon_node``, which the gateways that load the plugins create under
+those fixed names, and which are left out whoever created them. Another gateway's node and helper nodes count as undeclared, like any
 other hidden node.
 
 Give each gateway its own node name when several run on one ROS graph. With a

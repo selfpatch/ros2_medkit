@@ -158,7 +158,7 @@ void ParameterBeaconPlugin::set_context(PluginContext & context) {
   options.start_parameter_services(false);
   options.start_parameter_event_publisher(false);
   options.use_global_arguments(false);
-  param_node_ = std::make_shared<rclcpp::Node>("_param_beacon_node", options);
+  param_node_ = std::make_shared<rclcpp::Node>(ros2_medkit_gateway::ros2_common::kParamBeaconNodeName, options);
   // Join rclcpp's graph listener now. wait_for_service() would join it on first use, and a join
   // after rclcpp shuts down fails half-way, so ~NodeGraph later throws and terminates the process.
   param_node_->get_node_graph_interface()->get_graph_event();
