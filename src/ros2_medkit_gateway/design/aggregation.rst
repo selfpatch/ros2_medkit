@@ -433,6 +433,9 @@ classification pass over the full Component set:
   a retained Area or Function routed to it is forwarded and answers what the
   forward gets. Runtime-discovered entities are not retained, so a peer that
   is silent or could not be read in full reserves none of them.
+  The order is the one of ``peers_``: static peers in configuration order,
+  then discovered peers by the place each was first added in, which a peer
+  removed by expiry or a goodbye gets back when it is added again.
 
   A prefixed entity keeps its references valid: a subarea names its prefixed
   parent, a Component its prefixed Area, parent or dependency, an App its
@@ -1885,6 +1888,13 @@ counted from the first refresh that finds the peer unhealthy
 (``discovered_unhealthy_since_``) and reset by one that finds it healthy. A
 removed peer frees its ``max_discovered_peers`` slot, and is added again when it
 announces itself again. Static peers are never removed: the operator named them.
+
+A discovered peer keeps the place it was first added in, by name, for the
+gateway's lifetime (``discovered_place_``): ``add_discovered_peer`` inserts it
+among the discovered peers in ``peers_`` by that place, after an expiry and after
+a goodbye too. The peer order decides which peer keeps a colliding bare ID, so a
+peer that comes back gets its bare IDs back rather than finding them with a peer
+discovered after it. The map holds one entry per name ever added.
 
 Static Peer Protection
 ~~~~~~~~~~~~~~~~~~~~~~

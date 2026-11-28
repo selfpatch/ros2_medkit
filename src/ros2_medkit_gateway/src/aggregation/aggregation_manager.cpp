@@ -319,6 +319,15 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
     return;
   }
 
+  // A discovered peer takes the place it was first added in, also after an
+  // expiry or a goodbye removed it: the peer order decides which peer keeps a
+  // colliding bare ID, and a peer that comes back keeps the IDs it held.
+  const size_t place = discovered_place_.try_emplace(name, discovered_place_.size()).first->second;
+  const auto position = std::find_if(peers_.begin() + static_cast<ptrdiff_t>(static_peer_count_), peers_.end(),
+                                     [this, place](const std::shared_ptr<PeerClient> & peer) {
+                                       return discovered_place_.at(peer->name()) > place;
+                                     });
+
   // A DISCOVERED peer gets no credential. peer_auth_header is presented to
   // peers the operator named in the configuration; a peer that announced
   // itself over mDNS is not one of those, and handing it this gateway's
@@ -337,7 +346,7 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
                     name.c_str(), url.c_str(), e.what());
     return;
   }
-  peers_.push_back(std::move(peer));
+  peers_.insert(position, std::move(peer));
 }
 
 void AggregationManager::remove_discovered_peer(const std::string & name) {

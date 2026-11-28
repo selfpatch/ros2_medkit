@@ -156,7 +156,7 @@ struct AggregationConfig {
   /// How long a peer added via mDNS discovery may stay unhealthy before it is
   /// removed; the declaration retained for it is removed with it. Static peers
   /// are never removed. A removed peer that announces itself again is added
-  /// again.
+  /// again, in the place it had before.
   /// Default: twice the 120 s TTL of the mDNS records a peer announces.
   int discovered_peer_expiry_ms{240000};
 
@@ -502,6 +502,9 @@ class AggregationManager {
   /// Discovered peer name -> when expire_discovered_peers() first found it
   /// unhealthy. Erased once it is healthy again or removed.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> discovered_unhealthy_since_;
+  /// Discovered peer name -> the place it was first added in, kept for the
+  /// gateway's lifetime: add_discovered_peer orders the discovered peers by it.
+  std::unordered_map<std::string, size_t> discovered_place_;
   /// Keys of the entity-id and leaf collisions the last merge pass met, so each
   /// is logged once until it goes away. Own lock: written only by the merge pass.
   std::mutex logged_collisions_mutex_;
