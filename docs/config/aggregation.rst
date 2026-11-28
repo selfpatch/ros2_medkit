@@ -497,8 +497,12 @@ When aggregation is enabled, entities from peers are merged with local entities:
   name equals the first segment of its namespace (node ``/camera/camera``)
   gives an App and a Function with the same ID, and the peer's Function is
   served as ``peername__camera`` while its App keeps ``camera``. A client
-  that kept the old ID gets ``400`` with ``Invalid entity type for route``,
-  not ``404``, because the bare ID still names an entity of another type here.
+  that kept the old ID gets ``400`` with ``Invalid entity type for route`` on
+  the entity's detail and resource routes, because the bare ID still names an
+  entity of another type here, and ``404`` on its relationship collections
+  (``subareas``, ``components`` and ``contains`` of an Area,
+  ``subcomponents``, ``hosts`` and ``depends-on`` of a Component, ``hosts`` of
+  a Function), which look the ID up only among entities of their own type.
   Each rename is logged once as ``Entity ID collision: ... prefixed to ...``;
   list those lines after the upgrade to find the IDs that moved.
 
