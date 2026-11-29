@@ -221,7 +221,8 @@ def test_the_end_time_waits_for_the_device(measure):
         waits.append(clock.now)
         clock.now += 0.5  # what the device still had to do
 
-    config = from_dict({'slow_inference': {'max_ms': 100.0, 'window': 2, 'measure': measure}})
+    config = from_dict({'slow_inference': {'max_ms': 100.0, 'window': 2, 'measure': measure},
+                        'topics': {'enabled': False}})
     transport = MemoryTransport()
     PolicyMonitor(policy, config, transport, robot=robot(), clock=clock,
                   synchronize=synchronize).attach()
@@ -236,7 +237,7 @@ def test_no_wait_when_nothing_is_timed():
     from lerobot_medkit import from_dict, PolicyMonitor
 
     waits = []
-    config = from_dict({'slow_inference': {'max_ms': 0.0}})
+    config = from_dict({'slow_inference': {'max_ms': 0.0}, 'topics': {'enabled': False}})
     policy = ChunkedPolicy(Clock())
     PolicyMonitor(policy, config, MemoryTransport(), robot=robot(),
                   synchronize=lambda: waits.append(1)).attach()
@@ -281,3 +282,16 @@ def test_the_policys_own_device_is_waited_for(monkeypatch):
     # No parameters: the configured device.
     configured = types.SimpleNamespace(config=types.SimpleNamespace(device='cuda'))
     assert device_synchronizer(configured) is not None
+
+
+def test_the_published_inference_time_waits_for_the_device_too():
+    # inference_ms is published with the check off: it is the device's time as well.
+    from lerobot_medkit import from_dict, PolicyMonitor
+
+    waits = []
+    config = from_dict({'slow_inference': {'max_ms': 0.0}})
+    policy = ChunkedPolicy(Clock())
+    PolicyMonitor(policy, config, MemoryTransport(), robot=robot(),
+                  synchronize=lambda: waits.append(1)).attach()
+    policy.select_action(batch())
+    assert waits == [1]  # once, after the inference; not after the step

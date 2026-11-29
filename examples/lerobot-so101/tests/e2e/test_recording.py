@@ -20,7 +20,7 @@ from conftest import COMPONENT, GATEWAY, get, wait_for
 import pytest
 
 SIM = '/so101/so101_sim'
-LEROBOT = '/lerobot/so101_lerobot'
+LEROBOT = '/lerobot/example'  # topics.namespace, config/lerobot_medkit.yaml
 ROS_TOPICS = {
     f'{SIM}/joint_states',
     f'{SIM}/joint_command',

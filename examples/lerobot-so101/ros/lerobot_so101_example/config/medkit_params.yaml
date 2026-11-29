@@ -8,6 +8,8 @@ fault_manager:
       # The simulation's cameras, JPEG (its raw images stay out).
       - /so101/so101_sim/camera/wrist/image_raw/compressed
       - /so101/so101_sim/camera/overhead/image_raw/compressed
-      # The images as the policy got them, from lerobot-medkit (config/lerobot_medkit.yaml).
-      - /lerobot/so101_lerobot/observation/images/wrist
-      - /lerobot/so101_lerobot/observation/images/overhead
+      # The images as the policy got them, from lerobot-medkit, under the namespace
+      # config/lerobot_medkit.yaml sets (topics.namespace): fixed, so the list holds
+      # for any ROBOT_ID.
+      - /lerobot/example/observation/images/wrist
+      - /lerobot/example/observation/images/overhead

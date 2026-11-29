@@ -362,7 +362,7 @@ class PolicyMonitor:
             start = self._clock()
             try:
                 result = original(batch, *args, **kwargs)
-                if self._config.slow_inference.measure == 'step':
+                if self._times('step'):
                     self._wait_for_device()
             finally:
                 self._local.in_step = False
@@ -387,7 +387,7 @@ class PolicyMonitor:
         def predict_action_chunk(batch, *args, **kwargs):
             start = self._clock()
             result = original(batch, *args, **kwargs)
-            if self._config.slow_inference.measure == 'chunk':
+            if self._times('chunk'):
                 self._wait_for_device()
             elapsed_ms = (self._clock() - start) * 1000.0
             in_step = getattr(self._local, 'in_step', False)
@@ -414,8 +414,14 @@ class PolicyMonitor:
 
         return predict_action_chunk
 
+    def _times(self, call):
+        """Tell whether the time of a `call` ('step', 'chunk') is used: checked or published."""
+        slow = self._config.slow_inference
+        checked = slow.max_ms > 0 and slow.measure == call
+        return checked or (call == 'chunk' and self._config.topics.enabled)  # inference_ms
+
     def _wait_for_device(self):
-        if self._synchronize is None or self._config.slow_inference.max_ms <= 0:
+        if self._synchronize is None:
             return
         # Outside the lock: another thread's call (an RTC engine's) must not wait on this one.
         try:

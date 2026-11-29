@@ -143,7 +143,7 @@ both sides of the fault:
 - the robot's ROS 2 topics: joint states and commands, the compressed camera images, the
   task status, `/diagnostics`;
 - what the LeRobot policy got and did, from lerobot-medkit on the policy app:
-  `/lerobot/so101_lerobot/observation/state` and `/observation/images/<camera>` after
+  `/lerobot/example/observation/state` and `/observation/images/<camera>` after
   preprocessing (one 80x60 image per camera per second), `/action` in robot units before
   the robot plugin, and `/inference_ms`.
 
