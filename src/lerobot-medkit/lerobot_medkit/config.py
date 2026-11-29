@@ -55,7 +55,8 @@ class RclpyConfig:
 @dataclasses.dataclass
 class MedkitConfig:
     # The id of the LeRobot component in ros2_medkit. Empty: `<robot id>-lerobot`,
-    # from the robot given to attach() (`--robot.id` of lerobot-rollout).
+    # from the robot given to attach() (`--robot.id` of lerobot-rollout); attach()
+    # refuses a robot without an id then.
     component_id: str = ''
     transport: str = 'rclpy'
     rclpy: RclpyConfig = dataclasses.field(default_factory=RclpyConfig)
@@ -81,7 +82,9 @@ def _build(cls, values, where):
     for name, value in values.items():
         nested = fields[name].default_factory
         if dataclasses.is_dataclass(nested):
-            kwargs[name] = _build(nested, value or {}, f'{where}.{name}')
+            # An empty section (`rclpy:` with nothing under it) is the defaults; any
+            # other value that is not a mapping is refused by _build.
+            kwargs[name] = _build(nested, {} if value is None else value, f'{where}.{name}')
         else:
             kwargs[name] = value
     return cls(**kwargs)
@@ -89,9 +92,12 @@ def _build(cls, values, where):
 
 def from_dict(values):
     """Build a MedkitConfig from a dict, with or without a `lerobot_medkit:` top key."""
-    values = values or {}
-    if set(values) == {'lerobot_medkit'}:
-        values = values['lerobot_medkit'] or {}
+    if values is None:  # an empty file
+        values = {}
+    if isinstance(values, dict) and set(values) == {'lerobot_medkit'}:
+        values = values['lerobot_medkit']
+        if values is None:
+            values = {}
     return _build(MedkitConfig, values, 'lerobot_medkit')
 
 
