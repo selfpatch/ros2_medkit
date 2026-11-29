@@ -576,13 +576,19 @@ When aggregation is enabled, entities from peers are merged with local entities:
   place when it announces itself again, and with it the IDs it held. A peer that
   is unreachable or could not be read in full is replayed from its retained
   declaration and keeps its IDs for as long as that declaration is retained.
-  While the peer is unreachable, a request for one of its Apps or Components
-  answers ``504`` instead of reaching the other peer's entity; a request for an
-  Area or Function routed to it is forwarded and answers what the forward gets
-  (``502`` on a refused connection, ``504`` on a timeout). An entity a peer only
-  discovers at runtime is not retained, so while that peer is silent or could
-  not be read in full its ID is free and another peer's entity can take it: the
-  ID of a runtime entity can change on such a refresh.
+  While the peer is unreachable, a request for one of its entities is not
+  forwarded to it and never reaches the other peer's entity. Its Apps and
+  Components answer ``504``, but for their lifecycle status, which reads
+  ``notReady``. Its Areas and Functions answer their detail and structure from
+  the declaration, and the collections their members serve through those members
+  while one of them can be reached (``504`` when none can); the collections they
+  hold themselves and every write answer ``504`` (see :ref:`Peer Refresh
+  Completeness <aggregation-peer-refresh-completeness>`). A leaf Component a
+  live peer also declares as a Component is merged, not prefixed, and stays
+  routed to the live peer. An entity a peer only discovers at runtime is not
+  retained, so while that peer is silent or could not be read in full its ID is
+  free and another peer's entity can take it: the ID of a runtime entity can
+  change on such a refresh.
 
 - **Upgrading**: The IDs of entities that are already aggregated can change
   with the rules above. A peer Area, Component or Function whose ID another

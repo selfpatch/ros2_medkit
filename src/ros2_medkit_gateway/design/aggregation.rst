@@ -425,14 +425,17 @@ classification pass over the full Component set:
   type under a reserved prefixed ID are prefixed, and an entity whose prefixed
   ID is reserved is dropped. A Component that merges into a Component in
   configured order still does, because a reserved ID of its own type does not
-  count as held by another type. Every entity is therefore served under the
-  ID the configured order gives it, also while an earlier peer is merged last
-  from its retained declaration. While that peer is unreachable, its retained
-  Apps and Components answer ``504`` (``validate_entity_for_route`` reads
-  ``EntityInfo::available`` of the entity found for the route); a request for
-  a retained Area or Function routed to it is forwarded and answers what the
-  forward gets. Runtime-discovered entities are not retained, so a peer that
-  is silent or could not be read in full reserves none of them.
+  count as held by another type. Every entity is therefore served under the ID
+  the configured order gives it, also while an earlier peer is merged last from
+  its retained declaration. While that peer is unreachable, a request for one
+  of its entities is not forwarded (``HandlerContext::validate_entity_for_route``
+  on ``EntityInfo::available``): its retained Apps and Components answer
+  ``504`` but for the lifecycle status (``notReady``), and a retained Area or
+  Function is served here from the declaration and from its members, while its
+  own collections and every write answer ``504`` (see Health Monitoring). A leaf
+  Component a live peer also contributes stays routed to that peer
+  (``EntityMerger::set_replay``). Runtime-discovered entities are not retained,
+  so a peer that is silent or could not be read in full reserves none of them.
   The order is the one of ``peers_``: static peers in configuration order,
   then discovered peers by the place each was first added in, which a peer
   removed by expiry or a goodbye gets back when it is added again.
