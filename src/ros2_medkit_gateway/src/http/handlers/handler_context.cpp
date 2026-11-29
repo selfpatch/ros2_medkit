@@ -14,6 +14,7 @@
 
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
@@ -278,12 +279,17 @@ std::string path_on_peer(const std::string & path, const EntityInfo & entity) {
 }
 
 /// `peer_path` with the member half of a configuration id
-/// (`<entity>/configurations/<member>:<name>`) named by the id `peer` knows the
-/// member by. A forwarded configuration list names the member by its served id
-/// (rewrite_resource_to_served_ids), and the peer splits the id against its
-/// own members. A half that names no member routed to `peer` goes as it came.
-std::string configuration_on_peer(const std::string & peer_path, const std::string & peer,
+/// (`<entity>/configurations/<member>:<name>`) named by the id `entity`'s peer
+/// knows the member by. A forwarded configuration list names the member by its
+/// served id (rewrite_resource_to_served_ids), and the peer splits the id
+/// against the members of the entity. Only an Area, a Component or a Function
+/// has members; a half that names no member of `entity` routed to that peer is
+/// part of the parameter's name and goes as it came.
+std::string configuration_on_peer(const std::string & peer_path, const EntityInfo & entity,
                                   const ThreadSafeEntityCache & cache) {
+  if (entity.type != EntityType::AREA && entity.type != EntityType::COMPONENT && entity.type != EntityType::FUNCTION) {
+    return peer_path;
+  }
   auto segment = locate_entity_segment(peer_path);
   if (segment) {
     if (auto nested = locate_nested_entity_segment(peer_path, *segment)) {
@@ -304,7 +310,12 @@ std::string configuration_on_peer(const std::string & peer_path, const std::stri
   if (!validate_entity_id(member)) {
     return peer_path;
   }
+  const auto members = cache.get_members(entity.sovd_type(), entity.id);
+  if (std::find(members.begin(), members.end(), member) == members.end()) {
+    return peer_path;
+  }
   // routed_to is the peer the merge routes the entity to (find_owning_peer).
+  const std::string & peer = entity.peer_name;
   std::string on_peer;
   if (auto app = cache.get_app(member); app && app->routed_to == peer) {
     on_peer = peer_entity_id(*app, peer);
@@ -671,8 +682,7 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
       return tl::unexpected(ErrorVariant{std::move(err)});
     }
     if (tl_forward_response != nullptr) {
-      const std::string peer_path =
-          configuration_on_peer(path_on_peer(raw_req.path, entity_info), entity_info.peer_name, cache);
+      const std::string peer_path = configuration_on_peer(path_on_peer(raw_req.path, entity_info), entity_info, cache);
       if (auto body = body_on_peer(raw_req, entity_info)) {
         httplib::Request on_peer = raw_req;
         on_peer.body = std::move(*body);

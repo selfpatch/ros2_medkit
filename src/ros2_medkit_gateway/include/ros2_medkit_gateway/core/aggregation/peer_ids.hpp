@@ -340,8 +340,9 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
 ///   list, `x-medkit.source` of each entry of its `x-medkit.parameters`, and of
 ///   each item `x-medkit.source` and the member half of an `id` qualified by
 ///   that source (`<source>:<name>`); `entity_id` and the `app_id` of each
-///   `results` entry of a reset's multi-status; `x-medkit.entity_id` and
-///   `x-medkit.source_app` of a value;
+///   `results` entry of a reset's multi-status; `x-medkit.entity_id`,
+///   `x-medkit.source_app` and the member half of an `id` qualified by that
+///   member of a value;
 /// - `/faults`: `x-medkit.entity_id` and `x-medkit.aggregation_sources` of the
 ///   list, and the `bulk_data_uri` of each `environment_data.snapshots`
 ///   entry of a fault, a path below the API root;

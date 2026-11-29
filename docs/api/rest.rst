@@ -735,7 +735,8 @@ the local nodes here. A name holding colons (``ns:gain``) is bare too when the
 peer sends no source with it. When the peer contributes more than one App, the
 item is not listed. Through an entity forwarded whole, the member half of a
 listed id names the member as it is served here
-(``secondary_gateway__shared_sensor:gain``), and that id addresses the item.
+(``secondary_gateway__shared_sensor:gain``), that id addresses the item, and
+the value answered names it the same way.
 
 **Availability on a listed item describes its member.** ``x-medkit.available``
 is emitted only as ``false``, and only when the gateway that owns the item is
