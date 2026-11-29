@@ -62,13 +62,55 @@ def wait_for(condition, timeout, what):
     pytest.fail(f'{what} within {timeout:.0f} s')
 
 
+def request(method, path, timeout=5.0):
+    """Send `method` to a gateway path: (status, JSON body or None)."""
+    req = urllib.request.Request(GATEWAY + path, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, json.loads(response.read() or b'null')
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read() or b'null')
+
+
+def launch(args, log_path, env):
+    """Start `ros2 launch` with `args`, its output in `log_path`, in a process group of its own."""
+    with open(log_path, 'a') as log:
+        return subprocess.Popen(
+            ['ros2', 'launch', *args], stdout=log, stderr=subprocess.STDOUT, env=env,
+            start_new_session=True,
+        )
+
+
+def stop(process):
+    """Stop a `ros2 launch` as `docker compose stop` does, SIGKILL after 60 s."""
+    if process.poll() is None:
+        # To ros2 launch only: it passes SIGINT on to each node once. Sent to the
+        # whole group, each node would get it twice.
+        process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
 class Example:
 
-    def __init__(self, process, results_file, log_path, env):
-        self.process = process
+    def __init__(self, args, results_file, log_path, env):
+        self.args = args
         self.results_file = results_file
         self.log_path = log_path
         self.env = env
+        self.process = None
+
+    def start(self):
+        self.process = launch(self.args, self.log_path, self.env)
+        wait_for(lambda: get('/components')[0] == 200, 120, 'the gateway to answer')
+
+    def stop(self):
+        if self.process is not None:
+            stop(self.process)
+        wait_for(lambda: get('/components')[0] is None, 30, 'the gateway to go')
 
     def ros2(self, *args, timeout=60, check=True):
         """Run a `ros2` command on the example's ROS graph; return its output.
@@ -91,6 +133,12 @@ class Example:
     def run_attempts(self, count=1, timeout=300):
         """Run `count` attempts (a campaign) and wait until they are recorded."""
         before = len(self.attempts())
+        self.start_attempts(count)
+        wait_for(lambda: len(self.attempts()) >= before + count, timeout, f'{count} attempt(s)')
+        return self.attempts()[before:]
+
+    def start_attempts(self, count=1):
+        """Start a campaign of `count` attempts; return without waiting for them."""
         wait_for(
             lambda: self.ros2(
                 'param', 'set', '/episode_runner', 'num_episodes', str(count), check=False
@@ -105,8 +153,6 @@ class Example:
             120,
             'the episode runner to start a campaign',
         )
-        wait_for(lambda: len(self.attempts()) >= before + count, timeout, f'{count} attempt(s)')
-        return self.attempts()[before:]
 
     def attempts(self):
         try:
@@ -136,29 +182,14 @@ def example(tmp_path_factory):
         ROS_DOMAIN_ID=os.environ.get('ROS_DOMAIN_ID', str(random.randint(100, 200))),
         MEDKIT_AUTH_DISABLED='1',
     )
-    with open(log_path, 'w') as log:
-        process = subprocess.Popen(
-            [
-                'ros2', 'launch', 'lerobot_so101_example', 'example.launch.py',
-                'autostart:=false', 'max_steps:=30',
-                f'results_file:={results_file}',
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-    example = Example(process, results_file, log_path, env)
+    args = [
+        'lerobot_so101_example', 'example.launch.py', 'autostart:=false', 'max_steps:=30',
+        f'results_file:={results_file}',
+    ]
+    example = Example(args, results_file, log_path, env)
     try:
-        wait_for(lambda: get('/components')[0] == 200, 120, 'the gateway to answer')
+        example.start()
         yield example
     finally:
-        if process.poll() is None:
-            # To ros2 launch only, as `docker compose stop` does: it passes SIGINT on to
-            # each node once. Sent to the whole group, each node would get it twice.
-            process.send_signal(signal.SIGINT)
-            try:
-                process.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        if example.process is not None:
+            stop(example.process)

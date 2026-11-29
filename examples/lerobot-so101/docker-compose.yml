@@ -17,7 +17,7 @@ services:
       - POLICY_PATH=${POLICY_PATH:-selfpatch/lerobot-so101-act}
       - POLICY_REVISION=${POLICY_REVISION-da213ef03c25be3a4bfc2ec8b1ec9c5624403326}
       - ROBOT_ID=${ROBOT_ID:-so101}
-      # The example gateway runs without authentication (config/gateway.yaml), so
+      # The example gateway runs without authentication (example.launch.py), so
       # its port is published on this machine only; this says the lack of auth is
       # on purpose.
       - MEDKIT_AUTH_DISABLED=1

@@ -16,9 +16,10 @@
 
 The runner starts `lerobot-medkit-rollout` for each attempt (see
 episode_runner.py): `lerobot-rollout` with lerobot-medkit attached, LeRobot
-driving the arm through the `so101_ros` robot plugin. ros2_medkit is the stock
-gateway with the `lerobot` plugin, which shows each LeRobot lerobot-medkit
-watches as a component.
+driving the arm through the `so101_ros` robot plugin. ros2_medkit is started
+the way a user with a LeRobot of their own starts it, with ros2_medkit_lerobot's
+lerobot.launch.py: the gateway with the `lerobot` plugin (each LeRobot that
+lerobot-medkit watches as a component), the fault manager and the bridges.
 
 Arguments:
   num_episodes  attempts per campaign (default 10)
@@ -38,8 +39,9 @@ import shlex
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -76,7 +78,6 @@ def generate_launch_description():
     policy = os.environ.get('POLICY_PATH', '/opt/policy')
     revision = os.environ.get('POLICY_REVISION', '')
     config = os.path.join(get_package_share_directory('lerobot_so101_example'), 'config')
-    gateway_share = get_package_share_directory('ros2_medkit_gateway')
     return LaunchDescription(
         [
             DeclareLaunchArgument('num_episodes', default_value='10'),
@@ -84,18 +85,22 @@ def generate_launch_description():
             DeclareLaunchArgument('medkit', default_value='true'),
             DeclareLaunchArgument('max_steps', default_value='300'),
             DeclareLaunchArgument('results_file', default_value='/data/results/attempts.jsonl'),
-            Node(
-                package='ros2_medkit_gateway',
-                executable='gateway_node',
-                name='ros2_medkit_gateway',
-                output='screen',
-                # Restarted if it dies; the lerobot plugin reads back the setups it knew.
-                respawn=True,
-                respawn_delay=2.0,
-                parameters=[
-                    os.path.join(gateway_share, 'config', 'gateway_params.yaml'),
-                    os.path.join(config, 'gateway.yaml'),
-                ],
+            # ros2_medkit as a user with a LeRobot of their own starts it.
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(
+                        get_package_share_directory('ros2_medkit_lerobot'),
+                        'launch',
+                        'lerobot.launch.py',
+                    )
+                ),
+                launch_arguments={
+                    # All interfaces inside the container, for Docker's port mapping;
+                    # the port is published on 127.0.0.1 only (docker-compose.yml),
+                    # since authentication is off.
+                    'server_host': '0.0.0.0',
+                    'allow_unauthenticated_remote': 'true',
+                }.items(),
                 condition=IfCondition(LaunchConfiguration('medkit')),
             ),
             Node(
