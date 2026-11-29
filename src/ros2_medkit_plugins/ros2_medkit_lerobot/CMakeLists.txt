@@ -42,6 +42,7 @@ target_include_directories(ros2_medkit_lerobot PRIVATE include)
 medkit_target_dependencies(ros2_medkit_lerobot ros2_medkit_gateway rclcpp std_msgs)
 target_link_libraries(ros2_medkit_lerobot nlohmann_json::nlohmann_json)
 install(TARGETS ros2_medkit_lerobot LIBRARY DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   include(ROS2MedkitTestDomain)
@@ -77,6 +78,12 @@ if(BUILD_TESTING)
   target_include_directories(test_lerobot_plugin_state PRIVATE include)
   medkit_target_dependencies(test_lerobot_plugin_state ros2_medkit_gateway rclcpp std_msgs)
   target_link_libraries(test_lerobot_plugin_state nlohmann_json::nlohmann_json)
+
+  # The launch file's params merge. Loads the launch file only: no ROS node.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_lerobot_launch test/test_lerobot_launch.py TIMEOUT 60)
+  set_tests_properties(test_lerobot_launch PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_lerobot_launch)
 
   ros2_medkit_relax_vendor_warnings()
 endif()

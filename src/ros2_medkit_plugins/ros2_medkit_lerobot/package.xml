@@ -14,11 +14,16 @@
   <depend>rclcpp</depend>
   <depend>std_msgs</depend>
   <depend>nlohmann-json-dev</depend>
+  <!-- launch/lerobot.launch.py: bringup.launch.py of ros2_medkit_gateway -->
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
   <test_depend>ament_cmake_clang_format</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

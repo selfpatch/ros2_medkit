@@ -1,0 +1,44 @@
+# ros2_medkit for LeRobot: the gateway with the lerobot plugin, and a fault manager
+# that confirms on the first report, heals, and records. launch/lerobot.launch.py
+# passes this file to ros2_medkit_gateway's bringup.launch.py, as both params_file
+# (the fault manager section) and gateway_config_file (the gateway section).
+ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["lerobot"]
+    # Empty: lerobot.launch.py sets this package's plugin.
+    plugins.lerobot.path: ""
+    # The LeRobot setups heard so far, so their entities (and the faults reported
+    # on them) are still there after a gateway restart. Next to the fault
+    # manager's database (its default database_path).
+    plugins.lerobot.state_file: "/var/lib/ros2_medkit/lerobot_setups.json"
+
+fault_manager:
+  ros__parameters:
+    # A fault confirms on its first FAILED report and heals on the first PASSED.
+    confirmation_threshold: -1
+    healing_enabled: true
+    healing_threshold: 0
+
+    # One recording (MCAP) per confirmation, on every confirmation, kept until
+    # max_total_storage_mb pushes the oldest out.
+    snapshots.recapture_cooldown_sec: 0.0
+    snapshots.rosbag.enabled: true
+    snapshots.rosbag.format: mcap
+    snapshots.rosbag.storage_path: /var/lib/ros2_medkit/rosbags
+    snapshots.rosbag.max_bags_per_fault: 0
+    snapshots.rosbag.max_total_storage_mb: 4000
+    # Every topic on the graph, subscribed as it appears: the robot's ROS 2 topics
+    # and lerobot-medkit's topics on the policy app (the state, the action and the
+    # inference time), which exist only while the policy runs.
+    snapshots.rosbag.topics: all
+    # Topics named like a sensor stream (/image, /points, /depth, /compressed)
+    # stay out, the robot's cameras and lerobot-medkit's images alike. List the
+    # ones to keep in include_topics (an extra params file): the LeRobot images
+    # are <policy app namespace>/observation/images/<camera>, listed on the
+    # policy app in the gateway.
+    snapshots.rosbag.exclude_sensor_topics: true
+    snapshots.rosbag.exclude_topics: ["/lerobot_medkit/setup"]
+    # Seconds of history in a recording, and how long it goes on after the fault.
+    snapshots.rosbag.duration_sec: 60.0
+    snapshots.rosbag.duration_after_sec: 2.0
+    snapshots.rosbag.max_buffer_mb: 512
