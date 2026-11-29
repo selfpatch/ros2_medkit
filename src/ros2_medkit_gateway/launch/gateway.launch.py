@@ -54,6 +54,65 @@ def cors_override(cors_arg, config_file, default_config):
     return {}
 
 
+GATEWAY_NODE = 'ros2_medkit_gateway'
+
+
+def _gateway_parameters(path):
+    """Return the gateway's parameters in a params file, as dotted keys; {} if unreadable."""
+    import yaml
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        # The gateway reports a file it cannot read; here it just lists no plugins.
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+
+    def flatten(prefix, value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                flatten(f'{prefix}.{key}' if prefix else str(key), item)
+        else:
+            out[prefix] = value
+
+    # `/**` first, so a section that names the node wins, as in ROS 2.
+    for key in sorted(data, key=lambda k: k != '/**'):
+        if key == '/**' or str(key).strip('/').split('/')[-1] == GATEWAY_NODE:
+            section = data[key]
+            if isinstance(section, dict) and isinstance(section.get('ros__parameters'), dict):
+                flatten('', section['ros__parameters'])
+    return out
+
+
+def plugin_overrides(files, graph_provider_path):
+    """
+    Return the ``plugins`` entries for the final overrides, or {}.
+
+    The final overrides are applied after the params files and win per key, so
+    ``plugins: [graph_provider]`` alone would drop every plugin the files list
+    (``plugins: [lerobot]`` in a config_file, say). The graph provider is added
+    to the plugins of the last file that lists any instead, once, without the
+    ``[""]`` placeholder; its path is set only when no file sets one.
+    """
+    if not graph_provider_path:
+        return {}
+    plugins, path = [], ''
+    for file in files:
+        parameters = _gateway_parameters(file)
+        listed = parameters.get('plugins')
+        if isinstance(listed, list):
+            plugins = [str(name) for name in listed if name]
+        path = parameters.get('plugins.graph_provider.path') or path
+    if 'graph_provider' not in plugins:
+        plugins.append('graph_provider')
+    overrides = {'plugins': plugins}
+    if not path:
+        overrides['plugins.graph_provider.path'] = graph_provider_path
+    return overrides
+
+
 def generate_launch_description():
     pkg_dir = get_package_share_directory('ros2_medkit_gateway')
     default_config = os.path.join(pkg_dir, 'config', 'gateway_params.yaml')
@@ -122,9 +181,9 @@ def generate_launch_description():
             'server.port': LaunchConfiguration('server_port'),
             'refresh_interval_ms': LaunchConfiguration('refresh_interval_ms'),
         }
-        if graph_provider_path:
-            param_overrides['plugins'] = ['graph_provider']
-            param_overrides['plugins.graph_provider.path'] = graph_provider_path
+        param_overrides.update(plugin_overrides(
+            [default_config, LaunchConfiguration('config_file').perform(context)],
+            graph_provider_path))
         # Empty leaves the config_file in charge; true and false both override it.
         allow_remote = LaunchConfiguration('allow_unauthenticated_remote').perform(context)
         if allow_remote.strip().lower() in ('true', 'false'):
