@@ -29,10 +29,13 @@ An image with the stamp of the previous one is the same moment sent again (the
 simulation repeats its observation while it waits for a command) and is not
 counted. A frozen camera sends the same pixels under new stamps.
 
-A status goes out once the camera's first frame is checked, then only when it
-changes. Nothing is repeated: the bridge forwards every message, and lerobot-medkit
-reports the same code on the same node from the policy's side, so an OK repeated
-while the policy still sees the camera frozen would pass that fault.
+A status goes out once the camera's state is known, then only when it changes.
+It is known once two frames in a row differ (fine), or `frozen_frames`
+identical frames have arrived (frozen): the first frame of a camera that is
+already frozen says nothing, and must not pass the fault. Nothing is repeated:
+the bridge forwards every message, and lerobot-medkit reports the same code on
+the same node from the policy's side, so an OK repeated while the policy still
+sees the camera frozen would pass that fault.
 """
 
 import hashlib
@@ -52,9 +55,12 @@ class FrozenCheck:
     def __init__(self):
         self.last = None
         self.repeats = 0
+        self.changed = False  # two frames in a row that differ seen
 
     def update(self, data):
         digest = hashlib.blake2b(data, digest_size=16).digest()
+        if self.last is not None and digest != self.last:
+            self.changed = True
         self.repeats = self.repeats + 1 if digest == self.last else 0
         self.last = digest
         return self.repeats + 1  # identical frames in a row, this one included
@@ -98,8 +104,11 @@ class CameraMonitor(Node):
         self._stamps[camera] = stamp
         if self._source(camera) is None:
             return  # no single publisher in the graph yet: nobody to report it on
-        same = self._checks[camera].update(bytes(msg.data))
+        check = self._checks[camera]
+        same = check.update(bytes(msg.data))
         frozen = same >= int(self.get_parameter('frozen_frames').value)
+        if not frozen and not check.changed:
+            return  # not known yet: no two frames that differ
         if frozen != self._frozen[camera]:
             first = self._frozen[camera] is None
             self._frozen[camera] = frozen

@@ -126,11 +126,13 @@ other's. Give each its own `code_prefix` (lerobot-medkit) then.
 curl -s localhost:8080/api/v1/apps/so101_sim/faults?status=all | jq '.items[].fault_code'
 ```
 
-Slow inference and a robot failure are injected by starting the next attempts through
-`lerobot_so101_example/faulty_rollout.py`: `lerobot-medkit-rollout` with a sleep added
-inside each model inference (`inference_delay_ms`), or with the robot's `send_action`
-raising `ConnectionError` after some steps (`robot_failure_after_steps`, a runner
-parameter: `ros2 param set /episode_runner robot_failure_after_steps 10`).
+Slow inference, a robot failure and a model failure are injected by starting the next
+attempts through `lerobot_so101_example/faulty_rollout.py`: `lerobot-medkit-rollout` with a
+sleep added inside each model inference (`inference_delay_ms`), with the robot's
+`send_action` raising `ConnectionError` after some steps (`robot_failure_after_steps`), or
+with the model raising `RuntimeError` after some inferences on LeRobot's asynchronous
+engine (`inference_failure_after`). Each is a runner parameter:
+`ros2 param set /episode_runner robot_failure_after_steps 10`.
 
 ## The robot plugin
 
@@ -156,10 +158,11 @@ Options: `--robot.namespace`, `--robot.joint_states_topic`, `--robot.joint_comma
 ## Tests
 
 - `lerobot_robot_so101_ros/tests`: the robot plugin, against a fake driver over rclpy.
-- `tests/e2e`: the example as a user runs it. Each test starts the launch file, runs
-  `lerobot-medkit-rollout` against the ROS 2 simulation with a randomly initialized ACT
-  policy (`tests/e2e/random_policy.py`: no download, no GPU) and short episodes, and
-  checks its step through the gateway's REST API.
+- `tests/e2e`: the example as a user runs it. The session starts the launch file once
+  (a few tests restart it), and each test runs the `lerobot-medkit-rollout` attempts it
+  needs against the ROS 2 simulation, with a randomly initialized ACT policy
+  (`tests/e2e/random_policy.py`: no download, no GPU) and short episodes, and checks its
+  step through the gateway's REST API.
 
 Both run in the example's image (CI: `scripts/ci_lerobot_medkit.sh e2e`):
 

@@ -204,7 +204,7 @@ class EpisodeRunner(Node):
         self._done.clear()
         self._last_status = None
         # The previous attempt's failure is over: this one starts without it.
-        self._faults.clear_fault(self._episode_failed, self._component)
+        self._faults.pass_fault(self._episode_failed, self._component)
         rollout = None
         try:
             info = self._reset_sim()

@@ -39,39 +39,51 @@ def restore(example):
         example.ros2('param', 'set', '/episode_runner', name, '0')
 
 
-def freeze_overhead(example):
+def freeze_overhead(example, start_step=5):
     example.ros2('param', 'set', SIM, 'camera_fault_camera', 'overhead')
-    example.ros2('param', 'set', SIM, 'camera_fault_start_step', '5')
+    example.ros2('param', 'set', SIM, 'camera_fault_start_step', str(start_step))
     example.ros2('param', 'set', SIM, 'camera_fault', 'frozen')
 
 
+def camera_fault():
+    return faults('/apps/so101_sim').get('CAMERA_OVERHEAD_FROZEN')
+
+
 def test_a_frozen_camera_is_one_fault_on_the_node_that_publishes_it(example, restore):
-    freeze_overhead(example)
-    attempt = example.run_attempts(1)[0]
-    assert attempt['outcome'] == 'failure', attempt  # random policy, 30 steps
-    # camera_monitor (via the diagnostic bridge) and lerobot-medkit report one code.
-    fault = wait_for(
-        lambda: (f := faults('/apps/so101_sim').get('CAMERA_OVERHEAD_FROZEN'))
-        and f['status'] == 'CONFIRMED' and f,
-        60,
-        'CAMERA_OVERHEAD_FROZEN on so101_sim',
-    )
+    # From the first step: the same pixels in every attempt, a camera that stays dead.
+    freeze_overhead(example, start_step=0)
+    diagnostics = subprocess.Popen(
+        ['ros2', 'topic', 'echo', '/diagnostics', 'diagnostic_msgs/msg/DiagnosticArray'],
+        env=example.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        attempt = example.run_attempts(1)[0]
+        assert attempt['outcome'] == 'failure', attempt  # random policy, 30 steps
+        # camera_monitor (via the diagnostic bridge) and lerobot-medkit report one code.
+        fault = wait_for(lambda: (f := camera_fault()) and f['status'] == 'CONFIRMED' and f, 60,
+                         'CAMERA_OVERHEAD_FROZEN on so101_sim')
+    finally:
+        diagnostics.terminate()
+        echoed = diagnostics.communicate(timeout=30)[0]
     assert fault['reporting_sources'] == [SIM], fault
-    # The camera that stayed live raised nothing.
+    # camera_monitor's own report: its ERROR, on the node that publishes the camera.
+    assert 'overhead camera frames are identical' in echoed, echoed[-2000:]
+    assert 'hardware_id: /so101/so101_sim' in echoed
+    # The camera that stayed live raised nothing, and nothing is on the nodes that saw it.
     assert 'CAMERA_WRIST_FROZEN' not in faults('/apps/so101_sim')
-    # Not on the nodes that saw it, and nothing passes it while the camera is frozen
-    # (camera_monitor repeats no OK).
     assert get('/apps/camera_monitor/faults?status=all')[1]['items'] == []
-    time.sleep(12)
-    assert faults('/apps/so101_sim')['CAMERA_OVERHEAD_FROZEN']['status'] == 'CONFIRMED'
+    # The next attempt starts on a camera that is still frozen: neither detector passes
+    # the fault on its first frames (each tells only once frames differ).
+    before = len(example.attempts())
+    example.start_attempts(1)
+    seen = set()
+    while len(example.attempts()) == before:
+        seen.add(camera_fault()['status'])
+        time.sleep(0.5)
+    assert seen == {'CONFIRMED'}, seen
     # Frames change again: both pass it.
     example.ros2('param', 'set', SIM, 'camera_fault', 'none')
     example.run_attempts(1)
-    wait_for(
-        lambda: faults('/apps/so101_sim')['CAMERA_OVERHEAD_FROZEN']['status'] == 'HEALED',
-        60,
-        'CAMERA_OVERHEAD_FROZEN to heal',
-    )
+    wait_for(lambda: camera_fault()['status'] == 'HEALED', 60, 'CAMERA_OVERHEAD_FROZEN to heal')
 
 
 def test_lerobot_medkit_sees_a_frozen_camera_on_its_own(example, restore):
@@ -200,15 +212,15 @@ def test_a_stop_signal_twice_is_not_a_failure(example):
     example.start_attempts(1)
     # The monitor is attached (its app online): LeRobot's signal handler is in place.
     wait_for(policy_online, 120, 'lerobot-medkit-rollout to run the policy')
-    time.sleep(3)  # into the episode
-    # Ctrl-C, and a second one while LeRobot stops: it exits with 1.
-    subprocess.run(['pkill', '-INT', '-f', 'lerobot_medkit.rollout|lerobot-medkit-rollout'])
-    time.sleep(0.3)
-    subprocess.run(['pkill', '-INT', '-f', 'lerobot_medkit.rollout|lerobot-medkit-rollout'])
+    # Ctrl-C, and a second one while LeRobot stops.
+    subprocess.run(['pkill', '-INT', '-f', 'lerobot-medkit-rollout'])
+    time.sleep(0.05)
+    subprocess.run(['pkill', '-INT', '-f', 'lerobot-medkit-rollout'])
     wait_for(lambda: len(example.attempts()) >= before + 2, 300, 'the stopped attempt')
     attempt = example.attempts()[-1]
-    assert attempt['outcome'] == 'aborted', attempt
-    time.sleep(5)  # what the stopped run would have reported has reached the fault manager
+    # Exit 1: LeRobot's forced exit, so the second signal arrived while it stopped.
+    assert attempt['outcome'] == 'aborted' and attempt['rollout_exit_code'] == 1, attempt
+    # The process has exited: a report it made was flushed to the fault manager first.
     fault = rollout_failed()
     assert fault is None or fault['status'] == 'HEALED', fault
 
