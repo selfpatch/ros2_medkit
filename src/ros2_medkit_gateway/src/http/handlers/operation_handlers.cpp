@@ -445,33 +445,54 @@ SovdEntityType route_entity_type(const http::TypedRequest & req) {
   return extract_entity_type_from_path(raw_req.path);
 }
 
-/// The operations that the peers contributing the grouping `entity_info` list
-/// for it now, each owned by its member as served here. This is the fan-out
-/// read the collection makes, without this gateway's cache. An item that
-/// names no single member, or a member that is not served here, is left out,
-/// as the collection leaves it out.
-AggregatedOperations live_peer_operations(const HandlerContext & ctx, const http::TypedRequest & req,
-                                          const EntityInfo & entity_info) {
-  AggregatedOperations live;
-  live.is_aggregated = true;
+/// What the peers that contribute a grouping list as its operations now.
+struct LivePeerOperations {
+  /// Each operation owned by its member as served here.
+  AggregatedOperations ops;
+  /// The contributing peers this read did not hear from: not asked because
+  /// they are unhealthy, or asked and failed. Any of them may list the id too.
+  std::vector<std::string> unanswered_peers;
+};
+
+/// The fan-out read the collection makes for the grouping `entity_info`,
+/// without this gateway's cache. An item that names no single member, or a
+/// member that is not served here, is left out, as the collection leaves it
+/// out. With `X-Medkit-No-Fan-Out` no peer is asked, and none is unanswered.
+LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::TypedRequest & req,
+                                        const EntityInfo & entity_info) {
+  LivePeerOperations live;
+  live.ops.is_aggregated = true;
+  auto * agg = ctx.aggregation_manager();
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
   const auto segment = locate_entity_segment(raw_req.path);
-  if (!segment) {
+  if (agg == nullptr || !segment || raw_req.has_header("X-Medkit-No-Fan-Out")) {
     return live;
   }
   httplib::Request listing;
   listing.method = "GET";
   listing.path = raw_req.path.substr(0, segment->id_pos + segment->id_len) + "/operations";
-  // With `X-Medkit-No-Fan-Out` the fan-out asks no peer, so the read is empty.
-  for (const char * header : {"Authorization", "X-Medkit-No-Fan-Out"}) {
-    if (raw_req.has_header(header)) {
-      listing.set_header(header, raw_req.get_header_value(header));
+  if (raw_req.has_header("Authorization")) {
+    listing.set_header("Authorization", raw_req.get_header_value("Authorization"));
+  }
+  auto fan_out = fan_out_collection<dto::OperationItem>(agg, listing, &entity_info.peer_targets);
+
+  // The fan-out skips an unhealthy peer without a word.
+  const auto healthy = agg->healthy_peer_endpoints();
+  for (const auto & target : entity_info.peer_targets) {
+    const bool asked = std::any_of(healthy.begin(), healthy.end(), [&target](const PeerEndpoint & peer) {
+      return peer.name == target.peer;
+    });
+    const bool failed =
+        std::find(fan_out.failed_peers.begin(), fan_out.failed_peers.end(), target.peer) != fan_out.failed_peers.end();
+    if ((!asked || failed) && std::find(live.unanswered_peers.begin(), live.unanswered_peers.end(), target.peer) ==
+                                  live.unanswered_peers.end()) {
+      live.unanswered_peers.push_back(target.peer);
     }
   }
-  auto fan_out = fan_out_collection<dto::OperationItem>(ctx.aggregation_manager(), listing, &entity_info.peer_targets);
+
   for (size_t index = 0; index < fan_out.items.size() && index < fan_out.item_peers.size(); ++index) {
     const auto & item = fan_out.items[index];
     if (!item.x_medkit.has_value() || !item.x_medkit->ros2.has_value() || !item.x_medkit->member_ids.has_value() ||
@@ -485,23 +506,23 @@ AggregatedOperations live_peer_operations(const HandlerContext & ctx, const http
     // One path two members list is one entry with two owners, as in the cache.
     const auto & ros2 = *item.x_medkit->ros2;
     if (ros2.action.has_value()) {
-      if (live.owner_by_path.count(*ros2.action) == 0u) {
+      if (live.ops.owner_by_path.count(*ros2.action) == 0u) {
         ActionInfo act;
         act.name = item.name;
         act.full_path = *ros2.action;
         act.type = ros2.type.value_or(std::string{});
-        live.actions.push_back(std::move(act));
+        live.ops.actions.push_back(std::move(act));
       }
-      live.add_owner(*ros2.action, *member);
+      live.ops.add_owner(*ros2.action, *member);
     } else if (ros2.service.has_value()) {
-      if (live.owner_by_path.count(*ros2.service) == 0u) {
+      if (live.ops.owner_by_path.count(*ros2.service) == 0u) {
         ServiceInfo svc;
         svc.name = item.name;
         svc.full_path = *ros2.service;
         svc.type = ros2.type.value_or(std::string{});
-        live.services.push_back(std::move(svc));
+        live.ops.services.push_back(std::move(svc));
       }
-      live.add_owner(*ros2.service, *member);
+      live.ops.add_owner(*ros2.service, *member);
     }
   }
   return live;
@@ -1432,18 +1453,29 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     } else if (!entity_info.peer_targets.empty()) {
       // A bare id names the member the listing shows it under: one read of
       // the peers' operations, made only on this miss, settles which member
-      // that is, or that several are and the id is ambiguous.
+      // that is, or that several are and the id is ambiguous. A peer the read
+      // did not hear from may list the id too, so nothing is started then.
       const auto live = live_peer_operations(ctx_, req, entity_info);
-      const auto live_resolved = resolve_operation(live, parsed);
+      if (!live.unanswered_peers.empty()) {
+        return tl::make_unexpected(make_error(
+            504, ERR_NOT_RESPONDING, "A peer did not answer the lookup of the operation",
+            json{{"entity_id", entity_id},
+                 {"operation_id", operation_id},
+                 {"failed_peers", live.unanswered_peers},
+                 {"details",
+                  "A bare id this gateway's cache does not hold is looked up on the peers that contribute the "
+                  "entity; retry, or name the member with a qualified id"}}));
+      }
+      const auto live_resolved = resolve_operation(live.ops, parsed);
       if (live_resolved.found()) {
-        if (auto ambiguous = refuse_if_ambiguous(live, parsed, entity_id, operation_id); ambiguous.has_value()) {
+        if (auto ambiguous = refuse_if_ambiguous(live.ops, parsed, entity_id, operation_id); ambiguous.has_value()) {
           return tl::make_unexpected(std::move(*ambiguous));
         }
         start.operation_name = live_resolved.action ? live_resolved.action->name : live_resolved.service->name;
         start.action_path = live_resolved.action ? live_resolved.action->full_path : std::string{};
         const std::string & path =
             live_resolved.action ? live_resolved.action->full_path : live_resolved.service->full_path;
-        if (auto owner = owner_for(live, path, parsed); names_a_member(ops, owner)) {
+        if (auto owner = owner_for(live.ops, path, parsed); names_a_member(ops, owner)) {
           start.member_id = owner;
         }
       }

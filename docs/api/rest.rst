@@ -1071,6 +1071,11 @@ Execute Operations
      id two members list is ``400``, as it is when the cache holds both. An id
      whose member half is followed by nothing (``{member}:``) is ``404``,
      naming the grouping.
+   - **504:** The backing endpoint did not answer in time (``not-responding``).
+     Through a grouping, also a bare id the cache does not hold whose lookup a
+     peer contributing the grouping did not answer: it may list the id too, so
+     nothing is started. ``parameters.failed_peers`` names the peers. A
+     qualified id still goes to its member.
 
    **Service Example (synchronous):**
 
