@@ -349,11 +349,10 @@ Areas
         member can be reached they are served from the members, each answering
         for itself; when none can, they answer ``504 not-responding``, as the
         members would. The collections the Area holds itself (``triggers``,
-        ``bulk-data``, ``data-categories``, ``data-groups``) are on the silent
-        peer and answer ``504 not-responding``. Only reads are served: a write
-        on such an Area (``POST``, ``PUT``, ``DELETE``) answers ``504
-        not-responding``. An Area a live gateway also contributes stays
-        available.
+        ``bulk-data``) are on the silent peer and answer ``504
+        not-responding``. Only reads are served: a write on such an Area
+        (``POST``, ``PUT``, ``DELETE``) answers ``504 not-responding``. An Area
+        a live gateway also contributes stays available.
       - ``ros2.namespace`` - the ROS 2 namespace the Area maps to.
       - ``parent_area_id`` - the parent of a subarea (detail only).
       - ``contributors`` - the merge inputs on a gateway with aggregation
@@ -570,11 +569,11 @@ Functions
       its hosts': while a host can be reached they are served from the hosts,
       each answering for itself; when none can, they answer ``504
       not-responding``, as the hosts would. The collections the Function holds
-      itself (``triggers``, ``cyclic-subscriptions``, ``bulk-data``,
-      ``data-categories``, ``data-groups``) are on the silent peer and answer
-      ``504 not-responding``. Only reads are served: a write on such a Function
-      (``POST``, ``PUT``, ``DELETE``) answers ``504 not-responding``. A
-      Function a live gateway also contributes stays available.
+      itself (``triggers``, ``cyclic-subscriptions``, ``bulk-data``) are on the
+      silent peer and answer ``504 not-responding``. Only reads are served: a
+      write on such a Function (``POST``, ``PUT``, ``DELETE``) answers ``504
+      not-responding``. A Function a live gateway also contributes stays
+      available.
 
 ``GET /api/v1/functions/{function_id}/hosts``
    List apps that host this function.
