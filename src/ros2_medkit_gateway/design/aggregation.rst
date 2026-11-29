@@ -870,7 +870,9 @@ names, unless the cache already holds an operation of that item name under that
 member: its own, or one of an App the named Component hosts. A bare id goes to
 the one member the peers list it under, read by one fan-out of the grouping's
 operations made only on that miss (``live_peer_operations``), and not made
-for a request with ``X-Medkit-No-Fan-Out``. Two members
+for a request with ``X-Medkit-No-Fan-Out``. A bare id the cache resolves is
+started from the cache, even when a peer has listed another copy since the last
+refresh: the peers are read on a miss only. Two members
 listing the bare id get the ``400`` the cache gives an ambiguous id, built by
 the same ``refuse_if_ambiguous``, two members at one ROS path on two gateways
 included, as each member's copy is kept; none gets the local ``404``. A peer

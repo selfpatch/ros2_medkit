@@ -52,9 +52,9 @@ operations that read them.
 
    On ``POST .../executions`` it stops one read: the peers' operations of a
    grouping, which a bare operation id the cache does not hold yet is looked
-   up in. With the header such an id is the local ``404``. A start the cache
-   resolves, or one with a qualified id, still goes to its member, as any
-   request naming one member does (see below).
+   up in. With the header such an id is the local ``404``, whether or not a
+   peer would have answered. It does not change a start the cache resolves,
+   or one with a qualified id.
 
    The gateway sets it on its own outbound peer requests, which stops
    bidirectional aggregation from recursing **on the routes that check it**.
@@ -1066,11 +1066,12 @@ Execute Operations
      naming its own entity. A qualified id goes to the member it names, unless
      the cache already holds an operation of that name under that member (its
      own, or one of an app the named component hosts). A bare id goes to the
-     one member the peers list it under, read from them on that miss unless
-     the request carries ``X-Medkit-No-Fan-Out``; a bare
-     id two members list is ``400``, as it is when the cache holds both. An id
-     whose member half is followed by nothing (``{member}:``) is ``404``,
-     naming the grouping.
+     one member the peers list it under, read from them only on that miss and
+     not with ``X-Medkit-No-Fan-Out``: a bare id the cache resolves starts the
+     cached operation, even when a peer has listed another copy since the last
+     refresh. A bare id two members list is ``400``, as it is when the cache
+     holds both. An id whose member half is followed by nothing
+     (``{member}:``) is ``404``, naming the grouping.
    - **504:** The backing endpoint did not answer in time (``not-responding``).
      Through a grouping, also a bare id the cache does not hold whose lookup a
      peer contributing the grouping did not answer: it may list the id too, so
