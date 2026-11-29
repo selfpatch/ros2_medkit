@@ -52,9 +52,18 @@ default, each with a warning.
   or changes, and read back at start: the entities then also stay across a
   gateway restart. Without it they go when the gateway restarts.
 - Unknown keys are ignored, so a newer lerobot-medkit can add some.
+- A setup that is no longer used (a robot renamed, an arm taken away) stays
+  until it is removed: `DELETE /api/v1/components/<id>/x-medkit-lerobot`
+  forgets it, takes it out of the state file and refreshes the tree (200,
+  `{"id": ..., "removed": true}`). It answers 404 for an id that is not a
+  LeRobot component, and 409 while the node that described it is in the graph:
+  that monitor would not describe it again. With authentication on, the route
+  needs the `admin` role, like every plugin route. The faults reported on the removed entities stay in the
+  fault manager (`/faults`).
 
 ## Tests
 
 `test_setup_registry` covers the parser, the bounds at their limit, id clashes,
-replacement and the online flag, without ROS. `examples/lerobot-so101/tests/e2e`
+replacement, removal and the online flag, without ROS. `test_lerobot_plugin_state`
+covers the state file and the DELETE route. `examples/lerobot-so101/tests/e2e`
 runs the plugin in a real gateway against `lerobot-medkit-rollout`.

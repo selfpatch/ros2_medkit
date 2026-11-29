@@ -200,7 +200,8 @@ SetupRegistry::UpdateResult SetupRegistry::update(const std::string & text) {
   auto it = setups_.find(setup.component_id);
   if (it == setups_.end()) {
     if (setups_.size() >= limits_.max_setups) {
-      result.error = "already " + std::to_string(setups_.size()) + " setups (max_setups)";
+      result.error = "already " + std::to_string(setups_.size()) +
+                     " setups (max_setups); DELETE /components/<id>/x-medkit-lerobot removes one no longer used";
       return result;
     }
     texts_[setup.component_id] = text;
@@ -248,6 +249,21 @@ SetupRegistry::entities(const std::function<bool(const std::string &)> & online)
     }
   }
   return out;
+}
+
+SetupRegistry::RemoveOutcome SetupRegistry::remove(const std::string & component_id,
+                                                   const std::function<bool(const std::string &)> & online) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = setups_.find(component_id);
+  if (it == setups_.end()) {
+    return RemoveOutcome::kNotFound;
+  }
+  if (online && online(it->second.node)) {
+    return RemoveOutcome::kOnline;
+  }
+  setups_.erase(it);
+  texts_.erase(component_id);
+  return RemoveOutcome::kRemoved;
 }
 
 std::size_t SetupRegistry::size() const {

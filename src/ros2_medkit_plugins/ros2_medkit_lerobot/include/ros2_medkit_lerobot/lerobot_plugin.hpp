@@ -18,7 +18,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -39,6 +41,10 @@ namespace ros2_medkit_lerobot {
 /// with their apps offline, so the faults reported for them stay reachable.
 /// With `state_file`, the descriptions are kept there and read back at start,
 /// so the entities also stay across a gateway restart.
+///
+/// `DELETE /components/{id}/x-medkit-lerobot` forgets a setup that is no
+/// longer used (a robot renamed, an arm taken away), unless its monitor still
+/// runs.
 class LeRobotPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_medkit_gateway::IntrospectionProvider {
  public:
   LeRobotPlugin() = default;
@@ -53,6 +59,12 @@ class LeRobotPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_med
   void set_context(ros2_medkit_gateway::PluginContext & context) override;
   void shutdown() override;
   ros2_medkit_gateway::IntrospectionResult introspect(const ros2_medkit_gateway::IntrospectionInput & input) override;
+  std::vector<PluginRoute> get_routes() override;
+
+  /// Forget the setup of `component_id` (the DELETE route): kOnline while the
+  /// node that described it is in the graph. A removed setup also leaves the
+  /// state file, and the entity tree is refreshed.
+  SetupRegistry::RemoveOutcome remove_setup(const std::string & component_id);
 
   /// For tests: handle one description as the subscription would.
   void on_description(const std::string & text);
@@ -63,12 +75,15 @@ class LeRobotPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_med
  private:
   void load_state();
   void save_state();
+  /// Fully qualified names of the nodes in the graph now (empty before set_context or after shutdown).
+  std::set<std::string> running_nodes() const;
 
   std::string topic_{"/lerobot_medkit/setup"};
   std::string state_file_;  ///< empty: setups are kept in memory only
   std::mutex state_mutex_;  ///< one writer of state_file_ at a time
   std::unique_ptr<SetupRegistry> registry_{std::make_unique<SetupRegistry>()};
   rclcpp::Node * node_{nullptr};
+  ros2_medkit_gateway::PluginContext * context_{nullptr};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr subscription_;
   std::atomic<bool> shutdown_requested_{false};
   // The last rejection logged per component (or "" for an unparsable one), so a

@@ -65,6 +65,7 @@ ParseResult parse_setup(const std::string & text, const Limits & limits);
 class SetupRegistry {
  public:
   enum class Outcome { kAdded, kChanged, kUnchanged, kRejected };
+  enum class RemoveOutcome { kRemoved, kNotFound, kOnline };
   struct UpdateResult {
     Outcome outcome{Outcome::kRejected};
     std::string component_id;
@@ -80,6 +81,11 @@ class SetupRegistry {
   /// reported with one of their ids as source_id land on that entity. An app is
   /// online while `online(setup.node)` says the node that described it runs.
   ros2_medkit_gateway::NewEntities entities(const std::function<bool(const std::string &)> & online) const;
+
+  /// Forget the setup of `component_id`, unless `online(setup.node)` says the
+  /// node that described it still runs: that monitor would not describe it
+  /// again, and its LeRobot would vanish from the tree while it runs.
+  RemoveOutcome remove(const std::string & component_id, const std::function<bool(const std::string &)> & online);
 
   std::size_t size() const;
 
