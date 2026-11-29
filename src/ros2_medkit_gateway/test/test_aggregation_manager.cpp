@@ -506,6 +506,120 @@ TEST(AggregationManager, served_member_id_reads_a_peers_own_name_through_the_rec
   EXPECT_EQ(served_member_id(cache, "peer_a", ""), std::optional<std::string>(""));
 }
 
+TEST(PeerIds, served_entity_id_follows_what_the_merge_did_to_the_id) {
+  ThreadSafeEntityCache cache;
+  auto entity = [](auto e, const std::string & id, const std::string & original_id, const std::string & peer) {
+    e.id = id;
+    e.original_id = original_id;
+    e.source = "peer:" + peer;
+    e.contributors = {"peer:" + peer};
+    return e;
+  };
+  auto publish = [&cache](std::vector<Component> components, std::vector<App> apps,
+                          const std::unordered_map<std::string, PeerDrops> & drops = {}) {
+    auto index = std::make_shared<const PeerIdIndex>(make_peer_id_index({}, components, apps, {}, drops));
+    cache.update_all({}, std::move(components), std::move(apps), {}, {}, index);
+  };
+  auto served = [&cache](SovdEntityType type, const std::string & peer, const std::string & id) {
+    return served_entity_id(cache, type, peer, id);
+  };
+
+  // Nothing published yet: every ID is taken as it is.
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "sensor"), std::optional<std::string>("sensor"));
+
+  // Admitted under the peer's own ID.
+  publish({}, {entity(App{}, "sensor", "", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "sensor"), std::optional<std::string>("sensor"));
+
+  // Renamed: the prefixed ID is the one served here.
+  publish({}, {entity(App{}, "peer_a__shared", "shared", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "shared"), std::optional<std::string>("peer_a__shared"));
+  // The rename is of the peer that was renamed, not of another peer's ID.
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "shared"), std::optional<std::string>("shared"));
+
+  // A rename recorded for an App does not apply to a Component or a Function of the same ID.
+  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "shared"), std::optional<std::string>("shared"));
+  EXPECT_EQ(served(SovdEntityType::FUNCTION, "peer_a", "shared"), std::optional<std::string>("shared"));
+  EXPECT_EQ(served(SovdEntityType::AREA, "peer_a", "shared"), std::optional<std::string>("shared"));
+  publish({entity(Component{}, "peer_a__ecu", "ecu", "peer_a")}, {entity(App{}, "ecu", "", "peer_a")});
+  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "ecu"), std::optional<std::string>("peer_a__ecu"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "ecu"), std::optional<std::string>("ecu"));
+
+  // Dropped: no ID names the entity here, and a drop is of one type only.
+  PeerDrops dropped;
+  dropped.apps = {"gone"};
+  publish({entity(Component{}, "gone", "", "peer_a")}, {}, {{"peer_a", dropped}});
+  EXPECT_FALSE(served(SovdEntityType::APP, "peer_a", "gone").has_value());
+  EXPECT_EQ(served(SovdEntityType::COMPONENT, "peer_a", "gone"), std::optional<std::string>("gone"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "gone"), std::optional<std::string>("gone"));
+
+  // Only a recorded rename is reversed: an ID that reads like the peer's prefix is left alone,
+  // whoever owns it.
+  publish({}, {entity(App{}, "peer_a__x", "", "peer_a"), entity(App{}, "x", "", "peer_a"),
+               entity(App{}, "peer_a__y", "", "peer_b")});
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "peer_a__x"), std::optional<std::string>("peer_a__x"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", "x"), std::optional<std::string>("x"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_b", "peer_a__y"), std::optional<std::string>("peer_a__y"));
+
+  // An empty peer or ID names nothing to look up; a type without IDs of its own is taken as it is.
+  EXPECT_EQ(served(SovdEntityType::APP, "", "sensor"), std::optional<std::string>("sensor"));
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_a", ""), std::optional<std::string>(""));
+  EXPECT_EQ(served(SovdEntityType::UNKNOWN, "peer_a", "sensor"), std::optional<std::string>("sensor"));
+
+  // A peer the merge recorded nothing for.
+  EXPECT_EQ(served(SovdEntityType::APP, "peer_z", "shared"), std::optional<std::string>("shared"));
+}
+
+TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collections_only) {
+  // Details of each collection, as the callers pass them (with the API prefix) and without it.
+  for (const char * collection : {"areas", "components", "apps", "functions"}) {
+    EXPECT_TRUE(is_discovery_route(std::string("/api/v1/") + collection + "/x")) << collection;
+    EXPECT_TRUE(is_discovery_route(std::string("/") + collection + "/x")) << collection;
+    EXPECT_TRUE(is_discovery_route(std::string("/api/v1/") + collection + "/x?view=full")) << collection;
+  }
+
+  // Every relationship collection, under the entity it belongs to.
+  const std::vector<std::pair<std::string, std::vector<std::string>>> relationships = {
+      {"areas", {"subareas", "components", "contains"}},
+      {"components", {"subcomponents", "hosts", "depends-on"}},
+      {"apps", {"depends-on", "is-located-on", "belongs-to"}},
+      {"functions", {"hosts"}},
+  };
+  for (const auto & [collection, relations] : relationships) {
+    for (const auto & relation : relations) {
+      const std::string path = "/api/v1/" + collection + "/x/" + relation;
+      EXPECT_TRUE(is_discovery_route(path)) << path;
+      EXPECT_TRUE(is_discovery_route(path + "?limit=1")) << path;
+    }
+  }
+
+  // Resources of an entity are not discovery.
+  for (const char * resource : {"data", "operations", "faults", "configurations", "logs", "bulk-data", "triggers",
+                                "cyclic-subscriptions", "scripts", "data/temperature", "faults/F1"}) {
+    for (const char * collection : {"areas", "components", "apps", "functions"}) {
+      const std::string path = std::string("/api/v1/") + collection + "/x/" + resource;
+      EXPECT_FALSE(is_discovery_route(path)) << path;
+    }
+  }
+  // A relationship name in the query does not make a resource a relationship.
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/data?q=hosts"));
+
+  // Not an entity route: the collection list, an empty ID, a path one level too deep, an unknown
+  // collection, a relationship that is not one, and degenerate input.
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/subareas/y"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/subareas/y/data"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/areas/x/hosts/y"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/widgets/x"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/apps/x/widgets"));
+  EXPECT_FALSE(is_discovery_route("/api/v1/health"));
+  EXPECT_FALSE(is_discovery_route("/api/v1"));
+  EXPECT_FALSE(is_discovery_route("apps/x"));
+  EXPECT_FALSE(is_discovery_route(""));
+  EXPECT_FALSE(is_discovery_route("/"));
+}
+
 TEST(AggregationManager, peer_targets_skip_contributors_that_name_no_peer) {
   Area area;
   area.id = "with_peers";
