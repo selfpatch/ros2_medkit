@@ -103,7 +103,9 @@ Per code:
      - the announcing peers
    * - ``unmanifested_nodes``
      - empty
-     - every undeclared node
+     - every undeclared node, except those left out while
+       ``discovery.runtime.filter_internal_nodes`` is on (see
+       :doc:`/config/discovery-options`)
      - empty
 
 ``unmanifested_nodes`` reports nodes rather than entities on purpose, and not
