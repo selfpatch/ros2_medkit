@@ -1905,6 +1905,8 @@ TEST(PeerJsonMediaType, a_json_media_type_is_recognised_in_any_case) {
   EXPECT_TRUE(is_json_media_type("application/json"));
   EXPECT_TRUE(is_json_media_type("Application/JSON; charset=utf-8"));
   EXPECT_TRUE(is_json_media_type("APPLICATION/PROBLEM+JSON"));
+  EXPECT_TRUE(is_json_media_type("application/problem+json"));
+  EXPECT_FALSE(is_json_media_type("application/x-jsonlines"));
   EXPECT_FALSE(is_json_media_type("application/octet-stream"));
   EXPECT_FALSE(is_json_media_type(""));
 }

@@ -84,8 +84,8 @@ inline constexpr size_t kMaxQuotedPeerTextBytes = 256;
 std::string quote_peer_text(const std::string & text);
 
 /// True when `content_type`, a Content-Type header a peer sent, names a JSON
-/// body: it holds `json` in any case (`application/json`,
-/// `application/problem+json`). Media types are case-insensitive (RFC 9110).
+/// body: its subtype is `json` or ends in `+json` (`application/json`,
+/// `application/problem+json`), in any case (RFC 9110, RFC 6839).
 bool is_json_media_type(const std::string & content_type);
 
 }  // namespace ros2_medkit_gateway

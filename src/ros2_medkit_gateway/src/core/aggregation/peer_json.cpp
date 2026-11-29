@@ -112,13 +112,22 @@ std::string quote_peer_text(const std::string & text) {
 }
 
 bool is_json_media_type(const std::string & content_type) {
-  static constexpr std::string_view kJson = "json";
-  const auto lower = [](char c) {
-    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  };
-  return std::search(content_type.begin(), content_type.end(), kJson.begin(), kJson.end(), [&lower](char a, char b) {
-           return lower(a) == b;
-         }) != content_type.end();
+  // The media type is the text before any parameter (`; charset=...`).
+  std::string type = content_type.substr(0, content_type.find(';'));
+  while (!type.empty() && (type.back() == ' ' || type.back() == '\t')) {
+    type.pop_back();
+  }
+  std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  const size_t slash = type.find('/');
+  if (slash == std::string::npos) {
+    return false;
+  }
+  const std::string_view subtype = std::string_view(type).substr(slash + 1);
+  static constexpr std::string_view kSuffix = "+json";
+  return subtype == "json" ||
+         (subtype.size() > kSuffix.size() && subtype.substr(subtype.size() - kSuffix.size()) == kSuffix);
 }
 
 }  // namespace ros2_medkit_gateway
