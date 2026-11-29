@@ -751,7 +751,10 @@ owner from what the tree already records:
 ``AggregatedOperations::owner_by_path`` maps a ROS path to the member that owns
 the operation (``more_owners_by_path`` to the others, when members on two
 gateways each run one at that path), and ``AggregatedData::owners_by_topic`` maps a topic path to the
-members that provide it. The dispatch is then identical:
+members that provide it. The listing, the per-entity OpenAPI document
+(``http::operation_item_ids``) and the execution read every owner of a path, so
+each member's copy is listed, documented and run under its qualified id. The
+dispatch is then identical:
 
 .. code-block:: text
 
