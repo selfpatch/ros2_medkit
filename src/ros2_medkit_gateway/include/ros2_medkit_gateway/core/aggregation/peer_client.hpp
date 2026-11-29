@@ -411,20 +411,23 @@ class PeerClient {
    *
    * Sets a shutdown flag, after which no call against the peer starts: a
    * forward answers 503 and every other call fails as canceled without
-   * dialing. Then invokes ``stop()`` on every active per-call
-   * ``httplib::Client`` (health check, fetch, forward), which unblocks worker
-   * threads sitting in a call so gateway shutdown does not have to wait out
-   * the full peer read timeout. A call that read the flag before it was set has its
-   * socket by the time ``stop()`` runs, so ``stop()`` shuts it (see
+   * dialing. Then shuts the socket of every active per-call
+   * ``httplib::Client`` (health check, fetch, forward) and invokes ``stop()``
+   * on each, which unblocks worker threads sitting in a call so gateway
+   * shutdown does not have to wait out the full peer read timeout. A client
+   * whose ``stop()`` thread cannot start (the thread limit) only has its
+   * socket shut, which ends its call. A call that read the flag before it was
+   * set has its socket by the time the sockets are shut (see
    * admission_mutex_). Idempotent. Safe to call from any thread.
    */
   void shutdown();
 
  private:
   /// RAII helper for per-call clients: adds itself to calls_ on construction
-  /// and removes itself on destruction. shutdown() stops every client in
-  /// calls_ so blocked I/O unwinds, and calls_ stops one whose request runs
-  /// past its deadline; removing waits for a stop() in progress rather than
+  /// and removes itself on destruction. shutdown() shuts the socket of every
+  /// client in calls_ and stops it (only shuts the socket when no thread can
+  /// start for the stop()) so blocked I/O unwinds, and calls_ stops one whose
+  /// request runs past its deadline; removing waits for a stop() in progress rather than
   /// freeing the client under it. Whether a call made on it may start at all
   /// is decided per call, by admission_mutex_.
   class ScopedClient {
