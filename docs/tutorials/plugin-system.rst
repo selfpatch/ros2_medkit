@@ -956,7 +956,13 @@ package is not installed the gateway starts normally without graph functionality
    except PackageNotFoundError:
        pass  # Plugin not installed - gateway runs without graph provider
 
-The path is then injected into the node parameters as ``plugins.graph_provider.path``.
+``gateway.launch.py`` then adds ``graph_provider`` to the plugins its params files give
+the gateway (the shipped ``gateway_params.yaml``, then ``config_file``), once, and sets
+``plugins.graph_provider.path`` unless a file sets it. A ``config_file`` that lists
+``plugins: ["my_plugin"]`` gets both plugins. The files are read as ROS 2 reads them: a
+section applies when it matches the gateway's full node name (``ros2_medkit_gateway``,
+``/ros2_medkit_gateway``, ``/*`` or ``/**``; under a launch namespace,
+``/<namespace>/ros2_medkit_gateway``), and of the sections that match, the later one wins.
 
 **YAML configuration**
 
@@ -1003,15 +1009,10 @@ Per-function overrides are also supported:
 
 **Disabling the plugin**
 
-To disable graph functionality without uninstalling the package, remove ``"graph_provider"``
-from the ``plugins`` list in your params file:
-
-.. code-block:: yaml
-
-   plugins: []
-
-Alternatively, simply do not install the ``ros2_medkit_graph_provider`` package -
-``gateway.launch.py`` will skip the plugin automatically.
+``gateway.launch.py`` adds the graph provider whenever the
+``ros2_medkit_graph_provider`` package is installed, whatever the ``plugins`` list
+says. To run without it, do not install the package, or start ``gateway_node``
+without the launch file, with a params file that does not list it.
 
 Error Handling
 --------------
