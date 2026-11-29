@@ -3,13 +3,13 @@ lerobot_medkit:
   # The id of the LeRobot component in ros2_medkit. Empty: <robot id>-lerobot,
   # from the robot (lerobot-rollout --robot.id). A robot without an id needs it.
   component_id: ""
-  code_prefix: ""           # empty: from the component id (SO101_LEROBOT_INFERENCE_SLOW, ...)
+  code_prefix: ""           # before every code, with _ (POLICY_INFERENCE_SLOW); empty: none
   transport: rclpy          # rclpy, or none
   rclpy:
     node_name: ""           # empty: _lerobot_medkit_<component id>
     setup_topic: /lerobot_medkit/setup
     report_service: /fault_manager/report_fault
-  # <PREFIX>_INFERENCE_SLOW on the policy app. On by default: a mean above
+  # INFERENCE_SLOW on the policy app. On by default: a mean above
   # 1000 ms is a clearly slow model (one ACT inference takes tens of ms on a CPU).
   slow_inference:
     max_ms: 1000.0          # 0: off
@@ -17,10 +17,12 @@ lerobot_medkit:
     window: 3
     clear_ratio: 0.8
     severity: warn
-  # <PREFIX>_CAMERA_<NAME>_FROZEN on the camera's entity. On by default: 30
+  # CAMERA_<NAME>_FROZEN on the camera's entity. On by default: 30
   # identical frames in a row is a clearly frozen camera (a camera slower than
   # the loop repeats a frame or two on purpose).
   frozen_camera:
     identical_frames: 30    # 0: off
     severity: error
-    sources: {}             # camera name -> entity; empty: robot.camera_sources, else the component
+    # camera name -> source_id. A camera a ROS 2 node publishes: the node's full name
+    # (/so101/so101_sim). Empty: robot.camera_sources, else the component.
+    sources: {}

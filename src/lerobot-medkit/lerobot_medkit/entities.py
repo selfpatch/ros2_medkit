@@ -34,9 +34,9 @@ def _entity_id(text):
     return re.sub(r'[^A-Za-z0-9_-]+', '_', str(text)).strip('_')[:240]
 
 
-def code_prefix(config, component):
-    """`config.code_prefix`, else the component id in capitals with `_` for anything else."""
-    return config.code_prefix or re.sub(r'[^A-Z0-9]+', '_', component.upper()).strip('_')
+def fault_code(config, name):
+    """Return the code of fault `name`: after `config.code_prefix` and `_` if one is set."""
+    return f'{config.code_prefix}_{name}' if config.code_prefix else name
 
 
 def component_id(config, robot=None, robot_id=None):

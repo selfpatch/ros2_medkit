@@ -81,7 +81,7 @@ class RclpyConfig:
 
 @dataclasses.dataclass
 class SlowInferenceConfig:
-    """`<PREFIX>_INFERENCE_SLOW`, on the policy app."""
+    """`INFERENCE_SLOW`, on the policy app."""
 
     # Mean time above this raises the fault; 0 turns the check off. A clearly slow
     # model: one inference of a chunked policy takes tens of milliseconds on a CPU.
@@ -106,15 +106,17 @@ class SlowInferenceConfig:
 
 @dataclasses.dataclass
 class FrozenCameraConfig:
-    """`<PREFIX>_CAMERA_<NAME>_FROZEN`, on the camera's entity."""
+    """`CAMERA_<NAME>_FROZEN`, on the camera's entity."""
 
     # This many identical frames in a row, as the policy received them, raise the
     # fault; 0 turns the check off. A camera slower than the loop repeats frames on
     # purpose (15 fps at 30 Hz: 2 in a row): 30 is a clearly frozen camera.
     identical_frames: int = 30
     severity: str = 'error'
-    # The entity of each camera (its source_id), by camera name. Empty for a camera:
-    # what the robot says (`robot.camera_sources`), else the LeRobot component.
+    # The source_id of each camera's fault, by camera name. For a camera a ROS 2 node
+    # publishes: the full name of that node (`/so101/so101_sim`); the gateway lists the
+    # fault on that node's app only for its full name. Empty for a camera: what the
+    # robot says (`robot.camera_sources`), else the LeRobot component.
     sources: dict = dataclasses.field(default_factory=dict)
 
     def validate(self, where):
@@ -134,9 +136,10 @@ class MedkitConfig:
     # from the robot given to attach() (`--robot.id` of lerobot-rollout); attach()
     # refuses a robot without an id then.
     component_id: str = ''
-    # Fault codes start with it. Empty: the component id in capitals, `-` as `_`
-    # (so101-lerobot: SO101_LEROBOT_INFERENCE_SLOW). The fault manager keys faults
-    # by code: two LeRobots with one prefix would heal each other's faults.
+    # Put in front of every fault code, with `_` (POLICY: POLICY_INFERENCE_SLOW).
+    # Empty: the codes alone. The fault manager keeps one record per code, so
+    # LeRobots that share a fault manager and a prefix share each code: a PASSED
+    # from one heals the fault another raised.
     code_prefix: str = ''
     transport: str = 'rclpy'
     rclpy: RclpyConfig = dataclasses.field(default_factory=RclpyConfig)
