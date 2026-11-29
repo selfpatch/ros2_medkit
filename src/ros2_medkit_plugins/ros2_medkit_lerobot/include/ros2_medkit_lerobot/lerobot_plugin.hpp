@@ -63,7 +63,8 @@ class LeRobotPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_med
 
   /// Forget the setup of `component_id` (the DELETE route): kOnline while the
   /// node that described it is in the graph. A removed setup also leaves the
-  /// state file, and the entity tree is refreshed.
+  /// state file (kNotSaved when it cannot be rewritten), and the entity tree is
+  /// refreshed.
   SetupRegistry::RemoveOutcome remove_setup(const std::string & component_id);
 
   /// For tests: handle one description as the subscription would.
@@ -74,7 +75,8 @@ class LeRobotPlugin : public ros2_medkit_gateway::GatewayPlugin, public ros2_med
 
  private:
   void load_state();
-  void save_state();
+  /// False when state_file is set and could not be rewritten (logged).
+  bool save_state();
   /// Fully qualified names of the nodes in the graph now (empty before set_context or after shutdown).
   std::set<std::string> running_nodes() const;
 

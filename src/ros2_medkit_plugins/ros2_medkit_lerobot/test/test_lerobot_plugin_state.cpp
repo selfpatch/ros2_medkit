@@ -165,3 +165,17 @@ TEST(LeRobotPluginState, DeleteRouteAnswersForEachOutcome) {
   EXPECT_EQ(g_status, 404);
   EXPECT_EQ(g_body["error_code"], "resource-not-found");
 }
+
+TEST(LeRobotPluginState, DeleteAnswers500WhenTheStateFileIsNotRewritten) {
+  // A state file in a directory that does not exist: nothing can be written there.
+  LeRobotPlugin plugin;
+  plugin.configure({{"state_file", testing::TempDir() + "no_such_dir/lerobot_setups.json"}});
+  plugin.on_description(description("so101-lerobot"));
+  g_path_id = "so101-lerobot";
+  ros2_medkit_gateway::PluginRequest request(nullptr);
+  ros2_medkit_gateway::PluginResponse response(nullptr);
+  plugin.get_routes()[0].handler(request, response);
+  EXPECT_EQ(g_status, 500);
+  EXPECT_EQ(g_body["error_code"], "internal-error");
+  EXPECT_EQ(plugin.registry().size(), 0u);  // gone here, back after a restart
+}

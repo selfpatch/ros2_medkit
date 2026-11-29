@@ -65,7 +65,8 @@ ParseResult parse_setup(const std::string & text, const Limits & limits);
 class SetupRegistry {
  public:
   enum class Outcome { kAdded, kChanged, kUnchanged, kRejected };
-  enum class RemoveOutcome { kRemoved, kNotFound, kOnline };
+  /// kNotSaved: removed here, but the state file was not rewritten (it comes back on restart).
+  enum class RemoveOutcome { kRemoved, kNotFound, kOnline, kNotSaved };
   struct UpdateResult {
     Outcome outcome{Outcome::kRejected};
     std::string component_id;
