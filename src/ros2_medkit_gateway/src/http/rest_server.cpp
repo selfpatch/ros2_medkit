@@ -1053,7 +1053,9 @@ void RESTServer::setup_routes() {
                   nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
         .response(504,
                   "The backing ROS 2 endpoint did not answer inside service_call_timeout_sec "
-                  "(not-responding). The work may still be running.",
+                  "(not-responding). The work may still be running. Through a grouping, also a bare "
+                  "operation id the cache does not hold whose lookup a contributing peer did not answer; "
+                  "nothing was started.",
                   nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
         // `parameters` is what the handler reads first for both branches (the
         // `goal` / `request` aliases are the fallbacks), and its contents are

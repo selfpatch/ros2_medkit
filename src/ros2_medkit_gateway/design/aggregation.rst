@@ -873,7 +873,10 @@ operations made only on that miss (``live_peer_operations``), and not made
 for a request with ``X-Medkit-No-Fan-Out``. Two members
 listing the bare id get the ``400`` the cache gives an ambiguous id, built by
 the same ``refuse_if_ambiguous``, two members at one ROS path on two gateways
-included, as each member's copy is kept; none gets the local ``404``. A member half
+included, as each member's copy is kept; none gets the local ``404``. A peer
+the read did not hear from - unhealthy and not asked, or asked and failed - may
+list the id too, so the start is ``504 not-responding`` naming it in
+``failed_peers``, and nothing is started. A member half
 followed by nothing is no member half and is never forwarded. The member
 answers for itself, its ``404`` included.
 
