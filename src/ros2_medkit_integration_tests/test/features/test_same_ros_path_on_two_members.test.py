@@ -22,7 +22,9 @@ names two operations, so it is refused as ambiguous, and each member is reached
 by its qualified id: first before the aggregator's cache holds the operations
 (the start reads the peers' lists), then after a refresh (the start reads the
 cache). A local node bound to the aggregator's member, without the action, is
-stopped to make that refresh (``refresh_interval_ms`` is the 60 s maximum).
+stopped to make that refresh (``refresh_interval_ms`` is the 60 s maximum). The
+generated docs of the Function describe each member's copy under its qualified
+id.
 """
 
 import os
@@ -257,6 +259,12 @@ class SameRosPathOnTwoMembersTest(unittest.TestCase):
 
         answers['bare_cached'] = _start(OPERATION)
         answers['qualified_cached'] = [_start(i) for i in QUALIFIED]
+        answers['collection_docs'] = requests.get(
+            f'{PRIMARY_URL}/{FUNCTION_PATH}/operations/docs', timeout=10)
+        answers['item_docs'] = [
+            requests.get(
+                f'{PRIMARY_URL}/{FUNCTION_PATH}/operations/{quote(i, safe="")}/docs', timeout=10)
+            for i in QUALIFIED]
 
     @classmethod
     def tearDownClass(cls):
@@ -281,6 +289,20 @@ class SameRosPathOnTwoMembersTest(unittest.TestCase):
 
     def test_bare_id_is_refused_as_ambiguous_from_the_cache(self):
         self._assert_refused_as_ambiguous(self.answers['bare_cached'])
+
+    def _assert_documents_operation(self, docs, operation_id):
+        self.assertEqual(docs.status_code, 200, f'{operation_id}: {_describe(docs)}')
+        paths = docs.json().get('paths', {})
+        item = paths.get(f'/{FUNCTION_PATH}/operations/{operation_id}', {})
+        self.assertEqual(item.get('x-sovd-name'), OPERATION, f'{operation_id}: {sorted(paths)}')
+
+    def test_the_operations_docs_document_each_qualified_id(self):
+        for operation_id in QUALIFIED:
+            self._assert_documents_operation(self.answers['collection_docs'], operation_id)
+
+    def test_the_docs_of_each_qualified_id_document_its_operation(self):
+        for operation_id, docs in zip(QUALIFIED, self.answers['item_docs']):
+            self._assert_documents_operation(docs, operation_id)
 
     def test_each_qualified_id_starts_its_member(self):
         for operation_id, post in zip(QUALIFIED, self.answers['qualified_cached']):

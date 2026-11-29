@@ -859,27 +859,27 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   // Matching the bare half alone would document one member's operation under
   // the other member's id.
   const auto requested = http::parse_member_qualified_id(resolved.resource_id, ops.is_aggregated);
-  const auto owned_by_requested = [&ops, &requested](const std::string & full_path) {
-    if (!requested.has_member) {
-      return true;
-    }
-    auto owner = ops.owner_by_path.find(full_path);
-    return owner != ops.owner_by_path.end() && owner->second == requested.member_id;
-  };
 
   // Consumed in the order `operation_item_ids` filled it: services, then
-  // actions, matching the two loops below.
+  // actions, each once per owner, matching the two loops below.
   const auto emit_operation = [&](const auto & op) {
-    const std::string item_id = item_ids.ids[next_index++];
-    if (one_item && !(names_match(op.name, requested.item_id) && owned_by_requested(op.full_path))) {
-      return;
+    const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(op.full_path).size());
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+      const std::string & item_id = item_ids.ids[next_index];
+      const std::string & owner = item_ids.owners[next_index];
+      ++next_index;
+      if (one_item &&
+          !(names_match(op.name, requested.item_id) && (!requested.has_member || owner == requested.member_id))) {
+        continue;
+      }
+      // An id that names two operations answers 400, and the second write would
+      // silently replace the first, so no concrete item is published for it.
+      if (item_ids.ambiguous(item_id)) {
+        continue;
+      }
+      emit(one_item ? sibling_key : collection_path + "/" + item_id,
+           path_builder.build_operation_item(entity_path, op));
     }
-    // An id that names two operations answers 400, and the second write would
-    // silently replace the first, so no concrete item is published for it.
-    if (item_ids.ambiguous(item_id)) {
-      return;
-    }
-    emit(one_item ? sibling_key : collection_path + "/" + item_id, path_builder.build_operation_item(entity_path, op));
   };
   for (const auto & svc : ops.services) {
     emit_operation(svc);
