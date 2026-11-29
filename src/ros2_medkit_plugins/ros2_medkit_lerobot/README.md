@@ -16,6 +16,36 @@ fault reported with `source_id` = one of these ids is listed on that entity and
 rolls up to the component. In `runtime_only` discovery the gateway serves plugin
 entities directly, so no manifest is needed.
 
+## Run
+
+```bash
+ros2 launch ros2_medkit_lerobot lerobot.launch.py
+```
+
+starts `ros2_medkit_gateway`'s `bringup.launch.py` (gateway, fault manager,
+bridges) with `config/lerobot_params.yaml`: the `lerobot` plugin with a state
+file, and a fault manager that confirms on the first report, heals, and records
+one MCAP per confirmation (60 s before, 2 s after), the robot's topics and
+lerobot-medkit's state, action and inference time. Topics named like a sensor
+stream stay out of the recordings, the LeRobot images included; list the ones
+to keep in `snapshots.rosbag.include_topics`.
+
+`extra_params_file:=mine.yaml` is laid over the shipped file key by key, for
+each node, so a file of your own holds only what differs:
+
+```yaml
+fault_manager:
+  ros__parameters:
+    snapshots.rosbag.include_topics:
+      - /lerobot/so101_lerobot/observation/images/wrist
+      - /my_robot/camera/wrist/image_raw/compressed
+```
+
+Every `bringup.launch.py` argument (`server_host`, `server_port`,
+`allow_unauthenticated_remote`, `enable_log_bridge`, ...) is passed on. Then
+attach lerobot-medkit to the policy (`lerobot-medkit-rollout`, or
+`lerobot_medkit.attach()`).
+
 ## Configuration
 
 ```yaml
@@ -66,4 +96,5 @@ default, each with a warning.
 `test_setup_registry` covers the parser, the bounds at their limit, id clashes,
 replacement, removal and the online flag, without ROS. `test_lerobot_plugin_state`
 covers the state file and the DELETE route. `examples/lerobot-so101/tests/e2e`
-runs the plugin in a real gateway against `lerobot-medkit-rollout`.
+runs the plugin in a real gateway, started through `lerobot.launch.py`, against
+`lerobot-medkit-rollout`. `test_lerobot_launch` covers the params merge.
