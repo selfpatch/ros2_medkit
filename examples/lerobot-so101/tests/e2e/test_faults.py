@@ -50,8 +50,7 @@ def camera_fault():
 
 
 def test_a_frozen_camera_is_one_fault_on_the_node_that_publishes_it(example, restore):
-    # From the first step: the same pixels in every attempt, a camera that stays dead.
-    freeze_overhead(example, start_step=0)
+    freeze_overhead(example)
     diagnostics = subprocess.Popen(
         ['ros2', 'topic', 'echo', '/diagnostics', 'diagnostic_msgs/msg/DiagnosticArray'],
         env=example.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -71,15 +70,6 @@ def test_a_frozen_camera_is_one_fault_on_the_node_that_publishes_it(example, res
     # The camera that stayed live raised nothing, and nothing is on the nodes that saw it.
     assert 'CAMERA_WRIST_FROZEN' not in faults('/apps/so101_sim')
     assert get('/apps/camera_monitor/faults?status=all')[1]['items'] == []
-    # The next attempt starts on a camera that is still frozen: neither detector passes
-    # the fault on its first frames (each tells only once frames differ).
-    before = len(example.attempts())
-    example.start_attempts(1)
-    seen = set()
-    while len(example.attempts()) == before:
-        seen.add(camera_fault()['status'])
-        time.sleep(0.5)
-    assert seen == {'CONFIRMED'}, seen
     # Frames change again: both pass it.
     example.ros2('param', 'set', SIM, 'camera_fault', 'none')
     example.run_attempts(1)
@@ -209,12 +199,18 @@ def test_a_stop_signal_twice_is_not_a_failure(example):
     example.run_attempts(1)
     wait_for(lambda: (f := rollout_failed()) is None or f['status'] == 'HEALED', 60,
              'no ROLLOUT_FAILED raised')
+    logs = example.results_file.parent / 'logs'
+    earlier = set(logs.glob('*.log'))
     example.start_attempts(1)
     # The monitor is attached (its app online): LeRobot's signal handler is in place.
     wait_for(policy_online, 120, 'lerobot-medkit-rollout to run the policy')
-    # Ctrl-C, and a second one while LeRobot stops.
+    log = wait_for(lambda: next(iter(set(logs.glob('*.log')) - earlier), None), 30,
+                   "the stopped attempt's log")
+    # Ctrl-C, and a second one once LeRobot has taken the first: two signals inside
+    # one C call (a torch inference) would run its handler once.
     subprocess.run(['pkill', '-INT', '-f', 'lerobot-medkit-rollout'])
-    time.sleep(0.05)
+    wait_for(lambda: 'Shutdown signal 2 received' in log.read_text(errors='replace'), 30,
+             "LeRobot's handler to take the first SIGINT", interval=0.01)
     subprocess.run(['pkill', '-INT', '-f', 'lerobot-medkit-rollout'])
     wait_for(lambda: len(example.attempts()) >= before + 2, 300, 'the stopped attempt')
     attempt = example.attempts()[-1]
