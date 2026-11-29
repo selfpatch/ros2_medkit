@@ -141,10 +141,12 @@ With `topics.enabled` (the default), what the policy got and did goes on
 topics of the policy app, under `topics.namespace` (default
 `/lerobot/<component id as a topic name>`), and the gateway plugin lists them
 on that app. Each part of a name is made a valid ROS 2 token: characters
-other than A-Z a-z 0-9 `_` become `_`, and a part that starts with a digit or
-`_` gets `id_` in front (`--robot.id=101`: `/lerobot/id_101_lerobot`,
-camera `wrist-left`: `observation/images/wrist_left`); two keys that give one
-topic publish the first only, with one error.
+other than A-Z a-z 0-9 `_` become `_`, a leading or trailing `_` is dropped
+(a leading one would hide the topic: camera `_wrist` gives
+`observation/images/wrist`), and a part that starts with a digit gets `id_` in
+front (`--robot.id=101`: `/lerobot/id_101_lerobot`, camera `wrist-left`:
+`observation/images/wrist_left`); two keys that give one topic publish the
+first only, with one error.
 
 
 | Topic | Type | What |
