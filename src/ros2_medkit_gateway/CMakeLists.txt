@@ -441,6 +441,14 @@ if(BUILD_TESTING)
   # gateway_core only, no rclcpp on the link line, so no ROS entity to isolate.
   medkit_test_needs_no_domain(service_action_resolver_contract)
 
+  # gateway.launch.py keeps the plugins of a config_file when it adds the graph
+  # provider. Loads the launch file only: no ROS node, so no domain.
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_gateway_launch_plugins test/launch_files/test_gateway_launch_plugins.py
+    TIMEOUT 60)
+  set_tests_properties(test_gateway_launch_plugins PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_gateway_launch_plugins)
+
   # Add GTest
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rclcpp_action REQUIRED)
