@@ -1067,8 +1067,8 @@ void RESTServer::setup_routes() {
         // fan-out this route makes. A start dispatched to its member is not one.
         .header_param("X-Medkit-No-Fan-Out",
                       "Present at any value: a bare operation id a grouping's cache does not hold is not "
-                      "looked up on the aggregated peers, and is answered 404 here. A start the cache "
-                      "resolves, or one with a qualified id, still goes to its member.",
+                      "looked up on the aggregated peers, and is answered 404 here. It does not change a "
+                      "start the cache resolves or one with a qualified id.",
                       false, nlohmann::json{{"type", "string"}})
         // OperationHandlers::create_execution -> validate_lock_access("operations").
         .lock_guarded()
