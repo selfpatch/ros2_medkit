@@ -6,6 +6,10 @@ on:
     paths:
       - 'src/lerobot-medkit/**'
       - 'src/ros2_medkit_plugins/ros2_medkit_lerobot/**'
+      # What the example runs: the gateway's launch files and the fault manager.
+      - 'src/ros2_medkit_gateway/launch/**'
+      - 'src/ros2_medkit_gateway/config/**'
+      - 'src/ros2_medkit_fault_manager/**'
       - 'examples/lerobot-so101/**'
       - 'scripts/ci_lerobot_medkit.sh'
       - '.github/workflows/lerobot-medkit.yml'
@@ -14,6 +18,10 @@ on:
     paths:
       - 'src/lerobot-medkit/**'
       - 'src/ros2_medkit_plugins/ros2_medkit_lerobot/**'
+      # What the example runs: the gateway's launch files and the fault manager.
+      - 'src/ros2_medkit_gateway/launch/**'
+      - 'src/ros2_medkit_gateway/config/**'
+      - 'src/ros2_medkit_fault_manager/**'
       - 'examples/lerobot-so101/**'
       - 'scripts/ci_lerobot_medkit.sh'
       - '.github/workflows/lerobot-medkit.yml'
