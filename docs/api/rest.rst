@@ -762,7 +762,9 @@ What this means for a request:
   document describes.
 - ``POST /{entity}/operations/{id}/executions`` with a bare id that more than
   one member provides is refused with ``400 invalid-request``, naming the
-  qualified form and listing the members in ``parameters.member_ids``. Running
+  qualified form and listing the members in ``parameters.member_ids``. That
+  holds for two members that expose one ROS path, each on its own gateway's
+  graph: each copy is its member's own operation. Running
   whichever member was walked first without saying which one ran is the defect
   this removes. A short name that ONE member carries at two ROS paths is
   refused the same way, listing those paths in ``parameters.ros2_paths``.

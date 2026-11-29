@@ -282,7 +282,8 @@ if(BUILD_TESTING)
     test_aggregation_time_budgets
     test_peer_failure_reasons
     test_relay_peer_credential
-    test_mutual_peer_faults)
+    test_mutual_peer_faults
+    test_same_ros_path_on_two_members)
   set(_MULTI_GATEWAY_DOMAINS 4)
 
   # Two-gateway tests that need the second gateway isolated from the first and

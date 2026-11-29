@@ -356,12 +356,12 @@ yet, as the listing offers it through the fan-out: a qualified id goes to the
 member it names, unless the cache holds an operation of that name under that
 member (its own, or one of an App the named Component hosts); a bare id goes to
 the one member the peers list it under, read from them on that miss (not with
-`X-Medkit-No-Fan-Out`), and is
-`400` when two members list it. The member answers, and `404`s an operation it
-lacks. A grouping records the member it forwarded a goal's start to, so the
-status, stop and cancel by the bare id still reach the goal once the cache
-drops the operation, and the list by the bare id goes to that member when every
-goal the grouping started under the id went to it. The status, stop and
+`X-Medkit-No-Fan-Out`), and is `400` when two members list it, also at one ROS
+path on two gateways. The member answers, and `404`s an operation it lacks. A
+grouping records the member it forwarded a goal's start to, so the status, stop
+and cancel by the bare id still reach the goal once the cache drops the
+operation, and the list by the bare id goes to that member when every goal the
+grouping started under the id went to it. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a
 Component it contributes as a leaf - are forwarded to that peer as the `POST`
 was, whatever operations this gateway's cache lists for the entity: a plugin
