@@ -33,13 +33,23 @@ inference time are checked there, and the monitor's state is behind a lock.
 
 Each fault is reported on the entity it is about:
 
-- `<PREFIX>_INFERENCE_SLOW`: the policy app, `<component>-policy`.
-- `<PREFIX>_CAMERA_<NAME>_FROZEN`: the camera's entity. `frozen_camera.sources`,
+- `INFERENCE_SLOW`: the policy app, `<component>-policy`.
+- `CAMERA_<NAME>_FROZEN`: the camera's entity. `frozen_camera.sources`,
   else `robot.camera_sources` (for the example's robot, the ROS 2 node that
   publishes the images), else the component. Frames the robot marks as a
   repeat of its last observation (`robot.observation_repeated`) are not
   counted: a stalled driver is not a frozen camera.
-- `<PREFIX>_ROLLOUT_FAILED`: the component (rollout.py).
+- `ROLLOUT_FAILED`: the component (rollout.py).
+
+The code names the fault and the entity (`source_id`) says where it is, so
+the same fault has the same code on every robot. `code_prefix`, when set, goes
+in front of each code (`<PREFIX>_INFERENCE_SLOW`).
+
+On a GPU a policy call can return once its work is queued. When the policy's
+parameters are on CUDA (or MPS), the monitor waits for that device before it
+takes the end time of a call it times, so the time is the device's work, not
+the launch. LeRobot copies the action to the CPU right after anyway, so the
+wait adds nothing to the loop.
 
 The wrappers call the original method first and never change what it
 returns. Each check runs on its own: an error inside one is logged once and
@@ -79,10 +89,45 @@ def _frames_equal(a, b):
     return bool(np.array_equal(a, b))
 
 
+def _reraise(error):
+    raise error
+
+
+def device_synchronizer(policy):
+    """Return a function that waits for the device the policy runs on, or None (CPU)."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    device = None
+    parameters = getattr(policy, 'parameters', None)
+    if callable(parameters):
+        try:
+            device = next(iter(parameters())).device
+        except (StopIteration, TypeError, AttributeError):
+            device = None
+    if device is None:
+        configured = getattr(getattr(policy, 'config', None), 'device', None)
+        try:
+            device = torch.device(configured) if configured else None
+        except (RuntimeError, TypeError):
+            device = None
+    if device is None:
+        return None
+    if device.type == 'cuda':
+        # This device, not the current one: a policy on cuda:1 is waited for on cuda:1.
+        return lambda: torch.cuda.synchronize(device)
+    if device.type == 'mps':
+        return torch.mps.synchronize
+    return None
+
+
 class PolicyMonitor:
     """Monitors `policy` (driving `robot`, if given) with `config`, through `transport`."""
 
-    def __init__(self, policy, config, transport, robot=None, clock=time.monotonic):
+    def __init__(
+        self, policy, config, transport, robot=None, clock=time.monotonic, synchronize='auto'
+    ):
         from lerobot_medkit import __version__
 
         self._policy = policy
@@ -90,8 +135,9 @@ class PolicyMonitor:
         self._transport = transport
         self._robot = robot
         self._clock = clock
+        # Waits for the policy's device before an end time is taken (None: CPU).
+        self._synchronize = device_synchronizer(policy) if synchronize == 'auto' else synchronize
         self.setup = entities.describe(policy, config, robot, version=__version__)
-        self._prefix = entities.code_prefix(config, self.component_id)
         self._slow = SlowInference(
             config.slow_inference.max_ms,
             config.slow_inference.window,
@@ -121,8 +167,8 @@ class PolicyMonitor:
         return self.setup['component']['id']
 
     def code(self, suffix):
-        """Return the fault code `<prefix>_<suffix>`, the prefix unique to this component."""
-        return f'{self._prefix}_{suffix}'
+        """Return the fault code: `suffix`, after `code_prefix` and `_` when one is set."""
+        return entities.fault_code(self._config, suffix)
 
     @property
     def policy_id(self):
@@ -172,8 +218,19 @@ class PolicyMonitor:
                 setattr(self._policy, name, own)
         self._originals.clear()
 
+    def report_fault(self, name, severity, description):
+        """Raise fault `name` (code_prefix applied) on the LeRobot component.
+
+        For what the caller's own loop knows: a failed attempt, for example.
+        """
+        self._transport.report_fault(self.code(name), severity, description, self.component_id)
+
+    def clear_fault(self, name):
+        """Pass fault `name` on the LeRobot component: the condition is gone."""
+        self._transport.clear_fault(self.code(name), self.component_id)
+
     def report_rollout_failed(self, description):
-        """Raise `<PREFIX>_ROLLOUT_FAILED` on the component: LeRobot's loop ended on a fault."""
+        """Raise `ROLLOUT_FAILED` on the component: LeRobot's loop ended on a fault."""
         self._transport.report_fault(
             self.code('ROLLOUT_FAILED'), 'error', description, self.component_id
         )
@@ -225,6 +282,8 @@ class PolicyMonitor:
             start = self._clock()
             try:
                 result = original(batch, *args, **kwargs)
+                if self._config.slow_inference.measure == 'step':
+                    self._wait_for_device()
             finally:
                 self._local.in_step = False
             elapsed_ms = (self._clock() - start) * 1000.0
@@ -244,6 +303,8 @@ class PolicyMonitor:
         def predict_action_chunk(batch, *args, **kwargs):
             start = self._clock()
             result = original(batch, *args, **kwargs)
+            if self._config.slow_inference.measure == 'chunk':
+                self._wait_for_device()
             elapsed_ms = (self._clock() - start) * 1000.0
             in_step = getattr(self._local, 'in_step', False)
             if in_step:
@@ -257,6 +318,17 @@ class PolicyMonitor:
             return result
 
         return predict_action_chunk
+
+    def _wait_for_device(self):
+        if self._synchronize is None or self._config.slow_inference.max_ms <= 0:
+            return
+        # Outside the lock: another thread's call (an RTC engine's) must not wait on this one.
+        try:
+            self._synchronize()
+        except Exception:  # noqa: B902 - the monitor must never break the policy
+            with self._lock:
+                self._guard('synchronize', _reraise, sys.exc_info()[1])
+            self._flush_logs()
 
     def _note_chunk_in_step(self, called):
         """Warn once when select_action never reaches predict_action_chunk."""

@@ -77,21 +77,32 @@ thread; their frames and inference time are checked there.
 
 ## Faults
 
-`<PREFIX>` is `code_prefix`, by default the component id in capitals with `_`
-(`so101-lerobot`: `SO101_LEROBOT`). The fault manager keys faults by code, so
-two LeRobots with one prefix would heal each other's faults: a prefix you set
-must be unique to the component.
+The code names the fault and the entity it is reported on (`source_id`) says
+where it is, so a fault has the same code on every robot, and one frozen camera
+gives one code from every detector that watches it (the example's
+`camera_monitor` reports `CAMERA_<NAME>_FROZEN` too). `code_prefix`, when set,
+goes in front of each code with `_`.
+
+The fault manager keeps one record per code, not one per entity: LeRobots on
+one fault manager (with the same prefix) share each code, and a PASSED from one
+heals the fault another raised (a run that attaches passes `ROLLOUT_FAILED`,
+for example). Until the fault manager keeps a record per source, give each
+LeRobot its own `code_prefix` when several share a fault manager.
 
 | Code | On | Raised | Passed |
 |---|---|---|---|
-| `<PREFIX>_INFERENCE_SLOW` | `<component>-policy` | mean time over `window` readings above `max_ms` | mean below `clear_ratio * max_ms` |
-| `<PREFIX>_CAMERA_<NAME>_FROZEN` | the camera's entity | `identical_frames` identical frames in a row on `observation.images.<name>` | first frame that differs |
-| `<PREFIX>_ROLLOUT_FAILED` | `<component>` | `lerobot-rollout` ends on a failure once attached: the inference engine's traceback, the robot's first I/O failure (`hardware_failure`), the exception, or the exit code, in the description. A stop is not a failure: once a shutdown signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT) has arrived, the end of the run is not reported, unless the inference engine recorded a terminal fault | the next run of the component |
+| `INFERENCE_SLOW` | `<component>-policy` | mean time over `window` readings above `max_ms` | mean below `clear_ratio * max_ms` |
+| `CAMERA_<NAME>_FROZEN` | the camera's entity | `identical_frames` identical frames in a row on `observation.images.<name>` | first frame that differs |
+| `ROLLOUT_FAILED` | `<component>` | `lerobot-rollout` ends on a failure once attached: the inference engine's traceback, the robot's first I/O failure (`hardware_failure`), the exception, or the exit code, in the description. A stop is not a failure: once a shutdown signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT) has arrived, the end of the run is not reported, unless the inference engine recorded a terminal fault | the next run of the component |
 
-The camera's entity is `frozen_camera.sources[<name>]` when set, else what the
-robot names (`robot.camera_sources`, a camera name to source id map: the
-example's robot plugin gives the ROS 2 node that publishes each camera's
-images), else the component. Frames the robot marks as a repeat of its last
+The source id a camera fault is reported with is `frozen_camera.sources[<name>]`
+when set, else what the robot names (`robot.camera_sources`, a camera name to
+source id map: the example's robot plugin gives the node that publishes each
+camera's images), else the component. For a camera published by a ROS 2 node,
+the value must be the full name of that node (`/so101/so101_sim`): the gateway
+lists a fault on a ROS 2 app only for its full node name, so with the node name
+alone (`so101_sim`) the fault is on no entity and only in `/faults`. For an
+entity of the gateway that is not a ROS 2 node (a plugin's), it is the entity id. Frames the robot marks as a repeat of its last
 observation (`robot.observation_repeated`: a stalled driver) are not counted.
 Each check also reports its first state when it is fine (the first full window, the first frame), so a process that restarts
 passes a fault the previous one left raised.
@@ -115,6 +126,37 @@ broken input reaches: a mean inference above 1000 ms, 30 identical frames.
   300 steps: +0.7 ms per step with 2 cameras at 320x240, +2.0 ms at 640x480
   (float32).
 
+### Report what your own loop knows
+
+A failed attempt, say, belongs on the LeRobot component, next to what the
+monitor reports. In the process that runs the policy:
+
+```python
+monitor.clear_fault('EPISODE_FAILED')                          # an attempt starts
+monitor.report_fault('EPISODE_FAILED', 'error', 'attempt 3: cube not lifted')
+```
+
+From another process, such as one that starts `lerobot-rollout` for each
+attempt (the example's episode runner), name the component the same way the
+monitor does, from the rollout's robot id and lerobot-medkit config:
+
+```python
+import lerobot_medkit
+from lerobot_medkit.rclpy_transport import RclpyTransport
+
+config = lerobot_medkit.load('medkit.yaml')                      # --medkit.config
+component = lerobot_medkit.component_id(config, robot_id='so101')  # --robot.id: so101-lerobot
+code = lerobot_medkit.fault_code(config, 'EPISODE_FAILED')       # code_prefix applied
+faults = RclpyTransport(node=my_node)                            # queued, retried, in order
+faults.clear_fault(code, component)                              # an attempt starts
+faults.report_fault(code, 'error', 'attempt 3: cube not lifted', component)
+```
+
+`component_id()` replaces what an entity id does not allow (`arm/a` gives
+`arm_a-lerobot`) and refuses an empty robot id, like `attach()`.
+`clear_fault` sends PASSED: the fault heals, and the next FAILED confirms it
+again with a recording of its own.
+
 ## Configuration
 
 `config/medkit.yaml` lists every key with its default:
@@ -122,7 +164,7 @@ broken input reaches: a mean inference above 1000 ms, 30 identical frames.
 ```yaml
 lerobot_medkit:
   component_id: ""          # empty: <robot id>-lerobot
-  code_prefix: ""           # empty: from the component id
+  code_prefix: ""           # before every code, with _; empty: none
   transport: rclpy          # rclpy, or none
   rclpy:
     node_name: ""           # empty: _lerobot_medkit_<component id>
