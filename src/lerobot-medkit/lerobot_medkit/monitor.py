@@ -48,8 +48,8 @@ in front of each code (`<PREFIX>_INFERENCE_SLOW`).
 On a GPU a policy call can return once its work is queued. When the policy's
 parameters are on CUDA (or MPS), the monitor waits for that device before it
 takes the end time of a call it times, so the time is the device's work, not
-the launch. LeRobot copies the action to the CPU right after anyway, so the
-wait adds nothing to the loop.
+the launch. LeRobot's sync engine copies the action to the CPU right after
+`select_action` (`.cpu()`), which waits for the device as well.
 
 The wrappers call the original method first and never change what it
 returns. Each check runs on its own: an error inside one is logged once and
@@ -191,7 +191,7 @@ class PolicyMonitor:
             raise RuntimeError('already attached')
         self._transport.describe(self.setup)
         # A run that starts passes what the previous run of this component left raised.
-        self._transport.clear_fault(self.code('ROLLOUT_FAILED'), self.component_id)
+        self._transport.pass_fault(self.code('ROLLOUT_FAILED'), self.component_id)
         self._warn_on_window()
         for name, wrapper in (
             ('reset', self._wrap_reset),
@@ -225,9 +225,9 @@ class PolicyMonitor:
         """
         self._transport.report_fault(self.code(name), severity, description, self.component_id)
 
-    def clear_fault(self, name):
+    def pass_fault(self, name):
         """Pass fault `name` on the LeRobot component: the condition is gone."""
-        self._transport.clear_fault(self.code(name), self.component_id)
+        self._transport.pass_fault(self.code(name), self.component_id)
 
     def report_rollout_failed(self, description):
         """Raise `ROLLOUT_FAILED` on the component: LeRobot's loop ended on a fault."""
@@ -393,7 +393,7 @@ class PolicyMonitor:
                 self.policy_id,
             )
         else:
-            self._transport.clear_fault(code, self.policy_id)
+            self._transport.pass_fault(code, self.policy_id)
 
     def _camera_check(self, key):
         if key in self._cameras:
@@ -444,7 +444,7 @@ class PolicyMonitor:
                     source,
                 )
             else:
-                self._transport.clear_fault(check.code, source)
+                self._transport.pass_fault(check.code, source)
 
 
 def make_transport(config, component_id):

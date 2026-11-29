@@ -82,7 +82,7 @@ def faults(transport, code):
 
 def test_attach_passes_a_failure_the_last_run_left(setup):
     _, transport, _, _ = setup
-    assert transport.events[0] == ('clear', 'ROLLOUT_FAILED', 'so101-lerobot')
+    assert transport.events[0] == ('pass', 'ROLLOUT_FAILED', 'so101-lerobot')
 
 
 def test_slow_inference_on_the_policy_app(setup):
@@ -90,7 +90,7 @@ def test_slow_inference_on_the_policy_app(setup):
     for _ in range(4):  # two inferences
         policy.select_action(batch(_))
     assert faults(transport, 'INFERENCE_SLOW') == [
-        ('clear', 'INFERENCE_SLOW', 'so101-lerobot-policy')
+        ('pass', 'INFERENCE_SLOW', 'so101-lerobot-policy')
     ]
     policy.inference_ms = 500.0
     for i in range(4):
@@ -112,8 +112,8 @@ def test_frozen_camera_on_the_node_that_publishes_it(setup):
     # A camera the robot does not name: the component.
     assert raised['CAMERA_WRIST_FROZEN'][4] == 'so101-lerobot'
     policy.select_action(batch(8))
-    cleared = [e for e in transport.events if e[0] == 'clear' and 'CAMERA' in e[1]]
-    assert ('clear', 'CAMERA_OVERHEAD_FROZEN', '/so101/so101_sim') in cleared
+    cleared = [e for e in transport.events if e[0] == 'pass' and 'CAMERA' in e[1]]
+    assert ('pass', 'CAMERA_OVERHEAD_FROZEN', '/so101/so101_sim') in cleared
 
 
 def test_configured_camera_source_wins():
@@ -155,9 +155,9 @@ def test_codes_name_the_fault_and_the_source_names_the_robot():
     a = attach(ChunkedPolicy(Clock()), {}, robot=robot('arm_a'), transport=transport)
     b = attach(ChunkedPolicy(Clock()), {}, robot=robot('arm_b'), transport=transport)
     assert a.code('INFERENCE_SLOW') == b.code('INFERENCE_SLOW') == 'INFERENCE_SLOW'
-    assert [e for e in transport.events if e[0] == 'clear'] == [
-        ('clear', 'ROLLOUT_FAILED', 'arm_a-lerobot'),
-        ('clear', 'ROLLOUT_FAILED', 'arm_b-lerobot'),
+    assert [e for e in transport.events if e[0] == 'pass'] == [
+        ('pass', 'ROLLOUT_FAILED', 'arm_a-lerobot'),
+        ('pass', 'ROLLOUT_FAILED', 'arm_b-lerobot'),
     ]
 
 
@@ -166,7 +166,7 @@ def test_a_configured_prefix_is_used_as_given():
     monitor = attach(ChunkedPolicy(Clock()), {'code_prefix': 'POLICY'}, robot=robot(),
                      transport=transport)
     assert monitor.code('INFERENCE_SLOW') == 'POLICY_INFERENCE_SLOW'
-    assert transport.events == [('clear', 'POLICY_ROLLOUT_FAILED', 'so101-lerobot')]
+    assert transport.events == [('pass', 'POLICY_ROLLOUT_FAILED', 'so101-lerobot')]
 
 
 def test_repeated_observations_are_not_a_frozen_camera(setup):
@@ -184,10 +184,10 @@ def test_repeated_observations_are_not_a_frozen_camera(setup):
 def test_the_callers_own_faults_go_on_the_component():
     transport = MemoryTransport()
     monitor = attach(ChunkedPolicy(Clock()), {}, robot=robot(), transport=transport)
-    monitor.clear_fault('EPISODE_FAILED')
+    monitor.pass_fault('EPISODE_FAILED')
     monitor.report_fault('EPISODE_FAILED', 'error', 'attempt 3')
     assert transport.events[-2:] == [
-        ('clear', 'EPISODE_FAILED', 'so101-lerobot'),
+        ('pass', 'EPISODE_FAILED', 'so101-lerobot'),
         ('raise', 'EPISODE_FAILED', 'error', 'attempt 3', 'so101-lerobot'),
     ]
     prefixed = MemoryTransport()
