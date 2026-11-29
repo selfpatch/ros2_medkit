@@ -20,7 +20,7 @@ Two gateways. The aggregator runs hybrid discovery and declares Function
 ``/vehicle_health/long_calibration`` is its App ``long_calibration`` and joins
 the Function. A goal is started through the Function, then the node exits: the
 peer drops its App, the aggregator drops it on its next refresh, and the
-Function stays. The peer still tracks the goal.
+Function stays. The peer still tracks the goal. Last, the peer gateway stops.
 """
 
 import os
@@ -209,7 +209,8 @@ class ForwardedGoalAfterMemberLeftTest(unittest.TestCase):
         answers['post'] = requests.post(
             _executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION), json=GOAL, timeout=20)
         cls.goal = answers['post'].json().get('id', 'none')
-        bare_url = f'{_executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION)}/{cls.goal}'
+        bare_url = cls.bare_url = (
+            f'{_executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION)}/{cls.goal}')
         qualified_url = f'{_executions_url(PRIMARY_URL, FUNCTION_PATH, qualified)}/{cls.goal}'
         answers['up'] = requests.get(bare_url, timeout=20)
 
@@ -251,6 +252,26 @@ class ForwardedGoalAfterMemberLeftTest(unittest.TestCase):
         listed = self.answers['bare_list']
         self.assertEqual(listed.status_code, 200, _describe(listed))
         self.assertIn(self.goal, _item_ids(listed))
+
+    def test_peer_gone_answers_the_follow_up_as_unavailable(self, peer_gateway):
+        # The other cases read answers recorded in setUpClass, so stopping the
+        # peer here changes none of them.
+        os.kill(peer_gateway.process_details['pid'], signal.SIGTERM)
+
+        def peer_stopped():
+            try:
+                requests.get(f'{PEER_URL}/health', timeout=2)
+            except requests.ConnectionError:
+                return True
+            return 'the peer still answers'
+        _poll(peer_stopped, 'peer gateway stops')
+
+        execution = requests.get(self.bare_url, timeout=20)
+        self.assertEqual(execution.status_code, 502, _describe(execution))
+        body = execution.json()
+        self.assertEqual(body.get('error_code'), 'vendor-error', execution.text)
+        self.assertEqual(body.get('vendor_code'), 'x-medkit-peer-unavailable', execution.text)
+        self.assertIn('secondary_gateway', body.get('message', ''), execution.text)
 
     def test_qualified_execution_answers_after_member_left(self):
         execution = self.answers['qualified_execution']
