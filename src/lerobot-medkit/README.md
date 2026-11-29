@@ -105,6 +105,10 @@ lists a fault on a ROS 2 app only for its full node name, so with the node name
 alone (`so101_sim`) the fault is on no entity and only in `/faults`. For an
 entity of the gateway that is not a ROS 2 node (a plugin's), it is the entity id. Frames the robot marks as a repeat of its last
 observation (`robot.observation_repeated`: a stalled driver) are not counted.
+With an engine that calls `predict_action_chunk` without `select_action`
+(LeRobot's asynchronous engine), the frames are checked once per inference,
+so `identical_frames` counts inferences there: with ACT's 50-step chunks at
+30 Hz, 30 identical inferences are about 50 s.
 Each check also reports its first state when it is fine, so a process that
 restarts passes a fault the previous one left raised: slow inference after its
 first full window, a camera once two frames in a row differ. A first frame
@@ -161,7 +165,10 @@ The observation comes from `select_action`, or, with an engine that calls
 warmup inferences, whose actions it throws away, are neither published nor
 timed.
 
-A processed image is float32, 3.7 MB for one 640x480 frame, so each camera
+A processed image is float32 because it is what the policy got: after
+LeRobot's normalization its values are no longer 0-255 pixels, and the
+recording shows them as the model saw them. That is 3.7 MB for one 640x480
+frame, so each camera
 sends at most one per `image_period_sec` (1 s), only while something
 subscribes, every n-th row and column (n as small as fits), taken on the
 tensor before it is copied: all cameras together stay under

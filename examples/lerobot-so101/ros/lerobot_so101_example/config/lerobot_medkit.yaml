@@ -13,5 +13,8 @@ lerobot_medkit:
     # Next to camera_monitor's view of the same topics. The robot plugin names the
     # node that publishes each camera (robot.camera_sources): the fault goes there.
     identical_frames: 10
-  # topics: the defaults. Each camera sends one image a second, its 320x240 taken
-  # down to 80x60 so both stay under the 128 KiB/s budget.
+  topics:
+    # Fixed, not from the robot id: config/medkit_params.yaml lists the image
+    # topics under it for the recordings. Each camera sends one image a second,
+    # its 320x240 taken down to 80x60 so both stay under the 128 KiB/s budget.
+    namespace: /lerobot/example
