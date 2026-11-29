@@ -28,6 +28,11 @@ def test_with_or_without_top_key():
     assert from_dict({'lerobot_medkit': {'component_id': 'a'}}) == from_dict({'component_id': 'a'})
 
 
+@pytest.mark.parametrize('values', [None, {'lerobot_medkit': None}, {'rclpy': None}])
+def test_empty_file_or_section_is_the_defaults(values):
+    assert from_dict(values) == from_dict({})
+
+
 def test_backend_settings_are_in_their_section():
     config = from_dict({'rclpy': {'node_name': '_mine', 'setup_topic': '/x/setup'}})
     assert config.rclpy.node_name == '_mine' and config.rclpy.setup_topic == '/x/setup'
@@ -46,6 +51,14 @@ def test_backend_settings_are_in_their_section():
         ({'rclpy': {'node_name': 'a-b'}}, 'node_name'),
         ({'rclpy': {'setup_topic': 'relative'}}, 'setup_topic'),
         ({'rclpy': 'yes'}, 'expected a mapping'),
+        # Only an empty section is the defaults: a value of another type is refused.
+        ({'rclpy': []}, 'rclpy: expected a mapping'),
+        ({'rclpy': 0}, 'rclpy: expected a mapping'),
+        ({'rclpy': ''}, 'rclpy: expected a mapping'),
+        ({'rclpy': False}, 'rclpy: expected a mapping'),
+        ({'lerobot_medkit': []}, 'lerobot_medkit: expected a mapping'),
+        ({'lerobot_medkit': 'yes'}, 'lerobot_medkit: expected a mapping'),
+        (['component_id'], 'lerobot_medkit: expected a mapping'),
     ],
 )
 def test_rejected(values, message):
