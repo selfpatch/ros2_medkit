@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import re
 
 from ament_index_python.packages import get_package_prefix
 from ament_index_python.packages import get_package_share_directory
@@ -57,58 +58,91 @@ def cors_override(cors_arg, config_file, default_config):
 GATEWAY_NODE = 'ros2_medkit_gateway'
 
 
-def _gateway_parameters(path):
-    """Return the gateway's parameters in a params file, as dotted keys; {} if unreadable."""
-    import yaml
-    try:
-        with open(path) as f:
-            data = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError):
-        # The gateway reports a file it cannot read; here it just lists no plugins.
-        return {}
+def _section_matches(section, node_fqn):
+    """
+    Return whether a params file section applies to the node ``node_fqn``.
+
+    As rclcpp does (``parameter_map.cpp``): a leading ``/`` is added, ``/*``
+    stands for one name segment and ``/**`` for any number, and the result must
+    match the whole fully qualified name.
+    """
+    name = section if section.startswith('/') else '/' + section
+    return re.fullmatch(name.replace('/*', '(/[A-Za-z0-9_]+)'), node_fqn) is not None
+
+
+def _sections(data, prefix=''):
+    """Yield (section name, ros__parameters) for each node section of a params file."""
     if not isinstance(data, dict):
-        return {}
+        return
+    for key, value in data.items():
+        if key == 'ros__parameters':
+            if prefix and isinstance(value, dict):
+                yield prefix, value
+        elif isinstance(value, dict):
+            # Nested keys are namespaces: `ns: {node: {ros__parameters: ...}}` is `ns/node`.
+            yield from _sections(value, f'{prefix}/{key}' if prefix else str(key))
+
+
+def _flatten(prefix, value, out):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _flatten(f'{prefix}.{key}' if prefix else str(key), item, out)
+    else:
+        out[prefix] = value
+
+
+def gateway_parameters(files, node_fqn):
+    """
+    Return the parameters the gateway ``node_fqn`` gets from the params files.
+
+    As rcl and rclcpp combine them: the files are read in order into one list
+    of sections, a section seen again keeps its place and takes the later
+    values, and the sections that match the node are applied in that order,
+    each over the ones before. A file that cannot be read adds nothing (the
+    gateway reports it).
+    """
+    import yaml
+    sections = {}  # name -> dotted parameters, in the order first seen
+    for path in files:
+        try:
+            with open(path) as f:
+                data = yaml.safe_load(f) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        for name, parameters in _sections(data):
+            _flatten('', parameters, sections.setdefault(name, {}))
     out = {}
-
-    def flatten(prefix, value):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                flatten(f'{prefix}.{key}' if prefix else str(key), item)
-        else:
-            out[prefix] = value
-
-    # `/**` first, so a section that names the node wins, as in ROS 2.
-    for key in sorted(data, key=lambda k: k != '/**'):
-        if key == '/**' or str(key).strip('/').split('/')[-1] == GATEWAY_NODE:
-            section = data[key]
-            if isinstance(section, dict) and isinstance(section.get('ros__parameters'), dict):
-                flatten('', section['ros__parameters'])
+    for name, parameters in sections.items():
+        if _section_matches(name, node_fqn):
+            out.update(parameters)
     return out
 
 
-def plugin_overrides(files, graph_provider_path):
+def gateway_fqn(namespace):
+    """Return the gateway node's fully qualified name under a launch namespace."""
+    namespace = (namespace or '').strip('/')
+    return f'/{namespace}/{GATEWAY_NODE}' if namespace else f'/{GATEWAY_NODE}'
+
+
+def plugin_overrides(files, graph_provider_path, node_fqn=f'/{GATEWAY_NODE}'):
     """
     Return the ``plugins`` entries for the final overrides, or {}.
 
     The final overrides are applied after the params files and win per key, so
     ``plugins: [graph_provider]`` alone would drop every plugin the files list
     (``plugins: [lerobot]`` in a config_file, say). The graph provider is added
-    to the plugins of the last file that lists any instead, once, without the
+    to the plugins the files give the gateway instead, once, without the
     ``[""]`` placeholder; its path is set only when no file sets one.
     """
     if not graph_provider_path:
         return {}
-    plugins, path = [], ''
-    for file in files:
-        parameters = _gateway_parameters(file)
-        listed = parameters.get('plugins')
-        if isinstance(listed, list):
-            plugins = [str(name) for name in listed if name]
-        path = parameters.get('plugins.graph_provider.path') or path
+    parameters = gateway_parameters(files, node_fqn)
+    listed = parameters.get('plugins')
+    plugins = [str(name) for name in listed if name] if isinstance(listed, list) else []
     if 'graph_provider' not in plugins:
         plugins.append('graph_provider')
     overrides = {'plugins': plugins}
-    if not path:
+    if not parameters.get('plugins.graph_provider.path'):
         overrides['plugins.graph_provider.path'] = graph_provider_path
     return overrides
 
@@ -183,7 +217,8 @@ def generate_launch_description():
         }
         param_overrides.update(plugin_overrides(
             [default_config, LaunchConfiguration('config_file').perform(context)],
-            graph_provider_path))
+            graph_provider_path,
+            gateway_fqn(context.launch_configurations.get('ros_namespace'))))
         # Empty leaves the config_file in charge; true and false both override it.
         allow_remote = LaunchConfiguration('allow_unauthenticated_remote').perform(context)
         if allow_remote.strip().lower() in ('true', 'false'):

@@ -86,8 +86,13 @@ ros2_medkit_gateway:
     assert launch.plugin_overrides([mine], GRAPH) == {'plugins': ['graph_provider']}
 
 
-def test_a_section_for_the_node_wins_over_wildcard(launch, tmp_path):
-    mine = params(tmp_path, 'mine.yaml', """
+def plugins_of(launch, files, fqn='/ros2_medkit_gateway'):
+    return launch.plugin_overrides(files, GRAPH, fqn)['plugins']
+
+
+def test_sections_apply_in_file_order_like_ros2(launch, tmp_path):
+    # rclcpp applies each matching section in turn: the later one wins, named or not.
+    wildcard_last = params(tmp_path, 'a.yaml', """
 ros2_medkit_gateway:
   ros__parameters:
     plugins: ["lerobot"]
@@ -95,7 +100,78 @@ ros2_medkit_gateway:
   ros__parameters:
     plugins: ["other"]
 """)
-    assert launch.plugin_overrides([mine], GRAPH)['plugins'] == ['lerobot', 'graph_provider']
+    assert plugins_of(launch, [wildcard_last]) == ['other', 'graph_provider']
+    named_last = params(tmp_path, 'b.yaml', """
+/**:
+  ros__parameters:
+    plugins: ["other"]
+ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["lerobot"]
+""")
+    assert plugins_of(launch, [named_last]) == ['lerobot', 'graph_provider']
+
+
+def test_a_section_keeps_the_place_it_was_first_seen_in(launch, tmp_path):
+    # rcl reads all files into one list: /** of the second file updates the /**
+    # of the first, which comes before the named section.
+    first = params(tmp_path, 'first.yaml', """
+/**:
+  ros__parameters:
+    plugins: ["a"]
+ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["named"]
+""")
+    second = params(tmp_path, 'second.yaml', """
+/**:
+  ros__parameters:
+    plugins: ["b"]
+""")
+    assert plugins_of(launch, [first, second]) == ['named', 'graph_provider']
+
+
+def test_a_section_matches_the_full_node_name(launch, tmp_path):
+    mine = params(tmp_path, 'mine.yaml', """
+/other/ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["other"]
+""")
+    assert plugins_of(launch, [mine]) == ['graph_provider']
+    assert plugins_of(launch, [mine], '/other/ros2_medkit_gateway') == ['other', 'graph_provider']
+
+
+def test_one_segment_wildcard(launch, tmp_path):
+    mine = params(tmp_path, 'mine.yaml', """
+/*:
+  ros__parameters:
+    plugins: ["root"]
+/*/ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["namespaced"]
+""")
+    assert plugins_of(launch, [mine]) == ['root', 'graph_provider']
+    assert plugins_of(launch, [mine], '/robot/ros2_medkit_gateway') == [
+        'namespaced', 'graph_provider']
+    assert plugins_of(launch, [mine], '/a/b/ros2_medkit_gateway') == ['graph_provider']
+
+
+def test_nested_namespace_keys_name_a_section(launch, tmp_path):
+    mine = params(tmp_path, 'mine.yaml', """
+robot:
+  ros2_medkit_gateway:
+    ros__parameters:
+      plugins: ["nested"]
+""")
+    assert plugins_of(launch, [mine]) == ['graph_provider']
+    assert plugins_of(launch, [mine], '/robot/ros2_medkit_gateway') == ['nested', 'graph_provider']
+
+
+def test_gateway_fqn_under_a_launch_namespace(launch):
+    assert launch.gateway_fqn(None) == '/ros2_medkit_gateway'
+    assert launch.gateway_fqn('') == '/ros2_medkit_gateway'
+    assert launch.gateway_fqn('/robot/') == '/robot/ros2_medkit_gateway'
+    assert launch.gateway_fqn('robot') == '/robot/ros2_medkit_gateway'
 
 
 def test_other_nodes_and_unreadable_files_are_ignored(launch, tmp_path):
