@@ -862,9 +862,9 @@ it is forwarded to the silent peer:
   members, each answering for itself (one behind the silent link with ``504
   not-responding``); when none can, the collection answers ``504
   not-responding``, as the members would. The collections it holds itself -
-  ``triggers``, ``bulk-data``, ``data-categories``, ``data-groups``, and a
-  Function's ``cyclic-subscriptions`` - are on the silent peer, and every
-  request to them answers ``504 not-responding``. Only reads are served: a
+  ``triggers``, ``bulk-data`` and a Function's ``cyclic-subscriptions`` - are
+  on the silent peer, and every request to them answers ``504
+  not-responding``. Only reads are served: a
   write on it (a ``POST``, ``PUT`` or ``DELETE``, such as creating a trigger)
   answers ``504 not-responding``, because what it created here would belong to
   the silent peer, which would not know of it once it answers again.
