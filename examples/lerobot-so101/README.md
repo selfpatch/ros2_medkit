@@ -136,19 +136,36 @@ engine (`inference_failure_after`). Each is a runner parameter:
 
 ## Recordings
 
-The fault manager keeps one recording (MCAP) per confirmed fault, with 60 s before it and
-2 s after (`config/fault_manager.yaml`). Each recording has both sides of the fault:
+The fault manager keeps one recording (MCAP) per confirmed fault, with up to 60 s before
+it and 2 s after (`ros2_medkit_lerobot`'s `config/lerobot_params.yaml`). Each recording has
+both sides of the fault:
 
 - the robot's ROS 2 topics: joint states and commands, the compressed camera images, the
   task status, `/diagnostics`;
 - what the LeRobot policy got and did, from lerobot-medkit on the policy app:
   `/lerobot/so101_lerobot/observation/state` and `/observation/images/<camera>` after
-  preprocessing (images every 10 steps, `config/lerobot_medkit.yaml`), `/action` in robot
-  units before the robot plugin, and `/inference_ms`.
+  preprocessing (one 80x60 image per camera per second), `/action` in robot units before
+  the robot plugin, and `/inference_ms`.
 
 Each failed attempt confirms `EPISODE_FAILED` again, so each has a recording of its own.
 The LeRobot topics exist only while `lerobot-medkit-rollout` runs, so the fault manager
-records every topic as it appears (`topics: all`), less the raw camera images.
+records every topic as it appears (`topics: all`). Topics named like images stay out,
+except the four listed in `config/medkit_params.yaml`, the example's only addition to the
+shipped settings.
+
+Limits to know:
+
+- The fault manager has one buffer for all faults, and each recording takes all of it:
+  a fault that confirms less than 60 s after another one gets only the time since that
+  one (a frozen camera and the failed attempt it causes, say).
+- A failed attempt at the shipped `max_steps` (300) runs about 100 s on a laptop CPU,
+  longer than the 60 s window: its recording holds the last 60 s of it, not its start.
+  The attempt's start and end are in the description of `EPISODE_FAILED`.
+- The cameras are recorded as JPEG (`image_raw/compressed`), which shows a reflection
+  but can blur a single dead pixel. `image_raw` can be listed too, but the buffer has one
+  window and one size cap (`max_buffer_mb`, 512) for every topic and drops the oldest
+  messages first: the two raw 320x240 cameras at 30 Hz (about 14 MB/s) would shorten the
+  whole recording to about 35 s.
 
 ```bash
 curl -s localhost:8080/api/v1/components/so101-lerobot/bulk-data/rosbags | \
