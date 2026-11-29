@@ -19,7 +19,10 @@ One gateway with the default discovery (runtime_only, Functions from
 namespaces). Two nodes under ``/powertrain`` serve ``long_calibration``, so
 Function ``powertrain`` lists them qualified. One goal is started through the
 Function, one through the App. When the engine node exits its App leaves the
-cache, and each list has to answer its goals as each execution route does.
+cache, and each list has to answer its goals as each execution route does. A
+node ``/other/powertrain`` is App ``powertrain``: once the brake node exits
+too, the Function leaves the cache while an App holds its id, and the
+Function's list still answers its goal.
 """
 
 import os
@@ -111,6 +114,12 @@ class ExecutionListAfterNodeExitTest(unittest.TestCase):
     def setUpClass(cls):
         cls.engine = _spawn('/powertrain/engine', ENGINE)
         cls.brake = _spawn('/powertrain/brakes', BRAKE)
+        cls.namesake = _spawn('/other', 'powertrain')
+
+        def namesake_listed():
+            response = requests.get(f'{URL}/apps/powertrain', timeout=10)
+            return True if response.status_code == 200 else _describe(response)
+        _poll(namesake_listed, 'App powertrain is listed')
 
         def qualified_listed():
             response = requests.get(f'{URL}/{FUNCTION_PATH}/operations', timeout=10)
@@ -147,10 +156,23 @@ class ExecutionListAfterNodeExitTest(unittest.TestCase):
             f'{_executions_url(APP_PATH, OPERATION)}/{cls.app_goal}', timeout=20)
         answers['app_list_gone'] = requests.get(_executions_url(APP_PATH, OPERATION), timeout=20)
 
+        _terminate(cls.brake)
+
+        def function_gone():
+            response = requests.get(f'{URL}/{FUNCTION_PATH}', timeout=10)
+            return True if response.status_code != 200 else _describe(response)
+        _poll(function_gone, 'Function powertrain leaves the cache')
+
+        answers['function_execution_namesake'] = requests.get(
+            f'{_executions_url(FUNCTION_PATH, ENGINE_QUALIFIED)}/{cls.function_goal}', timeout=20)
+        answers['function_list_namesake'] = requests.get(
+            _executions_url(FUNCTION_PATH, ENGINE_QUALIFIED), timeout=20)
+
     @classmethod
     def tearDownClass(cls):
         _terminate(cls.engine)
         _terminate(cls.brake)
+        _terminate(cls.namesake)
 
     def test_both_goals_start_and_are_listed_while_the_node_runs(self):
         for key in ('function_post', 'app_post'):
@@ -177,6 +199,15 @@ class ExecutionListAfterNodeExitTest(unittest.TestCase):
         self.assertEqual(listed.status_code, 200, _describe(listed))
         self.assertIn(self.app_goal, _item_ids(listed))
         self.assertNotIn(self.function_goal, _item_ids(listed))
+
+    def test_function_execution_answers_while_an_app_holds_its_id(self):
+        execution = self.answers['function_execution_namesake']
+        self.assertEqual(execution.status_code, 200, _describe(execution))
+
+    def test_function_list_answers_its_goal_while_an_app_holds_its_id(self):
+        listed = self.answers['function_list_namesake']
+        self.assertEqual(listed.status_code, 200, _describe(listed))
+        self.assertIn(self.function_goal, _item_ids(listed))
 
 
 @launch_testing.post_shutdown_test()

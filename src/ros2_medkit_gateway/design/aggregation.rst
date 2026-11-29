@@ -928,7 +928,8 @@ here that these routes answer under its id (``tracked_executions`` reads each
 goal as ``owned_goal`` does), so it answers while the item routes do. It does
 so before refusing a member half the entity no longer has - in runtime
 discovery an App leaves the cache with its node - and for an entity the cache no
-longer holds at all. A qualified id still goes to the member it names, and a
+longer holds at all, also while an entity of another type holds its id, which
+the route refuses as the wrong type. A qualified id still goes to the member it names, and a
 bare id goes to the one member the grouping forwarded goals under it to when no
 goal under it is tracked here.
 

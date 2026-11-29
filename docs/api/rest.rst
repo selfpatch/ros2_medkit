@@ -1112,8 +1112,9 @@ Execute Operations
    array, because a service call leaves no execution resource behind. An id
    naming no operation is ``404``, unless goals started under it are still
    tracked: while an action's server is gone, or its node is, and with it the
-   app that runtime discovery made for it, the list answers those goals, as the
-   execution routes below do.
+   app that runtime discovery made for it, the list answers those goals, newest
+   first, as the execution routes below do - also when the entity left the
+   cache while an entity of another type holds its id.
 
 ``GET /api/v1/components/{id}/operations/{operation_id}/executions/{execution_id}``
    Get execution status and result.

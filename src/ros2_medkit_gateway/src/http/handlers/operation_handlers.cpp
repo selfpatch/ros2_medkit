@@ -205,17 +205,24 @@ bool is_execution_of(const ActionGoalInfo & goal, SovdEntityType entity_type, co
 
 /// The goals tracked here that the execution routes answer under
 /// `operation_id` on the entity of `entity_type` and `entity_id`, whose
-/// operations are `ops`. Each goal is read as owned_goal reads it, so this is
-/// the list of an operation, or of an entity, the cache no longer holds.
+/// operations are `ops`, newest first. Each goal is read as owned_goal reads
+/// it, so this is the list of an operation, or of an entity, the cache no
+/// longer holds.
 dto::Collection<dto::ExecutionId> tracked_executions(const OperationManager & mgr, SovdEntityType entity_type,
                                                      const std::string & entity_id, const AggregatedOperations & ops,
                                                      const std::string & operation_id) {
-  dto::Collection<dto::ExecutionId> tracked;
-  for (const auto & goal : mgr.list_tracked_goals()) {
+  std::vector<ActionGoalInfo> goals;
+  for (auto & goal : mgr.list_tracked_goals()) {
     const auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated || !goal.owner_id.empty());
-    if (!is_execution_of(goal, entity_type, entity_id, ops, parsed)) {
-      continue;
+    if (is_execution_of(goal, entity_type, entity_id, ops, parsed)) {
+      goals.push_back(std::move(goal));
     }
+  }
+  std::stable_sort(goals.begin(), goals.end(), [](const ActionGoalInfo & a, const ActionGoalInfo & b) {
+    return a.created_at > b.created_at;
+  });
+  dto::Collection<dto::ExecutionId> tracked;
+  for (const auto & goal : goals) {
     dto::ExecutionId item;
     item.id = goal.goal_id;
     tracked.items.push_back(std::move(item));
@@ -1566,8 +1573,12 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
     auto error = flatten_validator_error(entity_result.error());
     // An entity that left the cache, as an App does with its node in runtime
     // discovery, still has the goals started through it, and its execution
-    // routes answer them.
-    if (error.http_status == 404 && error.code == ERR_ENTITY_NOT_FOUND) {
+    // routes answer them: whether the id is gone, or held by an entity of
+    // another type, which the route refuses as the wrong type.
+    const bool absent = error.http_status == 404 && error.code == ERR_ENTITY_NOT_FOUND;
+    const bool held_by_another_type =
+        error.http_status == 400 && error.code == ERR_INVALID_PARAMETER && error.params.contains("actual_type");
+    if (absent || held_by_another_type) {
       auto tracked =
           tracked_executions(*operation_mgr, route_entity_type(req), entity_id, AggregatedOperations{}, operation_id);
       if (!tracked.items.empty()) {
