@@ -23,6 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/plugins/entity_change_scope.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_types.hpp"
 
 namespace ros2_medkit_lerobot {
@@ -140,6 +143,7 @@ void LeRobotPlugin::save_state() {
 }
 
 void LeRobotPlugin::set_context(ros2_medkit_gateway::PluginContext & context) {
+  context_ = &context;
   node_ = ros2_medkit_gateway::as_ros_plugin_context(context)->node();
   if (node_ == nullptr) {
     log_warn("no ROS 2 node on this gateway: LeRobot setups are not heard");
@@ -210,19 +214,70 @@ void LeRobotPlugin::on_description(const std::string & text) {
   }
 }
 
-ros2_medkit_gateway::IntrospectionResult
-LeRobotPlugin::introspect(const ros2_medkit_gateway::IntrospectionInput & /*input*/) {
-  ros2_medkit_gateway::IntrospectionResult result;
+std::set<std::string> LeRobotPlugin::running_nodes() const {
   std::set<std::string> running;
   if (node_ != nullptr && !shutdown_requested_.load()) {
     for (const auto & name : node_->get_node_names()) {
       running.insert(name);
     }
   }
+  return running;
+}
+
+ros2_medkit_gateway::IntrospectionResult
+LeRobotPlugin::introspect(const ros2_medkit_gateway::IntrospectionInput & /*input*/) {
+  ros2_medkit_gateway::IntrospectionResult result;
+  const auto running = running_nodes();
   result.new_entities = registry_->entities([&running](const std::string & node) {
     return running.count(node) != 0;
   });
   return result;
+}
+
+SetupRegistry::RemoveOutcome LeRobotPlugin::remove_setup(const std::string & component_id) {
+  const auto running = running_nodes();
+  const auto outcome = registry_->remove(component_id, [&running](const std::string & node) {
+    return running.count(node) != 0;
+  });
+  if (outcome != SetupRegistry::RemoveOutcome::kRemoved) {
+    return outcome;
+  }
+  save_state();
+  {
+    std::lock_guard<std::mutex> lock(log_mutex_);
+    last_rejection_.erase(component_id);
+  }
+  log_info("removed LeRobot component '" + component_id + "'");
+  if (context_ != nullptr) {
+    // The component and its apps leave the tree now, not at the next refresh.
+    context_->notify_entities_changed(ros2_medkit_gateway::EntityChangeScope::for_component(component_id));
+  }
+  return outcome;
+}
+
+std::vector<ros2_medkit_gateway::GatewayPlugin::PluginRoute> LeRobotPlugin::get_routes() {
+  using ros2_medkit_gateway::PluginRequest;
+  using ros2_medkit_gateway::PluginResponse;
+  return {
+      {"DELETE", R"(components/([^/]+)/x-medkit-lerobot)",
+       [this](const PluginRequest & req, PluginResponse & res) {
+         const auto id = req.path_param(1);
+         switch (remove_setup(id)) {
+           case SetupRegistry::RemoveOutcome::kRemoved:
+             res.send_json({{"id", id}, {"removed", true}});
+             return;
+           case SetupRegistry::RemoveOutcome::kOnline:
+             res.send_error(409, "x-medkit-lerobot-setup-in-use",
+                            "LeRobot component '" + id + "' is described by a node that still runs: stop it first",
+                            {{"id", id}});
+             return;
+           case SetupRegistry::RemoveOutcome::kNotFound:
+             res.send_error(404, ros2_medkit_gateway::ERR_RESOURCE_NOT_FOUND,
+                            "'" + id + "' is not a LeRobot component this gateway knows", {{"id", id}});
+             return;
+         }
+       }},
+  };
 }
 
 }  // namespace ros2_medkit_lerobot

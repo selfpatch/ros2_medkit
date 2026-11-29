@@ -35,3 +35,15 @@ bounded before it is parsed (``max_bytes``), and the store by ``max_setups``,
 ``max_apps`` and ``max_topics``; a description over a bound is ignored whole and the
 previous one of that component stays. Rejections are logged once per component and
 reason.
+
+Removing a setup
+----------------
+
+Nothing removes a setup on its own: a monitor that ends leaves its entities, so its
+faults stay reachable. ``DELETE /components/{id}/x-medkit-lerobot`` (``get_routes()``,
+on the HTTP thread) calls ``SetupRegistry::remove()``, which checks the describing node
+against the graph and erases under the same lock, so a description that arrives at the
+same time is either kept or replaces the removed one. A setup whose node runs is refused
+(409): its monitor described it once, on a transient local topic, and would not describe
+it again. A removed setup is taken out of ``state_file`` and the plugin calls
+``notify_entities_changed()`` so the tree drops it at once.

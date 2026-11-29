@@ -239,3 +239,51 @@ TEST(SetupRegistry, DescriptionsRebuildTheSameSetups) {
   EXPECT_EQ(again.size(), 2u);
   EXPECT_EQ(again.entities(always).apps.size(), 4u);
 }
+
+using RemoveOutcome = ros2_medkit_lerobot::SetupRegistry::RemoveOutcome;
+
+bool never(const std::string &) {
+  return false;
+}
+
+TEST(SetupRegistry, RemoveForgetsASetupWhoseNodeIsGone) {
+  SetupRegistry registry;
+  registry.update(text(setup("a")));
+  registry.update(text(setup("b")));
+  EXPECT_EQ(registry.remove("a", never), RemoveOutcome::kRemoved);
+  EXPECT_EQ(registry.size(), 1u);
+  const auto entities = registry.entities(never);
+  ASSERT_EQ(entities.components.size(), 1u);
+  EXPECT_EQ(entities.components[0].id, "b");
+  EXPECT_EQ(entities.apps.size(), 2u);
+  // Its description is gone too, so it is not saved and read back.
+  ASSERT_EQ(registry.descriptions().size(), 1u);
+  EXPECT_NE(registry.descriptions()[0].find("\"b\""), std::string::npos);
+}
+
+TEST(SetupRegistry, RemoveRefusesASetupWhoseNodeRuns) {
+  SetupRegistry registry;
+  registry.update(text(setup("a", "/_lerobot_medkit_a")));
+  const auto only_a = [](const std::string & node) {
+    return node == "/_lerobot_medkit_a";
+  };
+  EXPECT_EQ(registry.remove("a", only_a), RemoveOutcome::kOnline);
+  EXPECT_EQ(registry.size(), 1u);
+  EXPECT_EQ(registry.remove("nope", never), RemoveOutcome::kNotFound);
+  // An app id is not a setup: only the component id removes one.
+  EXPECT_EQ(registry.remove("a-policy", never), RemoveOutcome::kNotFound);
+  EXPECT_EQ(registry.size(), 1u);
+}
+
+TEST(SetupRegistry, RemovedSetupFreesItsPlaceAndItsIds) {
+  Limits limits;
+  limits.max_setups = 1;
+  SetupRegistry registry(limits);
+  registry.update(text(setup("old")));
+  EXPECT_EQ(registry.update(text(setup("new"))).outcome, Outcome::kRejected);  // max_setups
+  EXPECT_EQ(registry.remove("old", never), RemoveOutcome::kRemoved);
+  EXPECT_EQ(registry.update(text(setup("new"))).outcome, Outcome::kAdded);
+  // The ids of a removed setup can be used again, by another component.
+  EXPECT_EQ(registry.remove("new", never), RemoveOutcome::kRemoved);
+  EXPECT_EQ(registry.update(text(setup("old-policy"))).outcome, Outcome::kAdded);
+}
