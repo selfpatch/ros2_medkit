@@ -22,16 +22,28 @@ the robot, with both. Remote inference has no local policy: the monitor is
 then not attached, with a warning.
 
 When the run ends on a failure once the monitor is attached (an exit code
-other than 0, or an exception), the monitor raises `<PREFIX>_ROLLOUT_FAILED` on
+other than 0, or an exception), the monitor raises `ROLLOUT_FAILED` on
 the component and waits up to `FLUSH_SEC` for the fault manager to take it
 before the process exits. The description says why, from the most precise
 source LeRobot keeps: the inference engine's traceback (`lerobot-rollout` then
 ends with `SystemExit(1)`), the robot's first I/O failure
 (`robot_wrapper.hardware_failure`), the exception, or the exit code. The next
-run of the same component passes it when it attaches. Ctrl-C is not a failure.
+run of the same component passes it when it attaches.
+
+A stop is not a failure. LeRobot stops on the first shutdown signal (SIGINT,
+SIGTERM, SIGHUP, SIGQUIT) and exits with status 1 on a second one, such as a
+second Ctrl-C, or the SIGTERM a process manager sends when the stop takes too
+long. So once a shutdown signal has arrived, how the run then ends is not
+reported, unless LeRobot's inference engine recorded a terminal fault (with
+its traceback, as above): a robot error or an exit code after a stop is part
+of the stop. The signal handler only notes the signal: it runs on the
+control thread, maybe while that thread holds the robot wrapper's lock, so it
+reads nothing of LeRobot's.
 """
 
+import contextlib
 import logging
+import signal
 import sys
 
 logger = logging.getLogger('lerobot_medkit')
@@ -62,6 +74,7 @@ def install(config_path, rollout_module=None):
     config = load(config_path)
     original = rollout_module.build_rollout_context
     holder = {}
+    _watch_shutdown_signals(rollout_module, holder)
 
     def build_rollout_context(*args, **kwargs):
         ctx = original(*args, **kwargs)
@@ -99,8 +112,6 @@ def main(argv=None):
         if exit_.code not in (None, 0) and _report_failure(holder, f'exited with {exit_.code}'):
             flush_sec = FLUSH_SEC
         raise
-    except KeyboardInterrupt:
-        raise
     except Exception as error:  # noqa: B902 - reported, then raised again unchanged
         if _report_failure(holder, f'{type(error).__name__}: {error}'):
             flush_sec = FLUSH_SEC
@@ -108,17 +119,88 @@ def main(argv=None):
     finally:
         monitor = holder.get('monitor')
         if monitor is not None:
-            monitor.close(flush_timeout_sec=flush_sec)
+            # A second signal now would exit from inside close(): it waits until then.
+            with _signals_deferred():
+                monitor.close(flush_timeout_sec=flush_sec)
+
+
+SHUTDOWN_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT')  # ProcessSignalHandler's
+
+
+def _known_failure(holder):
+    """Return (engine, hardware failure) of the run, as LeRobot records them."""
+    ctx = holder.get('context')
+    engine = getattr(getattr(ctx, 'policy', None), 'inference', None)
+    robot = getattr(getattr(ctx, 'hardware', None), 'robot_wrapper', None)
+    return engine, getattr(robot, 'hardware_failure', None)
+
+
+def _watch_shutdown_signals(rollout_module, holder):
+    """Note the first shutdown signal LeRobot's handler gets."""
+    handler_class = getattr(rollout_module, 'ProcessSignalHandler', None)
+    if handler_class is None:
+        return
+
+    def first_signal(signum):
+        # Nothing else here: the control thread may hold a LeRobot lock right now.
+        holder.setdefault('stopped_by', signum)
+
+    class WatchedSignalHandler(handler_class):
+        def _register_handlers(self):
+            super()._register_handlers()
+            for name in SHUTDOWN_SIGNALS:
+                number = getattr(signal, name, None)
+                if number is None:
+                    continue
+                handler = signal.getsignal(number)
+                if not callable(handler):
+                    continue
+
+                def chained(signum, frame, handler=handler):
+                    first_signal(signum)
+                    handler(signum, frame)
+
+                try:
+                    signal.signal(number, chained)
+                except (ValueError, OSError):  # not the main thread: LeRobot skips it too
+                    continue
+
+    rollout_module.ProcessSignalHandler = WatchedSignalHandler
+
+
+@contextlib.contextmanager
+def _signals_deferred():
+    """Hold the shutdown signals that arrive inside the block; deliver the first after it."""
+    held, previous = [], {}
+    for name in SHUTDOWN_SIGNALS:
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        try:
+            previous[number] = signal.signal(number, lambda signum, frame: held.append(signum))
+        except (ValueError, OSError):
+            continue
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        if held:
+            signal.raise_signal(held[0])
 
 
 def _report_failure(holder, how):
     """Report how the run ended. True if it was reported (the monitor was attached)."""
-    monitor, ctx = holder.get('monitor'), holder.get('context')
+    monitor = holder.get('monitor')
     if monitor is None:
         return False
-    engine = getattr(getattr(ctx, 'policy', None), 'inference', None)
-    robot = getattr(getattr(ctx, 'hardware', None), 'robot_wrapper', None)
-    hardware = getattr(robot, 'hardware_failure', None)
+    engine, hardware = _known_failure(holder)
+    if 'stopped_by' in holder and not getattr(engine, 'failed', False):
+        logger.info(
+            'lerobot_medkit: the run was stopped (signal %d), not reported as a failure',
+            holder['stopped_by'],
+        )
+        return False
     if getattr(engine, 'failed', False):
         trace = str(getattr(engine, 'failure_traceback', '') or 'no traceback')
         lines = [line for line in trace.strip().splitlines() if line.strip()]

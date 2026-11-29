@@ -14,6 +14,10 @@
 
 """lerobot-medkit-rollout: argument split and attaching to a built rollout context."""
 
+import os
+import signal
+import sys
+import threading
 import types
 
 from lerobot_medkit import MemoryTransport, rollout
@@ -119,7 +123,7 @@ def test_a_failed_engine_raises_rollout_failed_on_the_component(monkeypatch, con
     transport = run_main(monkeypatch, config_file, engine_failed=True, exit_code=1)
     raised = [e for e in transport.events if e[0] == 'raise']
     assert raised == [(
-        'raise', 'SO101_LEROBOT_ROLLOUT_FAILED', 'error',
+        'raise', 'ROLLOUT_FAILED', 'error',
         'lerobot-rollout ended on a terminal fault of its inference engine: '
         'Traceback | boom | RuntimeError: dead',
         'so101-lerobot',
@@ -158,7 +162,156 @@ def test_another_exit_code_is_reported(monkeypatch, config_file):
     assert raised(transport) == ['lerobot-rollout ended on exited with 1']
 
 
-def test_ctrl_c_is_not_a_failure(monkeypatch, config_file):
+class LeRobotSignalHandler:
+    """What lerobot.utils.process.ProcessSignalHandler does (lerobot 0.7).
+
+    The first shutdown signal sets the event; a second one exits with status 1.
+    """
+
+    _SUPPORTED_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT')
+
+    def __init__(self, use_threads, display_pid=False):
+        self.shutdown_event = threading.Event()
+        self._counter = 0
+        self._register_handlers()
+
+    @property
+    def counter(self):
+        return self._counter
+
+    def _register_handlers(self):
+        def _signal_handler(signum, frame):
+            self.shutdown_event.set()
+            self._counter += 1
+            if self._counter > 1:
+                sys.exit(1)
+
+        for name in self._SUPPORTED_SIGNALS:
+            signal.signal(getattr(signal, name), _signal_handler)
+
+
+@pytest.fixture
+def signals():
+    """Put the process's shutdown signal handlers back after the test."""
+    names = LeRobotSignalHandler._SUPPORTED_SIGNALS
+    saved = {n: signal.getsignal(getattr(signal, n)) for n in names}
+    yield
+    for name, handler in saved.items():
+        signal.signal(getattr(signal, name), handler)
+
+
+class LockedRobotWrapper:
+    """Like lerobot's robot wrapper: hardware_failure takes the lock get_observation holds."""
+
+    def __init__(self):
+        self.inner = robot()
+        self.in_get_observation = False
+        self._failure = None
+
+    @property
+    def hardware_failure(self):
+        # Inside a signal handler during get_observation, the real one deadlocks.
+        assert not self.in_get_observation, 'read while the control thread holds the lock'
+        return self._failure
+
+
+def run_stopped(monkeypatch, config_file, sent, failed_before=False, failed_after=None,
+                transport=None):
+    """rollout.main() with LeRobot's signal handling: `sent` signals arrive while it stops.
+
+    Like lerobot_rollout.rollout(): the handler is made before the context is built,
+    the first signal starts the stop, and a second one ends the process with 1.
+    """
+    transport = transport or MemoryTransport()
+    monkeypatch.setattr('lerobot_medkit.monitor.make_transport', lambda c, cid: transport)
+    module = fake_rollout_module(FakePolicy(), robot())
+    module.ProcessSignalHandler = LeRobotSignalHandler
+    engine = types.SimpleNamespace(failed=False, failure_traceback='Traceback\nRuntimeError: dead')
+
+    def fake_main():
+        handler = module.ProcessSignalHandler(use_threads=True)
+        ctx = module.build_rollout_context('cfg', handler.shutdown_event)
+        ctx.policy.inference = engine
+        wrapper = ctx.hardware.robot_wrapper = LockedRobotWrapper()
+        engine.failed = failed_before
+        for signum in sent:
+            wrapper.in_get_observation = True  # the signal lands mid-observation
+            try:
+                os.kill(os.getpid(), signum)
+            finally:
+                wrapper.in_get_observation = False
+            # A failure LeRobot records while it stops (a teardown error, say).
+            wrapper._failure = failed_after
+        if engine.failed:
+            raise SystemExit(1)
+
+    module.main = fake_main
+    install_fake_lerobot(monkeypatch, module)
+    try:
+        rollout.main([f'--medkit.config={config_file}'])
+        code = 0
+    except SystemExit as exit_:
+        code = exit_.code
+    return transport, code
+
+
+def install_fake_lerobot(monkeypatch, module):
+    lerobot = types.ModuleType('lerobot')
+    scripts = types.ModuleType('lerobot.scripts')
+    scripts.lerobot_rollout = module
+    lerobot.scripts = scripts
+    monkeypatch.setitem(sys.modules, 'lerobot', lerobot)
+    monkeypatch.setitem(sys.modules, 'lerobot.scripts', scripts)
+    monkeypatch.setitem(sys.modules, 'lerobot.scripts.lerobot_rollout', module)
+
+
+@pytest.mark.parametrize('sent', [
+    [signal.SIGINT, signal.SIGINT],    # a second Ctrl-C while it stops
+    [signal.SIGINT, signal.SIGTERM],   # a process manager's SIGTERM after a slow stop
+    [signal.SIGTERM, signal.SIGTERM],
+    [signal.SIGHUP, signal.SIGQUIT],
+])
+def test_an_exit_after_a_shutdown_signal_is_a_stop(monkeypatch, config_file, signals, sent):
+    transport, code = run_stopped(monkeypatch, config_file, sent)
+    assert code == 1  # LeRobot's forced exit
+    assert raised(transport) == []
+    assert transport.closed
+
+
+def test_one_signal_and_a_clean_stop_raises_nothing(monkeypatch, config_file, signals):
+    transport, code = run_stopped(monkeypatch, config_file, [signal.SIGINT])
+    assert code == 0 and raised(transport) == []
+
+
+def test_a_failure_before_the_signal_is_still_reported(monkeypatch, config_file, signals):
+    transport, code = run_stopped(monkeypatch, config_file, [signal.SIGINT], failed_before=True)
+    assert code == 1
+    assert raised(transport) == [
+        'lerobot-rollout ended on a terminal fault of its inference engine: '
+        'Traceback | RuntimeError: dead'
+    ]
+
+
+def test_a_failure_while_it_stops_is_not_reported(monkeypatch, config_file, signals):
+    transport, code = run_stopped(monkeypatch, config_file, [signal.SIGINT, signal.SIGINT],
+                                  failed_after='disconnect: OSError')
+    assert code == 1 and raised(transport) == []
+
+
+def test_a_signal_while_the_monitor_closes_waits_for_it(monkeypatch, config_file, signals):
+    class SignalledOnClose(MemoryTransport):
+        def close(self):
+            os.kill(os.getpid(), signal.SIGINT)  # a second signal, mid close
+            self.closed = True
+
+    transport, code = run_stopped(monkeypatch, config_file, [signal.SIGINT],
+                                  transport=SignalledOnClose())
+    assert transport.closed  # close() ran to its end
+    assert code == 1  # and the signal was delivered after it: LeRobot's forced exit
+
+
+def test_ctrl_c_before_lerobot_handles_signals_is_not_reported(monkeypatch, config_file):
+    # Python's own SIGINT handler: KeyboardInterrupt, not a failure.
     transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None,
                          raise_=KeyboardInterrupt())
     assert raised(transport) == []
