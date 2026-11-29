@@ -62,17 +62,32 @@ def test_close_closes_the_transport():
         ({}, robot('so101'), 'so101-lerobot'),
         ({'component_id': 'arm-1'}, robot('so101'), 'arm-1'),
         ({}, robot('my arm/left'), 'my_arm_left-lerobot'),  # what an entity id allows
-        ({}, robot(None), 'so101_ros-lerobot'),  # no --robot.id: the robot type
-        ({}, None, 'lerobot'),
+        ({'component_id': 'arm-1'}, robot(None), 'arm-1'),
+        ({'component_id': 'arm-1'}, None, 'arm-1'),
     ],
 )
 def test_component_id(config, robot_, expected):
     assert component_id(from_dict(config), robot_) == expected
 
 
+def test_component_id_from_a_robot_id_alone():
+    # A process that starts lerobot-rollout and reports on the same component.
+    assert component_id(from_dict({}), robot_id='arm/a') == 'arm_a-lerobot'
+    assert component_id(from_dict({}), robot('x'), robot_id='so101') == 'so101-lerobot'
+
+
+@pytest.mark.parametrize('robot_', [robot(None), robot(''), robot('//'), None])
+def test_no_robot_id_and_no_component_id_is_refused(robot_):
+    # Two arms of one type would otherwise merge into one component (`so101_ros-lerobot`).
+    with pytest.raises(ValueError, match=r'--robot\.id.*component_id'):
+        component_id(from_dict({}), robot_)
+    with pytest.raises(ValueError, match=r'--robot\.id.*component_id'):
+        attach(FakePolicy(), {}, robot=robot_, transport=MemoryTransport())
+
+
 def test_policy_without_a_path():
     transport = MemoryTransport()
-    attach(FakePolicy(path=None), {}, transport=transport)
+    attach(FakePolicy(path=None), {'component_id': 'arm-1'}, transport=transport)
     policy = transport.setups[0]['apps'][0]
     assert policy['description'] == 'act policy'
     assert transport.setups[0]['component']['description'] == 'LeRobot running the act policy'

@@ -29,7 +29,9 @@ lerobot-medkit-rollout --medkit.config=medkit.yaml <lerobot-rollout arguments>
 ```
 
 It attaches the monitor right after `lerobot-rollout` has loaded the policy
-and connected the robot. The component is named from `--robot.id`. Remote
+and connected the robot. The component is named from `--robot.id`; a robot
+without an id is refused unless `component_id` is set, since two arms of one
+type would otherwise share one component. Remote
 inference has no local policy and is not monitored (one warning).
 
 From your own code:
@@ -42,8 +44,10 @@ monitor = lerobot_medkit.attach(policy, 'medkit.yaml', robot=robot)
 monitor.close()
 ```
 
-`robot` is optional; without it, set `component_id`. A bad configuration
-(unknown key, wrong type, bad id) raises `ValueError` at `attach()`. To send
+`robot` is optional; without it, or when the robot has no `id`, set
+`component_id`. A bad configuration (unknown key, wrong type, bad id, a
+section that is not a mapping) raises `ValueError` at `attach()`, and so does a
+missing component id. An empty section is the defaults. To send
 through an rclpy node of your own, pass
 `transport=lerobot_medkit.rclpy_transport.RclpyTransport(node=my_node)`.
 

@@ -31,15 +31,30 @@ VERSION = 1
 
 
 def _entity_id(text):
-    return re.sub(r'[^A-Za-z0-9_-]+', '_', str(text)).strip('_')[:240] or 'lerobot'
+    return re.sub(r'[^A-Za-z0-9_-]+', '_', str(text)).strip('_')[:240]
 
 
-def component_id(config, robot=None):
-    """`config.component_id`, else `<robot id>-lerobot`, else `lerobot`."""
+def component_id(config, robot=None, robot_id=None):
+    """Return the LeRobot component's id: `config.component_id`, else `<robot id>-lerobot`.
+
+    The robot id is `robot.id` (`--robot.id` of lerobot-rollout), or `robot_id`
+    for a process that has no robot object, such as one that starts
+    lerobot-rollout and reports on the same component. Characters an entity id
+    does not allow become `_`. Without a usable robot id and without
+    `component_id`, ValueError: two robots of one type would share one component.
+    """
     if config.component_id:
         return config.component_id
-    name = getattr(robot, 'id', None) or getattr(robot, 'name', None)
-    return f'{_entity_id(name)}-lerobot' if name else 'lerobot'
+    if robot_id is None:
+        robot_id = getattr(robot, 'id', None)
+    name = _entity_id(robot_id) if robot_id is not None else ''
+    if not name:
+        raise ValueError(
+            f'lerobot_medkit: no component id: the robot id is {robot_id!r}. Give the robot '
+            'an id (--robot.id of lerobot-rollout; the component is <robot id>-lerobot) or '
+            'set component_id in the lerobot_medkit config'
+        )
+    return f'{name}-lerobot'
 
 
 def describe(policy, config, robot=None, version=''):
