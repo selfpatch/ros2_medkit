@@ -102,6 +102,8 @@ def generate_launch_description():
                     # since authentication is off.
                     'server_host': '0.0.0.0',
                     'allow_unauthenticated_remote': 'true',
+                    # The image topics to record: the only setting the example adds.
+                    'extra_params_file': os.path.join(config, 'medkit_params.yaml'),
                 }.items(),
                 condition=IfCondition(LaunchConfiguration('medkit')),
             ),

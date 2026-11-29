@@ -41,6 +41,25 @@ def recordings(path, code):
     return [i for i in body['items'] if code in i.get('x-medkit', {}).get('fault_codes', [])]
 
 
+def new_recordings(path, code, before, count=1, timeout=90):
+    """Wait for `count` recordings of `code` not in `before` (ids); return them, oldest first.
+
+    The fault manager lists recordings newest first, so a position says nothing:
+    a recording is new when its id was not there before the injection.
+    """
+    found = wait_for(
+        lambda: len(r := [i for i in recordings(path, code) if i['id'] not in before]) >= count
+        and r,
+        timeout,
+        f'{count} new recording(s) of {code} on {path}',
+    )
+    return sorted(found, key=lambda i: i['creation_date'])
+
+
+def ids(path, code):
+    return {i['id'] for i in recordings(path, code)}
+
+
 def download(path, recording, tmp_path):
     target = tmp_path / f"{recording['id']}.mcap"
     with urllib.request.urlopen(f"{GATEWAY}{path}/bulk-data/rosbags/{recording['id']}") as r:
@@ -82,26 +101,32 @@ def assert_both_sides(example, bag):
         assert counts.get(topic, 0) > 0, (topic, counts)
 
 
+def assert_one_file(example, bag, recording):
+    # The download is the first storage file: the recording must fit in one.
+    assert recording.get('size', 0) < 50 * 1024 * 1024, recording
+    info = example.ros2('bag', 'info', '-s', 'mcap', str(bag))
+    assert 'Files:' in info and info.count('.mcap') == 1, info
+
+
 @pytest.fixture
 def restore(example):
     yield
     example.ros2('param', 'set', SIM, 'camera_fault', 'none')
+    for name in ('inference_delay_ms', 'inference_failure_after'):
+        example.ros2('param', 'set', '/episode_runner', name, '0')
 
 
 def test_frozen_camera_recording_has_both_sides(example, restore, tmp_path):
+    code = 'CAMERA_OVERHEAD_FROZEN'
+    before = ids('/apps/so101_sim', code)
     example.ros2('param', 'set', SIM, 'camera_fault_camera', 'overhead')
     example.ros2('param', 'set', SIM, 'camera_fault_start_step', '5')
     example.ros2('param', 'set', SIM, 'camera_fault', 'frozen')
-    before = len(recordings('/apps/so101_sim', 'SO101_LEROBOT_CAMERA_OVERHEAD_FROZEN'))
     example.run_attempts(1)
-    found = wait_for(
-        lambda: (r := recordings('/apps/so101_sim', 'SO101_LEROBOT_CAMERA_OVERHEAD_FROZEN'))
-        and len(r) > before and r,
-        90,
-        'a recording of SO101_LEROBOT_CAMERA_OVERHEAD_FROZEN on so101_sim',
-    )
-    bag = download('/apps/so101_sim', found[-1], tmp_path)
+    recording = new_recordings('/apps/so101_sim', code, before)[-1]
+    bag = download('/apps/so101_sim', recording, tmp_path)
     assert_both_sides(example, bag)
+    assert_one_file(example, bag, recording)
 
     # /action is in robot units: each one is a joint command the robot plugin sent,
     # once in radians. The random policy's actions are normalized with mean 10 and std
@@ -115,22 +140,40 @@ def test_frozen_camera_recording_has_both_sides(example, restore, tmp_path):
         radians = np.radians(action)
         radians[5] = low + action[5] / 100.0 * (high - low)
         assert any(np.allclose(radians, c, atol=1e-4) for c in commands), action
+    # The images as the policy got them, taken down to the budget.
+    image = messages(bag, f'{LEROBOT}/observation/images/overhead')[0]
+    assert (image.height, image.width, image.encoding) == (60, 80, '32FC3')
 
 
 def test_each_failed_attempt_has_its_own_recording(example, tmp_path):
-    example.run_attempts(1)
-    before = wait_for(
-        lambda: recordings(f'/components/{COMPONENT}', 'EPISODE_FAILED'),
-        90,
-        'a recording of EPISODE_FAILED',
-    )
-    example.run_attempts(2)
-    after = wait_for(
-        lambda: (r := recordings(f'/components/{COMPONENT}', 'EPISODE_FAILED'))
-        and len(r) >= len(before) + 2 and r,
-        120,
-        'two more EPISODE_FAILED recordings',
-    )
-    assert len({r['id'] for r in after}) == len(after)
+    path, code = f'/components/{COMPONENT}', 'EPISODE_FAILED'
+    before = ids(path, code)
+    attempts = example.run_attempts(2)
+    assert [a['outcome'] for a in attempts] == ['failure', 'failure'], attempts
+    found = new_recordings(path, code, before, count=2, timeout=120)
+    assert len({r['creation_date'] for r in found}) == len(found)
     # Reported after the rollout has exited, it still has the attempt, both sides.
-    assert_both_sides(example, download(f'/components/{COMPONENT}', after[-1], tmp_path))
+    bag = download(path, found[-1], tmp_path)
+    assert_both_sides(example, bag)
+    assert_one_file(example, bag, found[-1])
+
+
+def test_slow_inference_recording_has_both_sides(example, restore, tmp_path):
+    path, code = f'/apps/{COMPONENT}-policy', 'INFERENCE_SLOW'
+    before = ids(path, code)
+    example.ros2('param', 'set', '/episode_runner', 'inference_delay_ms', '400')
+    example.run_attempts(1)
+    recording = new_recordings(path, code, before)[-1]
+    assert_both_sides(example, download(path, recording, tmp_path))
+
+
+def test_a_failed_inference_engine_recording_has_both_sides(example, restore, tmp_path):
+    # LeRobot's asynchronous engine: the observation comes from predict_action_chunk on
+    # the engine's thread, and the action from what the engine handed the robot.
+    path, code = f'/components/{COMPONENT}', 'ROLLOUT_FAILED'
+    before = ids(path, code)
+    example.ros2('param', 'set', '/episode_runner', 'inference_failure_after', '5')
+    attempt = example.run_attempts(1)[0]
+    assert attempt['outcome'] == 'aborted', attempt
+    recording = new_recordings(path, code, before)[-1]
+    assert_both_sides(example, download(path, recording, tmp_path))
