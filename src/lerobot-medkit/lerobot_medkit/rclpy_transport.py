@@ -68,7 +68,7 @@ class RclpyTransport(Transport):
     transports, keep working. With `node`, the caller owns its context and
     spins it, and must not call `flush()` from the thread that spins it.
 
-    Threads: `describe`, `report_fault` and `clear_fault` run on the caller's
+    Threads: `describe`, `report_fault` and `pass_fault` run on the caller's
     thread (LeRobot's control loop); `_flush` on the thread that spins the
     node. They share the queue under `_lock`. Nothing is logged while `_lock`
     is held.
@@ -174,7 +174,7 @@ class RclpyTransport(Transport):
         request = self._ReportFault.Request.EVENT_FAILED
         self._queue(code, request, self._severity[severity], description, source)
 
-    def clear_fault(self, code, source):
+    def pass_fault(self, code, source):
         request = self._ReportFault.Request.EVENT_PASSED
         self._queue(code, request, self._severity['info'], '', source)
 

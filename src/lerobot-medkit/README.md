@@ -104,8 +104,12 @@ lists a fault on a ROS 2 app only for its full node name, so with the node name
 alone (`so101_sim`) the fault is on no entity and only in `/faults`. For an
 entity of the gateway that is not a ROS 2 node (a plugin's), it is the entity id. Frames the robot marks as a repeat of its last
 observation (`robot.observation_repeated`: a stalled driver) are not counted.
-Each check also reports its first state when it is fine (the first full window, the first frame), so a process that restarts
-passes a fault the previous one left raised.
+Each check also reports its first state when it is fine, so a process that
+restarts passes a fault the previous one left raised: slow inference after its
+first full window, a camera once two frames in a row differ. A first frame
+alone is not reported: a run that starts on a camera that is still frozen
+leaves the fault raised (by an earlier run, or by another detector of the
+same camera) as it is.
 
 Both checks are on in the shipped config, at values that only a clearly
 broken input reaches: a mean inference above 1000 ms, 30 identical frames.
@@ -132,7 +136,7 @@ A failed attempt, say, belongs on the LeRobot component, next to what the
 monitor reports. In the process that runs the policy:
 
 ```python
-monitor.clear_fault('EPISODE_FAILED')                          # an attempt starts
+monitor.pass_fault('EPISODE_FAILED')                          # an attempt starts
 monitor.report_fault('EPISODE_FAILED', 'error', 'attempt 3: cube not lifted')
 ```
 
@@ -148,14 +152,15 @@ config = lerobot_medkit.load('medkit.yaml')                      # --medkit.conf
 component = lerobot_medkit.component_id(config, robot_id='so101')  # --robot.id: so101-lerobot
 code = lerobot_medkit.fault_code(config, 'EPISODE_FAILED')       # code_prefix applied
 faults = RclpyTransport(node=my_node)                            # queued, retried, in order
-faults.clear_fault(code, component)                              # an attempt starts
+faults.pass_fault(code, component)                              # an attempt starts
 faults.report_fault(code, 'error', 'attempt 3: cube not lifted', component)
 ```
 
 `component_id()` replaces what an entity id does not allow (`arm/a` gives
 `arm_a-lerobot`) and refuses an empty robot id, like `attach()`.
-`clear_fault` sends PASSED: the fault heals, and the next FAILED confirms it
-again with a recording of its own.
+`pass_fault` sends PASSED: the fault heals, and the next FAILED confirms it
+again with a recording of its own. It is not a clear: in ros2_medkit a clear
+(`/fault_manager/clear_fault`) is the operator's acknowledgement.
 
 ## Configuration
 
@@ -183,7 +188,7 @@ section of its own, and the rest of the file stays the same.
 ## Transport
 
 `Transport` (`transport.py`) has `describe(setup)`, `report_fault(code,
-severity, description, source)`, `clear_fault(code, source)`, `flush()` and
+severity, description, source)`, `pass_fault(code, source)`, `flush()` and
 `close()`. The monitor calls them from LeRobot's control loop, so a backend
 must not block.
 

@@ -116,7 +116,7 @@ def test_each_report_carries_its_entity(service, make):
     try:
         t.report_fault('LEROBOT_INFERENCE_SLOW', 'warn', 'slow', 'so101-lerobot-policy')
         t.report_fault('LEROBOT_CAMERA_WRIST_FROZEN', 'error', 'frozen', '/so101/so101_sim')
-        t.clear_fault('LEROBOT_INFERENCE_SLOW', 'so101-lerobot-policy')
+        t.pass_fault('LEROBOT_INFERENCE_SLOW', 'so101-lerobot-policy')
         assert t.flush(timeout_sec=10.0)
         assert manager.requests == [
             ('LEROBOT_INFERENCE_SLOW', FAILED, 1, 'so101-lerobot-policy'),

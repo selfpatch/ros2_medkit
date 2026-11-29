@@ -67,12 +67,22 @@ def test_slow_inference_rejects_bad_values(kwargs):
 def test_frozen_frames_raises_on_nth_identical_and_passes_on_change():
     check = FrozenFrames(3, np.array_equal)
     a, b = np.zeros((2, 2)), np.ones((2, 2))
-    assert check.update(a) is False  # run 1: the first state is always reported
+    assert check.update(a) is None  # one frame: not known
     assert check.update(a) is None  # run 2
     assert check.update(a) is True  # run 3
     assert check.update(a) is None  # still frozen
     assert check.update(b) is False
     assert check.update(b) is None
+
+
+def test_frozen_frames_passes_only_once_frames_have_changed():
+    # A run that starts on a camera that is already frozen must not pass the fault
+    # another detector of that camera raised: the first frames say nothing.
+    check = FrozenFrames(3, np.array_equal)
+    a, b = np.zeros((2, 2)), np.ones((2, 2))
+    assert check.update(a) is None
+    assert check.update(b) is False  # two frames that differ: fine, reported once
+    assert check.update(a) is None
 
 
 def test_frozen_frames_off_and_bad_values():

@@ -79,7 +79,9 @@ class FrozenFrames:
     """`identical_frames` identical frames in a row from one camera.
 
     Raised on the `identical_frames`-th identical frame, passed on the first
-    frame that differs (and on the very first frame). `identical_frames` 0
+    frame that differs from the one before it. The first frame alone says
+    nothing: a process that starts while the camera is frozen must not pass the
+    fault another detector of the same camera raised. `identical_frames` 0
     turns the check off. Frames are compared with `equal(previous, current)`,
     so the caller decides how (numpy or torch, on which device).
     """
@@ -92,6 +94,7 @@ class FrozenFrames:
         self._previous = None
         self._run = 0  # frames in a row equal to the latest one
         self.frozen = None  # None: not known yet
+        self._changed = False  # seen two frames in a row that differ
 
     @property
     def enabled(self):
@@ -100,10 +103,15 @@ class FrozenFrames:
     def update(self, frame):
         if not self.enabled:
             return None
-        same = self._previous is not None and self._equal(self._previous, frame)
+        first = self._previous is None
+        same = not first and self._equal(self._previous, frame)
         self._previous = frame
         self._run = self._run + 1 if same else 1
         frozen = self._run >= self.identical_frames
+        if not first and not same:
+            self._changed = True
+        if not frozen and not self._changed:
+            return None  # no two frames that differ yet: not known
         if frozen == self.frozen:
             return None
         self.frozen = frozen

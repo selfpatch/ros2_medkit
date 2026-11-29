@@ -33,7 +33,7 @@ class Transport(abc.ABC):
         """Raise `code` on the entity `source` (severity: info, warn, error or critical)."""
 
     @abc.abstractmethod
-    def clear_fault(self, code, source):
+    def pass_fault(self, code, source):
         """Pass `code` on the entity `source`: the condition is gone."""
 
     def flush(self, timeout_sec):
@@ -53,7 +53,7 @@ class NullTransport(Transport):
     def report_fault(self, code, severity, description, source):
         pass
 
-    def clear_fault(self, code, source):
+    def pass_fault(self, code, source):
         pass
 
 
@@ -62,7 +62,7 @@ class MemoryTransport(Transport):
 
     def __init__(self):
         self.setups = []
-        # ('raise', code, severity, description, source) / ('clear', code, source)
+        # ('raise', code, severity, description, source) / ('pass', code, source)
         self.events = []
         self.closed = False
 
@@ -72,8 +72,8 @@ class MemoryTransport(Transport):
     def report_fault(self, code, severity, description, source):
         self.events.append(('raise', code, severity, description, source))
 
-    def clear_fault(self, code, source):
-        self.events.append(('clear', code, source))
+    def pass_fault(self, code, source):
+        self.events.append(('pass', code, source))
 
     def close(self):
         self.closed = True
