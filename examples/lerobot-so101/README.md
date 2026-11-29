@@ -7,9 +7,12 @@ images on topics, and `lerobot-rollout` drives it through a LeRobot robot
 plugin for those topics (`lerobot_robot_so101_ros`, `--robot.type=so101_ros`).
 
 On top of that, `lerobot-medkit` (`src/lerobot-medkit`) is attached to the policy: the
-runner starts `lerobot-medkit-rollout`, which is `lerobot-rollout` with the monitor. The
-stock ros2_medkit gateway, with its `lerobot` plugin, then shows the LeRobot side in the
-entity tree next to the ROS 2 side.
+runner starts `lerobot-medkit-rollout`, which is `lerobot-rollout` with the monitor.
+ros2_medkit runs as a user with a LeRobot of their own runs it,
+`ros2 launch ros2_medkit_lerobot lerobot.launch.py`: the stock gateway with its `lerobot`
+plugin, which shows the LeRobot side in the entity tree next to the ROS 2 side, the fault
+manager and the bridges (`src/ros2_medkit_plugins/ros2_medkit_lerobot`). The example only
+sets the server address.
 
 ```
  so101_sim (ROS 2 node, MuJoCo)                lerobot-medkit-rollout (one run per attempt)
@@ -78,7 +81,10 @@ curl -s localhost:8080/api/v1/apps | jq '.items[].id'
 
 lerobot-medkit's node and the robot plugin's node start with `_`, so runtime discovery
 does not list them as apps of their own. The LeRobot entities stay when an attempt ends
-and its process exits, with their apps offline.
+and its process exits, with their apps offline, and after a gateway restart (the
+plugin's state file). A setup no longer used (a robot id changed) is removed with
+`curl -X DELETE localhost:8080/api/v1/components/<id>/x-medkit-lerobot`; while its
+lerobot-medkit runs, that is refused (409).
 
 ## The robot plugin
 
