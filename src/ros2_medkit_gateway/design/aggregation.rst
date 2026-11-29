@@ -419,7 +419,8 @@ classification pass over the full Component set:
   count as held by another type. Every entity is therefore served under the
   ID the configured order gives it, also while an earlier peer is merged last
   from its retained declaration. While that peer is unreachable, its retained
-  Apps and Components answer ``504`` (``is_entity_available``); a request for
+  Apps and Components answer ``504`` (``validate_entity_for_route`` reads
+  ``EntityInfo::available`` of the entity found for the route); a request for
   a retained Area or Function routed to it is forwarded and answers what the
   forward gets. Runtime-discovered entities are not retained, so a peer that
   is silent or could not be read in full reserves none of them.
