@@ -20,6 +20,7 @@ Usage: `monitor = lerobot_medkit.attach(policy, 'medkit.yaml', robot=robot)`.
 __version__ = '0.1.0'
 
 from lerobot_medkit.config import from_dict, load, MedkitConfig  # noqa: E402
+from lerobot_medkit.entities import component_id  # noqa: E402
 from lerobot_medkit.monitor import attach, make_transport, PolicyMonitor  # noqa: E402
 from lerobot_medkit.transport import MemoryTransport, NullTransport, Transport  # noqa: E402
 
@@ -30,6 +31,7 @@ __all__ = [
     'PolicyMonitor',
     'Transport',
     'attach',
+    'component_id',
     'from_dict',
     'load',
     'make_transport',
