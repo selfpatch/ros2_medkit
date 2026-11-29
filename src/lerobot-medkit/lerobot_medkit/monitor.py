@@ -32,11 +32,24 @@ chunk and RTC engines) do so from their own thread: their frames and
 inference time are checked there, and the monitor's state is behind a lock.
 
 With `topics.enabled`, what the policy got and did goes on topics of the
-policy app (entities.topic_names), for the fault manager's recordings: each
-observation as `select_action` got it, after LeRobot's preprocessing (images
-every `topics.image_every` steps), the action it returned, through
-`postprocess` (the policy's postprocessor: robot units, before the robot
-plugin turns it into a command), and the time of each model inference.
+policy app (entities.topic_names), for the fault manager's recordings:
+
+- each observation as the policy got it, after LeRobot's preprocessing, from
+  `select_action`, or from `predict_action_chunk` when an engine calls it
+  without `select_action` (lerobot's asynchronous engine, on its own thread).
+  The state goes every time; each camera image at most once per
+  `topics.image_period_sec`, taken down (every n-th row and column, on the
+  tensor, before it is copied) so that all cameras together stay under
+  `topics.image_bytes_per_sec`, and only while something subscribes;
+- the action, in robot units: what LeRobot's inference engine handed the
+  robot (`actions_from_engine`, set by lerobot-medkit-rollout, for the sync
+  and the asynchronous engine alike), else what `select_action` returned,
+  through `postprocess` (the policy's postprocessor);
+- the time of each model inference.
+
+The inferences an engine runs to warm up (`warming_up`, set by
+lerobot-medkit-rollout for the asynchronous engine) are neither timed nor
+published: their actions are thrown away.
 
 Each fault is reported on the entity it is about:
 
@@ -129,6 +142,30 @@ def device_synchronizer(policy):
     return None
 
 
+def _downsampled(value, max_bytes):
+    """Return the first image of a batch (C, H, W) as float32, every n-th row and column.
+
+    n is the smallest stride that keeps it within `max_bytes`; it is applied to
+    the tensor before anything is copied off it. None if one pixel is too much.
+    """
+    import numpy as np
+
+    if value.ndim == 4:
+        value = value[0]
+    if value.ndim != 3:
+        return None
+    channels, height, width = (int(n) for n in value.shape)
+    stride = 1
+    while channels * -(-height // stride) * -(-width // stride) * 4 > max_bytes:
+        if stride >= max(height, width):
+            return None
+        stride += 1
+    small = value[:, ::stride, ::stride]
+    if hasattr(small, 'detach'):
+        small = small.detach().float().cpu().numpy()
+    return np.ascontiguousarray(small, dtype=np.float32)
+
+
 def _first(value):
     """Return the first item of a batch, as a float32 numpy array."""
     import numpy as np
@@ -164,7 +201,23 @@ class PolicyMonitor:
         self._synchronize = device_synchronizer(policy) if synchronize == 'auto' else synchronize
         self.setup = entities.describe(policy, config, robot, version=__version__)
         features = getattr(getattr(policy, 'config', None), 'input_features', None) or {}
-        self._topics = entities.topic_names(config, self.component_id, features)
+        self._topics, clashes = entities.topic_names(config, self.component_id, features)
+        if clashes:
+            logger.error(
+                'lerobot_medkit: %s give the same topic name as another key: not published',
+                clashes,
+            )
+        cameras = [key for key in self._topics if str(key).startswith(IMAGE_PREFIX)]
+        topics = config.topics
+        # Each image's share of the budget: all cameras together stay under it.
+        self._image_bytes = int(
+            topics.image_bytes_per_sec * topics.image_period_sec / max(1, len(cameras))
+        )
+        self._image_sent = {}  # image key -> clock time of its last image
+        # Set by lerobot-medkit-rollout: the engine publishes the actions it sends.
+        self.actions_from_engine = False
+        # Set by lerobot-medkit-rollout: True while the engine runs its warmup inferences.
+        self.warming_up = lambda: False
         self._slow = SlowInference(
             config.slow_inference.max_ms,
             config.slow_inference.window,
@@ -320,7 +373,9 @@ class PolicyMonitor:
                     self._guard('slow_inference', self._check_slow, elapsed_ms)
                 self._note_chunk_in_step(self._local.chunk_in_step)
                 if self._config.topics.enabled:
-                    self._guard('topics', self._publish_step, batch, result)
+                    self._guard('topics', self._publish_observation, batch)
+                    if not self.actions_from_engine:
+                        self._guard('topics', self._publish_returned_action, result)
                 self.step += 1
             self._flush_logs()
             return result
@@ -338,12 +393,16 @@ class PolicyMonitor:
             in_step = getattr(self._local, 'in_step', False)
             if in_step:
                 self._local.chunk_in_step = True
+            elif self._warming_up():
+                return result  # a warmup inference: its actions are thrown away
             with self._lock:
                 if not in_step:  # chunk or RTC engine: no select_action sees the frames
                     self._guard('frozen_camera', self._check_frames, batch)
                 if self._config.slow_inference.measure == 'chunk':
                     self._guard('slow_inference', self._check_slow, elapsed_ms)
                 if self._config.topics.enabled:
+                    if not in_step:
+                        self._guard('topics', self._publish_observation, batch)
                     self._guard(
                         'topics',
                         self._transport.publish_number,
@@ -414,26 +473,58 @@ class PolicyMonitor:
         self.step = 0
         self._slow.reset_window()
 
-    def _publish_step(self, batch, action):
-        if isinstance(batch, dict):
-            images = self.step % self._config.topics.image_every == 0
-            for key, value in batch.items():
-                topic = self._topics.get(key)
-                if topic is None or not hasattr(value, 'shape'):
-                    continue
-                image = key.startswith(IMAGE_PREFIX)
-                if image and not (images and self._transport.listened(topic)):
-                    continue  # no copy of a large image nobody receives
-                array = _first(value)
-                if key.startswith(IMAGE_PREFIX):
-                    if images and array.ndim == 3:
-                        self._transport.publish_image(topic, array)
-                elif array.ndim == 1:
-                    self._transport.publish_array(topic, array)
+    def _warming_up(self):
+        try:
+            return bool(self.warming_up())
+        except Exception:  # noqa: B902 - an engine without the flag is not warming up
+            return False
+
+    def publish_action(self, action):
+        """Publish `action` (robot units) on the action topic: what the engine sent the robot."""
+        if not self._config.topics.enabled:
+            return
+        with self._lock:
+            self._guard('topics', self._publish_action, action)
+        self._flush_logs()
+
+    def _publish_action(self, action):
+        if isinstance(action, dict):
+            # A LeRobot transition: keyed by TransitionKey.ACTION, whose value is 'action'.
+            action = next(
+                (v for k, v in action.items() if getattr(k, 'value', k) == 'action'), None
+            )
+            if action is None:
+                return
+        self._transport.publish_array(self._topics['action'], _first(action).reshape(-1))
+
+    def _publish_returned_action(self, action):
         if self._postprocess is not None:
             action = self._postprocess(action)
-        values = _first(action.get('action') if isinstance(action, dict) else action)
-        self._transport.publish_array(self._topics['action'], values.reshape(-1))
+        self._publish_action(action)
+
+    def _publish_observation(self, batch):
+        if not isinstance(batch, dict):
+            return
+        now = self._clock()
+        topics = self._config.topics
+        for key, value in batch.items():
+            topic = self._topics.get(key)
+            if topic is None or not hasattr(value, 'shape'):
+                continue
+            if not key.startswith(IMAGE_PREFIX):
+                array = _first(value)
+                if array.ndim == 1:
+                    self._transport.publish_array(topic, array)
+                continue
+            last = self._image_sent.get(key)
+            if last is not None and now - last < topics.image_period_sec:
+                continue
+            if not self._transport.listened(topic):
+                continue  # no copy of an image nobody receives
+            image = _downsampled(value, self._image_bytes)
+            if image is not None:
+                self._image_sent[key] = now
+                self._transport.publish_image(topic, image)
 
     def _check_slow(self, elapsed_ms):
         change = self._slow.update(elapsed_ms)

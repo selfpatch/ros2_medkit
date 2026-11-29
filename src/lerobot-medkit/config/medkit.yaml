@@ -28,8 +28,9 @@ lerobot_medkit:
     sources: {}
   # What the policy got and did, on topics of the policy app, for recordings:
   # observation/state, observation/images/<name> (float32 after preprocessing),
-  # action (robot units), inference_ms, under /lerobot/<component id, - as _>.
+  # action (robot units), inference_ms, under /lerobot/<component id as a topic name>.
   topics:
     enabled: true
     namespace: ""
-    image_every: 10         # processed images are ~0.9 MB per 320x240 frame
+    image_period_sec: 1.0       # at most one image per camera this often
+    image_bytes_per_sec: 131072 # all cameras together; each image taken down to fit

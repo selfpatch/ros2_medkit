@@ -315,3 +315,32 @@ def test_ctrl_c_before_lerobot_handles_signals_is_not_reported(monkeypatch, conf
     transport = run_main(monkeypatch, config_file, engine_failed=False, exit_code=None,
                          raise_=KeyboardInterrupt())
     assert raised(transport) == []
+
+
+def test_rollout_publishes_what_the_engine_hands_the_robot(config_file, monkeypatch):
+    import numpy as np
+
+    transport = MemoryTransport()
+    monkeypatch.setattr('lerobot_medkit.monitor.make_transport', lambda c, cid: transport)
+    module = fake_rollout_module(FakePolicy(), robot())
+    warmup = threading.Event()
+    engine = types.SimpleNamespace(
+        get_action=lambda obs: np.full((6,), 4.0, np.float32), _compile_warmup_done=warmup
+    )
+    original = module.build_rollout_context
+
+    def with_engine(cfg, shutdown_event):
+        ctx = original(cfg, shutdown_event)
+        ctx.policy.inference = engine
+        return ctx
+
+    module.build_rollout_context = with_engine
+    holder = rollout.install(config_file, rollout_module=module)
+    # transport: none in the file; the monitor's topics go to the test's transport.
+    ctx = module.build_rollout_context('cfg', None)
+    monitor = holder['monitor']
+    assert monitor.actions_from_engine and monitor.warming_up()
+    warmup.set()
+    assert not monitor.warming_up()
+    assert ctx.policy.inference.get_action({}).tolist() == [4.0] * 6
+    assert [t for t, _ in transport.published] == ['/lerobot/so101_lerobot/action']

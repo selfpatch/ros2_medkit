@@ -24,6 +24,7 @@ import re
 TRANSPORTS = ('rclpy', 'none')
 SEVERITIES = ('info', 'warn', 'error', 'critical')
 MAX_WINDOW = 100000
+MAX_NAMESPACE = 120  # with the topic names under it, within the 255 of a ROS 2 name
 ENTITY_ID = re.compile(r'[A-Za-z0-9_-]{1,256}')
 NODE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 TOPIC = re.compile(r'(/[A-Za-z_][A-Za-z0-9_]*)+')
@@ -138,17 +139,27 @@ class TopicsConfig:
     # Empty: /lerobot/<component id, - as _>. Under it: observation/state,
     # observation/images/<name>, action, inference_ms.
     namespace: str = ''
-    # Processed camera images are float32 (about 0.9 MB per 320x240 frame): send
-    # one every this many steps, and only while something subscribes. The state,
-    # the action and the inference time go every step.
-    image_every: int = 10
+    # Processed camera images are float32: 3.7 MB for one 640x480 frame. Each camera
+    # sends at most one image per image_period_sec (only while something subscribes),
+    # taken down so that all cameras together send at most image_bytes_per_sec: 60 s
+    # of them, 7.5 MiB by default, fit the fault manager's buffer and one 50 MB bag
+    # file next to the robot's own topics. The state, the action and the inference
+    # time go at every step and inference (a few kB/s).
+    image_period_sec: float = 1.0
+    image_bytes_per_sec: int = 131072
 
     def validate(self, where):
         _expect(f'{where}.enabled', self.enabled, bool)
         _expect(f'{where}.namespace', self.namespace, str)
-        if self.namespace and not TOPIC.fullmatch(self.namespace):
-            raise ValueError(f'{where}.namespace {self.namespace!r}: an absolute topic name')
-        _integer(f'{where}.image_every', self.image_every, 1, MAX_WINDOW)
+        if self.namespace and not (
+            TOPIC.fullmatch(self.namespace) and len(self.namespace) <= MAX_NAMESPACE
+        ):
+            raise ValueError(
+                f'{where}.namespace {self.namespace!r}: an absolute topic name of at most '
+                f'{MAX_NAMESPACE} characters'
+            )
+        _number(f'{where}.image_period_sec', self.image_period_sec, 0.01, 3600.0)
+        _integer(f'{where}.image_bytes_per_sec', self.image_bytes_per_sec, 1024, 10**8)
 
 
 @dataclasses.dataclass
