@@ -113,11 +113,12 @@ class TestOrphanReportParamBeacon(unittest.TestCase):
         cls.extra = []
         cls.body = None
         deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:
-            names = cls.reader.get_node_names_and_namespaces()
-            if ('_param_beacon_node', '/') in names:
-                break
-            time.sleep(0.2)
+        beacon_seen = False
+        while not beacon_seen and time.monotonic() < deadline:
+            beacon_seen = ('_param_beacon_node', '/') in cls.reader.get_node_names_and_namespaces()
+            if not beacon_seen:
+                time.sleep(0.2)
+        assert beacon_seen, '/_param_beacon_node never appeared on the ROS graph'
         cls.extra.append(Node(FOREIGN_WATCHDOG_CLIENT, context=cls.ctx))
         cls.extra.append(Node(FOREIGN_HELPER, context=cls.ctx))
         # Same context, one participant: its node list carries all of them together.
