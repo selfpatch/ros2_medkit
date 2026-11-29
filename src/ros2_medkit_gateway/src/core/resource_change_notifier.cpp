@@ -53,9 +53,37 @@ void ResourceChangeNotifier::unsubscribe(NotifierSubscriptionId id) {
   }
 }
 
+class ResourceChangeNotifier::NotifyGuard {
+ public:
+  explicit NotifyGuard(ResourceChangeNotifier & self) : self_(self) {
+    self_.active_notify_count_.fetch_add(1);
+  }
+  ~NotifyGuard() {
+    if (self_.active_notify_count_.fetch_sub(1) == 1) {
+      std::lock_guard<std::mutex> lk(self_.drain_mutex_);
+      self_.drain_cv_.notify_one();
+    }
+  }
+  NotifyGuard(const NotifyGuard &) = delete;
+  NotifyGuard & operator=(const NotifyGuard &) = delete;
+  NotifyGuard(NotifyGuard &&) = delete;
+  NotifyGuard & operator=(NotifyGuard &&) = delete;
+
+ private:
+  ResourceChangeNotifier & self_;
+};
+
 void ResourceChangeNotifier::notify(const std::string & collection, SovdEntityType entity_type,
                                     const std::string & entity_id, const std::string & resource_path,
                                     const nlohmann::json & value, ChangeType change_type) {
+  // Prevent destruction while we're inside this function. The counter is
+  // incremented BEFORE checking the shutdown flag (both seq_cst) so that
+  // shutdown() is guaranteed to see the increment and wait for us to finish.
+  NotifyGuard guard{*this};
+  if (shutdown_flag_.load()) {
+    return;
+  }
+
   ResourceChange change;
   change.collection = collection;
   change.entity_type = entity_type;
@@ -69,6 +97,12 @@ void ResourceChangeNotifier::notify(const std::string & collection, SovdEntityTy
 void ResourceChangeNotifier::notify_shared_id(const std::string & collection, std::vector<SovdEntityType> entity_types,
                                               const std::string & entity_id, const std::string & resource_path,
                                               const nlohmann::json & value, ChangeType change_type) {
+  // Counted before the shutdown check, as in notify().
+  NotifyGuard guard{*this};
+  if (shutdown_flag_.load()) {
+    return;
+  }
+
   ResourceChange change;
   change.collection = collection;
   change.entity_id = entity_id;
@@ -84,30 +118,6 @@ void ResourceChangeNotifier::notify_shared_id(const std::string & collection, st
 }
 
 void ResourceChangeNotifier::push(ResourceChange change) {
-  // Prevent destruction while we're inside this function. The counter is
-  // incremented BEFORE checking the shutdown flag (both seq_cst) so that
-  // shutdown() is guaranteed to see the increment and wait for us to finish.
-  active_notify_count_.fetch_add(1);
-  struct NotifyGuard {
-    ResourceChangeNotifier & self;
-    explicit NotifyGuard(ResourceChangeNotifier & s) : self(s) {
-    }
-    ~NotifyGuard() {
-      if (self.active_notify_count_.fetch_sub(1) == 1) {
-        std::lock_guard<std::mutex> lk(self.drain_mutex_);
-        self.drain_cv_.notify_one();
-      }
-    }
-    NotifyGuard(const NotifyGuard &) = delete;
-    NotifyGuard & operator=(const NotifyGuard &) = delete;
-    NotifyGuard(NotifyGuard &&) = delete;
-    NotifyGuard & operator=(NotifyGuard &&) = delete;
-  } guard{*this};
-
-  if (shutdown_flag_.load()) {
-    return;
-  }
-
   change.timestamp = std::chrono::system_clock::now();
 
   {

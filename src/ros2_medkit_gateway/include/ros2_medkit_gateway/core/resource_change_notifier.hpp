@@ -138,7 +138,12 @@ class ResourceChangeNotifier {
   /// The entity type `change` reaches a subscriber of `filter` as, or nullopt when it does not match.
   static std::optional<SovdEntityType> delivered_type(const NotifierFilter & filter, const ResourceChange & change);
 
-  /// Queues `change` for the worker, unless shut down.
+  /// Holds active_notify_count_ for one notify() or notify_shared_id() call,
+  /// so shutdown() waits for the call to finish.
+  class NotifyGuard;
+
+  /// Queues `change` for the worker. The caller holds a NotifyGuard and saw
+  /// the notifier not shut down.
   void push(ResourceChange change);
 
   /// Worker thread loop - processes queued changes.
