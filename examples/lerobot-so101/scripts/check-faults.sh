@@ -15,7 +15,8 @@
 
 # Show the faults ros2_medkit holds (healed ones included), each with the
 # entity it was reported on.
-set -eu
+# Fails when the gateway does not answer.
+set -euo pipefail
 GATEWAY="${GATEWAY_URL:-http://localhost:${GATEWAY_PORT:-8080}}/api/v1"
 curl -sf "$GATEWAY/faults?status=all" |
   jq -r '.items[] | "  \(.fault_code)  \(.status)  on \(.reporting_sources | join(", "))  count=\(.occurrence_count)"'
