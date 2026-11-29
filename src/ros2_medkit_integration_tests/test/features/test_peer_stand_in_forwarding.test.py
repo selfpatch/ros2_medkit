@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A real aggregator against five stand-in peers in this process.
+"""A real aggregator against six stand-in peers in this process.
 
 ``vendor_peer`` declares App ``camera_driver`` and answers its executions with a
 ``Location`` whose id is percent-encoded or plain; it answers a data read and an
@@ -26,6 +26,9 @@ its detail with an id of several kilobytes. ``file_peer`` lists Component
 ``cabinet`` with subcomponent ``drawer``, which stores a JSON file as bulk data.
 The peer with a 200-character name declares App ``dup`` too, so its copy is
 served renamed, and lists its configurations naming it in each item.
+``area_peer`` declares Area ``press`` and, in it, Component ``press``, which the
+aggregator serves renamed; the Area's log and fault lists name that Component
+among their sources.
 """
 
 import http.server
@@ -54,6 +57,7 @@ HOSTILE_PORT = get_test_port(2)
 VERBOSE_PORT = get_test_port(3)
 FILE_PORT = get_test_port(4)
 LONG_PORT = get_test_port(5)
+AREA_PORT = get_test_port(6)
 AGG_URL = f'http://127.0.0.1:{AGG_PORT}{API_BASE_PATH}'
 FORGED = '[WARN] [1700000000.000000000] [forged]: FORGED-LINE'
 LONG_ID = 'z' * 5000
@@ -164,6 +168,25 @@ class _FilePeer(_Peer):
     }
 
 
+# The sources of an Area's log and fault lists: a Component's bare id and a node FQN.
+PRESS_SOURCES = ['press', '/press/controller']
+SERVED_PRESS = 'area_peer__press'
+
+
+class _AreaPeer(_Peer):
+    GETS = {
+        f'{API_BASE_PATH}/areas': {'items': [{'id': 'press', 'name': 'Press'}]},
+        f'{API_BASE_PATH}/areas/press': {'id': 'press', 'name': 'Press', 'type': 'area'},
+        f'{API_BASE_PATH}/components': {'items': [{'id': 'press', 'name': 'Press PLC'}]},
+        f'{API_BASE_PATH}/components/press': {
+            'id': 'press', 'name': 'Press PLC', 'type': 'component'},
+        f'{API_BASE_PATH}/areas/press/logs': {
+            'items': [], 'x-medkit': {'entity_id': 'press', 'aggregation_sources': PRESS_SOURCES}},
+        f'{API_BASE_PATH}/areas/press/faults': {
+            'items': [], 'x-medkit': {'entity_id': 'press', 'aggregation_sources': PRESS_SOURCES}},
+    }
+
+
 class _LongNamedPeer(_Peer):
     GETS = {
         f'{API_BASE_PATH}/apps': {'items': [{'id': 'dup', 'name': 'Dup'}]},
@@ -175,7 +198,7 @@ class _LongNamedPeer(_Peer):
 def generate_test_description():
     for port, handler in ((VENDOR_PORT, _VendorPeer), (HOSTILE_PORT, _HostilePeer),
                           (VERBOSE_PORT, _VerbosePeer), (FILE_PORT, _FilePeer),
-                          (LONG_PORT, _LongNamedPeer)):
+                          (LONG_PORT, _LongNamedPeer), (AREA_PORT, _AreaPeer)):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
     aggregator = create_gateway_node(
@@ -191,9 +214,10 @@ def generate_test_description():
                                       f'http://127.0.0.1:{HOSTILE_PORT}',
                                       f'http://127.0.0.1:{VERBOSE_PORT}',
                                       f'http://127.0.0.1:{FILE_PORT}',
-                                      f'http://127.0.0.1:{LONG_PORT}'],
+                                      f'http://127.0.0.1:{LONG_PORT}',
+                                      f'http://127.0.0.1:{AREA_PORT}'],
             'aggregation.peer_names': ['vendor_peer', 'hostile_peer', 'verbose_peer',
-                                       'file_peer', LONG_PEER],
+                                       'file_peer', LONG_PEER, 'area_peer'],
         })
     return launch.LaunchDescription([
         aggregator, launch_testing.actions.ReadyToTest(),
@@ -302,6 +326,15 @@ class TestPeerStandInForwarding(unittest.TestCase):
         self.assertEqual(response.status_code, 502, response.text[:300])
         self.assertEqual(response.json().get('vendor_code'), 'x-medkit-peer-invalid-response',
                          response.text)
+
+    def test_an_area_lists_a_component_of_its_own_id_by_the_served_id(self):
+        self._until('/components',
+                    lambda body: SERVED_PRESS in {i.get('id') for i in body.get('items', [])})
+        for collection in ('logs', 'faults'):
+            response = requests.get(f'{AGG_URL}/areas/press/{collection}', timeout=15)
+            self.assertEqual(response.status_code, 200, response.text)
+            sources = response.json().get('x-medkit', {}).get('aggregation_sources')
+            self.assertEqual(sources, [SERVED_PRESS, '/press/controller'], collection)
 
     def test_a_refused_detail_is_reported_as_an_invalid_answer(self):
         response = requests.get(f'{AGG_URL}/apps/mismatch_app', timeout=15)

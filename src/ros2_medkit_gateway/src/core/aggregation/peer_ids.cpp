@@ -382,7 +382,7 @@ class ServedIdWalk {
     if (collection == "data") {
       entity_ids(body, false);
       if (list) {
-        related_list(body, "aggregation_sources", route);
+        related_list(body, "aggregation_sources", route, true);
         for_each_item(body, members_of);
       }
     } else if (collection == "operations") {
@@ -404,14 +404,14 @@ class ServedIdWalk {
     } else if (collection == "faults") {
       entity_ids(body, false);
       if (list) {
-        related_list(body, "aggregation_sources", route);
+        related_list(body, "aggregation_sources", route, scope_names_itself(route.type));
       } else {
         snapshots(body);
       }
     } else if (collection == "logs") {
       entity_ids(body, false);
       if (list) {
-        related_list(body, "aggregation_sources", route);
+        related_list(body, "aggregation_sources", route, scope_names_itself(route.type));
       }
     } else if (collection == "triggers" || collection == "cyclic-subscriptions") {
       const auto resources = [this](nlohmann::json & record) {
@@ -455,19 +455,28 @@ class ServedIdWalk {
     }
   }
 
+  /// True when the log or fault scope of an entity of `type` holds the
+  /// entity's own ID: an external App or Component owns its scope by ID. The
+  /// scope of an Area or a Function is that of its members, so an entry of its
+  /// ID names a member (a Component `x` in Area `x`).
+  static bool scope_names_itself(SovdEntityType type) {
+    return type == SovdEntityType::APP || type == SovdEntityType::COMPONENT;
+  }
+
   /// The entries of `x-medkit.<key>` of `record` that name the route entity or
-  /// a member. A node FQN (`/ns/node`, a log or fault source) is no entity ID
-  /// and stays.
-  void related_list(nlohmann::json & record, const char * key, const ResourceRoute & route) {
+  /// a member; an entry of the route's ID names the route entity when
+  /// `lists_route` is set, else a member. A node FQN (`/ns/node`, a log or fault
+  /// source) is no entity ID and stays.
+  void related_list(nlohmann::json & record, const char * key, const ResourceRoute & route, bool lists_route) {
     auto * xm = x_medkit_of(record);
     if (xm == nullptr || !xm->contains(key)) {
       return;
     }
-    erase_from((*xm)[key], [this, &route](nlohmann::json & entry) {
+    erase_from((*xm)[key], [this, &route, lists_route](nlohmann::json & entry) {
       if (entry.is_string() && entry.get_ref<const std::string &>().rfind('/', 0) == 0) {
         return false;
       }
-      return !halted() && route_or_member(entry, route);
+      return !halted() && route_or_member(entry, route, lists_route);
     });
   }
 
@@ -483,7 +492,7 @@ class ServedIdWalk {
         }
       }
     }
-    related_list(body, "source_ids", route);
+    related_list(body, "source_ids", route, true);
     for_each_item(body, [this](nlohmann::json & item) {
       configuration_item(item);
     });
@@ -579,13 +588,13 @@ class ServedIdWalk {
   }
 
   /// An entry of a list that names the route entity itself or one of its
-  /// members (`source_ids`, `aggregation_sources`). True when it is to be
-  /// removed.
-  bool route_or_member(nlohmann::json & value, const ResourceRoute & route) {
+  /// members (`source_ids`, `aggregation_sources`); one of the route's ID is
+  /// the route entity when `lists_route` is set. True when it is to be removed.
+  bool route_or_member(nlohmann::json & value, const ResourceRoute & route, bool lists_route) {
     if (!value.is_string()) {
       return false;
     }
-    return value.get_ref<const std::string &>() == route.id ? id(value, route.type) : member(value);
+    return lists_route && value.get_ref<const std::string &>() == route.id ? id(value, route.type) : member(value);
   }
 
   /// A path below the API root, `/<collection>/<id>...`, as an entity URI is
