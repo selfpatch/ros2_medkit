@@ -51,14 +51,14 @@ def get(path, timeout=5.0):
         return None, None
 
 
-def wait_for(condition, timeout, what):
+def wait_for(condition, timeout, what, interval=0.5):
     """Poll `condition` until it returns something true; fail with `what` after `timeout`."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         result = condition()
         if result:
             return result
-        time.sleep(0.5)
+        time.sleep(interval)
     pytest.fail(f'{what} within {timeout:.0f} s')
 
 
