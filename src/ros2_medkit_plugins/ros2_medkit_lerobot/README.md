@@ -87,9 +87,14 @@ default, each with a warning.
   forgets it, takes it out of the state file and refreshes the tree (200,
   `{"id": ..., "removed": true}`). It answers 404 for an id that is not a
   LeRobot component, and 409 while the node that described it is in the graph:
-  that monitor would not describe it again. With authentication on, the route
-  needs the `admin` role, like every plugin route. The faults reported on the removed entities stay in the
-  fault manager (`/faults`).
+  that monitor would not describe it again; 500 when `state_file` could not be
+  rewritten (the setup is gone until the gateway restarts, then read back). With
+  authentication on, the route needs the `admin` role, like every plugin route.
+  What was reported on the removed entities stays in the fault manager: its
+  faults are listed in `/faults` (and on another entity that reported the same
+  code: the fault manager keeps one record per code, with every source that
+  reported it), and their recordings stay until `max_total_storage_mb` pushes
+  them out.
 
 ## Tests
 

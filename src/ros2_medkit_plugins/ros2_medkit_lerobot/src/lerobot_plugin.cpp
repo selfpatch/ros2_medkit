@@ -122,9 +122,9 @@ void LeRobotPlugin::load_state() {
   log_info("read " + std::to_string(loaded) + " LeRobot setup(s) from " + state_file_);
 }
 
-void LeRobotPlugin::save_state() {
+bool LeRobotPlugin::save_state() {
   if (state_file_.empty()) {
-    return;
+    return true;
   }
   // Written whole to a temporary file, then renamed: a crash leaves the old file or the new one.
   std::lock_guard<std::mutex> lock(state_mutex_);
@@ -134,12 +134,14 @@ void LeRobotPlugin::save_state() {
     out << nlohmann::json(registry_->descriptions()).dump();
     if (!out) {
       log_warn("could not write " + temporary + ": LeRobot setups not saved");
-      return;
+      return false;
     }
   }
   if (std::rename(temporary.c_str(), state_file_.c_str()) != 0) {
     log_warn("could not replace " + state_file_ + ": LeRobot setups not saved");
+    return false;
   }
+  return true;
 }
 
 void LeRobotPlugin::set_context(ros2_medkit_gateway::PluginContext & context) {
@@ -242,17 +244,22 @@ SetupRegistry::RemoveOutcome LeRobotPlugin::remove_setup(const std::string & com
   if (outcome != SetupRegistry::RemoveOutcome::kRemoved) {
     return outcome;
   }
-  save_state();
+  const bool saved = save_state();
   {
     std::lock_guard<std::mutex> lock(log_mutex_);
     last_rejection_.erase(component_id);
   }
-  log_info("removed LeRobot component '" + component_id + "'");
+  if (saved) {
+    log_info("removed LeRobot component '" + component_id + "'");
+  } else {
+    log_warn("removed LeRobot component '" + component_id + "' until the gateway restarts: " + state_file_ +
+             " was not rewritten, so it is read back then");
+  }
   if (context_ != nullptr) {
     // The component and its apps leave the tree now, not at the next refresh.
     context_->notify_entities_changed(ros2_medkit_gateway::EntityChangeScope::for_component(component_id));
   }
-  return outcome;
+  return saved ? outcome : SetupRegistry::RemoveOutcome::kNotSaved;
 }
 
 std::vector<ros2_medkit_gateway::GatewayPlugin::PluginRoute> LeRobotPlugin::get_routes() {
@@ -269,6 +276,12 @@ std::vector<ros2_medkit_gateway::GatewayPlugin::PluginRoute> LeRobotPlugin::get_
            case SetupRegistry::RemoveOutcome::kOnline:
              res.send_error(409, "x-medkit-lerobot-setup-in-use",
                             "LeRobot component '" + id + "' is described by a node that still runs: stop it first",
+                            {{"id", id}});
+             return;
+           case SetupRegistry::RemoveOutcome::kNotSaved:
+             res.send_error(500, ros2_medkit_gateway::ERR_INTERNAL_ERROR,
+                            "LeRobot component '" + id +
+                                "' is removed until the gateway restarts: the state file could not be rewritten",
                             {{"id", id}});
              return;
            case SetupRegistry::RemoveOutcome::kNotFound:
