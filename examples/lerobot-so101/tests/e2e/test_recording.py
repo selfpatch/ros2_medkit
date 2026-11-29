@@ -95,6 +95,20 @@ def messages(bag, topic):
     return out
 
 
+def receive_times(bag, topic):
+    """Return the times (ns, wall clock) the fault manager received each message on `topic`."""
+    import rosbag2_py
+
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'),
+                rosbag2_py.ConverterOptions('', ''))
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[topic]))
+    out = []
+    while reader.has_next():
+        out.append(reader.read_next()[2])
+    return out
+
+
 def assert_both_sides(example, bag):
     counts = counts_of(example, bag)
     for topic in ROS_TOPICS | LEROBOT_TOPICS:
@@ -176,4 +190,10 @@ def test_a_failed_inference_engine_recording_has_both_sides(example, restore, tm
     attempt = example.run_attempts(1)[0]
     assert attempt['outcome'] == 'aborted', attempt
     recording = new_recordings(path, code, before)[-1]
-    assert_both_sides(example, download(path, recording, tmp_path))
+    bag = download(path, recording, tmp_path)
+    assert_both_sides(example, bag)
+    # The window also holds the runs before this one, on the same topics: what this
+    # run published on the RTC path comes after its start.
+    start_ns = int(attempt['start'] * 1e9)
+    for topic in LEROBOT_TOPICS:
+        assert any(t >= start_ns for t in receive_times(bag, topic)), topic
