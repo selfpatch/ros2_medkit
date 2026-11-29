@@ -266,6 +266,9 @@ std::vector<ros2_medkit_gateway::GatewayPlugin::PluginRoute> LeRobotPlugin::get_
   using ros2_medkit_gateway::PluginRequest;
   using ros2_medkit_gateway::PluginResponse;
   return {
+      // Forgetting a component's stored setup is what the SOVD clear-data resource is for
+      // (PUT /components/{id}/clear-data/cached-data). ros2_medkit does not serve it yet;
+      // this route stands in for it until then.
       {"DELETE", R"(components/([^/]+)/x-medkit-lerobot)",
        [this](const PluginRequest & req, PluginResponse & res) {
          const auto id = req.path_param(1);

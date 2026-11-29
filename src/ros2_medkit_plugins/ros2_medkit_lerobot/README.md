@@ -90,6 +90,9 @@ default, each with a warning.
   that monitor would not describe it again; 500 when `state_file` could not be
   rewritten (the setup is gone until the gateway restarts, then read back). With
   authentication on, the route needs the `admin` role, like every plugin route.
+  The route stands in for SOVD clear-data
+  (`PUT /components/{id}/clear-data/cached-data`), which ros2_medkit does not
+  serve yet.
   What was reported on the removed entities stays in the fault manager: its
   faults are listed in `/faults` (and on another entity that reported the same
   code: the fault manager keeps one record per code, with every source that
