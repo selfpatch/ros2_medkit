@@ -86,7 +86,7 @@ must be unique to the component.
 |---|---|---|---|
 | `<PREFIX>_INFERENCE_SLOW` | `<component>-policy` | mean time over `window` readings above `max_ms` | mean below `clear_ratio * max_ms` |
 | `<PREFIX>_CAMERA_<NAME>_FROZEN` | the camera's entity | `identical_frames` identical frames in a row on `observation.images.<name>` | first frame that differs |
-| `<PREFIX>_ROLLOUT_FAILED` | `<component>` | `lerobot-rollout` ends on a failure once attached: the inference engine's traceback, the robot's first I/O failure (`hardware_failure`), the exception, or the exit code, in the description. Ctrl-C is not a failure | the next run of the component |
+| `<PREFIX>_ROLLOUT_FAILED` | `<component>` | `lerobot-rollout` ends on a failure once attached: the inference engine's traceback, the robot's first I/O failure (`hardware_failure`), the exception, or the exit code, in the description. A stop is not a failure: once a shutdown signal (SIGINT, SIGTERM, SIGHUP, SIGQUIT) has arrived, the end of the run is not reported, unless the inference engine recorded a terminal fault | the next run of the component |
 
 The camera's entity is `frozen_camera.sources[<name>]` when set, else what the
 robot names (`robot.camera_sources`, a camera name to source id map: the
