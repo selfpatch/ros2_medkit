@@ -302,7 +302,8 @@ if(BUILD_TESTING)
     test_nested_peer_route_ids
     test_renamed_peer_entity_forwarding
     test_execution_follow_up_after_server_gone
-    test_peer_member_operation_ids)
+    test_peer_member_operation_ids
+    test_forwarded_goal_after_member_left)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # One gateway, plus a node of the same name in a second domain of the test's own.

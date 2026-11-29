@@ -794,6 +794,45 @@ const httplib::Response * HandlerContext::forwarded_answer() const {
   return tl_forward_response;
 }
 
+std::optional<PeerMemberRoute> HandlerContext::peer_route_of_member(const std::string & member_id) const {
+  if (aggregation_mgr_ == nullptr || member_id.empty()) {
+    return std::nullopt;
+  }
+  const auto & cache = services_.entity_cache();
+  if (auto app = cache.get_app(member_id)) {
+    if (auto peer = aggregation_mgr_->find_owning_peer(*app)) {
+      return PeerMemberRoute{*peer, "apps", peer_entity_id(*app, *peer)};
+    }
+    return std::nullopt;
+  }
+  if (auto component = cache.get_component(member_id)) {
+    if (auto peer = aggregation_mgr_->find_owning_peer(*component)) {
+      return PeerMemberRoute{*peer, "components", peer_entity_id(*component, *peer)};
+    }
+  }
+  return std::nullopt;
+}
+
+http::Result<MemberDispatch> HandlerContext::dispatch_to_peer_route(const http::TypedRequest & req,
+                                                                    const PeerMemberRoute & route,
+                                                                    const std::string & member_resource_path) const {
+  if (aggregation_mgr_ == nullptr) {
+    return MemberDispatch::kServeLocally;
+  }
+  // Same escape hatch, and same justification, as dispatch_to_member.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const auto & raw_req = req.raw_for_framework();
+#pragma GCC diagnostic pop
+  if (tl_forward_response != nullptr) {
+    const std::string peer_path = api_path("/" + route.collection + "/" + route.member_id + "/" + member_resource_path);
+    aggregation_mgr_->forward_request(route.peer, raw_req, *tl_forward_response, peer_path);
+    serve_forwarded_answer(raw_req, peer_path, route.peer, aggregation_mgr_->get_peer_url(route.peer),
+                           *tl_forward_response, services_.entity_cache().get_peer_id_index());
+  }
+  return MemberDispatch::kForwarded;
+}
+
 /// False when the entity is present only because its peer's declaration is
 /// being retained. An entity this gateway has never heard of is not "not
 /// available" - it is absent, and the caller already got a 404 for it.

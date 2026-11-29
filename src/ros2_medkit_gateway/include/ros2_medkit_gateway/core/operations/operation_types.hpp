@@ -143,6 +143,12 @@ struct ForwardedGoalInfo {
   std::string member_id;       ///< The member the start was forwarded to.
   std::string operation_name;  ///< Short name of the operation.
   std::string action_path;     ///< ROS path of the action; empty when the start named none.
+  /// Where the member is served on its peer: the peer's name, `apps` or
+  /// `components`, and the member's id there. A runtime peer's App leaves this
+  /// gateway's cache with its node, and its goal is still on that peer.
+  std::string peer_name;
+  std::string peer_collection;
+  std::string peer_member_id;
 };
 
 }  // namespace ros2_medkit_gateway
