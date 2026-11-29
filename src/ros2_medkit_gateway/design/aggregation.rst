@@ -1161,7 +1161,9 @@ Key Classes
     JSON-parsed responses for fan-out merging. Thread-safe via atomic health
     flag; every call, the health check included, makes its own client.
     ``shutdown()`` sets a flag after which no call against the peer starts,
-    and stops the per-call clients in flight. A read budget bounds each read,
+    and shuts the socket of each per-call client in flight and stops it; a
+    client whose ``stop()`` thread cannot start (the thread limit) only has
+    its socket shut, which ends its call. A read budget bounds each read,
     not the answer, so a peer sending its answer a byte at a time would hold
     a call for as long as it kept sending; the health check once used a
     shared client that shutdown left alone, and such a peer held the
@@ -1219,7 +1221,10 @@ Key Classes
     destroyed, and ``disarm()``, before its next request, wait for it, so no
     client is freed under a ``stop()`` and no late ``stop()`` lands on the
     next request. ``stop_all()`` shuts every attached socket, then runs the
-    stops side by side and returns when the slowest has. A request cancelled
+    stops side by side and returns when the slowest has. When no thread can
+    start for a ``stop()`` (the thread limit), the socket shutdown alone ends
+    the request: the reaper tries the ``stop()`` again on its next pass, and
+    ``stop_all()`` leaves that client with its socket shut. A request cancelled
     before it had a socket is cancelled again every 100 ms until it returns. The SSE relay has no deadline: a
     stream has no last byte.
 
