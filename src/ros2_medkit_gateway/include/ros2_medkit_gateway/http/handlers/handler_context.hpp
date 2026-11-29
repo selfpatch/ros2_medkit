@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -134,6 +135,13 @@ namespace handlers {
 enum class MemberDispatch {
   kServeLocally,  ///< This gateway owns the member; the handler continues.
   kForwarded,     ///< The owning peer answered; the wire is committed.
+};
+
+/// Where a member another gateway owns is served on that gateway.
+struct PeerMemberRoute {
+  std::string peer;        ///< The owning peer's name.
+  std::string collection;  ///< `apps` or `components`.
+  std::string member_id;   ///< The member's id on that peer.
 };
 
 /**
@@ -329,6 +337,17 @@ class HandlerContext {
   /// gateway serves it. Nullptr when the framework installed no response sink.
   /// Meaningful only after a call that returned kForwarded.
   const httplib::Response * forwarded_answer() const;
+
+  /// The route dispatch_to_member forwards a request for `member_id` to, read
+  /// off the cached member the same way. Nullopt for a member this gateway
+  /// serves itself or does not hold.
+  std::optional<PeerMemberRoute> peer_route_of_member(const std::string & member_id) const;
+
+  /// Forward the request to `route`, at `member_resource_path` below the
+  /// member, for a member the cache no longer holds: `route` was read while it
+  /// held it. kServeLocally only without aggregation.
+  http::Result<MemberDispatch> dispatch_to_peer_route(const http::TypedRequest & req, const PeerMemberRoute & route,
+                                                      const std::string & member_resource_path) const;
 
   /**
    * @brief Build the framework-internal sentinel error that typed handlers

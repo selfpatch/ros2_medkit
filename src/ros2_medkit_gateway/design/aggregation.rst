@@ -886,7 +886,12 @@ member answered; at most ``kMaxForwardedGoals`` are kept, the oldest dropped
 first). The goal lives on the member's gateway, so the record only routes. Once
 the cache drops the operation, as it does when the action's server goes, a bare
 id names no owner here, and the record is what still names the member that a
-follow-up of the goal goes to.
+follow-up of the goal goes to. The record also holds where the member is served
+on its peer (``HandlerContext::peer_route_of_member`` when the start is
+forwarded): a runtime peer's App leaves this gateway's cache with its node while
+the peer still tracks the goal, so a follow-up by the bare id, or by the
+qualified id naming that member, and the list by either go to that route
+(``dispatch_to_peer_route``) once the cache no longer holds the member.
 
 Every verb that takes one of those execution ids back resolves it the same way,
 for the same reason - ``GET`` for its status, ``PUT`` to apply a capability and

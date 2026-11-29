@@ -1143,8 +1143,10 @@ Execute Operations
    holds while the operation's server is gone, so its status and a cancel stay
    answerable there, under a qualified id as well: the member that holds the
    operation is recorded when the execution is started. A grouping that
-   forwards a start to a peer member records that member too, so the bare id
-   keeps reaching the execution there. The list by the bare id goes to that
+   forwards a start to a peer member records that member too, with its peer
+   and its id there, so the bare id keeps reaching the execution, and so does
+   the qualified one after the member itself left this gateway's cache, as a
+   runtime peer's app does with its node. The list by the bare id goes to that
    member when every goal the grouping started under the id went to it.
 
    **Example Response (completed action):**
