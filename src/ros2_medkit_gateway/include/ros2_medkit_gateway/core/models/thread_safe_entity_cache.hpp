@@ -23,6 +23,7 @@
 #include "ros2_medkit_gateway/core/util/flat_hash_map.hpp"
 #include "ros2_medkit_gateway/core/util/slot_store.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -94,17 +95,49 @@ struct AggregatedOperations {
   /// The type of each `source_ids` entry, at the same index: a Component and
   /// an App may share an id, and only the pair names one member.
   std::vector<SovdEntityType> source_types;
-  /// Owning member per full ROS path, for the items in `services`/`actions`.
+  /// The first member that owns each full ROS path of `services`/`actions`.
   ///
   /// See AggregatedData::owner_by_topic for why the collection-level
-  /// `source_ids` is not enough. Keyed by full path, matching the existing
-  /// deduplication: two members exposing the same full path are one item with
-  /// one owner, while two members exposing the same SHORT name at different
-  /// paths stay two items with an owner each - which is what lets a caller see
-  /// that the short name, the id the HTTP API uses, is ambiguous.
+  /// `source_ids` is not enough. Two members exposing the same SHORT name at
+  /// different paths are two items with an owner each - which is what lets a
+  /// caller see that the short name, the id the HTTP API uses, is ambiguous.
   std::unordered_map<std::string, std::string> owner_by_path;
+  /// The other members that expose a path of `owner_by_path`. Members on two
+  /// gateways can each run an operation at one ROS path, on their own graph:
+  /// the path is listed once in `services`/`actions`, and each member's copy is
+  /// its own operation (owners_of), so its short name is ambiguous too.
+  std::unordered_map<std::string, std::vector<std::string>> more_owners_by_path;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
+
+  /// Record `member` as an owner of `full_path`.
+  void add_owner(const std::string & full_path, const std::string & member) {
+    auto owner = owner_by_path.find(full_path);
+    if (owner == owner_by_path.end()) {
+      owner_by_path.emplace(full_path, member);
+      return;
+    }
+    if (owner->second == member) {
+      return;
+    }
+    auto & more = more_owners_by_path[full_path];
+    if (std::find(more.begin(), more.end(), member) == more.end()) {
+      more.push_back(member);
+    }
+  }
+
+  /// Every member that owns `full_path`, the `owner_by_path` one first. Empty
+  /// for an entity that exposes its own operations.
+  std::vector<std::string> owners_of(const std::string & full_path) const {
+    std::vector<std::string> owners;
+    if (auto owner = owner_by_path.find(full_path); owner != owner_by_path.end()) {
+      owners.push_back(owner->second);
+    }
+    if (auto more = more_owners_by_path.find(full_path); more != more_owners_by_path.end()) {
+      owners.insert(owners.end(), more->second.begin(), more->second.end());
+    }
+    return owners;
+  }
 
   bool empty() const {
     return services.empty() && actions.empty();

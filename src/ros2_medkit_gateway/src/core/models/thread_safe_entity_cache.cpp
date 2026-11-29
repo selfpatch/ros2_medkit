@@ -1190,17 +1190,19 @@ void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint3
     result.source_ids.push_back(app.id);
     result.source_types.push_back(SovdEntityType::APP);
 
+    // A path another member already listed is listed once, and the App is one
+    // more owner of it: on another gateway's graph it is another operation.
     for (const auto & svc : app.services) {
       if (seen_paths.insert(svc.full_path).second) {
         result.services.push_back(svc);
-        result.owner_by_path.emplace(svc.full_path, app.id);
       }
+      result.add_owner(svc.full_path, app.id);
     }
     for (const auto & act : app.actions) {
       if (seen_paths.insert(act.full_path).second) {
         result.actions.push_back(act);
-        result.owner_by_path.emplace(act.full_path, app.id);
       }
+      result.add_owner(act.full_path, app.id);
     }
   }
 }
@@ -1219,14 +1221,14 @@ void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot
   for (const auto & svc : comp.services) {
     if (seen_paths.insert(svc.full_path).second) {
       result.services.push_back(svc);
-      result.owner_by_path.emplace(svc.full_path, comp.id);
     }
+    result.add_owner(svc.full_path, comp.id);
   }
   for (const auto & act : comp.actions) {
     if (seen_paths.insert(act.full_path).second) {
       result.actions.push_back(act);
-      result.owner_by_path.emplace(act.full_path, comp.id);
     }
+    result.add_owner(act.full_path, comp.id);
   }
 }
 

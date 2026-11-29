@@ -749,7 +749,8 @@ client - it has to reach the owner too, or the most ordinary item in an
 aggregating entity is the one that cannot be read. Each collection recovers the
 owner from what the tree already records:
 ``AggregatedOperations::owner_by_path`` maps a ROS path to the member that owns
-the operation, and ``AggregatedData::owners_by_topic`` maps a topic path to the
+the operation (``more_owners_by_path`` to the others, when members on two
+gateways each run one at that path), and ``AggregatedData::owners_by_topic`` maps a topic path to the
 members that provide it. The dispatch is then identical:
 
 .. code-block:: text
@@ -871,7 +872,8 @@ the one member the peers list it under, read by one fan-out of the grouping's
 operations made only on that miss (``live_peer_operations``), and not made
 for a request with ``X-Medkit-No-Fan-Out``. Two members
 listing the bare id get the ``400`` the cache gives an ambiguous id, built by
-the same ``refuse_if_ambiguous``; none gets the local ``404``. A member half
+the same ``refuse_if_ambiguous``, two members at one ROS path on two gateways
+included, as each member's copy is kept; none gets the local ``404``. A member half
 followed by nothing is no member half and is never forwarded. The member
 answers for itself, its ``404`` included.
 
