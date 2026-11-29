@@ -40,8 +40,14 @@ launch arguments:
    * - ``params_file``
      - ``config/bringup_params.yaml``
      - Parameter file applied to the fault_manager (healing + black-box rosbag).
-       Point this at your own file to override. The gateway and bridges run with
-       their own configs; tune those via their launch args.
+       Point this at your own file to override. The bridges run with their own
+       configs; tune those via their launch args.
+   * - ``gateway_config_file``
+     - ``config/gateway_params.yaml``
+     - Parameter file applied to the gateway, over its defaults (plugins and
+       their settings, for example). One file can hold a ``fault_manager`` and
+       a ``ros2_medkit_gateway`` section and be passed as both
+       ``params_file`` and ``gateway_config_file``.
    * - ``server_host``
      - ``127.0.0.1``
      - Host to bind the gateway REST server (use ``0.0.0.0`` to expose it; see
