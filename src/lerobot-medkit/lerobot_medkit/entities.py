@@ -74,10 +74,11 @@ MAX_TOKEN = 64  # a component id may be 256 long; a topic name at most 255
 def topic_token(text):
     """Return `text` as one ROS 2 name token: A-Z a-z 0-9 _, not starting with a digit or `_`.
 
-    Any other character becomes `_`, runs of `_` become one, and a leading `_`
-    (a hidden topic) or digit gets `id_` in front. A token longer than
-    MAX_TOKEN keeps its start and gets a hash of the whole text, so two long
-    ids stay apart.
+    Any other character becomes `_`, runs of `_` become one, a leading or
+    trailing `_` is dropped (a leading one would hide the topic: `_wrist`
+    gives `wrist`), and a token that starts with a digit gets `id_` in front.
+    An empty token is `id`. A token longer than MAX_TOKEN keeps its start and
+    gets a hash of the whole text, so two long ids stay apart.
     """
     token = re.sub(r'_+', '_', re.sub(r'[^A-Za-z0-9_]', '_', str(text))).strip('_') or 'id'
     if token[0].isdigit():
