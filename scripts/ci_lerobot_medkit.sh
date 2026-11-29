@@ -40,8 +40,9 @@ case "${1:-}" in
     # The ROS-free tests: the package must import and work without rclpy.
     python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("rclpy") is not None)'
     cd src/lerobot-medkit
-    python -m pytest -p no:cacheprovider -rs tests/test_config.py tests/test_monitor.py \
-      tests/test_rollout.py tests/test_checks.py tests/test_faults.py | tee /tmp/lm_plain.log
+    # Every test file but the rclpy ones: a new ROS-free file runs here without a list to edit.
+    python -m pytest -p no:cacheprovider -rs tests --ignore-glob='tests/test_rclpy_*' \
+      | tee /tmp/lm_plain.log
     no_skips /tmp/lm_plain.log
     ;;
   ros)

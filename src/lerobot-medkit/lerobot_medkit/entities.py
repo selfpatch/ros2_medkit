@@ -25,6 +25,7 @@ All three are external entities: a fault reported with one of these ids as
 `source_id` is listed on that entity.
 """
 
+import hashlib
 import re
 
 VERSION = 1
@@ -67,18 +68,50 @@ def component_id(config, robot=None, robot_id=None):
     return f'{name}-lerobot'
 
 
+MAX_TOKEN = 64  # a component id may be 256 long; a topic name at most 255
+
+
+def topic_token(text):
+    """Return `text` as one ROS 2 name token: A-Z a-z 0-9 _, not starting with a digit or `_`.
+
+    Any other character becomes `_`, runs of `_` become one, and a leading `_`
+    (a hidden topic) or digit gets `id_` in front. A token longer than
+    MAX_TOKEN keeps its start and gets a hash of the whole text, so two long
+    ids stay apart.
+    """
+    token = re.sub(r'_+', '_', re.sub(r'[^A-Za-z0-9_]', '_', str(text))).strip('_') or 'id'
+    if token[0].isdigit():
+        token = 'id_' + token
+    if len(token) > MAX_TOKEN:
+        digest = hashlib.sha1(str(text).encode()).hexdigest()[:8]
+        token = f'{token[:MAX_TOKEN - 9].rstrip("_")}_{digest}'
+    return token
+
+
 def topic_namespace(config, component):
     """Where the policy app's topics go: `topics.namespace`, else /lerobot/<component>."""
-    return config.topics.namespace or '/lerobot/' + re.sub(r'[^A-Za-z0-9_]', '_', component)
+    return config.topics.namespace or '/lerobot/' + topic_token(component)
 
 
 def topic_names(config, component, input_features):
-    """Topic of each observation key the policy gets, plus action and inference_ms."""
+    """Return (topic of each observation key, plus action and inference_ms; keys left out).
+
+    Each part of a key (`observation.images.wrist-left`) is a token of its own
+    (`observation/images/wrist_left`). Two keys that give one topic: the second
+    is left out, and returned, so the caller can say so.
+    """
     ns = topic_namespace(config, component)
-    topics = {key: ns + '/' + key.replace('.', '/') for key in input_features}
+    topics, taken, clashes = {}, {f'{ns}/action', f'{ns}/inference_ms'}, []
+    for key in input_features:
+        topic = ns + '/' + '/'.join(topic_token(part) for part in str(key).split('.'))
+        if topic in taken:
+            clashes.append(key)
+            continue
+        taken.add(topic)
+        topics[key] = topic
     topics['action'] = f'{ns}/action'
     topics['inference_ms'] = f'{ns}/inference_ms'
-    return topics
+    return topics, clashes
 
 
 def describe(policy, config, robot=None, version=''):
@@ -103,7 +136,7 @@ def describe(policy, config, robot=None, version=''):
                 'id': f'{component}-policy',
                 'name': 'policy',
                 'description': f'{policy_type} policy' + (f' from {path}' if path else ''),
-                'topics': sorted(topic_names(config, component, _features(policy)).values())
+                'topics': sorted(topic_names(config, component, _features(policy))[0].values())
                 if config.topics.enabled
                 else [],
             },

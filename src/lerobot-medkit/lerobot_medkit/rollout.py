@@ -87,6 +87,7 @@ def install(config_path, rollout_module=None):
             policy, config, robot=robot, postprocess=getattr(ctx.policy, 'postprocessor', None)
         )
         holder['context'] = ctx
+        _watch_engine(getattr(ctx.policy, 'inference', None), monitor)
         logger.info(
             'lerobot_medkit: monitoring %s on %s as %s',
             type(policy).__name__,
@@ -127,6 +128,32 @@ def main(argv=None):
 
 
 SHUTDOWN_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT')  # ProcessSignalHandler's
+
+
+def _watch_engine(engine, monitor):
+    """Publish the actions `engine` hands the robot, and skip its warmup inferences.
+
+    `get_action` is where LeRobot's sync and asynchronous engines give the
+    control loop its next action, in robot units: the action topic then shows
+    what was sent, whatever the engine.
+    """
+    get_action = getattr(engine, 'get_action', None)
+    if get_action is None:
+        return
+    monitor.actions_from_engine = True
+
+    def get_action_published(*args, **kwargs):
+        action = get_action(*args, **kwargs)
+        if action is not None:
+            monitor.publish_action(action)
+        return action
+
+    engine.get_action = get_action_published
+    # The asynchronous engine runs warmup inferences first and throws their actions
+    # away; it sets this event once they are done. Other engines run none.
+    warmup_done = getattr(engine, '_compile_warmup_done', None)
+    if warmup_done is not None and hasattr(warmup_done, 'is_set'):
+        monitor.warming_up = lambda: not warmup_done.is_set()
 
 
 def _known_failure(holder):

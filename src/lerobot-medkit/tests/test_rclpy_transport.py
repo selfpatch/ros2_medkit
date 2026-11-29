@@ -216,3 +216,18 @@ def test_arrays_images_and_numbers_arrive_as_sent(topic):
         node.destroy_node()
         context.try_shutdown()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize('component', ['so101-lerobot', '101-lerobot', '_x-lerobot', 'a' * 256])
+def test_every_topic_name_is_one_rclpy_accepts(component):
+    # The names rclpy would refuse on create_publisher: the LeRobot side of every
+    # recording would then be missing.
+    from lerobot_medkit import from_dict
+    from lerobot_medkit.entities import topic_names
+    from rclpy.validate_full_topic_name import validate_full_topic_name
+
+    features = ['observation.state', 'observation.images.wrist-left', 'observation.images.0',
+                'observation.images._hidden', 'observation.images.' + 'c' * 200]
+    config = from_dict({'component_id': component})
+    for topic in topic_names(config, component, features)[0].values():
+        validate_full_topic_name(topic)  # raises InvalidTopicNameException
