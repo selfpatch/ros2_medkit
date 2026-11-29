@@ -25,7 +25,10 @@ collide with a primary App and run no node: ``idle_sensor``, and ``door_plc``,
 which is external, so its log scope is its bare id. Both declare an
 Area ``plant``, where the peer's Component ``brake-ecu`` hosts one node, and a
 Function ``aux``, whose peer side is one node with a parameter named
-``ns:gain``.
+``ns:gain``. The peer's App ``relay`` on ``remote-ecu`` and App ``spare`` on
+``spare-ecu`` collide with primary Apps; the ``relay`` node holds parameters
+named by their served ids (``secondary_gateway__relay:gain``,
+``secondary_gateway__spare:gain``).
 """
 
 import os
@@ -79,18 +82,31 @@ PLANT_CAL = 'plant_calibration'
 AUX = 'aux'
 COLON_APP = 'colon_params'
 COLON_PARAM = 'ns:gain'
-# A ROS 2 node whose one parameter name holds a colon, which rclpy and rclcpp accept.
-COLON_NODE = f"""
-import rclpy
-from rclpy.executors import ExternalShutdownException
-rclpy.init()
-node = rclpy.create_node('{COLON_APP}')
-node.declare_parameter('{COLON_PARAM}', 2.5)
-try:
-    rclpy.spin(node)
-except (KeyboardInterrupt, ExternalShutdownException):
-    pass
-"""
+RELAY = 'relay'
+RENAMED_RELAY = f'{PEER_NAME}__{RELAY}'
+SPARE = 'spare'
+RENAMED_SPARE = f'{PEER_NAME}__{SPARE}'
+
+
+def _param_node(name, parameters):
+    """Python source of a ROS 2 node `name` that declares `parameters`."""
+    declares = ''.join(f'node.declare_parameter({key!r}, {value!r})\n'
+                       for key, value in parameters.items())
+    return (
+        'import rclpy\n'
+        'from rclpy.executors import ExternalShutdownException\n'
+        'rclpy.init()\n'
+        f'node = rclpy.create_node({name!r})\n'
+        f'{declares}'
+        'try:\n'
+        '    rclpy.spin(node)\n'
+        'except (KeyboardInterrupt, ExternalShutdownException):\n'
+        '    pass\n')
+
+
+# Parameter names holding colons, which rclpy and rclcpp accept.
+COLON_NODE = _param_node(COLON_APP, {COLON_PARAM: 2.5})
+RELAY_NODE = _param_node(RELAY, {f'{RENAMED_RELAY}:gain': 1.5, f'{RENAMED_SPARE}:gain': 3.5})
 # An absolute URL on another host whose path reads like an entity URI.
 EXTERNAL_MANUAL = 'https://vendor.example/api/v1/components/ecu/manual'
 EXTERNAL_SHEET = f'https://vendor.example/api/v1/components/{PEER_COMPONENT}/datasheet'
@@ -120,6 +136,12 @@ apps:
     is_located_on: primary-ecu
   - id: {PLC}
     name: "Door PLC (primary)"
+    is_located_on: primary-ecu
+  - id: {RELAY}
+    name: "Relay (primary)"
+    is_located_on: primary-ecu
+  - id: {SPARE}
+    name: "Spare (primary)"
     is_located_on: primary-ecu
   - id: {LOCAL_CAL}
     name: "Local Calibration"
@@ -157,6 +179,8 @@ components:
   - id: brake-ecu
     name: "Brake ECU"
     area: {AREA}
+  - id: spare-ecu
+    name: "Spare ECU"
 apps:
   - id: {SHARED}
     name: "Shared (peer)"
@@ -183,6 +207,15 @@ apps:
     ros_binding:
       node_name: {COLON_APP}
       namespace: /chassis/aux
+  - id: {RELAY}
+    name: "Relay (peer)"
+    is_located_on: {PEER_COMPONENT}
+    ros_binding:
+      node_name: {RELAY}
+      namespace: /chassis/relay
+  - id: {SPARE}
+    name: "Spare (peer)"
+    is_located_on: spare-ecu
   - id: {PLANT_CAL}
     name: "Plant Calibration"
     is_located_on: brake-ecu
@@ -250,6 +283,9 @@ def generate_test_description():
         node('demo_calibration_service', 'calibration', '/chassis/plant', peer_env),
         ExecuteProcess(
             cmd=[sys.executable, '-c', COLON_NODE, '--ros-args', '-r', '__ns:=/chassis/aux'],
+            additional_env=peer_env, output='screen'),
+        ExecuteProcess(
+            cmd=[sys.executable, '-c', RELAY_NODE, '--ros-args', '-r', '__ns:=/chassis/relay'],
             additional_env=peer_env, output='screen'),
         create_fault_manager_node(rosbag_enabled=False),
         create_fault_manager_node(rosbag_enabled=False, extra_env=peer_env),
@@ -432,7 +468,7 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
 
     # ------------------------------------ configurations of a forwarded entity
 
-    def _remote_ecu_item(self, source):
+    def _remote_ecu_item(self, source, name=None):
         response = requests.get(
             f'{PRIMARY_URL}/components/{PEER_COMPONENT}/configurations', timeout=15)
         self.assertEqual(response.status_code, 200, response.text)
@@ -440,7 +476,7 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         items = [
             item for item in response.json().get('items', [])
             if item.get('x-medkit', {}).get('source') == source
-            and '/' not in item.get('name', '/')]
+            and '/' not in item.get('name', '/') and name in (None, item.get('name'))]
         self.assertTrue(items, response.text)
         return items[0]
 
@@ -450,10 +486,29 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
             f'{quote(config_id, safe="")}', timeout=15)
 
     def test_a_forwarded_configuration_id_names_its_member_as_served_and_addresses_it(self):
-        item = self._remote_ecu_item(RENAMED)
+        item = self._remote_ecu_item(RENAMED, 'use_sim_time')
         self.assertEqual(item.get('id'), f'{RENAMED}:{item.get("name")}', item)
         response = self._remote_ecu_value(item['id'])
         self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['id'], item['id'], response.text)
+        written = requests.put(
+            f'{PRIMARY_URL}/components/{PEER_COMPONENT}/configurations/'
+            f'{quote(item["id"], safe="")}', json={'data': False}, timeout=15)
+        self.assertEqual(written.status_code, 200, written.text)
+        self.assertEqual(written.json()['id'], item['id'], written.text)
+
+    def test_a_parameter_named_by_its_apps_served_id_is_read_on_that_app(self):
+        config_id = f'{RENAMED_RELAY}:gain'
+        response = requests.get(
+            f'{PRIMARY_URL}/apps/{RENAMED_RELAY}/configurations/{quote(config_id, safe="")}',
+            timeout=15)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json().get('data'), 1.5, response.text)
+
+    def test_a_parameter_named_by_a_non_members_served_id_is_read_on_a_component(self):
+        response = self._remote_ecu_value(f'{RENAMED_SPARE}:gain')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json().get('data'), 3.5, response.text)
 
     def test_a_forwarded_configuration_value_names_its_app_as_served(self):
         name = self._remote_ecu_item(RENAMED).get('name')

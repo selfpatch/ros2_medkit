@@ -527,8 +527,8 @@ classification pass over the full Component set:
     ``x-medkit.parameters``, and of each item ``x-medkit.source`` with the
     member half of an ``id`` qualified by that source (``<source>:<name>``);
     ``entity_id`` and each ``results`` entry's ``app_id`` of a reset's
-    multi-status; ``x-medkit.entity_id`` and ``x-medkit.source_app`` of a
-    value;
+    multi-status; ``x-medkit.entity_id``, ``x-medkit.source_app`` and the
+    member half of an ``id`` qualified by that member of a value;
   - ``/faults``: ``x-medkit.entity_id`` and ``x-medkit.aggregation_sources``
     of the list, ``bulk_data_uri`` of each ``environment_data.snapshots``
     entry of a fault, a path below the API root;
@@ -547,13 +547,19 @@ classification pass over the full Component set:
   ``x-medkit.entity_id`` names the route entity, the entries of
   ``source_ids`` and ``aggregation_sources`` the route entity or a member. An
   entry that is a node FQN (``/ns/node``, a log or fault source) is passed on
-  as sent.
+  as sent. A log or fault scope holds an external App's or Component's own id
+  but never an Area's or a Function's, so on an Area or Function route an
+  entry of the route's id names a member (Component ``x`` in Area ``x``).
   A reference to an entity not served here is removed: the field, or the
   entry of a list. A configuration id a client sends back with a served member
   half (``peer__x:gain``) is sent to the peer with the peer's id for the
   member (``x:gain``, ``configuration_on_peer``), so the id the list names
-  addresses the item. Only a JSON body is read, its media type matched in any
-  case, and under ``bulk-data`` only an error, a nested route's included: a
+  addresses the item; the value the peer answers echoes that id, and is named
+  by the served member again. Only the member of an Area, a Component or a
+  Function routed to that peer is translated: any other half is part of the
+  parameter's name (``peer__x:gain`` on the App ``peer__x``). Only a JSON body
+  is read, its media type (subtype ``json`` or suffix ``+json``) matched in
+  any case, and under ``bulk-data`` only an error, a nested route's included: a
   download is the peer's file, which may itself be JSON. A body past
   the depth or value bound below is passed on as sent: it cannot be parsed and
   serialized safely, and a large ROS message value, an image read, is an

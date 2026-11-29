@@ -396,10 +396,8 @@ class ServedIdWalk {
       entity_ids(body, false);
       if (list) {
         configuration_list(body, route);
-      } else if (auto * xm = x_medkit_of(body)) {
-        field(*xm, "source_app", [this](nlohmann::json & value) {
-          return member(value);
-        });
+      } else {
+        member_qualified(body, "source_app");
       }
     } else if (collection == "faults") {
       entity_ids(body, false);
@@ -515,20 +513,28 @@ class ServedIdWalk {
   /// which takes the served member too: the single-item routes split the id the
   /// same way.
   void configuration_item(nlohmann::json & item) {
-    auto * xm = x_medkit_of(item);
-    if (xm == nullptr || !xm->contains("source") || !(*xm)["source"].is_string()) {
+    member_qualified(item, "source");
+  }
+
+  /// `x-medkit.<key>` of `record`, the member a configuration is read from
+  /// (`source` of an item, `source_app` of a value), and the member half of
+  /// the record's `id` when that member qualifies it. A value echoes the id
+  /// the peer was sent (configuration_on_peer), so it takes the served member.
+  void member_qualified(nlohmann::json & record, const char * key) {
+    auto * xm = x_medkit_of(record);
+    if (xm == nullptr || !xm->contains(key) || !(*xm)[key].is_string()) {
       return;
     }
-    const std::string source = (*xm)["source"].get<std::string>();
-    if (member((*xm)["source"])) {
-      xm->erase("source");
+    const std::string source = (*xm)[key].get<std::string>();
+    if (member((*xm)[key])) {
+      xm->erase(key);
       return;
     }
-    const std::string & served = (*xm)["source"].get_ref<const std::string &>();
-    if (served == source || !item.contains("id") || !item["id"].is_string()) {
+    const std::string & served = (*xm)[key].get_ref<const std::string &>();
+    if (served == source || !record.contains("id") || !record["id"].is_string()) {
       return;
     }
-    const std::string & qualified = item["id"].get_ref<const std::string &>();
+    const std::string & qualified = record["id"].get_ref<const std::string &>();
     if (qualified.size() <= source.size() || qualified.compare(0, source.size(), source) != 0 ||
         qualified[source.size()] != ':') {
       return;
@@ -537,7 +543,7 @@ class ServedIdWalk {
     if (!charge(qualified, served_id)) {
       return;
     }
-    item["id"] = std::move(served_id);
+    record["id"] = std::move(served_id);
   }
 
   /// The `bulk_data_uri` of each snapshot of a fault's `environment_data`.
