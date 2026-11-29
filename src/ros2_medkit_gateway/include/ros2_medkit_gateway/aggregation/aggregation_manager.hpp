@@ -288,8 +288,10 @@ class AggregationManager {
    * @brief Remove every discovered peer unhealthy for `discovered_peer_expiry_ms` or longer
    *
    * Thread-safe. Reads the health of the last check_all_health(): a peer is
-   * counted unhealthy from the first call that finds it so, and a call that
-   * finds it healthy resets the count. Static peers are never removed.
+   * counted unhealthy from the first call that finds it so, or from an earlier
+   * failed read in fetch_and_merge_peer_entities() whose second health check
+   * failed too. A call that finds it healthy resets the count. Static peers
+   * are never removed.
    */
   void expire_discovered_peers();
 
