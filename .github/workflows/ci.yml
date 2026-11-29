@@ -184,6 +184,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-results-${{ matrix.ros_distro }}
+          retention-days: 7
           path: |
             log/
             build/*/test_results/
@@ -332,6 +333,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-results-graph-watchdog-${{ matrix.ros_distro }}
+          retention-days: 7
           path: |
             log/
             build/*/test_results/
@@ -465,6 +467,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-results-postgres-${{ matrix.ros_distro }}
+          retention-days: 7
           path: |
             log/
             build/*/test_results/
@@ -599,6 +602,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-results-jazzy-test
+          retention-days: 7
           path: |
             log/
             build/*/test_results/
@@ -974,6 +978,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
+          retention-days: 7
           path: coverage_html/
 
       # Last, so everything above is recorded first. The merged report is still
