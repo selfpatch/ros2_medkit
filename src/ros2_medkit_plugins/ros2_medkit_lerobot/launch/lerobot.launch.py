@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ros2_medkit for LeRobot: bringup.launch.py with the lerobot plugin, healing and recording.
+"""
+ros2_medkit for LeRobot: bringup.launch.py with the lerobot plugin, healing and recording.
 
     ros2 launch ros2_medkit_lerobot lerobot.launch.py [extra_params_file:=mine.yaml]
 
@@ -131,7 +132,8 @@ def _bringup_path():
 
 
 def bringup_arguments():
-    """Return bringup.launch.py's arguments, less the two this file sets.
+    """
+    Return bringup.launch.py's arguments, less the two this file sets.
 
     Declared here as bringup declares them (one default, bringup's), so
     `--show-args` lists them, and passed on to it.
