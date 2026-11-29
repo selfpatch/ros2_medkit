@@ -12,10 +12,10 @@ services:
     environment:
       - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}
       # The ACT checkpoint, from the Hugging Face Hub at a pinned revision. Set
-      # POLICY_PATH=/opt/policy (and POLICY_REVISION=) to use one you trained,
+      # POLICY_PATH=/opt/policy and an empty POLICY_REVISION= to use one you trained,
       # mounted below.
       - POLICY_PATH=${POLICY_PATH:-selfpatch/lerobot-so101-act}
-      - POLICY_REVISION=${POLICY_REVISION:-da213ef03c25be3a4bfc2ec8b1ec9c5624403326}
+      - POLICY_REVISION=${POLICY_REVISION-da213ef03c25be3a4bfc2ec8b1ec9c5624403326}
       - ROBOT_ID=${ROBOT_ID:-so101}
     volumes:
       - ${POLICY_DIR:-./policy}:/opt/policy:ro
