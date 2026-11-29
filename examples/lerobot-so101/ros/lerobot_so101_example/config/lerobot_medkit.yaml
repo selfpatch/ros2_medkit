@@ -3,7 +3,7 @@
 lerobot_medkit:
   transport: rclpy
   slow_inference:
-    # One ACT inference takes 79-90 ms on a laptop CPU: two in a row above 300 ms
+    # One ACT inference takes 79-90 ms on a laptop CPU: a mean of two inferences above 300 ms
     # is a slow model. The policy re-plans every 50 steps, so each inference is
     # timed, not each step.
     max_ms: 300.0

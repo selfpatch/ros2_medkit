@@ -29,9 +29,10 @@ An image with the stamp of the previous one is the same moment sent again (the
 simulation repeats its observation while it waits for a command) and is not
 counted. A frozen camera sends the same pixels under new stamps.
 
-A status goes out when it changes; OK is repeated every `diagnostics_period_sec`.
-ERROR is not repeated: the bridge forwards every message, so an ERROR repeated
-each second would need as many OKs to heal as the fault lasted seconds.
+A status goes out once the camera's first frame is checked, then only when it
+changes. Nothing is repeated: the bridge forwards every message, and lerobot-medkit
+reports the same code on the same node from the policy's side, so an OK repeated
+while the policy still sees the camera frozen would pass that fault.
 """
 
 import hashlib
@@ -65,11 +66,10 @@ class CameraMonitor(Node):
         super().__init__('camera_monitor')
         self.declare_parameter('robot_ns', '/so101/so101_sim')
         self.declare_parameter('frozen_frames', 10)
-        self.declare_parameter('diagnostics_period_sec', 5.0)
         ns = self.get_parameter('robot_ns').value
         self._topics = {c: f'{ns}/camera/{c}/image_raw' for c in CAMERAS}
         self._checks = {c: FrozenCheck() for c in CAMERAS}
-        self._frozen = dict.fromkeys(CAMERAS, False)
+        self._frozen = dict.fromkeys(CAMERAS)  # None until the first frame is checked
         self._stamps = dict.fromkeys(CAMERAS)
         self._sources = {}
         self._diag_pub = self.create_publisher(DiagnosticArray, '/diagnostics', 10)
@@ -77,12 +77,6 @@ class CameraMonitor(Node):
             self.create_subscription(
                 Image, self._topics[camera], lambda m, c=camera: self._on_image(c, m), 10
             )
-        self.create_timer(
-            float(self.get_parameter('diagnostics_period_sec').value), self._repeat_ok
-        )
-
-    def _repeat_ok(self):
-        self._publish([c for c in CAMERAS if not self._frozen[c] and c in self._sources])
 
     def _source(self, camera):
         """Return the node that publishes `camera`'s images, once the graph shows exactly one."""
@@ -107,8 +101,11 @@ class CameraMonitor(Node):
         same = self._checks[camera].update(bytes(msg.data))
         frozen = same >= int(self.get_parameter('frozen_frames').value)
         if frozen != self._frozen[camera]:
+            first = self._frozen[camera] is None
             self._frozen[camera] = frozen
-            if frozen:
+            if first and not frozen:
+                pass  # the first state, fine: sent, nothing to log
+            elif frozen:
                 self.get_logger().warning(f'{camera} camera: the last {same} frames are identical')
             else:
                 self.get_logger().info(f'{camera} camera: frames change again')

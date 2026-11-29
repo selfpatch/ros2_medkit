@@ -102,8 +102,6 @@ def generate_launch_description():
                     # since authentication is off.
                     'server_host': '0.0.0.0',
                     'allow_unauthenticated_remote': 'true',
-                    # Laid over lerobot.launch.py's own settings.
-                    'extra_params_file': os.path.join(config, 'fault_manager.yaml'),
                 }.items(),
                 condition=IfCondition(LaunchConfiguration('medkit')),
             ),
@@ -151,7 +149,8 @@ def generate_launch_description():
                         'rollout_command': rollout_command(config),
                         'checkpoint': f'{policy}@{revision}' if revision else policy,
                         'results_file': LaunchConfiguration('results_file'),
-                        'component_id': f"{os.environ.get('ROBOT_ID', 'so101')}-lerobot",
+                        'robot_id': os.environ.get('ROBOT_ID', 'so101'),
+                        'medkit_config': os.path.join(config, 'lerobot_medkit.yaml'),
                     }
                 ],
             ),
