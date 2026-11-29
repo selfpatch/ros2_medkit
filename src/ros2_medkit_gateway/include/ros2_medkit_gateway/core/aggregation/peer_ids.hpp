@@ -359,7 +359,10 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
 /// `x-medkit.entity_id` names the route entity; entity URIs are read as
 /// served_entity_uri reads them, member IDs as served_member_id does, and an
 /// entry of `source_ids` or `aggregation_sources` names the route entity or a
-/// member; an entry that is a node FQN (starts with `/`) is not read.
+/// member; an entry that is a node FQN (starts with `/`) is not read. In the
+/// `aggregation_sources` of a log or fault list on an Area or Function route,
+/// an entry of the route's ID names a member: the scope holds no Area or
+/// Function itself.
 ///
 /// A reference to an entity this gateway does not serve is removed: the field,
 /// or the entry of a list. Each replacement is charged against
