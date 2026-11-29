@@ -280,8 +280,11 @@ are ignored.
      - List of human-readable names for peers (e.g.,
        ``["arm_controller", "base_platform"]``).
        Used as prefix for collision resolution (e.g., ``peername__entity_id``)
-       and in the routing table. Must be unique across all peers and a valid
-       entity ID (``A-Z``, ``a-z``, ``0-9``, ``_``, ``-``).
+       and in the routing table. Must be unique across all peers. Each name is
+       checked against the entity ID rule (``A-Z``, ``a-z``, ``0-9``, ``_``,
+       ``-``) at startup: one that breaks it is logged as a warning and the
+       gateway starts, but its colliding entities are left out (see "A
+       prefixed ID that is taken, or too long" below).
 
 Scenario Examples
 -----------------
