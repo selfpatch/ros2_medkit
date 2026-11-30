@@ -224,6 +224,13 @@ def test_environment_export_names_the_primary_and_the_extras():
     assert 'MEDKIT_SECONDARY_DOMAINS' not in env
 
 
+def test_an_inherited_static_peer_list_is_dropped():
+    env = {'ROS_DISTRO': 'jazzy', 'ROS_STATIC_PEERS': '10.0.0.5;10.0.0.6'}
+    medkit_domain.apply_to_environ([7], env)
+    assert 'ROS_STATIC_PEERS' not in env
+    assert env['ROS_AUTOMATIC_DISCOVERY_RANGE'] == 'LOCALHOST'
+
+
 def test_a_refused_bind_is_not_reported_as_contention(monkeypatch):
     # domain_coordinator throws the errno away, so a machine that refuses the
     # bind outright looks exactly like a busy band from above. Reported as

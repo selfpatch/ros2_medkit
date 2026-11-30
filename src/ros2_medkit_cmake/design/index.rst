@@ -252,8 +252,9 @@ DDS discovery on its own host: ``apply_to_environ`` sets
 ``ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST``, or ``ROS_LOCALHOST_ONLY=1`` on Humble, which
 reads only the older variable. On Humble it also appends ``MaxAutoParticipantIndex`` 120 to
 ``CYCLONEDDS_URI``: ``lo`` has no multicast, so CycloneDDS gives each participant of a domain an
-index and refuses one past the default limit of 9. Nothing a test starts needs discovery beyond
-its host. Without
+index and refuses one past the default limit of 9. ``apply_to_environ`` also removes an inherited
+``ROS_STATIC_PEERS``. A remote host that lists this host in its own ``ROS_STATIC_PEERS`` can still
+reach the tests. Nothing a test starts needs discovery beyond its host. Without
 this, a demo stack in another container on the same bridge and domain answered a test's
 ``/fault_manager/report_fault`` calls in place of the test's own fault manager.
 
