@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_client.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
@@ -2314,6 +2315,20 @@ TEST(PeerClientThreadLimit, a_lookup_thread_that_cannot_start_is_not_reported_as
   const auto message = body.value("message", "");
   EXPECT_NE(message.find("no thread could start"), std::string::npos) << message;
   EXPECT_EQ(message.find("does not resolve"), std::string::npos) << message;
+}
+
+TEST(AggregationManagerThreadLimit, a_peer_announced_when_no_thread_can_start_is_added_by_its_next_announcement) {
+  AggregationConfig config;
+  config.enabled = true;
+  AggregationManager manager(config);
+  {
+    NoThreadCanStart no_thread;
+    // The mDNS browse thread makes this call; an exception out of it ends the gateway.
+    EXPECT_NO_THROW(manager.add_discovered_peer("http://192.168.1.50:8081", "announced_peer"));
+    EXPECT_EQ(manager.peer_count(), 0u);
+  }
+  manager.add_discovered_peer("http://192.168.1.50:8081", "announced_peer");
+  EXPECT_EQ(manager.peer_count(), 1u);
 }
 
 TEST(PeerClientFetchDeadline, a_stalled_lookup_ends_with_the_fetch_deadline) {

@@ -1224,7 +1224,9 @@ Key Classes
     stops side by side and returns when the slowest has. When no thread can
     start for a ``stop()`` (the thread limit), the socket shutdown alone ends
     the request: the reaper tries the ``stop()`` again on its next pass, and
-    ``stop_all()`` leaves that client with its socket shut. A request cancelled
+    ``stop_all()`` leaves that client with its socket shut. A peer discovered
+    over mDNS whose reaper cannot start is not added: the gateway logs a
+    warning, and the peer's next announcement tries again. A request cancelled
     before it had a socket is cancelled again every 100 ms until it returns. The SSE relay has no deadline: a
     stream has no last byte.
 

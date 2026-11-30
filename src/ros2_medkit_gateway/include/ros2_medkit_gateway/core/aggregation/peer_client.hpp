@@ -206,6 +206,7 @@ struct PeerTimeouts {
  */
 class PeerCallRegistry {
  public:
+  /// Starts the reaper; throws std::system_error when it cannot start.
   PeerCallRegistry();
   /// Stops the reaper and waits for it.
   ~PeerCallRegistry();
@@ -271,7 +272,7 @@ class PeerCallRegistry {
   std::condition_variable stopped_;
   std::unordered_map<httplib::Client *, Call> calls_;
   bool stopping_{false};
-  /// Last, so it starts once everything it reads exists.
+  /// Started in the constructor body, once everything it reads exists.
   std::thread reaper_;
 };
 
@@ -295,6 +296,7 @@ class PeerClient {
    * @param forward_auth Whether to forward Authorization headers to this peer
    * @param peer_auth_header Authorization value for calls this gateway makes on
    * its own behalf; empty sends none
+   * @throws std::system_error when its reaper thread cannot start (the thread limit)
    */
   PeerClient(const std::string & url, const std::string & name, PeerTimeouts timeouts, bool forward_auth = false,
              std::string peer_auth_header = "");

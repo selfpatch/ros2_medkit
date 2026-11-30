@@ -22,6 +22,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -323,7 +324,19 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
   // credential is the leak forward_auth already refuses to risk. A discovered
   // peer that requires authentication therefore stays unreachable, which is
   // the safe way round.
-  peers_.push_back(std::make_shared<PeerClient>(url, name, config_.peer_timeouts(), config_.forward_auth, ""));
+  std::shared_ptr<PeerClient> peer;
+  try {
+    peer = std::make_shared<PeerClient>(url, name, config_.peer_timeouts(), config_.forward_auth, "");
+  } catch (const std::system_error & e) {
+    // The client's reaper thread could not start. This runs on the mDNS browse
+    // thread, where an escaping exception ends the gateway.
+    MEDKIT_LOG_WARN(logger_,
+                    "Aggregation: discovered peer '%s' at %s not added - no thread could start for its client "
+                    "(%s); its next announcement tries again",
+                    name.c_str(), url.c_str(), e.what());
+    return;
+  }
+  peers_.push_back(std::move(peer));
 }
 
 void AggregationManager::remove_discovered_peer(const std::string & name) {

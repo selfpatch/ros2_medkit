@@ -22,8 +22,8 @@
 /// process on demand. Both are null in the gateway, and then do nothing.
 namespace ros2_medkit_gateway::peer_test_seams {
 
-/// Called before PeerCallRegistry starts a stop() thread and before
-/// PeerResolver starts a lookup thread. A test sets one that throws
+/// Called before PeerCallRegistry starts its reaper or a stop() thread, and
+/// before PeerResolver starts a lookup thread. A test sets one that throws
 /// std::system_error, as starting a thread does at the thread limit.
 extern std::atomic<void (*)()> before_thread_start;
 
