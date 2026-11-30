@@ -43,11 +43,18 @@ launch arguments:
        Point this at your own file to override. The bridges run with their own
        configs; tune those via their launch args.
    * - ``gateway_config_file``
-     - ``config/gateway_params.yaml``
+     - ``config_file`` if given, else ``config/gateway_params.yaml``
      - Parameter file applied to the gateway, over its defaults (plugins and
        their settings, for example). One file can hold a ``fault_manager`` and
        a ``ros2_medkit_gateway`` section and be passed as both
-       ``params_file`` and ``gateway_config_file``.
+       ``params_file`` and ``gateway_config_file``. With a file other than the
+       shipped one, the default ``cors_allowed_origins`` is not applied: the
+       file's ``cors.allowed_origins`` is, and without it CORS is off (pass
+       ``cors_allowed_origins`` to set it). The launch file always sets
+       ``server.host``, ``server.port``, ``refresh_interval_ms`` (30000) and
+       ``server.allow_unauthenticated_remote`` from its arguments, over the same
+       keys in the file (unless the file's section comes after a ``/**``
+       section; see :doc:`plugin-system`, "Loading the plugin").
    * - ``server_host``
      - ``127.0.0.1``
      - Host to bind the gateway REST server (use ``0.0.0.0`` to expose it; see
