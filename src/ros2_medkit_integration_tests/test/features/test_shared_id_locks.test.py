@@ -15,17 +15,19 @@
 
 """Locks over an id an App and a Component share: faults, and an App that left.
 
-Hybrid discovery. The manifest declares the external Components ``ext_unit``
-and ``ghost``. The test data provider plugin introspects an external App
-``ext_unit`` on its own Component ``test_plc``: the App and the Component of
-one id are unrelated, and both claim a fault reported under the bare id. The
-test creates the ROS node ``ghost``, served as the runtime App ``ghost``, and
-destroys it.
+Hybrid discovery. The manifest declares the external Components ``ext_unit``,
+``ghost`` and ``shade``. The test data provider plugin introspects an external
+App ``ext_unit`` on its own Component ``test_plc``: the App and the Component
+of one id are unrelated, and both claim a fault reported under the bare id.
+The test creates the ROS nodes ``ghost`` and ``shade``, served as runtime Apps
+of those ids, and destroys them.
 
 - A ``faults`` lock on either entity of an id blocks a clear of the fault by
   other clients through both.
 - A ``bulk-data`` lock on an App keeps guarding the files of its id after the
   App left discovery, until the lock expires.
+- The lock routes of the Component do not list or release the lock of the App
+  that left: a lock is held on the type and id the route names.
 """
 
 import os
@@ -47,6 +49,7 @@ from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
 EXT = 'ext_unit'
 GHOST = 'ghost'
+SHADE = 'shade'
 NODE_NAMESPACE = '/transient'
 
 MANIFEST = """
@@ -68,6 +71,10 @@ components:
     external: true
   - id: ghost
     name: "Ghost housing"
+    area: cell
+    external: true
+  - id: shade
+    name: "Shade housing"
     area: cell
     external: true
 """
@@ -120,7 +127,7 @@ class TestSharedIdLocks(GatewayTestCase):
         super().setUpClass()
         comps = [c['id'] for c in
                  requests.get(f'{cls.BASE_URL}/components', timeout=5).json().get('items', [])]
-        for comp in (EXT, GHOST):
+        for comp in (EXT, GHOST, SHADE):
             assert comp in comps, f'manifest component {comp} missing: {comps}'
         rclpy.init()
         cls._node = rclpy.create_node('shared_id_locks_fault_reporter')
@@ -259,6 +266,49 @@ class TestSharedIdLocks(GatewayTestCase):
             f'DELETE /components/{GHOST}/bulk-data by client-b after App {GHOST} left, with '
             f"client-a's bulk-data lock on it unexpired: {after.status_code} {after.text}")
         self.assertIn(item, listed, 'the file client-a uploaded under its lock was deleted')
+
+    def test_owner_reaches_no_lock_of_an_app_that_left(self):
+        """The owner of a lock on App x, after App x left, through the lock routes of x."""
+        shade = rclpy.create_node(SHADE, namespace=NODE_NAMESPACE)
+        try:
+            self.poll_endpoint(f'/apps/{SHADE}', timeout=30.0)
+            lock_id = self._lock('apps', SHADE, 'client-a', ['bulk-data'])
+        finally:
+            shade.destroy_node()
+
+        self._wait_until_app_left(SHADE)
+        owner = {'X-Client-Id': 'client-a'}
+        list_app = requests.get(f'{self.BASE_URL}/apps/{SHADE}/locks', headers=owner, timeout=5)
+        list_comp = requests.get(
+            f'{self.BASE_URL}/components/{SHADE}/locks', headers=owner, timeout=5)
+        read_comp = requests.get(
+            f'{self.BASE_URL}/components/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
+        release_comp = requests.delete(
+            f'{self.BASE_URL}/components/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
+        release_app = requests.delete(
+            f'{self.BASE_URL}/apps/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
+        upload = requests.post(
+            f'{self.BASE_URL}/components/{SHADE}/bulk-data/calibration',
+            files={'file': ('cal.bin', b'\x03', 'application/octet-stream')},
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+
+        self.assertEqual(list_app.status_code, 400, f'GET /apps/{SHADE}/locks: {list_app.text}')
+        self.assertEqual(
+            (list_comp.status_code, [lk.get('id') for lk in list_comp.json().get('items', [])]),
+            (200, []), f'GET /components/{SHADE}/locks: {list_comp.text}')
+        self.assertEqual(
+            read_comp.status_code, 404,
+            f'GET /components/{SHADE}/locks/{lock_id}: {read_comp.text}')
+        self.assertEqual(
+            release_comp.status_code, 404,
+            f'DELETE /components/{SHADE}/locks/{lock_id}: {release_comp.text}')
+        self.assertEqual(
+            release_app.status_code, 400,
+            f'DELETE /apps/{SHADE}/locks/{lock_id}: {release_app.text}')
+        self.assertEqual(
+            (upload.status_code, _error_code(upload)), (409, 'lock-broken'),
+            f'POST /components/{SHADE}/bulk-data by client-b while the lock on App {SHADE} '
+            f'is unexpired: {upload.status_code} {upload.text}')
 
 
 @launch_testing.post_shutdown_test()
