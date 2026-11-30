@@ -592,15 +592,16 @@ AggregatedOperations ThreadSafeEntityCache::get_component_operations(const std::
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Add component's own operations first
-  collect_operations_from_component(*comp_slot, seen_paths, result);
+  collect_operations_from_component(*comp_slot, seen_service_paths, seen_action_paths, result);
 
   // Add operations from hosted apps
   const std::vector<uint32_t> * app_slots = component_to_apps_.find(component_id);
   if (app_slots) {
-    collect_operations_from_apps(*app_slots, seen_paths, result);
+    collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
     // Mark as aggregated if we collected from apps
     if (!app_slots->empty()) {
       result.is_aggregated = true;
@@ -621,7 +622,8 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Get all components in this area
   const std::vector<uint32_t> * comp_slots = area_to_components_.find(area_id);
@@ -634,12 +636,12 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
       const auto & comp = components_[comp_slot];
 
       // Add component's own operations
-      collect_operations_from_component(comp_slot, seen_paths, result);
+      collect_operations_from_component(comp_slot, seen_service_paths, seen_action_paths, result);
 
       // Add operations from component's apps
       const std::vector<uint32_t> * app_slots = component_to_apps_.find(comp.id);
       if (app_slots) {
-        collect_operations_from_apps(*app_slots, seen_paths, result);
+        collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
       }
     }
   }
@@ -658,12 +660,13 @@ AggregatedOperations ThreadSafeEntityCache::get_function_operations(const std::s
     return result;
   }
 
-  std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::string> seen_service_paths;
+  std::unordered_set<std::string> seen_action_paths;
 
   // Get all apps implementing this function
   const std::vector<uint32_t> * app_slots = function_to_apps_.find(function_id);
   if (app_slots) {
-    collect_operations_from_apps(*app_slots, seen_paths, result);
+    collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
   }
 
   return result;
@@ -1180,7 +1183,8 @@ void ThreadSafeEntityCache::rebuild_operation_index() {
 // ============================================================================
 
 void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
-                                                         std::unordered_set<std::string> & seen_paths,
+                                                         std::unordered_set<std::string> & seen_service_paths,
+                                                         std::unordered_set<std::string> & seen_action_paths,
                                                          AggregatedOperations & result) const {
   for (uint32_t slot : app_slots) {
     if (!apps_.is_live(slot)) {
@@ -1190,25 +1194,27 @@ void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint3
     result.source_ids.push_back(app.id);
     result.source_types.push_back(SovdEntityType::APP);
 
-    // A path another member already listed is listed once, and the App is one
-    // more owner of it: on another gateway's graph it is another operation.
+    // A path another member already listed for the same kind is listed once,
+    // and the App is one more owner of it: on another gateway's graph it is
+    // another operation.
     for (const auto & svc : app.services) {
-      if (seen_paths.insert(svc.full_path).second) {
+      if (seen_service_paths.insert(svc.full_path).second) {
         result.services.push_back(svc);
       }
-      result.add_owner(svc.full_path, app.id);
+      result.add_owner(OperationKind::SERVICE, svc.full_path, app.id);
     }
     for (const auto & act : app.actions) {
-      if (seen_paths.insert(act.full_path).second) {
+      if (seen_action_paths.insert(act.full_path).second) {
         result.actions.push_back(act);
       }
-      result.add_owner(act.full_path, app.id);
+      result.add_owner(OperationKind::ACTION, act.full_path, app.id);
     }
   }
 }
 
 void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot,
-                                                              std::unordered_set<std::string> & seen_paths,
+                                                              std::unordered_set<std::string> & seen_service_paths,
+                                                              std::unordered_set<std::string> & seen_action_paths,
                                                               AggregatedOperations & result) const {
   if (!components_.is_live(comp_slot)) {
     return;
@@ -1219,16 +1225,16 @@ void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot
   result.source_types.push_back(SovdEntityType::COMPONENT);
 
   for (const auto & svc : comp.services) {
-    if (seen_paths.insert(svc.full_path).second) {
+    if (seen_service_paths.insert(svc.full_path).second) {
       result.services.push_back(svc);
     }
-    result.add_owner(svc.full_path, comp.id);
+    result.add_owner(OperationKind::SERVICE, svc.full_path, comp.id);
   }
   for (const auto & act : comp.actions) {
-    if (seen_paths.insert(act.full_path).second) {
+    if (seen_action_paths.insert(act.full_path).second) {
       result.actions.push_back(act);
     }
-    result.add_owner(act.full_path, comp.id);
+    result.add_owner(OperationKind::ACTION, act.full_path, comp.id);
   }
 }
 

@@ -267,32 +267,40 @@ struct ResolvedOperation {
   bool found() const {
     return service.has_value() || action.has_value();
   }
+
+  /// The kind of the operation found. Meaningful only when found().
+  OperationKind kind() const {
+    return service.has_value() ? OperationKind::SERVICE : OperationKind::ACTION;
+  }
 };
 
 /// Resolve `parsed` against the entity's operations.
 ///
 /// A member half selects among same-named operations using the owners recorded
-/// per full ROS path, and an item half that is a ROS path selects one outright.
+/// per kind and full ROS path, and an item half that is a ROS path selects one
+/// outright.
 /// A bare short name keeps the first match, which is the only thing it can mean
 /// when it is unique and the only thing this gateway did before.
 ResolvedOperation resolve_operation(const AggregatedOperations & ops, const http::MemberQualifiedId & parsed) {
-  const auto owned_by_target = [&ops, &parsed](const std::string & full_path) {
+  const auto owned_by_target = [&ops, &parsed](OperationKind kind, const std::string & full_path) {
     if (!parsed.has_member) {
       return true;
     }
-    const auto owners = ops.owners_of(full_path);
+    const auto owners = ops.owners_of(kind, full_path);
     return std::find(owners.begin(), owners.end(), parsed.member_id) != owners.end();
   };
 
   ResolvedOperation resolved;
   for (const auto & svc : ops.services) {
-    if (http::operation_item_id_names(svc.name, svc.full_path, parsed.item_id) && owned_by_target(svc.full_path)) {
+    if (http::operation_item_id_names(svc.name, svc.full_path, parsed.item_id) &&
+        owned_by_target(OperationKind::SERVICE, svc.full_path)) {
       resolved.service = svc;
       return resolved;
     }
   }
   for (const auto & act : ops.actions) {
-    if (http::operation_item_id_names(act.name, act.full_path, parsed.item_id) && owned_by_target(act.full_path)) {
+    if (http::operation_item_id_names(act.name, act.full_path, parsed.item_id) &&
+        owned_by_target(OperationKind::ACTION, act.full_path)) {
       resolved.action = act;
       return resolved;
     }
@@ -316,8 +324,8 @@ struct OperationMatch {
 std::vector<OperationMatch> matching_operations(const AggregatedOperations & ops,
                                                 const http::MemberQualifiedId & parsed) {
   std::vector<OperationMatch> matches;
-  const auto record = [&ops, &parsed, &matches](const std::string & full_path) {
-    auto owners = ops.owners_of(full_path);
+  const auto record = [&ops, &parsed, &matches](OperationKind kind, const std::string & full_path) {
+    auto owners = ops.owners_of(kind, full_path);
     if (owners.empty()) {
       owners.emplace_back();
     }
@@ -330,23 +338,23 @@ std::vector<OperationMatch> matching_operations(const AggregatedOperations & ops
   };
   for (const auto & svc : ops.services) {
     if (http::operation_item_id_names(svc.name, svc.full_path, parsed.item_id)) {
-      record(svc.full_path);
+      record(OperationKind::SERVICE, svc.full_path);
     }
   }
   for (const auto & act : ops.actions) {
     if (http::operation_item_id_names(act.name, act.full_path, parsed.item_id)) {
-      record(act.full_path);
+      record(OperationKind::ACTION, act.full_path);
     }
   }
   return matches;
 }
 
-/// The member that owns `full_path` for `parsed`: the one its member half
-/// names when that member is one of the path's owners, else the first owner.
-/// Empty for an entity that exposes its own operations.
-std::string owner_for(const AggregatedOperations & ops, const std::string & full_path,
+/// The member that owns the `kind` operation at `full_path` for `parsed`: the
+/// one its member half names when that member is one of its owners, else the
+/// first owner. Empty for an entity that exposes its own operations.
+std::string owner_for(const AggregatedOperations & ops, OperationKind kind, const std::string & full_path,
                       const http::MemberQualifiedId & parsed) {
-  const auto owners = ops.owners_of(full_path);
+  const auto owners = ops.owners_of(kind, full_path);
   if (parsed.has_member && std::find(owners.begin(), owners.end(), parsed.member_id) != owners.end()) {
     return parsed.member_id;
   }
@@ -506,26 +514,27 @@ LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::
     if (!member) {
       continue;
     }
-    // One path two members list is one entry with two owners, as in the cache.
+    // One path two members list is one entry with two owners, as in the cache;
+    // a service and an action at one path are two entries.
     const auto & ros2 = *item.x_medkit->ros2;
     if (ros2.action.has_value()) {
-      if (live.ops.owner_by_path.count(*ros2.action) == 0u) {
+      if (live.ops.owners_of(OperationKind::ACTION, *ros2.action).empty()) {
         ActionInfo act;
         act.name = item.name;
         act.full_path = *ros2.action;
         act.type = ros2.type.value_or(std::string{});
         live.ops.actions.push_back(std::move(act));
       }
-      live.ops.add_owner(*ros2.action, *member);
+      live.ops.add_owner(OperationKind::ACTION, *ros2.action, *member);
     } else if (ros2.service.has_value()) {
-      if (live.ops.owner_by_path.count(*ros2.service) == 0u) {
+      if (live.ops.owners_of(OperationKind::SERVICE, *ros2.service).empty()) {
         ServiceInfo svc;
         svc.name = item.name;
         svc.full_path = *ros2.service;
         svc.type = ros2.type.value_or(std::string{});
         live.ops.services.push_back(std::move(svc));
       }
-      live.ops.add_owner(*ros2.service, *member);
+      live.ops.add_owner(OperationKind::SERVICE, *ros2.service, *member);
     }
   }
   return live;
@@ -648,7 +657,7 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
   // which holds no goal of it, the status, stop and cancel of every execution
   // a peer's App was asked for answered 404 here, and so did the `Location`
   // its start handed out.
-  std::string owner_id = owner_for(ops, full_path, parsed);
+  std::string owner_id = owner_for(ops, resolved.kind(), full_path, parsed);
   if (owner_id.empty() && !ops.is_aggregated) {
     owner_id = entity_id;
   }
@@ -1017,10 +1026,10 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   // A path several members expose is one operation per member.
   std::unordered_map<std::string, size_t> declared_providers;
   for (const auto & svc : ops.services) {
-    declared_providers[svc.name] += std::max<size_t>(1u, ops.owners_of(svc.full_path).size());
+    declared_providers[svc.name] += std::max<size_t>(1u, ops.owners_of(OperationKind::SERVICE, svc.full_path).size());
   }
   for (const auto & act : ops.actions) {
-    declared_providers[act.name] += std::max<size_t>(1u, ops.owners_of(act.full_path).size());
+    declared_providers[act.name] += std::max<size_t>(1u, ops.owners_of(OperationKind::ACTION, act.full_path).size());
   }
 
   // The paths whose short name one provider carries twice. Their item half is
@@ -1093,8 +1102,9 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   // One item per owner: a path several members expose is each member's own
   // operation.
   std::vector<dto::OperationItem> retained_from_peers;
-  const auto add_items = [&](const auto & op, bool asynchronous) {
-    auto owners = ops.owners_of(op.full_path);
+  const auto add_items = [&](const auto & op, OperationKind kind) {
+    const bool asynchronous = kind == OperationKind::ACTION;
+    auto owners = ops.owners_of(kind, op.full_path);
     if (owners.empty()) {
       owners.emplace_back();
     }
@@ -1104,10 +1114,10 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
     }
   };
   for (const auto & svc : ops.services) {
-    add_items(svc, false);
+    add_items(svc, OperationKind::SERVICE);
   }
   for (const auto & act : ops.actions) {
-    add_items(act, true);
+    add_items(act, OperationKind::ACTION);
   }
 
   // Typed fan-out for the operations list. Replacement for the legacy raw-JSON
@@ -1348,7 +1358,8 @@ http::Result<dto::OperationDetail> OperationHandlers::get_operation(const http::
   // an absent field that means the opposite.
   const std::string & full_path =
       resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
-  if (auto owner = owner_for(ops, full_path, parsed); !owner.empty() && member_is_unreachable(cache, owner)) {
+  if (auto owner = owner_for(ops, resolved.kind(), full_path, parsed);
+      !owner.empty() && member_is_unreachable(cache, owner)) {
     detail.item.x_medkit->available = false;
   }
   return detail;
@@ -1496,7 +1507,7 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
         start.action_path = live_resolved.action ? live_resolved.action->full_path : std::string{};
         const std::string & path =
             live_resolved.action ? live_resolved.action->full_path : live_resolved.service->full_path;
-        if (auto owner = owner_for(live.ops, path, parsed); names_a_member(ops, owner)) {
+        if (auto owner = owner_for(live.ops, live_resolved.kind(), path, parsed); names_a_member(ops, owner)) {
           start.member_id = owner;
         }
       }
@@ -1538,7 +1549,7 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
   {
     const std::string & full_path =
         resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
-    if (const std::string owner = owner_for(ops, full_path, parsed); !owner.empty()) {
+    if (const std::string owner = owner_for(ops, resolved.kind(), full_path, parsed); !owner.empty()) {
       auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + parsed.item_id + "/executions",
                                               json{{"entity_id", entity_id}, {"operation_id", operation_id}});
       if (!dispatch) {
@@ -1580,7 +1591,8 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     // The member that owns the action, for a grouping entity - the one whose
     // operation ids can be qualified: recorded with the goal, as the grouping
     // stops listing the action when its server goes.
-    const std::string owner_id = ops.is_aggregated ? owner_for(ops, action_info->full_path, parsed) : std::string{};
+    const std::string owner_id =
+        ops.is_aggregated ? owner_for(ops, OperationKind::ACTION, action_info->full_path, parsed) : std::string{};
     auto action_result = operation_mgr->send_action_goal(action_info->full_path, action_type, goal_data, entity_id,
                                                          entity_info.sovd_type(), owner_id);
 
@@ -1808,7 +1820,7 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   // for goals that exist.
   const std::string & full_path =
       resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
-  if (const std::string owner = owner_for(ops, full_path, parsed); !owner.empty()) {
+  if (const std::string owner = owner_for(ops, resolved.kind(), full_path, parsed); !owner.empty()) {
     auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + parsed.item_id + "/executions",
                                             json{{"entity_id", entity_id}, {"operation_id", operation_id}});
     if (!dispatch) {

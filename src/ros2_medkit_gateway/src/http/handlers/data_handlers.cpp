@@ -96,7 +96,7 @@ struct AddressedDataItem {
 /// qualification follows ambiguity, not aggregation - so the bare form is the id
 /// a client is handed back, and it has to reach the gateway that has the topic.
 /// That is what the owners record makes possible, exactly as
-/// `AggregatedOperations::owner_by_path` makes a bare operation id routable.
+/// `AggregatedOperations::owners_of` makes a bare operation id routable.
 ///
 /// What is settled here is WHERE, and the owner COUNT does not settle it: a
 /// topic is one topic on one ROS graph, and its owners are the members that

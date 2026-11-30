@@ -287,7 +287,9 @@ merged collection carries it:
 
 Ambiguity is decided after the peer fan-out, since neither gateway can see the
 collision alone. Two members exposing the operation short name `calibrate` at
-different ROS paths are two items with one id, so both are qualified. A topic
+different ROS paths are two items with one id, so both are qualified, and so
+are a service on one member and an action on another at one ROS path: each is
+described and run as its own kind under its qualified id. A topic
 path names one topic however many members publish and subscribe to it, so it
 stays bare and lists its contributors in `member_ids`; it is qualified only if
 two gateways each contribute an item under that path.

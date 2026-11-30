@@ -706,7 +706,9 @@ consider it unique. In practice:
 
 - ``/operations`` - two members exposing one short name at different ROS paths
   are two items with one id, so both are qualified
-  (``primary_calibration:calibrate``, ``peer_calibration:calibrate``).
+  (``primary_calibration:calibrate``, ``peer_calibration:calibrate``). So are a
+  service on one member and an action on another at one ROS path: each is
+  described and run as its own kind under its qualified id.
 - ``/data`` - a topic path names one topic however many members publish and
   subscribe to it; those merge into a single item, so the bare path is kept and
   every contributor is named in ``member_ids``. A path is qualified only when
