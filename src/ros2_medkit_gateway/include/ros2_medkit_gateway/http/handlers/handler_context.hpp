@@ -101,6 +101,10 @@ struct EntityInfo {
   /// these peers and no other, so it targets the same cache generation the
   /// request was validated against. Empty without aggregation.
   std::vector<PeerTarget> peer_targets;
+  /// The members of a retained Area or Function that a peer serves, each where
+  /// that peer serves it. Set for a read of one of its member-served
+  /// collections; the list fan-outs ask these routes too. Empty otherwise.
+  std::vector<PeerMemberRoute> member_routes;
   /// The peer ID index of the cache generation the entity was found in, set
   /// by validate_entity_for_route. What a peer answers for this request is
   /// read against it (served_member_id, rewrite_to_served_ids): a refresh
@@ -148,13 +152,6 @@ namespace handlers {
 enum class MemberDispatch {
   kServeLocally,  ///< This gateway owns the member; the handler continues.
   kForwarded,     ///< The owning peer answered; the wire is committed.
-};
-
-/// Where a member another gateway owns is served on that gateway.
-struct PeerMemberRoute {
-  std::string peer;        ///< The owning peer's name.
-  std::string collection;  ///< `apps` or `components`.
-  std::string member_id;   ///< The member's id on that peer.
 };
 
 /**
@@ -372,6 +369,11 @@ class HandlerContext {
   /// Meaningful only after a call that returned kForwarded.
   const httplib::Response * forwarded_answer() const;
 
+  /// The route dispatch_to_member forwards a request for `member` to, read off
+  /// the cached member of that type the same way. Nullopt for a member this
+  /// gateway serves itself or does not hold.
+  std::optional<PeerMemberRoute> peer_route_of_member(const MemberRef & member) const;
+
   /// Forward the request to `route`, at `member_resource_path` below the
   /// member, for a member the cache no longer holds: `route` was read while it
   /// held it. kServeLocally only without aggregation.
@@ -411,6 +413,11 @@ class HandlerContext {
 
   /// True when at least one member of the grouping `entity` can be reached.
   bool has_available_member(const EntityInfo & entity) const;
+
+  /// The routes of the members of the grouping `entity` that can be reached and
+  /// that a peer serves. An App whose Component is routed to the same peer is
+  /// left out: that Component's own route answers for the Apps it hosts there.
+  std::vector<PeerMemberRoute> reachable_peer_member_routes(const EntityInfo & entity) const;
 
   void set_cors_headers(httplib::Response & res, const std::string & origin) const;
 

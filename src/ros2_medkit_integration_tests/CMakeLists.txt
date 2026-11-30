@@ -284,7 +284,8 @@ if(BUILD_TESTING)
     test_relay_peer_credential
     test_mutual_peer_faults
     test_same_ros_path_on_two_members
-    test_discovered_peer_expiry)
+    test_discovered_peer_expiry
+    test_silent_area_member_on_live_peer)
   set(_MULTI_GATEWAY_DOMAINS 4)
 
   # Two-gateway tests that need the second gateway isolated from the first and

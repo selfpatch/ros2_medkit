@@ -522,8 +522,8 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
-  auto fan_out =
-      fan_out_collection<dto::ConfigurationMetaData>(ctx_.aggregation_manager(), raw_req, &entity_result->peer_targets);
+  auto fan_out = fan_out_collection<dto::ConfigurationMetaData>(
+      ctx_.aggregation_manager(), raw_req, &entity_result->peer_targets, &entity_result->member_routes);
   // A peer names the member that owns a parameter as its own tree names it,
   // in the source and in the member half of the id (`x:gain`). An App whose id
   // collided with a local one is merged under `<peer>__<id>`, so `x` names the

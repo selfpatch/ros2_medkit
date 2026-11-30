@@ -881,7 +881,13 @@ it is forwarded to the silent peer:
   its members': while one of them can be reached they are served from the
   members, each answering for itself (one behind the silent link with ``504
   not-responding``); when none can, the collection answers ``504
-  not-responding``, as the members would. The collections it holds itself -
+  not-responding``, as the members would. Its ``operations``,
+  ``configurations``, ``faults`` and ``logs`` lists hold what this gateway
+  serves for its members and what each reachable member another peer serves
+  answers on its own route on that peer (``/components/<id>/logs``); an App
+  whose Component goes to the same peer is answered for by that Component.
+  Such a list is ``partial`` and names the silent peer in ``failed_peers``,
+  with any member's peer that did not answer. The collections it holds itself -
   ``triggers``, ``bulk-data`` and a Function's ``cyclic-subscriptions`` - are
   on the silent peer, and every request to them answers ``504
   not-responding``. Only reads are served: a
