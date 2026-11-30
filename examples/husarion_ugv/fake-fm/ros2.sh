@@ -21,6 +21,7 @@
 #   complete  logs it 2 s after the start
 #   die       never logs it and exits 3 on the stop
 #   discard   logs that the bag was discarded 2 s after the start
+#   failopen  a first attempt fails to open its bag (two failure lines), a second one never completes
 # Every other ros2 call sleeps.
 ros2() {
   case "$*" in

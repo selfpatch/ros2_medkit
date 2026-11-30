@@ -5,4 +5,4 @@ repository's tree.
 
 | Example | What it shows |
 |---|---|
-| [`husarion_ugv/`](husarion_ugv/README.md) | A Husarion Panther or Lynx driving in Husarion's Gazebo, read by Medkit with the Husarion plugin, with a recording of each confirmed fault, a script that raises any fault of the plugin's catalogue, and an optional connection to selfpatch Platform. |
+| [`husarion_ugv/`](husarion_ugv/README.md) | A Husarion Panther or Lynx driving in Husarion's Gazebo, read by Medkit with the Husarion plugin, with a recording of each confirmed fault, a script that raises the plugin's driver and platform faults, and an optional connection to selfpatch Platform. |
