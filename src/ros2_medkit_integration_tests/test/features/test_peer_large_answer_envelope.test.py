@@ -22,7 +22,10 @@ once with more than a million values in the payload. Each answer names ``cam``
 in its envelope (``x-medkit.entity_id``, a snapshot's ``bulk_data_uri``), and
 its payload holds the same strings under the same keys. Another data read
 nests its payload past the depth bound, and a third is past the size limit of
-a forwarded answer.
+a forwarded answer. Two more large answers cannot be outlined: one names
+``x-medkit.entity_id`` twice, one holds more ``items`` than the value bound. An
+operation detail past the value bound ends an object and an array with an
+entity the peer never declared.
 """
 
 import http.server
@@ -64,6 +67,15 @@ DEEP = APP
 for _ in range(100):
     DEEP = [DEEP]
 DEEP_PAYLOAD = {'x-medkit': {'entity_id': APP}, 'nested': DEEP}
+# Large answers the text rewrite does not outline, passed on as sent.
+DUPLICATE_ANSWER = ('{"id": "duplicate", "data": ' + json.dumps(BIG) +
+                    f', "x-medkit": {{"entity_id": "{APP}", "entity_id": "{APP}"}}}}')
+CAPPED_ANSWER = json.dumps({'id': 'capped', 'items': BIG, 'x-medkit': {'entity_id': APP}})
+# `ghost` is no entity of the peer: removed as the last member and the last element.
+TAIL_ANSWER = json.dumps({
+    'item': {'id': 'calibrate', 'name': 'calibrate',
+             'x-medkit': {'member_ids': [APP, 'ghost'], 'entity_id': 'ghost'}},
+    'schema': BIG})
 # Past MAX_PEER_RESPONSE_SIZE (10 MiB) as JSON text.
 HUGE = [0] * 4_000_000
 ROS2 = {'topic': '/cam/image', 'type': 'sensor_msgs/msg/Image'}
@@ -110,6 +122,9 @@ class _StandInPeer(http.server.BaseHTTPRequestHandler):
         f'{API_BASE_PATH}/apps/{APP}/data/big': json.dumps(_data_answer('big', BIG_PAYLOAD)),
         f'{API_BASE_PATH}/apps/{APP}/data/deep': json.dumps(_data_answer('deep', DEEP_PAYLOAD)),
         f'{API_BASE_PATH}/apps/{APP}/data/huge': json.dumps(_data_answer('huge', HUGE)),
+        f'{API_BASE_PATH}/apps/{APP}/data/duplicate': DUPLICATE_ANSWER,
+        f'{API_BASE_PATH}/apps/{APP}/data/capped': CAPPED_ANSWER,
+        f'{API_BASE_PATH}/apps/{APP}/operations/calibrate': TAIL_ANSWER,
         f'{API_BASE_PATH}/apps/{APP}/faults/SMALL': json.dumps(_fault_answer('SMALL', None)),
         f'{API_BASE_PATH}/apps/{APP}/faults/BIG': json.dumps(_fault_answer('BIG', BIG_SNAPSHOT)),
     }
@@ -215,6 +230,21 @@ class TestPeerLargeAnswerEnvelope(unittest.TestCase):
         body = response.json()
         self.assertEqual(body.get('vendor_code'), 'x-medkit-peer-unavailable', body)
         self.assertIn('exceeds size limit', body.get('message', ''), body)
+
+    def test_an_answer_naming_an_envelope_field_twice_is_passed_on_as_sent(self):
+        response = self._get('data/duplicate')
+        self.assertEqual(response.status_code, 200, response.text[:300])
+        self.assertEqual(response.content, DUPLICATE_ANSWER.encode(), response.text[-200:])
+
+    def test_an_answer_with_more_envelope_entries_than_the_bound_is_passed_on_as_sent(self):
+        response = self._get('data/capped')
+        self.assertEqual(response.status_code, 200, response.text[:300])
+        self.assertEqual(response.content, CAPPED_ANSWER.encode(), response.text[-200:])
+
+    def test_a_field_removed_at_the_end_of_an_object_and_an_array_leaves_valid_json(self):
+        body = self._read('operations/calibrate')
+        self.assertEqual(body['item'].get('x-medkit'), {'member_ids': [SERVED]}, body['item'])
+        self.assertEqual(len(body.get('schema', [])), len(BIG))
 
     def test_a_small_fault_snapshot_links_the_served_entity(self):
         body = self._read('faults/SMALL')
