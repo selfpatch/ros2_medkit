@@ -158,7 +158,7 @@ node_bin() { # <package> <executable>
 # raises no stale fault.
 if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
   echo "waiting for Gazebo's /clock" >&2
-  until timeout 10 ros2 topic echo --once /clock >/dev/null 2>&1; do :; done
+  until timeout -k 2 10 ros2 topic echo --once /clock >/dev/null 2>&1; do :; done
 fi
 
 # Faults and the recording index are in sqlite next to the bags, in the volume that
