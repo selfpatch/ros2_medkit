@@ -29,7 +29,11 @@ serving peer's domain, next to its fault manager.
 3-5 ``/areas/zone_a/logs``, ``faults`` and ``configurations`` answer 200 with
   the items of the Apps on ``serving_peer``: a member another peer serves is
   asked on its own route there. The answer is partial and names ``zone_peer``.
-6 ``serving_peer`` is killed too. No member can be reached, and the Area's logs
+6 ``/areas/zone_a/operations`` lists the operations of ``lidar_sensor`` as
+  ``serving_peer`` lists them, each once. Its ``calibrate`` is started through
+  that member on the primary with the id the Area lists, and the answer comes
+  from the node on the serving peer's domain. The Area itself takes no write.
+7 ``serving_peer`` is killed too. No member can be reached, and the Area's logs
   answer ``504 not-responding``.
 """
 
@@ -68,6 +72,8 @@ COMPONENT = 'shared_ecu'
 APP = 'pressure_sensor'
 FAULTY_APP = 'lidar_sensor'
 FAULT_CODE = 'LIDAR_RANGE_INVALID'
+CALIBRATE = '/perception/lidar/calibrate'
+CALIBRATED = 'LIDAR calibration completed successfully'
 TIMEOUT = 90.0
 _KILLED_PIDS = set()
 
@@ -301,7 +307,41 @@ class TestSilentAreaMemberOnLivePeer(unittest.TestCase):
     def test_5_retained_area_configurations_list_the_live_members_parameters(self):
         self._assert_retained_area_lists_the_members_items('configurations')
 
-    def test_6_with_every_member_silent_the_area_answers_not_responding(self, serving_peer):
+    def test_6_retained_area_operations_are_the_live_members_own(self):
+        self.assertIn('component', self.observed)
+        r = _get(f'{PRIMARY_URL}/areas/{AREA}/operations')
+        self.assertEqual(r.status_code, 200, r.text)
+        items = r.json().get('items', [])
+        print(f'area operations: {items}')
+        ids = [item.get('id') for item in items]
+        self.assertEqual(len(ids), len(set(ids)), f'operations come twice: {ids}')
+        members = [item for item in items
+                   if (item.get('x-medkit') or {}).get('member_ids') == [FAULTY_APP]]
+        self.assertTrue(members, f'no operation of {FAULTY_APP}: {items}')
+        for item in members:
+            # The copy serving_peer lists under its Component, not one built here for the Area.
+            self.assertEqual(item['x-medkit'].get('entity_id'), COMPONENT, item)
+            self.assertIsNot(item['x-medkit'].get('available'), False, item)
+        calibrate = [item for item in members
+                     if (item['x-medkit'].get('ros2') or {}).get('service') == CALIBRATE]
+        self.assertEqual(len(calibrate), 1, members)
+        listed_id = calibrate[0]['id']
+
+        refused = requests.post(f'{PRIMARY_URL}/areas/{AREA}/operations/{listed_id}/executions',
+                                json={}, timeout=15)
+        self.assertEqual(refused.status_code, 504, refused.text)
+        # A qualified id names the member; on the member's own route its operation half is the id.
+        member_half = f'{FAULTY_APP}:'
+        operation = listed_id
+        if operation.startswith(member_half):
+            operation = operation[len(member_half):]
+        member_url = f'{PRIMARY_URL}/apps/{FAULTY_APP}/operations/{operation}/executions'
+        started = requests.post(member_url, json={}, timeout=15)
+        self.assertEqual(started.status_code, 200, started.text)
+        self.assertEqual(started.json().get('parameters', {}).get('message'), CALIBRATED,
+                         started.text)
+
+    def test_7_with_every_member_silent_the_area_answers_not_responding(self, serving_peer):
         self.assertIn('component', self.observed)
         pid = serving_peer.process_details['pid']
         _KILLED_PIDS.add(pid)
