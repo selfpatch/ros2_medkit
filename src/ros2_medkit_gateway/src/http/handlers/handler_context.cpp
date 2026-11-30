@@ -15,7 +15,9 @@
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 
 #include <algorithm>
+#include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
@@ -748,8 +750,10 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     // A grouping is served here instead, for reads only. Its detail and its
     // structure come from the retained declaration. The collections it serves
     // from its members are its members' resources: while one of its members can
-    // be reached they are served from the members, each answering for itself,
-    // and when none can the grouping answers as they would - "not responding".
+    // be reached they are served from the members, each answering for itself -
+    // a member another peer serves is asked on its own route there
+    // (member_routes) - and when none can the grouping answers as they would,
+    // "not responding".
     // The collections it holds itself, and every write, are refused the same
     // way: they are held by the silent peer, and this gateway's own store holds
     // none of it. A handler that answers a leaf from the declaration says so,
@@ -758,6 +762,9 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     if (!entity_info.available && read && is_grouping(entity_info.sovd_type()) &&
         !is_own_collection_route(raw_req.path, entity_info.sovd_type()) &&
         (is_discovery_route(raw_req.path) || has_available_member(entity_info))) {
+      if (!is_discovery_route(raw_req.path)) {
+        entity_info.member_routes = reachable_peer_member_routes(entity_info);
+      }
       return entity_info;
     }
     if (!entity_info.available && retained == RetainedAccess::kServeDeclaration) {
@@ -916,6 +923,59 @@ bool HandlerContext::has_available_member(const EntityInfo & entity) const {
   return std::any_of(members.begin(), members.end(), [this](const MemberRef & member) {
     return is_member_available(member);
   });
+}
+
+std::optional<PeerMemberRoute> HandlerContext::peer_route_of_member(const MemberRef & member) const {
+  if (aggregation_mgr_ == nullptr || member.id.empty()) {
+    return std::nullopt;
+  }
+  // By the member's type, as dispatch_to_member looks it up.
+  const auto & cache = services_.entity_cache();
+  if (member.type == SovdEntityType::APP) {
+    if (auto app = cache.get_app(member.id)) {
+      if (auto peer = aggregation_mgr_->find_owning_peer(*app)) {
+        return PeerMemberRoute{*peer, "apps", peer_entity_id(*app, *peer)};
+      }
+    }
+  } else if (member.type == SovdEntityType::COMPONENT) {
+    if (auto component = cache.get_component(member.id)) {
+      if (auto peer = aggregation_mgr_->find_owning_peer(*component)) {
+        return PeerMemberRoute{*peer, "components", peer_entity_id(*component, *peer)};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<PeerMemberRoute> HandlerContext::reachable_peer_member_routes(const EntityInfo & entity) const {
+  const auto & cache = services_.entity_cache();
+  std::vector<std::pair<MemberRef, PeerMemberRoute>> routed;
+  for (const auto & member : cache.get_members(entity.sovd_type(), entity.id)) {
+    if (!is_member_available(member)) {
+      continue;
+    }
+    if (auto route = peer_route_of_member(member)) {
+      routed.emplace_back(member, std::move(*route));
+    }
+  }
+  // Keyed `<peer>\n<component id>`.
+  std::unordered_set<std::string> components_asked;
+  for (const auto & [member, route] : routed) {
+    if (member.type == SovdEntityType::COMPONENT) {
+      components_asked.insert(route.peer + '\n' + member.id);
+    }
+  }
+  std::vector<PeerMemberRoute> routes;
+  for (auto & [member, route] : routed) {
+    if (member.type == SovdEntityType::APP) {
+      const auto app = cache.get_app(member.id);
+      if (app && components_asked.count(route.peer + '\n' + app->component_id) > 0u) {
+        continue;
+      }
+    }
+    routes.push_back(std::move(route));
+  }
+  return routes;
 }
 
 /// False when the member is present only because its peer's declaration is

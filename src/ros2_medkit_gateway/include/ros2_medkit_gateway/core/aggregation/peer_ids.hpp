@@ -123,6 +123,13 @@ inline bool operator==(const PeerTarget & a, const PeerTarget & b) {
   return a.peer == b.peer && a.id == b.id;
 }
 
+/// Where a member another gateway owns is served on that gateway.
+struct PeerMemberRoute {
+  std::string peer;        ///< The owning peer's name.
+  std::string collection;  ///< `apps` or `components`.
+  std::string member_id;   ///< The member's id on that peer.
+};
+
 /// The ID `peer` knows `entity` by.
 ///
 /// An entity the merge renamed (`original_id` set) came from one peer, its

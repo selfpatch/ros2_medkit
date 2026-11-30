@@ -229,6 +229,34 @@ inline std::vector<FanOutRequest> plan_fan_out(const httplib::Request & req,
   return requests;
 }
 
+/// The requests a per-entity fan-out of `req` sends to `member_routes`, the
+/// members of its entity that peers serve: each member is asked on its own
+/// route on its peer, for the resource `req` names after the entity, with the
+/// same query. None given, or a path that names no entity resource, sends
+/// nothing. Members asked at the same path share one request.
+inline std::vector<FanOutRequest> plan_member_fan_out(const httplib::Request & req,
+                                                      const std::vector<PeerMemberRoute> * member_routes) {
+  std::vector<FanOutRequest> requests;
+  auto segment = locate_entity_segment(req.path);
+  if (member_routes == nullptr || !segment || !segment->has_subpath) {
+    return requests;
+  }
+  const std::string prefix = req.path.substr(0, segment->collection_pos);
+  const std::string resource = req.path.substr(segment->id_pos + segment->id_len);
+  for (const auto & route : *member_routes) {
+    auto path = build_fan_out_path(req, prefix + "/" + route.collection + "/" + route.member_id + resource);
+    auto it = std::find_if(requests.begin(), requests.end(), [&path](const FanOutRequest & request) {
+      return request.path == path;
+    });
+    if (it == requests.end()) {
+      requests.push_back(FanOutRequest{std::move(path), std::vector<std::string>{route.peer}});
+    } else {
+      it->peers->push_back(route.peer);
+    }
+  }
+  return requests;
+}
+
 /// Send `requests` and merge the answers, in order, into one result.
 inline AggregationManager::FanOutResult
 run_fan_out(AggregationManager & agg, const std::vector<FanOutRequest> & requests, const std::string & auth_header) {
@@ -254,8 +282,10 @@ run_fan_out(AggregationManager & agg, const std::vector<FanOutRequest> & request
 /// Aggregation metadata (partial, failed_peers) is written into `ext_json`
 /// (a plain JSON object that callers fold into the response x-medkit block).
 /// `entity_targets` are the validated entity's peers; see plan_fan_out.
+/// `member_routes` are members of it that peers serve; see plan_member_fan_out.
 inline void merge_peer_items(AggregationManager * agg, const httplib::Request & req, nlohmann::json & result,
-                             nlohmann::json & ext_json, const std::vector<PeerTarget> * entity_targets = nullptr) {
+                             nlohmann::json & ext_json, const std::vector<PeerTarget> * entity_targets = nullptr,
+                             const std::vector<PeerMemberRoute> * member_routes = nullptr) {
   if (agg == nullptr) {
     return;
   }
@@ -263,6 +293,9 @@ inline void merge_peer_items(AggregationManager * agg, const httplib::Request & 
     return;
   }
   auto requests = plan_fan_out(req, entity_targets);
+  for (auto & request : plan_member_fan_out(req, member_routes)) {
+    requests.push_back(std::move(request));
+  }
   if (requests.empty()) {
     return;
   }
@@ -327,7 +360,9 @@ struct FanOutResult {
 ///     empty result (no fan-out attempted).
 ///   - per-entity paths ask only `entity_targets`, the peers of the entity
 ///     the request was validated against, each by the id it knows the entity
-///     by (see plan_fan_out); global paths fan out to all healthy peers.
+///     by (see plan_fan_out), and `member_routes`, each member on its own
+///     route (see plan_member_fan_out); global paths fan out to all healthy
+///     peers.
 ///   - peer failures are surfaced via `partial` + `failed_peers`, and the
 ///     reason for each via `peer_failures`. A peer marked unhealthy is not
 ///     asked and is a failed peer, reason `unreachable`.
@@ -340,7 +375,8 @@ struct FanOutResult {
 ///   - every item that parsed carries the peer it came from, in `item_peers`.
 template <class T>
 inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httplib::Request & req,
-                                          const std::vector<PeerTarget> * entity_targets = nullptr) {
+                                          const std::vector<PeerTarget> * entity_targets = nullptr,
+                                          const std::vector<PeerMemberRoute> * member_routes = nullptr) {
   FanOutResult<T> result;
   if (agg == nullptr) {
     return result;
@@ -350,6 +386,9 @@ inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httpli
   }
 
   auto requests = plan_fan_out(req, entity_targets);
+  for (auto & request : plan_member_fan_out(req, member_routes)) {
+    requests.push_back(std::move(request));
+  }
   if (requests.empty()) {
     return result;
   }
