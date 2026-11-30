@@ -17,7 +17,9 @@
 ros2_medkit_gateway:
   ros__parameters:
     plugins: ["husarion"]
-    plugins.husarion.path: "/opt/husarion/libros2_medkit_husarion_ugv.so"
+    # In a colcon workspace the library is
+    # <workspace>/install/ros2_medkit_husarion_ugv/lib/ros2_medkit_husarion_ugv/libros2_medkit_husarion_ugv.so
+    plugins.husarion.path: "/home/medkit/ws/install/ros2_medkit_husarion_ugv/lib/ros2_medkit_husarion_ugv/libros2_medkit_husarion_ugv.so"
     plugins.husarion.robot_id: "husarion_ugv"
     plugins.husarion.model: "panther"
     plugins.husarion.namespace: ""

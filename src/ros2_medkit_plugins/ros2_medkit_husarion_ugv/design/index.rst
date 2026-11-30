@@ -21,7 +21,7 @@ What it reports
 
 Each problem below becomes a Medkit fault with its own code, listed under the
 component that has the problem, for example
-``GET /components/husarion_ugv_front_driver/faults``. ``<DRIVER>`` is ``FRONT`` or ``REAR``
+``GET /api/v1/components/husarion_ugv_front_driver/faults``. ``<DRIVER>`` is ``FRONT`` or ``REAR``
 on a Panther and ``DEFAULT`` on a Lynx. Severities are the defaults; the
 :ref:`default catalogue <husarion-default-catalogue>` changes them.
 
@@ -142,7 +142,7 @@ confirmation, healing, deduplication and the acknowledge cycle belong to the
 fault manager; delivery retries and local filtering belong to the reporter. The
 fault code carries the driver (``FRONT_DRIVER_OVERHEAT``), because the fault manager
 keeps one record per code. ``source_id`` is the id of the component that failed, so
-a fault is listed under ``GET /components/{id}/faults`` of that component.
+a fault is listed under ``GET /api/v1/components/{id}/faults`` of that component.
 
 A flag that changes is reported at once, at most once per flag and report
 interval, and the plugin writes at most one INFO line for it per interval. A
@@ -154,16 +154,17 @@ Report load
 -----------
 
 Report load, measured at the ``/fault_manager/report_fault`` service with a counting
-relay (``test/sim/report_relay.py``), Panther, 20 Hz, the catalogue of the flags (55 codes; the
-checks of the sources add four more on a Panther, see `Staleness`_),
-``report_interval_ms`` 1000, all flags false: the plugin makes 55 reporter calls per
-interval. The reporter's local filter (default ``fault_reporter.local_filtering``: 3
-reports in 10 s; ERROR and CRITICAL FAILED bypass it) holds PASSED events, and
-WARN and INFO FAILED events, back until the third report of a code. Nothing
-reaches the service in the first interval (0 requests for 55 calls), the
-service receives 110 requests in the next three intervals (the third and fourth report of each
-code), then one request per catalogued code per interval (550 requests for 550 calls over ten
-intervals).
+relay (``test/sim/report_relay.py``), Panther, 20 Hz, ``report_interval_ms`` 1000, all flags false:
+the plugin reports 59 codes, the 54 codes of the flag catalogue and the 5 codes of the checks of
+the sources (``PLATFORM_DRIVER_STATE_STALE``, ``BATTERY_STATE_STALE``, ``COMPUTER_STATUS_STALE`` and
+``FRONT_DRIVER_STATE_MISSING``, ``REAR_DRIVER_STATE_MISSING``). It makes one reporter call per code
+per interval: 59 calls per interval. The reporter's local filter (default
+``fault_reporter.local_filtering``: 3 reports in 10 s; ERROR and CRITICAL FAILED bypass it) holds
+PASSED events, and WARN and INFO FAILED events, back until the third report of a code: for every
+code the plugin has made two calls more than the service has received requests. Nothing of the
+catalogue reaches the service in the first interval (0 requests). The next three intervals bring
+177 calls and 118 requests (the third and fourth report of each of the 59 codes). From then on
+one request per code per interval arrives: 590 requests for 590 calls over ten intervals.
 A held ERROR or CRITICAL flag adds one request per interval from the first
 report. The plugin's own count (``fault_report_counts``) is the reporter calls, not
 the requests. The filter's 10 s window is why ``report_interval_ms`` stops at 3000.
@@ -189,7 +190,7 @@ keeps one occurrence while a fault stays active: ``occurrence_count`` grows only
 when a FAILED arrives for a ``CLEARED`` fault (``ros2_medkit_fault_manager/src/fault_storage.cpp:160-175`` for the reactivation,
 ``:208-212`` for the same-occurrence case). After HEALED, a new rise moves
 ``last_occurred`` past ``last_passed`` and the status is ``CONFIRMED`` again, as the
-same occurrence. ``DELETE .../faults/{code}`` acknowledges a fault; if the flag is
+same occurrence. ``DELETE /api/v1/components/{id}/faults/{code}`` acknowledges a fault; if the flag is
 still true, the next report brings it back as occurrence 2.
 
 .. _husarion-default-catalogue:
@@ -243,16 +244,20 @@ platform. ``battery/battery_status`` and ``system_status`` have the same check, 
 ``BATTERY_STATE_STALE`` on the battery and ``COMPUTER_STATUS_STALE`` on the computer. When no
 message ever came, the time counts from the start of the plugin and a grace of
 5000 ms is added, so the subscription can match a publisher that is already
-running. The check runs every quarter of the timeout (50 ms at least): a stale
-source is noticed within 1.25 timeouts, within 1.5 at 100 ms. The next message
+running. The check runs every quarter of the timeout, at least every 50 ms and at most
+every 500 ms: a stale source is noticed within 1.25 timeouts up to a timeout of 2000 ms,
+within 1.5 timeouts at 100 ms, and within the timeout plus 500 ms above 2000 ms. The next message
 heals it. ``stale_timeout_ms`` has to be longer than the period of the slowest source:
 ``system_status`` comes at 5 Hz, so a timeout of 200 ms or less makes
 ``COMPUTER_STATUS_STALE`` flap.
 
 While a source is stale, the plugin does not report the flags it cached from it: the
 stale fault is the one signal, and an acknowledged fault does not come back with
-the old state. Flags that are still true are reported again with the first message
-after the source came back.
+the old state. The first message of a source that came back ends the suppression of its flags.
+That message does not send a flag whose state did not change: the next report tick does, so a
+flag that is still true is reported again at most ``report_interval_ms`` after that message.
+The flags of a driver that was missing follow once the stale check has seen the driver in the
+messages, so at most one check period (see above) plus ``report_interval_ms`` after its first message.
 
 A driver the model expects that is not in the driver state messages for
 ``stale_timeout_ms`` while messages arrive gets ``<DRIVER>_DRIVER_STATE_MISSING`` on its
@@ -263,9 +268,10 @@ missing. When the whole topic is stale, ``PLATFORM_DRIVER_STATE_STALE`` speaks f
 Data
 ====
 
-``GET /components/{id}/data`` lists every item of the component; an item with no
+``GET /api/v1/components/{id}/data`` lists every item of the component; an item with no
 message yet has ``"status": "no data yet"`` and no value.
-``GET /components/{id}/data/{item}`` answers ``{id, name, category, writable, unit, data}``: the
+``GET /api/v1/components/{id}/data/{item}`` answers ``{id, name, category, writable, unit, data}``, where ``unit`` is
+present only when the item has a unit: the
 value is ``data`` here and ``value`` on the items of the list. Of an item with no message yet it answers 503 with a message
 saying there is no data yet. A value is never a default zero.
 
@@ -343,8 +349,8 @@ Merge patch keys: ``drivers.<name>.{voltage,current,temperature,heatsink_tempera
 ``drivers.<name>.{fault_flag,script_flag,channel_1_motor_runtime_error,channel_2_motor_runtime_error}.<flag>``,
 ``drivers.<name>.{can_error,heartbeat_timeout,...}``, ``platform.<error flag>``,
 ``battery.*``, ``charging.*``, ``system.*``, ``io.<pin>``, ``e_stop``,
-``publish.{driver_state,battery,charging,system,e_stop}`` (false stops the topic; these are start
-settings, set with ``--state``, not switches to flip while the publisher runs),
+``publish.{driver_state,battery,charging,system,e_stop}`` (false stops the topic and true starts it again; a patch applied
+while the publisher runs switches the topic, as ``--state`` does at start),
 ``flap`` (a list of paths such as ``drivers.front.fault_flag.overvoltage``: those booleans flip on
 every driver state message).
 ``null`` removes a key; a driver name outside the model adds an unknown driver. A
