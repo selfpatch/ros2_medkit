@@ -557,18 +557,6 @@ check "a patch with a misspelt field is refused" "! inject '{\"drivers\": {\"$DR
 holds "the plugin keeps receiving driver states after the refused patches" 40 "true"
 check "a valid patch is still accepted" "inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 
-# A window the sim cannot honour is refused at start.
-refused() { # <window>: the container exits 2 and names the setting
-  local out rc=0
-  out=$(timeout 60 "${SIM[@]}" run --rm -T --name "$PROJECT-refuse" -e HUSARION_SIM_BAG_AFTER="$1" medkit 2>&1) || rc=$?
-  docker rm -f "$PROJECT-refuse" >/dev/null 2>&1 || true
-  [ "$rc" = 2 ] && grep -q HUSARION_SIM_BAG_AFTER <<<"$out"
-}
-check "a window past the upper bound is refused at start" "refused 61"
-check "a window that is not a number is refused at start" "refused abc"
-export HUSARION_SIM_BAG_AFTER=$DEFAULT_AFTER
-"${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with the default test window"
-medkit_back
 fi
 
 if ! skipped extra; then
@@ -691,6 +679,18 @@ settings_up .04 .04
 check "the fault manager has the pre-fault window .04" "[ \"\$(param_of snapshots.rosbag.duration_sec)\" = 0.04 ]"
 check "the fault manager has the post-fault window .04" "[ \"\$(param_of snapshots.rosbag.duration_after_sec)\" = 0.04 ]"
 check "the fault manager has the cooldown .04" "[ \"\$(param_of snapshots.recapture_cooldown_sec)\" = 0.04 ]"
+# A setting the sim or the fault manager cannot honour is refused at start.
+refused() { # <setting> <value>: the container exits 2 and names the setting
+  local out rc=0
+  out=$(timeout 60 "${SIM[@]}" run --rm -T --name "$PROJECT-refuse" -e "$1=$2" medkit 2>&1) || rc=$?
+  docker rm -f "$PROJECT-refuse" >/dev/null 2>&1 || true
+  [ "$rc" = 2 ] && grep -q "$1" <<<"$out"
+}
+check "a window past the upper bound is refused at start" "refused HUSARION_SIM_BAG_AFTER 61"
+check "a window that is not a number is refused at start" "refused HUSARION_SIM_BAG_AFTER abc"
+check "a pre-fault window of 0 is refused at start" "refused HUSARION_SIM_BAG_BEFORE 0"
+check "a window with 7 decimals is refused at start" "refused HUSARION_SIM_BAG_AFTER 1.1234567"
+check "a negative cooldown is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN -1"
 export HUSARION_SIM_BAG_BEFORE=$DEFAULT_BEFORE
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi
