@@ -2,8 +2,8 @@
 
 A Husarion Panther or Lynx driving in Husarion's headless Gazebo simulation, read by Medkit
 with the [Husarion plugin](../../src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/README.md).
-The fault manager records an MCAP bag of each confirmed fault. `inject.sh` raises any fault of
-the plugin's catalogue. The selfpatch agent can connect the robot to selfpatch Platform
+The fault manager records an MCAP bag of each confirmed fault outside the recapture cooldown.
+`inject.sh` raises the driver and platform faults of the plugin's catalogue. The selfpatch agent can connect the robot to selfpatch Platform
 (app.selfpatch.ai).
 
 ```bash
@@ -24,9 +24,7 @@ docker compose -f examples/husarion_ugv/compose.yaml down
 
 The first `up --build` builds the gateway, the fault manager and the plugin from this tree
 (`ros2-medkit-husarion-ugv-base`, the plugin's integration-test image), then the Medkit image of
-this example on top of it. If `archive.ubuntu.com` is not reachable from your build, set
-`HUSARION_SIM_UBUNTU_MIRROR` to another Ubuntu archive host for the layers of this example. The
-integration-test image uses the host of its base image.
+this example on top of it.
 
 ## What runs
 
@@ -65,13 +63,12 @@ Environment variables of `docker compose`, or a `.env` file next to the compose 
 | `HUSARION_SIM_PORT` | `8080` | gateway port on the host's 127.0.0.1 |
 | `HUSARION_SIM_SUBNET` | `172.16.232.0/24` | subnet of the compose network |
 | `HUSARION_SIM_AGENT` | `1` | `0` starts no agent |
-| `HUSARION_SIM_UBUNTU_MIRROR` | `archive.ubuntu.com` | Ubuntu archive host for the image build |
 | `HUSARION_SIM_USE_SIM_TIME` | `1` | the virtual UGV and the system monitor stamp on Gazebo's `/clock` |
 | `HUSARION_SIM_RECORD` | `1` | `0` turns recording off |
-| `HUSARION_SIM_BAG_BEFORE` | `10` | seconds recorded before the fault |
-| `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60, any other value stops the container at start with an error |
+| `HUSARION_SIM_BAG_BEFORE` | `10` | seconds recorded before the fault; a decimal number, up to 6 decimals |
+| `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60 with up to 6 decimals, any other value stops the container at start with an error |
 | `HUSARION_SIM_BAG_MAX_PER_FAULT` | `3` | bags kept per fault code, `0` is unlimited; the oldest goes first |
-| `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again |
+| `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again; a decimal number, up to 6 decimals |
 
 The gateway and the fault manager stay on the system clock: fault times, recording windows and
 HTTP times are wall times. The lights frames come from Gazebo's own lights node and carry the
@@ -92,6 +89,29 @@ examples/husarion_ugv/inject.sh '{"platform": {"write_pdo_cmds_error": true}}'
 
 On a Lynx the driver is `default`. The fault manager runs with healing on, so a fault heals
 when its flag falls.
+
+What a patch can raise here depends on who publishes the topic. The virtual UGV publishes only
+`hardware/robot_driver_state` and `hardware/io_state` (and `battery/charging_status`, which has
+no fault). So `inject.sh` raises:
+
+- every motor driver code (`<DRIVER>_DRIVER_*`) with a severity above none, from the
+  `fault_flag`, `script_flag`, `runtime_error` and `driver` flags;
+- the platform codes `PLATFORM_WRITE_PDO_CMDS_ERROR`, `PLATFORM_READ_PDO_MOTOR_STATES_ERROR`
+  and `PLATFORM_READ_PDO_DRIVER_STATE_ERROR`;
+- `PLATFORM_DRIVER_STATE_STALE`, with `{"publish": {"driver_state": false}}`, and
+  `<DRIVER>_DRIVER_STATE_MISSING`, by removing a driver, for example `{"drivers": {"rear": null}}`
+  on a Panther.
+
+It cannot raise the battery codes (`BATTERY_*`, `BATTERY_STATE_STALE`): the battery comes from
+Gazebo's battery plugin, and the virtual UGV does not publish it here (`publish.battery` is
+off). It cannot raise `COMPUTER_STATUS_STALE` either: `system_status` comes from Husarion's
+system monitor. That one is raised by stopping the monitor process without ending it, and
+healed by resuming it:
+
+```bash
+docker compose -f examples/husarion_ugv/compose.yaml exec medkit pkill -STOP -f 'lib/husarion_ugv_diagnostics/system_monitor'
+docker compose -f examples/husarion_ugv/compose.yaml exec medkit pkill -CONT -f 'lib/husarion_ugv_diagnostics/system_monitor'
+```
 
 ## Recordings
 

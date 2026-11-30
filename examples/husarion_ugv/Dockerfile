@@ -19,12 +19,9 @@
 # message packages of Gazebo's topics. Build context: the repository root.
 FROM base
 ARG HUSARION_UGV_ROS_TAG=2.3.2
-# Host of the Ubuntu archive; set it when archive.ubuntu.com is not reachable.
-ARG UBUNTU_MIRROR=archive.ubuntu.com
 USER root
 # hadolint ignore=DL3008
-RUN sed -i "s#archive.ubuntu.com#${UBUNTU_MIRROR}#" /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get update -qq >/dev/null \
+RUN apt-get update -qq >/dev/null \
  && apt-get install -y -qq --no-install-recommends libyaml-cpp-dev \
       ros-jazzy-husarion-ugv-msgs ros-jazzy-generate-parameter-library ros-jazzy-diagnostic-updater \
       ros-jazzy-realtime-tools >/dev/null \

@@ -24,7 +24,6 @@
 # HUSARION_SIM_PORT   gateway port on 127.0.0.1, default 8080
 # HUSARION_SIM_SUBNET default 172.16.232.0/24
 # HUSARION_SIM_AGENT  1 (default) starts the selfpatch agent, 0 starts none
-# HUSARION_SIM_UBUNTU_MIRROR  host of the Ubuntu archive for the image build, default archive.ubuntu.com
 #
 # The faults, their recordings and the fault manager's database are in the volume
 # "medkit-state" and survive a restart, as on a robot. "down -v" starts clean.
@@ -70,8 +69,6 @@ services:
       dockerfile: examples/husarion_ugv/Dockerfile
       additional_contexts:
         base: service:medkit-base
-      args:
-        UBUNTU_MIRROR: ${HUSARION_SIM_UBUNTU_MIRROR:-archive.ubuntu.com}
     image: ros2-medkit-husarion-ugv-example:local
     # A stop waits for an open recording: the longest window (HUSARION_SIM_BAG_AFTER, 60 s),
     # the handler's 10 s margin and the bag write.

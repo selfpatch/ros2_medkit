@@ -15,6 +15,12 @@
 
 # Stand-in fault manager, see ../../../../ros2.sh.
 echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
+if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
+  # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
+  echo "[fault_manager]: Failed to open bag file '/fake': no space left"
+  echo "[fault_manager]: Failed to create bag file for fault 'FAKE_FAULT'"
+  echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
+fi
 case "${FAKE_FM_MODE:-never}" in
   complete) { sleep 2; echo "[fault_manager]: Bag file completed: /fake"; } & ;;
   discard) { sleep 2; echo "[fault_manager]: Bag file discarded (all its faults cleared before it was stored): /fake"; } & ;;
