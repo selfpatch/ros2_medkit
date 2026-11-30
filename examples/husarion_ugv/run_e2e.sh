@@ -26,8 +26,8 @@
 # what the run started.
 # The fault manager records a bag per confirmed fault; the test shortens the window
 # (HUSARION_SIM_BAG_BEFORE, HUSARION_SIM_BAG_AFTER, HUSARION_SIM_BAG_COOLDOWN).
-# E2E_SKIP=main,extra leaves out the main stage and the recording settings stage; the
-# start and the agent stage always run.
+# E2E_SKIP=main,extra,state leaves out the main stage, the recording settings stage and the
+# recording state stage; the start and the agent stage always run.
 # The run ends with a line that says "0 failed".
 # The variables set for the checks are read inside eval strings.
 # shellcheck disable=SC2034
@@ -90,7 +90,7 @@ check() {
 cleanup() {
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
     "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -225,6 +225,7 @@ wait_sim_seconds() {
 }
 
 # --- recording settings: fractional and the longest window, the cooldown, the cap per fault.
+DEFAULT_BEFORE=$HUSARION_SIM_BAG_BEFORE
 DEFAULT_AFTER=$HUSARION_SIM_BAG_AFTER
 DEFAULT_COOLDOWN=$HUSARION_SIM_BAG_COOLDOWN
 DEFAULT_MAX=$HUSARION_SIM_BAG_MAX_PER_FAULT
@@ -257,6 +258,9 @@ fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
 check "a stop after a recording was discarded exits 0" "[ \"\$FAKE_RC\" = 0 ]"
+fake_stop failopen
+check "a stop in the recording that follows a failed attempt waits for it and exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "and the log says the recording did not complete" "grep -q 'did not complete' <<<\"\$FAKE_LOG\""
 # A process that ends takes the container down with its own status; the open recording gets its window.
 fake_stop never 3
 check "the gateway ending in a recording that never completes exits with the gateway's status" "[ \"\$FAKE_RC\" = 5 ]"
@@ -268,8 +272,8 @@ check "the stand-in fault manager got its stop and the recording was not cut" "!
 fake_stop complete 3 0
 check "a gateway that ends with status 0 still takes the container down with status 1" "[ \"\$FAKE_RC\" = 1 ]"
 
-# Gazebo's clock arrives late: Medkit is up first. The plugin's stale check (2 s timeout and
-# 5 s start grace) must not fire while the robot's topics wait for /clock.
+# Gazebo's clock arrives late: Medkit is up first. The gateway starts after the first /clock,
+# so Medkit waits for it and raises no stale fault.
 "${SIM[@]}" up -d --build medkit >/dev/null 2>&1 || die "the Medkit container did not start"
 wait_for "Medkit ran 12 s without Gazebo's clock" 60 "[ \"\$(medkit_uptime)\" -ge 12 ]"
 "${SIM[@]}" up -d gazebo >/dev/null 2>&1 || die "the Gazebo container did not start"
@@ -612,6 +616,82 @@ done
 check "exactly 3 recordings are kept after the fourth occurrence" "[ \"\$(bag_ids $DRV_ID | wc -l)\" = 3 ]"
 check "the first of the four recordings no longer downloads" \
   "[ \"\$(code_of components/$DRV_ID/bulk-data/rosbags/\$FIRST_OF_FOUR)\" = 404 ]"
+settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+fi
+
+# The recording state that decides how a stop behaves, and the settings as the fault manager reads them.
+if ! skipped state; then
+# A window of 0 stores the bag at the confirmation; a stop after that does not wait.
+settings_up 0 "$DEFAULT_COOLDOWN"
+KNOWN=$(bag_ids "$DRV_ID")
+raise
+confirmed "window 0 s"
+wait_for "the recording of a 0 s window is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+check "the recording of a 0 s window is served as MCAP" "bag_served $DRV_ID $(new_bag)"
+cid=$("${SIM[@]}" ps -aq medkit)
+t=$SECONDS
+"${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+check "after a 0 s window the stop took less than 8 s" "[ $((SECONDS - t)) -lt 8 ]"
+check "and exited 0" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $cid)\" = 0 ]"
+"${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+medkit_back
+heal
+
+# A bag write failure ends its attempt once. Storage that works again, without a new container,
+# gives a recording that a stop inside its window waits for.
+settings_up 20 "$DEFAULT_COOLDOWN"
+"${SIM[@]}" exec -T -u root medkit chmod a-w /var/lib/husarion-sim/bags
+raise
+confirmed "write error"
+wait_for "the fault manager logs that the bag could not be created" 60 \
+  "\"\${SIM[@]}\" logs medkit 2>&1 | grep 'Failed to create bag file' >/dev/null"
+"${SIM[@]}" exec -T -u root medkit chmod 755 /var/lib/husarion-sim/bags
+heal
+KNOWN=$(bag_ids "$DRV_ID")
+raise
+confirmed "after the write error"
+t=$SECONDS
+"${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+check "the stop waited for the post-fault window" "[ $((SECONDS - t)) -ge 8 ]"
+"${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+medkit_back
+wait_for "the recording after the write error is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+bag=$(new_bag)
+check "the recording cut by the stop is served as MCAP ($bag)" "bag_served $DRV_ID $bag"
+check "it spans the whole 20 s window" \
+  "jq -ne --argjson s \"\$(bag_epoch $bag Start)\" --argjson e \"\$(bag_epoch $bag End)\" '(\$e - \$s) >= 20'"
+heal
+
+# The stale and missing faults the README names: a patch of the virtual UGV, and the system monitor stopped
+# without ending.
+inject '{"publish": {"driver_state": false}}'
+wait_for "PLATFORM_DRIVER_STATE_STALE is confirmed when the virtual UGV stops the driver state" 60 \
+  "[ \"\$(fault_status $RID PLATFORM_DRIVER_STATE_STALE)\" = CONFIRMED ]"
+inject '{"publish": {"driver_state": true}}'
+wait_for "PLATFORM_DRIVER_STATE_STALE heals when it publishes again" 60 "[ \"\$(fault_status $RID PLATFORM_DRIVER_STATE_STALE)\" = HEALED ]"
+"${SIM[@]}" exec -T medkit pkill -STOP -f 'lib/husarion_ugv_diagnostics/system_monitor' || die "the system monitor was not found"
+wait_for "COMPUTER_STATUS_STALE is confirmed while the system monitor is stopped" 60 \
+  "[ \"\$(fault_status ${RID}_computer COMPUTER_STATUS_STALE)\" = CONFIRMED ]"
+check "the container still runs" "[ \"\$(docker inspect -f '{{.State.Status}}' \"\$(\"\${SIM[@]}\" ps -q medkit)\")\" = running ]"
+"${SIM[@]}" exec -T medkit pkill -CONT -f 'lib/husarion_ugv_diagnostics/system_monitor' || die "the system monitor was not found"
+wait_for "COMPUTER_STATUS_STALE heals when it runs again" 60 "[ \"\$(fault_status ${RID}_computer COMPUTER_STATUS_STALE)\" = HEALED ]"
+if [ "$MODEL" = panther ]; then
+  inject '{"drivers": {"rear": null}}'
+  wait_for "REAR_DRIVER_STATE_MISSING is confirmed when the rear driver is removed from the messages" 60 \
+    "[ \"\$(fault_status ${RID}_rear_driver REAR_DRIVER_STATE_MISSING)\" = CONFIRMED ]"
+  settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+  wait_for "REAR_DRIVER_STATE_MISSING heals when the rear driver is back" 60 \
+    "[ \"\$(fault_status ${RID}_rear_driver REAR_DRIVER_STATE_MISSING)\" = HEALED ]"
+fi
+
+# The recording settings reach the fault manager as given, also below a tenth.
+param_of() { "${SIM[@]}" exec -T medkit bash -c "source /opt/ros/jazzy/setup.bash && ros2 param get /fault_manager $1" | sed -n 's/^Double value is: //p'; }
+export HUSARION_SIM_BAG_BEFORE=.04
+settings_up .04 .04
+check "the fault manager has the pre-fault window .04" "[ \"\$(param_of snapshots.rosbag.duration_sec)\" = 0.04 ]"
+check "the fault manager has the post-fault window .04" "[ \"\$(param_of snapshots.rosbag.duration_after_sec)\" = 0.04 ]"
+check "the fault manager has the cooldown .04" "[ \"\$(param_of snapshots.recapture_cooldown_sec)\" = 0.04 ]"
+export HUSARION_SIM_BAG_BEFORE=$DEFAULT_BEFORE
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi
 

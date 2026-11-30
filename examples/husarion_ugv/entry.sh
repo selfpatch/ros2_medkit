@@ -25,6 +25,7 @@
 #   HUSARION_SIM_RECORD            1 (default) records an MCAP bag per confirmed fault, 0 turns it off
 #   HUSARION_SIM_BAG_BEFORE        seconds recorded before the fault, default 10
 #   HUSARION_SIM_BAG_AFTER         seconds recorded after the fault, 0 to 60, default 10
+#                                  (the three window settings take up to 6 decimals, as 10, 8.5, .5 or .04)
 #   HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
 #   HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
 #   HUSARION_SIM_BAG_DIR           where the bags are written, default /var/lib/husarion-sim/bags
@@ -44,7 +45,17 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
     echo "HUSARION_SIM_BAG_AFTER must be a number of seconds from 0 to 60, got '$BAG_AFTER'" >&2
     exit 2
   fi
+  for name in HUSARION_SIM_BAG_BEFORE HUSARION_SIM_BAG_COOLDOWN; do
+    if ! [[ ${!name:-10} =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+      echo "$name must be a number of seconds, got '${!name}'" >&2
+      exit 2
+    fi
+  done
 fi
+# A double parameter must read as a decimal number: 10 becomes 10.0, .04 stays 0.04 (6 decimals).
+ros_double() { # <seconds>
+  awk -v v="$1" 'BEGIN { s = sprintf("%.6f", v); sub(/0+$/, "", s); if (s ~ /\.$/) s = s "0"; print s }'
+}
 
 MODEL="${ROBOT_MODEL_NAME:-panther}"
 NS="${ROBOT_NAMESPACE-$MODEL}"
@@ -86,9 +97,15 @@ FM_PID=
 GW_PID=
 UGV_PID=
 MON_PID=
-# A recording ends with one of these lines: it completed, it was discarded (its faults cleared
-# before it was stored) or it could not be written.
-RECORDING_END='Bag file completed|Bag file discarded|Failed to (create|write|open) bag file|discarded the bag'
+# Each attempt the fault manager starts ("flushing buffer") ends in exactly one of these lines
+# of rosbag_capture.cpp, whichever path it took:
+#   Bag file completed | Bag file created   the bag was stored, with and without a post-fault window
+#   Bag file discarded                      its faults cleared before it was stored
+#   Failed to store rosbag metadata         the bag was removed, it had no row (also "discarded the bag")
+#   Failed to store recording               storing threw
+#   Failed to create bag file               opening or flushing failed ("Failed to open/write" come first)
+#   no bag created                          empty buffer and no post-fault window
+RECORDING_END='Bag file (completed|created|discarded)|Failed to (create bag file|store rosbag metadata|store recording)|no bag created'
 recording_open() {
   [ "$(grep -c 'flushing buffer' "$FM_LOG" 2>/dev/null)" -gt "$(grep -cE "$RECORDING_END" "$FM_LOG" 2>/dev/null)" ]
 }
@@ -155,10 +172,10 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
     -p snapshots.rosbag.enabled:=true
     -p snapshots.rosbag.format:=mcap
     -p snapshots.rosbag.storage_path:="${HUSARION_SIM_BAG_DIR:-/var/lib/husarion-sim/bags}"
-    -p snapshots.rosbag.duration_sec:="$(printf '%.1f' "${HUSARION_SIM_BAG_BEFORE:-10}")"
-    -p snapshots.rosbag.duration_after_sec:="$(printf '%.1f' "$BAG_AFTER")"
+    -p snapshots.rosbag.duration_sec:="$(ros_double "${HUSARION_SIM_BAG_BEFORE:-10}")"
+    -p snapshots.rosbag.duration_after_sec:="$(ros_double "$BAG_AFTER")"
     -p snapshots.rosbag.max_bags_per_fault:="${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}"
-    -p snapshots.recapture_cooldown_sec:="$(printf '%.1f' "${HUSARION_SIM_BAG_COOLDOWN:-10}")"
+    -p snapshots.recapture_cooldown_sec:="$(ros_double "${HUSARION_SIM_BAG_COOLDOWN:-10}")"
   )
 fi
 "$(node_bin ros2_medkit_fault_manager fault_manager_node)" --ros-args "${FM_ARGS[@]}" > >(tee "$FM_LOG") 2>&1 &
