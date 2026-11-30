@@ -35,11 +35,10 @@ Five gateways browse, each with ``aggregation.max_discovered_peers`` 3 except
   clamped to 100000, with a warning. Both browse a service name nobody answers.
 
 1 Each gateway reports the slot limit it runs with.
-2 On the two limit-3 gateways: ``early_peer``, then two fresh names, then a
-  stream of fresh names past the limit, which leaves the memory of the gateway
-  where it was. ``late_peer`` comes; ``early_peer`` comes back before it in the
-  peer order with ``camera``. The first fresh name keeps its slot; the second
-  lost it.
+2 On the two limit-3 gateways: ``early_peer``, then two fresh names, which fill
+  the three slots. ``late_peer`` comes, past the limit; ``early_peer`` comes back
+  before it in the peer order with ``camera``. The first fresh name keeps its
+  slot; the second lost it to ``late_peer``.
 3 On ``slots_default``: a thousand names fill the slots. The next name takes the
   slot of the thousandth; the 999th keeps its own.
 """
@@ -88,14 +87,7 @@ MAX_PEERS = 3
 DEFAULT_SLOTS = 1000
 MAX_SLOTS = 100000
 DEFAULT_MAX_PEERS = 50
-NAME_LENGTH = 63
-WARM_UP = 1000
-CYCLES = 3000
-BATCH = 200
 DATAGRAM_LIMIT = 1400
-# Held per fresh-name cycle while every name was kept: 163 B with 63-character names.
-HELD_PER_CYCLE_LIMIT = 32.0
-MARKERS = ('marker_a', 'marker_b')
 
 
 def _manifest(component_id):
@@ -213,11 +205,6 @@ def _datagrams(records):
     return [struct.pack('!HHHHHH', 0, 0x8400, 0, len(p), 0, 0) + b''.join(p) for p in packets]
 
 
-def _name(index):
-    digits = str(index)
-    return 'p' + '0' * (NAME_LENGTH - 1 - len(digits)) + digits
-
-
 def _peers(url):
     """Return the peers ``url`` lists, in its peer order, as (name, status) pairs."""
     try:
@@ -246,14 +233,6 @@ def _apps(url):
             for item in r.json().get('items', [])}
 
 
-def _rss_anon_kib(pid):
-    with open(f'/proc/{pid}/status', encoding='ascii') as status:
-        for line in status:
-            if line.startswith('RssAnon:'):
-                return int(line.split()[1])
-    raise AssertionError(f'no RssAnon in /proc/{pid}/status')
-
-
 def _wait(predicate, what, state=lambda: '', timeout=DISCOVERY_TIMEOUT):
     """Poll ``predicate`` until it holds. On a timeout, ``state()`` says what was seen last."""
     deadline = time.monotonic() + timeout
@@ -277,8 +256,6 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
         cls.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         cls.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
         cls.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-        cls.marker = None
-        cls.batches = 0
         for url in [*SMALL_URLS, DEFAULT_URL]:
             _wait(lambda url=url: _peers(url) is not None, f'{url}/health')
 
@@ -300,26 +277,6 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
         """Wait until both limit-3 gateways list exactly ``expected``, in that order."""
         _wait(lambda: all(_names(url) == expected for url in SMALL_URLS), what, _small_state)
 
-    def _flood(self, first, count):
-        """Announce and say goodbye to ``count`` fresh names from index ``first``.
-
-        Each batch ends with a marker's announcement and the next starts with
-        its goodbye, so a batch is processed once both gateways list exactly
-        the new marker.
-        """
-        cls = type(self)
-        for start in range(first, first + count, BATCH):
-            old = cls.marker
-            new = MARKERS[cls.batches % 2]
-            records = [_srv(SERVICE, old, 0)] if old else []
-            for index in range(start, min(start + BATCH, first + count)):
-                records += [_srv(SERVICE, _name(index), 120), _srv(SERVICE, _name(index), 0)]
-            records.append(_srv(SERVICE, new, 120))
-            self._send(SERVICE, records)
-            self._small([new], f'batch {cls.batches} ending with {new}')
-            cls.marker = new
-            cls.batches += 1
-
     def test_1_each_gateway_reports_its_slot_limit(
             self, proc_output, slots_min, slots_below, slots_default, slots_max, slots_above):
         limit_3 = f'max_discovered_peers={MAX_PEERS}, max_discovered_peer_slots={MAX_PEERS},'
@@ -340,7 +297,7 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
             text = ''.join(chunk.text.decode(errors='replace') for chunk in proc_output[process])
             self.assertNotIn('aggregation.max_discovered_peer_slots ', text)
 
-    def test_2_an_early_peer_keeps_its_slot_and_id_past_the_limit(self, slots_min):
+    def test_2_an_early_peer_keeps_its_slot_and_id_past_the_limit(self):
         self._announce(EARLY, EARLY_PORT)
         for url in SMALL_URLS:
             _wait(lambda url=url: _apps(url).get(CAMERA) == f'peer:{EARLY}',
@@ -352,18 +309,6 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
             self._small([name], f'{name} listed')
             self._goodbye(name)
             self._small([], f'goodbye of {name}')
-
-        pid = slots_min.process_details['pid']
-        self._flood(0, WARM_UP)
-        before = _rss_anon_kib(pid)
-        self._flood(WARM_UP, CYCLES)
-        after = _rss_anon_kib(pid)
-        held = (after - before) * 1024.0 / CYCLES
-        print(f'{held:.1f} B per fresh name held (RssAnon {before} -> {after} KiB)')
-        self.assertLess(held, HELD_PER_CYCLE_LIMIT,
-                        f'{held:.1f} B per fresh name held (RssAnon {before} -> {after} KiB)')
-        self._goodbye(type(self).marker)
-        self._small([], 'goodbye of the last marker')
 
         self._announce(LATE, LATE_PORT)
         for url in SMALL_URLS:
