@@ -103,8 +103,9 @@ class HusarionPlugin : public ros2_medkit_gateway::GatewayPlugin,
 
   /// Sets an item value and its receive time. Caller holds state_mutex_.
   void set_item(const std::string & entity_id, const std::string & item, nlohmann::json value);
-  /// The source topic of a flag: what makes its cached state stale.
-  enum class Group { kDriverTopic, kBattery, kMeta };
+  /// The source topic of a flag: what makes its cached state stale. kDriverMissing is the missing-driver flag:
+  /// only a stale driver topic silences it.
+  enum class Group { kDriverTopic, kDriverMissing, kBattery, kMeta };
   /// What the plugin knows about one catalogued flag.
   struct FlagState {
     std::string source_id;

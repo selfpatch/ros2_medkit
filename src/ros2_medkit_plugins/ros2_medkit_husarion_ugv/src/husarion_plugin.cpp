@@ -639,6 +639,8 @@ bool HusarionPlugin::suppressed(const FlagState & flag) const {
   switch (flag.group) {
     case Group::kDriverTopic:
       return driver_stale_ || (!flag.driver.empty() && missing_drivers_.count(flag.driver) > 0);
+    case Group::kDriverMissing:
+      return driver_stale_;
     case Group::kBattery:
       return battery_stale_;
     case Group::kMeta:
@@ -948,7 +950,7 @@ void HusarionPlugin::on_tick() {
     std::string message = "Driver '";
     message.append(d).append("' is not in the robot_driver_state messages for ").append(ms).append(" ms");
     observe(driver_entity(d), upper(d) + "_DRIVER_STATE_MISSING", missing, catalogue_.severity("driver.state_missing"),
-            message);
+            message, Group::kDriverMissing);
   }
 }
 
