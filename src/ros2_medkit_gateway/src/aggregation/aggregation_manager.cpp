@@ -19,6 +19,7 @@
 #include <chrono>
 #include <future>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string>
@@ -321,8 +322,18 @@ void AggregationManager::add_discovered_peer(const std::string & url, const std:
 
   // A discovered peer takes the place it was first added in, also after an
   // expiry or a goodbye removed it: the peer order decides which peer keeps a
-  // colliding bare ID, and a peer that comes back keeps the IDs it held.
-  const size_t place = discovered_place_.try_emplace(name, discovered_place_.size()).first->second;
+  // colliding bare ID, and a peer that comes back keeps the IDs it held. With
+  // every slot taken a new name takes the newest slot no listed peer holds, so
+  // the names seen first keep theirs whatever names the link announces later.
+  auto placed = discovered_place_.find(name);
+  if (placed == discovered_place_.end()) {
+    if (discovered_place_.size() >= config_.max_discovered_peer_slots) {
+      forget_newest_unlisted_place();
+    }
+    placed = discovered_place_.emplace(name, next_discovered_place_++).first;
+    discovered_place_order_.emplace(placed->second, &placed->first);
+  }
+  const size_t place = placed->second;
   const auto position = std::find_if(peers_.begin() + static_cast<ptrdiff_t>(static_peer_count_), peers_.end(),
                                      [this, place](const std::shared_ptr<PeerClient> & peer) {
                                        return discovered_place_.at(peer->name()) > place;
@@ -370,6 +381,22 @@ bool AggregationManager::erase_discovered_peer(const std::string & name) {
   retained_peer_entities_.erase(name);
   discovered_unhealthy_since_.erase(name);
   return true;
+}
+
+void AggregationManager::forget_newest_unlisted_place() {
+  std::unordered_set<std::string_view> listed;
+  for (size_t i = static_peer_count_; i < peers_.size(); ++i) {
+    listed.insert(peers_[i]->name());
+  }
+  // At most max_discovered_peers listed names are passed over.
+  for (auto it = discovered_place_order_.rbegin(); it != discovered_place_order_.rend(); ++it) {
+    if (listed.count(*it->second) == 0) {
+      const auto victim = discovered_place_.find(*it->second);
+      discovered_place_order_.erase(std::next(it).base());
+      discovered_place_.erase(victim);
+      return;
+    }
+  }
 }
 
 void AggregationManager::expire_discovered_peers() {

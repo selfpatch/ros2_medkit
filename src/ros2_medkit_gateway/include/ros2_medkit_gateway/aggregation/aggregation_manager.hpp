@@ -153,6 +153,12 @@ struct AggregationConfig {
   /// Default: 50.
   size_t max_discovered_peers{50};
 
+  /// How many names of peers found over mDNS are remembered, so that a peer
+  /// that announces itself again gets its slot in the peer order back, and
+  /// with it the IDs it held. Must be at least max_discovered_peers.
+  /// Default: 1000.
+  size_t max_discovered_peer_slots{1000};
+
   /// How long a peer added via mDNS discovery may stay unhealthy before it is
   /// removed; the declaration retained for it is removed with it. Static peers
   /// are never removed. A removed peer that announces itself again is added
@@ -510,9 +516,15 @@ class AggregationManager {
   /// expiry pass or at the health check after a failed read. Erased once it is
   /// healthy again or removed.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> discovered_unhealthy_since_;
-  /// Discovered peer name -> the place it was first added in, kept for the
-  /// gateway's lifetime: add_discovered_peer orders the discovered peers by it.
+  /// Discovered peer name -> its slot: the place it was first added in, which
+  /// add_discovered_peer orders the discovered peers by. Holds at most
+  /// max_discovered_peer_slots names, a listed peer's name always.
   std::unordered_map<std::string, size_t> discovered_place_;
+  /// The same slots by place, each naming its key in discovered_place_.
+  std::map<size_t, const std::string *> discovered_place_order_;
+  /// The place the next new name takes. It only grows, so a new name is never
+  /// placed ahead of a listed peer.
+  size_t next_discovered_place_{0};
   /// Keys of the entity-id and leaf collisions the last merge pass met, so each
   /// is logged once until it goes away. Own lock: written only by the merge pass.
   std::mutex logged_collisions_mutex_;
@@ -540,6 +552,10 @@ class AggregationManager {
   /// Remove the discovered peer `name` with its retained declaration (caller
   /// must hold the lock exclusively). True if one was removed.
   bool erase_discovered_peer(const std::string & name);
+
+  /// Free the newest slot no listed peer holds, if there is one (caller must
+  /// hold the lock exclusively).
+  void forget_newest_unlisted_place();
 };
 
 }  // namespace ros2_medkit_gateway

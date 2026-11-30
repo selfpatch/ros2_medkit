@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 #include <ifaddrs.h>
+#include <malloc.h>
 #include <netinet/in.h>
 
 #include <algorithm>
@@ -244,6 +245,54 @@ TEST(AggregationManager, remove_discovered_peer_does_not_remove_static_peers) {
 
   manager.remove_discovered_peer("dynamic_peer");
   EXPECT_EQ(manager.peer_count(), 2u);  // Only the 2 static peers remain
+}
+
+namespace {
+
+// Heap in use, summed over every malloc arena.
+size_t heap_in_use() {
+  const struct mallinfo2 info = mallinfo2();
+  return info.uordblks + info.hblkhd;
+}
+
+std::string peer_name_of_length(size_t length, size_t index) {
+  const std::string digits = std::to_string(index);
+  return "p" + std::string(length - 1 - digits.size(), '0') + digits;
+}
+
+}  // namespace
+
+// A cycle is an mDNS announcement of a peer and its goodbye, under a name not
+// seen before. Past the slot limit a new name takes the slot of the name before
+// it, so the cycles hold no heap. 191 characters is the longest label the mDNS
+// parser accepts.
+TEST(AggregationManagerDiscoveredPlace, fresh_names_past_the_slot_limit_hold_no_heap) {
+  constexpr size_t kSlots = 64;
+  constexpr size_t kCycles = 20000;
+  constexpr size_t kNameLength = 191;
+  const std::string url = "http://192.168.1.50:8081";
+  auto config = make_config(0);
+  config.max_discovered_peers = 8;
+  config.max_discovered_peer_slots = kSlots;
+  AggregationManager manager(config);
+  size_t next = 0;
+  const auto cycle = [&] {
+    const std::string name = peer_name_of_length(kNameLength, next++);
+    manager.add_discovered_peer(url, name);
+    manager.remove_discovered_peer(name);
+  };
+  // Fills every slot and cycles past them, so the heap the measured cycles reuse is in place.
+  for (size_t i = 0; i < 2 * kSlots; ++i) {
+    cycle();
+  }
+  const size_t before = heap_in_use();
+  for (size_t i = 0; i < kCycles; ++i) {
+    cycle();
+  }
+  const size_t after = heap_in_use();
+  EXPECT_EQ(manager.peer_count(), 0u);
+  const double per_cycle = (static_cast<double>(after) - static_cast<double>(before)) / kCycles;
+  EXPECT_LT(per_cycle, 1.0) << "bytes held per cycle";
 }
 
 // =============================================================================
@@ -3125,6 +3174,53 @@ TEST(AggregationManagerBareId, a_discovered_peer_that_announces_again_gets_its_b
   camera = find_by_id(after_goodbye.apps, "camera");
   ASSERT_NE(camera, nullptr);
   EXPECT_EQ(camera->source, "peer:d_a") << "after a goodbye, 'camera' stays with " << camera->source;
+}
+
+// Past the slot limit a new name takes the newest slot no listed peer holds.
+// The names seen first keep their slots, a listed one and one that said
+// goodbye, so the early peer that comes back gets its bare ID back.
+TEST(AggregationManagerBareId, an_early_peer_keeps_its_bare_id_through_fresh_names_past_the_slot_limit) {
+  const std::string ip = non_loopback_ipv4();
+  ASSERT_FALSE(ip.empty()) << "no non-loopback IPv4 address on this host";
+  const std::atomic<bool> no_failure{false};
+  DiscoveredPeerServer a;
+  DiscoveredPeerServer b;
+  DiscoveredPeerServer a_again;
+  for (auto * peer : {&a, &b, &a_again}) {
+    install_declaring_peer(peer->server(), nlohmann::json::array({declared("camera")}), nlohmann::json::array(),
+                           no_failure);
+  }
+  AggregationConfig config;
+  config.enabled = true;
+  config.timeout_ms = 1000;
+  config.max_discovered_peers = 3;
+  config.max_discovered_peer_slots = 3;
+  AggregationManager manager(config);
+  manager.add_discovered_peer(a.start(ip), "d_a");
+  manager.add_discovered_peer(b.start(ip), "d_b");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto first = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  const App * camera = find_by_id(first.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  ASSERT_EQ(camera->source, "peer:d_a");
+
+  manager.remove_discovered_peer("d_a");
+  for (size_t i = 0; i < 100; ++i) {
+    const std::string name = "fresh_" + std::to_string(i);
+    manager.add_discovered_peer("http://192.168.1.50:8081", name);
+    manager.remove_discovered_peer(name);
+  }
+  ASSERT_EQ(manager.peer_count(), 1u);
+
+  manager.add_discovered_peer(a_again.start(ip), "d_a");
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto back = manager.fetch_and_merge_peer_entities({}, {}, {}, {});
+  camera = find_by_id(back.apps, "camera");
+  ASSERT_NE(camera, nullptr);
+  EXPECT_EQ(camera->source, "peer:d_a") << "'camera' stays with " << camera->source;
+  EXPECT_NE(find_by_id(back.apps, "d_b__camera"), nullptr) << "d_b's App is not d_b__camera";
 }
 
 // A goodbye can arrive while a refresh is reading the peer. No real process

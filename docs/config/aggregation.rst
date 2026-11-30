@@ -300,6 +300,19 @@ for peer communication.
        local network. Static peers (configured via ``peer_urls``/``peer_names``)
        do not count against this limit. When the limit is reached, additional
        discovered peers are rejected with a WARN log.
+   * - ``aggregation.max_discovered_peer_slots``
+     - int
+     - ``1000``
+     - How many names of peers found over mDNS the gateway remembers, so that a
+       peer that announces itself again gets its slot in the peer order back,
+       and with it the bare IDs it held (see :ref:`Entity Merge Behavior
+       <aggregation-entity-merge>`). Minimum: ``aggregation.max_discovered_peers``;
+       a lower value is raised to it with a warning. With every slot taken, a
+       new name takes the newest slot no listed peer holds: the names seen
+       first keep their slots, and a stream of fresh names only cycles through
+       the newest one, so the memory it takes stays bounded. A name that lost
+       its slot is placed after the peers listed when it comes back. Static
+       peers take no slot.
    * - ``aggregation.discovered_peer_expiry_ms``
      - int
      - ``240000``
@@ -571,7 +584,8 @@ When aggregation is enabled, entities from peers are merged with local entities:
   answered a refresh: every entity is served under the ID, bare or prefixed,
   that a merge in that order gives it, and a peer Component that merges into the
   Component holding its ID in that order still does. A discovered peer keeps its
-  place, by name, for as long as the gateway runs: one removed by
+  place, by name, for as long as the gateway runs and its name holds one of the
+  ``aggregation.max_discovered_peer_slots`` slots: one removed by
   ``aggregation.discovered_peer_expiry_ms`` or by an mDNS goodbye takes the same
   place when it announces itself again, and with it the IDs it held. A peer that
   is unreachable or could not be read in full is replayed from its retained
