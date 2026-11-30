@@ -900,8 +900,10 @@ and its follow-ups and its list by a qualified id are still parsed as a
 grouping's. The list by a bare id is the list of one operation, so while two
 members carry the id it is refused as the start is, and each member's goals are
 listed under its qualified id. The record also holds where the member is served
-on its peer (``HandlerContext::peer_route_of_member`` when the start is
-forwarded): a runtime peer's App leaves this gateway's cache with its node while
+on its peer: the route the start was forwarded on, which
+``HandlerContext::dispatch_to_member`` hands back with the member it read, so a
+member that left the cache before its peer answered the start is still
+recorded with its route. A runtime peer's App leaves this gateway's cache with its node while
 the peer still tracks the goal, so a follow-up by the bare id, or by the
 qualified id naming that member, and the list by either go to that route
 (``dispatch_to_peer_route``) once the cache no longer holds the member.

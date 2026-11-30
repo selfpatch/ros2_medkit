@@ -325,23 +325,20 @@ class HandlerContext {
    *        `operations/calibrate/executions`).
    * @param error_params Parameters to attach to the `not-responding` body so a
    *        caller learns which request could not be served.
+   * @param forwarded_to When not null and kForwarded is returned, set to the
+   *        peer route the request went to, read with the member it forwarded.
    * @return kServeLocally when the handler must carry on, kForwarded when the
    *         peer's response is already on the wire, or a 504 ErrorInfo when the
    *         member's gateway is silent.
    */
   http::Result<MemberDispatch> dispatch_to_member(const http::TypedRequest & req, const std::string & member_id,
-                                                  const std::string & member_resource_path,
-                                                  nlohmann::json error_params) const;
+                                                  const std::string & member_resource_path, nlohmann::json error_params,
+                                                  PeerMemberRoute * forwarded_to = nullptr) const;
 
   /// The answer a forward of the current request put on the wire, as this
   /// gateway serves it. Nullptr when the framework installed no response sink.
   /// Meaningful only after a call that returned kForwarded.
   const httplib::Response * forwarded_answer() const;
-
-  /// The route dispatch_to_member forwards a request for `member_id` to, read
-  /// off the cached member the same way. Nullopt for a member this gateway
-  /// serves itself or does not hold.
-  std::optional<PeerMemberRoute> peer_route_of_member(const std::string & member_id) const;
 
   /// Forward the request to `route`, at `member_resource_path` below the
   /// member, for a member the cache no longer holds: `route` was read while it
