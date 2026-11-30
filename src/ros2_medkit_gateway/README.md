@@ -420,9 +420,12 @@ collection fan-out, and the ids it offers are the ids the single-item routes
 accept. A peer whose side of the entity has one node lists its parameters bare
 (`calibration_offset`, or `ns:gain` - a ROS 2 parameter name may hold colons),
 and a bare id is served by the local nodes, so the listing qualifies such an
-item with the one App that peer contributes to the entity
-(`peer_calibration:calibration_offset`); when the peer contributes more than
-one App, nothing says which owns it, and the item is left out.
+item with the App the peer names as its owner in the `x-medkit.parameters` of
+its answer, by the id served here (`peer_calibration:calibration_offset`). The
+peer's Apps that run no node do not change that. An answer with no
+`x-medkit.parameters` is qualified with the one App that peer contributes to the
+entity; an item placed neither way is left out and named in
+`x-medkit.peer_dropped_items`.
 
 The member half is recognised when the text before the first colon names a
 member of the addressed entity. How many ROS nodes this gateway resolves for the

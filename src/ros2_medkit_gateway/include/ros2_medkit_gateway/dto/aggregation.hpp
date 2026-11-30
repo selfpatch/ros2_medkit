@@ -25,8 +25,9 @@ namespace dto {
 
 // ---------------------------------------------------------------------------
 // DroppedItem - typed observability entry describing one peer-supplied item
-// that was dropped during fan-out merge because it failed JsonReader<T>
-// validation.
+// that was dropped during fan-out merge: it failed JsonReader<T> validation,
+// or the handler could not place it (a configuration listed bare whose owner
+// is not served here).
 //
 // Carried in the peer_dropped_items field on every collection-level XMedkit
 // type. Without this, malformed peer items disappeared silently from
@@ -35,7 +36,8 @@ namespace dto {
 //
 // Wire keys:
 //   peer       - peer URL the item came from
-//   reason     - JsonReader<T> error message (e.g. "field missing: id")
+//   reason     - why it was dropped: the JsonReader<T> error message (e.g.
+//                "field missing: id"), or the handler's reason
 //   source_id  - best-effort extraction of "id" from the malformed JSON; may
 //                be empty when the raw item had no parseable id field
 // ---------------------------------------------------------------------------

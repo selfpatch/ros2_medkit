@@ -790,12 +790,17 @@ member the merge dropped, or one the peer never declared, is left out, because
 no id here addresses it. A peer whose side of the entity has one node lists its
 configurations bare, with no source (``make_meta_item``), whatever colons a
 name holds (ROS 2 accepts ``ns:gain`` as a parameter name), and a bare id is
-served by the local nodes here. Such an item is qualified with the one App
-that peer contributes to the entity (``<app>:gain``, its source set to it),
-which ``address_parameter`` dispatches to the peer. A parameter belongs to a
-node, and a node is an App, so the Components of a merged Area or Component
-are not counted. When the peer contributes more than one App, nothing says
-which owns the parameter, and the item is left out. ``/data``, ``/operations``
+served by the local nodes here. The peer names the owner of each parameter in
+the ``x-medkit.parameters`` of its answer (``x-medkit.source``, an App), so such
+an item is qualified with that App by the id it is served under here
+(``<app>:gain``, its source set to it), which ``address_parameter`` dispatches
+to the peer. The peer counts nodes, not Apps: an App of its side that runs no
+node (no ROS binding) leaves the parameters bare. An answer with no
+``x-medkit.parameters`` is not a Medkit gateway's; its item is qualified with
+the one App that peer contributes to the entity, the Components of a merged
+Area or Component not counted. An item placed neither way - no owner named, an
+owner not served here, or a peer with no ``x-medkit.parameters`` and more than
+one App - is left out and named in ``x-medkit.peer_dropped_items``. ``/data``, ``/operations``
 and ``/configurations`` are the collections whose items carry member ids. A log entry names its node by
 ROS FQN and a fault its code and the FQNs that reported it, so ``/logs`` and
 ``/faults`` items carry none; bulk data, triggers, cyclic subscriptions,

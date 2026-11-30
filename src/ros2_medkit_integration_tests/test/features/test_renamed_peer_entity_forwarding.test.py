@@ -28,7 +28,10 @@ Function ``aux``, whose peer side is one node with a parameter named
 ``ns:gain``. The peer's App ``relay`` on ``remote-ecu`` and App ``spare`` on
 ``spare-ecu`` collide with primary Apps; the ``relay`` node holds parameters
 named by their served ids (``secondary_gateway__relay:gain``,
-``secondary_gateway__spare:gain``).
+``secondary_gateway__spare:gain``). Both declare a Function ``mixed``, whose peer
+side is the ``colon_params`` node and App ``aux_manual``, which has no ROS binding.
+``aux_manual`` is on the peer's Component ``manual-ecu`` in Area ``plant``, so the
+peer side of ``plant`` is one node and one App without one.
 """
 
 import os
@@ -86,6 +89,9 @@ RELAY = 'relay'
 RENAMED_RELAY = f'{PEER_NAME}__{RELAY}'
 SPARE = 'spare'
 RENAMED_SPARE = f'{PEER_NAME}__{SPARE}'
+# A Function whose peer side is one node App and one App with no ROS binding.
+MIXED = 'mixed'
+MANUAL = 'aux_manual'
 
 
 def _param_node(name, parameters):
@@ -158,6 +164,10 @@ functions:
     name: "Aux"
     hosted_by:
       - {LOCAL_CAL}
+  - id: {MIXED}
+    name: "Mixed"
+    hosted_by:
+      - {LOCAL_CAL}
 """
 
 PEER_MANIFEST = f"""\
@@ -181,7 +191,13 @@ components:
     area: {AREA}
   - id: spare-ecu
     name: "Spare ECU"
+  - id: manual-ecu
+    name: "Manual ECU"
+    area: {AREA}
 apps:
+  - id: {MANUAL}
+    name: "Aux Manual"
+    is_located_on: manual-ecu
   - id: {SHARED}
     name: "Shared (peer)"
     is_located_on: {PEER_COMPONENT}
@@ -231,6 +247,11 @@ functions:
     name: "Aux"
     hosted_by:
       - {COLON_APP}
+  - id: {MIXED}
+    name: "Mixed"
+    hosted_by:
+      - {COLON_APP}
+      - {MANUAL}
 """
 
 
@@ -594,6 +615,50 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         ids = [item.get('id') for item in self._listed_by(f'functions/{AUX}', COLON_APP)]
         self.assertIn(f'{COLON_APP}:{COLON_PARAM}', ids)
         value = self._value(f'functions/{AUX}', f'{COLON_APP}:{COLON_PARAM}')
+        self.assertEqual(value.get('data'), 2.5, value)
+
+    def _poll(self, url, check):
+        """GET `url` until `check` returns a truthy value for its 200 body; return it."""
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        body = None
+        while time.monotonic() < deadline:
+            response = requests.get(url, timeout=15)
+            if response.status_code == 200:
+                body = response.json()
+                result = check(body)
+                if result:
+                    return result
+            time.sleep(DISCOVERY_INTERVAL)
+        self.fail(f'{url} never matched: {body}')
+
+    def test_a_peer_side_of_one_node_and_a_nodeless_app_lists_the_nodes_parameters(self):
+        # The peer lists the parameter bare: its side of `mixed` has one node.
+        peer_body = self._poll(
+            f'{PEER_URL}/functions/{MIXED}/configurations',
+            lambda body: body if any(
+                i.get('name') == COLON_PARAM for i in body.get('items', [])) else None)
+        peer_items = [i for i in peer_body['items'] if i.get('name') == COLON_PARAM]
+        self.assertEqual(peer_items[0].get('id'), COLON_PARAM, peer_items)
+        self.assertIsNone(peer_items[0].get('x-medkit', {}).get('source'), peer_items)
+        # The peer's list envelope names the App the parameter is read from.
+        owners = {p.get('x-medkit', {}).get('source')
+                  for p in peer_body.get('x-medkit', {}).get('parameters', [])
+                  if p.get('name') == COLON_PARAM}
+        self.assertEqual(owners, {COLON_APP}, peer_body.get('x-medkit'))
+        # Both peer Apps are members of the merged Function here.
+        self._poll(
+            f'{PRIMARY_URL}/functions/{MIXED}/hosts',
+            lambda body: {COLON_APP, MANUAL} <= {i.get('id') for i in body.get('items', [])})
+        # One answer the peer took part in.
+        answer = self._poll(
+            f'{PRIMARY_URL}/functions/{MIXED}/configurations',
+            lambda body: body if not body.get('x-medkit', {}).get('failed_peers')
+            and any(i.get('name') == PARAM for i in body.get('items', [])) else None)
+        ids = [item.get('id') for item in answer.get('items', [])]
+        self.assertIn(f'{COLON_APP}:{COLON_PARAM}', ids,
+                      f'peer parameter not listed: {ids}, x-medkit {answer.get("x-medkit")}')
+        self.assertNotIn('peer_dropped_items', answer.get('x-medkit', {}), answer.get('x-medkit'))
+        value = self._value(f'functions/{MIXED}', f'{COLON_APP}:{COLON_PARAM}')
         self.assertEqual(value.get('data'), 2.5, value)
 
     def test_each_listed_configuration_id_writes_the_node_that_listed_it(self):

@@ -295,6 +295,31 @@ void apply_fan_out_observability(dto::ConfigListXMedkit & xm,
   }
 }
 
+/// The owner a peer names for each parameter of its configuration list, by
+/// name: `x-medkit.source` of each entry of `x-medkit.parameters`, read from
+/// `x_medkit`, the list's `x-medkit` object. A name listed with two owners has
+/// an empty one. Empty when the list has no `x-medkit.parameters`.
+std::optional<std::unordered_map<std::string, std::string>> parameter_owners(const json * x_medkit) {
+  if (x_medkit == nullptr || !x_medkit->is_object() || !x_medkit->contains("parameters") ||
+      !(*x_medkit)["parameters"].is_array()) {
+    return std::nullopt;
+  }
+  std::unordered_map<std::string, std::string> owners;
+  for (const auto & parameter : (*x_medkit)["parameters"]) {
+    if (!parameter.is_object() || !parameter.contains("name") || !parameter["name"].is_string() ||
+        !parameter.contains("x-medkit") || !parameter["x-medkit"].is_object() ||
+        !parameter["x-medkit"].contains("source") || !parameter["x-medkit"]["source"].is_string()) {
+      continue;
+    }
+    const auto & source = parameter["x-medkit"]["source"].get_ref<const std::string &>();
+    auto [it, inserted] = owners.emplace(parameter["name"].get<std::string>(), source);
+    if (!inserted && it->second != source) {
+      it->second.clear();
+    }
+  }
+  return owners;
+}
+
 /// Severity rank for order-independent folding: node-unavailable (503) is the
 /// most actionable verdict (retry), then other server errors, then non-404
 /// client errors; NOT_FOUND ranks lowest so it can never mask a real failure.
@@ -501,8 +526,11 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
   //
   // A peer whose side of the entity has one node lists its parameters bare: no
   // source, whatever colons a name holds (`ns:gain`). A bare id here is served
-  // by the local nodes, so the item is qualified with the one App (a node) that
-  // peer contributes (`<app>:gain`); with more than one App, it is left out.
+  // by the local nodes, so the item is qualified with the member the peer names
+  // as its owner in the `x-medkit.parameters` of its answer, by the served id
+  // (`<member>:gain`). An answer with no such list is not a Medkit gateway's:
+  // its item is qualified with the one App that peer contributes, when there is
+  // one. An item neither places is left out and named in `peer_dropped_items`.
   std::unordered_map<std::string, std::optional<std::string>> sole_members;
   const auto sole_member_of = [&](const std::string & peer) -> const std::optional<std::string> & {
     auto [it, inserted] = sole_members.try_emplace(peer);
@@ -522,12 +550,33 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
     }
     return it->second;
   };
+  std::unordered_map<const json *, std::optional<std::unordered_map<std::string, std::string>>> answer_owners;
+  const auto owner_of = [&](size_t index, const std::string & peer,
+                            const std::string & name) -> std::optional<std::string> {
+    const json * x_medkit = index < fan_out.item_x_medkit.size() ? fan_out.item_x_medkit[index].get() : nullptr;
+    auto [answer, inserted] = answer_owners.try_emplace(x_medkit);
+    if (inserted) {
+      answer->second = parameter_owners(x_medkit);
+    }
+    if (!answer->second) {
+      return sole_member_of(peer);
+    }
+    const auto owner = answer->second->find(name);
+    if (owner == answer->second->end() || owner->second.empty()) {
+      return std::nullopt;
+    }
+    return served_member_id(entity_result->peer_ids, peer, owner->second);
+  };
   for (size_t index = 0; index < fan_out.items.size(); ++index) {
     auto & item = fan_out.items[index];
     const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
     if (!peer_name.empty() && !(item.x_medkit.has_value() && item.x_medkit->source.has_value())) {
-      const auto & member = sole_member_of(peer_name);
+      const auto member = owner_of(index, peer_name, item.id);
       if (!member) {
+        dto::DroppedItem dropped;
+        dropped.reason = "listed with no source, and no member served here is named as its owner";
+        dropped.source_id = item.id;
+        fan_out.dropped_items.push_back(std::move(dropped));
         continue;
       }
       item.id = *member + ":" + item.id;

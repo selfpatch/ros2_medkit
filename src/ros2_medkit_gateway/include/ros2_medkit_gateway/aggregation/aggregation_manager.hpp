@@ -202,6 +202,11 @@ class AggregationManager {
     /// into one array without this loses that, and the attribution cannot be
     /// recovered afterwards from the item alone.
     std::vector<std::string> item_peers;
+    /// The `x-medkit` object of the answer `merged_items[i]` came in, same
+    /// order and length; null when that answer had none. It says what an item
+    /// alone does not: which member a peer names as the owner of a parameter
+    /// it lists bare (`x-medkit.parameters` of a configuration list).
+    std::vector<std::shared_ptr<const nlohmann::json>> item_x_medkit;
     bool is_partial{false};                 ///< True if some peers failed
     std::vector<std::string> failed_peers;  ///< Names of peers that failed
     /// Why each peer in `failed_peers` failed, same peers, one entry each.

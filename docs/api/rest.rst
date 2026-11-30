@@ -729,11 +729,13 @@ configuration's ``x-medkit.source`` and in the member half of the item id, so
 ``shared_sensor:calibrate`` the local one. An item of a member the merge left
 out, or one the peer never declared, is not listed: no id here addresses it.
 A configuration a peer lists bare - its side of the entity has one node - is
-qualified with the one App that peer contributes to the entity
+qualified with the App the peer names as its owner in the
+``x-medkit.parameters`` of its answer, by the id served here
 (``remote_calibration:calibration_offset``), because the bare id is served by
 the local nodes here. A name holding colons (``ns:gain``) is bare too when the
-peer sends no source with it. When the peer contributes more than one App, the
-item is not listed. Through an entity forwarded whole, the member half of a
+peer sends no source with it. A peer answer with no ``x-medkit.parameters`` is
+qualified with the one App that peer contributes to the entity. An item placed
+neither way is not listed, and is named in ``x-medkit.peer_dropped_items``. Through an entity forwarded whole, the member half of a
 listed id names the member as it is served here
 (``secondary_gateway__shared_sensor:gain``), that id addresses the item, and
 the value answered names it the same way.
