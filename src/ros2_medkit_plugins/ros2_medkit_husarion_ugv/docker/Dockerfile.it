@@ -21,20 +21,31 @@ ARG ROS_DISTRO_NAME
 ARG MUTATE=none
 ENV DEBIAN_FRONTEND=noninteractive
 ENV COLCON_WS=/home/medkit/ws
+# FastRTPS can crash peer nodes when a node shuts down; the stages restart the gateway with the UGV alive.
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-colcon-common-extensions build-essential cmake pkg-config \
     nlohmann-json3-dev libsqlite3-dev libsystemd-dev libssl-dev sqlite3 curl jq \
     ros-${ROS_DISTRO_NAME}-ament-cmake-gtest ros-${ROS_DISTRO_NAME}-yaml-cpp-vendor \
-    ros-${ROS_DISTRO_NAME}-example-interfaces \
+    ros-${ROS_DISTRO_NAME}-example-interfaces ros-${ROS_DISTRO_NAME}-rmw-cyclonedds-cpp \
     ros-${ROS_DISTRO_NAME}-rosbag2-storage-mcap ros-${ROS_DISTRO_NAME}-rosbag2-storage-default-plugins \
     && rm -rf /var/lib/apt/lists/*
 
-COPY src/ ${COLCON_WS}/src/
+COPY src/ros2_medkit_cmake/ ${COLCON_WS}/src/ros2_medkit_cmake/
+COPY src/ros2_medkit_msgs/ ${COLCON_WS}/src/ros2_medkit_msgs/
+COPY src/ros2_medkit_serialization/ ${COLCON_WS}/src/ros2_medkit_serialization/
+COPY src/ros2_medkit_fault_detection/ ${COLCON_WS}/src/ros2_medkit_fault_detection/
+COPY src/ros2_medkit_gateway/ ${COLCON_WS}/src/ros2_medkit_gateway/
+COPY src/ros2_medkit_fault_manager/ ${COLCON_WS}/src/ros2_medkit_fault_manager/
+COPY src/ros2_medkit_fault_reporter/ ${COLCON_WS}/src/ros2_medkit_fault_reporter/
+COPY src/ros2_medkit_diagnostic_bridge/ ${COLCON_WS}/src/ros2_medkit_diagnostic_bridge/
+COPY src/ros2_medkit_log_bridge/ ${COLCON_WS}/src/ros2_medkit_log_bridge/
+COPY src/ros2_medkit_action_status_bridge/ ${COLCON_WS}/src/ros2_medkit_action_status_bridge/
 WORKDIR ${COLCON_WS}
 
-# The gateway and the fault manager first, so a change of the plugin leaves this layer alone.
+# The gateway and the fault manager come first, so a change of the plugin leaves these layers alone.
 RUN bash -c 'set -eo pipefail; \
     source /opt/ros/${ROS_DISTRO_NAME}/setup.bash; \
     apt-get update; rosdep update; \
@@ -44,14 +55,19 @@ RUN bash -c 'set -eo pipefail; \
     colcon build --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
       --packages-up-to ros2_medkit_gateway ros2_medkit_fault_manager ros2_medkit_fault_reporter'
 
-# MUTATE=per_message reports a flag on every message, not once per interval, to
+# MUTATE=per_message sends a flag on every message, not once per flag and report interval, to
 # show which tests turn red on such a build.
+COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/ ${COLCON_WS}/src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/
 RUN if [ "$MUTATE" = per_message ]; then \
-      sed -i 's/if (changed) {/if (changed || true) {/' src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/src/husarion_plugin.cpp \
+      sed -i 's/if (changed [&][&] !flag.sent_in_period [&][&] !suppressed(flag)) {/if ((changed || true) \&\& !suppressed(flag)) {/' src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/src/husarion_plugin.cpp \
       && grep -q 'changed || true' src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/src/husarion_plugin.cpp; \
     fi \
  && bash -c 'set -eo pipefail; \
     source /opt/ros/${ROS_DISTRO_NAME}/setup.bash; source install/setup.bash; \
+    apt-get update; \
+    rosdep install --from-paths src/ros2_medkit_plugins/ros2_medkit_husarion_ugv --ignore-src -r -y \
+      --skip-keys="ament_cmake_clang_format ament_cmake_clang_tidy"; \
+    rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/husarion; \
     colcon build --packages-select ros2_medkit_husarion_ugv \
       --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release --event-handlers console_direct+ \
