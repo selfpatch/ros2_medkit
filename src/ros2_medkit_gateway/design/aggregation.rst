@@ -1188,9 +1188,13 @@ Key Classes
     fetch run there held a shutdown requested meanwhile for as long as the
     slowest peer took to read. It serves the local entities from the first
     request on, and the first peer merge runs on the executor from a one-shot
-    timer as soon as it spins; peer entities are served once it has read every
-    peer. Until then their ids answer ``404`` and ``/health`` lists each peer
-    as ``offline``, since no health check has run yet.
+    timer as soon as it spins. A merge checks the health of every peer first:
+    ``/health`` lists a peer as ``online`` once a check of it passes. It then
+    reads each healthy peer, and a peer's entities are served once a merge
+    that read the peer completely has finished; until then their ids answer
+    ``404``. So while the first read of a peer runs, or while every read of it
+    has failed, ``/health`` lists the peer ``online`` and its entities answer
+    ``404``.
 
 ``PeerCallRegistry``
     The per-call clients in flight against one peer, each with the deadline
