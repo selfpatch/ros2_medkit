@@ -30,6 +30,8 @@ plugin introspects an App ``plc_unit`` that sits on it.
   requirement of the other for them.
 - A fault reported under the id of the external App ``plc_unit`` is listed on
   the App and on the Component: a faults lock on either guards its clear.
+- The Apps' lock requirement does not apply to the Component ``s7-plc``, whose
+  id no App holds.
 - Scripts are stored by id, so a script uploaded to the Component is listed
   on the App.
 """
@@ -542,6 +544,23 @@ class TestSharedEntityId(GatewayTestCase):
             unlocked.status_code, 409,
             f'POST /components/{SHARED}/bulk-data/calibration by client-x, which holds no lock: '
             f'{unlocked.text}')
+
+    def test_app_lock_requirement_leaves_a_component_only_id_free(self):
+        """The Apps' bulk-data lock requirement does not reach a Component no App shares."""
+        apps = [a['id'] for a in self.get_json('/apps').get('items', [])]
+        self.assertNotIn(PLC, apps, f'an App holds the id {PLC}')
+        up = requests.post(
+            f'{self.BASE_URL}/components/{PLC}/bulk-data/calibration',
+            files={'file': ('cal.bin', b'\x05', 'application/octet-stream')},
+            headers={'X-Client-Id': 'client-x'}, timeout=5)
+        self.assertEqual(
+            up.status_code, 201,
+            f'POST /components/{PLC}/bulk-data/calibration by client-x, which holds no lock: '
+            f'{up.text}')
+        self.addCleanup(
+            requests.delete,
+            f'{self.BASE_URL}/components/{PLC}/bulk-data/calibration/{up.json()["id"]}',
+            headers={'X-Client-Id': 'client-x'}, timeout=5)
 
     def test_component_faults_lock_guards_clear_through_app_on_it(self):
         """A faults lock on the Component blocks a clear through the App on it."""
