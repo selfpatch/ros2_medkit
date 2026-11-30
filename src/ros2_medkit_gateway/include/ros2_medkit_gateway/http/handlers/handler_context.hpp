@@ -256,8 +256,9 @@ class HandlerContext {
    * Two-phase check:
    * 1. If locking disabled (no LockManager), allows access.
    * 2. Extracts X-Client-Id header, checks LockManager::check_access().
-   *    For "bulk-data" and "logs", stored by id alone, it checks the entities
-   *    of every type that holds the id (LockManager::check_shared_access()).
+   *    For "bulk-data", "logs" and "faults", which the entities of one id
+   *    share, it checks the entities of every type that holds the id and a
+   *    lock on the id under any type (LockManager::check_shared_access()).
    *
    * On denial, returns a populated ErrorInfo (HTTP 409 with either
    * ERR_LOCK_BROKEN or ERR_INVALID_REQUEST). The method never touches an

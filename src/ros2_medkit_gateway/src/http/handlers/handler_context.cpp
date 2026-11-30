@@ -251,17 +251,21 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
   std::string client_id = client_id_opt.value_or(std::string{});
 
   // Phase 3: Check lock access. Bulk data and log configuration are stored by
-  // id alone, so the entities that share an id share them: a lock on any of
-  // those entities guards them, and meets a lock requirement of each of them.
+  // id alone, and a fault reported under an id is listed on the external
+  // entities of that id, so the entities that share an id share them: a lock
+  // on any of those entities guards them, and meets a lock requirement of each
+  // of them.
+  const bool shared = collection == "bulk-data" || collection == "logs" || collection == "faults";
   std::vector<SovdEntityType> types{entity.sovd_type()};
-  if (collection == "bulk-data" || collection == "logs") {
+  if (shared) {
     for (auto type : services_.entity_cache().entity_types_of(entity.id)) {
       if (type != entity.sovd_type()) {
         types.push_back(type);
       }
     }
   }
-  const auto result = lock_mgr->check_shared_access(types, entity.id, client_id, collection);
+  const auto result = shared ? lock_mgr->check_shared_access(types, entity.id, client_id, collection)
+                             : lock_mgr->check_access(entity.sovd_type(), entity.id, client_id, collection);
   if (result.allowed) {
     return {};
   }

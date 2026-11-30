@@ -264,12 +264,18 @@ std::optional<LockInfo> LockManager::get_lock_by_id(const std::string & lock_id)
 
 LockAccessResult LockManager::check_access(SovdEntityType entity_type, const std::string & entity_id,
                                            const std::string & client_id, const std::string & collection) const {
-  return check_shared_access({entity_type}, entity_id, client_id, collection);
+  return check_types({entity_type}, entity_id, client_id, collection, false);
 }
 
 LockAccessResult LockManager::check_shared_access(const std::vector<SovdEntityType> & entity_types,
                                                   const std::string & entity_id, const std::string & client_id,
                                                   const std::string & collection) const {
+  return check_types(entity_types, entity_id, client_id, collection, true);
+}
+
+LockAccessResult LockManager::check_types(const std::vector<SovdEntityType> & entity_types,
+                                          const std::string & entity_id, const std::string & client_id,
+                                          const std::string & collection, bool any_type_lock) const {
   if (!config_.enabled) {
     return LockAccessResult{true, "", "", ""};
   }
@@ -346,6 +352,19 @@ LockAccessResult LockManager::check_shared_access(const std::vector<SovdEntityTy
       }
     } else if (entity_type == SovdEntityType::COMPONENT) {
       if (auto result = check_area_of_component(entity_id)) {
+        return *result;
+      }
+    }
+  }
+
+  // A lock stays until it expires, also after its entity left discovery, and
+  // the entities of the id share the collection: it still guards them.
+  if (any_type_lock) {
+    for (auto type : {SovdEntityType::AREA, SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::FUNCTION}) {
+      if (std::find(entity_types.begin(), entity_types.end(), type) != entity_types.end()) {
+        continue;
+      }
+      if (auto result = check_entity(MemberRef{type, entity_id})) {
         return *result;
       }
     }

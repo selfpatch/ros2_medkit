@@ -28,6 +28,8 @@ plugin introspects an App ``plc_unit`` that sits on it.
 - Bulk data and log configuration are stored by id, so the App and the
   Component share them: a lock on either guards them, and meets the lock
   requirement of the other for them.
+- A fault reported under the id of the external App ``plc_unit`` is listed on
+  the App and on the Component: a faults lock on either guards its clear.
 - Scripts are stored by id, so a script uploaded to the Component is listed
   on the App.
 """
@@ -540,6 +542,31 @@ class TestSharedEntityId(GatewayTestCase):
             unlocked.status_code, 409,
             f'POST /components/{SHARED}/bulk-data/calibration by client-x, which holds no lock: '
             f'{unlocked.text}')
+
+    def test_component_faults_lock_guards_clear_through_app_on_it(self):
+        """A faults lock on the Component blocks a clear through the App on it."""
+        self._report_fault(UNIT, 'UNIT_COMP_LOCKED_FAULT')
+        self.wait_for_fault(f'/components/{UNIT}', 'UNIT_COMP_LOCKED_FAULT')
+        self._lock('components', UNIT, 'client-a', ['faults'])
+        via_app = requests.delete(
+            f'{self.BASE_URL}/apps/{UNIT}/faults/UNIT_COMP_LOCKED_FAULT',
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+        self.assertEqual(
+            (via_app.status_code, _error_code(via_app)), (409, 'lock-broken'),
+            f'DELETE /apps/{UNIT}/faults by client-b: {via_app.status_code} {via_app.text}')
+
+    def test_app_faults_lock_guards_clear_through_its_component(self):
+        """A faults lock on the App blocks a clear of its fault through the Component it is on."""
+        self._report_fault(UNIT, 'UNIT_APP_LOCKED_FAULT')
+        self.wait_for_fault(f'/components/{UNIT}', 'UNIT_APP_LOCKED_FAULT')
+        self._lock('apps', UNIT, 'client-a', ['faults'])
+        via_comp = requests.delete(
+            f'{self.BASE_URL}/components/{UNIT}/faults/UNIT_APP_LOCKED_FAULT',
+            headers={'X-Client-Id': 'client-b'}, timeout=5)
+        self.assertEqual(
+            (via_comp.status_code, _error_code(via_comp)), (409, 'lock-broken'),
+            f'DELETE /components/{UNIT}/faults by client-b: {via_comp.status_code} '
+            f'{via_comp.text}')
 
     def test_component_script_is_listed_on_app(self):
         """A script uploaded to the Component is listed on the App: scripts are stored by id."""

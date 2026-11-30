@@ -168,12 +168,14 @@ The two-phase access check works as follows:
 
 1. **Lock-required check** - If ``lock_required_scopes`` includes the target
    collection, the client must hold a valid (non-expired) lock on the entity.
-   If not, access is denied immediately. For ``bulk-data`` and ``logs``, which
-   entities of one id share, a lock on any of those entities counts (see
-   :ref:`locking-blocked-operations`).
+   If not, access is denied immediately. For ``bulk-data``, ``logs`` and
+   ``faults``, which entities of one id share, a lock on any of those entities
+   counts (see :ref:`locking-blocked-operations`).
 2. **Lock-conflict check** - If another client holds a lock covering the target
    collection, access is denied. This check walks up the parent chain
    (app -> component -> area) so a component lock also protects child apps.
+   For ``bulk-data``, ``logs`` and ``faults`` it also reads the locks on the
+   other entities of the id, also on one that has left discovery.
 
 Per-Entity Configuration
 ------------------------

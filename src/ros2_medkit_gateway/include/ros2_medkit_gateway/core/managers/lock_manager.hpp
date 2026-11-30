@@ -236,9 +236,10 @@ class LockManager {
   /**
    * @brief Check access to a collection that the entities of `entity_types` with id `entity_id` share
    *
-   * For a collection stored by id alone (bulk-data, logs). Lock required: when one of the entities requires a
-   * lock for the collection, a valid lock of the client on any of them meets it. Lock conflict: checked on each
-   * of them as check_access() does. With one type it is check_access().
+   * For a collection the entities of one id share (bulk-data, logs, faults). `entity_types` are the types that
+   * hold the id now. Lock required: when one of the entities requires a lock for the collection, a valid lock of
+   * the client on any of them meets it. Lock conflict: checked on each of them as check_access() does, and with
+   * the lock on the id under each other lockable type: a lock on an entity that left discovery still guards them.
    */
   LockAccessResult check_shared_access(const std::vector<SovdEntityType> & entity_types, const std::string & entity_id,
                                        const std::string & client_id, const std::string & collection) const;
@@ -262,6 +263,11 @@ class LockManager {
 
   /// Get effective lock config for an entity (entity override > type default > global)
   EntityLockConfig get_entity_config(const MemberRef & entity) const;
+
+  /// check_access() over `entity_types`; with `any_type_lock` also a conflict with a lock on the id under each
+  /// lockable type not in `entity_types`.
+  LockAccessResult check_types(const std::vector<SovdEntityType> & entity_types, const std::string & entity_id,
+                               const std::string & client_id, const std::string & collection, bool any_type_lock) const;
 
   /// Check if a lock conflicts with access to a given collection (empty scopes = all locked)
   static bool lock_covers_collection(const LockInfo & lock, const std::string & collection);
