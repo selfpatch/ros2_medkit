@@ -250,22 +250,8 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
   auto client_id_opt = req.header("X-Client-Id");
   std::string client_id = client_id_opt.value_or(std::string{});
 
-  // Phase 3: Check lock access. Bulk data and log configuration are stored by
-  // id alone, and a fault reported under an id is listed on the external
-  // entities of that id, so the entities that share an id share them: a lock
-  // on any of those entities guards them, and meets a lock requirement of each
-  // of them.
-  const bool shared = collection == "bulk-data" || collection == "logs" || collection == "faults";
-  std::vector<SovdEntityType> types{entity.sovd_type()};
-  if (shared) {
-    for (auto type : services_.entity_cache().entity_types_of(entity.id)) {
-      if (type != entity.sovd_type()) {
-        types.push_back(type);
-      }
-    }
-  }
-  const auto result = shared ? lock_mgr->check_shared_access(types, entity.id, client_id, collection)
-                             : lock_mgr->check_access(entity.sovd_type(), entity.id, client_id, collection);
+  // Phase 3: Check lock access.
+  const auto result = check_lock_access(entity.sovd_type(), entity.id, client_id, collection);
   if (result.allowed) {
     return {};
   }
@@ -286,6 +272,29 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
     }
   }
   return tl::unexpected(std::move(err));
+}
+
+LockAccessResult HandlerContext::check_lock_access(SovdEntityType entity_type, const std::string & entity_id,
+                                                   const std::string & client_id,
+                                                   const std::string & collection) const {
+  auto * lock_mgr = services_.lock_manager();
+  if (!lock_mgr) {
+    return LockAccessResult{true, "", "", ""};
+  }
+  // Bulk data and log configuration are stored by id alone, and a fault
+  // reported under an id is listed on the external entities of that id, so the
+  // entities that share an id share them: a lock on any of those entities
+  // guards them, and meets a lock requirement of each of them.
+  if (collection != "bulk-data" && collection != "logs" && collection != "faults") {
+    return lock_mgr->check_access(entity_type, entity_id, client_id, collection);
+  }
+  std::vector<SovdEntityType> types{entity_type};
+  for (auto type : services_.entity_cache().entity_types_of(entity_id)) {
+    if (type != entity_type) {
+      types.push_back(type);
+    }
+  }
+  return lock_mgr->check_shared_access(types, entity_id, client_id, collection);
 }
 
 namespace {

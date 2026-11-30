@@ -1179,7 +1179,7 @@ FaultHandlers::clear_all_faults_global(const http::TypedRequest & req) {
             auto src_str = src.get<std::string>();
             auto it = fqn_to_entity.find(src_str);
             if (it != fqn_to_entity.end()) {
-              auto access = lock_mgr->check_access(SovdEntityType::APP, it->second, client_id, "faults");
+              auto access = ctx_.check_lock_access(SovdEntityType::APP, it->second, client_id, "faults");
               if (!access.allowed) {
                 blocked = true;
                 break;

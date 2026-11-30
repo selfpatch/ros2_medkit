@@ -259,7 +259,9 @@ The One Exception: Global Fault Clear
 
 ``DELETE /api/v1/faults`` reads ``X-Client-Id`` like the writes above but never
 answers ``409``. It walks every fault, **skips** the ones whose reporting
-entity is locked by another client, clears the rest, and answers ``204``.
+entity is locked by another client, clears the rest, and answers ``204``. As on
+the per-entity routes, a ``faults`` lock on any entity that shares the reporting
+app's id counts: a lock on ``/components/x`` keeps a fault ``/apps/x`` reported.
 Nothing on the response says which faults were skipped - the
 ``X-Medkit-Local-Only: true`` header that 204 also carries is set
 unconditionally and reports that aggregated *peers* were not cleared, not that

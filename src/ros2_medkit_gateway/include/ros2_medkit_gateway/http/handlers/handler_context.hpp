@@ -35,6 +35,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_capabilities.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
@@ -255,10 +256,7 @@ class HandlerContext {
    *
    * Two-phase check:
    * 1. If locking disabled (no LockManager), allows access.
-   * 2. Extracts X-Client-Id header, checks LockManager::check_access().
-   *    For "bulk-data", "logs" and "faults", which the entities of one id
-   *    share, it checks the entities of every type that holds the id and a
-   *    lock on the id under any type (LockManager::check_shared_access()).
+   * 2. Extracts X-Client-Id header, checks check_lock_access().
    *
    * On denial, returns a populated ErrorInfo (HTTP 409 with either
    * ERR_LOCK_BROKEN or ERR_INVALID_REQUEST). The method never touches an
@@ -272,6 +270,16 @@ class HandlerContext {
    */
   tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, const EntityInfo & entity,
                                                      const std::string & collection);
+
+  /**
+   * @brief Lock check of a write of `client_id` to `collection` of the entity `entity_type` / `entity_id`.
+   *
+   * For "bulk-data", "logs" and "faults", which the entities of one id share, it checks the entities of every
+   * type that holds the id and a lock on the id under any type (LockManager::check_shared_access()). For any
+   * other collection it checks the entity alone (LockManager::check_access()). Allows all without a LockManager.
+   */
+  LockAccessResult check_lock_access(SovdEntityType entity_type, const std::string & entity_id,
+                                     const std::string & client_id, const std::string & collection) const;
 
   /**
    * @brief Validate entity exists and matches expected route type (typed variant).
