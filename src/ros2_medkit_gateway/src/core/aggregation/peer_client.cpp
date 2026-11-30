@@ -2035,10 +2035,11 @@ std::chrono::milliseconds PeerClient::request_deadline(int read_ms) const {
       std::max(timeouts_.request_deadline_ms, timeouts_.connect_ms + timeouts_.write_ms + read_ms));
 }
 
-PeerCallRegistry::PeerCallRegistry()
-  : reaper_([this] {
+PeerCallRegistry::PeerCallRegistry() {
+  peer_test_seams::check_thread_start();
+  reaper_ = std::thread([this] {
     reap();
-  }) {
+  });
 }
 
 PeerCallRegistry::~PeerCallRegistry() {

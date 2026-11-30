@@ -254,6 +254,8 @@ class AggregationManager {
    * @brief Add a dynamically discovered peer
    *
    * Thread-safe. If a peer with the given name already exists, this is a no-op.
+   * When no thread can start for the peer's client (the thread limit), the
+   * peer is not added and a warning is logged; its next announcement retries.
    *
    * @param url Base URL of the peer
    * @param name Human-readable peer name
