@@ -259,6 +259,16 @@ std::optional<ForwardedGoalInfo> sole_forwarded_record(const OperationManager & 
   return newest;
 }
 
+/// True when a goal the entity of `entity_type` and `entity_id` forwarded is
+/// still recorded. The entity grouped members when it forwarded the goal, and
+/// its qualified ids still name them once the last of them left.
+bool has_forwarded_record(const OperationManager & mgr, SovdEntityType entity_type, const std::string & entity_id) {
+  const auto records = mgr.list_forwarded_goals();
+  return std::any_of(records.begin(), records.end(), [&](const ForwardedGoalInfo & record) {
+    return record.entity_type == entity_type && record.entity_id == entity_id;
+  });
+}
+
 /// The operation an item id resolves to inside one entity's operations.
 struct ResolvedOperation {
   std::optional<ServiceInfo> service;
@@ -594,14 +604,16 @@ http::Result<MemberDispatch> dispatch_to_forwarded_member(const HandlerContext &
 /// owner here and answered a local 404. The cache picks the owner only for a
 /// grouping entity, whose member holds the execution.
 ///
-/// An id the cache does not resolve, as once the operation's server is gone,
-/// still reaches the member that holds the execution: the member a qualified
-/// id names, or for a bare id the member this entity forwarded the goal's
-/// start to (OperationManager::get_forwarded_goal). Any other id this gateway
-/// cannot resolve to exactly one owned operation is left to the local path:
-/// the execution id is the key there, and the answer it gives for an id
-/// naming no goal is the answer this route already owes. Resolving is how the
-/// owner is found, never a second place for the route to refuse.
+/// A goal this entity forwarded goes to the member its start went to, by the
+/// record of the goal (OperationManager::get_forwarded_goal), before the cache
+/// is asked: the execution id names that one goal, and the cache may list the
+/// id under another member now, under two, or under none. An id the cache
+/// does not resolve, as once the operation's server is gone, still reaches the
+/// member a qualified id names. Any other id this gateway cannot resolve to
+/// exactly one owned operation is left to the local path: the execution id is
+/// the key there, and the answer it gives for an id naming no goal is the
+/// answer this route already owes. Resolving is how the owner is found, never
+/// a second place for the route to refuse.
 ///
 /// The entity is the one the route names, looked up by the route's type: by id
 /// alone a Function follow-up resolved against an Area sharing the id and was
@@ -627,24 +639,25 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
   }
   const auto & ops = lookup->ops;
 
-  auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated);
+  // A record of this entity also keeps its qualified ids: a Component that
+  // lost its last App aggregates nothing now, and still forwarded the goal.
+  auto record = ctx.services().operation_manager()->get_forwarded_goal(execution_id);
+  const bool recorded_here =
+      record.has_value() && record->entity_type == entity_info.sovd_type() && record->entity_id == entity_id;
+  auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated || recorded_here);
+  const std::string resource = "operations/" + parsed.item_id + "/executions/" + execution_id;
+  const json params{{"entity_id", entity_id}, {"operation_id", operation_id}, {"execution_id", execution_id}};
+  if (recorded_here && forwarded_under(*record, entity_info.sovd_type(), entity_id, parsed.item_id) &&
+      (!parsed.has_member || record->member_id == parsed.member_id)) {
+    return dispatch_to_forwarded_member(ctx, req, *record, resource, params);
+  }
+
   auto resolved = resolve_operation(ops, parsed);
-  if (!resolved.found() && !parsed.item_id.empty()) {
+  if (!resolved.found() && !parsed.item_id.empty() && parsed.has_member && names_a_member(ops, parsed.member_id)) {
     // The operation left the cache, for instance with its action server, but
-    // the execution lives on a member: the one a qualified id names, or the one
-    // this entity forwarded the start to, which the record still names once
-    // the member itself left the cache. A member half followed by nothing
-    // names no operation and stays on the local path.
-    const std::string resource = "operations/" + parsed.item_id + "/executions/" + execution_id;
-    const json params{{"entity_id", entity_id}, {"operation_id", operation_id}, {"execution_id", execution_id}};
-    if (parsed.has_member && names_a_member(ops, parsed.member_id)) {
-      return ctx.dispatch_to_member(req, parsed.member_id, resource, params);
-    }
-    if (auto record = ctx.services().operation_manager()->get_forwarded_goal(execution_id);
-        record.has_value() && forwarded_under(*record, entity_info.sovd_type(), entity_id, parsed.item_id) &&
-        (!parsed.has_member || record->member_id == parsed.member_id)) {
-      return dispatch_to_forwarded_member(ctx, req, *record, resource, params);
-    }
+    // the execution lives on the member the qualified id names. A member half
+    // followed by nothing names no operation and stays on the local path.
+    return ctx.dispatch_to_member(req, parsed.member_id, resource, params);
   }
   if (!resolved.found() || refuse_if_ambiguous(ops, parsed, entity_id, operation_id).has_value()) {
     return MemberDispatch::kServeLocally;
@@ -664,9 +677,7 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
   if (owner_id.empty()) {
     return MemberDispatch::kServeLocally;
   }
-  return ctx.dispatch_to_member(
-      req, owner_id, "operations/" + parsed.item_id + "/executions/" + execution_id,
-      json{{"entity_id", entity_id}, {"operation_id", operation_id}, {"execution_id", execution_id}});
+  return ctx.dispatch_to_member(req, owner_id, resource, params);
 }
 
 /// True for a member that is in the tree but whose gateway is silent.
@@ -1747,8 +1758,11 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   // operation, resolved by the one rule the collection lists it under. Deriving
   // a ROS path by joining the entity's namespace to the id instead names a path
   // no member need have: an id can carry a member half or be a ROS path, and a
-  // member's namespace is its own, not the aggregate's.
-  auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated);
+  // member's namespace is its own, not the aggregate's. A Component that lost
+  // its last App aggregates nothing now, and the goals it forwarded keep its
+  // qualified ids.
+  auto parsed = http::parse_member_qualified_id(
+      operation_id, ops.is_aggregated || has_forwarded_record(*operation_mgr, entity_info.sovd_type(), entity_id));
   if (parsed.has_member && !names_a_member(ops, parsed.member_id)) {
     // A member that left the cache, as an App does with its node in runtime
     // discovery, still names the goals started through this entity on it:

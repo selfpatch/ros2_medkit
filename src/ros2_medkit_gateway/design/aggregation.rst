@@ -889,10 +889,17 @@ answers for itself, its ``404`` included.
 Each goal a grouping forwards is recorded with the member it went to
 (``OperationManager::record_forwarded_goal``, the id read from the ``202`` the
 member answered; at most ``kMaxForwardedGoals`` are kept, the oldest dropped
-first). The goal lives on the member's gateway, so the record only routes. Once
-the cache drops the operation, as it does when the action's server goes, a bare
-id names no owner here, and the record is what still names the member that a
-follow-up of the goal goes to. The record also holds where the member is served
+first). The goal lives on the member's gateway, so the record only routes, and a
+follow-up of the goal goes where its record says before the cache is asked
+(``dispatch_execution_to_owner``): the execution id names that one goal, while
+the cache may list its operation id under no member once the action's server
+goes, under two once a second member carries the bare id, or under another
+member once the id moved. A record also keeps the qualified ids of the entity
+that forwarded the goal: a Component that lost its last App aggregates nothing,
+and its follow-ups and its list by a qualified id are still parsed as a
+grouping's. The list by a bare id is the list of one operation, so while two
+members carry the id it is refused as the start is, and each member's goals are
+listed under its qualified id. The record also holds where the member is served
 on its peer (``HandlerContext::peer_route_of_member`` when the start is
 forwarded): a runtime peer's App leaves this gateway's cache with its node while
 the peer still tracks the goal, so a follow-up by the bare id, or by the

@@ -363,10 +363,15 @@ path on two gateways, and is `504 not-responding` naming the peers in
 `parameters.failed_peers` when a contributing peer did not answer that read. A
 bare id the cache resolves starts the cached operation. The member answers, and
 `404`s an operation it lacks. A grouping records the member it forwarded a
-goal's start to, with its peer and its id there, so the status, stop and cancel
-by the bare id still reach the goal once the cache drops the operation, and by
-either id once the member itself left the cache; the list by the bare id goes to
-that member when every goal the grouping started under the id went to it. The status, stop and
+goal's start to, with its peer and its id there, and the status, stop and cancel
+of the goal follow that record before the cache: by the bare id they still reach
+the goal once the cache drops the operation, while a second member carries the
+id, or after the id moved to another member, and by either id once the member
+itself left the cache, also through a Component that lost its last App. The list
+by the bare id goes to that member when the cache no longer lists the operation
+and every goal the grouping started under the id went to it; while two members
+carry the bare id it is `400`, and each member's goals are listed under its
+qualified id. The status, stop and
 cancel of an execution on an entity a peer owns whole - a peer's own App, a
 Component it contributes as a leaf - are forwarded to that peer as the `POST`
 was, whatever operations this gateway's cache lists for the entity: a plugin
