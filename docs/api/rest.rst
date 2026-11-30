@@ -1148,10 +1148,17 @@ Execute Operations
    answerable there, under a qualified id as well: the member that holds the
    operation is recorded when the execution is started. A grouping that
    forwards a start to a peer member records that member too, with its peer
-   and its id there, so the bare id keeps reaching the execution, and so does
-   the qualified one after the member itself left this gateway's cache, as a
-   runtime peer's app does with its node. The list by the bare id goes to that
-   member when every goal the grouping started under the id went to it.
+   and its id there, and the status, stop and cancel of the execution follow
+   that record before the operations the cache lists: the bare id keeps
+   reaching the execution while a second member carries the same id, or after
+   the id moved to another member, and so does the qualified one after the
+   member itself left this gateway's cache, as a runtime peer's app does with
+   its node - also through a component that lost its last app. The list by the
+   bare id goes to that member when the cache no longer lists the operation
+   and every goal the grouping started under the id went to it. While two
+   members carry the bare id, the list by it is ``400 invalid-request``, as
+   the start is, and each member's goals are listed under its qualified id;
+   after the id moved, the list by it is the new member's.
 
    **Example Response (completed action):**
 
