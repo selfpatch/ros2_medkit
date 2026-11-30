@@ -65,10 +65,10 @@ Environment variables of `docker compose`, or a `.env` file next to the compose 
 | `HUSARION_SIM_AGENT` | `1` | `0` starts no agent |
 | `HUSARION_SIM_USE_SIM_TIME` | `1` | the virtual UGV and the system monitor stamp on Gazebo's `/clock` |
 | `HUSARION_SIM_RECORD` | `1` | `0` turns recording off |
-| `HUSARION_SIM_BAG_BEFORE` | `10` | seconds recorded before the fault; a decimal number, up to 6 decimals |
-| `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60 with up to 6 decimals, any other value stops the container at start with an error |
+| `HUSARION_SIM_BAG_BEFORE` | `10` | seconds recorded before the fault; a decimal number above 0 with up to 6 decimals |
+| `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60 with up to 6 decimals, any other value, and a value outside the range of the other two, stops the container at start with an error |
 | `HUSARION_SIM_BAG_MAX_PER_FAULT` | `3` | bags kept per fault code, `0` is unlimited; the oldest goes first |
-| `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again; a decimal number, up to 6 decimals |
+| `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again; a decimal number of 0 or more with up to 6 decimals |
 
 The gateway and the fault manager stay on the system clock: fault times, recording windows and
 HTTP times are wall times. The lights frames come from Gazebo's own lights node and carry the
@@ -102,10 +102,12 @@ no fault). So `inject.sh` raises:
   `<DRIVER>_DRIVER_STATE_MISSING`, by removing a driver, for example `{"drivers": {"rear": null}}`
   on a Panther.
 
-It cannot raise the battery codes (`BATTERY_*`, `BATTERY_STATE_STALE`): the battery comes from
-Gazebo's battery plugin, and the virtual UGV does not publish it here (`publish.battery` is
-off). It cannot raise `COMPUTER_STATUS_STALE` either: `system_status` comes from Husarion's
-system monitor. That one is raised by stopping the monitor process without ending it, and
+The battery comes from Gazebo's battery plugin, and the virtual UGV does not publish it here
+(`publish.battery` is off). `{"publish": {"battery": true}}` makes the virtual UGV publish on the
+same topic as Gazebo: a battery fault from a patch (`BATTERY_*`) then appears, and the battery
+values alternate between the two publishers. `BATTERY_STATE_STALE` cannot be raised while Gazebo
+publishes. `COMPUTER_STATUS_STALE` cannot be raised by a patch either: `system_status` comes from
+Husarion's system monitor. That one is raised by stopping the monitor process without ending it, and
 healed by resuming it:
 
 ```bash
@@ -203,5 +205,5 @@ whole, fractional and long post-fault windows, the refused window, the cooldown,
 recordings per fault, the stop handling of the container, and the agent: running after a plain
 `up`, no connection and no agent process while unpaired, none at all with
 `HUSARION_SIM_AGENT=0`. The pairing and the connection to a platform are not part of the test.
-`E2E_SKIP=main,extra` leaves out the stages between the start and the agent. The run ends with a
+`E2E_SKIP=main,extra,state` leaves out the stages between the start and the agent. The run ends with a
 line that says `0 failed`. `KEEP=1` leaves what the run started.
