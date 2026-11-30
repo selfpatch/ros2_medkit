@@ -190,7 +190,8 @@ services. The wrapper therefore also keeps each test's DDS discovery on its host
 `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, or `ROS_LOCALHOST_ONLY=1` on Humble. On Humble it
 also adds `<Discovery><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Discovery>` to
 `CYCLONEDDS_URI`: `lo` has no multicast, so CycloneDDS numbers the participants of a domain and
-by default refuses one past index 9.
+by default refuses one past index 9. The wrapper also removes an inherited `ROS_STATIC_PEERS`.
+A remote host that lists this host in its own `ROS_STATIC_PEERS` can still reach the tests.
 
 When the test command returns, and before the domain is released, the wrapper runs
 `fastdds shm clean`. It removes the shared memory of participants that were killed rather

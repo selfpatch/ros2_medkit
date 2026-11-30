@@ -755,7 +755,9 @@ def apply_to_environ(domains, env=None):
     robot stack in another container on the same bridge, or on the same LAN,
     that uses the domain would otherwise answer the test's services and see its
     nodes. Humble reads ROS_LOCALHOST_ONLY; later distros read
-    ROS_AUTOMATIC_DISCOVERY_RANGE and warn about the older variable.
+    ROS_AUTOMATIC_DISCOVERY_RANGE and warn about the older variable. An
+    inherited ROS_STATIC_PEERS is removed. A remote host that lists this host in
+    its own ROS_STATIC_PEERS can still reach the tests.
     """
     if env is None:
         env = os.environ
@@ -770,6 +772,8 @@ def apply_to_environ(domains, env=None):
             env['CYCLONEDDS_URI'] = ','.join(parts)
     else:
         env['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+        # LOCALHOST still contacts every static peer, so an inherited list would leave the host.
+        env.pop('ROS_STATIC_PEERS', None)
     if len(domains) > 1:
         env[SECONDARY_ENV] = ','.join(str(domain) for domain in domains[1:])
     else:
