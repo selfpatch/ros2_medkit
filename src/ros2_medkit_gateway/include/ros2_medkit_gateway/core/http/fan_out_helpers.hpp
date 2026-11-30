@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -239,6 +240,7 @@ run_fan_out(AggregationManager & agg, const std::vector<FanOutRequest> & request
       for (size_t index = 0; index < result.merged_items.size(); ++index) {
         merged.merged_items.push_back(std::move(result.merged_items[index]));
         merged.item_peers.push_back(index < result.item_peers.size() ? result.item_peers[index] : std::string{});
+        merged.item_x_medkit.push_back(index < result.item_x_medkit.size() ? result.item_x_medkit[index] : nullptr);
       }
     }
     merged.is_partial = merged.is_partial || result.is_partial;
@@ -305,6 +307,9 @@ struct FanOutResult {
   /// known. Kept parallel rather than folded into `T` because `T` is the wire
   /// DTO and provenance is not part of the wire shape.
   std::vector<std::string> item_peers;
+  /// The `x-medkit` object of the answer `items[i]` came in, same order and
+  /// length as `items`; null when that answer had none.
+  std::vector<std::shared_ptr<const nlohmann::json>> item_x_medkit;
   /// True if at least one targeted peer failed.
   bool partial{false};
   /// Names of peers that failed (matches AggregationManager::FanOutResult.failed_peers).
@@ -369,6 +374,8 @@ inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httpli
       if (parsed.has_value()) {
         result.items.push_back(std::move(parsed.value()));
         result.item_peers.push_back(peer_name);
+        result.item_x_medkit.push_back(index < fan_result.item_x_medkit.size() ? fan_result.item_x_medkit[index]
+                                                                               : nullptr);
         continue;
       }
       dto::DroppedItem dropped;

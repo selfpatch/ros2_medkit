@@ -982,6 +982,8 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
     /// fan-out failure indistinguishable on the wire.
     std::string failure_reason;
     nlohmann::json items = nlohmann::json::array();
+    /// The `x-medkit` object of the answer, when it has one.
+    std::shared_ptr<const nlohmann::json> x_medkit;
     /// What the peer itself could not reach, when it fanned out further.
     std::vector<dto::PeerFailure> nested_failures;
   };
@@ -1053,7 +1055,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       }
 
       pr.success = true;
-      const auto & response_json = result.value();
+      auto & response_json = result.value();
       if (response_json.contains("items") && response_json["items"].is_array()) {
         pr.items = response_json["items"];
       }
@@ -1125,6 +1127,9 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
           pr.nested_failures.push_back(dto::PeerFailure{pr.peer_name, "invalid-response"});
         }
       }
+      if (x_medkit != response_json.end() && x_medkit->is_object()) {
+        pr.x_medkit = std::make_shared<const nlohmann::json>(std::move(*x_medkit));
+      }
       return pr;
     }));
   }
@@ -1143,6 +1148,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
     for (auto & item : pr.items) {
       fan_out_result.merged_items.push_back(std::move(item));
       fan_out_result.item_peers.push_back(pr.peer_name);
+      fan_out_result.item_x_medkit.push_back(pr.x_medkit);
     }
     for (auto & failure : pr.nested_failures) {
       fan_out_result.is_partial = true;
