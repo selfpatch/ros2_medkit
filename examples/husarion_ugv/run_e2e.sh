@@ -194,14 +194,14 @@ holds() {
 echo_field() { # <topic> <field>
   "${SIM[@]}" exec -T gazebo bash -c \
     "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash && \
-     timeout 20 ros2 topic echo --once --field $2 $1" | head -1
+     timeout -k 2 20 ros2 topic echo --once --field $2 $1" | head -1
 }
 sim_sec() { echo_field /clock clock.sec; }
 # Ground-truth position in the plane as [x, y].
 ground_xy() {
   "${SIM[@]}" exec -T gazebo bash -c \
     "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash && \
-     timeout 20 ros2 topic echo --once --field pose.pose.position $TOPIC/odometry/ground_truth" \
+     timeout -k 2 20 ros2 topic echo --once --field pose.pose.position $TOPIC/odometry/ground_truth" \
     | sed -n 's/^\([xy]\): *//p' | head -2 | jq -sc '.'
 }
 moved() { jq -ne --argjson a "$1" --argjson b "$2" '(($b[0] - $a[0]) * ($b[0] - $a[0]) + ($b[1] - $a[1]) * ($b[1] - $a[1])) | sqrt'; }
@@ -369,10 +369,10 @@ stamp_skew() { # prints "<topic> <stamp s> <clock s>" for every topic with a hea
       type=${type#[}
       type=${type%]}
       ros2 interface show "$type" 2>/dev/null | grep -q "^std_msgs/Header header" || continue
-      stamp=$(timeout 8 ros2 topic echo --once --field header.stamp.sec "$topic" 2>/dev/null | head -1)
+      stamp=$(timeout -k 2 8 ros2 topic echo --once --field header.stamp.sec "$topic" 2>/dev/null | head -1)
       # A stamp of 0 is a message the publisher does not stamp.
       [ -n "$stamp" ] && [ "$stamp" != 0 ] || continue
-      clock=$(timeout 8 ros2 topic echo --once --field clock.sec /clock 2>/dev/null | head -1)
+      clock=$(timeout -k 2 8 ros2 topic echo --once --field clock.sec /clock 2>/dev/null | head -1)
       echo "$topic $stamp $clock"
     done'
 }
