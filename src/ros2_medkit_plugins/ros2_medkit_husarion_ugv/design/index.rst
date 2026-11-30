@@ -153,18 +153,25 @@ Cached flags of a source that is stale are not reported (see `Staleness`_).
 Report load
 -----------
 
-Report load, measured at the ``/fault_manager/report_fault`` service with a counting
-relay (``test/sim/report_relay.py``), Panther, 20 Hz, ``report_interval_ms`` 1000, all flags false:
-the plugin reports 59 codes, the 54 codes of the flag catalogue and the 5 codes of the checks of
-the sources (``PLATFORM_DRIVER_STATE_STALE``, ``BATTERY_STATE_STALE``, ``COMPUTER_STATUS_STALE`` and
-``FRONT_DRIVER_STATE_MISSING``, ``REAR_DRIVER_STATE_MISSING``). It makes one reporter call per code
-per interval: 59 calls per interval. The reporter's local filter (default
-``fault_reporter.local_filtering``: 3 reports in 10 s; ERROR and CRITICAL FAILED bypass it) holds
-PASSED events, and WARN and INFO FAILED events, back until the third report of a code: for every
-code the plugin has made two calls more than the service has received requests. Nothing of the
-catalogue reaches the service in the first interval (0 requests). The next three intervals bring
-177 calls and 118 requests (the third and fourth report of each of the 59 codes). From then on
-one request per code per interval arrives: 590 requests for 590 calls over ten intervals.
+Measured at the ``/fault_manager/report_fault`` service with a counting relay
+(``test/sim/report_relay.py``), Panther, 20 Hz, ``report_interval_ms`` 1000, all flags false. The
+suite checks three facts:
+
+- The plugin reports exactly the codes of the tables of this page, expanded for ``FRONT`` and
+  ``REAR`` and channels 1 and 2. They are the codes of the flag catalogue and the codes of the
+  checks of the sources (``PLATFORM_DRIVER_STATE_STALE``, ``BATTERY_STATE_STALE``,
+  ``COMPUTER_STATUS_STALE``, ``FRONT_DRIVER_STATE_MISSING``, ``REAR_DRIVER_STATE_MISSING``).
+- Every code gets the same number of reporter calls, one per interval.
+- The reporter's local filter (default ``fault_reporter.local_filtering``: 3 reports in 10 s; ERROR
+  and CRITICAL FAILED bypass it) holds back exactly two calls of each code: the PASSED events, and
+  the WARN and INFO FAILED events, of the first two reports. The third and every later report
+  reach the service.
+
+Every total below is arithmetic on these facts and the code count of the run, 59 codes (54 codes of
+the flag catalogue and the 5 of the source checks). The plugin makes 59 reporter calls per interval.
+No request reaches the service in the first interval. After four intervals the plugin has made
+4 calls per code and the service has received 2 requests per code: 118 requests. In steady state one
+request per code per interval arrives: 590 requests for 590 calls over ten intervals.
 A held ERROR or CRITICAL flag adds one request per interval from the first
 report. The plugin's own count (``fault_report_counts``) is the reporter calls, not
 the requests. The filter's 10 s window is why ``report_interval_ms`` stops at 3000.
@@ -244,9 +251,9 @@ platform. ``battery/battery_status`` and ``system_status`` have the same check, 
 ``BATTERY_STATE_STALE`` on the battery and ``COMPUTER_STATUS_STALE`` on the computer. When no
 message ever came, the time counts from the start of the plugin and a grace of
 5000 ms is added, so the subscription can match a publisher that is already
-running. The check runs every quarter of the timeout, at least every 50 ms and at most
-every 500 ms: a stale source is noticed within 1.25 timeouts up to a timeout of 2000 ms,
-within 1.5 timeouts at 100 ms, and within the timeout plus 500 ms above 2000 ms. The next message
+running. The check runs every P ms, with P = ``clamp(stale_timeout_ms / 4, 50, 500)``: a stale
+source is noticed at most ``stale_timeout_ms`` plus P ms after its last message (plus the grace when
+no message ever came). The next message
 heals it. ``stale_timeout_ms`` has to be longer than the period of the slowest source:
 ``system_status`` comes at 5 Hz, so a timeout of 200 ms or less makes
 ``COMPUTER_STATUS_STALE`` flap.
@@ -254,10 +261,11 @@ heals it. ``stale_timeout_ms`` has to be longer than the period of the slowest s
 While a source is stale, the plugin does not report the flags it cached from it: the
 stale fault is the one signal, and an acknowledged fault does not come back with
 the old state. The first message of a source that came back ends the suppression of its flags.
-That message does not send a flag whose state did not change: the next report tick does, so a
-flag that is still true is reported again at most ``report_interval_ms`` after that message.
-The flags of a driver that was missing follow once the stale check has seen the driver in the
-messages, so at most one check period (see above) plus ``report_interval_ms`` after its first message.
+That message does not send a flag whose state did not change. Every report tick ends the report
+interval of every flag, silenced or not, so the first report tick after that message sends a flag
+that is still true: at most ``report_interval_ms`` after the message. The flags of a driver that
+was missing follow once the stale check has seen the driver in the messages, so at most P (see above)
+plus ``report_interval_ms`` after its first message.
 
 A driver the model expects that is not in the driver state messages for
 ``stale_timeout_ms`` while messages arrive gets ``<DRIVER>_DRIVER_STATE_MISSING`` on its
