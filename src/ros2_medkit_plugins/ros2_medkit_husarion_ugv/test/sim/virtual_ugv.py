@@ -263,8 +263,12 @@ class VirtualUgv(Node):
             path = os.path.join(self.ctl_dir, name)
             with open(path) as f:
                 text = f.read()
-            os.remove(path)
-            self.apply_patch(text, name)
+            # The outcome (applied, or the .rejected file) is written before the request
+            # disappears: a client reads "file gone" as "done".
+            try:
+                self.apply_patch(text, name)
+            finally:
+                os.remove(path)
         if self.latched_dirty:
             self.latched_dirty = False
             self.publish_latched()
