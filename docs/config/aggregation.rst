@@ -306,9 +306,9 @@ for peer communication.
      - How many names of peers found over mDNS the gateway remembers, so that a
        peer that announces itself again gets its slot in the peer order back,
        and with it the bare IDs it held (see :ref:`Entity Merge Behavior
-       <aggregation-entity-merge>`). Minimum: ``aggregation.max_discovered_peers``;
-       a lower value is raised to it with a warning. With every slot taken, a
-       new name takes the newest slot no listed peer holds: the names seen
+       <aggregation-entity-merge>`). Range: ``aggregation.max_discovered_peers``
+       (itself at most 1000) to 100000, clamped with a warning. With every
+       slot taken, a new name takes the newest slot no listed peer holds: the names seen
        first keep their slots, and a stream of fresh names only cycles through
        the newest one, so the memory it takes stays bounded. A name that lost
        its slot is placed after the peers listed when it comes back. Static

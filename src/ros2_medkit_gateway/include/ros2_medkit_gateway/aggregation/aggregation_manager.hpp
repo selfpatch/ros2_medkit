@@ -155,7 +155,8 @@ struct AggregationConfig {
 
   /// How many names of peers found over mDNS are remembered, so that a peer
   /// that announces itself again gets its slot in the peer order back, and
-  /// with it the IDs it held. Must be at least max_discovered_peers.
+  /// with it the IDs it held. Must be at least max_discovered_peers; the
+  /// gateway node clamps it to max_discovered_peers-100000.
   /// Default: 1000.
   size_t max_discovered_peer_slots{1000};
 
