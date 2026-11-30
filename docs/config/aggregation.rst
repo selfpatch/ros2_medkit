@@ -664,8 +664,19 @@ Health and Partial Results
 At startup the gateway serves its local entities from the first request on and
 reads its peers right after, in the first refresh its executor runs: the
 constructor does not wait for them, so SIGINT or SIGTERM during startup is not
-held up by a slow peer. Until that first merge has read every peer, a peer's
-entities answer ``404`` and ``/health`` lists each peer as ``offline``.
+held up by a slow peer. A refresh first checks the ``/health`` of every peer,
+then reads the entities of each healthy one:
+
+- ``/health`` lists a peer as ``offline`` until a health check of it passes,
+  and as ``online`` while its last check passed.
+- A peer's entities answer ``404`` until a refresh that read the peer
+  completely has finished. One read of a peer takes up to
+  ``aggregation.fetch_deadline_ms`` plus
+  ``aggregation.fetch_deadline_per_entity_ms`` for each entity it lists.
+
+So while the first read of a peer runs, or while every read of it so far has
+failed, ``/health`` lists the peer as ``online`` and its entities answer
+``404``.
 
 Entity collection endpoints (``GET /api/v1/areas``, ``/components``, ``/apps``,
 ``/functions``) serve data from the local entity cache, which is populated
