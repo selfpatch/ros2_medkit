@@ -691,6 +691,8 @@ check "a window that is not a number is refused at start" "refused HUSARION_SIM_
 check "a pre-fault window of 0 is refused at start" "refused HUSARION_SIM_BAG_BEFORE 0"
 check "a window with 7 decimals is refused at start" "refused HUSARION_SIM_BAG_AFTER 1.1234567"
 check "a negative cooldown is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN -1"
+check "a cooldown past the upper bound is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN 3601"
+check "a pre-fault window past the upper bound is refused at start" "refused HUSARION_SIM_BAG_BEFORE 99999999999999999999"
 export HUSARION_SIM_BAG_BEFORE=$DEFAULT_BEFORE
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi

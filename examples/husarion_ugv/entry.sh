@@ -41,8 +41,8 @@ set -u
 # compose.yaml must outlast it.
 BAG_AFTER="${HUSARION_SIM_BAG_AFTER:-10}"
 # The fault manager takes a pre-fault window above 0, a post-fault window of 0 or more, and a
-# cooldown of 0 or more; a value outside that it replaces silently. The post-fault window is
-# also bounded by 60. A number has up to 6 decimals.
+# cooldown of 0 or more; a value outside that it replaces silently. The sim bounds the post-fault
+# window by 60 and the other two by 3600, so a value is always finite. A number has up to 6 decimals.
 if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
   check_seconds() { # <name> <value> <condition on v> <what the range is>
     if ! [[ $2 =~ ^([0-9]+(\.[0-9]{0,6})?|\.[0-9]{1,6})$ ]] || ! awk -v v="$2" "BEGIN { exit !($3) }"; then
@@ -50,9 +50,9 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
       exit 2
     fi
   }
-  check_seconds HUSARION_SIM_BAG_BEFORE "${HUSARION_SIM_BAG_BEFORE:-10}" 'v > 0' 'above 0'
+  check_seconds HUSARION_SIM_BAG_BEFORE "${HUSARION_SIM_BAG_BEFORE:-10}" 'v > 0 && v <= 3600' 'above 0 and up to 3600'
   check_seconds HUSARION_SIM_BAG_AFTER "$BAG_AFTER" 'v <= 60' 'from 0 to 60'
-  check_seconds HUSARION_SIM_BAG_COOLDOWN "${HUSARION_SIM_BAG_COOLDOWN:-10}" 'v >= 0' 'of 0 or more'
+  check_seconds HUSARION_SIM_BAG_COOLDOWN "${HUSARION_SIM_BAG_COOLDOWN:-10}" 'v >= 0 && v <= 3600' 'from 0 to 3600'
 fi
 # A double parameter must read as a decimal number: 10 becomes 10.0, .04 stays 0.04 (6 decimals).
 ros_double() { # <seconds>
