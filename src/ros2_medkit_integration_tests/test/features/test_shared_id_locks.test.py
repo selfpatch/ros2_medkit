@@ -16,11 +16,11 @@
 """Locks over an id an App and a Component share: faults, and an App that left.
 
 Hybrid discovery. The manifest declares the external Components ``ext_unit``,
-``ghost`` and ``shade``. The test data provider plugin introspects an external
-App ``ext_unit`` on its own Component ``test_plc``: the App and the Component
-of one id are unrelated, and both claim a fault reported under the bare id.
-The test creates the ROS nodes ``ghost`` and ``shade``, served as runtime Apps
-of those ids, and destroys them.
+``ghost``, ``shade`` and ``wraith``. The test data provider plugin introspects
+an external App ``ext_unit`` on its own Component ``test_plc``: the App and the
+Component of one id are unrelated, and both claim a fault reported under the
+bare id. The test creates the ROS nodes ``ghost``, ``shade`` and ``wraith``,
+served as runtime Apps of those ids, and destroys them.
 
 - A ``faults`` lock on either entity of an id blocks a clear of the fault by
   other clients through both.
@@ -29,6 +29,8 @@ of those ids, and destroys them.
 - The lock of an App that left is listed, extended and released through the
   lock routes of the Component that still holds its id. While the App holds
   the id, its lock is not the Component's.
+- A ``faults`` lock on Component x keeps the server-wide ``DELETE /faults`` of
+  other clients off a fault App x reported.
 """
 
 import os
@@ -51,6 +53,7 @@ from ros2_medkit_test_utils.launch_helpers import create_test_launch
 EXT = 'ext_unit'
 GHOST = 'ghost'
 SHADE = 'shade'
+WRAITH = 'wraith'
 NODE_NAMESPACE = '/transient'
 
 MANIFEST = """
@@ -76,6 +79,10 @@ components:
     external: true
   - id: shade
     name: "Shade housing"
+    area: cell
+    external: true
+  - id: wraith
+    name: "Wraith housing"
     area: cell
     external: true
 """
@@ -128,7 +135,7 @@ class TestSharedIdLocks(GatewayTestCase):
         super().setUpClass()
         comps = [c['id'] for c in
                  requests.get(f'{cls.BASE_URL}/components', timeout=5).json().get('items', [])]
-        for comp in (EXT, GHOST, SHADE):
+        for comp in (EXT, GHOST, SHADE, WRAITH):
             assert comp in comps, f'manifest component {comp} missing: {comps}'
         rclpy.init()
         cls._node = rclpy.create_node('shared_id_locks_fault_reporter')
@@ -335,6 +342,30 @@ class TestSharedIdLocks(GatewayTestCase):
             upload_free.status_code, 201,
             f'POST /components/{SHADE}/bulk-data by client-b after the release: '
             f'{upload_free.text}')
+
+    def test_server_wide_clear_keeps_a_fault_whose_app_namesake_is_locked(self):
+        """A faults lock on Component x keeps DELETE /faults of client-b off App x's fault."""
+        wraith = rclpy.create_node(WRAITH, namespace=NODE_NAMESPACE)
+        try:
+            app = self.poll_endpoint(f'/apps/{WRAITH}', timeout=30.0)
+            located_on = app.get('is-located-on') or app.get('_links', {}).get('is-located-on', '')
+            self.assertFalse(located_on.endswith(f'/components/{WRAITH}'),
+                             f'the App {WRAITH} sits on the Component {WRAITH}: {app}')
+            self._report_fault(f'{NODE_NAMESPACE}/{WRAITH}', 'WRAITH_FAULT')
+            self.wait_for_fault(f'/apps/{WRAITH}', 'WRAITH_FAULT')
+            self._lock('components', WRAITH, 'client-a', ['faults'])
+
+            cleared = requests.delete(
+                f'{self.BASE_URL}/faults', headers={'X-Client-Id': 'client-b'}, timeout=10)
+            listed = self._fault_codes(f'/apps/{WRAITH}')
+        finally:
+            wraith.destroy_node()
+
+        self.assertEqual(cleared.status_code, 204, f'DELETE /faults: {cleared.text}')
+        self.assertIn(
+            'WRAITH_FAULT', listed,
+            f'DELETE /faults by client-b cleared the fault App {WRAITH} reported while client-a '
+            f'holds a faults lock on /components/{WRAITH}')
 
 
 @launch_testing.post_shutdown_test()
