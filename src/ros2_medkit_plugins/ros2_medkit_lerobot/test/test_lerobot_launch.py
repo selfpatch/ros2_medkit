@@ -82,6 +82,15 @@ def test_other_nodes_of_the_extra_file_are_added(launch, shipped):
     assert values(params, '/**') == {'use_sim_time': True}
 
 
+def test_the_written_file_keeps_the_gateway_section_before_a_users_slash_star_star(
+        launch, shipped):
+    # The launch values for the gateway are a `/**` section that rcl merges into the
+    # first `/**`: the gateway's own section must come before it, or it wins.
+    extra = {'/**': {'ros__parameters': {'use_sim_time': True}}}
+    text = launch.params_yaml(launch.merged_params(shipped, extra, PLUGIN))
+    assert list(yaml.safe_load(text)) == ['ros2_medkit_gateway', 'fault_manager', '/**']
+
+
 @pytest.mark.parametrize('extra', [['a'], {'fault_manager': {'healing_enabled': True}}])
 def test_a_file_that_is_not_a_params_file_is_refused(launch, shipped, extra):
     with pytest.raises(ValueError, match='extra_params_file'):

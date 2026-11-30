@@ -89,6 +89,20 @@ def merged_params(shipped, extra, plugin_path):
     return {node: {'ros__parameters': values} for node, values in sections.items()}
 
 
+def params_yaml(params):
+    """
+    Return the params file text of `merged_params`, its sections in that order.
+
+    rcl merges a section name seen again into its first place, and the launch
+    file's own values for the gateway are a `/**` section: sorted, a `/**` of the
+    user's would come before `ros2_medkit_gateway`, whose plugins list would then
+    win over the one gateway.launch.py adds the graph provider to.
+    """
+    import yaml
+
+    return yaml.safe_dump(params, sort_keys=False)
+
+
 def _launch_setup(context, *_args, **_kwargs):
     import yaml
 
@@ -105,7 +119,7 @@ def _launch_setup(context, *_args, **_kwargs):
     # One file for both nodes: each reads its own section.
     handle, path = tempfile.mkstemp(prefix='lerobot_medkit_params_', suffix='.yaml')
     with os.fdopen(handle, 'w') as f:
-        yaml.safe_dump(params, f, sort_keys=True)
+        f.write(params_yaml(params))
 
     def remove(*_):
         try:
