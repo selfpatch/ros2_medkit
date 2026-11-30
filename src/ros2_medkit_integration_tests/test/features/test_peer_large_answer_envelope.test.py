@@ -20,8 +20,9 @@ App ``cam`` too, so the aggregator serves the peer's copy as ``stand_in__cam``.
 The peer answers a data read and a fault detail of ``cam`` twice: once small,
 once with more than a million values in the payload. Each answer names ``cam``
 in its envelope (``x-medkit.entity_id``, a snapshot's ``bulk_data_uri``), and
-its payload holds the same strings under the same keys. A third data read is
-past the size limit of a forwarded answer.
+its payload holds the same strings under the same keys. Another data read
+nests its payload past the depth bound, and a third is past the size limit of
+a forwarded answer.
 """
 
 import http.server
@@ -58,6 +59,11 @@ BIG = [0] * 1_100_000
 BIG_PAYLOAD = {'x-medkit': {'entity_id': APP}, 'id': APP, 'href': f'{API_BASE_PATH}/apps/{APP}',
                'items': [{'x-medkit': {'entity_id': APP}}], 'pixels': BIG}
 BIG_SNAPSHOT = {'bulk_data_uri': f'/apps/{APP}/bulk-data/rosbags/BIG', 'pixels': BIG}
+# Nested deeper than kMaxPeerJsonDepth (64), and naming the peer's entity at the bottom.
+DEEP = APP
+for _ in range(100):
+    DEEP = [DEEP]
+DEEP_PAYLOAD = {'x-medkit': {'entity_id': APP}, 'nested': DEEP}
 # Past MAX_PEER_RESPONSE_SIZE (10 MiB) as JSON text.
 HUGE = [0] * 4_000_000
 ROS2 = {'topic': '/cam/image', 'type': 'sensor_msgs/msg/Image'}
@@ -102,6 +108,7 @@ class _StandInPeer(http.server.BaseHTTPRequestHandler):
             {'id': APP, 'name': 'Camera (peer)', 'type': 'app'}),
         f'{API_BASE_PATH}/apps/{APP}/data/small': json.dumps(_data_answer('small', {'v': 1})),
         f'{API_BASE_PATH}/apps/{APP}/data/big': json.dumps(_data_answer('big', BIG_PAYLOAD)),
+        f'{API_BASE_PATH}/apps/{APP}/data/deep': json.dumps(_data_answer('deep', DEEP_PAYLOAD)),
         f'{API_BASE_PATH}/apps/{APP}/data/huge': json.dumps(_data_answer('huge', HUGE)),
         f'{API_BASE_PATH}/apps/{APP}/faults/SMALL': json.dumps(_fault_answer('SMALL', None)),
         f'{API_BASE_PATH}/apps/{APP}/faults/BIG': json.dumps(_fault_answer('BIG', BIG_SNAPSHOT)),
@@ -195,6 +202,12 @@ class TestPeerLargeAnswerEnvelope(unittest.TestCase):
         self.assertEqual(len(payload.get('pixels', [])), len(BIG))
         self.assertEqual(payload, BIG_PAYLOAD,
                          {k: v for k, v in payload.items() if k != 'pixels'})
+
+    def test_a_data_read_past_the_depth_bound_names_the_served_entity(self):
+        body = self._read('data/deep')
+        self.assertEqual(body.get('x-medkit'),
+                         {'ros2': ROS2, 'entity_id': SERVED, 'status': 'data'})
+        self.assertEqual(body.get('data'), DEEP_PAYLOAD)
 
     def test_a_data_read_past_the_size_limit_is_refused_as_before(self):
         response = self._get('data/huge')
