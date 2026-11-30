@@ -469,6 +469,8 @@ stage_1_panther() {
   check "battery item charge is named Charge" "[ \"\$(item_name $BAT charge)\" = Charge ]"
   check "computer item cpu_percent is named CPU usage per core" "[ \"\$(item_name $COMP cpu_percent)\" = 'CPU usage per core' ]"
   check "platform item e_stop is named E-stop" "[ \"\$(item_name $PLAT e_stop)\" = E-stop ]"
+  check "a unitless item has no unit key in the single read" "api components/$PLAT/data/e_stop | jq -e 'has(\"unit\") | not'"
+  check "an item with a unit carries it" "[ \"\$(api components/$FRONT/data/voltage | jq -r .unit)\" = V ]"
   names_differ_from_ids() {
     local c
     for c in "$@"; do
@@ -1011,9 +1013,31 @@ stage_12_service_load() { # [idle]: only the idle robot
   r2=$(relay_total passed)
   p2=$(plugin_total passed)
   log "idle panther, report_interval_ms 1000: start-up: plugin $p0 PASSED calls, service $r0 requests; next $((p1 - p0)) calls: $((r1 - r0)) requests; steady state $((p2 - p1)) calls: $((r2 - r1)) requests (10 intervals)"
-  # Per code, the plugin makes one call per report interval; the service sees the calls after the reporter's filter.
-  log "idle panther: $(data_value "$PLAT" fault_report_counts | jq -r '"\(length) codes reported, plugin calls per code \([.[] | .passed] | min) to \([.[] | .passed] | max)"')"
-  log "idle panther: calls held back per code, plugin minus service: $(jq -rn --argjson a "$(data_value "$PLAT" fault_report_counts)" --argjson b "$(relay_json)" '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) to \(max)"')"
+  # Every code of the design page tables, expanded for the Panther's drivers and channels, is reported, each
+  # with the same number of calls, and the reporter's filter holds back exactly two calls of each.
+  expand_codes() { # <codes with <DRIVER> and CH<n>>: one expanded code per line, for the Panther
+    local code out d n
+    while IFS= read -r code; do
+      for d in FRONT REAR; do
+        for n in 1 2; do
+          out=${code//<DRIVER>/$d}
+          out=${out//CH<n>/CH$n}
+          echo "$out"
+        done
+      done
+    done | sort -u
+  }
+  reported_codes() { data_value "$PLAT" fault_report_counts | jq -r 'keys[]' | sort; }
+  check "the idle panther reports exactly the codes of the design page tables" \
+    "[ \"\$(reported_codes)\" = \"\$(design_codes | expand_codes)\" ] && [ -n \"\$(reported_codes)\" ]"
+  log "idle panther: $(reported_codes | wc -l) codes reported"
+  check "every code got the same number of calls" \
+    "data_value $PLAT fault_report_counts | jq -e '[.[] | .passed] | (min == max) and (min > 0)'"
+  held_back() { # min and max over the codes of (plugin calls - service requests)
+    jq -rn --argjson a "$(data_value "$PLAT" fault_report_counts)" --argjson b "$(relay_json)" \
+      '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) \(max)"'
+  }
+  wait_for "the reporter's filter holds back exactly 2 calls of each code" 30 "[ \"\$(held_back)\" = '2 2' ]"
   check "start-up: the service received fewer PASSED requests than the plugin made calls" "[ $r0 -lt $p0 ]"
   # The two counters are read a moment apart, so a burst of one interval can fall between the reads.
   check "start-up: the first reports of the idle robot are held back, none reaches the service" "[ $r0 = 0 ]"
@@ -1421,6 +1445,59 @@ stage_17_sources() {
   wait_for "the topic is back with the rear driver absent: REAR_DRIVER_STATE_MISSING is CONFIRMED again" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
   ugv_patch main '{"drivers": {"rear": {"voltage": 40.5}}}'
   wait_for "the rear driver is back: REAR_DRIVER_STATE_MISSING heals" 30 "fault_is $REAR REAR_DRIVER_STATE_MISSING HEALED"
+  box_stop
+
+  # An edge sent just before the source turned stale does not delay the first report after it came back.
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 100\nreport_interval_ms: 3000'
+  box_start latch_cached
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $FRONT"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  wait_for "a report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
+  wait_for "the edge of FRONT_DRIVER_OVERHEAT was sent" 30 "[ \"\$(report_count FAILED FRONT_DRIVER_OVERHEAT)\" -ge 1 ]"
+  ugv_patch main '{"publish": {"driver_state": false}}'
+  wait_for "PLATFORM_DRIVER_STATE_STALE is CONFIRMED" 30 "fault_is $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  base=$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)
+  wait_for "a report tick ran while the driver topic is stale" 30 "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -gt $base ]"
+  api_delete "components/$FRONT/faults/FRONT_DRIVER_OVERHEAT" >/dev/null || die "acknowledging the fault failed"
+  t1=$(api "components/$FRONT/data/voltage" | jq -r '.["x-medkit"].received_at')
+  ugv_patch main '{"publish": {"driver_state": true}}'
+  wait_for "a driver data item shows a receive time after the resume" 30 "[ \"\$(api components/$FRONT/data/voltage | jq -r '.[\"x-medkit\"].received_at')\" != '$t1' ]"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  missing_before=$(report_count FAILED FRONT_DRIVER_OVERHEAT)
+  wait_for "the next report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
+  check "the flag that is still true is reported at the first tick after the topic came back" \
+    "[ \"\$(report_count FAILED FRONT_DRIVER_OVERHEAT)\" -gt $missing_before ]"
+  box_stop
+
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 100\nreport_interval_ms: 3000'
+  box_start latch_missing
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $REAR"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  wait_for "a report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
+  ugv_patch main '{"drivers": {"rear": null}}'
+  wait_for "the edge of REAR_DRIVER_STATE_MISSING was sent" 30 "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" -ge 1 ]"
+  ugv_patch main '{"publish": {"driver_state": false}}'
+  wait_for "PLATFORM_DRIVER_STATE_STALE is CONFIRMED" 30 "fault_is $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  base=$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)
+  wait_for "a report tick ran while the driver topic is stale" 30 "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -gt $base ]"
+  api_delete "components/$REAR/faults/REAR_DRIVER_STATE_MISSING" >/dev/null || die "acknowledging the fault failed"
+  t1=$(api "components/$FRONT/data/voltage" | jq -r '.["x-medkit"].received_at')
+  ugv_patch main '{"publish": {"driver_state": true}}'
+  wait_for "a driver data item shows a receive time after the resume" 30 "[ \"\$(api components/$FRONT/data/voltage | jq -r '.[\"x-medkit\"].received_at')\" != '$t1' ]"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  missing_before=$(report_count FAILED REAR_DRIVER_STATE_MISSING)
+  wait_for "the next report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
+  check "the missing driver is reported at the first tick after the topic came back" \
+    "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" -gt $missing_before ]"
   box_stop
 
   # The driver topic stops with a flag set; the battery and system_status topics stop too.
