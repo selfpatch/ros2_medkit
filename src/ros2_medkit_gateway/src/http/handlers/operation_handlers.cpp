@@ -552,8 +552,10 @@ LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::
 
 /// Record the member a grouping forwarded a goal's start to, when the member
 /// accepted the goal: the forwarded answer is a 202 that carries the
-/// execution id. `record` names everything else.
-void record_forwarded_start(const HandlerContext & ctx, ForwardedGoalInfo record) {
+/// execution id. `record` names everything else. `route` is the peer route the
+/// start went to (dispatch_to_member), read with the member it forwarded: the
+/// member can leave the cache before its peer answers.
+void record_forwarded_start(const HandlerContext & ctx, ForwardedGoalInfo record, PeerMemberRoute route) {
   const auto * answer = ctx.forwarded_answer();
   if (answer == nullptr || answer->status != 202) {
     return;
@@ -563,11 +565,9 @@ void record_forwarded_start(const HandlerContext & ctx, ForwardedGoalInfo record
     return;
   }
   record.goal_id = body.at("id").get<std::string>();
-  if (auto route = ctx.peer_route_of_member(record.member_id)) {
-    record.peer_name = std::move(route->peer);
-    record.peer_collection = std::move(route->collection);
-    record.peer_member_id = std::move(route->member_id);
-  }
+  record.peer_name = std::move(route.peer);
+  record.peer_collection = std::move(route.collection);
+  record.peer_member_id = std::move(route.member_id);
   ctx.services().operation_manager()->record_forwarded_goal(std::move(record));
 }
 
@@ -1524,13 +1524,14 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
       }
     }
     if (!start.member_id.empty()) {
+      PeerMemberRoute route;
       auto dispatch = ctx_.dispatch_to_member(req, start.member_id, "operations/" + parsed.item_id + "/executions",
-                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route);
       if (!dispatch) {
         return tl::make_unexpected(dispatch.error());
       }
       if (*dispatch == MemberDispatch::kForwarded) {
-        record_forwarded_start(ctx_, std::move(start));
+        record_forwarded_start(ctx_, std::move(start), std::move(route));
         return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
       }
     }
@@ -1561,8 +1562,9 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     const std::string & full_path =
         resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
     if (const std::string owner = owner_for(ops, resolved.kind(), full_path, parsed); !owner.empty()) {
+      PeerMemberRoute route;
       auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + parsed.item_id + "/executions",
-                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route);
       if (!dispatch) {
         return tl::make_unexpected(dispatch.error());
       }
@@ -1574,7 +1576,7 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
           start.member_id = owner;
           start.operation_name = resolved.action->name;
           start.action_path = full_path;
-          record_forwarded_start(ctx_, std::move(start));
+          record_forwarded_start(ctx_, std::move(start), std::move(route));
         }
         return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
       }

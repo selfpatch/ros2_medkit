@@ -710,7 +710,8 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
 http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::TypedRequest & req,
                                                                 const std::string & member_id,
                                                                 const std::string & member_resource_path,
-                                                                json error_params) const {
+                                                                json error_params,
+                                                                PeerMemberRoute * forwarded_to) const {
   if (member_id.empty()) {
     return MemberDispatch::kServeLocally;
   }
@@ -773,6 +774,9 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   if (collection.empty() || !peer) {
     return MemberDispatch::kServeLocally;
   }
+  if (forwarded_to != nullptr) {
+    *forwarded_to = PeerMemberRoute{*peer, collection, member_on_peer};
+  }
 
   // Same escape hatch, and same justification, as the remote-entity branch of
   // validate_entity_for_route: proxying commits the wire, and the sink is the
@@ -792,25 +796,6 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
 
 const httplib::Response * HandlerContext::forwarded_answer() const {
   return tl_forward_response;
-}
-
-std::optional<PeerMemberRoute> HandlerContext::peer_route_of_member(const std::string & member_id) const {
-  if (aggregation_mgr_ == nullptr || member_id.empty()) {
-    return std::nullopt;
-  }
-  const auto & cache = services_.entity_cache();
-  if (auto app = cache.get_app(member_id)) {
-    if (auto peer = aggregation_mgr_->find_owning_peer(*app)) {
-      return PeerMemberRoute{*peer, "apps", peer_entity_id(*app, *peer)};
-    }
-    return std::nullopt;
-  }
-  if (auto component = cache.get_component(member_id)) {
-    if (auto peer = aggregation_mgr_->find_owning_peer(*component)) {
-      return PeerMemberRoute{*peer, "components", peer_entity_id(*component, *peer)};
-    }
-  }
-  return std::nullopt;
 }
 
 http::Result<MemberDispatch> HandlerContext::dispatch_to_peer_route(const http::TypedRequest & req,
