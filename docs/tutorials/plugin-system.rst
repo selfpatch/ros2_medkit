@@ -964,6 +964,15 @@ section applies when it matches the gateway's full node name (``ros2_medkit_gate
 ``/ros2_medkit_gateway``, ``/*`` or ``/**``; under a launch namespace,
 ``/<namespace>/ros2_medkit_gateway``), and of the sections that match, the later one wins.
 
+The launch file's own values (``plugins``, ``plugins.graph_provider.path``, the server
+host and port, ...) are written by ``launch_ros`` as a ``/**`` section after the files,
+and win over them as a rule. ROS 2 merges a section name seen again into the place it was
+first seen, though: when a ``config_file`` has a ``/**`` section, the launch values take
+its place, and a section of the file that matches the gateway and comes after it wins
+over them. Its ``plugins`` list then stands as written, and the graph provider is loaded
+only if it lists ``graph_provider``. A ``plugins.graph_provider.path`` set in a file
+wins over the path the launch file finds.
+
 **YAML configuration**
 
 .. code-block:: yaml
@@ -972,8 +981,8 @@ section applies when it matches the gateway's full node name (``ros2_medkit_gate
      ros__parameters:
        plugins: ["graph_provider"]
 
-       # Absolute path to the .so - set automatically by gateway.launch.py
-       plugins.graph_provider.path: "/opt/ros/jazzy/lib/ros2_medkit_graph_provider/libros2_medkit_graph_provider_plugin.so"
+       # plugins.graph_provider.path is set by gateway.launch.py. Set it here
+       # only to load another build of the plugin: a path in a file wins.
 
        # Default expected publish frequency for topics without per-topic overrides.
        # An edge whose measured frequency is below
