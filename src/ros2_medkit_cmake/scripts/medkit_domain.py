@@ -33,8 +33,10 @@ DDS multicast crosses Docker's default bridge, so nodes in those two containers
 would see each other, and so would a robot stack on the same LAN that uses the
 domain. The lock cannot reach them, so every test's discovery is kept on its own
 host instead, see ``apply_to_environ``: ``ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST``,
-or ``ROS_LOCALHOST_ONLY=1`` on Humble. Nothing a test starts needs discovery
-beyond the host it runs on.
+or ``ROS_LOCALHOST_ONLY=1`` on Humble, and an inherited ``ROS_STATIC_PEERS`` is
+removed. Nothing a test starts needs discovery beyond the host it runs on. A
+remote host that lists this host in its own ``ROS_STATIC_PEERS`` can still reach
+the tests.
 
 Three things here are ours rather than upstream's:
 
