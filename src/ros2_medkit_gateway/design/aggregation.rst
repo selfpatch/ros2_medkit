@@ -1894,12 +1894,20 @@ the peer healthy resets it. A removed peer frees its ``max_discovered_peers``
 slot, and is added again when it announces itself again. Static peers are never
 removed: the operator named them.
 
-A discovered peer keeps the place it was first added in, by name, for the
-gateway's lifetime (``discovered_place_``): ``add_discovered_peer`` inserts it
-among the discovered peers in ``peers_`` by that place, after an expiry and after
-a goodbye too. The peer order decides which peer keeps a colliding bare ID, so a
-peer that comes back gets its bare IDs back rather than finding them with a peer
-discovered after it. The map holds one entry per name ever added.
+A discovered peer keeps the place it was first added in, by name
+(``discovered_place_``): ``add_discovered_peer`` inserts it among the discovered
+peers in ``peers_`` by that place, after an expiry and after a goodbye too. The
+peer order decides which peer keeps a colliding bare ID, so a peer that comes
+back gets its bare IDs back rather than finding them with a peer discovered
+after it. A new name takes its place from ``next_discovered_place_``, which only
+grows, so it is placed after every listed peer. The map holds at most
+``max_discovered_peer_slots`` names (default: 1000, at least
+``max_discovered_peers``). With every slot taken, ``forget_newest_unlisted_place``
+frees the newest slot no listed peer holds before a new name is added; it walks
+``discovered_place_order_`` (the slots by place) from the newest, so it passes
+over at most the listed discovered peers. The names seen first, such as the
+device's own ECUs that announce at boot, keep their slots for the gateway's
+lifetime, and a stream of fresh names cycles through the newest slot.
 
 A read of a peer that is in flight when the peer is removed still completes, and
 its result is merged into that refresh. ``remember_declaration`` records it only

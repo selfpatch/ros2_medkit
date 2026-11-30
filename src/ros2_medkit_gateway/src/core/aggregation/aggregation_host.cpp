@@ -100,10 +100,11 @@ AggregationHost::AggregationHost(const AggregationConfig & config, int listen_po
   MEDKIT_LOG_INFO(logger_,
                   "Aggregation: enabled (timeout=%dms, announce=%s, discover=%s, "
                   "forward_auth=%s, require_tls=%s, peer_scheme=%s, max_discovered_peers=%zu, "
-                  "discovered_peer_expiry_ms=%d)",
+                  "max_discovered_peer_slots=%zu, discovered_peer_expiry_ms=%d)",
                   config.timeout_ms, config.announce ? "true" : "false", config.discover ? "true" : "false",
                   config.forward_auth ? "true" : "false", config.require_tls ? "true" : "false",
-                  config.peer_scheme.c_str(), config.max_discovered_peers, config.discovered_peer_expiry_ms);
+                  config.peer_scheme.c_str(), config.max_discovered_peers, config.max_discovered_peer_slots,
+                  config.discovered_peer_expiry_ms);
 }
 
 AggregationHost::~AggregationHost() {

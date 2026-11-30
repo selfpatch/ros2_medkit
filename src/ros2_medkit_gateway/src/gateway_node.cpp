@@ -376,6 +376,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("aggregation.peer_scheme", std::string("http"));
   // Maximum number of mDNS-discovered peers (prevents unbounded growth from rogue announcements)
   declare_parameter("aggregation.max_discovered_peers", 50);
+  // How many names of mDNS-discovered peers are remembered for their slot in the peer order
+  declare_parameter("aggregation.max_discovered_peer_slots", 1000);
   // How long an mDNS-discovered peer may stay unhealthy before it is removed
   declare_parameter("aggregation.discovered_peer_expiry_ms", 240000);
   // Static peers: parallel arrays of URLs and names.
@@ -1351,6 +1353,15 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                   max_peers_used);
     }
     agg_config.max_discovered_peers = static_cast<size_t>(max_peers_used);
+    // At least max_discovered_peers: every listed discovered peer holds a slot.
+    // Clamped on the int64, so a negative cannot wrap to a huge size_t.
+    const int64_t slots_raw = get_parameter("aggregation.max_discovered_peer_slots").as_int();
+    const int64_t slots_used = std::max<int64_t>(slots_raw, max_peers_used);
+    if (slots_used != slots_raw) {
+      RCLCPP_WARN(get_logger(), "aggregation.max_discovered_peer_slots %" PRId64 " clamped to %" PRId64, slots_raw,
+                  slots_used);
+    }
+    agg_config.max_discovered_peer_slots = static_cast<size_t>(slots_used);
     // Documented range 1000-86400000 ms, clamped on the int64 before narrowing.
     const int64_t expiry_raw = get_parameter("aggregation.discovered_peer_expiry_ms").as_int();
     const int64_t expiry_used = std::clamp<int64_t>(expiry_raw, 1000, 86400000);
