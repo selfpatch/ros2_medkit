@@ -85,58 +85,72 @@ struct AggregatedData {
   }
 };
 
+/// The kind of an operation: a ROS service or a ROS action.
+enum class OperationKind { SERVICE, ACTION };
+
 /**
  * @brief Aggregated operations result from entity hierarchy
  */
 struct AggregatedOperations {
+  /// The members that own each full ROS path of one kind of operation.
+  ///
+  /// See AggregatedData::owner_by_topic for why the collection-level
+  /// `source_ids` is not enough. Two members exposing the same SHORT name at
+  /// different paths are two items with an owner each - which is what lets a
+  /// caller see that the short name, the id the HTTP API uses, is ambiguous.
+  struct PathOwners {
+    /// The first member that owns each path.
+    std::unordered_map<std::string, std::string> owner_by_path;
+    /// The other members that expose a path of `owner_by_path`. Members on two
+    /// gateways can each run an operation at one ROS path, on their own graph:
+    /// the path is listed once, and each member's copy is its own operation,
+    /// so its short name is ambiguous too.
+    std::unordered_map<std::string, std::vector<std::string>> more_owners_by_path;
+  };
+
   std::vector<ServiceInfo> services;
   std::vector<ActionInfo> actions;
   std::vector<std::string> source_ids;  ///< Entity IDs that contributed
   /// The type of each `source_ids` entry, at the same index: a Component and
   /// an App may share an id, and only the pair names one member.
   std::vector<SovdEntityType> source_types;
-  /// The first member that owns each full ROS path of `services`/`actions`.
-  ///
-  /// See AggregatedData::owner_by_topic for why the collection-level
-  /// `source_ids` is not enough. Two members exposing the same SHORT name at
-  /// different paths are two items with an owner each - which is what lets a
-  /// caller see that the short name, the id the HTTP API uses, is ambiguous.
-  std::unordered_map<std::string, std::string> owner_by_path;
-  /// The other members that expose a path of `owner_by_path`. Members on two
-  /// gateways can each run an operation at one ROS path, on their own graph:
-  /// the path is listed once in `services`/`actions`, and each member's copy is
-  /// its own operation (owners_of), so its short name is ambiguous too.
-  std::unordered_map<std::string, std::vector<std::string>> more_owners_by_path;
+  /// The owners of each path of `services`, and of `actions`. A service and an
+  /// action may share one ROS path; each is its own operation, with its own
+  /// owners.
+  PathOwners service_owners;
+  PathOwners action_owners;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
 
-  /// Record `member` as an owner of `full_path`.
-  void add_owner(const std::string & full_path, const std::string & member) {
-    auto owner = owner_by_path.find(full_path);
-    if (owner == owner_by_path.end()) {
-      owner_by_path.emplace(full_path, member);
+  /// Record `member` as an owner of the `kind` operation at `full_path`.
+  void add_owner(OperationKind kind, const std::string & full_path, const std::string & member) {
+    auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    auto owner = owners.owner_by_path.find(full_path);
+    if (owner == owners.owner_by_path.end()) {
+      owners.owner_by_path.emplace(full_path, member);
       return;
     }
     if (owner->second == member) {
       return;
     }
-    auto & more = more_owners_by_path[full_path];
+    auto & more = owners.more_owners_by_path[full_path];
     if (std::find(more.begin(), more.end(), member) == more.end()) {
       more.push_back(member);
     }
   }
 
-  /// Every member that owns `full_path`, the `owner_by_path` one first. Empty
-  /// for an entity that exposes its own operations.
-  std::vector<std::string> owners_of(const std::string & full_path) const {
-    std::vector<std::string> owners;
-    if (auto owner = owner_by_path.find(full_path); owner != owner_by_path.end()) {
-      owners.push_back(owner->second);
+  /// Every member that owns the `kind` operation at `full_path`, the first
+  /// owner first. Empty for an entity that exposes its own operations.
+  std::vector<std::string> owners_of(OperationKind kind, const std::string & full_path) const {
+    const auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    std::vector<std::string> result;
+    if (auto owner = owners.owner_by_path.find(full_path); owner != owners.owner_by_path.end()) {
+      result.push_back(owner->second);
     }
-    if (auto more = more_owners_by_path.find(full_path); more != more_owners_by_path.end()) {
-      owners.insert(owners.end(), more->second.begin(), more->second.end());
+    if (auto more = owners.more_owners_by_path.find(full_path); more != owners.more_owners_by_path.end()) {
+      result.insert(result.end(), more->second.begin(), more->second.end());
     }
-    return owners;
+    return result;
   }
 
   bool empty() const {
@@ -672,9 +686,13 @@ class ThreadSafeEntityCache {
   void refresh_grew();
 
   // Aggregation helpers (called under shared lock); slot ids guarded with is_live.
+  // A path is listed once per kind: a service and an action may share it.
   void collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
-                                    std::unordered_set<std::string> & seen_paths, AggregatedOperations & result) const;
-  void collect_operations_from_component(uint32_t comp_slot, std::unordered_set<std::string> & seen_paths,
+                                    std::unordered_set<std::string> & seen_service_paths,
+                                    std::unordered_set<std::string> & seen_action_paths,
+                                    AggregatedOperations & result) const;
+  void collect_operations_from_component(uint32_t comp_slot, std::unordered_set<std::string> & seen_service_paths,
+                                         std::unordered_set<std::string> & seen_action_paths,
                                          AggregatedOperations & result) const;
 
   // Data aggregation helpers (called under shared lock); slot ids guarded with is_live.

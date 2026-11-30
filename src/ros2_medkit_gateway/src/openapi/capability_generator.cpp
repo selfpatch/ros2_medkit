@@ -862,8 +862,8 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
 
   // Consumed in the order `operation_item_ids` filled it: services, then
   // actions, each once per owner, matching the two loops below.
-  const auto emit_operation = [&](const auto & op) {
-    const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(op.full_path).size());
+  const auto emit_operation = [&](const auto & op, OperationKind kind) {
+    const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(kind, op.full_path).size());
     for (std::size_t copy = 0; copy < copies; ++copy) {
       const std::string & item_id = item_ids.ids[next_index];
       const std::string & owner = item_ids.owners[next_index];
@@ -882,10 +882,10 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
     }
   };
   for (const auto & svc : ops.services) {
-    emit_operation(svc);
+    emit_operation(svc, OperationKind::SERVICE);
   }
   for (const auto & action : ops.actions) {
-    emit_operation(action);
+    emit_operation(action, OperationKind::ACTION);
   }
 }
 

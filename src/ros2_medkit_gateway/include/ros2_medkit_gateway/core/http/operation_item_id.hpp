@@ -55,8 +55,9 @@ namespace http {
 /// path several members expose counts once for each of them.
 inline std::unordered_set<std::string> operation_paths_addressed_by_path(const AggregatedOperations & ops) {
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> paths_by_provider;
-  const auto record = [&ops, &paths_by_provider](const std::string & name, const std::string & full_path) {
-    auto owners = ops.owners_of(full_path);
+  const auto record = [&ops, &paths_by_provider](OperationKind kind, const std::string & name,
+                                                 const std::string & full_path) {
+    auto owners = ops.owners_of(kind, full_path);
     if (owners.empty()) {
       owners.emplace_back();
     }
@@ -65,10 +66,10 @@ inline std::unordered_set<std::string> operation_paths_addressed_by_path(const A
     }
   };
   for (const auto & svc : ops.services) {
-    record(svc.name, svc.full_path);
+    record(OperationKind::SERVICE, svc.name, svc.full_path);
   }
   for (const auto & act : ops.actions) {
-    record(act.name, act.full_path);
+    record(OperationKind::ACTION, act.name, act.full_path);
   }
 
   std::unordered_set<std::string> shared;
@@ -94,9 +95,10 @@ inline std::string operation_item_half(const std::string & name, const std::stri
 /// item half qualified with its owning member when more than one member of the
 /// entity carries that short name, and a count above one means no caller can
 /// reach the operation under it - `refuse_if_ambiguous` answers 400. Neither
-/// half of the scheme separates a service from an action that share a short
-/// name AND a ROS path, so such a pair collapses to one id here, and a producer
-/// that publishes it would be describing a request that cannot succeed.
+/// half of the scheme separates a service from an action that ONE provider
+/// carries under one short name AND one ROS path, so such a pair collapses to
+/// one id here, and a producer that publishes it would be describing a request
+/// that cannot succeed.
 struct OperationItemIds {
   /// Addressable id per operation and owner, services first and then actions,
   /// in the order they appear in `ops`, each once per owner in `owners_of`
@@ -117,8 +119,8 @@ struct OperationItemIds {
 };
 
 inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
-  const auto owners_or_none = [&ops](const std::string & full_path) {
-    auto owners = ops.owners_of(full_path);
+  const auto owners_or_none = [&ops](OperationKind kind, const std::string & full_path) {
+    auto owners = ops.owners_of(kind, full_path);
     if (owners.empty()) {
       owners.emplace_back();
     }
@@ -126,16 +128,16 @@ inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
   };
   std::map<std::string, std::size_t> short_name_counts;
   for (const auto & svc : ops.services) {
-    short_name_counts[svc.name] += owners_or_none(svc.full_path).size();
+    short_name_counts[svc.name] += owners_or_none(OperationKind::SERVICE, svc.full_path).size();
   }
   for (const auto & act : ops.actions) {
-    short_name_counts[act.name] += owners_or_none(act.full_path).size();
+    short_name_counts[act.name] += owners_or_none(OperationKind::ACTION, act.full_path).size();
   }
   const auto addressed_by_path = operation_paths_addressed_by_path(ops);
 
   OperationItemIds result;
-  const auto add = [&](const std::string & name, const std::string & full_path) {
-    for (const auto & member : owners_or_none(full_path)) {
+  const auto add = [&](OperationKind kind, const std::string & name, const std::string & full_path) {
+    for (const auto & member : owners_or_none(kind, full_path)) {
       std::string id = operation_item_half(name, full_path, addressed_by_path);
       if (short_name_counts[name] >= 2u && !member.empty()) {
         id = make_member_qualified_id(member, id);
@@ -145,10 +147,10 @@ inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
     }
   };
   for (const auto & svc : ops.services) {
-    add(svc.name, svc.full_path);
+    add(OperationKind::SERVICE, svc.name, svc.full_path);
   }
   for (const auto & act : ops.actions) {
-    add(act.name, act.full_path);
+    add(OperationKind::ACTION, act.name, act.full_path);
   }
   for (const auto & id : result.ids) {
     ++result.counts[id];

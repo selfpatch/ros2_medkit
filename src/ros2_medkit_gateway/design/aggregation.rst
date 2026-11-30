@@ -748,9 +748,10 @@ provides keeps its bare id, and that bare id is what the collection hands a
 client - it has to reach the owner too, or the most ordinary item in an
 aggregating entity is the one that cannot be read. Each collection recovers the
 owner from what the tree already records:
-``AggregatedOperations::owner_by_path`` maps a ROS path to the member that owns
-the operation (``more_owners_by_path`` to the others, when members on two
-gateways each run one at that path), and ``AggregatedData::owners_by_topic`` maps a topic path to the
+``AggregatedOperations::owners_of`` maps the kind and the ROS path of an
+operation to the members that own it (more than one when members on two
+gateways each run one at that path; a service and an action at one path are two
+operations, with owners of their own), and ``AggregatedData::owners_by_topic`` maps a topic path to the
 members that provide it. The listing, the per-entity OpenAPI document
 (``http::operation_item_ids``) and the execution read every owner of a path, so
 each member's copy is listed, documented and run under its qualified id. The
