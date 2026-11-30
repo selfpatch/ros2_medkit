@@ -410,7 +410,8 @@ if(BUILD_TESTING)
     # records and open streams to expire.
     test_token_semantics 300
     test_renamed_peer_entity_forwarding 300
-    test_peer_stand_in_forwarding 300)
+    test_peer_stand_in_forwarding 300
+    test_grouping_forwarded_goal_routing 300)
   # Names actually matched against a discovered test_name in the two loops
   # below. Checked against _MEDKIT_TEST_TIMEOUT_OVERRIDES itself after both
   # loops finish - see the FATAL_ERROR check at the end of this block - so a
