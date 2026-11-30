@@ -1031,8 +1031,13 @@ stage_12_service_load() { # [idle]: only the idle robot
   check "the idle panther reports exactly the codes of the design page tables" \
     "[ \"\$(reported_codes)\" = \"\$(design_codes | expand_codes)\" ] && [ -n \"\$(reported_codes)\" ]"
   log "idle panther: $(reported_codes | wc -l) codes reported"
-  check "every code got the same number of calls" \
-    "data_value $PLAT fault_report_counts | jq -e '[.[] | .passed] | (min == max) and (min > 0)'"
+  # The source checks run from the plugin's start, the catalogue codes from their first message, so the
+  # lifetime counts can differ; compare the growth between two snapshots with every code present.
+  SNAP1=$(data_value "$PLAT" fault_report_counts)
+  count_deltas() { jq -n --argjson a "$SNAP1" --argjson b "$(data_value "$PLAT" fault_report_counts)" \
+    '[$b | to_entries[] | .value.passed - ($a[.key].passed // 0)]'; }
+  wait_for "every code was reported 3 more times" 30 "count_deltas | jq -e 'min >= 3'"
+  check "every code grew by the same number of calls" "count_deltas | jq -e 'min == max'"
   held_back() { # min and max over the codes of (plugin calls - service requests)
     jq -rn --argjson a "$(data_value "$PLAT" fault_report_counts)" --argjson b "$(relay_json)" \
       '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) \(max)"'
@@ -1139,8 +1144,9 @@ stale_delay() { # <timeout ms>
   check "stale_timeout_ms $ms: the fault was seen" "jq -e '.first_seen' <<<'$mono'"
   check "stale_timeout_ms $ms: not before the timeout" \
     "jq -e --argjson m $ms '.first_seen >= .t0 + \$m / 1000 - 0.1' <<<'$mono'"
-  check "stale_timeout_ms $ms: within a quarter of the timeout past it" \
-    "jq -e --argjson m $ms '.first_seen <= .t1 + \$m / 1000 * 1.25 + 0.5' <<<'$mono'"
+  # The documented bound: the timeout plus one check period, P = clamp(timeout / 4, 50, 500) ms.
+  check "stale_timeout_ms $ms: within the timeout plus one check period" \
+    "jq -e --argjson m $ms '(\$m / 4 | if . < 50 then 50 elif . > 500 then 500 else . end) as \$p | .first_seen <= .t1 + (\$m + \$p) / 1000 + 0.5' <<<'$mono'"
   box_stop
 }
 
@@ -1471,6 +1477,30 @@ stage_17_sources() {
   missing_before=$(report_count FAILED FRONT_DRIVER_OVERHEAT)
   wait_for "the next report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
   check "the flag that is still true is reported at the first tick after the topic came back" \
+    "[ \"\$(report_count FAILED FRONT_DRIVER_OVERHEAT)\" -gt $missing_before ]"
+  box_stop
+
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 100\nreport_interval_ms: 3000'
+  box_start latch_short
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $FRONT"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  wait_for "a report tick ran" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -gt $base ]"
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
+  wait_for "the edge of FRONT_DRIVER_OVERHEAT was sent" 30 "[ \"\$(report_count FAILED FRONT_DRIVER_OVERHEAT)\" -ge 1 ]"
+  t1=$(api "components/$FRONT/data/voltage" | jq -r '.["x-medkit"].received_at')
+  ugv_patch main '{"publish": {"driver_state": false}}'
+  wait_for "PLATFORM_DRIVER_STATE_STALE is CONFIRMED" 30 "fault_is $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  api_delete "components/$FRONT/faults/FRONT_DRIVER_OVERHEAT" >/dev/null || die "acknowledging the fault failed"
+  missing_before=$(report_count FAILED FRONT_DRIVER_OVERHEAT)
+  ugv_patch main '{"publish": {"driver_state": true}}'
+  wait_for "a driver data item shows a receive time after the resume" 30 "[ \"\$(api components/$FRONT/data/voltage | jq -r '.[\"x-medkit\"].received_at')\" != '$t1' ]"
+  base=$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  wait_for "two report ticks ran after the topic came back" 40 "[ \"\$(report_count PASSED FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -ge $((base + 2)) ]"
+  check "the flag is reported again by the second tick after the topic came back inside the edge's interval" \
     "[ \"\$(report_count FAILED FRONT_DRIVER_OVERHEAT)\" -gt $missing_before ]"
   box_stop
 
