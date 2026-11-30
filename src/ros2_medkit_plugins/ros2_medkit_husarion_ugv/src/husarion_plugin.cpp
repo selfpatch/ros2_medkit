@@ -719,6 +719,8 @@ void HusarionPlugin::on_report_tick() {
   for (auto & entry : flags_) {
     auto & flag = entry.second;
     if (suppressed(flag)) {
+      // The report interval of a silenced flag ends too, so the first tick after its source returns sends it.
+      flag.sent_in_period = false;
       continue;
     }
     const bool deferred = flag.reported_known ? flag.reported_active != flag.active : flag.active;
