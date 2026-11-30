@@ -26,8 +26,9 @@ of those ids, and destroys them.
   other clients through both.
 - A ``bulk-data`` lock on an App keeps guarding the files of its id after the
   App left discovery, until the lock expires.
-- The lock routes of the Component do not list or release the lock of the App
-  that left: a lock is held on the type and id the route names.
+- The lock of an App that left is listed, extended and released through the
+  lock routes of the Component that still holds its id. While the App holds
+  the id, its lock is not the Component's.
 """
 
 import os
@@ -267,48 +268,73 @@ class TestSharedIdLocks(GatewayTestCase):
             f"client-a's bulk-data lock on it unexpired: {after.status_code} {after.text}")
         self.assertIn(item, listed, 'the file client-a uploaded under its lock was deleted')
 
-    def test_owner_reaches_no_lock_of_an_app_that_left(self):
-        """The owner of a lock on App x, after App x left, through the lock routes of x."""
+    def test_owner_lists_and_releases_the_lock_of_an_app_that_left(self):
+        """The owner of a lock on App x reaches it through Component x once App x left."""
+        owner = {'X-Client-Id': 'client-a'}
+        other = {'X-Client-Id': 'client-b'}
+        locks = f'{self.BASE_URL}/components/{SHADE}/locks'
         shade = rclpy.create_node(SHADE, namespace=NODE_NAMESPACE)
         try:
             self.poll_endpoint(f'/apps/{SHADE}', timeout=30.0)
             lock_id = self._lock('apps', SHADE, 'client-a', ['bulk-data'])
+            # While App x holds the id, its lock is not Component x's.
+            present_list = requests.get(locks, headers=owner, timeout=5)
+            present_release = requests.delete(f'{locks}/{lock_id}', headers=owner, timeout=5)
+            self.assertEqual(
+                (present_list.status_code, present_list.json().get('items')), (200, []),
+                f'GET /components/{SHADE}/locks while App {SHADE} is present: {present_list.text}')
+            self.assertEqual(
+                present_release.status_code, 404,
+                f'DELETE /components/{SHADE}/locks/{lock_id} while App {SHADE} is present: '
+                f'{present_release.text}')
         finally:
             shade.destroy_node()
 
         self._wait_until_app_left(SHADE)
-        owner = {'X-Client-Id': 'client-a'}
         list_app = requests.get(f'{self.BASE_URL}/apps/{SHADE}/locks', headers=owner, timeout=5)
-        list_comp = requests.get(
-            f'{self.BASE_URL}/components/{SHADE}/locks', headers=owner, timeout=5)
-        read_comp = requests.get(
-            f'{self.BASE_URL}/components/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
-        release_comp = requests.delete(
-            f'{self.BASE_URL}/components/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
-        release_app = requests.delete(
-            f'{self.BASE_URL}/apps/{SHADE}/locks/{lock_id}', headers=owner, timeout=5)
-        upload = requests.post(
+        listed = requests.get(locks, headers=owner, timeout=5)
+        before = requests.get(f'{locks}/{lock_id}', headers=owner, timeout=5)
+        extended = requests.put(
+            f'{locks}/{lock_id}', json={'lock_expiration': 900}, headers=owner, timeout=5)
+        after = requests.get(f'{locks}/{lock_id}', headers=owner, timeout=5)
+        foreign_release = requests.delete(f'{locks}/{lock_id}', headers=other, timeout=5)
+        upload_held = requests.post(
             f'{self.BASE_URL}/components/{SHADE}/bulk-data/calibration',
             files={'file': ('cal.bin', b'\x03', 'application/octet-stream')},
-            headers={'X-Client-Id': 'client-b'}, timeout=5)
+            headers=other, timeout=5)
+        released = requests.delete(f'{locks}/{lock_id}', headers=owner, timeout=5)
+        listed_after = requests.get(locks, headers=owner, timeout=5)
+        upload_free = requests.post(
+            f'{self.BASE_URL}/components/{SHADE}/bulk-data/calibration',
+            files={'file': ('cal.bin', b'\x04', 'application/octet-stream')},
+            headers=other, timeout=5)
 
         self.assertEqual(list_app.status_code, 400, f'GET /apps/{SHADE}/locks: {list_app.text}')
         self.assertEqual(
-            (list_comp.status_code, [lk.get('id') for lk in list_comp.json().get('items', [])]),
-            (200, []), f'GET /components/{SHADE}/locks: {list_comp.text}')
+            (listed.status_code, [(lk.get('id'), lk.get('owned')) for lk in
+                                  listed.json().get('items', [])]),
+            (200, [(lock_id, True)]), f'GET /components/{SHADE}/locks: {listed.text}')
+        self.assertEqual(before.status_code, 200, f'GET {lock_id}: {before.text}')
+        self.assertEqual(extended.status_code, 204, f'PUT {lock_id}: {extended.text}')
+        self.assertGreater(
+            after.json().get('lock_expiration', ''), before.json().get('lock_expiration', ''),
+            f'the extend did not move the expiration: {before.text} -> {after.text}')
         self.assertEqual(
-            read_comp.status_code, 404,
-            f'GET /components/{SHADE}/locks/{lock_id}: {read_comp.text}')
+            foreign_release.status_code, 403,
+            f'DELETE {lock_id} by client-b, which does not own it: {foreign_release.text}')
         self.assertEqual(
-            release_comp.status_code, 404,
-            f'DELETE /components/{SHADE}/locks/{lock_id}: {release_comp.text}')
+            (upload_held.status_code, _error_code(upload_held)), (409, 'lock-broken'),
+            f'POST /components/{SHADE}/bulk-data by client-b while the lock is held: '
+            f'{upload_held.status_code} {upload_held.text}')
         self.assertEqual(
-            release_app.status_code, 400,
-            f'DELETE /apps/{SHADE}/locks/{lock_id}: {release_app.text}')
+            released.status_code, 204, f'DELETE {lock_id} by its owner: {released.text}')
         self.assertEqual(
-            (upload.status_code, _error_code(upload)), (409, 'lock-broken'),
-            f'POST /components/{SHADE}/bulk-data by client-b while the lock on App {SHADE} '
-            f'is unexpired: {upload.status_code} {upload.text}')
+            (listed_after.status_code, listed_after.json().get('items')), (200, []),
+            f'GET /components/{SHADE}/locks after the release: {listed_after.text}')
+        self.assertEqual(
+            upload_free.status_code, 201,
+            f'POST /components/{SHADE}/bulk-data by client-b after the release: '
+            f'{upload_free.text}')
 
 
 @launch_testing.post_shutdown_test()

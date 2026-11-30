@@ -1780,7 +1780,8 @@ void RESTServer::setup_routes() {
           .tag("Locking")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("List locks on ") + et.singular)
-          .description(std::string("Lists all active locks on this ") + et.singular + ".")
+          .description(std::string("Lists the active lock on this ") + et.singular +
+                       ", and a lock on its id held on an entity of another type that has left discovery.")
           .header_param("X-Client-Id", "When provided, the 'owned' field indicates whether this client owns the lock",
                         false, client_id_schema)
           .errors({501})  // Locking disabled: LockHandlers::check_locking_enabled
