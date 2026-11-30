@@ -94,7 +94,7 @@ enum class OperationKind { SERVICE, ACTION };
 struct AggregatedOperations {
   /// The members that own each full ROS path of one kind of operation.
   ///
-  /// See AggregatedData::owner_by_topic for why the collection-level
+  /// See AggregatedData::owners_by_topic for why the collection-level
   /// `source_ids` is not enough. Two members exposing the same SHORT name at
   /// different paths are two items with an owner each - which is what lets a
   /// caller see that the short name, the id the HTTP API uses, is ambiguous.

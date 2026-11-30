@@ -288,9 +288,8 @@ struct ResolvedOperation {
 ///
 /// A member half selects among same-named operations using the owners recorded
 /// per kind and full ROS path, and an item half that is a ROS path selects one
-/// outright.
-/// A bare short name keeps the first match, which is the only thing it can mean
-/// when it is unique and the only thing this gateway did before.
+/// outright. A bare short name keeps the first match, which is the only thing
+/// it can mean when it is unique.
 ResolvedOperation resolve_operation(const AggregatedOperations & ops, const http::MemberQualifiedId & parsed) {
   const auto owned_by_target = [&ops, &parsed](OperationKind kind, const std::string & full_path) {
     if (!parsed.has_member) {
