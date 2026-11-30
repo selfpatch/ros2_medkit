@@ -561,10 +561,16 @@ classification pass over the full Component set:
   is read, its media type (subtype ``json`` or suffix ``+json``) matched in
   any case, and under ``bulk-data`` only an error, a nested route's included: a
   download is the peer's file, which may itself be JSON. A body past
-  the depth or value bound below is passed on as sent: it cannot be parsed and
-  serialized safely, and a large ROS message value, an image read, is an
-  answer that reaches the value bound. A body whose rewrite would pass the
-  growth bound below is refused with ``502``. The fan-outs read the member IDs
+  the value bound below cannot be parsed and serialized safely, and a large
+  ROS message value, an image read, is an answer that reaches it. The same
+  fields are read off its text and rewritten there
+  (``rewrite_resource_text_to_served_ids``), and its payload is passed on as
+  sent: the scan reads only the objects and arrays that lead to those fields
+  and skips every other value, so a key inside a payload is never read as one
+  of them. Such a body that is not valid JSON, names one of those fields
+  twice, or holds more than the value bound in those objects and arrays alone
+  is passed on as sent, and so is a body past the depth bound. A body whose
+  rewrite would pass the growth bound below is refused with ``502``. The fan-outs read the member IDs
   off the items they merge (see the member-qualified items below): a dropped
   member, or one the peer never declared, is removed from a data or
   operation item's ``x-medkit.member_ids``, and an item none of whose members

@@ -69,9 +69,10 @@ GHOST_LINK = f'{API_BASE_PATH}/apps/ghost/manual'
 PAYLOAD = {'id': 'ghost', 'href': GHOST_LINK, 'entity_id': 'ghost'}
 DATA_ANSWER = {'id': 'payload', 'data': PAYLOAD, 'href': GHOST_LINK}
 EXECUTION_ANSWER = {'parameters': PAYLOAD, 'href': GHOST_LINK, 'x-medkit': {'entity_id': 'ghost'}}
-# More values than the aggregator reads (kMaxPeerJsonValues); its x-medkit names an unknown id.
-BIG_ANSWER = json.dumps(
-    {'id': 'big', 'data': [0] * 1_100_000, 'x-medkit': {'entity_id': 'ghost'}}).encode()
+# More values than the aggregator parses (kMaxPeerJsonValues); its x-medkit names an unknown id.
+BIG_DATA = [0] * 1_100_000
+BIG_X_MEDKIT = {'status': 'data', 'entity_id': 'ghost', 'publisher_count': 1}
+BIG_ANSWER = json.dumps({'id': 'big', 'data': BIG_DATA, 'x-medkit': BIG_X_MEDKIT}).encode()
 STORED_FILE = {'href': GHOST_LINK, 'note': 'a JSON file stored as bulk data',
                'x-medkit': {'entity_id': 'ghost'}}
 NESTED_FILE = f'{API_BASE_PATH}/components/cabinet/subcomponents/drawer/bulk-data/files/f1'
@@ -307,10 +308,12 @@ class TestPeerStandInForwarding(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), EXECUTION_ANSWER)
 
-    def test_an_answer_past_the_value_bound_is_passed_on_as_sent(self):
+    def test_an_answer_past_the_value_bound_keeps_its_payload_and_drops_an_unknown_id(self):
         response = requests.get(f'{AGG_URL}/apps/camera_driver/data/big', timeout=30)
         self.assertEqual(response.status_code, 200, response.text[:200])
-        self.assertEqual(response.content, BIG_ANSWER)
+        body = response.json()
+        self.assertEqual(body.get('data'), BIG_DATA)
+        self.assertEqual(body.get('x-medkit'), {'status': 'data', 'publisher_count': 1})
 
     def test_a_json_file_under_a_nested_bulk_data_route_is_served_as_stored(self):
         self._until('/components/cabinet/subcomponents',

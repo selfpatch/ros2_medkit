@@ -539,23 +539,34 @@ bool is_bulk_data_route(const std::string & path) {
 /// By the peer's id, an entity this gateway renamed on collision is the local
 /// namesake here. Only a JSON body is read (is_json_media_type), and under
 /// `bulk-data` only an error: a download is the peer's file, which may itself
-/// be JSON. A body past kMaxPeerJsonDepth or kMaxPeerJsonValues is passed on as sent: it
-/// cannot be parsed and serialized safely, and a large ROS message value, an
-/// image read, is an answer that reaches them. One whose rewrite would add more
-/// than kMaxServedIdRewriteGrowth is refused (502). A rewritten body loses the
-/// peer's ETag.
+/// be JSON. A body past kMaxPeerJsonValues cannot be parsed and serialized
+/// safely, and a large ROS message value, an image read, is an answer that
+/// reaches it: its fields are rewritten in its text
+/// (rewrite_resource_text_to_served_ids), and its payload is passed on as
+/// sent. A body past kMaxPeerJsonDepth is passed on as sent. One whose
+/// rewrite would add more than kMaxServedIdRewriteGrowth is refused (502). A
+/// rewritten body loses the peer's ETag.
 void rewrite_forwarded_resource(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
   const auto content_type = res.get_header_value("Content-Type");
-  if (!is_json_media_type(content_type) || (res.status < 400 && is_bulk_data_route(peer_path)) ||
-      judge_peer_json(res.body) != PeerJsonShape::kAcceptable) {
+  if (!is_json_media_type(content_type) || (res.status < 400 && is_bulk_data_route(peer_path))) {
     return;
   }
-  auto body = nlohmann::json::parse(res.body, nullptr, false);
-  if (body.is_discarded()) {
-    return;
+  auto rewrite = ServedIdRewrite::kUnchanged;
+  const auto shape = judge_peer_json(res.body);
+  if (shape == PeerJsonShape::kTooManyValues) {
+    rewrite = rewrite_resource_text_to_served_ids(res.body, peer_path, res.status, peer, peer_url, peer_ids);
+  } else if (shape == PeerJsonShape::kAcceptable) {
+    auto body = nlohmann::json::parse(res.body, nullptr, false);
+    if (body.is_discarded()) {
+      return;
+    }
+    rewrite = rewrite_resource_to_served_ids(body, peer_path, res.status, peer, peer_url, peer_ids);
+    if (rewrite == ServedIdRewrite::kRewritten) {
+      res.set_content(body.dump(), content_type);
+    }
   }
-  switch (rewrite_resource_to_served_ids(body, peer_path, res.status, peer, peer_url, peer_ids)) {
+  switch (rewrite) {
     case ServedIdRewrite::kUnchanged:
     case ServedIdRewrite::kTooDeep:
       return;
@@ -565,10 +576,9 @@ void rewrite_forwarded_resource(const std::string & peer_path, const std::string
                                        " bytes when named by the IDs served here and is not served");
       return;
     case ServedIdRewrite::kRewritten:
-      break;
+      res.headers.erase("ETag");
+      return;
   }
-  res.set_content(body.dump(), content_type);
-  res.headers.erase("ETag");
 }
 
 /// The answer `peer` gave to the forward of `req`, sent to `peer_path` there,
