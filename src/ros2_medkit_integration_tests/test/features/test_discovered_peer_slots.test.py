@@ -22,8 +22,8 @@ answer and the port of its SRV record, so two real gateways, ``early_peer`` and
 ``camera``: the peer earlier in the peer order serves it as ``camera``. Every
 other name points at a port nothing listens on.
 
-Three gateways browse, each with ``aggregation.max_discovered_peers`` 3 except
-the last:
+Five gateways browse, each with ``aggregation.max_discovered_peers`` 3 except
+``slots_default``:
 
 - ``slots_min`` sets ``aggregation.max_discovered_peer_slots`` to 3, its
   minimum (``max_discovered_peers``).
@@ -31,6 +31,8 @@ the last:
   It gets the same answers as ``slots_min`` and must keep the same slots.
 - ``slots_default`` leaves both keys at their defaults (50 and 1000) and
   browses a service name of its own.
+- ``slots_max`` sets it to 100000, its maximum, and ``slots_above`` to 100001:
+  clamped to 100000, with a warning. Both browse a service name nobody answers.
 
 1 Each gateway reports the slot limit it runs with.
 2 On the two limit-3 gateways: ``early_peer``, then two fresh names, then a
@@ -69,10 +71,13 @@ BELOW_PORT = get_test_port(1)
 DEFAULT_PORT = get_test_port(2)
 EARLY_PORT = get_test_port(3)
 LATE_PORT = get_test_port(4)
+MAX_PORT = get_test_port(5)
+ABOVE_PORT = get_test_port(6)
 SMALL_URLS = [f'http://localhost:{port}{API_BASE_PATH}' for port in (MIN_PORT, BELOW_PORT)]
 DEFAULT_URL = f'http://localhost:{DEFAULT_PORT}{API_BASE_PATH}'
 SERVICE = f'_medkit-slots-{os.getpid()}._tcp.local'
 DEFAULT_SERVICE = f'_medkit-slots-default-{os.getpid()}._tcp.local'
+QUIET_SERVICE = f'_medkit-slots-quiet-{os.getpid()}._tcp.local'
 # Not a gateway's port: an answer naming a local address and the port of the gateway that
 # receives it is refused as a spoof.
 DEAD_PORT = 40000
@@ -81,6 +86,7 @@ LATE = 'late_peer'
 CAMERA = 'camera'
 MAX_PEERS = 3
 DEFAULT_SLOTS = 1000
+MAX_SLOTS = 100000
 DEFAULT_MAX_PEERS = 50
 NAME_LENGTH = 63
 WARM_UP = 1000
@@ -151,17 +157,28 @@ def generate_test_description():
         'aggregation.max_discovered_peer_slots': 1,
     })
     slots_default = _browsing('slots_default', DEFAULT_PORT, DEFAULT_SERVICE)
+    slots_max = _browsing('slots_max', MAX_PORT, QUIET_SERVICE, {
+        'aggregation.max_discovered_peers': MAX_PEERS,
+        'aggregation.max_discovered_peer_slots': MAX_SLOTS,
+    })
+    slots_above = _browsing('slots_above', ABOVE_PORT, QUIET_SERVICE, {
+        'aggregation.max_discovered_peers': MAX_PEERS,
+        'aggregation.max_discovered_peer_slots': MAX_SLOTS + 1,
+    })
     return (
         LaunchDescription([
             SetEnvironmentVariable('ROS_DOMAIN_ID', str(get_test_domain_id(0))),
             slots_min,
             slots_below,
             slots_default,
+            slots_max,
+            slots_above,
             _declaring(EARLY, EARLY_PORT),
             _declaring(LATE, LATE_PORT),
             launch_testing.actions.ReadyToTest(),
         ]),
-        {'slots_min': slots_min, 'slots_below': slots_below, 'slots_default': slots_default},
+        {'slots_min': slots_min, 'slots_below': slots_below, 'slots_default': slots_default,
+         'slots_max': slots_max, 'slots_above': slots_above},
     )
 
 
@@ -304,7 +321,7 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
             cls.batches += 1
 
     def test_1_each_gateway_reports_its_slot_limit(
-            self, proc_output, slots_min, slots_below, slots_default):
+            self, proc_output, slots_min, slots_below, slots_default, slots_max, slots_above):
         limit_3 = f'max_discovered_peers={MAX_PEERS}, max_discovered_peer_slots={MAX_PEERS},'
         proc_output.assertWaitFor(limit_3, process=slots_min, timeout=60)
         clamped = f'aggregation.max_discovered_peer_slots 1 clamped to {MAX_PEERS}'
@@ -314,7 +331,12 @@ class TestDiscoveredPeerSlots(unittest.TestCase):
             f'max_discovered_peers={DEFAULT_MAX_PEERS}, '
             f'max_discovered_peer_slots={DEFAULT_SLOTS},',
             process=slots_default, timeout=60)
-        for process in (slots_min, slots_default):
+        limit_max = f'max_discovered_peers={MAX_PEERS}, max_discovered_peer_slots={MAX_SLOTS},'
+        proc_output.assertWaitFor(limit_max, process=slots_max, timeout=60)
+        above = f'aggregation.max_discovered_peer_slots {MAX_SLOTS + 1} clamped to {MAX_SLOTS}'
+        proc_output.assertWaitFor(above, process=slots_above, timeout=60)
+        proc_output.assertWaitFor(limit_max, process=slots_above, timeout=60)
+        for process in (slots_min, slots_default, slots_max):
             text = ''.join(chunk.text.decode(errors='replace') for chunk in proc_output[process])
             self.assertNotIn('aggregation.max_discovered_peer_slots ', text)
 

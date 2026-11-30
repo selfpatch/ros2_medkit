@@ -1910,8 +1910,8 @@ peer order decides which peer keeps a colliding bare ID, so a peer that comes
 back gets its bare IDs back rather than finding them with a peer discovered
 after it. A new name takes its place from ``next_discovered_place_``, which only
 grows, so it is placed after every listed peer. The map holds at most
-``max_discovered_peer_slots`` names (default: 1000, at least
-``max_discovered_peers``). With every slot taken, ``forget_newest_unlisted_place``
+``max_discovered_peer_slots`` names (default: 1000, clamped by the gateway node
+to ``max_discovered_peers``-100000). With every slot taken, ``forget_newest_unlisted_place``
 frees the newest slot no listed peer holds before a new name is added; it walks
 ``discovered_place_order_`` (the slots by place) from the newest, so it passes
 over at most the listed discovered peers. The names seen first, such as the

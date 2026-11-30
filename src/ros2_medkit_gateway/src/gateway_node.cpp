@@ -1353,10 +1353,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                   max_peers_used);
     }
     agg_config.max_discovered_peers = static_cast<size_t>(max_peers_used);
-    // At least max_discovered_peers: every listed discovered peer holds a slot.
-    // Clamped on the int64, so a negative cannot wrap to a huge size_t.
+    // Documented range max_discovered_peers-100000: every listed discovered peer
+    // holds a slot. max_discovered_peers is at most 1000 here, so the range is
+    // never empty. Clamped on the int64, so a negative cannot wrap to a huge size_t.
+    constexpr int64_t kMaxDiscoveredPeerSlots = 100000;
     const int64_t slots_raw = get_parameter("aggregation.max_discovered_peer_slots").as_int();
-    const int64_t slots_used = std::max<int64_t>(slots_raw, max_peers_used);
+    const int64_t slots_used = std::clamp<int64_t>(slots_raw, max_peers_used, kMaxDiscoveredPeerSlots);
     if (slots_used != slots_raw) {
       RCLCPP_WARN(get_logger(), "aggregation.max_discovered_peer_slots %" PRId64 " clamped to %" PRId64, slots_raw,
                   slots_used);

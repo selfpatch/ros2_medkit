@@ -752,7 +752,7 @@ ros2_medkit_gateway:
       # that announces itself again gets its slot in the peer order back, and
       # with it the IDs it held. With every slot taken, a new name takes the
       # newest slot no listed peer holds; the names seen first keep theirs.
-      # A value below max_discovered_peers is raised to it, with a warning.
+      # Valid range: max_discovered_peers to 100000, clamped with a warning
       # Default: 1000
       max_discovered_peer_slots: 1000
 
