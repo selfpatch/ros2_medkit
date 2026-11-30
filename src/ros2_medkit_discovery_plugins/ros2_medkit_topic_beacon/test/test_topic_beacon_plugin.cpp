@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include <rcl/time.h>
+
 #include <diagnostic_msgs/msg/key_value.hpp>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -28,6 +30,7 @@
 #include "ros2_medkit_topic_beacon/topic_beacon_plugin.hpp"
 
 using ros2_medkit_beacon::BeaconHint;
+using ros2_medkit_beacon::BeaconHintStore;
 using ros2_medkit_gateway::App;
 using ros2_medkit_gateway::GatewayPlugin;
 using ros2_medkit_gateway::IntrospectionInput;
@@ -229,6 +232,47 @@ TEST_F(TopicBeaconPluginTest, MessageCallbackUpdatesStore) {
   EXPECT_EQ(stored->hint.stable_id, "stable-engine_temp_sensor");
   EXPECT_EQ(stored->hint.transport_type, "nitros_zero_copy");
   EXPECT_EQ(stored->hint.process_id, 1234u);
+}
+
+TEST_F(TopicBeaconPluginTest, SimTimeStampIsAgedAgainstNodeClock) {
+  // What use_sim_time does to the node clock, without a /clock publisher
+  auto * clock = node_->get_clock()->get_clock_handle();
+  ASSERT_EQ(rcl_enable_ros_time_override(clock), RCL_RET_OK);
+  ASSERT_EQ(rcl_set_ros_time_override(clock, RCL_S_TO_NS(100)), RCL_RET_OK);
+
+  auto fresh = make_hint("sim_fresh");
+  fresh.stamp.sec = 100;
+  publisher_->publish(fresh);
+  auto old = make_hint("sim_old");
+  old.stamp.sec = 80;  // 20 s old: past the 10 s TTL, before the 300 s expiry
+  publisher_->publish(old);
+  spin_for(std::chrono::milliseconds(500));
+
+  auto stored_fresh = plugin_->store().get("sim_fresh");
+  ASSERT_TRUE(stored_fresh.has_value());
+  EXPECT_EQ(stored_fresh->status, BeaconHintStore::HintStatus::ACTIVE);
+  auto stored_old = plugin_->store().get("sim_old");
+  ASSERT_TRUE(stored_old.has_value());
+  EXPECT_EQ(stored_old->status, BeaconHintStore::HintStatus::STALE);
+}
+
+TEST_F(TopicBeaconPluginTest, SystemTimeStampIsAgedAgainstNodeClock) {
+  auto now = rclcpp::Clock(RCL_SYSTEM_TIME).now();
+
+  auto fresh = make_hint("system_fresh");
+  fresh.stamp = now;
+  publisher_->publish(fresh);
+  auto old = make_hint("system_old");
+  old.stamp = now - rclcpp::Duration::from_seconds(20.0);
+  publisher_->publish(old);
+  spin_for(std::chrono::milliseconds(500));
+
+  auto stored_fresh = plugin_->store().get("system_fresh");
+  ASSERT_TRUE(stored_fresh.has_value());
+  EXPECT_EQ(stored_fresh->status, BeaconHintStore::HintStatus::ACTIVE);
+  auto stored_old = plugin_->store().get("system_old");
+  ASSERT_TRUE(stored_old.has_value());
+  EXPECT_EQ(stored_old->status, BeaconHintStore::HintStatus::STALE);
 }
 
 TEST_F(TopicBeaconPluginTest, IntrospectReturnsCorrectResult) {

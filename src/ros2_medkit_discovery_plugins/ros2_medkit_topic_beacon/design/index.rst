@@ -58,10 +58,11 @@ Timestamp Back-Projection
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The topic beacon converts the message header stamp (if non-zero) to a
-``steady_clock`` time point by computing the message age relative to the current
-wall-clock time and subtracting from ``steady_clock::now()``. This maps ROS time
-into the monotonic domain used by the ``BeaconHintStore`` for TTL computation,
-avoiding clock-jump artifacts.
+``steady_clock`` time point by computing the message age relative to the gateway
+node's current time and subtracting from ``steady_clock::now()``. The node's time is
+simulation time when the gateway runs with ``use_sim_time``, and system time otherwise.
+This maps ROS time into the monotonic domain used by the ``BeaconHintStore`` for TTL
+computation, avoiding clock-jump artifacts.
 
 Integration with Gateway
 ~~~~~~~~~~~~~~~~~~~~~~~~
