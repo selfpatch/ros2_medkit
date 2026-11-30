@@ -162,10 +162,12 @@ suite checks three facts:
   checks of the sources (``PLATFORM_DRIVER_STATE_STALE``, ``BATTERY_STATE_STALE``,
   ``COMPUTER_STATUS_STALE``, ``FRONT_DRIVER_STATE_MISSING``, ``REAR_DRIVER_STATE_MISSING``).
 - Every code gets the same number of reporter calls, one per interval.
-- The reporter's local filter (default ``fault_reporter.local_filtering``: 3 reports in 10 s; ERROR
-  and CRITICAL FAILED bypass it) holds back exactly two calls of each code: the PASSED events, and
-  the WARN and INFO FAILED events, of the first two reports. The third and every later report
-  reach the service.
+- The reporter's local filter (``fault_reporter.local_filtering``, default threshold 3 reports in a
+  10 s window) holds back exactly two PASSED calls of each code: the first two reports. The third
+  and every later report reach the service. The suite checks PASSED only, because all flags are false.
+  The fault reporter documents the same rule for every report below ``bypass_severity`` (default 2:
+  "ERROR and CRITICAL bypass filtering", threshold "Reports needed before forwarding"), so WARN and
+  INFO FAILED events are held back alike; the suite does not check that.
 
 Every total below is arithmetic on these facts and the code count of the run, 59 codes (54 codes of
 the flag catalogue and the 5 of the source checks). The plugin makes 59 reporter calls per interval.
@@ -261,11 +263,17 @@ heals it. ``stale_timeout_ms`` has to be longer than the period of the slowest s
 While a source is stale, the plugin does not report the flags it cached from it: the
 stale fault is the one signal, and an acknowledged fault does not come back with
 the old state. The first message of a source that came back ends the suppression of its flags.
-That message does not send a flag whose state did not change. Every report tick ends the report
-interval of every flag, silenced or not, so the first report tick after that message sends a flag
-that is still true: at most ``report_interval_ms`` after the message. The flags of a driver that
-was missing follow once the stale check has seen the driver in the messages, so at most P (see above)
-plus ``report_interval_ms`` after its first message.
+That message does not send a flag whose state did not change. A flag is sent at most once per
+report interval, also through an outage: when its edge went out, the report tick that ends that
+interval does not send it again. Every report tick, silenced or not, ends the interval of every flag.
+So the first report tick after the message sends a flag that is still true, at most
+``report_interval_ms`` after the message, when a report tick ran while the source was stale or no edge
+of that flag went out in the interval in which the source came back. When the source came back before
+any report tick ran after the edge of the flag, that tick only ends the interval and the next tick
+sends the flag: within two ``report_interval_ms`` after the message. The same bounds hold for
+``<DRIVER>_DRIVER_STATE_MISSING``, which only a stale driver topic silences. The flags of a driver
+that was missing follow once the stale check has seen the driver in the messages, so these bounds
+count from at most P (see above) after its first message.
 
 A driver the model expects that is not in the driver state messages for
 ``stale_timeout_ms`` while messages arrive gets ``<DRIVER>_DRIVER_STATE_MISSING`` on its
