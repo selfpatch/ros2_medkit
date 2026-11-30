@@ -1,0 +1,653 @@
+#!/usr/bin/env bash
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# End-to-end test of the Gazebo example: Gazebo, Medkit with the Husarion plugin and the
+# selfpatch agent. Docker must be local: the test reads the gateway on 127.0.0.1. Linux only
+# (GNU date, bash 4, timeout). Needs curl and jq.
+#
+#   examples/husarion_ugv/run_e2e.sh
+#   ROBOT_MODEL_NAME=lynx examples/husarion_ugv/run_e2e.sh
+#   ROBOT_NAMESPACE= examples/husarion_ugv/run_e2e.sh       # topics without a namespace
+#
+# The example runs as its own compose project (husarion-sim-e2e, gateway on
+# 127.0.0.1:18080), so a running husarion-sim and its agent are not touched. KEEP=1 leaves
+# what the run started.
+# The fault manager records a bag per confirmed fault; the test shortens the window
+# (HUSARION_SIM_BAG_BEFORE, HUSARION_SIM_BAG_AFTER, HUSARION_SIM_BAG_COOLDOWN).
+# E2E_SKIP=main,extra leaves out the main stage and the recording settings stage; the
+# start and the agent stage always run.
+# The run ends with a line that says "0 failed".
+# The variables set for the checks are read inside eval strings.
+# shellcheck disable=SC2034
+set -eEuo pipefail
+
+SIM_DIR=$(cd "$(dirname "$0")" && pwd)
+MODEL=${ROBOT_MODEL_NAME:-panther}
+NS=${ROBOT_NAMESPACE-$MODEL}
+NS=${NS#/}
+NS=${NS%/}
+RID=${NS//\//_}
+RID=${RID:-$MODEL}
+export ROBOT_MODEL_NAME=$MODEL ROBOT_NAMESPACE=$NS
+export HUSARION_SIM_PORT=${HUSARION_SIM_PORT:-18080}
+export HUSARION_SIM_BAG_BEFORE=${HUSARION_SIM_BAG_BEFORE:-5}
+export HUSARION_SIM_BAG_AFTER=${HUSARION_SIM_BAG_AFTER:-8}
+export HUSARION_SIM_BAG_COOLDOWN=${HUSARION_SIM_BAG_COOLDOWN:-2}
+export HUSARION_SIM_BAG_MAX_PER_FAULT=${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}
+export HUSARION_SIM_SUBNET=${HUSARION_SIM_SUBNET:-172.16.233.0/24}
+PORT=$HUSARION_SIM_PORT
+PROJECT=husarion-sim-e2e
+TOPIC=${NS:+/$NS}
+case "$MODEL" in
+  panther) DRIVERS="front rear"; DRV=front ;;
+  lynx) DRIVERS=default; DRV=default ;;
+  *) echo "ROBOT_MODEL_NAME must be panther or lynx" >&2; exit 2 ;;
+esac
+DRV_CODE=${DRV^^}_DRIVER
+DRV_ID=${RID}_${DRV}_driver
+SIM=(docker compose -p "$PROJECT" -f "$SIM_DIR/compose.yaml")
+PASSED=0
+
+log() { echo "[e2e] $*"; }
+skipped() { case ",${E2E_SKIP:-}," in *",$1,"*) return 0 ;; esac; return 1; }
+ok() { PASSED=$((PASSED + 1)); echo "  ok: $*"; }
+die() {
+  trap - ERR
+  echo "  FAILED: $*" >&2
+  echo "--- medkit log" >&2
+  "${SIM[@]}" logs --tail 60 medkit >&2 || true
+  echo "--- gazebo log" >&2
+  "${SIM[@]}" logs --tail 30 gazebo >&2 || true
+  echo "[e2e] $PASSED passed, 1 failed"
+  exit 1
+}
+trap 'die "a command failed at line $LINENO"' ERR
+# wait_for <description> <timeout s> <command>: polls the command until it succeeds.
+wait_for() {
+  local deadline=$((SECONDS + $2))
+  until eval "$3" >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || die "$1 (timed out after $2 s)"
+    sleep 0.5
+  done
+  ok "$1"
+}
+check() {
+  if eval "$2" >/dev/null 2>&1; then ok "$1"; else die "$1"; fi
+}
+
+cleanup() {
+  [ "${KEEP:-0}" = 1 ] && return
+  "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+    "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# --- Medkit helpers --------------------------------------------------------
+gw() { curl -fsS "http://127.0.0.1:$PORT/api/v1/$1"; }
+code_of() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/v1/$1"; }
+data_value() { gw "components/$1/data/$2" | jq -c '.data'; }
+fault_item() { gw "components/$1/faults?status=all" | jq -c --arg c "$2" '[.items[] | select(.fault_code == $c)][0] // empty'; }
+fault_status() { fault_item "$1" "$2" | jq -r '.status // "absent"'; }
+passed_count() { data_value "$RID" fault_report_counts | jq -r --arg c "$1" '.[$c].passed // 0'; }
+# The path of the operation of a node whose name ends with $1, found over all apps.
+op_path() {
+  local app op
+  for app in $(gw apps | jq -r '.items[].id'); do
+    op=$(gw "apps/$app/operations" | jq -r --arg s "$1" '[.items[] | select(.name | endswith($s)) | .id][0] // empty') || op=""
+    if [ -n "$op" ]; then echo "apps/$app/operations/$op"; return 0; fi
+  done
+  return 1
+}
+run_op() { curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/v1/$1/executions"; }
+# Recordings of the faulting component, and the contents of one bag read in the Medkit container.
+bag_ids() { gw "components/$1/bulk-data/rosbags" | jq -r '.items[].id'; }
+bag_info() { "${SIM[@]}" exec -T medkit bash -c "source /opt/ros/jazzy/setup.bash && ros2 bag info /var/lib/husarion-sim/bags/$1"; }
+bag_count() { bag_info "$1" | sed -n "s#.*Topic: $2 | .*Count: \([0-9]*\) |.*#\1#p" | head -1; }
+bag_epoch() { bag_info "$1" | sed -n "s/^$2: .*(\([0-9.]*\))\$/\1/p"; }
+# Epoch seconds of the last message of a topic in a bag.
+bag_last_epoch() { # <bag> <topic>
+  "${SIM[@]}" exec -T medkit bash -c "source /opt/ros/jazzy/setup.bash && python3 - /var/lib/husarion-sim/bags/$1 $2" <<'PY'
+import sys
+import rosbag2_py
+
+reader = rosbag2_py.SequentialReader()
+reader.open(rosbag2_py.StorageOptions(uri=sys.argv[1]), rosbag2_py.ConverterOptions("", ""))
+last = 0
+while reader.has_next():
+    topic, _, stamp = reader.read_next()
+    if topic == sys.argv[2]:
+        last = stamp
+print(last / 1e9)
+PY
+}
+# The first bytes of a download are the MCAP magic.
+is_mcap() { [ "$(curl -s "http://127.0.0.1:$PORT/api/v1/components/$1/bulk-data/rosbags/$2" | head -c 5 | tail -c 4)" = MCAP ]; }
+bag_served() { # <component> <bag id>: listed, downloads with 200, and is MCAP
+  bag_ids "$1" | grep -qx "$2" \
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/v1/components/$1/bulk-data/rosbags/$2")" = 200 ] \
+    && is_mcap "$1" "$2"
+}
+medkit_back() { # the gateway answers again and the plugin's components are there
+  wait_for "the gateway answers again" 120 "gw health"
+  wait_for "the platform component $RID exists again" 60 "[ \"\$(code_of components/$RID)\" = 200 ]"
+  wait_for "the driver component $DRV_ID exists again" 60 "[ \"\$(code_of components/$DRV_ID)\" = 200 ]"
+  wait_for "the plugin receives driver states again" 60 "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
+}
+# Seconds to wait for the recording of the current post-fault window: the window and a margin.
+bag_wait() { awk -v a="$HUSARION_SIM_BAG_AFTER" 'BEGIN { printf "%d", a + 60 }'; }
+KNOWN=""
+new_bag() { bag_ids "$DRV_ID" | grep -vxF "$KNOWN" | head -1; }
+# Seconds since the medkit container started.
+medkit_uptime() {
+  local started
+  started=$(docker inspect -f '{{.State.StartedAt}}' "$("${SIM[@]}" ps -q medkit)")
+  echo $(($(date +%s) - $(date -d "$started" +%s)))
+}
+# Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
+# Sets FAKE_RC and FAKE_LOG.
+fake_stop() { # <never|complete|die|discard> [seconds after which the stand-in gateway exits] [its exit status, default 5]
+  local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+    -e HUSARION_SIM_BAG_AFTER=1 -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
+    ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
+  docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
+  docker start "$name" >/dev/null
+  wait_for "the stand-in fault manager is recording ($1)" 60 "docker logs $name 2>&1 | grep -q 'flushing buffer'"
+  if [ -n "${2:-}" ]; then
+    wait_for "the container ends by itself after the stand-in gateway exited" 60 "[ \"\$(docker inspect -f '{{.State.Status}}' $name)\" = exited ]"
+  else
+    docker stop -t 60 "$name" >/dev/null
+  fi
+  FAKE_RC=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+  FAKE_LOG=$(docker logs "$name" 2>&1)
+  docker rm -f "$name" >/dev/null
+}
+inject() { COMPOSE_PROJECT_NAME=$PROJECT "$SIM_DIR/inject.sh" "$1"; }
+# holds <description> <driver states> <command>: the command is true at every poll until
+# the plugin received that many more driver states (20 Hz from the virtual UGV).
+holds() {
+  local target deadline
+  target=$(($(data_value "$RID" driver_state_messages) + $2))
+  deadline=$((SECONDS + 60))
+  while [ "$(data_value "$RID" driver_state_messages)" -lt "$target" ]; do
+    eval "$3" >/dev/null 2>&1 || die "$1"
+    [ "$SECONDS" -lt "$deadline" ] || die "$1 (the driver states stopped)"
+    sleep 0.25
+  done
+  ok "$1"
+}
+# ros2 in the Gazebo container: prints the first value of one field of a topic.
+echo_field() { # <topic> <field>
+  "${SIM[@]}" exec -T gazebo bash -c \
+    "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash && \
+     timeout 20 ros2 topic echo --once --field $2 $1" | head -1
+}
+sim_sec() { echo_field /clock clock.sec; }
+# Ground-truth position in the plane as [x, y].
+ground_xy() {
+  "${SIM[@]}" exec -T gazebo bash -c \
+    "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash && \
+     timeout 20 ros2 topic echo --once --field pose.pose.position $TOPIC/odometry/ground_truth" \
+    | sed -n 's/^\([xy]\): *//p' | head -2 | jq -sc '.'
+}
+moved() { jq -ne --argjson a "$1" --argjson b "$2" '(($b[0] - $a[0]) * ($b[0] - $a[0]) + ($b[1] - $a[1]) * ($b[1] - $a[1])) | sqrt'; }
+less_than() { jq -ne --argjson v "$1" --argjson l "$2" '$v < $l'; }
+drive() { # a drive command at 0.5 m/s until stop_drive; returns once it is on the topic
+  "${SIM[@]}" exec -d -T gazebo bash -c \
+    "source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash && \
+     exec ros2 topic pub -r 10 $TOPIC/cmd_vel geometry_msgs/msg/TwistStamped '{twist: {linear: {x: 0.5}}}'"
+  wait_for "the drive command is on $TOPIC/cmd_vel" 60 "[ \"\$(echo_field $TOPIC/cmd_vel twist.linear.x)\" = 0.5 ]"
+}
+stop_drive() {
+  # The bracket keeps the pattern from matching this command's own line.
+  "${SIM[@]}" exec -T gazebo pkill -f '[t]opic pub -r 10' || true
+}
+# Waits until the simulation's clock advanced $1 seconds: the sim ran, whatever its real-time factor.
+wait_sim_seconds() {
+  local start target
+  start=$(sim_sec)
+  target=$((start + $1))
+  wait_for "the simulation ran $1 s of sim time" 120 "[ \"\$(sim_sec)\" -ge $target ]"
+}
+
+# --- recording settings: fractional and the longest window, the cooldown, the cap per fault.
+DEFAULT_AFTER=$HUSARION_SIM_BAG_AFTER
+DEFAULT_COOLDOWN=$HUSARION_SIM_BAG_COOLDOWN
+DEFAULT_MAX=$HUSARION_SIM_BAG_MAX_PER_FAULT
+settings_up() { # <post-fault window s> <cooldown s> [recordings kept per fault, default as the run's]
+  export HUSARION_SIM_BAG_AFTER=$1 HUSARION_SIM_BAG_COOLDOWN=$2 HUSARION_SIM_BAG_MAX_PER_FAULT=${3:-$DEFAULT_MAX}
+  "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with a window of $1 s and a cooldown of $2 s"
+  medkit_back
+}
+raise() { inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"; }
+heal() {
+  inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": false}}}}"
+  wait_for "${DRV_CODE}_OVERHEAT heals" 60 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
+}
+confirmed() { wait_for "${DRV_CODE}_OVERHEAT is confirmed${1:+ ($1)}" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"; }
+
+# ===========================================================================
+log "simulation: $MODEL, namespace '${NS}', robot id $RID, project $PROJECT"
+"${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+check "the gazebo service is pinned to linux/amd64 (its image has no other platform)" \
+  "\"\${SIM[@]}\" config | grep -q 'platform: linux/amd64'"
+"${SIM[@]}" build medkit >/dev/null 2>&1 || die "the Medkit image did not build"
+
+# A stop while a recording is open exits nonzero when the recording did not complete.
+fake_stop never
+check "a stop with a recording that never completes exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "and the log names the fault" "grep -q FAKE_FAULT <<<\"\$FAKE_LOG\""
+fake_stop die
+check "a stop with a fault manager that dies in a recording exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+fake_stop complete
+check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
+fake_stop discard
+check "a stop after a recording was discarded exits 0" "[ \"\$FAKE_RC\" = 0 ]"
+# A process that ends takes the container down with its own status; the open recording gets its window.
+fake_stop never 3
+check "the gateway ending in a recording that never completes exits with the gateway's status" "[ \"\$FAKE_RC\" = 5 ]"
+check "the log names the gateway" "grep -q 'the gateway exited with status 5' <<<\"\$FAKE_LOG\""
+check "and the recording that did not complete" "grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+fake_stop complete 3
+check "the gateway ending in a recording that completes exits with the gateway's status" "[ \"\$FAKE_RC\" = 5 ]"
+check "the stand-in fault manager got its stop and the recording was not cut" "! grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+fake_stop complete 3 0
+check "a gateway that ends with status 0 still takes the container down with status 1" "[ \"\$FAKE_RC\" = 1 ]"
+
+# Gazebo's clock arrives late: Medkit is up first. The plugin's stale check (2 s timeout and
+# 5 s start grace) must not fire while the robot's topics wait for /clock.
+"${SIM[@]}" up -d --build medkit >/dev/null 2>&1 || die "the Medkit container did not start"
+wait_for "Medkit ran 12 s without Gazebo's clock" 60 "[ \"\$(medkit_uptime)\" -ge 12 ]"
+"${SIM[@]}" up -d gazebo >/dev/null 2>&1 || die "the Gazebo container did not start"
+ok "the simulation started"
+
+wait_for "the gateway answers" 120 "gw health"
+wait_for "the platform component $RID exists" 60 "[ \"\$(code_of components/$RID)\" = 200 ]"
+for d in $DRIVERS; do
+  check "the driver component ${RID}_${d}_driver exists" "[ \"\$(code_of components/${RID}_${d}_driver)\" = 200 ]"
+done
+check "the battery component exists" "[ \"\$(code_of components/${RID}_battery)\" = 200 ]"
+check "the computer component exists" "[ \"\$(code_of components/${RID}_computer)\" = 200 ]"
+wait_for "the plugin receives driver states" 60 "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
+check "no stale driver state fault after a late Gazebo start" "[ -z \"\$(fault_item $RID PLATFORM_DRIVER_STATE_STALE)\" ]"
+
+if ! skipped main; then
+# Battery: Gazebo's battery plugin, initial charge 0.7 and no discharge
+# (husarion_ugv_gazebo/config/battery_plugin.yaml). The virtual UGV would send 0.75 and GOOD.
+wait_for "the battery percentage reads" 180 "data_value ${RID}_battery percentage | jq -e 'type == \"number\"'"
+holds "the battery stays at Gazebo's 0.7 with unknown health" 40 \
+  "less_than \$(jq -n --argjson p \$(data_value ${RID}_battery percentage) '(\$p - 0.7) | fabs') 0.001 && [ \"\$(data_value ${RID}_battery power_supply_health)\" = 0 ]"
+
+# Computer: the real system monitor reports one entry per CPU; the virtual UGV sends [10, 20, 30, 40].
+NPROC=$("${SIM[@]}" exec -T medkit nproc)
+wait_for "the computer reports CPU usage" 60 "data_value ${RID}_computer cpu_percent | jq -e 'type == \"array\"'"
+holds "the CPU list has one entry per CPU ($NPROC) and is not the virtual UGV's" 40 \
+  "data_value ${RID}_computer cpu_percent | jq -e --argjson n $NPROC 'length == \$n and . != [10, 20, 30, 40]'"
+
+# E-stop: Gazebo's EStopSystem starts with the e-stop on. The virtual UGV sends its latched
+# topics with every patch, so a patch must leave the e-stop as Gazebo set it.
+wait_for "the e-stop reads" 120 "data_value $RID e_stop | jq -e 'type == \"boolean\"'"
+check "the e-stop is on at start, as Gazebo starts it" "[ \"\$(data_value $RID e_stop)\" = true ]"
+inject '{"io": {"fan": true}}'
+wait_for "a patch of the virtual UGV arrived (fan on)" 30 "[ \"\$(data_value $RID fan)\" = true ]"
+check "after the patch the e-stop is still Gazebo's (on)" "[ \"\$(data_value $RID e_stop)\" = true ]"
+
+# The e-stop holds the robot: a drive command moves nothing while sim time passes.
+wait_for "the ground truth pose reads" 120 "ground_xy | jq -e 'length == 2'"
+P0=$(ground_xy)
+drive
+wait_sim_seconds 3
+P1=$(ground_xy)
+check "with the e-stop on the robot did not move ($P0 -> $P1)" "less_than \$(moved '$P0' '$P1') 0.05"
+stop_drive
+
+# Reset through Medkit: the operation of the Gazebo control node, found by name.
+RESET=$(op_path e_stop_reset) || RESET=""
+check "an e_stop_reset operation is listed ($RESET)" "[ -n \"$RESET\" ]"
+check "the e-stop reset executes" "run_op $RESET"
+wait_for "the e-stop reads off after the reset" 30 "[ \"\$(data_value $RID e_stop)\" = false ]"
+P0=$(ground_xy)
+drive
+wait_for "with the e-stop off the robot drives" 120 "less_than 0.3 \$(moved '$P0' \"\$(ground_xy)\")"
+stop_drive
+
+# No stale fault: the plugin's stale check runs (its PASSED reports grow) and stays passed.
+STALE_BASE=$(passed_count PLATFORM_DRIVER_STATE_STALE)
+wait_for "the stale check reported passed twice more" 30 "[ \"\$(passed_count PLATFORM_DRIVER_STATE_STALE)\" -ge $((STALE_BASE + 2)) ]"
+check "no stale driver state fault" "[ -z \"\$(fault_item $RID PLATFORM_DRIVER_STATE_STALE)\" ]"
+check "no battery fault from Gazebo's battery" "[ \"\$(gw 'components/${RID}_battery/faults?status=all' | jq '.items | length')\" = 0 ]"
+
+# Every topic the simulation publishes reads through Medkit as a decoded message, and the
+# fault manager can subscribe to all of them.
+# Prints "<http code> <app> <topic>" for each topic that does not read as {data}. Fails when a
+# list cannot be read or the simulation has no topic at all. A topic request that fails is
+# reported as code 000.
+unreadable_topics() {
+  local app t enc apps topics total=0
+  apps=$(gw apps | jq -r '.items[].id') || return 1
+  for app in $apps; do
+    topics=$(gw "apps/$app/data" | jq -r '.items[].id') || return 1
+    for t in $topics; do
+      total=$((total + 1))
+      enc=$(printf %s "$t" | jq -sRr @uri)
+      { curl -s --max-time 15 -w '\n%{http_code}' "http://127.0.0.1:$PORT/api/v1/apps/$app/data/$enc" || true; } \
+        | jq -Rsr --arg a "$app" --arg t "$t" 'split("\n") | (.[-1]) as $c | (.[:-1] | join("\n")) as $b
+          | select($c != "200" or (($b | fromjson? // {}) | has("data") | not)) | "\($c) \($a) \($t)"'
+    done
+  done
+  [ "$total" -gt 0 ]
+}
+missing_packages() { "${SIM[@]}" logs --since 30s medkit 2>&1 | grep -c "package '.*' not found" || true; }
+# Every stamped topic of the robot carries Gazebo's clock. Sim time starts near 0 and the system
+# clock is at 1.7e9 s, so 10 s (sim time; covers the echo's own start-up) tells the two apart.
+STAMP_BOUND=10
+stamp_skew() { # prints "<topic> <stamp s> <clock s>" for every topic with a header
+  # shellcheck disable=SC2016
+  "${SIM[@]}" exec -T gazebo bash -c '
+    source /opt/ros/jazzy/setup.bash && source /ros2_ws/install/setup.bash
+    ros2 topic list -t | while read -r topic type; do
+      # The lights frames come from the lights_manager of the Gazebo image, on the system clock.
+      case "$topic" in /clock|/parameter_events|/rosout|*/lights/*) continue ;; esac
+      type=${type#[}
+      type=${type%]}
+      ros2 interface show "$type" 2>/dev/null | grep -q "^std_msgs/Header header" || continue
+      stamp=$(timeout 8 ros2 topic echo --once --field header.stamp.sec "$topic" 2>/dev/null | head -1)
+      # A stamp of 0 is a message the publisher does not stamp.
+      [ -n "$stamp" ] && [ "$stamp" != 0 ] || continue
+      clock=$(timeout 8 ros2 topic echo --once --field clock.sec /clock 2>/dev/null | head -1)
+      echo "$topic $stamp $clock"
+    done'
+}
+STAMPS=$(stamp_skew)
+# shellcheck disable=SC2001
+echo "$STAMPS" | sed 's/^/  stamp: /' >&2
+check "at least 8 stamped topics were read ($(echo "$STAMPS" | wc -l))" "[ \"\$(echo \"\$STAMPS\" | wc -l)\" -ge 8 ]"
+check "the Husarion topics are among them" "echo \"\$STAMPS\" | grep -q 'hardware/robot_driver_state' && echo \"\$STAMPS\" | grep -q 'battery/charging_status' && echo \"\$STAMPS\" | grep -q 'system_status'"
+check "every stamped topic is within $STAMP_BOUND s of /clock" \
+  "echo \"\$STAMPS\" | jq -Rne --argjson b $STAMP_BOUND '[inputs | split(\" \") | ((.[1] | tonumber) - (.[2] | tonumber)) | fabs] | all(. <= \$b)'"
+
+UNREADABLE=$(unreadable_topics) || die "the topics of the simulation could not be listed, or there are none"
+[ -z "$UNREADABLE" ] || echo "$UNREADABLE" >&2
+check "every topic of the simulation reads through Medkit as a decoded message" "[ -z \"\$UNREADABLE\" ]"
+check "the fault manager finds the message package of every topic (30 s of its log)" "[ \"\$(missing_packages)\" = 0 ]"
+
+# Data items carry readable names; their ids are what the tests above address.
+check "the platform item e_stop is named E-stop" "[ \"\$(gw components/$RID/data | jq -r '[.items[] | select(.id == \"e_stop\")][0].name')\" = E-stop ]"
+check "the battery item charge is named Charge" "[ \"\$(gw components/${RID}_battery/data | jq -r '[.items[] | select(.id == \"charge\")][0].name')\" = Charge ]"
+check "the computer item cpu_percent is named CPU usage per core" \
+  "[ \"\$(gw components/${RID}_computer/data | jq -r '[.items[] | select(.id == \"cpu_percent\")][0].name')\" = 'CPU usage per core' ]"
+check "no item of the driver is named like its id" "gw components/$DRV_ID/data | jq -e '[.items[] | select(.name == .id)] | length == 0'"
+
+# An injected driver fault confirms under its driver and heals when the flag falls. The robot
+# drives while it is recorded, and the e-stop changes inside the window, so the bag holds
+# the commands and the on-change e-stop topic as well as the streams.
+TRIGGER=$(op_path e_stop_trigger) || TRIGGER=""
+check "an e_stop_trigger operation is listed ($TRIGGER)" "[ -n \"$TRIGGER\" ]"
+check "no recording exists before the first fault" "[ -z \"\$(bag_ids $DRV_ID)\" ]"
+drive
+inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
+wait_for "${DRV_CODE}_OVERHEAT is confirmed under $DRV_ID" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
+# The fault manager writes its buffer first and records live after that; the e-stop changes
+# go in once the plugin has received 2 s of driver states since the confirmation.
+E_BASE=$(data_value "$RID" driver_state_messages)
+wait_for "the recording is past its buffer dump (40 driver states)" 30 "[ \"\$(data_value $RID driver_state_messages)\" -ge $((E_BASE + 40)) ]"
+check "the e-stop is reset inside the recording window" "run_op $RESET"
+wait_for "the e-stop reads off before it is triggered" 10 "[ \"\$(data_value $RID e_stop)\" = false ]"
+check "the e-stop is triggered inside the recording window" "run_op $TRIGGER"
+wait_for "the e-stop reads on after the trigger" 10 "[ \"\$(data_value $RID e_stop)\" = true ]"
+FIRST_AT=$(fault_item "$DRV_ID" "${DRV_CODE}_OVERHEAT" | jq -r '.first_occurred')
+wait_for "the fault has a recording under $DRV_ID" "$(bag_wait)" "[ -n \"\$(bag_ids $DRV_ID)\" ]"
+BAG1=$(bag_ids "$DRV_ID" | head -1)
+check "the recording is MCAP" "gw components/$DRV_ID/bulk-data/rosbags | jq -e --arg b $BAG1 '.items[] | select(.id == \$b) | .mimetype == \"application/x-mcap\" and .\"x-medkit\".format == \"mcap\" and (.\"x-medkit\".fault_codes | index(\"${DRV_CODE}_OVERHEAT\"))'"
+check "the recording downloads" "[ \"\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/api/v1/components/$DRV_ID/bulk-data/rosbags/$BAG1)\" = 200 ]"
+check_bag() { # <bag id>: the Husarion topics and the robot's motion, each with messages
+  local t n
+  for t in hardware/robot_driver_state hardware/io_state hardware/e_stop battery/battery_status battery/charging_status \
+    system_status odometry/wheels odometry/filtered cmd_vel joint_states imu/data; do
+    n=$(bag_count "$1" "$TOPIC/$t")
+    check "the bag holds $TOPIC/$t with messages (${n:-0})" "[ \"${n:-0}\" -gt 0 ]"
+  done
+}
+check_bag "$BAG1"
+check "the fault occurred inside the bag's time span" \
+  "jq -ne --argjson f $FIRST_AT --argjson s \"\$(bag_epoch $BAG1 Start)\" --argjson e \"\$(bag_epoch $BAG1 End)\" '\$s <= \$f and \$f <= \$e'"
+stop_drive
+inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": false}}}}"
+wait_for "${DRV_CODE}_OVERHEAT heals after the flag falls" 60 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
+
+# A second occurrence of the same fault, after the first recording closed, gets a bag of its own.
+inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
+wait_for "${DRV_CODE}_OVERHEAT is confirmed again" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
+wait_for "the second occurrence has its own recording" 60 "[ \"\$(bag_ids $DRV_ID | wc -l)\" = 2 ]"
+check "the first recording is still listed" "bag_ids $DRV_ID | grep -qx $BAG1"
+BAG2=$(bag_ids "$DRV_ID" | grep -vx "$BAG1" | head -1)
+check "the second recording is another bag ($BAG2)" "[ -n \"$BAG2\" ]"
+check "the second bag holds the driver state" "[ \"\$(bag_count $BAG2 $TOPIC/hardware/robot_driver_state)\" -gt 0 ]"
+inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": false}}}}"
+wait_for "${DRV_CODE}_OVERHEAT heals again" 60 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
+
+# The recordings and the fault history persist like a robot's: they survive a restart of Medkit.
+check "before the restart the first bag is served" "bag_served $DRV_ID $BAG1"
+check "before the restart the fault is in the history" "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
+"${SIM[@]}" restart medkit >/dev/null 2>&1 || die "medkit did not restart"
+medkit_back
+check "after a restart the first bag is still served as MCAP" "bag_served $DRV_ID $BAG1"
+check "after a restart the second bag is still served as MCAP" "bag_served $DRV_ID $BAG2"
+check "after a restart the healed fault is still in the history" "[ -n \"\$(fault_item $DRV_ID ${DRV_CODE}_OVERHEAT)\" ]"
+"${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+"${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+medkit_back
+check "after stop and up the first bag is still served as MCAP" "bag_served $DRV_ID $BAG1"
+check "after stop and up the second bag is still served as MCAP" "bag_served $DRV_ID $BAG2"
+
+# A stop inside the post-fault window lets the recording finish, for a whole, a fractional and a long window.
+stop_in_window() { # <post-fault window in seconds>
+  local after=$1 bag
+  export HUSARION_SIM_BAG_AFTER=$after
+  "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with a window of $after s"
+  medkit_back
+  KNOWN=$(bag_ids "$DRV_ID")
+  T0=$(date +%s)
+  inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
+  wait_for "${DRV_CODE}_OVERHEAT is confirmed (window $after s)" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
+  "${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+  "${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+  medkit_back
+  wait_for "a new recording is listed (window $after s)" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+  bag=$(new_bag)
+  check "the recording cut by the stop is served as MCAP ($bag)" "bag_served $DRV_ID $bag"
+  check "it has its manifest" "gw components/$DRV_ID/bulk-data/rosbags | jq -e --arg b $bag '.items[] | select(.id == \$b) | .\"x-medkit\".manifest == true'"
+  check "it holds the driver state" "[ \"\$(bag_count $bag $TOPIC/hardware/robot_driver_state)\" -gt 0 ]"
+  check "it spans the whole $after s window" \
+    "jq -ne --argjson s \"\$(bag_epoch $bag Start)\" --argjson e \"\$(bag_epoch $bag End)\" --argjson a \"\$(printf '%.1f' $after)\" '(\$e - \$s) >= \$a'"
+  # The publishers of Medkit's container run until the recording is done.
+  for t in hardware/robot_driver_state battery/charging_status; do
+    check "$t has messages to the end of the $after s window" \
+      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/$t)\" --argjson t0 $T0 --argjson a \"\$(printf '%.1f' $after)\" '\$l >= \$t0 + \$a - 1'"
+  done
+  inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": false}}}}"
+  wait_for "${DRV_CODE}_OVERHEAT heals (window $after s)" 60 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
+}
+stop_in_window "$DEFAULT_AFTER"
+stop_in_window 8.5
+stop_in_window 40
+
+# A process of the container that ends takes the container down the way a stop does: an open
+# recording finishes, the container exits nonzero and its log names the process.
+medkit_cid() { "${SIM[@]}" ps -aq medkit; }
+kill_in_window() { # <pattern> <name> <publishers keep running: yes|no>
+  local bag cid
+  settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+  KNOWN=$(bag_ids "$DRV_ID")
+  T0=$(date +%s)
+  raise
+  confirmed "$2 killed inside the window"
+  cid=$(medkit_cid)
+  "${SIM[@]}" exec -T medkit pkill -f "$1" || true
+  wait_for "the container exits after the $2 was killed" 90 "[ \"\$(docker inspect -f '{{.State.Status}}' $cid)\" = exited ]"
+  check "it exits nonzero" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $cid)\" != 0 ]"
+  check "its log names the $2" "docker logs $cid 2>&1 | grep 'the $2 exited with status' >/dev/null"
+  "${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+  medkit_back
+  wait_for "the recording cut by the $2's end is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+  bag=$(new_bag)
+  check "it is served as MCAP ($bag)" "bag_served $DRV_ID $bag"
+  if [ "$3" = yes ]; then
+    check "it holds driver states to the end of the window" \
+      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/hardware/robot_driver_state)\" --argjson t0 $T0 --argjson a \"\$(printf '%.1f' $DEFAULT_AFTER)\" '\$l >= \$t0 + \$a - 1'"
+  else
+    check "it holds driver states" "[ \"\$(bag_count $bag $TOPIC/hardware/robot_driver_state)\" -gt 0 ]"
+  fi
+  heal
+}
+kill_in_window '[g]ateway_node' gateway yes
+kill_in_window '[v]irtual_ugv.py' 'virtual UGV' no
+
+# The nodes are direct children of PID 1, so a stop reaches them.
+check "the fault manager is a direct child of PID 1" \
+  "[ \"\$(\"\${SIM[@]}\" exec -T medkit bash -c 'ps -o ppid= -p \$(pgrep -f \"[l]ib/ros2_medkit_fault_manager/fault_manager_node\" | head -1)' | tr -d ' ')\" = 1 ]"
+check "the gateway is a direct child of PID 1" \
+  "[ \"\$(\"\${SIM[@]}\" exec -T medkit bash -c 'ps -o ppid= -p \$(pgrep -f \"[l]ib/ros2_medkit_gateway/gateway_node\" | head -1)' | tr -d ' ')\" = 1 ]"
+
+# A recording that cannot be written ends without a completion line; a stop after that does not
+# wait for one.
+write_error_then_stop() {
+  local t cid
+  settings_up 6 "$DEFAULT_COOLDOWN"
+  "${SIM[@]}" exec -T -u root medkit chmod a-w /var/lib/husarion-sim/bags
+  raise
+  confirmed "write error"
+  wait_for "the fault manager logs that the bag could not be created" 60 \
+    "\"\${SIM[@]}\" logs medkit 2>&1 | grep 'Failed to create bag file' >/dev/null"
+  cid=$(medkit_cid)
+  t=$SECONDS
+  "${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+  check "the topic check fails while Medkit is down" "! unreadable_topics"
+  check "the stop took less than 8 s" "[ $((SECONDS - t)) -lt 8 ]"
+  check "it exited 0" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $cid)\" = 0 ]"
+  "${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+  medkit_back
+  "${SIM[@]}" exec -T -u root medkit chmod 755 /var/lib/husarion-sim/bags
+  heal
+}
+write_error_then_stop
+settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+
+# A patch the publisher cannot use is refused: inject.sh exits nonzero and the publisher keeps publishing.
+check "a patch with a number in place of a driver is refused" "! inject '{\"drivers\": {\"$DRV\": 5}}'"
+check "a patch with a misspelt field is refused" "! inject '{\"drivers\": {\"$DRV\": {\"fault_flagg\": {\"overheat\": true}}}}'"
+holds "the plugin keeps receiving driver states after the refused patches" 40 "true"
+check "a valid patch is still accepted" "inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
+
+# A window the sim cannot honour is refused at start.
+refused() { # <window>: the container exits 2 and names the setting
+  local out rc=0
+  out=$(timeout 60 "${SIM[@]}" run --rm -T --name "$PROJECT-refuse" -e HUSARION_SIM_BAG_AFTER="$1" medkit 2>&1) || rc=$?
+  docker rm -f "$PROJECT-refuse" >/dev/null 2>&1 || true
+  [ "$rc" = 2 ] && grep -q HUSARION_SIM_BAG_AFTER <<<"$out"
+}
+check "a window past the upper bound is refused at start" "refused 61"
+check "a window that is not a number is refused at start" "refused abc"
+export HUSARION_SIM_BAG_AFTER=$DEFAULT_AFTER
+"${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with the default test window"
+medkit_back
+fi
+
+if ! skipped extra; then
+for w in .5 60; do
+  settings_up "$w" "$DEFAULT_COOLDOWN"
+  KNOWN=$(bag_ids "$DRV_ID")
+  raise
+  confirmed "window $w s"
+  wait_for "the recording of a $w s window is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+  check "the recording of a $w s window is served as MCAP" "bag_served $DRV_ID $(new_bag)"
+  heal
+done
+
+# A re-raise inside the cooldown gets no new recording; one after it does.
+settings_up 2 20 0
+KNOWN=$(bag_ids "$DRV_ID")
+raise
+confirmed "cooldown case, first"
+wait_for "the first recording of the cooldown case is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+SEEN=$(bag_ids "$DRV_ID" | sort)
+FIRST_BAG_AT=$(date +%s)
+bags_after_seen() { bag_ids "$DRV_ID" | sort | comm -13 <(printf '%s\n' "$SEEN") -; }
+heal
+raise
+confirmed "cooldown case, second, inside the cooldown"
+heal
+wait_for "the cooldown of 20 s is over" 60 "[ \$((\$(date +%s) - $FIRST_BAG_AT)) -ge 25 ]"
+KNOWN=$(bag_ids "$DRV_ID")
+raise
+confirmed "cooldown case, third, after the cooldown"
+wait_for "the re-raise after the cooldown has a recording" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+check "the re-raise inside the cooldown has no recording: one recording came after the first" "[ \"\$(bags_after_seen | wc -l)\" = 1 ]"
+heal
+
+# Four occurrences with a cap of 3: three recordings stay, the oldest is gone.
+settings_up 1 1 3
+for n in 1 2 3 4; do
+  KNOWN=$(bag_ids "$DRV_ID")
+  raise
+  confirmed "occurrence $n"
+  wait_for "occurrence $n has a recording" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+  [ "$n" != 1 ] || FIRST_OF_FOUR=$(new_bag)
+  heal
+done
+check "exactly 3 recordings are kept after the fourth occurrence" "[ \"\$(bag_ids $DRV_ID | wc -l)\" = 3 ]"
+check "the first of the four recordings no longer downloads" \
+  "[ \"\$(code_of components/$DRV_ID/bulk-data/rosbags/\$FIRST_OF_FOUR)\" = 404 ]"
+settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+fi
+
+# ===========================================================================
+# The agent starts with a plain up, opens no connection until it is paired, and one setting
+# turns it off. Pairing and the connection to a platform are not run here: they need an
+# account.
+log "agent: on by default, idle until paired, off with HUSARION_SIM_AGENT=0"
+agent_cid() { "${SIM[@]}" ps -q agent; }
+agent_cid_all() { "${SIM[@]}" ps -aq agent; }
+# Established TCP sockets (state 01) in the agent container's network namespace.
+agent_connections() { "${SIM[@]}" exec -T agent bash -c 'cat /proc/net/tcp /proc/net/tcp6' | awk '$4 == "01"' | wc -l; }
+# Processes of the agent binary; the bracket keeps the pattern from matching this command's own line.
+agent_processes() { "${SIM[@]}" exec -T agent bash -c "grep -l '[s]elfpatch-agent' /proc/[0-9]*/cmdline 2>/dev/null | wc -l"; }
+agent_log() { "${SIM[@]}" logs --no-log-prefix agent 2>&1; }
+
+"${SIM[@]}" up -d >/dev/null 2>&1 || die "a plain up did not start the example"
+wait_for "a plain up started the agent" 120 "[ \"\$(docker inspect -f '{{.State.Status}}' \"\$(agent_cid)\")\" = running ]"
+wait_for "the agent log says how to pair" 30 "agent_log | grep -q 'agent pair --medkit-url http://medkit:8080'"
+check "the agent log says how to turn it off" "agent_log | grep -q 'HUSARION_SIM_AGENT=0 docker compose up -d'"
+check "the agent log is those two lines" "[ \"\$(agent_log | grep -c '^selfpatch agent:')\" = 2 ]"
+check "the unpaired agent has no established connection" "[ \"\$(agent_connections)\" = 0 ]"
+check "the unpaired agent runs no agent process" "[ \"\$(agent_processes)\" = 0 ]"
+rc=0
+out=$("${SIM[@]}" run --rm -T agent status 2>&1) || rc=$?
+check "the agent subcommands reach the agent: status of an unpaired device exits 3" "[ \"$rc\" = 3 ]"
+check "and says it is not paired" "grep -q 'not paired' <<<\"\$out\""
+check "the idle agent still has no connection and no agent process" \
+  "[ \"\$(agent_connections)\" = 0 ] && [ \"\$(agent_processes)\" = 0 ]"
+
+export HUSARION_SIM_AGENT=0
+"${SIM[@]}" up -d >/dev/null 2>&1 || die "up with HUSARION_SIM_AGENT=0 failed"
+check "with HUSARION_SIM_AGENT=0 the agent container is gone" "[ -z \"\$(agent_cid_all)\" ]"
+check "the example is still up without it" "gw health"
+"${SIM[@]}" up -d >/dev/null 2>&1 || die "the second up with HUSARION_SIM_AGENT=0 failed"
+check "a second up with HUSARION_SIM_AGENT=0 starts no agent" "[ -z \"\$(agent_cid_all)\" ]"
+unset HUSARION_SIM_AGENT
+
+log "$PASSED passed, 0 failed"

@@ -392,6 +392,10 @@ patch that would leave out a key the publisher needs (``e_stop``, or any of
 ``drivers``, ``platform``, ``battery``, ``charging``, ``system``, ``io``, ``publish`` as an object)
 is refused with an error in the log and changes nothing.
 
+The example ``examples/husarion_ugv/`` runs the virtual UGV next to Husarion's Gazebo
+simulation. It reads a Panther or a Lynx with this plugin and raises any fault of the catalogue
+with ``inject.sh``.
+
 Integration tests
 =================
 

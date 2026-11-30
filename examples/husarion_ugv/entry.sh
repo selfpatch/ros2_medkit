@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Medkit container of the Gazebo example. Starts the fault manager, the gateway with the
+# Husarion plugin, the virtual UGV for the topics Gazebo does not publish, and the Husarion
+# system monitor. When any of them exits, the others are stopped the way a stop does it and
+# the container exits with the status of the one that ended (1 when that was 0).
+#
+#   ROBOT_MODEL_NAME  panther (default) or lynx, as for the Gazebo container
+#   ROBOT_NAMESPACE   namespace of the robot's topics; empty means none
+#   HUSARION_SIM_USE_SIM_TIME      1 puts the virtual UGV and the system monitor on Gazebo's /clock
+#                                  (compose sets it); default 0, the system clock, for a container without Gazebo
+#   HUSARION_SIM_RECORD            1 (default) records an MCAP bag per confirmed fault, 0 turns it off
+#   HUSARION_SIM_BAG_BEFORE        seconds recorded before the fault, default 10
+#   HUSARION_SIM_BAG_AFTER         seconds recorded after the fault, 0 to 60, default 10
+#   HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
+#   HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
+#   HUSARION_SIM_BAG_DIR           where the bags are written, default /var/lib/husarion-sim/bags
+# shellcheck disable=SC1091
+set -e
+# The ROS setup scripts read unset variables, so -u comes after them.
+source /opt/ros/jazzy/setup.bash
+source /home/medkit/ws/install/setup.bash
+source /opt/husarion_ws/install/setup.bash
+set -u
+
+# A stop waits for an open recording, so the window is bounded: stop_grace_period in
+# compose.yaml must outlast it.
+BAG_AFTER="${HUSARION_SIM_BAG_AFTER:-10}"
+if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
+  if ! [[ $BAG_AFTER =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] || ! awk -v a="$BAG_AFTER" 'BEGIN { exit !(a <= 60) }'; then
+    echo "HUSARION_SIM_BAG_AFTER must be a number of seconds from 0 to 60, got '$BAG_AFTER'" >&2
+    exit 2
+  fi
+fi
+
+MODEL="${ROBOT_MODEL_NAME:-panther}"
+NS="${ROBOT_NAMESPACE-$MODEL}"
+NS="${NS#/}"
+NS="${NS%/}"
+# The robot id must be letters, digits and underscores.
+RID="${NS//\//_}"
+RID="${RID:-$MODEL}"
+
+# The gateway listens on every interface of this container and serves without authentication:
+# the selfpatch agent is another container and reaches it over the compose network. compose.yaml
+# publishes the port on the host's 127.0.0.1 only.
+cat > /tmp/gateway_params.yaml <<EOF
+ros2_medkit_gateway:
+  ros__parameters:
+    server:
+      host: "0.0.0.0"
+      port: 8080
+      allow_unauthenticated_remote: true
+    refresh_interval_ms: 2000
+    plugins: ["husarion"]
+    plugins.husarion.path: "/opt/husarion/libros2_medkit_husarion_ugv.so"
+    plugins.husarion.robot_id: "${RID}"
+    plugins.husarion.model: "${MODEL}"
+    plugins.husarion.namespace: "${NS}"
+EOF
+
+# Gazebo publishes e_stop and the battery state; the system monitor publishes
+# system_status. The virtual UGV publishes the rest and takes fault patches in
+# /tmp/ugv_ctl (inject.sh).
+VIRTUAL_STATE='{"publish": {"battery": false, "system": false, "e_stop": false}}'
+
+# On a stop, or when a process ends, PID 1 first stops the gateway, lets an open recording
+# finish (its post-fault window) while the publishers keep running, then stops the rest and the
+# fault manager and waits. The exit status is the one given, or 1 when a recording that was open
+# did not complete.
+FM_LOG=/tmp/fault_manager.log
+FM_PID=
+GW_PID=
+UGV_PID=
+MON_PID=
+# A recording ends with one of these lines: it completed, it was discarded (its faults cleared
+# before it was stored) or it could not be written.
+RECORDING_END='Bag file completed|Bag file discarded|Failed to (create|write|open) bag file|discarded the bag'
+recording_open() {
+  [ "$(grep -c 'flushing buffer' "$FM_LOG" 2>/dev/null)" -gt "$(grep -cE "$RECORDING_END" "$FM_LOG" 2>/dev/null)" ]
+}
+open_fault() {
+  grep -o "fault '[^']*' confirmed, flushing buffer" "$FM_LOG" | tail -n 1 | sed "s/fault '\(.*\)' confirmed.*/\1/"
+}
+child_name() { # <pid>
+  case "$1" in
+    "$FM_PID") echo "fault manager" ;;
+    "$GW_PID") echo "gateway" ;;
+    "$UGV_PID") echo "virtual UGV" ;;
+    "$MON_PID") echo "system monitor" ;;
+    *) echo "process $1" ;;
+  esac
+}
+stop_all() { # <exit status to report>
+  trap - TERM INT
+  local pid deadline open="" status=$1 fm_status=0
+  deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
+  [ -z "$GW_PID" ] || kill "$GW_PID" 2>/dev/null || true
+  if recording_open; then open=$(open_fault); fi
+  while kill -0 "$FM_PID" 2>/dev/null && recording_open && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
+  if [ -n "$open" ] && recording_open; then
+    echo "the recording of $open did not complete before the stop deadline" >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  for pid in $(jobs -p); do
+    [ "$pid" = "$FM_PID" ] || kill "$pid" 2>/dev/null || true
+  done
+  kill "$FM_PID" 2>/dev/null || true
+  wait "$FM_PID" 2>/dev/null || fm_status=$?
+  wait 2>/dev/null || true
+  # 130 and 143 are a stop by SIGINT and SIGTERM.
+  if [ -n "$open" ] && [ "$fm_status" != 0 ] && [ "$fm_status" != 130 ] && [ "$fm_status" != 143 ]; then
+    echo "the fault manager exited with status $fm_status during the recording of $open" >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  exit "$status"
+}
+trap 'stop_all 0' TERM INT
+
+# The nodes run as their own binaries, so a signal sent to a PID reaches the node: `ros2 run`
+# is a wrapper that does not pass SIGTERM on.
+node_bin() { # <package> <executable>
+  echo "$(ros2 pkg prefix "$1")/lib/$1/$2"
+}
+
+# The plugin's stale check starts with the gateway, and the virtual UGV on sim time publishes
+# after Gazebo's first /clock. Nothing starts before that clock, so a slow Gazebo start
+# raises no stale fault.
+if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
+  echo "waiting for Gazebo's /clock" >&2
+  until timeout 10 ros2 topic echo --once /clock >/dev/null 2>&1; do :; done
+fi
+
+# Faults and the recording index are in sqlite next to the bags, in the volume that
+# survives a restart.
+FM_ARGS=(-p storage_type:=sqlite -p database_path:=/var/lib/husarion-sim/faults.db -p healing_enabled:=true)
+if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
+  # The plugin's components are not ROS nodes, so entity mode finds no node for a
+  # fault and writes every topic of the buffer (sensor topics excluded): the
+  # Husarion topics and the robot's motion.
+  FM_ARGS+=(
+    -p snapshots.rosbag.enabled:=true
+    -p snapshots.rosbag.format:=mcap
+    -p snapshots.rosbag.storage_path:="${HUSARION_SIM_BAG_DIR:-/var/lib/husarion-sim/bags}"
+    -p snapshots.rosbag.duration_sec:="$(printf '%.1f' "${HUSARION_SIM_BAG_BEFORE:-10}")"
+    -p snapshots.rosbag.duration_after_sec:="$(printf '%.1f' "$BAG_AFTER")"
+    -p snapshots.rosbag.max_bags_per_fault:="${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}"
+    -p snapshots.recapture_cooldown_sec:="$(printf '%.1f' "${HUSARION_SIM_BAG_COOLDOWN:-10}")"
+  )
+fi
+"$(node_bin ros2_medkit_fault_manager fault_manager_node)" --ros-args "${FM_ARGS[@]}" > >(tee "$FM_LOG") 2>&1 &
+FM_PID=$!
+"$(node_bin ros2_medkit_gateway gateway_node)" --ros-args --params-file /tmp/gateway_params.yaml &
+GW_PID=$!
+# The nodes that stamp topics follow Gazebo's clock. The gateway and the fault manager stay on
+# the system clock: fault times, recording windows and HTTP times are wall times, and the
+# plugin's stale check is on the steady clock.
+UGV_ARGS=()
+MONITOR_ARGS=()
+if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
+  UGV_ARGS+=(--use-sim-time)
+  SM_CONFIG=$(ros2 pkg prefix husarion_ugv_diagnostics)/share/husarion_ugv_diagnostics/config/system_monitor.yaml
+  { cat "$SM_CONFIG"; printf '/**:\n  ros__parameters:\n    use_sim_time: true\n'; } > /tmp/system_monitor.yaml
+  MONITOR_ARGS+=(system_monitor_config_path:=/tmp/system_monitor.yaml)
+fi
+python3 /opt/husarion/virtual_ugv.py --model "$MODEL" --namespace "$NS" --state "$VIRTUAL_STATE" "${UGV_ARGS[@]}" &
+UGV_PID=$!
+# ros2 launch refuses an empty "namespace:=", and the default is no namespace.
+ros2 launch husarion_ugv_diagnostics system_monitor.launch.py ${NS:+namespace:="$NS"} "${MONITOR_ARGS[@]}" &
+MON_PID=$!
+
+set +e
+ENDED=
+wait -n -p ENDED
+status=$?
+echo "the $(child_name "$ENDED") exited with status $status" >&2
+[ "$status" != 0 ] || status=1
+stop_all "$status"
