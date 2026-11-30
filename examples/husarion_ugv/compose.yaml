@@ -1,0 +1,118 @@
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A Husarion Panther or Lynx in headless Gazebo, read by Medkit with the Husarion plugin,
+# and the selfpatch agent that connects it to selfpatch Platform (app.selfpatch.ai).
+#
+#   docker compose -f examples/husarion_ugv/compose.yaml up -d --build
+#   docker compose -f examples/husarion_ugv/compose.yaml run --rm agent pair --medkit-url http://medkit:8080
+#
+# ROBOT_MODEL_NAME    panther (default) or lynx
+# ROBOT_NAMESPACE     namespace of the robot's topics; default the model name, empty for none
+# ROS_DOMAIN_ID       default 0
+# HUSARION_SIM_PORT   gateway port on 127.0.0.1, default 8080
+# HUSARION_SIM_SUBNET default 172.16.232.0/24
+# HUSARION_SIM_AGENT  1 (default) starts the selfpatch agent, 0 starts none
+# HUSARION_SIM_UBUNTU_MIRROR  host of the Ubuntu archive for the image build, default archive.ubuntu.com
+#
+# The faults, their recordings and the fault manager's database are in the volume
+# "medkit-state" and survive a restart, as on a robot. "down -v" starts clean.
+#
+# HUSARION_SIM_USE_SIM_TIME      1 (default here) stamps the virtual UGV and the system monitor on Gazebo's clock
+#
+# Fault recording (an MCAP bag of the window around a confirmed fault):
+# HUSARION_SIM_RECORD            1 (default) or 0
+# HUSARION_SIM_BAG_BEFORE        seconds before the fault, default 10
+# HUSARION_SIM_BAG_AFTER         seconds after the fault, 0 to 60 (refused at start otherwise), default 10
+# HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
+# HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
+
+name: husarion-sim
+
+x-ros-env: &ros-env
+  RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+  ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+  ROBOT_MODEL_NAME: ${ROBOT_MODEL_NAME:-panther}
+  ROBOT_NAMESPACE: ${ROBOT_NAMESPACE-${ROBOT_MODEL_NAME:-panther}}
+
+services:
+  gazebo:
+    image: husarion/husarion-ugv-gazebo:jazzy-2.3.2-20260622
+    # The image has no other platform.
+    platform: linux/amd64
+    environment: *ros-env
+    command: >-
+      ros2 launch husarion_ugv_gazebo simulation.launch.py gz_headless_mode:=True use_rviz:=False
+
+  # Builds the gateway, the fault manager and the plugin from this tree with the plugin's
+  # integration-test Dockerfile. Only the medkit service builds from it; it is never started.
+  medkit-base:
+    build:
+      context: ../..
+      dockerfile: src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/docker/Dockerfile.it
+    image: ros2-medkit-husarion-ugv-base:local
+    scale: 0
+
+  medkit:
+    build:
+      context: ../..
+      dockerfile: examples/husarion_ugv/Dockerfile
+      additional_contexts:
+        base: service:medkit-base
+      args:
+        UBUNTU_MIRROR: ${HUSARION_SIM_UBUNTU_MIRROR:-archive.ubuntu.com}
+    image: ros2-medkit-husarion-ugv-example:local
+    # A stop waits for an open recording: the longest window (HUSARION_SIM_BAG_AFTER, 60 s),
+    # the handler's 10 s margin and the bag write.
+    stop_grace_period: 90s
+    environment:
+      <<: *ros-env
+      HUSARION_SIM_USE_SIM_TIME: ${HUSARION_SIM_USE_SIM_TIME:-1}
+      HUSARION_SIM_RECORD: ${HUSARION_SIM_RECORD:-1}
+      HUSARION_SIM_BAG_BEFORE: ${HUSARION_SIM_BAG_BEFORE:-10}
+      HUSARION_SIM_BAG_AFTER: ${HUSARION_SIM_BAG_AFTER:-10}
+      HUSARION_SIM_BAG_MAX_PER_FAULT: ${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}
+      HUSARION_SIM_BAG_COOLDOWN: ${HUSARION_SIM_BAG_COOLDOWN:-10}
+    # The gateway listens on all interfaces of its container without authentication
+    # (server.allow_unauthenticated_remote in entry.sh) so that the agent container can reach
+    # it. The port is published on the host's 127.0.0.1 only.
+    ports:
+      - "127.0.0.1:${HUSARION_SIM_PORT:-8080}:8080"
+    volumes:
+      - medkit-state:/var/lib/husarion-sim
+
+  # Not paired, the agent waits and opens no connection. HUSARION_SIM_AGENT=0 starts no agent.
+  agent:
+    build:
+      context: agent
+    image: ros2-medkit-husarion-ugv-agent:local
+    scale: ${HUSARION_SIM_AGENT:-1}
+    restart: unless-stopped
+    depends_on: [medkit]
+    command: ["run"]
+    environment:
+      SELFPATCH_AGENT_STATE: /data
+    volumes:
+      - agent-state:/data
+
+volumes:
+  agent-state:
+  medkit-state:
+
+# Without a subnet Docker takes the next free block of its pool, which can be the LAN.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${HUSARION_SIM_SUBNET:-172.16.232.0/24}
