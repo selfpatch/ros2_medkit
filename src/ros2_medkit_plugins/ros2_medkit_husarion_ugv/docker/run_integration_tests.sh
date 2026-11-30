@@ -1011,6 +1011,9 @@ stage_12_service_load() { # [idle]: only the idle robot
   r2=$(relay_total passed)
   p2=$(plugin_total passed)
   log "idle panther, report_interval_ms 1000: start-up: plugin $p0 PASSED calls, service $r0 requests; next $((p1 - p0)) calls: $((r1 - r0)) requests; steady state $((p2 - p1)) calls: $((r2 - r1)) requests (10 intervals)"
+  # Per code, the plugin makes one call per report interval; the service sees the calls after the reporter's filter.
+  log "idle panther: $(data_value "$PLAT" fault_report_counts | jq -r '"\(length) codes reported, plugin calls per code \([.[] | .passed] | min) to \([.[] | .passed] | max)"')"
+  log "idle panther: calls held back per code, plugin minus service: $(jq -rn --argjson a "$(data_value "$PLAT" fault_report_counts)" --argjson b "$(relay_json)" '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) to \(max)"')"
   check "start-up: the service received fewer PASSED requests than the plugin made calls" "[ $r0 -lt $p0 ]"
   # The two counters are read a moment apart, so a burst of one interval can fall between the reads.
   check "start-up: the first reports of the idle robot are held back, none reaches the service" "[ $r0 = 0 ]"
@@ -1358,7 +1361,7 @@ stage_16_burst() {
 # A source that stops or never shows up: faults of their own, no cached flags, receive times.
 stage_17_sources() {
   log "Stage 17: missing driver, stale battery and system_status, cached flags, receive times"
-  local base t1 t2
+  local base missing_before t1 t2
 
   # A Lynx publishes the 'default' driver while the plugin expects a Panther.
   box_reset
@@ -1392,6 +1395,30 @@ stage_17_sources() {
   base=$(report_count PASSED FRONT_DRIVER_OVERHEAT)
   wait_for "four report intervals passed after the acknowledge" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_OVERHEAT)\" -ge $((base + 4)) ]"
   check "the cached rear flag did not come back" "! fault_is $REAR REAR_DRIVER_OVERHEAT CONFIRMED"
+  ugv_patch main '{"drivers": {"rear": {"voltage": 40.5}}}'
+  wait_for "the rear driver is back: REAR_DRIVER_STATE_MISSING heals" 30 "fault_is $REAR REAR_DRIVER_STATE_MISSING HEALED"
+  box_stop
+
+  # The whole driver topic stops while the rear driver is missing: the stale fault speaks for all drivers.
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 1500'
+  box_start missing_then_stale
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $REAR"
+  ugv_patch main '{"drivers": {"rear": null}}'
+  wait_for "REAR_DRIVER_STATE_MISSING is CONFIRMED" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
+  ugv_patch main '{"publish": {"driver_state": false}}'
+  wait_for "PLATFORM_DRIVER_STATE_STALE is CONFIRMED" 30 "fault_is $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  base=$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)
+  missing_before=$(report_count FAILED REAR_DRIVER_STATE_MISSING)
+  api_delete "components/$REAR/faults/REAR_DRIVER_STATE_MISSING" >/dev/null || die "acknowledging the fault failed"
+  wait_for "two report ticks ran with the driver topic stale" 30 "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -ge $((base + 2)) ]"
+  check "the acknowledged missing fault does not come back while the whole topic is stale" "! fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
+  check "the missing flag was not reported while the whole topic is stale" "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" = $missing_before ]"
+  ugv_patch main '{"publish": {"driver_state": true}}'
+  wait_for "the topic is back with the rear driver absent: REAR_DRIVER_STATE_MISSING is CONFIRMED again" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
   ugv_patch main '{"drivers": {"rear": {"voltage": 40.5}}}'
   wait_for "the rear driver is back: REAR_DRIVER_STATE_MISSING heals" 30 "fault_is $REAR REAR_DRIVER_STATE_MISSING HEALED"
   box_stop
