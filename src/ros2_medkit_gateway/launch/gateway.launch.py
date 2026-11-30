@@ -34,7 +34,8 @@ def cors_override(cors_arg, config_file, default_config):
     Return the ``cors.allowed_origins`` entry for the final overrides, or {}.
 
     The final overrides dict is applied after the config file, so anything in it
-    wins per key. To avoid silently overriding a user's ``config_file``:
+    wins per key (except over a section of the file after a ``/**`` section; see
+    ``plugin_overrides``). To avoid silently overriding a user's ``config_file``:
 
     - an explicit ``cors_allowed_origins`` arg always wins (empty -> [''], which
       the gateway reads as CORS off);
@@ -128,11 +129,18 @@ def plugin_overrides(files, graph_provider_path, node_fqn=f'/{GATEWAY_NODE}'):
     """
     Return the ``plugins`` entries for the final overrides, or {}.
 
-    The final overrides are applied after the params files and win per key, so
-    ``plugins: [graph_provider]`` alone would drop every plugin the files list
+    launch_ros writes the final overrides as a ``/**`` section after the
+    params files, so they win per key as a rule, and ``plugins:
+    [graph_provider]`` alone would drop every plugin the files list
     (``plugins: [lerobot]`` in a config_file, say). The graph provider is added
     to the plugins the files give the gateway instead, once, without the
-    ``[""]`` placeholder; its path is set only when no file sets one.
+    ``[""]`` placeholder; its path is set only when no file sets one, so a
+    file's path wins.
+
+    rcl merges a section name seen again into the place it was first seen. When
+    a file has a ``/**`` section, the overrides take its place, and a section
+    matching the gateway that comes after it wins over them: its ``plugins``
+    list stands as written.
     """
     if not graph_provider_path:
         return {}
