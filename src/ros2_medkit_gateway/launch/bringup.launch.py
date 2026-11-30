@@ -64,12 +64,16 @@ def generate_launch_description():
             description='Parameter file applied to the fault_manager (turns on healing + '
                         'black-box rosbag). The bridges run with their own configs; tune '
                         'those via their launch args. The gateway reads gateway_config_file.'),
+        # config_file:= on the command line reaches an included launch file as is, so
+        # it was the way to give the gateway a file: it stays the default here.
         DeclareLaunchArgument(
-            'gateway_config_file', default_value=default_gateway_config,
+            'gateway_config_file',
+            default_value=LaunchConfiguration('config_file', default=default_gateway_config),
             description='Parameter file for the gateway (its config_file in gateway.launch.py), '
                         'applied over the gateway defaults: plugins and their settings, for '
-                        'example. One file can hold both the fault_manager and the '
-                        'ros2_medkit_gateway sections and be passed as both arguments.'),
+                        'example. Defaults to config_file when that is given. One file can '
+                        'hold both the fault_manager and the ros2_medkit_gateway sections and '
+                        'be passed as both arguments.'),
         DeclareLaunchArgument(
             'server_host', default_value='127.0.0.1',
             description='Host to bind the gateway REST server (127.0.0.1 or 0.0.0.0).'),
