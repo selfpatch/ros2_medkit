@@ -646,10 +646,9 @@ peer's ``/api/v1/apps/camera/...``. The ``resource`` a trigger or a cyclic
 subscription is created with is translated the other way: a client names the
 entity by the ID served here (``/api/v1/apps/arm__camera/faults``), and the
 peer receives its own (``/api/v1/apps/camera/faults``). A resource answer
-holding more than 1,000,000 values, such as a read of a large image topic, has
-the same envelope fields translated in its text, and its payload is passed on
-as the peer sent it. A resource answer nested past 64 levels is passed on as
-sent.
+nested past 64 levels or holding more than 1,000,000 values, such as a read of
+a large image topic, has the same envelope fields translated in its text, and
+its payload is passed on as the peer sent it.
 
 The ``Location`` header of any forwarded answer - an async
 execution, a lock, a created resource - is translated the same way, whether the
