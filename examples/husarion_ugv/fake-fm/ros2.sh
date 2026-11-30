@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# shellcheck shell=bash
+
+# Stand-in for `ros2` in a test of entry.sh's stop handling. `ros2 pkg prefix` answers with
+# /tmp/fake/prefix, where fault_manager_node and gateway_node are executables that run as real
+# child processes. The fault manager is in a recording from the first moment. FAKE_FM_MODE:
+#   never     never logs "Bag file completed"
+#   complete  logs it 2 s after the start
+#   die       never logs it and exits 3 on the stop
+#   discard   logs that the bag was discarded 2 s after the start
+# Every other ros2 call sleeps.
+ros2() {
+  case "$*" in
+    "pkg prefix"*) echo /tmp/fake/prefix ;;
+    *) sleep infinity ;;
+  esac
+}
