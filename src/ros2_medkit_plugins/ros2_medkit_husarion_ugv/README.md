@@ -41,7 +41,7 @@ ros2_medkit_gateway:
 
 The robot then appears as the components `husarion_ugv` (platform), `husarion_ugv_front_driver`,
 `husarion_ugv_rear_driver`, `husarion_ugv_battery` and `husarion_ugv_computer`. Their faults are at
-`GET /components/{id}/faults`, their data at `GET /components/{id}/data`.
+`GET /api/v1/components/{id}/faults`, their data at `GET /api/v1/components/{id}/data`.
 
 ## Integration tests
 
