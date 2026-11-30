@@ -373,4 +373,16 @@ ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std:
                                                const std::string & peer, const std::string & peer_url,
                                                const std::shared_ptr<const PeerIdIndex> & peer_ids);
 
+/// rewrite_resource_to_served_ids on `text`, the answer's JSON body, for a
+/// body too large to parse (past kMaxPeerJsonValues): the same fields are
+/// read off the text (outline_peer_json) and rewritten in it, and every other
+/// byte is passed on as sent. A field is read where the envelope holds it,
+/// never inside a payload. `text` is replaced only on kRewritten. A body that
+/// is not valid JSON, names a field of the envelope twice, or holds more than
+/// kMaxPeerJsonValues members and elements in the objects and arrays that lead
+/// to those fields is kUnchanged.
+ServedIdRewrite rewrite_resource_text_to_served_ids(std::string & text, const std::string & peer_path, int status,
+                                                    const std::string & peer, const std::string & peer_url,
+                                                    const std::shared_ptr<const PeerIdIndex> & peer_ids);
+
 }  // namespace ros2_medkit_gateway

@@ -18,6 +18,7 @@
 #include <array>
 #include <cctype>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -305,6 +306,13 @@ class ServedIdWalk {
     bool error{false};
   };
 
+  /// Set what the walk removes - a field, an entry of a list - to null
+  /// instead: the body keeps its shape, and each value is where it was found
+  /// (rewrite_resource_text_to_served_ids).
+  void keep_shape() {
+    keep_shape_ = true;
+  }
+
   /// The fields rewrite_resource_to_served_ids lists, and no others.
   ServedIdRewrite run_resource(nlohmann::json & body, const ResourceRoute & route) {
     if (!body.is_object()) {
@@ -329,6 +337,15 @@ class ServedIdWalk {
   template <class Rewrite>
   void field(nlohmann::json & holder, const char * key, Rewrite rewrite) {
     if (!halted() && holder.contains(key) && rewrite(holder[key])) {
+      remove_member(holder, key);
+    }
+  }
+
+  /// Remove `key` from the object `holder`, or set it to null (keep_shape).
+  void remove_member(nlohmann::json & holder, const std::string & key) const {
+    if (keep_shape_) {
+      holder[key] = nullptr;
+    } else {
       holder.erase(key);
     }
   }
@@ -449,7 +466,7 @@ class ServedIdWalk {
       }
     }
     for (const auto & key : removed) {
-      links.erase(key);
+      remove_member(links, key);
     }
   }
 
@@ -527,7 +544,7 @@ class ServedIdWalk {
     }
     const std::string source = (*xm)[key].get<std::string>();
     if (member((*xm)[key])) {
-      xm->erase(key);
+      remove_member(*xm, key);
       return;
     }
     const std::string & served = (*xm)[key].get_ref<const std::string &>();
@@ -755,7 +772,8 @@ class ServedIdWalk {
   /// each kept entry moves down once. Erasing each dropped entry where it
   /// stands shifts everything after it, so an array the peer filled with
   /// dropped references cost the square of its length. `drop` may rewrite the
-  /// entry it is given, and is called once per entry, in order.
+  /// entry it is given, and is called once per entry, in order. With
+  /// keep_shape, a dropped entry is set to null and nothing moves.
   template <class Drop>
   void erase_from(nlohmann::json & value, Drop drop) {
     if (!value.is_array()) {
@@ -765,7 +783,10 @@ class ServedIdWalk {
     size_t kept = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
       if (drop(entries[i])) {
-        continue;
+        if (!keep_shape_) {
+          continue;
+        }
+        entries[i] = nullptr;
       }
       if (kept != i) {
         entries[kept] = std::move(entries[i]);
@@ -916,6 +937,7 @@ class ServedIdWalk {
   bool changed_{false};
   bool too_deep_{false};
   bool too_large_{false};
+  bool keep_shape_{false};
   size_t growth_left_{kMaxServedIdRewriteGrowth};
 };
 
@@ -1078,12 +1100,15 @@ ServedIdRewrite rewrite_to_served_ids(nlohmann::json & body, const std::string &
   return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url), root_type, items).run(body);
 }
 
-ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path, int status,
-                                               const std::string & peer, const std::string & peer_url,
-                                               const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+namespace {
+
+/// The route a resource answer with HTTP `status` is read against, from
+/// `peer_path`, the path the request was sent to on the peer; empty when the
+/// path names no entity.
+std::optional<ServedIdWalk::ResourceRoute> resource_route(const std::string & peer_path, int status) {
   auto segment = locate_entity_segment(peer_path);
-  if (peer.empty() || !segment) {
-    return ServedIdRewrite::kUnchanged;
+  if (!segment) {
+    return std::nullopt;
   }
   // A nested route (`/components/<parent>/subcomponents/<child>/...`) is a route of the child.
   if (auto nested = locate_nested_entity_segment(peer_path, *segment)) {
@@ -1102,7 +1127,134 @@ ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std:
       route.item = peer_path.substr(slash + 1, path_end - slash - 1);
     }
   }
-  return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url)).run_resource(body, route);
+  return route;
+}
+
+/// Where the fields ServedIdWalk::run_resource reads are in an answer, as
+/// outline_peer_json takes paths: the envelope, by route, and the
+/// `parameters` of an error. A field added there is added here.
+const std::vector<std::string_view> & resource_field_paths() {
+  static const std::vector<std::string_view> paths = {
+      "x-medkit/entity_id",
+      "x-medkit/aggregation_sources/[]",
+      "x-medkit/source_ids/[]",
+      "x-medkit/parameters/[]/x-medkit/source",
+      "x-medkit/source_app",
+      "items/[]/id",
+      "items/[]/x-medkit/entity_id",
+      "items/[]/x-medkit/member_ids/[]",
+      "items/[]/x-medkit/source",
+      "items/[]/observed_resource",
+      "items/[]/event_source",
+      "items/[]/href",
+      "items/[]/_links/*",
+      "item/x-medkit/entity_id",
+      "item/x-medkit/member_ids/[]",
+      "id",
+      "entity_id",
+      "results/[]/app_id",
+      "environment_data/snapshots/[]/bulk_data_uri",
+      "observed_resource",
+      "event_source",
+      "href",
+      "_links/*",
+      "parameters/entity_id",
+      "parameters/app_id",
+      "parameters/component_id",
+      "parameters/area_id",
+      "parameters/function_id",
+      "parameters/member_id",
+      "parameters/source_app",
+      "parameters/member_ids/[]",
+      "parameters/parameter",
+      "parameters/value",
+  };
+  return paths;
+}
+
+/// `text` with the strings of `outline` the walk changed in `outline.values`
+/// written in, and each one it set to null removed with its key and one
+/// separator. Everything else is copied as it is.
+std::string with_served_strings(const std::string & text, const PeerJsonOutline & outline) {
+  struct Edit {
+    size_t begin;
+    size_t end;
+    std::string replacement;
+  };
+  std::vector<Edit> edits;
+  // The removed entries of each container, ascending: the strings are in the
+  // order of the text.
+  std::map<size_t, std::vector<size_t>> removed;
+  for (const auto & string : outline.strings) {
+    const auto & value = outline.values.at(string.at);
+    if (value.is_null()) {
+      removed[string.container].push_back(string.entry);
+    } else if (value.is_string() && value.get_ref<const std::string &>() != string.value) {
+      edits.push_back(Edit{string.literal.begin, string.literal.end, value.dump()});
+    }
+  }
+  for (const auto & [container, entries] : removed) {
+    const auto & spans = outline.containers[container];
+    // The removed entries that end the container, from `tail` on, go with the
+    // separator before them; any other with the one after it.
+    size_t tail = spans.size();
+    for (auto it = entries.rbegin(); it != entries.rend() && *it + 1 == tail; ++it) {
+      --tail;
+    }
+    for (const size_t entry : entries) {
+      if (entry < tail) {
+        edits.push_back(Edit{spans[entry].begin, spans[entry + 1].begin, {}});
+      }
+    }
+    if (tail < spans.size()) {
+      edits.push_back(Edit{tail == 0 ? spans.front().begin : spans[tail - 1].end, spans.back().end, {}});
+    }
+  }
+  std::sort(edits.begin(), edits.end(), [](const Edit & a, const Edit & b) {
+    return a.begin < b.begin;
+  });
+  std::string served;
+  served.reserve(text.size());
+  size_t from = 0;
+  for (const auto & edit : edits) {
+    served.append(text, from, edit.begin - from);
+    served += edit.replacement;
+    from = edit.end;
+  }
+  served.append(text, from, std::string::npos);
+  return served;
+}
+
+}  // namespace
+
+ServedIdRewrite rewrite_resource_to_served_ids(nlohmann::json & body, const std::string & peer_path, int status,
+                                               const std::string & peer, const std::string & peer_url,
+                                               const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+  const auto route = resource_route(peer_path, status);
+  if (peer.empty() || !route) {
+    return ServedIdRewrite::kUnchanged;
+  }
+  return ServedIdWalk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url)).run_resource(body, *route);
+}
+
+ServedIdRewrite rewrite_resource_text_to_served_ids(std::string & text, const std::string & peer_path, int status,
+                                                    const std::string & peer, const std::string & peer_url,
+                                                    const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+  const auto route = resource_route(peer_path, status);
+  if (peer.empty() || !route) {
+    return ServedIdRewrite::kUnchanged;
+  }
+  auto outline = outline_peer_json(text, resource_field_paths());
+  if (!outline) {
+    return ServedIdRewrite::kUnchanged;
+  }
+  ServedIdWalk walk(peer_ids_of(peer_ids, peer), peer_origin_of(peer_url));
+  walk.keep_shape();
+  const auto rewrite = walk.run_resource(outline->values, *route);
+  if (rewrite == ServedIdRewrite::kRewritten) {
+    text = with_served_strings(text, *outline);
+  }
+  return rewrite;
 }
 
 }  // namespace ros2_medkit_gateway

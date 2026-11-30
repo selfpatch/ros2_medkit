@@ -16,7 +16,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace ros2_medkit_gateway {
 
@@ -72,6 +77,46 @@ PeerJsonShape judge_peer_json(const std::string & text, size_t max_depth = kMaxP
 /// follows the body's name: "nests deeper than 64 levels" or "holds more than
 /// 1000000 values". Empty for kAcceptable.
 std::string describe_peer_json_shape(PeerJsonShape shape);
+
+/// Where a member of an object or an element of an array is in a JSON text:
+/// from its first byte (the opening quote of a member's key) to one past the
+/// last byte of its value.
+struct PeerJsonSpan {
+  size_t begin{0};
+  size_t end{0};
+};
+
+/// The values a JSON text holds at given paths, read off the text by
+/// outline_peer_json without building the rest of it.
+struct PeerJsonOutline {
+  /// A string at the end of a path.
+  struct String {
+    nlohmann::json::json_pointer at;  ///< Where it is in `values`
+    std::string value;                ///< Unescaped
+    size_t container{0};              ///< The object or array holding it, an index into `containers`
+    size_t entry{0};                  ///< Its member or element there
+    PeerJsonSpan literal;             ///< The string literal, quotes included
+  };
+  /// The text cut down to the paths: an object keeps its members on a path,
+  /// an array keeps every element, null for one on no path.
+  nlohmann::json values;
+  /// The spans of every member or element of each object and array on a path.
+  std::vector<std::vector<PeerJsonSpan>> containers;
+  /// The strings at the end of a path, in the order of the text.
+  std::vector<String> strings;
+};
+
+/// Read the strings of `text`, a JSON object a peer sent, at `paths`, and the
+/// objects and arrays that lead to them, without building anything else: the
+/// rest of the text is scanned the way judge_peer_json scans it.
+///
+/// A path is its keys joined by `/`; `[]` stands for every element of an
+/// array, `*` for every member of an object (`items/[]/x-medkit/entity_id`).
+/// Empty when `text` is not valid JSON or not an object, when an object on a
+/// path holds a member on a path twice, or when the objects and arrays on a
+/// path hold more than `max_values` members and elements.
+std::optional<PeerJsonOutline> outline_peer_json(const std::string & text, const std::vector<std::string_view> & paths,
+                                                 size_t max_values = kMaxPeerJsonValues);
 
 /// Most bytes of a peer's own text quoted in a log line or an error message,
 /// as quote_peer_text writes it: the length of the longest entity ID.
