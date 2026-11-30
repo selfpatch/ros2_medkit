@@ -65,8 +65,12 @@ Acquire Lock
 
 Acquire a lock on an entity. Requires ``X-Client-Id`` header. The entity is the
 route's: a component and an app may share an id, and each has its own lock and
-its own lock configuration, so a lock on ``/components/x`` is not listed, held or
-released through ``/apps/x``.
+its own lock configuration, so while both hold the id a lock on
+``/components/x`` is not listed, held or released through ``/apps/x``. When the
+entity a lock is held on has left discovery (an app whose node stopped), the
+lock routes of the entity that still holds its id list, read, extend and
+release that lock: the owner of a lock on ``/apps/x`` reaches it through
+``/components/x/locks`` once the app is gone.
 
 **Request Body:**
 
@@ -100,7 +104,9 @@ List Locks
 
 ``GET /api/v1/{components|apps}/{entity_id}/locks``
 
-List locks on an entity. ``X-Client-Id`` header is optional (determines ``owned`` field).
+List locks on an entity, and a lock on its id held on an entity of another type
+that has left discovery. ``X-Client-Id`` header is optional (determines
+``owned`` field).
 
 **Response (200 OK):**
 

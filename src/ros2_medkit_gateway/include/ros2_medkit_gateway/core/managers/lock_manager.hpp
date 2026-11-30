@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -64,6 +65,10 @@ struct LockConfig {
 /// The key type_defaults is configured under for an entity type: "area", "component", "app", "function", or
 /// "unknown".
 const char * lock_type_keyword(SovdEntityType type);
+
+/// The entity types a lock can be held on.
+inline constexpr std::array<SovdEntityType, 4> kLockableTypes{SovdEntityType::AREA, SovdEntityType::COMPONENT,
+                                                              SovdEntityType::APP, SovdEntityType::FUNCTION};
 
 // =========================================================================
 // Lock data types

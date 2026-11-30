@@ -31,7 +31,8 @@ Key concepts:
 - **One entity, one lock**: A lock is held on the entity the route names, by its
   type and id. An app and a component may share an id; each has its own lock,
   its own configuration, and its own cyclic subscriptions, and a lock taken on
-  ``/components/x`` is not seen on ``/apps/x``
+  ``/components/x`` is not seen on ``/apps/x``. Once the app has left discovery,
+  its lock is listed and released through ``/components/x/locks``
 
 Locking is supported on **components** and **apps** only. Areas cannot be locked
 directly.

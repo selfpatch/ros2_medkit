@@ -360,7 +360,7 @@ LockAccessResult LockManager::check_types(const std::vector<SovdEntityType> & en
   // A lock stays until it expires, also after its entity left discovery, and
   // the entities of the id share the collection: it still guards them.
   if (any_type_lock) {
-    for (auto type : {SovdEntityType::AREA, SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::FUNCTION}) {
+    for (auto type : kLockableTypes) {
       if (std::find(entity_types.begin(), entity_types.end(), type) != entity_types.end()) {
         continue;
       }
