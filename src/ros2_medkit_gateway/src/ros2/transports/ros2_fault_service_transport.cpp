@@ -124,6 +124,8 @@ Ros2FaultServiceTransport::Ros2FaultServiceTransport(rclcpp::Node * node) : node
       client_node_->create_client<ros2_medkit_msgs::srv::GetRosbag>(fault_manager_base_path_ + "/get_rosbag");
   list_rosbags_client_ =
       client_node_->create_client<ros2_medkit_msgs::srv::ListRosbags>(fault_manager_base_path_ + "/list_rosbags");
+  delete_rosbag_client_ =
+      client_node_->create_client<ros2_medkit_msgs::srv::DeleteRosbag>(fault_manager_base_path_ + "/delete_rosbag");
 
   RCLCPP_INFO(node_->get_logger(), "Ros2FaultServiceTransport initialized (base_path=%s, timeout=%.1fs)",
               fault_manager_base_path_.c_str(), service_timeout_sec_);
@@ -142,6 +144,7 @@ Ros2FaultServiceTransport::~Ros2FaultServiceTransport() {
   get_snapshots_client_.reset();
   get_rosbag_client_.reset();
   list_rosbags_client_.reset();
+  delete_rosbag_client_.reset();
 
   executor_.reset();
   client_node_.reset();
@@ -477,7 +480,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
     const size_t n = response->fault_codes.size();
     if (response->recording_ids.size() != n || response->file_paths.size() != n || response->formats.size() != n ||
         response->durations_sec.size() != n || response->sizes_bytes.size() != n || response->priorities.size() != n ||
-        response->created_at_ns.size() != n) {
+        response->deletable.size() != n || response->created_at_ns.size() != n) {
       result.success = false;
       result.error_message = "ListRosbags response has mismatched array sizes (fault_codes=" + std::to_string(n) +
                              ", recording_ids=" + std::to_string(response->recording_ids.size()) +
@@ -486,6 +489,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
                              ", durations_sec=" + std::to_string(response->durations_sec.size()) +
                              ", sizes_bytes=" + std::to_string(response->sizes_bytes.size()) +
                              ", priorities=" + std::to_string(response->priorities.size()) +
+                             ", deletable=" + std::to_string(response->deletable.size()) +
                              ", created_at_ns=" + std::to_string(response->created_at_ns.size()) + ")";
       return result;
     }
@@ -498,6 +502,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
                          {"duration_sec", response->durations_sec[i]},
                          {"size_bytes", response->sizes_bytes[i]},
                          {"priority", response->priorities[i]},
+                         {"deletable", static_cast<bool>(response->deletable[i])},
                          {"created_at_ns", response->created_at_ns[i]}});
     }
     result.data = {{"rosbags", rosbags}};
@@ -505,6 +510,35 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
     result.error_message = response->error_message;
   }
 
+  return result;
+}
+
+RosbagDeleteResult Ros2FaultServiceTransport::delete_rosbag(const std::string & recording_id,
+                                                            const std::vector<std::string> & scope_fault_codes) {
+  RosbagDeleteResult result;
+
+  auto request = std::make_shared<ros2_medkit_msgs::srv::DeleteRosbag::Request>();
+  request->recording_id = recording_id;
+  request->scope_fault_codes = scope_fault_codes;
+
+  auto response = invoke_fault_service<ros2_medkit_msgs::srv::DeleteRosbag>(
+      delete_rosbag_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
+      "DeleteRosbag", result.error_message);
+  if (!response) {
+    return result;
+  }
+  if (response->success) {
+    result.status = RosbagDeleteResult::Status::kDeleted;
+    return result;
+  }
+  result.error_message = response->error_message;
+  if (response->error_code == "not_found") {
+    result.status = RosbagDeleteResult::Status::kNotFound;
+  } else if (response->error_code == "fault_active") {
+    result.status = RosbagDeleteResult::Status::kFaultActive;
+    result.active_fault_codes = response->active_fault_codes;
+  }
+  // storage_unavailable, and a code this gateway does not know, stay kUnavailable: nothing says it was deleted.
   return result;
 }
 

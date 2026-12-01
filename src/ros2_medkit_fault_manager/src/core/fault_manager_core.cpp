@@ -21,8 +21,11 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace ros2_medkit_fault_manager::core {
 
@@ -165,6 +168,44 @@ void FaultManagerCore::record_transition(const char * transition, const fd::Faul
                                          const std::string & source_id, int64_t occurred_at_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
   audit_transition(transition, fault, source_id, occurred_at_ns);
+}
+
+void FaultManagerCore::record_rosbag_deleted(const std::string & recording_id,
+                                             const std::vector<std::string> & fault_codes, int64_t occurred_at_ns) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!audit_ || !audit_records(kTransitionRosbagDeleted)) {
+    return;
+  }
+  std::vector<AuditEvent> events;
+  events.reserve(fault_codes.size());
+  for (const auto & code : fault_codes) {
+    const auto fault = storage_->get_fault(code);
+    if (!fault) {
+      throw std::runtime_error("fault '" + code + "' is not stored");
+    }
+    AuditEvent event;
+    event.fault_code = code;
+    event.transition = kTransitionRosbagDeleted;
+    event.severity = fault->severity;
+    event.status = fault->status;
+    event.source_id = "delete_rosbag";
+    event.description = "rosbag " + recording_id + " deleted";
+    event.occurred_at_ns = occurred_at_ns;
+    events.push_back(std::move(event));
+  }
+
+  try {
+    audit_->append_all(events);
+  } catch (const std::exception & e) {
+    audit_dropped_writes_.fetch_add(events.size(), std::memory_order_relaxed);
+    audit_healthy_.store(false, std::memory_order_relaxed);
+    logf(log_, LogLevel::kError, config_.logger_name,
+         "Failed to append the rosbag_deleted audit records of recording '%s': %s [audit dropped_writes=%" PRIu64 "]",
+         recording_id.c_str(), e.what(), audit_dropped_writes_.load(std::memory_order_relaxed));
+    if (audit_fail_closed_) {
+      throw;
+    }
+  }
 }
 
 void FaultManagerCore::run_locked(const std::function<void()> & fn) {
@@ -809,10 +850,7 @@ void FaultManagerCore::warn_on_conflicting_debounce_policy(const std::string & f
 
 void FaultManagerCore::audit_transition(const char * transition, const fd::FaultRecord & fault,
                                         const std::string & source_id, int64_t occurred_at_ns) {
-  if (!audit_) {
-    return;
-  }
-  if (audit_confirmed_only_ && std::string(transition) != kTransitionConfirmed) {
+  if (!audit_ || !audit_records(transition)) {
     return;
   }
 
@@ -854,6 +892,10 @@ void FaultManagerCore::audit_transition(const char * transition, const fd::Fault
       throw;
     }
   }
+}
+
+bool FaultManagerCore::audit_records(const std::string & transition) const {
+  return !audit_confirmed_only_ || transition == kTransitionConfirmed || transition == kTransitionRosbagDeleted;
 }
 
 void FaultManagerCore::publish_event(const char * event_type, const fd::FaultRecord & fault,

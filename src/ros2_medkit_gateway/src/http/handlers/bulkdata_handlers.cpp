@@ -294,6 +294,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     double duration_sec{0.0};
     int64_t created_at_ns{0};
     int64_t priority{0};
+    bool deletable{false};
     bool manifest{false};
     std::vector<std::string> fault_codes;
   };
@@ -349,8 +350,9 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     entry.storage_files = storage.file_count;
     entry.duration_sec = row.value("duration_sec", 0.0);
     entry.created_at_ns = created_at_ns;
-    // The fault manager repeats the recording's priority on each of its rows.
+    // The fault manager repeats the recording's priority and delete eligibility on each of its rows.
     entry.priority = row.value("priority", int64_t{0});
+    entry.deletable = row.value("deletable", false);
     entry.manifest = row.value("manifest", false);
     entry.fault_codes.push_back(fault_code);
     index_by_recording.emplace(recording_id, recordings.size());
@@ -373,6 +375,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
                                          {"duration_sec", entry.duration_sec},
                                          {"format", entry.format},
                                          {"priority", entry.priority},
+                                         {"deletable", entry.deletable},
                                          // Redundant with the descriptor id, kept because
                                          // clients already group on it.
                                          {"recording_id", entry.recording_id}};
@@ -852,6 +855,49 @@ BulkDataHandlers::upload(const http::TypedRequest & req, const http::MultipartBo
 }
 
 // ---------------------------------------------------------------------------
+// DELETE /{entity}/bulk-data/rosbags/{recording_id} - one recording, through the fault manager
+// ---------------------------------------------------------------------------
+
+http::Result<http::NoContent> BulkDataHandlers::remove_recording(const EntityInfo & entity,
+                                                                 const std::string & entity_id,
+                                                                 const std::string & recording_id) {
+  auto * fault_mgr = ctx_.services().fault_manager();
+  // The download's scope rule; the fault manager deletes only while one of these codes is still linked.
+  const auto lookup = faults::find_recording(*fault_mgr, recording_id, get_source_filters(entity), true);
+  switch (lookup.status) {
+    case faults::RecordingLookupStatus::kFound:
+      break;
+    case faults::RecordingLookupStatus::kNotFound:
+      return tl::unexpected(make_error(404, ERR_X_MEDKIT_RECORDING_NOT_FOUND, "No recording with this id",
+                                       json{{"recording_id", recording_id}}));
+    case faults::RecordingLookupStatus::kNotInEntity:
+      return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Recording not found for this entity",
+                                       json{{"entity_id", entity_id}}));
+    case faults::RecordingLookupStatus::kUnavailable:
+    default:
+      return tl::unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager did not answer",
+                                       json{{"recording_id", recording_id}}));
+  }
+
+  const auto deleted = fault_mgr->delete_rosbag(recording_id, lookup.scope_fault_codes);
+  switch (deleted.status) {
+    case RosbagDeleteResult::Status::kDeleted:
+      return http::NoContent{};
+    case RosbagDeleteResult::Status::kNotFound:
+      return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Recording not found for this entity",
+                                       json{{"entity_id", entity_id}}));
+    case RosbagDeleteResult::Status::kFaultActive:
+      return tl::unexpected(
+          make_error(409, ERR_PRECONDITION_NOT_FULFILLED, "A fault linked to the recording is active; clear it first",
+                     json{{"recording_id", recording_id}, {"fault_codes", deleted.active_fault_codes}}));
+    case RosbagDeleteResult::Status::kUnavailable:
+    default:
+      return tl::unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "The recording could not be deleted",
+                                       json{{"recording_id", recording_id}, {"details", deleted.error_message}}));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // DELETE /{entity}/bulk-data/{category_id}/{file_id} - 204 No Content
 // ---------------------------------------------------------------------------
 
@@ -880,16 +926,16 @@ http::Result<http::NoContent> BulkDataHandlers::remove(const http::TypedRequest 
     return tl::unexpected(make_error(400, ERR_INVALID_REQUEST, "Missing category"));
   }
 
-  // Rosbags are managed by the fault system, not user-deletable.
-  if (category == "rosbags") {
-    return tl::unexpected(make_error(400, ERR_INVALID_PARAMETER,
-                                     "Category 'rosbags' does not support deletion. "
-                                     "Rosbags are managed by the fault system."));
-  }
-
   auto item_id = extract_bulk_data_id(req.path());
   if (item_id.empty()) {
     return tl::unexpected(make_error(400, ERR_INVALID_REQUEST, "Missing bulk-data ID"));
+  }
+
+  if (category == "rosbags") {
+    if (!rosbags_served(ctx_)) {
+      return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Unknown category: rosbags"));
+    }
+    return remove_recording(entity, path_info->entity_id, item_id);
   }
 
   auto * store = ctx_.bulk_data_store();

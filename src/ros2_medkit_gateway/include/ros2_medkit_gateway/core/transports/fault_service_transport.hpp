@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 
@@ -61,6 +62,16 @@ class FaultServiceTransport {
   /// The rosbag rows of faults that @p entity_fqn reported, each with its recording's `priority`.
   /// With @p all_recordings, every stored row; @p entity_fqn is then ignored.
   virtual FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings) = 0;
+
+  /// Delete one recording once every linked fault is CLEARED or HEALED. @p scope_fault_codes are the
+  /// recording's linked codes that put it in the caller's scope; none of them still linked answers kNotFound.
+  /// The default answers kUnavailable, so a transport without the service builds and its DELETE answers 503.
+  virtual RosbagDeleteResult delete_rosbag(const std::string & /*recording_id*/,
+                                           const std::vector<std::string> & /*scope_fault_codes*/) {
+    RosbagDeleteResult result;
+    result.error_message = "This fault manager transport does not delete recordings";
+    return result;
+  }
 
   /// FQN of the fault manager node these services belong to, for example `/fault_manager`.
   virtual std::string fault_manager_fqn() const = 0;

@@ -22,6 +22,7 @@ Each test creates its own database on it. An unreachable server fails the test.
 
 import os
 import pathlib
+import re
 import sys
 import urllib.parse
 import uuid
@@ -107,3 +108,24 @@ class TestRosbagQuotaPostgres(RetentionCase):
                 fm.output()[-3000:])
             self.assert_recording_gone('PG_A', bag)
             self.assertEqual(bag_dirs(self.storage), [])
+
+    def test_delete_of_a_cleared_recording(self):
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            bag = self.record(fm, 'PG_DELETE', 1)
+            self.assertTrue(self.client.clear('PG_DELETE').success)
+            self.assertEqual(self.client.get_fault('PG_DELETE').fault.status, 'CLEARED')
+            self.assertEqual(self.stored_rows(), [('PG_DELETE', bag)])
+            recording_id = os.path.basename(bag)
+            mark = fm.mark()
+            deleted = self.client.delete_rosbag(recording_id, ['PG_DELETE'])
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertEqual(deleted.error_code, '')
+            self.assertEqual(self.stored_rows(), [])
+            # The worker logs the line once the directory is removed.
+            removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
+            self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertFalse(os.path.exists(bag), f'{bag} is still on disk')
+            self.assertEqual(bag_dirs(self.storage), [])
+            again = self.client.delete_rosbag(recording_id, ['PG_DELETE'])
+            self.assertFalse(again.success)
+            self.assertEqual(again.error_code, 'not_found', again.error_message)

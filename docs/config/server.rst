@@ -845,8 +845,9 @@ Example:
 .. note::
 
    The ``rosbags`` category is available through the Fault Manager and cannot be
-   used for uploads or deletes. It is included in the category list whenever the Fault
-   Manager serves rosbags, which is always the case on the ROS 2 node.
+   used for uploads. A delete removes one recording once its faults are cleared or
+   healed (see :ref:`rest-rosbag-delete`). It is included in the category list whenever
+   the Fault Manager serves rosbags, which is always the case on the ROS 2 node.
 
 .. note::
 

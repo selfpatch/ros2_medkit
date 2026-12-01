@@ -67,6 +67,9 @@ constexpr const char * kTransitionHealed = "healed";
 /// its own start and stop.
 constexpr const char * kTransitionLoggingActivated = "logging_activated";
 constexpr const char * kTransitionLoggingDeactivated = "logging_deactivated";
+/// A client deleted a recording the fault is linked to. Recorded in every audit mode; its status is
+/// the fault's status at the delete.
+constexpr const char * kTransitionRosbagDeleted = "rosbag_deleted";
 // NOTE: there is deliberately no "ack" kind. The open fault_manager has no
 // acknowledge action separate from clearing: ~/clear_fault IS the acknowledge,
 // and it is recorded as kTransitionCleared (clear == ack). A separate "ack" kind
@@ -143,6 +146,10 @@ class FaultAuditLog {
   /// @return the monotonic seq assigned to the new record.
   int64_t append(const AuditEvent & event);
 
+  /// Append @p events in one transaction, the hash chain advanced per event: all or none.
+  /// @throws std::runtime_error when the transaction fails; no event is then stored.
+  void append_all(const std::vector<AuditEvent> & events);
+
   /// Walk the persisted chain oldest-first and validate every link.
   AuditVerifyResult verify() const;
 
@@ -185,6 +192,8 @@ class FaultAuditLog {
   std::optional<ChainHead> read_head_row_locked() const;
   ChainHead load_head_locked() const;
   void store_head_locked(const ChainHead & head_record);
+  /// Insert @p event as the record after @p prev, inside the caller's transaction. Returns the new head.
+  ChainHead insert_record_locked(const ChainHead & prev, const AuditEvent & event);
   /// Seal + prune the oldest segment if the retained count exceeds the limit.
   void rotate_if_needed_locked();
 
