@@ -47,6 +47,7 @@ import pytest
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import ros2_param
 import yaml
 
 SECURE_FILE = os.path.join(
@@ -256,16 +257,9 @@ def _bearer(token):
 _REFUSED = (ssl.SSLError, ConnectionError, http.client.HTTPException, OSError)
 
 
-def _param(verb, name, *value, timeout=45):
-    """Run `ros2 param <verb>` without the daemon; retry while discovery has not found the node."""
-    deadline = time.monotonic() + timeout
-    while True:
-        proc = subprocess.run(['ros2', 'param', verb, '--no-daemon', NODE, name, *value],
-                              capture_output=True, text=True, timeout=60)
-        out = proc.stdout + proc.stderr
-        if 'Node not found' not in out or time.monotonic() >= deadline:
-            return out
-        time.sleep(1)
+def _param(verb, *args):
+    """Run `ros2 param <verb>` on the gateway and return its output."""
+    return ros2_param(verb, NODE, *args)[1]
 
 
 class _Base(unittest.TestCase):
@@ -361,7 +355,9 @@ class TestSecureProfile(_Base):
         self.assertIn('<from MEDKIT_CLIENTS>', clients)
         for secret in secrets:
             self.assertNotIn(secret, jwt + clients)
-        self.assertNotIn(JWT_SECRET, _param('list', ''))
+        names = _param('list')
+        self.assertIn('auth.jwt_secret', names)
+        self.assertNotIn(JWT_SECRET, names)
 
     def test_auth_and_tls_keys_cannot_be_set_at_runtime(self):
         attempts = (('auth.require_auth_for', 'none'), ('server.tls.min_version', '"1.2"'))

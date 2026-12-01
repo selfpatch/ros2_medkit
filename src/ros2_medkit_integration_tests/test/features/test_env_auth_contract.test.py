@@ -54,6 +54,7 @@ from ros2_medkit_test_utils.constants import (
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 from ros2_medkit_test_utils.param_client import ParameterClient
+from ros2_medkit_test_utils.ros_graph import ros2_param
 
 CLOSED_PORT = get_test_port(0)
 DISABLED_PORT = get_test_port(1)
@@ -61,8 +62,6 @@ DISABLED_PORT = get_test_port(1)
 SWEEP_PORT = get_test_port(2)
 FILE_CLOSED_PORT = get_test_port(3)
 
-# How long `ros2 param` may spend discovering a gateway over DDS.
-PARAM_DISCOVERY_TIMEOUT = 30
 READY_LINE = 'Medkit Gateway ready on'
 START_LINE = 'Initializing ROS 2 Medkit Gateway'
 
@@ -196,39 +195,6 @@ def generate_test_description():
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _ros2_param(*args):
-    """Run `ros2 param ...` and return (rc, output).
-
-    The HTTP port answering says nothing about DDS discovery of the parameter
-    services. Where the verb takes `--timeout`, the CLI waits for the node in one
-    discovery. Humble's verbs do not, so the call repeats while the node is missing.
-    """
-    verb = args[0]
-    wait = ['--timeout', str(PARAM_DISCOVERY_TIMEOUT)] if _cli_waits_for_node(verb) else []
-    deadline = time.monotonic() + PARAM_DISCOVERY_TIMEOUT
-    while True:
-        completed = subprocess.run(
-            ['ros2', 'param', verb, '--no-daemon', *wait, *args[1:]],
-            capture_output=True, text=True, timeout=PARAM_DISCOVERY_TIMEOUT + 30, check=False,
-        )
-        output = completed.stdout + completed.stderr
-        if 'Node not found' not in output or time.monotonic() >= deadline:
-            return completed.returncode, output
-        time.sleep(1)
-
-
-_CLI_WAITS = {}
-
-
-def _cli_waits_for_node(verb):
-    """Return True when `ros2 param <verb>` takes `--timeout` to wait for the node."""
-    if verb not in _CLI_WAITS:
-        usage = subprocess.run(['ros2', 'param', verb, '--help'], capture_output=True,
-                               text=True, timeout=30, check=False).stdout
-        _CLI_WAITS[verb] = '--timeout' in usage
-    return _CLI_WAITS[verb]
-
 
 _PARAMS = {}
 
@@ -518,7 +484,7 @@ class TestIntrospectionAgreesWithEnforcement(GatewayTestCase):
                 '      enabled: false\n'
                 '    refresh_interval_ms: 4500\n'
             )
-        _, output = _ros2_param('load', self.NODE, path)
+        _, output = ros2_param('load', self.NODE, path)
         self.assertIn('read at start', output, output)
         self.assertEqual(_param_value(self.NODE, 'refresh_interval_ms'), 4500)
         self.assertIs(_param_value(self.NODE, 'auth.enabled'), True)
