@@ -901,6 +901,10 @@ if(BUILD_TESTING)
     OpenSSL::SSL
     OpenSSL::Crypto
   )
+  if(APPLE)
+    # Uses PluginRequest/PluginResponse symbols provided by the gateway at load time.
+    target_link_options(test_route_data_plugin PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
   install(TARGETS test_route_data_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
   # Minimal plugin with no provider query functions (only required exports)
