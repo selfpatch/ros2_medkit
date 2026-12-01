@@ -166,6 +166,8 @@ The build downloads libpqxx 7.10.7 from GitHub at configure time and links it st
 
 A wrong configuration stops the node at startup with exit code 1: a connection string libpq cannot parse, or a server that accepts the connection but does not allow creating the schema, or a table that lacks a column the node uses. A server that cannot be reached (including a wrong password or a missing database) does not stop it: the node runs without storage, services with an error field answer `Fault storage unavailable`, and `ReportFault` answers `accepted=false`. After a failed connection attempt, requests fail at once for 5 s and the next request tries again. An attempt waits at most 2 s per host address unless `connect_timeout` or `PGCONNECT_TIMEOUT` says otherwise, and a request on an open connection to a server that went off the network fails after `tcp_user_timeout` (5 s). With a libpq service, these values come from the service file. See `docs/config/fault-manager.rst` for the full table.
 
+A connection lost during the commit of a recording's metadata keeps the recording, because its row may be stored. If the row was not stored, the directory stays on disk, not listed and not counted against `snapshots.rosbag.max_total_storage_mb`, until it is removed by hand. When the connection is lost while `GetRosbag` or `ListRosbags` removes the rows of a recording whose directory is gone, the request fails and the node keeps running; the next request removes what is left.
+
 ## Near-Miss Series
 
 A **near miss** is a FAILED report that moved the debounce counter without the fault ending up

@@ -528,7 +528,8 @@ span can also legitimately exceed ``duration_sec + duration_after_sec``.
 
 If the metadata row cannot be stored, the bag is discarded rather than kept: retrieval is
 keyed by fault code and quota accounting enumerates rows, so a bag with no row would
-occupy disk that nothing can find and nothing can evict.
+occupy disk that nothing can find and nothing can evict. When the outcome of the commit is
+unknown (``kInDoubt``, PostgreSQL only), the bag is kept: its row may be stored.
 
 Known interval: between the empty-buffer flush and the moment the recording guard is
 published, the writer is being created - directory creation plus a storage-backend open.
@@ -545,7 +546,11 @@ in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`
 unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
 removed, once, so the caller decides what happens to the directory. A throw leaves every row as
 it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
-under the mutex in memory.
+under the mutex in memory. One exception: PostgreSQL throws ``RosbagCommitInDoubt`` when libpqxx
+does not know the outcome of the commit (``pqxx::in_doubt_error``, for example a connection lost
+during ``COMMIT``). The rows may then be either way, and the call is not retried. SQLite and memory
+never throw it. A store in doubt returns ``StoreResult::kInDoubt``, and ``RosbagCapture`` keeps the
+bag and logs one warning.
 
 A set must not insert and remove the same link, directly or through ``remove_recordings`` of an
 inserted row's recording id. The call throws ``std::invalid_argument`` before it changes a row.
@@ -649,7 +654,8 @@ depends on the path:
   own thread removes the cap victims, a new recording that lost the cap and the quota evictions,
   once the retention mutex is released and before "Bag file created" or "Bag file completed" is
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
-  thread.
+  thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
+  victim's directory can stay with no row when the commit was applied.
 - Clear and stale rows (the executor): the rows go inside the service call. The node's
   ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear service
   returns before a large bag is removed.

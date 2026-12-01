@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -214,6 +215,15 @@ struct RosbagApplyResult {
   std::vector<std::string> orphaned_paths;
 };
 
+/// Thrown by FaultStorage::apply_rosbag_changes() when the outcome of its commit is unknown: the
+/// rows may or may not have changed. Only PostgreSQL throws it.
+class RosbagCommitInDoubt : public std::runtime_error {
+ public:
+  explicit RosbagCommitInDoubt(const std::string & detail)
+    : std::runtime_error("the commit outcome is unknown: " + detail) {
+  }
+};
+
 /// Check the precondition of FaultStorage::apply_rosbag_changes() the same way in every backend.
 /// @throws std::invalid_argument when @p changes inserts and removes the same link, directly or
 ///         through remove_recordings of an inserted row's recording id
@@ -387,7 +397,8 @@ class FaultStorage {
   /// Apply a set of rosbag row changes in one transaction. The only write of the rosbag rows;
   /// core::RosbagRetention makes every retention decision on top of it.
   ///
-  /// - All or nothing: when anything throws, no row has changed.
+  /// - All or nothing: when anything throws, no row has changed. Except RosbagCommitInDoubt, which
+  ///   only PostgreSQL throws: the rows may then be either way. SQLite and memory never throw it.
   /// - Applies no per-fault cap.
   /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
   /// - Precondition: the set never inserts and removes the same link, directly or through
