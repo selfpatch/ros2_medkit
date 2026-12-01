@@ -12,16 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
-from lerobot_medkit import from_dict, load
+from lerobot_medkit import default_yaml, from_dict, load
+from lerobot_medkit.config import print_defaults
 import pytest
-
-SHIPPED = os.path.join(os.path.dirname(__file__), '..', 'config', 'medkit.yaml')
+import yaml
 
 
 def test_shipped_file_is_the_defaults():
-    assert load(SHIPPED) == from_dict({})
+    assert from_dict(yaml.safe_load(default_yaml())) == from_dict({})
+
+
+def test_printed_defaults_load_as_the_defaults(tmp_path, capsys):
+    print_defaults([])
+    path = tmp_path / 'medkit.yaml'
+    path.write_text(capsys.readouterr().out)
+    assert load(str(path)) == from_dict({})
+
+
+def test_print_defaults_takes_no_arguments():
+    with pytest.raises(SystemExit):
+        print_defaults(['medkit.yaml'])
 
 
 def test_with_or_without_top_key():
