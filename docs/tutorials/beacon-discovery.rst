@@ -196,8 +196,11 @@ A minimal node that publishes beacon hints:
 
 The ``stamp`` field is used for TTL calculation. If the stamp is non-zero,
 the plugin computes the message age by comparing the stamp against the
-system clock and back-projects into ``steady_clock`` domain. If the stamp
-is zero, the plugin falls back to using reception time.
+gateway node's clock and back-projects into ``steady_clock`` domain. The
+gateway node's clock is simulation time when the gateway runs with
+``use_sim_time``, and system time otherwise, so stamp hints with the same
+clock as the gateway. If the stamp is zero, the plugin falls back to using
+reception time.
 
 CMakeLists.txt Dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
