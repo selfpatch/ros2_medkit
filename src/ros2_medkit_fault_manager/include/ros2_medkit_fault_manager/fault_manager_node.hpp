@@ -205,6 +205,11 @@ class FaultManagerNode : public rclcpp::Node {
 
   void arm_retention_timer();
 
+  /// One pass of the age sweep, on the retention worker: the rows go under the retention mutex,
+  /// the directories after it is released. Logs `retention sweep: now=<ns> removed=<links>`, with
+  /// the time the pass decided with.
+  void sweep_expired_recordings();
+
   /// Create snapshot configuration from the validated config
   SnapshotConfig create_snapshot_config();
 

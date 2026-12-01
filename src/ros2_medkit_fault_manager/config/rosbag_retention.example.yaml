@@ -5,8 +5,9 @@
 #   fault code, then severity.<SEVERITY> of the fault, then defaults, then the built-in value.
 # Fields: priority (integer 0-1000, built-in 0), over_quota (keep or drop, built-in keep),
 # max_bags (integer 0 or more, built-in snapshots.rosbag.max_bags_per_fault), keep_first (true or
-# false, built-in false), on_healed (keep or delete, built-in keep) and on_cleared (keep or delete,
-# built-in: the clear default below).
+# false, built-in false), on_healed (keep or delete, built-in keep), on_cleared (keep or delete,
+# built-in: the clear default below) and max_age_sec (keys active, healed, cleared; seconds, built-in
+# 0 = no limit; each key falls through on its own, an explicit 0 wins).
 # max_bags is the number of recordings kept per fault code, 0 = no cap. Over the cap the oldest
 # recording goes; with keep_first and a max_bags of 2 or more the first recording stays and the
 # second oldest goes. "First" is the oldest recording of the fault code still stored. keep_first
@@ -16,6 +17,11 @@
 # snapshots.rosbag.auto_cleanup is true and its max_bags is 1. A fault turned from HEALED into
 # CLEARED at startup, because healing is now disabled, loses its recordings only with an explicit
 # on_cleared: delete. A recording shared by a burst loses only the link of that fault.
+# max_age_sec deletes a fault's recordings when the fault is in that status (active: PREFAILED,
+# PREPASSED or CONFIRMED) and its last FAILED report is older than the limit; a new FAILED report
+# starts the age again. A shared recording loses only that fault's link. The age sweep runs every
+# sweep_interval_sec (1-86400, default 60), only when a max_age_sec key is above 0. The age uses
+# the system clock: start the fault manager after time synchronisation.
 # A new recording evicts only recordings of equal or lower priority: lowest priority first, then
 # cleared, healed, active; inside that, a recording kept by keep_first after the others, then
 # oldest first. If it still does not fit, keep stores it over the quota and drop discards it alone.
@@ -31,9 +37,13 @@ fault_manager:
     snapshots:
       rosbag:
         retention:
+          sweep_interval_sec: 60
           defaults:
             priority: 10
             over_quota: keep
+            max_age_sec:
+              healed: 604800
+              cleared: 86400
           severity:
             # Severity names: INFO, WARN, ERROR, CRITICAL.
             INFO:
@@ -44,6 +54,9 @@ fault_manager:
               priority: 100
               over_quota: keep
               max_bags: 5
+              max_age_sec:
+                healed: 0
+                cleared: 0
           fault_codes:
             # A fault code has no dot here. Hyphens are allowed.
             MOTOR-STALL:
