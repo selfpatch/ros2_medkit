@@ -565,10 +565,19 @@ Rosbag retention
 ``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex:
 
 - ``store``: drops the rows of faults the storage holds as cleared (``auto_cleanup`` with a
-  ``max_bags_per_fault`` of 1), applies the per-fault cap in the same change set as the insert,
+  ``max_bags`` of 1), applies the per-fault cap in the same change set as the insert,
   then the quota. One hold covers all three, so a clear finds the store either before its check
-  or after its quota step. A new row that loses the cap is not inserted, and its directory is
-  removed like any other the cap frees. Without rules (``RetentionMode::kUnconfigured``) the quota
+  or after its quota step. One store reads each distinct fault once (``fault_facts``, a cache per
+  decision) and uses that read for the clear default, the cap and the rank.
+  The cap of a fault code is its rule's ``max_bags`` in ``kConfigured``, resolved with the fault's
+  current severity, and ``max_bags_per_fault`` otherwise. ``0`` means no cap. With ``keep_first``
+  and a cap of 2 or more the first link of the code (the oldest stored link, in the backends' order
+  ``created_at_ns`` then insertion, read before the change) is never a cap loser, so an incoming row
+  that upserts it does not make another link first. ``keep_first`` with a cap below 2 is ignored, with
+  one warning per fault code and store. A fault that cannot be read is not capped in that store and
+  keeps its row, with one warning per fault and store, also when the clear default read it first. A
+  new row that loses the cap is not inserted, and its directory is removed like any other the cap
+  frees. Without rules (``RetentionMode::kUnconfigured``) the quota
   evicts the oldest recordings first. With rules (``kConfigured``) the store decides everything
   before it applies anything: it predicts the total after the insert and the cap (the sum per path
   of the largest row, the storage's own rule), picks the recordings the new one may evict, and
@@ -591,12 +600,18 @@ Rosbag retention
   and metadata overhead, and the retention counts a pending recording only while no stored row
   names its path. The store still decides with the measured size. A refusal leaves the
   ring buffer in place. The size is an estimate: a recording that grows past it in its post-roll is
-  dropped at the store.
+  dropped at the store. What the cap frees is computed with the triggering fault code's ``max_bags``
+  and ``keep_first``: the codes that join the recording later are not known when it opens.
+- ``deletes_recordings_on_clear``: whether a clear deletes a fault's recordings, ``auto_cleanup`` and a
+  ``max_bags`` of 1 (the fault's rule in ``kConfigured``, else ``max_bags_per_fault``). The private
+  ``clear_deletes`` decides it with the retention mutex held, for the store's ``row_still_wanted`` and
+  for this locked call, which ``RosbagCapture::on_fault_cleared`` makes. A fault that cannot be read
+  keeps its recordings.
 - ``recording_priority``: the priority of a stored recording.
 - ``recording_priorities``: the priority of each of several recordings, for ``ListRosbags``. One
   read of the rosbag rows and one read per distinct fault code, however many recordings.
-- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` decides whether a
-  clear removes recordings at all.
+- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` calls it only when
+  ``deletes_recordings_on_clear`` says so.
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for
   ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
   so this cleanup runs then too.
@@ -638,7 +653,11 @@ The rank of a recording is read from the rows as they will be after the insert a
 - status: active when any linked fault is PREFAILED, PREPASSED or CONFIRMED, else healed when any is
   HEALED, else cleared.
 
-The eviction order is priority ascending, then cleared, healed, active, then oldest first. The
+The eviction order is priority ascending, then cleared, healed, active, then unprotected before
+protected, then oldest first. A recording is protected when it is the first stored recording of at
+least one of its fault codes whose rule has ``keep_first`` with a cap of 2 or more. Protection is
+computed once per store from the rows before that store's changes: a recording that becomes first
+because an earlier victim of the same store was removed is protected from the next store on. The
 candidates are every stored recording except the new one and the paths the cap removes in the same
 store, limited to a priority less than or equal to the new recording's. A read that only the rank
 needs and that fails makes the store fall back to the insert and the cap alone, with ``quota_failed``.
@@ -665,7 +684,7 @@ depends on the path:
 Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
 removal after it succeeded. No line announces a removal that has not happened yet:
 
-- a cap victim: ``Recording removed: <recording_id> (max_bags_per_fault)``;
+- a cap victim: ``Recording removed: <recording_id> (its max_bags)``;
 - a recording of a cleared fault: ``Recording removed: <recording_id> (fault cleared)``;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;

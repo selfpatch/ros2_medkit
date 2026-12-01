@@ -31,7 +31,7 @@ namespace ros2_medkit_fault_manager::core {
 
 /// Retention settings of the rosbag recordings (`snapshots.rosbag.*`).
 struct RosbagRetentionLimits {
-  size_t max_bags_per_fault{1};                  ///< Recordings kept per fault code, 0 = unlimited
+  size_t max_bags_per_fault{1};                  ///< Cap of a fault code no max_bags rule sets, 0 = no cap
   size_t max_total_bytes{500ULL * 1024 * 1024};  ///< Quota over every recording
   bool auto_cleanup{true};                       ///< A cleared fault loses its recordings
 };
@@ -51,9 +51,9 @@ struct RetentionPolicyState {
 
 /// Why a recording's directory is no longer named by any row.
 enum class RemovalReason {
-  kCap,      ///< The per-fault cap (max_bags_per_fault)
+  kCap,      ///< The per-fault cap (max_bags)
   kQuota,    ///< The quota (max_total_storage_mb)
-  kCleared,  ///< The fault was cleared (auto_cleanup)
+  kCleared,  ///< The fault was cleared (auto_cleanup with a max_bags of 1)
   kStale,    ///< The directory was already missing
 };
 
@@ -137,7 +137,8 @@ class RosbagRetention {
 
   /// Store the rows of one recording. In one hold of the mutex: drop the rows of faults the
   /// storage holds as cleared, apply the per-fault cap together with the insert, then the quota.
-  /// With rules the quota evicts by priority and may drop the new recording instead.
+  /// With rules the cap of each fault code is its rule's max_bags and keep_first, and the quota
+  /// evicts by priority and may drop the new recording instead.
   /// Precondition: no stored row names the recording's path, except links that @p rows upsert.
   /// Precondition: every row carries `recording_id == rosbag_recording_id(file_path)`, not empty.
   /// Never throws.
@@ -148,6 +149,11 @@ class RosbagRetention {
   /// @throws the first storage failure; the evictions before it stay applied
   /// @return The paths to unlink, in eviction order
   std::vector<std::string> evict_over_quota(size_t max_bytes, const std::string & keep_recording_id = {});
+
+  /// Whether a clear of @p fault_code deletes its recordings: auto_cleanup and a max_bags of 1. The
+  /// max_bags is the fault's own rule in kConfigured, else max_bags_per_fault. False when the fault
+  /// cannot be read. Never throws.
+  bool deletes_recordings_on_clear(const std::string & fault_code);
 
   /// Remove every row of @p fault_code. The caller decides whether a clear removes recordings.
   /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
@@ -170,38 +176,54 @@ class RosbagRetention {
   using FactsCache = std::unordered_map<std::string, FaultFacts>;
 
   /// The store without rules: quota eviction oldest first.
-  StoreOutcome store_oldest_first(const std::vector<RosbagFileInfo> & rows);
+  StoreOutcome store_oldest_first(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state,
+                                  FactsCache & cache);
 
   /// The store with rules (kConfigured) or in degrade (kDegraded).
-  StoreOutcome store_ranked(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state);
+  StoreOutcome store_ranked(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state,
+                            FactsCache & cache);
 
   /// What the quota does with a new recording, decided before anything is applied.
   /// @throws a failure of a read the decision needs
   QuotaDecision decide_quota(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
-                             const RetentionPolicyState & state);
+                             const RetentionPolicyState & state, FactsCache & cache);
 
   /// Apply @p changes of a store. Lists the directories no row names any more in @p outcome.
   /// False when the apply throws: kInDoubt in @p outcome for RosbagCommitInDoubt, else kStoreFailed.
   bool apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                    const std::unordered_map<std::string, std::string> & recording_ids, StoreOutcome & outcome);
 
-  /// Severity, rule and status of a fault as the storage holds it now. A fault the storage does
-  /// not hold counts as cleared with severity INFO.
-  /// @throws a storage failure
+  /// Rule and status of a fault as the storage holds it now, read once per @p cache. A fault the
+  /// storage does not hold counts as cleared with severity INFO. Without a policy the rule is the
+  /// built-in one.
+  /// @throws a storage failure, also for a read that failed earlier with the same @p cache
   FaultFacts fault_facts(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
 
   /// The rank of a recording from the faults its rows link.
   RecordingRank rank_of(const RetentionPolicyState & state, const std::vector<std::string> & fault_codes,
                         FactsCache & cache);
 
-  /// Whether a fault keeps its row: false only under auto_cleanup with a cap of exactly 1, for a
-  /// fault the storage holds as cleared. A fault that cannot be read keeps its row.
-  bool row_still_wanted(const std::string & fault_code);
+  /// Whether a clear of @p fault_code deletes its recordings (deletes_recordings_on_clear).
+  /// Expects mutex_ held.
+  /// @throws a failure of the fault read
+  bool clear_deletes(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
 
-  /// The insert and the per-fault cap removals of @p rows, as one change set. Fills
-  /// @p recording_ids with the recording id of every path it read or was given.
+  /// Log a failed read of @p fault_code once per @p cache: the row check and the cap of one store
+  /// share the line.
+  void warn_unreadable(const RetentionPolicyState & state, const std::string & fault_code, const std::string & error,
+                       FactsCache & cache);
+
+  /// Whether a fault keeps its row: false only when its clear deletes its recordings and the
+  /// storage holds it as cleared. A fault that cannot be read keeps its row.
+  bool row_still_wanted(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+
+  /// The insert and the per-fault cap removals of @p rows, as one change set. In kConfigured each
+  /// fault code takes the cap of its rule, a code whose fault cannot be read is not capped, and
+  /// with @p store_logs the store's warnings are logged. Fills @p recording_ids with the recording
+  /// id of every path it read or was given.
   /// @throws a failure of the cap read
-  RosbagChangeSet cap_changes(const std::vector<RosbagFileInfo> & rows,
+  RosbagChangeSet cap_changes(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state,
+                              FactsCache & cache, bool store_logs,
                               std::unordered_map<std::string, std::string> & recording_ids);
 
   /// Quota eviction. @p out holds what was applied, also when this throws.

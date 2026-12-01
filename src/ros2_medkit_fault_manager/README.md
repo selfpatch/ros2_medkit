@@ -134,11 +134,16 @@ parameter list and recording lifecycle.
 
 #### Rosbag Retention Rules
 
-`snapshots.rosbag.retention.*` sets a `priority` (0-1000) and an `over_quota` choice (`keep` or `drop`)
-per fault, from four levels: fault code, the first matching pattern of `pattern_order`, severity, defaults.
-They are read at startup and validated. A new recording evicts only recordings of equal or lower priority,
-lowest priority first, then cleared before healed before active, then oldest. A recording that still does not
-fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and deletes nothing.
+`snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a
+`max_bags` cap and `keep_first` per fault, from four levels: fault code, the first matching pattern of
+`pattern_order`, severity, defaults. They are read at startup and validated. Each fault code keeps at most its
+rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
+`max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
+the fault code still stored. With `auto_cleanup`, a clear deletes a fault's recordings only when its `max_bags`
+is 1. A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
+before healed before active, then a recording `keep_first` protects after the others, then oldest. A recording
+that still does not fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and
+deletes nothing.
 A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
 the next fault). With an invalid configuration the quota is a hard stop for new recordings and nothing is
 evicted for it. Without any retention parameter the quota evicts the oldest recordings first.
