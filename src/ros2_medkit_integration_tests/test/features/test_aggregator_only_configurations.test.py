@@ -72,6 +72,9 @@ from launch import LaunchDescription
 from launch.actions import SetEnvironmentVariable, TimerAction
 import launch_ros.actions
 import launch_testing.actions
+import rclpy
+from rclpy.context import Context
+from rclpy.node import Node
 import requests
 from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
@@ -295,22 +298,25 @@ class AggregatorOnlyConfigurationsTest(unittest.TestCase):
         # A manifest App exists before its node does, and an App with no live
         # binding contributes no parameters, so presence alone would let a
         # collection read run against an entity that is legitimately empty.
-        cls._wait_for_apps(PRIMARY_URL, {LOCAL_APP}, 'primary')
+        cls._wait_for_apps(PRIMARY_URL, {LOCAL_APP}, 'primary', PRIMARY_DOMAIN_ID)
         cls._wait_for_apps(
-            PEER_URL, {PEER_CALIBRATION_APP, PEER_PRESSURE_APP}, 'peer')
+            PEER_URL, {PEER_CALIBRATION_APP, PEER_PRESSURE_APP}, 'peer', PEER_DOMAIN_ID)
         cls._wait_until_merged()
 
     @classmethod
-    def _wait_for_apps(cls, base_url, required, label):
+    def _wait_for_apps(cls, base_url, required, label, domain_id):
         """Block until `required` Apps are present AND bound to a live node."""
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        online = set()
+        items = []
         while time.monotonic() < deadline:
             try:
                 response = requests.get(f'{base_url}/apps', timeout=5)
                 if response.status_code == 200:
+                    items = response.json().get('items', [])
                     online = {
                         item.get('id')
-                        for item in response.json().get('items', [])
+                        for item in items
                         if item.get('x-medkit', {}).get('is_online')
                     }
                     if required <= online:
@@ -318,8 +324,56 @@ class AggregatorOnlyConfigurationsTest(unittest.TestCase):
             except requests.RequestException:
                 pass
             time.sleep(DISCOVERY_INTERVAL)
+        states = dict.fromkeys(required, 'absent')
+        states.update({
+            item.get('id'): item.get('x-medkit')
+            for item in items if item.get('id') in required
+        })
         raise AssertionError(
-            f'{label}: {required} not online within {DISCOVERY_TIMEOUT}s')
+            f'{label}: {sorted(required - online)} of {sorted(required)} not online within '
+            f'{DISCOVERY_TIMEOUT}s. Last /apps state: {states}. '
+            f'/health: {cls._discovery_health(base_url)}. '
+            f'ROS graph of domain {domain_id}: {cls._ros_graph(domain_id)}')
+
+    @staticmethod
+    def _ros_graph(domain_id):
+        """Return the nodes and topics a new participant on `domain_id` sees.
+
+        It waits until it sees a gateway node, so the answer is not taken
+        before its own discovery has run.
+        """
+        context = Context()
+        rclpy.init(context=context, domain_id=domain_id)
+        try:
+            node = Node('aggregator_only_graph_probe', context=context)
+            nodes = []
+            deadline = time.monotonic() + DISCOVERY_TIMEOUT
+            while time.monotonic() < deadline:
+                nodes = sorted(
+                    f"{namespace.rstrip('/')}/{name}"
+                    for name, namespace in node.get_node_names_and_namespaces()
+                    if name != 'aggregator_only_graph_probe'
+                )
+                if any('gateway' in fqn for fqn in nodes):
+                    break
+                time.sleep(DISCOVERY_INTERVAL)
+            topics = sorted(name for name, _ in node.get_topic_names_and_types())
+            return {'nodes': nodes, 'topics': topics}
+        finally:
+            rclpy.shutdown(context=context)
+
+    @staticmethod
+    def _discovery_health(base_url):
+        """Return the discovery report and node warnings of `/health`."""
+        try:
+            body = requests.get(f'{base_url}/health', timeout=5).json()
+        except (requests.RequestException, ValueError) as error:
+            return f'unreadable ({error})'
+        warnings = [
+            warning for warning in body.get('warnings', [])
+            if warning.get('code') == 'unmanifested_nodes'
+        ]
+        return {'discovery': body.get('discovery'), 'warnings': warnings}
 
     @classmethod
     def _wait_until_merged(cls):
