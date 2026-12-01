@@ -4,20 +4,47 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot-medkit"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Put a LeRobot policy in ros2_medkit, from inside LeRobot"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "selfpatch" }]
 requires-python = ">=3.12"
-dependencies = ["numpy", "pyyaml"]
+dependencies = ["numpy>=1.26", "pyyaml>=6.0"]
+keywords = ["lerobot", "ros2", "ros2_medkit", "diagnostics", "robotics", "fault"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/selfpatch/ros2_medkit/tree/main/src/lerobot-medkit"
+Source = "https://github.com/selfpatch/ros2_medkit"
+Issues = "https://github.com/selfpatch/ros2_medkit/issues"
+Example = "https://github.com/selfpatch/ros2_medkit/tree/main/examples/lerobot-so101"
 
 [project.optional-dependencies]
 # rclpy and the ROS messages come from a sourced ROS 2 workspace, not from PyPI.
-lerobot = ["lerobot>=0.7"]
+# lerobot-medkit-rollout wraps lerobot-rollout's internals: tested with 0.7 only.
+lerobot = ["lerobot>=0.7,<0.8"]
 test = ["pytest"]
 
 [project.scripts]
 lerobot-medkit-rollout = "lerobot_medkit.rollout:main"
+lerobot-medkit-config = "lerobot_medkit.config:print_defaults"
 
 [tool.setuptools]
 packages = ["lerobot_medkit"]
+
+[tool.setuptools.dynamic]
+version = { attr = "lerobot_medkit.__version__" }
+
+[tool.setuptools.package-data]
+lerobot_medkit = ["medkit.yaml"]

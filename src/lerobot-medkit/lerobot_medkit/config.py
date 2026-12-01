@@ -19,7 +19,9 @@ another backend adds its own section and the rest stays the same.
 """
 
 import dataclasses
+import importlib.resources
 import re
+import sys
 
 TRANSPORTS = ('rclpy', 'none')
 SEVERITIES = ('info', 'warn', 'error', 'critical')
@@ -230,3 +232,16 @@ def load(path):
 
     with open(path) as f:
         return from_dict(yaml.safe_load(f))
+
+
+def default_yaml():
+    """Return the shipped configuration file: every key, with its default, commented."""
+    return importlib.resources.files('lerobot_medkit').joinpath('medkit.yaml').read_text()
+
+
+def print_defaults(argv=None):
+    """`lerobot-medkit-config`: print the shipped configuration, to start a file from."""
+    args = sys.argv[1:] if argv is None else argv
+    if args:
+        sys.exit('usage: lerobot-medkit-config > medkit.yaml')
+    sys.stdout.write(default_yaml())
