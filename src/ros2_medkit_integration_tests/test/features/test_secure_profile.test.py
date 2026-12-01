@@ -259,7 +259,7 @@ _REFUSED = (ssl.SSLError, ConnectionError, http.client.HTTPException, OSError)
 
 def _param(verb, *args):
     """Run `ros2 param <verb>` on the gateway and return its output."""
-    return ros2_param(verb, NODE, *args)[1]
+    return ros2_param(verb, NODE, *args, timeout=45)[1]
 
 
 class _Base(unittest.TestCase):

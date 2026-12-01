@@ -143,7 +143,7 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
     if _cli_waits_for_node(verb):
         wait = ['--timeout', str(int(timeout))]
     else:
-        wait = ['--spin-time', str(PARAM_SPIN_TIME_SEC)]
+        wait = ['--spin-time', str(min(PARAM_SPIN_TIME_SEC, timeout))]
     deadline = time.monotonic() + timeout
     while True:
         completed = subprocess.run(
