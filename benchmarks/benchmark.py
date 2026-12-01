@@ -1143,7 +1143,8 @@ def cmd_quick(args):
         folder = _lane_dir(argparse.Namespace(out_tag=run.get('tag')), run['lane'])
         print(f'quick: {folder} ...', flush=True)
         lane_args = argparse.Namespace(strict=getattr(args, 'strict', False), run_dir=None,
-                                       preset=None, cpu=args.cpu, **run['args'])
+                                       preset=None, cpu=args.cpu, out_tag=run.get('tag'),
+                                       **run['args'])
         try:
             commands[run['lane']](lane_args, root=shared)
         except SystemExit as exc:
