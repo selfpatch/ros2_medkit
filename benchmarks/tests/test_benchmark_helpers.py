@@ -217,3 +217,11 @@ def test_whole_seconds_requires_one_or_more():
     for bad in ('0.5', '1.5', '0', '-3', 'nan'):
         with pytest.raises(argparse.ArgumentTypeError):
             bm._whole_seconds(bad)
+
+
+def test_size_cell_missing_when_fault_manager_not_measured():
+    from benchmarks.lib.quick import _resources
+    cell = {'uss_kib_median': 30000.0, 'cpu_cores_median': 0.1, 'fm_status': 'failed'}
+    assert _resources(cell) is None
+    ok = dict(cell, fm_status='ok', fm_uss_kib_median=12000.0, fm_cpu_cores_median=0.0)
+    assert 'fm' in _resources(ok)

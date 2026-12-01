@@ -34,7 +34,7 @@ in a folder next to it.
 |---|---|---|
 | Gateway and fault manager memory and CPU at 10, 50, 100 and 200 nodes (2 topics each) and at 10 and 20 topics per node (50 nodes), with the fitted growth over the node count; a second column with MCAP recording on | `scaling`, `footprint` | 10 s window after warm-up, 1 repeat |
 | Request load: p50, p95, failed requests, gateway CPU and memory for no load, 8, 32 and 64 clients | `load` | 20 s per level |
-| Fault bursts of 1, 4 and 16 faults, snapshots only and with MCAP recording: peaks of gateway and fault manager, capture time, recordings, disk per recording | `fault`, `disk` | 20 s window |
+| Fault bursts of 1, 4 and 16 faults, snapshots only and with MCAP recording: peaks of gateway and fault manager, recordings written, disk per recording | `fault`, `disk` | 20 s window |
 | Delay of time-critical nodes | `jitter` | 30 s per scenario |
 
 The recording column is the standing cost of MCAP recording: with
@@ -81,15 +81,15 @@ result as an estimate.
 | `sweep` | Footprint and CPU for each gateway config variant (one setting changed off the default). |
 | `heap` | The gateway's USS over the window (from `/proc`) and, from heaptrack, its peak heap, the memory leaked at exit and the top allocation call-sites. |
 | `memcheck` | valgrind memcheck on a short controlled run: definitely/indirectly lost bytes. |
-| `load` | Footprint, CPU, threads and request latency (p50/p95) under M concurrent HTTP clients (off/light/heavy). |
-| `fault` | Snapshot-capture impact as a burst (peak memory/CPU, capture duration, recovery; for the fault manager the settle time and whether it retains the memory) vs fault count N, with and without rosbag. |
+| `load` | Footprint, CPU, threads and request latency (p50/p95) under M concurrent HTTP clients (off/light/heavy/xheavy). |
+| `fault` | Snapshot-capture impact as a burst (peak memory/CPU, time above the baseline band, recovery; for the fault manager the settle time and whether it retains the memory) vs fault count N, with and without rosbag. |
 | `disk` | Installed size of the Medkit packages, fault store growth, bytes per captured fault, ROS log growth. |
 | `jitter` | `cyclictest` scheduling latency alone and next to a loaded Medkit. |
 | `all` | `footprint`, `scaling`, `sweep`, `heap` and `fault`, and one combined report. |
 | `compare`, `update-baseline` | Compare a run with a baseline of your own, or write one (see [Baselines](#baselines-and-compare)). |
 
 `footprint`, `scaling` and `sweep` measure steady state; `load` adds an HTTP-client dimension
-(and `--load light|heavy` composes onto `footprint`); `fault` measures a transient burst, not
+(and `--load light|heavy|xheavy` composes onto `footprint`); `fault` measures a transient burst, not
 steady state.
 
 ```bash
@@ -224,7 +224,7 @@ are not committed: the folder is gitignored.
   "definitely lost" count. Both run the gateway alone. A failed `heap` run exits 1.
 - **load** - footprint, CPU, threads and p50/p95 request latency under M concurrent HTTP
   clients (light: 8 clients, 5 requests/s each; heavy: 32 clients, 10 requests/s each and 4
-  event streams); the thread count, not latency, is the efficiency signal. A response with
+  event streams; xheavy: 64 clients, 20 requests/s each and 4 event streams); the thread count, not latency, is the efficiency signal. A response with
   status 400 or above counts as an error (`error_count`, `error_rate` per level). The benchmark
   gateway runs with `sse.max_clients` and `server.http_thread_pool_size` raised to hold the 4
   streams; a level that held fewer open is `partial`.

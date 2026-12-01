@@ -223,7 +223,8 @@ def _write_metadata(out_dir, args, cell_meta, refresh_ms):
     meta['high_host_load'] = load_info['high_host_load']
     # What was measured: compare refuses a baseline with a different setup.
     meta['setup'] = {'demo': SUBSTRATE,
-                     'fault_manager': runner_fm_sampled(meta)}
+                     'fault_manager': runner_fm_sampled(meta),
+                     'rosbag': bool(getattr(args, 'rosbag', False))}
     (out_dir / 'run_metadata.json').write_text(json.dumps(meta, indent=2, default=str))
     return meta
 
@@ -272,8 +273,7 @@ def _footprint_substrate(args):
         getattr(args, 'plugin', None), getattr(args, 'plugin_param', None),
         getattr(args, 'gateway_param', None), getattr(args, 'extra_cmd', None))
     env = dict(os.environ, **size_env(resolve_size(args)), **extra)
-    if getattr(args, 'rosbag', False):
-        env['BENCH_ROSBAG'] = '1'
+    env['BENCH_ROSBAG'] = '1' if getattr(args, 'rosbag', False) else '0'
     return SYN_COMPOSE, 'bench', 'gateway_node', '/api/v1', env, DEFAULT_REFRESH_MS
 
 
@@ -359,8 +359,7 @@ def _syn_cell(entities, args, out, tag, refresh_ms=DEFAULT_REFRESH_MS):
                BENCH_TOPICS_PER_NODE=str(args.topics_per_node),
                BENCH_MSG_TYPES=str(args.msg_types),
                BENCH_GATEWAY_PARAMS_JSON=json.dumps({'refresh_interval_ms': refresh_ms}))
-    if getattr(args, 'rosbag', False):
-        env['BENCH_ROSBAG'] = '1'
+    env['BENCH_ROSBAG'] = '1' if getattr(args, 'rosbag', False) else '0'
     cell = runner.run_cell(SYN_COMPOSE, f'bench_syn_{tag}', 'bench', 'gateway_node',
                            '/api/v1', GATEWAY_PORT, env, args.duration, args.interval,
                            str(out / f'{tag}.csv'))

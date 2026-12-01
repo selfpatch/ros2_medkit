@@ -170,7 +170,7 @@ def test_render_fault_markdown_has_required_columns():
     assert 'N faults' in md
     assert 'mode' in md
     assert 'peak USS delta' in md
-    assert 'capture duration' in md
+    assert 'time above baseline band' in md
     assert 'rosbag got/N' in md
     assert '1/1' in md    # rosbag_got/rosbag_total for rosbag mode
     assert 'n/a' in md    # no rosbag for data mode
@@ -210,7 +210,7 @@ def test_signal_capture_grows_with_n():
          'peak_uss_delta_mib': 0.5, 'rosbag_got': 0, 'rosbag_total': 0},
     ]
     signals = _fault_optimization_signals(rows)
-    assert any('capture duration' in s for s in signals)
+    assert any('time above the baseline band' in s for s in signals)
 
 
 def test_signal_rosbag_contention():

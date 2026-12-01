@@ -30,9 +30,11 @@ RECORDING_NOTE = (
     'MCAP recording is `snapshots.rosbag.enabled` at the fault manager defaults: topics mode '
     '`entity`, so it subscribes to every topic on the graph and keeps the last 5 s '
     '(`duration_sec`) in a ring buffer capped at 256 MB (`max_buffer_mb`), and writes nothing '
-    'until a fault. The synthetic topics are std_msgs String and Int32, geometry_msgs Twist, '
-    'sensor_msgs Imu and LaserScan, published with empty default contents at 2 Hz each, so '
-    'the buffer is small; a real robot with large messages buffers more.')
+    'until a fault. Each node publishes its topics in turn as std_msgs String, std_msgs Int32 '
+    'and geometry_msgs Twist (`msg_types` 3): a node with 2 topics uses String and Int32, a '
+    'node with 10 or 20 topics cycles through all three. The messages have empty default '
+    'contents and go out at 2 Hz per topic, so the buffer is small; a real robot with large '
+    'messages buffers more.')
 
 
 def quick_runs():
@@ -114,10 +116,10 @@ def _resources(cell):
     """Return one table cell: gateway and fault manager memory and CPU."""
     if not cell or 'uss_kib_median' not in cell:
         return None
-    text = f"gw {_mib(cell['uss_kib_median'])}, {cell['cpu_cores_median']:.2f} cores"
-    if cell.get('fm_status') == 'ok' and 'fm_uss_kib_median' in cell:
-        text += (f"; fm {_mib(cell['fm_uss_kib_median'])}, "
-                 f"{cell['fm_cpu_cores_median']:.2f} cores")
+    if cell.get('fm_status') != 'ok' or 'fm_uss_kib_median' not in cell:
+        return None  # a cell without a measured fault manager is not a result
+    text = (f"gw {_mib(cell['uss_kib_median'])}, {cell['cpu_cores_median']:.2f} cores; "
+            f"fm {_mib(cell['fm_uss_kib_median'])}, {cell['fm_cpu_cores_median']:.2f} cores")
     if not cell.get('steady', True):
         text += ' (not steady)'
     return text
@@ -202,8 +204,10 @@ def _requests_section(run_dir):
                     rows)
     args = (meta or {}).get('args', {})
     note = _lane_state(run_dir, 'load', s)
-    lines += ['', f'_Method: load lane, in-container HTTP clients on /components, /apps and '
-              f"/areas, {args.get('repeats', 1)} repeat(s) of {args.get('duration', '?')} s per "
+    lines += ['', '_Method: load lane, in-container HTTP clients, each cycling through GET '
+              '/components, /apps and /areas (the heavy and xheavy levels add the data of the '
+              f"first component), {args.get('repeats', 1)} repeat(s) of "
+              f"{args.get('duration', '?')} s per "
               'level after the warm-up gate, each in a fresh container, counted from the start '
               'of the window; the gateway runs with room for the event streams; graph of 50 '
               'nodes x 2 topics.' + (f' ({note}.)' if note else '') + '_', '', host_line(meta), '']
@@ -221,23 +225,21 @@ def _faults_section(run_dir):
         for mode, label in (('data', 'snapshots only'), ('rosbag', 'MCAP recording')):
             r = rows_by.get((n, mode))
             if r is None:
-                rows.append([str(n), label] + ['not measured'] * 5)
+                rows.append([str(n), label] + ['not measured'] * 4)
                 missing += 1
                 continue
-            got = f"{r['rosbag_got']} of {n}" if mode == 'rosbag' else '-'
+            got = str(r['rosbag_got']) if mode == 'rosbag' else '-'
             rows.append([str(n), label,
                          f"{r['peak_uss_delta_mib']:.1f} MiB, {r['peak_cpu_cores']:.2f} cores",
                          f"{r['fm_peak_uss_delta_mib']:.1f} MiB, "
                          f"{r['fm_peak_cpu_cores']:.2f} cores",
-                         f"{r['capture_duration_s']:.1f} s", got,
-                         'yes' if r['recovered'] else 'no'])
+                         got, 'yes' if r['recovered'] else 'no'])
     seq = next((x for x in (ds or {}).get('rosbag', [])
                 if x['variant'].startswith('sequential')), None)
     per_fault = seq['growth'].get('rosbag_bytes_per_fault') if seq else None
     lines = ['## 3. What does a burst of faults cost?', '']
     lines += _table(['faults at once', 'capture', 'gateway peak', 'fault manager peak',
-                     'capture time', 'faults with a recording', 'memory back to baseline'],
-                    rows)
+                     'recordings written', 'memory back to baseline'], rows)
     if per_fault is None:
         missing += 1
         lines += ['', 'Disk per recording: not measured.']
@@ -253,7 +255,8 @@ def _faults_section(run_dir):
               'over a 20 s window sampled every 0.2 s, relative to the baseline before the burst; '
               'peaks are the largest rise of USS and the highest CPU) and disk lane (store and '
               'rosbag directory sizes before and after, fresh container per scenario). '
-              'Recording is on in the fault manager at its defaults.'
+              'Recording is on in the fault manager at its defaults. Recordings written counts '
+              'bag files: faults that confirm while a recording is open share its bag.'
               + (f" ({'; '.join(notes)}.)" if notes else '') + '_', '', host_line(meta), '']
     return lines, int(missing > 0), meta
 
@@ -274,6 +277,13 @@ def _p99(row):
     return f"{'>=' if row['lower'] else ''}{row['p99']} us"
 
 
+def _above(medkit, control):
+    """Return True when Medkit's p99 is above the control's (unknown counts as above)."""
+    if medkit['p99'] is None or control['p99'] is None:
+        return True
+    return medkit['p99'] > control['p99']
+
+
 def _jitter_section(run_dir):
     s = _read(run_dir, 'jitter', 'summary.json')
     meta = _read(run_dir, 'jitter', 'run_metadata.json')
@@ -287,8 +297,12 @@ def _jitter_section(run_dir):
     sentence = ('A 1 ms SCHED_FIFO timer thread wakes with a 99th percentile latency of '
                 f'{_p99(alone)} alone, {_p99(drivers)} next to the load drivers '
                 f'without Medkit and {_p99(medkit)} next to Medkit under the same load '
-                f"(worst case {alone['max']}, {drivers['max']} and {medkit['max']} us); the "
-                'difference between the last two is what Medkit adds.')
+                f"(worst case {alone['max']}, {drivers['max']} and {medkit['max']} us); ")
+    if _above(medkit, drivers):
+        sentence += 'the difference between the last two is what Medkit adds.'
+    else:
+        sentence += ('Medkit is not above the control, so no added latency was measured on '
+                     'this host; the difference between the two is run-to-run spread.')
     if not (s or {}).get('preempt_rt'):
         sentence += (' The kernel is not PREEMPT_RT, so this shows the scheduling cost of '
                      'Medkit on this host and is not a real-time guarantee.')

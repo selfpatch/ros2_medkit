@@ -95,6 +95,10 @@ def setup_mismatch(baseline: dict, lane: str, run_setup: dict | None) -> str | N
         if key in want and want[key] != run_setup.get(key):
             return (f'{key} is {run_setup.get(key)!r}, the baseline was measured with '
                     f'{want[key]!r}')
+    # A baseline without the key was measured without recording.
+    if want.get('rosbag', False) != run_setup.get('rosbag', False):
+        return (f"MCAP recording is {run_setup.get('rosbag', False)!r}, the baseline was "
+                f"measured with {want.get('rosbag', False)!r}")
     return None
 
 

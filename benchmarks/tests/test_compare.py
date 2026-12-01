@@ -360,3 +360,12 @@ def test_compare_scaling_one_point_is_incomplete():
     from benchmarks.lib.compare import incomplete_reason
     fit = {'exponent': 0.0, 'ci_lo': None, 'ci_hi': None}
     assert 'incomplete' in incomplete_reason('scaling', {'status': 'ok', 'fit': fit})
+
+
+def test_compare_refuses_rosbag_mode_mismatch():
+    from benchmarks.lib.compare import setup_mismatch
+    base = {'setup': {'footprint': {'demo': 'synthetic', 'fault_manager': True, 'rosbag': False}}}
+    on = {'demo': 'synthetic', 'fault_manager': True, 'rosbag': True}
+    off = {'demo': 'synthetic', 'fault_manager': True, 'rosbag': False}
+    assert 'recording' in setup_mismatch(base, 'footprint', on)
+    assert setup_mismatch(base, 'footprint', off) is None

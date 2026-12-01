@@ -476,7 +476,7 @@ def render_fault_markdown(rows: list, meta: dict = None) -> str:
         '_Each (N, mode) cell is a single-sample measurement (n=1): one fresh '
         'container per N, one burst. Values are not IQR-qualified; treat them as '
         'point estimates only._', '',
-        '| N faults | mode | peak USS delta | peak CPU | capture duration s | '
+        '| N faults | mode | peak USS delta | peak CPU | time above baseline band s | '
         'residual | recovered | rosbag got/N |',
         '|---|---|---|---|---|---|---|---|',
     ]
@@ -564,7 +564,7 @@ def _fault_optimization_signals(rows: list) -> list:
             n_ratio = n_hi / n_lo
             if dur_ratio > n_ratio * 0.9:
                 signals.append(
-                    f'capture duration grows ~O(N): {dur_lo:.1f}s at N={n_lo} -> '
+                    f'time above the baseline band grows ~O(N): {dur_lo:.1f}s at N={n_lo} -> '
                     f'{dur_hi:.1f}s at N={n_hi} -> async/queue snapshot capture'
                 )
         uss_lo = data_rows[0]['peak_uss_delta_mib']
