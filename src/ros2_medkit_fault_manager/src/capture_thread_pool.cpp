@@ -14,6 +14,8 @@
 
 #include "ros2_medkit_fault_manager/capture_thread_pool.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <system_error>
 #include <utility>
 
@@ -21,15 +23,15 @@ namespace ros2_medkit_fault_manager {
 
 CaptureThreadPool::CaptureThreadPool(std::size_t pool_size, std::size_t queue_depth, QueueFullPolicy full_policy,
                                      core::LogSink & log, std::function<void(const std::string &)> capture_fn,
-                                     std::string logger_name)
+                                     std::string logger_name, PriorityFn priority_of)
   : queue_depth_(queue_depth == 0 ? 1 : queue_depth)
   , full_policy_(full_policy)
   , log_(log)
   , logger_name_(std::move(logger_name))
-  , capture_fn_(std::move(capture_fn)) {
-  // Defensive clamp: this is a public class. Callers (the node) validate to >= 1,
-  // but a stray 0 must not UB. With 0 workers nothing drains the queue; with
-  // queue_depth 0 + kDropOldest, enqueue() would call front() on an empty deque.
+  , capture_fn_(std::move(capture_fn))
+  , priority_of_(std::move(priority_of)) {
+  // Defensive clamp: this is a public class. Callers (the node) validate to >= 1.
+  // With 0 workers nothing drains the queue; with queue_depth 0 nothing is queued.
   // queue_depth_ is clamped in the initializer above.
   const std::size_t worker_count = pool_size == 0 ? 1 : pool_size;
   workers_.reserve(worker_count);
@@ -45,27 +47,96 @@ CaptureThreadPool::~CaptureThreadPool() {
 }
 
 EnqueueOutcome CaptureThreadPool::enqueue(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(queue_mutex_);
-  if (stop_) {
-    return {EnqueueResult::kRejectedShuttingDown, std::nullopt};
+  std::unique_lock<std::mutex> lock(queue_mutex_);
+  for (int read = 0;; ++read) {
+    if (stop_) {
+      return {EnqueueResult::kRejectedShuttingDown, std::nullopt};
+    }
+    if (queue_.size() < queue_depth_) {
+      queue_.push_back({next_seq_++, fault_code});
+      cv_.notify_one();
+      return {EnqueueResult::kAccepted, std::nullopt};
+    }
+    if (!priority_of_) {
+      return drop_lowest(fault_code, std::vector<int64_t>(queue_.size(), 0), 0);
+    }
+    if (read == kMaxPriorityReads) {
+      break;
+    }
+    const std::vector<Job> seen(queue_.begin(), queue_.end());
+    lock.unlock();
+    std::vector<int64_t> priorities = priorities_of(seen, &fault_code);
+    lock.lock();
+    if (unchanged(seen)) {
+      const int64_t incoming_priority = priorities.back();
+      priorities.pop_back();
+      return drop_lowest(fault_code, priorities, incoming_priority);
+    }
   }
-  if (queue_.size() < queue_depth_) {
-    queue_.push_back(fault_code);
-    cv_.notify_one();
-    return {EnqueueResult::kAccepted, std::nullopt};
+  EnqueueOutcome outcome = drop_lowest(fault_code, std::vector<int64_t>(queue_.size(), 0), 0);
+  lock.unlock();
+  core::logf(log_, core::LogLevel::kDebug, logger_name_,
+             "Capture queue changed during %d priority reads; full-queue drop for '%s' decided FIFO", kMaxPriorityReads,
+             fault_code.c_str());
+  return outcome;
+}
+
+EnqueueOutcome CaptureThreadPool::drop_lowest(const std::string & fault_code, const std::vector<int64_t> & priorities,
+                                              int64_t incoming_priority) {
+  int64_t lowest = incoming_priority;
+  for (const int64_t p : priorities) {
+    lowest = std::min(lowest, p);
   }
-  // Queue full.
-  if (full_policy_ == QueueFullPolicy::kRejectNewest) {
-    dropped_captures_.fetch_add(1, std::memory_order_relaxed);
-    return {EnqueueResult::kDroppedNewest, std::nullopt};
+  // The candidates in age order are the pending jobs, then the incoming one.
+  std::optional<std::size_t> victim;
+  if (full_policy_ == QueueFullPolicy::kDropOldest) {
+    const auto first = std::find(priorities.begin(), priorities.end(), lowest);
+    if (first != priorities.end()) {
+      victim = static_cast<std::size_t>(first - priorities.begin());
+    }
+  } else if (incoming_priority != lowest) {
+    const auto last = std::find(priorities.rbegin(), priorities.rend(), lowest);
+    victim = static_cast<std::size_t>(priorities.rend() - last) - 1;
   }
-  // kDropOldest: evict the oldest pending job.
-  std::string evicted = std::move(queue_.front());
-  queue_.pop_front();
-  queue_.push_back(fault_code);
   dropped_captures_.fetch_add(1, std::memory_order_relaxed);
+  if (!victim) {
+    return {EnqueueResult::kDroppedNewest, std::nullopt, incoming_priority};
+  }
+  const auto evicted_job = queue_.begin() + static_cast<std::ptrdiff_t>(*victim);
+  std::string evicted = std::move(evicted_job->code);
+  queue_.erase(evicted_job);
+  queue_.push_back({next_seq_++, fault_code});
   cv_.notify_one();
-  return {EnqueueResult::kEvictedOldest, std::move(evicted)};
+  return {EnqueueResult::kEvictedOldest, std::move(evicted), lowest};
+}
+
+bool CaptureThreadPool::unchanged(const std::vector<Job> & seen) const {
+  return std::equal(queue_.begin(), queue_.end(), seen.begin(), seen.end(), [](const Job & now, const Job & then) {
+    return now.seq == then.seq;
+  });
+}
+
+std::vector<int64_t> CaptureThreadPool::priorities_of(const std::vector<Job> & jobs,
+                                                      const std::string * incoming) const {
+  std::vector<std::string> codes;
+  codes.reserve(jobs.size() + 1);
+  for (const auto & job : jobs) {
+    codes.push_back(job.code);
+  }
+  if (incoming != nullptr) {
+    codes.push_back(*incoming);
+  }
+  if (priority_of_) {
+    try {
+      std::vector<int64_t> read = priority_of_(codes);
+      if (read.size() == codes.size()) {
+        return read;
+      }
+    } catch (...) {
+      // A failed read counts as every priority 0.
+    }
+  }
+  return std::vector<int64_t>(codes.size(), 0);
 }
 
 void CaptureThreadPool::shutdown() noexcept {
@@ -101,19 +172,50 @@ std::size_t CaptureThreadPool::pending_size() const {
   return queue_.size();
 }
 
+bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, std::string & code) {
+  for (int read = 0;; ++read) {
+    cv_.wait(lock, [this] {
+      return stop_ || !queue_.empty();
+    });
+    if (stop_) {
+      return false;  // check stop BEFORE dispatch -> pending discarded, not drained
+    }
+    const bool choice = queue_.size() > 1 && static_cast<bool>(priority_of_);
+    if (choice && read < kMaxPriorityReads) {
+      const std::vector<Job> seen(queue_.begin(), queue_.end());
+      lock.unlock();
+      const std::vector<int64_t> priorities = priorities_of(seen, nullptr);
+      lock.lock();
+      if (!unchanged(seen)) {
+        continue;
+      }
+      // max_element returns the first of equal maxima: FIFO among equal priorities.
+      const auto highest = std::max_element(priorities.begin(), priorities.end());
+      const auto picked = queue_.begin() + (highest - priorities.begin());
+      code = std::move(picked->code);
+      queue_.erase(picked);
+      return true;
+    }
+    code = std::move(queue_.front().code);
+    queue_.pop_front();
+    if (choice) {
+      lock.unlock();
+      core::logf(log_, core::LogLevel::kDebug, logger_name_,
+                 "Capture queue changed during %d priority reads; picked '%s' FIFO", kMaxPriorityReads, code.c_str());
+      lock.lock();
+    }
+    return true;
+  }
+}
+
 void CaptureThreadPool::worker_loop() {
   for (;;) {
     std::string job;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
-      cv_.wait(lock, [this] {
-        return stop_ || !queue_.empty();
-      });
-      if (stop_) {
-        return;  // check stop BEFORE dispatch -> pending discarded, not drained
+      if (!take_next(lock, job)) {
+        return;
       }
-      job = std::move(queue_.front());
-      queue_.pop_front();
     }  // release lock BEFORE running the (multi-second) job
     try {
       if (capture_fn_) {
