@@ -184,17 +184,28 @@ class FaultManagerNode : public rclcpp::Node {
   /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
   core::FlatParams read_retention_overrides();
 
-  /// Report the retention configuration fault through the core. True when the core accepted it.
-  bool report_retention_config_fault();
+  /// Report an own fault (severity CRITICAL, source this node) through the core. True when the core accepted it.
+  bool report_own_fault(const char * fault_code, const std::string & description);
 
-  /// Report the fault unless it is CONFIRMED. True when nothing is left to do.
-  bool ensure_retention_config_fault();
+  /// Report the own fault unless it is CONFIRMED. True when nothing is left to do.
+  bool ensure_own_fault(const char * fault_code, const std::string & description);
 
-  /// Clear the fault if it is stored. True when nothing is left to do.
-  bool clear_retention_config_fault();
+  /// Clear the own fault if it is stored. True when nothing is left to do.
+  bool clear_own_fault(const char * fault_code);
+
+  /// Run the pending report or clear of the storage fault. True when nothing is left to do.
+  bool storage_fault_step();
 
   /// One pass of the own-fault work. True while something stays pending.
   bool retention_pass();
+
+  /// Once at startup, also with rosbag capture off: removes the rows of recordings whose directory is gone, or, when
+  /// rows exist and no recorded directory does, marks the storage unavailable and reports ROSBAG_STORAGE_UNAVAILABLE.
+  void check_rosbag_storage_at_startup();
+
+  /// GetRosbag or ListRosbags found the directory of @p recording_id. A recording the startup check found missing
+  /// makes an unavailable storage available again; any other does nothing.
+  void recorded_directory_found(const std::string & recording_id);
 
   /// A fault moved to CONFIRMED: the own fault is reported again. Runs under the core mutex: it only records the
   /// request and arms the timer.
@@ -249,6 +260,13 @@ class FaultManagerNode : public rclcpp::Node {
   bool retention_reraise_{false};
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
+  /// The recordings stored when the startup check found no directory. While not empty the storage is unavailable:
+  /// GetRosbag and ListRosbags keep the rows of missing directories until they find a directory of one of these.
+  std::set<std::string> unavailable_recordings_;
+  enum class StorageFaultAction { kNone, kReport, kClear };
+  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE the core has not accepted yet.
+  StorageFaultAction storage_fault_action_{StorageFaultAction::kNone};
+  std::string storage_fault_description_;
   std::string storage_type_;
   int32_t confirmation_threshold_{-1};
   bool healing_enabled_{false};

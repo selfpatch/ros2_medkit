@@ -624,9 +624,9 @@ Rosbag retention
   and posts the directories to the retention worker.
 - ``delete_generation``: the code's delete generation, read by ``RosbagCapture`` when a code joins a
   recording.
-- ``forget_recording``: removes the rows of a recording whose directory is gone, for
-  ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
-  so this cleanup runs then too.
+- ``forget_recording``: removes the rows of a recording whose directory is gone, for the node's
+  startup storage check, ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with
+  rosbag capture off, so this cleanup runs then too.
 - ``sweep_expired(now_ns)``: one pass of the age sweep. It returns at once unless ``kConfigured``
   and ``RetentionPolicy::sweeps()`` (a level sets a ``max_age_sec`` key above 0). Otherwise it reads
   ``get_all_rosbag_files`` and ``get_all_faults`` once each, and removes in one change set the link of
@@ -699,6 +699,47 @@ drops both. The timer is created cancelled and runs on the
 executor thread only while something is pending: the flag, or the startup report or clear that the core
 has not accepted yet.
 
+The report and the clear of the own faults go through ``report_own_fault``, ``ensure_own_fault`` and
+``clear_own_fault``, which take the fault code (the first two also the description). Both own faults
+record nothing.
+
+**Startup storage check.** ``FaultManagerNode::check_rosbag_storage_at_startup()`` runs once in the
+constructor, after the retention and the worker and before the startup reclassification and the
+services, also with rosbag capture off, so its result is known before any rule removes a row. It reads ``get_all_rosbag_files`` once, keeps one directory
+per recording id and checks each with ``std::filesystem::exists`` outside the retention mutex; an
+error of that call counts as neither found nor missing (``look_up_directory``), so it is not
+forgotten, does not make the storage available, and is protected when the storage is unavailable.
+``GetRosbag`` and ``ListRosbags`` treat a failed lookup the same way: not served, not removed, no
+recovery. It logs ``rosbag storage check: rows=<n>
+recordings=<n> missing=<n> available=<true|false>`` at DEBUG. A directory found, or no rows: each
+missing recording goes through ``forget_recording``, its directories are posted to the retention
+worker, and a ``ROSBAG_STORAGE_UNAVAILABLE`` of an earlier start is cleared. Rows but no directory:
+``unavailable_recordings_`` takes every recording id and the node passes them to
+``RosbagRetention::protect_recordings``, nothing is removed, one ERROR names the effective storage
+path and the row count, and the fault is reported. A failed read logs one WARN and sets nothing. The
+report or clear runs in the first own-fault pass of the constructor; one the core does not accept
+stays pending for the own-fault timer, and a successful clear of the fault drops a pending report.
+
+``unavailable_recordings_`` lives on the executor thread. While it is not empty, ``GetRosbag`` and
+``ListRosbags`` do not call ``forget_recording`` for a missing directory. ``ListRosbags`` reads it
+once per call, so the call that finds a directory keeps the rows it found missing. Either handler
+calls ``recorded_directory_found(recording_id)`` for each existing directory; only an id in the set
+empties it, calls ``RosbagRetention::release_recordings`` and clears the fault at once, arming the
+own-fault timer when the core does not accept the clear, so a recording stored while the storage is
+unavailable never ends that state.
+
+**Protected recordings.** ``protect_recordings`` and ``release_recordings`` set and drop, under the
+retention mutex, the recording ids no removal decision of ``RosbagRetention`` removes: the age sweep,
+``evict_one_for_space`` and ``has_space_candidate`` (through ``space_candidates``), the quota eviction
+(``decide_quota`` and ``evict``; the total still counts their sizes, ``admits_new_recording`` does
+not count them as evictable, and when the oldest-first store stays over the quota with protected
+bytes, its WARN names those bytes instead of saying the new recording alone exceeds it), the cap (``cap_changes`` neither counts nor removes them, and takes ``keep_first``'s first recording from
+the rows it counts; ``decide_quota`` and ``space_candidates`` take it for the eviction order from
+``first_paths``, which skips them too), the status
+actions (``on_status_change``: heal, clear, startup reclassification; the delete generation still
+advances) and ``forget_recording``. A decision skips their rows and, while a set is held, logs
+``<decision>: skipped <n> protected rosbag row(s)`` once at DEBUG.
+
 The node publishes the mode and the policy once, with ``RosbagRetention::set_policy``, after it builds
 the retention and before capture starts. Each decision loads that snapshot once with ``std::atomic_load``
 and uses it throughout.
@@ -736,9 +777,10 @@ depends on the path:
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
   thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
   victim's directory can stay with no row when the commit was applied.
-- Clear, heal, startup reclassification and stale rows (the executor): the rows go inside the
-  service call or the constructor. The node's ``RetentionWorker``, one thread with a FIFO queue,
-  removes the directories, so the clear and report services return before a large bag is removed.
+- Clear, heal, startup reclassification and stale rows (the executor; stale rows also in the startup
+  storage check): the rows go inside the service call or the constructor. The node's
+  ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear and
+  report services return before a large bag is removed.
 - Age sweep (the retention worker): the periodic job calls ``sweep_expired`` with the system clock,
   then removes the returned directories on the same thread once the retention mutex is released,
   and logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG. ``now`` is the time the pass

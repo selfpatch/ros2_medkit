@@ -132,6 +132,18 @@ dependencies of this package, so a normal install pulls in both backends. See
 `docs/config/fault-manager.rst` and `docs/tutorials/snapshots.rst` for the full
 parameter list and recording lifecycle.
 
+At startup, also with capture off, the fault manager reads the rosbag rows once and looks for the directory of each
+recording. When it finds one, or there are no rows, it removes the rows of the recordings whose directory is gone.
+With rows and no directory found, the storage path is treated as unavailable (for example a disk that is not
+mounted): nothing is removed, one ERROR names the path (`storage_path`, or the system temp directory when it is
+empty) and the row count, and the fault `ROSBAG_STORAGE_UNAVAILABLE` is reported. While it is unavailable,
+`GetRosbag`, `ListRosbags` and every rule (status actions, cap, quota eviction, age, floor) keep the recordings it
+could not find, and recording goes on into the path as it is, with new recordings managed as usual. Mount the disk:
+the first `GetRosbag` or `ListRosbags` call that finds the directory of a recording stored before the start clears
+the fault (a recording made since never does), and a later call removes the rows still missing. A start that finds a
+directory, or no rows, clears the fault too. A failed read of the rows at startup logs one WARN and checks nothing.
+There is no marker file: a disk that is not mounted while no recording is stored is not detected.
+
 #### Rosbag Retention Rules
 
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a

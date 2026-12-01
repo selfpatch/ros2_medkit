@@ -759,6 +759,42 @@ A post-fault-only bag on a quiet or heavily filtered system can contain zero
 messages. It still finalises normally on both ``mcap`` and ``sqlite3``, is listed
 by the bulk-data endpoints and can be downloaded; only its payload is empty.
 
+**Recordings whose directory is gone.** At startup, before it serves requests and also with rosbag
+capture off, the fault manager reads every rosbag row once and looks for the directory of each
+recording. When it finds at least one of them, or there are no rows, it removes the rows of every
+recording whose directory is gone. When there are rows and it finds none of their directories, the
+storage path is treated as unavailable, for example a disk that is not mounted: nothing is removed,
+one ERROR names the effective storage path (``storage_path``, or the system temp directory when it
+is empty) and the number of rows, and the fault manager reports the fault
+``ROSBAG_STORAGE_UNAVAILABLE`` (severity ``CRITICAL``, source the fault manager node, description the
+path and the number of rows). That fault starts no capture. When the rows cannot be read at startup (a
+PostgreSQL server that cannot be reached), one WARN is logged and nothing is checked. A lookup that
+fails (no permission, an I/O error, a symbolic link loop) finds nothing and proves nothing: such a
+recording is not removed, does not make the storage available and, while the storage is unavailable,
+is kept like the recordings that are gone. ``GetRosbag`` answers that the file cannot be looked up,
+and ``ListRosbags`` leaves it out with one WARN per call.
+
+After startup, ``GetRosbag`` and ``ListRosbags`` remove the rows of a recording whose directory is
+gone when they meet it. While the storage is unavailable they keep those rows: ``ListRosbags`` leaves
+them out of the list and ``GetRosbag`` answers that the file is not on disk. To recover, mount the
+disk. The first ``GetRosbag`` or ``ListRosbags`` call that finds an existing recorded directory clears
+the fault. Rows that this call found missing stay until a later call removes them. A start that finds
+a recorded directory, or no rows, clears the fault too. Clearing the fault by hand keeps the rows.
+
+While the storage is unavailable, the recordings it could not find are kept by every rule: the
+startup reclassification, a clear, a heal, the cap (``max_bags`` and ``keep_first`` count only the
+other recordings), the quota eviction, the age limits and the free-space floor skip them; in the
+eviction order, ``keep_first`` ranks the first of the other recordings. They still
+count toward ``max_total_storage_mb``: when only they keep the storage over it, the new recording is
+kept and a WARN names the bytes they take. Recording goes on: a new recording is
+written to the storage path as it is, listed and served, and managed by the rules as usual. The floor
+then measures the filesystem the new recordings are written to, not the disk that is not mounted.
+Only the directory of a recording that was stored when the fault manager started ends the
+unavailable state, so a new recording never clears the fault. The check
+compares only the rows with the file system: there is no marker file and no store identity, and a
+directory that no row names is not removed. With no rows the storage counts as available, so a disk
+that is not mounted while no recording is stored is not detected.
+
 **What a closed recording contains.** The recording directory holds the storage
 files rosbag2 wrote, its ``metadata.yaml``, and a ``manifest.json`` the fault
 manager writes once the writer is closed and before the recording is listed. The

@@ -57,6 +57,7 @@ using core::validate_fault_code;
 
 constexpr const char * kRetentionParamPrefix = "snapshots.rosbag.retention.";
 constexpr const char * kRetentionConfigFaultCode = "ROSBAG_RETENTION_CONFIG_INVALID";
+constexpr const char * kStorageUnavailableFaultCode = "ROSBAG_STORAGE_UNAVAILABLE";
 
 std::string join(const std::vector<std::string> & items, const char * separator) {
   std::string text;
@@ -173,6 +174,29 @@ std::string validate_recording_id(const std::string & recording_id) {
   return "";  // Valid
 }
 
+/// The directory the recordings are written under: storage_path, or the system temp directory when it is empty.
+std::string effective_storage_path(const std::string & storage_path) {
+  if (!storage_path.empty()) {
+    return storage_path;
+  }
+  std::error_code ec;
+  const auto temp = std::filesystem::temp_directory_path(ec);
+  return ec ? std::string{} : temp.string();
+}
+
+/// A lookup of a recorded directory. kFailed (EACCES, EIO, ELOOP) proves neither that it exists nor that it is gone.
+enum class DirectoryLookup { kFound, kMissing, kFailed };
+
+DirectoryLookup look_up_directory(const std::string & path, std::string & error) {
+  std::error_code ec;
+  const bool found = std::filesystem::exists(path, ec);
+  if (ec) {
+    error = ec.message();
+    return DirectoryLookup::kFailed;
+  }
+  return found ? DirectoryLookup::kFound : DirectoryLookup::kMissing;
+}
+
 /// Service QoS for ~/report_fault, in the type the linked rclcpp takes. Not KEEP_ALL: the response
 /// writer shares this QoS, and a client that stops acknowledging would fill its history.
 auto report_fault_qos(size_t depth) {
@@ -259,6 +283,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                 : retention_policy_ != nullptr ? core::RetentionMode::kConfigured
                                                                : core::RetentionMode::kUnconfigured,
                                 retention_policy_);
+  // Before any rule removes a row: an unavailable storage protects every recorded row.
+  check_rosbag_storage_at_startup();
 
   // Runs after the override files are loaded, so a code with its own healing_enabled: true keeps
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
@@ -484,8 +510,8 @@ FaultManagerNode::~FaultManagerNode() {
 }
 
 core::CaptureResult FaultManagerNode::enqueue_capture(const std::string & fault_code) {
-  // The retention configuration fault records nothing.
-  if (fault_code == kRetentionConfigFaultCode) {
+  // The own faults record nothing.
+  if (fault_code == kRetentionConfigFaultCode || fault_code == kStorageUnavailableFaultCode) {
     return {};
   }
   if (!capture_pool_) {
@@ -584,11 +610,16 @@ void FaultManagerNode::handle_clear_fault(
   // it back. This is decided here and not from the cleared event: a storage can commit the clear and drop the
   // connection before that event.
   const auto & auto_cleared = outcome.auto_cleared_codes;
-  if (outcome.success &&
-      (request->fault_code == kRetentionConfigFaultCode ||
-       std::find(auto_cleared.begin(), auto_cleared.end(), kRetentionConfigFaultCode) != auto_cleared.end())) {
+  const auto cleared = [&](const char * code) {
+    return outcome.success && (request->fault_code == code ||
+                               std::find(auto_cleared.begin(), auto_cleared.end(), code) != auto_cleared.end());
+  };
+  if (cleared(kRetentionConfigFaultCode)) {
     retention_candidates_.clear();
     retention_reraise_ = false;
+  }
+  if (cleared(kStorageUnavailableFaultCode) && storage_fault_action_ == StorageFaultAction::kReport) {
+    storage_fault_action_ = StorageFaultAction::kNone;
   }
   response->success = outcome.success;
   response->message = std::move(outcome.message);
@@ -835,34 +866,47 @@ void FaultManagerNode::warn_on_unused_overrides() {
   }
 }
 
-bool FaultManagerNode::report_retention_config_fault() {
+bool FaultManagerNode::report_own_fault(const char * fault_code, const std::string & description) {
   fd::FaultReport report;
-  report.fault_code = kRetentionConfigFaultCode;
+  report.fault_code = fault_code;
   report.kind = fd::ReportKind::kFailed;
   report.severity = fd::severity::kCritical;
-  report.description = retention_fault_description_;
+  report.description = description;
   report.source_id = get_fully_qualified_name();
   return core_->report(report).accepted;
 }
 
-bool FaultManagerNode::ensure_retention_config_fault() {
-  const auto detail = core_->get(kRetentionConfigFaultCode);
+bool FaultManagerNode::ensure_own_fault(const char * fault_code, const std::string & description) {
+  const auto detail = core_->get(fault_code);
   if (detail.success) {
-    return detail.fault.status == fd::fault_status::kConfirmed || report_retention_config_fault();
+    return detail.fault.status == fd::fault_status::kConfirmed || report_own_fault(fault_code, description);
   }
-  return detail.not_found && report_retention_config_fault();
+  return detail.not_found && report_own_fault(fault_code, description);
 }
 
-bool FaultManagerNode::clear_retention_config_fault() {
-  const auto detail = core_->get(kRetentionConfigFaultCode);
+bool FaultManagerNode::clear_own_fault(const char * fault_code) {
+  const auto detail = core_->get(fault_code);
   if (!detail.success) {
     return detail.not_found;
   }
   if (detail.fault.status == fd::fault_status::kCleared) {
     return true;
   }
-  const auto outcome = core_->clear(kRetentionConfigFaultCode, true);
+  const auto outcome = core_->clear(fault_code, true);
   return outcome.success || outcome.not_found;
+}
+
+bool FaultManagerNode::storage_fault_step() {
+  bool done = true;
+  if (storage_fault_action_ == StorageFaultAction::kReport) {
+    done = report_own_fault(kStorageUnavailableFaultCode, storage_fault_description_);
+  } else if (storage_fault_action_ == StorageFaultAction::kClear) {
+    done = clear_own_fault(kStorageUnavailableFaultCode);
+  }
+  if (done) {
+    storage_fault_action_ = StorageFaultAction::kNone;
+  }
+  return done;
 }
 
 bool FaultManagerNode::retention_pass() {
@@ -871,7 +915,8 @@ bool FaultManagerNode::retention_pass() {
   bool again = false;
   if (retention_startup_pending_) {
     retention_startup_pending_ =
-        !(retention_degraded_ ? report_retention_config_fault() : clear_retention_config_fault());
+        !(retention_degraded_ ? report_own_fault(kRetentionConfigFaultCode, retention_fault_description_)
+                              : clear_own_fault(kRetentionConfigFaultCode));
     again = retention_startup_pending_;
   }
   for (auto it = retention_candidates_.begin(); it != retention_candidates_.end();) {
@@ -885,8 +930,11 @@ bool FaultManagerNode::retention_pass() {
     it = retention_candidates_.erase(it);
   }
   if (retention_reraise_) {
-    retention_reraise_ = !ensure_retention_config_fault();
+    retention_reraise_ = !ensure_own_fault(kRetentionConfigFaultCode, retention_fault_description_);
     again = again || retention_reraise_;
+  }
+  if (storage_fault_action_ != StorageFaultAction::kNone) {
+    again = !storage_fault_step() || again;
   }
   RCLCPP_DEBUG(get_logger(), "Retention config fault pass: %s", again ? "retrying" : "nothing pending");
   return again;
@@ -896,6 +944,87 @@ void FaultManagerNode::arm_retention_timer() {
   if (retention_timer_ && retention_timer_->is_canceled()) {
     retention_timer_->reset();
     RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
+  }
+}
+
+void FaultManagerNode::check_rosbag_storage_at_startup() {
+  std::vector<RosbagFileInfo> rows;
+  try {
+    rows = storage_->get_all_rosbag_files();
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(get_logger(), "Rosbag storage check skipped: the rosbag rows could not be read: %s", e.what());
+    return;
+  }
+  // One directory per recording, read outside the retention mutex.
+  std::map<std::string, std::string> directories;
+  for (const auto & row : rows) {
+    directories.emplace(row.recording_id, row.file_path);
+  }
+  size_t found = 0;
+  std::vector<std::string> missing;    // proven gone
+  std::vector<std::string> not_found;  // gone or not looked up
+  std::string first_failure;
+  for (const auto & [recording_id, path] : directories) {
+    std::string error;
+    const auto lookup = look_up_directory(path, error);
+    if (lookup == DirectoryLookup::kFound) {
+      ++found;
+      continue;
+    }
+    not_found.push_back(recording_id);
+    if (lookup == DirectoryLookup::kMissing) {
+      missing.push_back(recording_id);
+    } else if (first_failure.empty()) {
+      first_failure.append("'").append(path).append("': ").append(error);
+    }
+  }
+  if (!first_failure.empty()) {
+    RCLCPP_WARN(get_logger(), "%zu recorded rosbag directories could not be looked up and are kept, first %s",
+                not_found.size() - missing.size(), first_failure.c_str());
+  }
+  const bool available = found > 0 || rows.empty();
+  RCLCPP_DEBUG(get_logger(), "rosbag storage check: rows=%zu recordings=%zu missing=%zu available=%s", rows.size(),
+               directories.size(), missing.size(), available ? "true" : "false");
+  if (!available) {
+    // A recording stored later is written under the path as it is and proves nothing.
+    unavailable_recordings_.insert(not_found.begin(), not_found.end());
+    rosbag_retention_->protect_recordings({not_found.begin(), not_found.end()});
+    storage_fault_description_ =
+        "Rosbag storage path '" + effective_storage_path(config_.snapshots_rosbag_storage_path) +
+        "' is unavailable: no directory of the " + std::to_string(rows.size()) + " stored rosbag rows exists";
+    RCLCPP_ERROR(get_logger(),
+                 "%s. No row is removed until GetRosbag or ListRosbags finds a recorded directory; check that the "
+                 "disk is mounted.",
+                 storage_fault_description_.c_str());
+    storage_fault_action_ = StorageFaultAction::kReport;
+    return;
+  }
+  // Clears the fault of an earlier start that found no directory.
+  storage_fault_action_ = StorageFaultAction::kClear;
+  for (const auto & recording_id : missing) {
+    try {
+      auto removal = rosbag_retention_->forget_recording(recording_id);
+      retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
+    } catch (const RosbagCommitInDoubt & e) {
+      RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' may still be stored: %s", recording_id.c_str(), e.what());
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "Failed to remove the stale rows of recording '%s': %s", recording_id.c_str(),
+                  e.what());
+    }
+  }
+}
+
+void FaultManagerNode::recorded_directory_found(const std::string & recording_id) {
+  if (unavailable_recordings_.count(recording_id) == 0) {
+    return;
+  }
+  unavailable_recordings_.clear();
+  rosbag_retention_->release_recordings();
+  RCLCPP_INFO(get_logger(), "Rosbag storage path '%s' is available again: the directory of recording '%s' was found",
+              effective_storage_path(config_.snapshots_rosbag_storage_path).c_str(), recording_id.c_str());
+  storage_fault_action_ = StorageFaultAction::kClear;
+  if (!storage_fault_step()) {
+    arm_retention_timer();
   }
 }
 
@@ -1260,10 +1389,22 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     }
   }
 
-  // Check if file exists
-  if (!std::filesystem::exists(rosbag_info->file_path)) {
+  std::string lookup_error;
+  const auto lookup = look_up_directory(rosbag_info->file_path, lookup_error);
+  if (lookup == DirectoryLookup::kFailed) {
+    // Neither served nor removed.
+    response->success = false;
+    response->error_message =
+        "Rosbag file cannot be looked up on disk: " + rosbag_info->file_path + ": " + lookup_error;
+    return;
+  }
+  if (lookup == DirectoryLookup::kMissing) {
     response->success = false;
     response->error_message = "Rosbag file not found on disk: " + rosbag_info->file_path;
+    // While the storage path is unavailable the rows stay: the directory can come back.
+    if (!unavailable_recordings_.empty()) {
+      return;
+    }
     // Clean up the stale record BY RECORDING. Deleting by fault code would take the
     // fault's other, healthy recordings with it because one of them vanished.
     try {
@@ -1279,6 +1420,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     }
     return;
   }
+  recorded_directory_found(rosbag_info->recording_id);
 
   response->success = true;
   response->file_path = rosbag_info->file_path;
@@ -1319,9 +1461,25 @@ void FaultManagerNode::handle_list_rosbags(
   }
 
   std::set<std::string> reaped;  // one cleanup per recording, not per row
+  // Read once: the call that finds the storage again keeps the rows it found missing.
+  const bool keep_missing = !unavailable_recordings_.empty();
+  size_t failed_lookups = 0;
+  std::string first_failure;
   for (const auto & info : rosbags) {
+    std::string lookup_error;
+    const auto lookup = look_up_directory(info.file_path, lookup_error);
+    if (lookup == DirectoryLookup::kFailed) {
+      // Neither listed nor removed.
+      if (failed_lookups++ == 0) {
+        first_failure.append("'").append(info.file_path).append("': ").append(lookup_error);
+      }
+      continue;
+    }
     // Skip rosbags whose files no longer exist on disk
-    if (!std::filesystem::exists(info.file_path)) {
+    if (lookup == DirectoryLookup::kMissing) {
+      if (keep_missing) {
+        continue;
+      }
       // BY RECORDING: the bytes are gone for every fault that referenced them, so
       // leaving the sibling rows would keep charging the quota for nothing. Deleting
       // by fault code would instead take that fault's healthy recordings with it.
@@ -1344,6 +1502,7 @@ void FaultManagerNode::handle_list_rosbags(
       }
       continue;
     }
+    recorded_directory_found(info.recording_id);
 
     response->fault_codes.push_back(info.fault_code);
     response->recording_ids.push_back(info.recording_id);
@@ -1352,6 +1511,10 @@ void FaultManagerNode::handle_list_rosbags(
     response->durations_sec.push_back(info.duration_sec);
     response->sizes_bytes.push_back(core::rosbag_served_bytes(info.file_path, info.size_bytes));
     response->created_at_ns.push_back(info.created_at_ns);
+  }
+  if (failed_lookups > 0) {
+    RCLCPP_WARN(get_logger(), "ListRosbags left out %zu row(s) whose directory could not be looked up, first %s",
+                failed_lookups, first_failure.c_str());
   }
 
   // One retention call for the whole response: a per-recording read costs one storage transaction each.

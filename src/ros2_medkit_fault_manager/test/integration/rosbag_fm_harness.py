@@ -55,6 +55,7 @@ SOURCE_ID = '/pin_node'
 FM_NODE = 'fault_manager'
 QOS_MATCH_PARAM = 'snapshots.rosbag.qos_match'
 OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
+STORAGE_CODE = 'ROSBAG_STORAGE_UNAVAILABLE'
 ALL_STATUSES = ('PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED')
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
@@ -576,6 +577,15 @@ AGE_REMOVAL = r'Recording removed: (\S+) \(max_age_sec\.{}\)'
 # The DEBUG line that ends every min_free_disk_mb pass: removed, free, floor, met, source.
 FLOOR_PASS = (r'floor pass: removed=(\d+) free=(\d+|unknown) floor=(\d+) met=(true|false) '
               r'source=(filesystem|test-capacity)')
+# The DEBUG line of the startup storage check: rows, recordings, recordings missing, available.
+STORAGE_CHECK = (r'rosbag storage check: rows=(\d+) recordings=(\d+) missing=(\d+) '
+                 r'available=(true|false)')
+# The ERROR of a storage path where no recorded directory exists: the path and the row count.
+STORAGE_UNAVAILABLE = (r"\[ERROR\].*Rosbag storage path '([^']*)' is unavailable: no directory of "
+                       r'the (\d+) stored rosbag rows exists')
+# The WARN of a startup storage check that could not read the rows.
+STORAGE_CHECK_SKIPPED = (r'\[WARN\].*Rosbag storage check skipped: the rosbag rows could not '
+                         r'be read')
 
 
 def expired_at(last_failed_ns, limit_sec=AGE_SEC):
@@ -848,3 +858,66 @@ class RetentionCase(unittest.TestCase):
             self.assert_recording_present('ERR_OLD', paths['ERR_OLD'])
             self.assert_recording_present('CRIT_A', critical)
             self.assertLessEqual(storage_bytes(self.storage), 7 * MIB)
+
+    def storage_fault_statuses(self):
+        return [fault.status for fault in self.client.list_faults(ALL_STATUSES, include_muted=True)
+                if fault.fault_code == STORAGE_CODE]
+
+    def wait_storage_fault(self, status):
+        """Poll until the storage fault is stored once, with `status`."""
+        seen = []
+
+        def reached():
+            seen[:] = self.storage_fault_statuses()
+            return seen == [status]
+        self.assertTrue(poll(reached), f'{STORAGE_CODE} is {seen}, never [{status!r}]')
+
+    def startup_check(self, fm):
+        """Return the line of the startup storage check, logged before the node said it started."""
+        check = fm.wait_line(STORAGE_CHECK, timeout=0)
+        self.assertIsNotNone(check, 'no startup storage check:\n' + fm.output()[-3000:])
+        self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
+        return check
+
+    def record_then_unmount(self, codes):
+        """Record one recording per code in one run, then rename the storage directory away."""
+        with self.fm_run() as fm:
+            paths = [self.record(fm, code, 0.25) for code in codes]
+        self.unmount()
+        return paths
+
+    def unmount(self):
+        self.unmounted = self.storage + '.unmounted'
+        os.rename(self.storage, self.unmounted)
+
+    def mount(self):
+        os.rename(self.unmounted, self.storage)
+
+    def assert_started_unavailable(self, fm, rows):
+        """Check a start that found no directory of `rows`: rows kept, one ERROR, the own fault."""
+        self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+        # Logged before the node logs that it started.
+        unavailable = fm.wait_line(STORAGE_UNAVAILABLE, timeout=0)
+        self.assertIsNotNone(unavailable, fm.output()[-3000:])
+        self.assertEqual(unavailable.group(1), self.storage)
+        self.assertEqual(int(unavailable.group(2)), len(rows))
+        self.assertEqual(fm.count_lines(r'\[ERROR\]'), 1, fm.output()[-3000:])
+        self.wait_storage_fault('CONFIRMED')
+        check = self.startup_check(fm)
+        self.assertEqual(check.group(1), str(len(rows)), check.string)
+        self.assertEqual(check.group(4), 'false', check.string)
+
+    def check_unavailable_at_startup(self):
+        """Check that a start with no recorded directory keeps the rows, also on a listing."""
+        self.record_then_unmount(('FIRST', 'SECOND'))
+        rows = self.stored_rows()
+        self.assertEqual(len(rows), 2, rows)
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            for listing in (self.client.list_rosbags(all_recordings=True),
+                            self.client.list_rosbags()):
+                self.assertTrue(listing.success, listing.error_message)
+                self.assertEqual(list(listing.recording_ids), [])
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 1, fm.output()[-3000:])
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
