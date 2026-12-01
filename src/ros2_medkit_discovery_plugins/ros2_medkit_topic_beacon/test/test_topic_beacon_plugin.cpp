@@ -15,10 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include <rcl/time.h>
 
@@ -190,6 +190,21 @@ class TopicBeaconPluginTest : public ::testing::Test {
     node_.reset();
   }
 
+  /// Spin until a predicate becomes true or timeout expires.
+  /// More robust than fixed spin_for() under CPU contention.
+  bool spin_until(const std::function<bool()> & predicate,
+                  std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < timeout) {
+      rclcpp::spin_some(node_);
+      if (predicate()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+  }
+
   /// Spin the node for the given duration to process callbacks
   void spin_for(std::chrono::milliseconds duration) {
     auto start = std::chrono::steady_clock::now();
@@ -246,7 +261,9 @@ TEST_F(TopicBeaconPluginTest, SimTimeStampIsAgedAgainstNodeClock) {
   auto old = make_hint("sim_old");
   old.stamp.sec = 80;  // 20 s old: past the 10 s TTL, before the 300 s expiry
   publisher_->publish(old);
-  spin_for(std::chrono::milliseconds(500));
+  ASSERT_TRUE(spin_until([this] {
+    return plugin_->store().get("sim_fresh").has_value() && plugin_->store().get("sim_old").has_value();
+  }));
 
   auto stored_fresh = plugin_->store().get("sim_fresh");
   ASSERT_TRUE(stored_fresh.has_value());
@@ -265,7 +282,9 @@ TEST_F(TopicBeaconPluginTest, SystemTimeStampIsAgedAgainstNodeClock) {
   auto old = make_hint("system_old");
   old.stamp = now - rclcpp::Duration::from_seconds(20.0);
   publisher_->publish(old);
-  spin_for(std::chrono::milliseconds(500));
+  ASSERT_TRUE(spin_until([this] {
+    return plugin_->store().get("system_fresh").has_value() && plugin_->store().get("system_old").has_value();
+  }));
 
   auto stored_fresh = plugin_->store().get("system_fresh");
   ASSERT_TRUE(stored_fresh.has_value());
