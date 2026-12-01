@@ -1,0 +1,55 @@
+name: lerobot-medkit release
+
+# Publishes src/lerobot-medkit to PyPI when a tag lerobot-medkit-v<version> is
+# pushed. It uses PyPI trusted publishing (no token in the repository): before
+# the first release, a PyPI owner adds this repository, this workflow file and
+# the environment `pypi` as a trusted publisher of the project lerobot-medkit.
+on:
+  push:
+    tags:
+      - 'lerobot-medkit-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      # The same checks as the plain CI job: build, twine check, the wheel's tests.
+      - name: Build and test the sdist and wheel
+        run: ./scripts/ci_lerobot_medkit.sh plain
+      - name: Check the tag matches the package version
+        run: |
+          version=$(python -c 'import re; print(re.search(r"__version__ = .(.+).", open("src/lerobot-medkit/lerobot_medkit/__init__.py").read()).group(1))')
+          test "${GITHUB_REF_NAME}" = "lerobot-medkit-v${version}" \
+            || { echo "error: tag ${GITHUB_REF_NAME} is not lerobot-medkit-v${version}" >&2; exit 1; }
+      - name: Keep the distributions
+        run: mkdir -p dist && cp /tmp/lm_dist/* dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lerobot-medkit-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/lerobot-medkit
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - name: Get the distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: lerobot-medkit-dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
