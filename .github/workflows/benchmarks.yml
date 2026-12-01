@@ -1,0 +1,39 @@
+name: Benchmarks harness
+
+# Runs the pytest suite of the benchmark harness (pure logic: statistics, parsers,
+# compare rules). The benchmark lanes themselves need Docker and a quiet host and
+# are run by hand, see benchmarks/README.md.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'benchmarks/**'
+      - '.github/workflows/benchmarks.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'benchmarks/**'
+      - '.github/workflows/benchmarks.yml'
+
+concurrency:
+  group: benchmarks-${{ github.head_ref || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: Harness tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the harness requirements
+        run: python3 -m pip install -r benchmarks/requirements.txt
+
+      - name: Run the harness tests
+        run: python3 -m pytest benchmarks/tests -q

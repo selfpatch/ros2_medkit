@@ -186,6 +186,7 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 
 - [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
 - [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
+- [Benchmarks](benchmarks/README.md) - what ros2_medkit costs on a robot of your size: memory, CPU, scheduling delay, HTTP clients, fault bursts and memory growth, from one command
 
 ## Contributing
 
