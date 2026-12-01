@@ -16,7 +16,8 @@
 # CI for src/lerobot-medkit and examples/lerobot-so101 (pip packages and a
 # COLCON_IGNOREd example: the colcon jobs do not see them).
 #
-#   ci_lerobot_medkit.sh plain   in a plain Python 3.12 image: the ROS-free core
+#   ci_lerobot_medkit.sh plain   in a plain Python 3.12 image: build the sdist and wheel,
+#                                check them, test the installed wheel without ROS
 #   ci_lerobot_medkit.sh ros     in ros:jazzy-ros-base: lint, and every test with rclpy
 #   ci_lerobot_medkit.sh e2e     on the host: build the example image, run its tests in it
 #
@@ -36,12 +37,24 @@ FLAKE8=(flake8 flake8-import-order flake8-quotes flake8-docstrings flake8-builti
 
 case "${1:-}" in
   plain)
-    pip install --no-cache-dir 'src/lerobot-medkit[test]'
+    # What PyPI would get: the sdist and the wheel built from it, checked, and the
+    # wheel installed in a fresh venv. The tests run from a copy outside the
+    # source tree, so they import the installed package, not src/lerobot-medkit.
+    pip install --no-cache-dir build twine
+    rm -rf /tmp/lm_dist
+    python -m build --outdir /tmp/lm_dist src/lerobot-medkit
+    twine check --strict /tmp/lm_dist/*
+    python -m venv /tmp/lm_plain_venv
+    /tmp/lm_plain_venv/bin/pip install --no-cache-dir /tmp/lm_dist/*.whl pytest
     # The ROS-free tests: the package must import and work without rclpy.
-    python -c 'import importlib.util as u, sys; sys.exit(u.find_spec("rclpy") is not None)'
-    cd src/lerobot-medkit
+    /tmp/lm_plain_venv/bin/python -c \
+      'import importlib.util as u, sys; sys.exit(u.find_spec("rclpy") is not None)'
+    # The wheel carries the default configuration.
+    /tmp/lm_plain_venv/bin/lerobot-medkit-config | grep -q '^lerobot_medkit:'
+    rm -rf /tmp/lm_tests && cp -r src/lerobot-medkit/tests /tmp/lm_tests
+    cd /tmp/lm_tests
     # Every test file but the rclpy ones: a new ROS-free file runs here without a list to edit.
-    python -m pytest -p no:cacheprovider -rs tests --ignore-glob='tests/test_rclpy_*' \
+    /tmp/lm_plain_venv/bin/python -m pytest -p no:cacheprovider -rs . --ignore-glob='test_rclpy_*' \
       | tee /tmp/lm_plain.log
     no_skips /tmp/lm_plain.log
     ;;
