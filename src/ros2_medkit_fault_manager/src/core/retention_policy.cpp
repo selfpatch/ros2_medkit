@@ -197,6 +197,34 @@ bool sets_max_age(const RetentionRule & rule) {
          rule.max_age_cleared.value_or(0) > 0;
 }
 
+bool sets_age_key(const RetentionRule & rule) {
+  return rule.max_age_active || rule.max_age_healed || rule.max_age_cleared;
+}
+
+bool same_age_keys(const RetentionRule & a, const RetentionRule & b) {
+  return a.max_age_active == b.max_age_active && a.max_age_healed == b.max_age_healed &&
+         a.max_age_cleared == b.max_age_cleared;
+}
+
+/// The same keys with the same age keys, over the levels that set one: a level without one adds no age.
+template <typename Key>
+bool same_age_levels(const std::map<Key, RetentionRule> & mine, const std::map<Key, RetentionRule> & theirs) {
+  const auto aged = [](const std::map<Key, RetentionRule> & levels) {
+    std::vector<std::pair<Key, const RetentionRule *>> out;
+    for (const auto & [key, rule] : levels) {
+      if (sets_age_key(rule)) {
+        out.emplace_back(key, &rule);
+      }
+    }
+    return out;
+  };
+  const auto a = aged(mine);
+  const auto b = aged(theirs);
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto & x, const auto & y) {
+    return x.first == y.first && same_age_keys(*x.second, *y.second);
+  });
+}
+
 /// The segment at @p index, null past the end.
 const std::string * segment(const std::vector<std::string> & parts, size_t index) {
   return index < parts.size() ? &parts[index] : nullptr;
@@ -478,6 +506,29 @@ bool RetentionPolicy::sweeps() const {
 
 bool RetentionPolicy::runs_periodic() const {
   return sweeps() || min_free_disk_mb_ > 0;
+}
+
+bool RetentionPolicy::same_passes(const RetentionPolicy & other) const {
+  if (sweep_interval_sec_ != other.sweep_interval_sec_ || min_free_disk_mb_ != other.min_free_disk_mb_ ||
+      !same_age_keys(defaults_, other.defaults_) || !same_age_levels(severities_, other.severities_) ||
+      !same_age_levels(codes_, other.codes_)) {
+    return false;
+  }
+  // The first matching pattern hides the later ones, also when it sets no age key.
+  const auto pattern_ages = [](const std::map<std::string, Pattern> & patterns) {
+    return std::any_of(patterns.begin(), patterns.end(), [](const auto & entry) {
+      return sets_age_key(entry.second.rule);
+    });
+  };
+  if (!pattern_ages(patterns_) && !pattern_ages(other.patterns_)) {
+    return true;
+  }
+  return pattern_order_ == other.pattern_order_ &&
+         std::equal(patterns_.begin(), patterns_.end(), other.patterns_.begin(), other.patterns_.end(),
+                    [](const auto & a, const auto & b) {
+                      return a.first == b.first && a.second.match == b.second.match &&
+                             same_age_keys(a.second.rule, b.second.rule);
+                    });
 }
 
 std::optional<std::pair<std::string, int64_t>> RetentionPolicy::max_bags_other_than(int64_t value) const {

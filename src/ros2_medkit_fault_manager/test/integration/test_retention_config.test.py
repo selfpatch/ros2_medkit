@@ -33,12 +33,14 @@ import launch_testing
 import launch_testing.actions
 import launch_testing.util
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import DescribeParameters, GetParameters, SetParameters
+from rcl_interfaces.srv import (
+    DescribeParameters, GetParameters, SetParameters, SetParametersAtomically,
+)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    base_params, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase,
+    base_params, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase, rules,
     running_fault_manager, sqlite_rows, Ticker,
 )
 import yaml  # noqa: E402
@@ -643,7 +645,8 @@ class TestRetentionConfig(RetentionCase):
             self.assertEqual(self.own_faults(), [])
             self.assertEqual(fm.count_lines(POLICY_LINE), 0)
 
-    def test_retention_params_read_only(self):
+    def test_retention_params_writable(self):
+        """Retention parameters are dynamically typed and writable; an invalid value is refused."""
         retention = {'patterns': {'p': {'match': 'A.*'}}, 'pattern_order': ['p']}
         scalar = 'snapshots.rosbag.retention.defaults.priority'
         order = 'snapshots.rosbag.retention.pattern_order'
@@ -657,7 +660,7 @@ class TestRetentionConfig(RetentionCase):
                 DescribeParameters, 'describe_parameters', request).descriptors
             self.assertEqual([d.name for d in described], [scalar, order])
             for descriptor in described:
-                self.assertTrue(descriptor.read_only, descriptor.name)
+                self.assertFalse(descriptor.read_only, descriptor.name)
                 self.assertTrue(descriptor.dynamic_typing, descriptor.name)
             self.assertEqual(described[0].type, ParameterType.PARAMETER_INTEGER)
             self.assertEqual(described[1].type, ParameterType.PARAMETER_STRING_ARRAY)
@@ -672,4 +675,52 @@ class TestRetentionConfig(RetentionCase):
             put.parameters = [Parameter(name=scalar, value=ParameterValue(
                 type=ParameterType.PARAMETER_INTEGER, integer_value=8))]
             result = self.client.call_node_service(SetParameters, 'set_parameters', put)
+            self.assertTrue(result.results[0].successful, result.results[0].reason)
+
+            put.parameters = [Parameter(name=scalar, value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=-1))]
+            result = self.client.call_node_service(SetParameters, 'set_parameters', put)
             self.assertFalse(result.results[0].successful)
+            self.assertIn(scalar, result.results[0].reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual(values[0].integer_value, 8)
+
+    def test_mixed_set_is_refused(self):
+        """An atomic set mixing retention and other names is refused; a retention set applies."""
+        priority = 'snapshots.rosbag.retention.defaults.priority'
+        interval = 'snapshots.rosbag.retention.sweep_interval_sec'
+
+        def integer(name, value):
+            return Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=value))
+
+        get = GetParameters.Request()
+        get.names = [priority, interval]
+        with self.fm_run(**rules({'defaults.priority': 7, 'sweep_interval_sec': 60})) as fm:
+            self.assert_rules_valid(fm)
+            mark = fm.mark()
+            mixed = SetParametersAtomically.Request()
+            mixed.parameters = [
+                Parameter(name='use_sim_time', value=ParameterValue(
+                    type=ParameterType.PARAMETER_BOOL, bool_value=False)),
+                integer(priority, 9)]
+            result = self.client.call_node_service(
+                SetParametersAtomically, 'set_parameters_atomically', mixed).result
+            self.assertFalse(result.successful, 'a mixed set was applied')
+            self.assertIn('set the retention parameters on their own', result.reason)
+            self.assertNotIn('read-only', result.reason)
+            self.assertNotIn('read only', result.reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual([values[0].integer_value, values[1].integer_value], [7, 60])
+
+            alone = SetParametersAtomically.Request()
+            alone.parameters = [integer(priority, 9), integer(interval, 30)]
+            result = self.client.call_node_service(
+                SetParametersAtomically, 'set_parameters_atomically', alone).result
+            self.assertTrue(result.successful, result.reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual([values[0].integer_value, values[1].integer_value], [9, 30])
+            changed = fm.wait_line(r'Rosbag retention rules changed \(configured\)', since=mark)
+            self.assertIsNotNone(changed, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(r'Rosbag retention rules changed', since=mark), 1,
+                             fm.output()[-3000:])

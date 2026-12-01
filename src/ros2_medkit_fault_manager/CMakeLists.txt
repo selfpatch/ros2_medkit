@@ -337,6 +337,11 @@ endif()
     # A connection lost during the rosbag store transaction, cut by a protocol-aware proxy.
     medkit_add_launch_test(test_rosbag_commit_in_doubt_pg test/integration/test_rosbag_commit_in_doubt_pg.test.py
       TIMEOUT 300 LABELS "integration")
+
+    # A runtime retention change whose apply fails while the server is unreachable, and the same value set
+    # again once it answers.
+    medkit_add_launch_test(test_retention_runtime_pg test/integration/test_retention_runtime_pg.test.py
+      TIMEOUT 300 LABELS "integration")
   endif()
 
   # Launches without snapshots.rosbag.format, so the parameter default (mcap)

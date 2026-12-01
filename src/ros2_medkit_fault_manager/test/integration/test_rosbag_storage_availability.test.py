@@ -31,6 +31,8 @@ from launch import LaunchDescription
 import launch_testing
 import launch_testing.actions
 import launch_testing.util
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -45,6 +47,8 @@ FLOOR_MB = 64
 # How far back the age case moves the last FAILED report of its fault.
 LONG_AGO_NS = 3600 * NS_PER_SEC
 CAP_REMOVAL = r'Recording removed: (\S+) \(its max_bags\)'
+APPLIED = (r'\[INFO\].*Rosbag retention change applied: caps lowered for (\d+) fault code\(s\), '
+           r'(\d+) recording')
 QUOTA_OVER_PROTECTED = (r"Recording '(\S+)' is kept over snapshots\.rosbag\.max_total_storage_mb "
                         r'\((\d+) MB\): (\d+) bytes of the total are recordings of the '
                         r'unavailable storage path')
@@ -286,6 +290,36 @@ class TestRosbagStorageAvailability(RetentionCase):
                 fresh.append(self.record(fm, 'KEEPER', 0.25))
             self.assertEqual(sorted(self.row_paths('KEEPER')), sorted([old, fresh[0], fresh[2]]))
             self.assertFalse(os.path.exists(fresh[1]))
+
+    def test_cap_change_trims_only_unprotected(self):
+        (old,), rows = self.start_unavailable(('TRIMMED',))
+        with self.fm_run(**rules({'fault_codes.TRIMMED.max_bags': 2,
+                                  'fault_codes.TRIMMED.on_cleared': 'keep'})) as fm:
+            self.assert_started_unavailable(fm, rows)
+            fresh = []
+            for _ in range(2):
+                # A new recording needs a new confirmation.
+                self.assertTrue(self.client.clear('TRIMMED').success)
+                fresh.append(self.record(fm, 'TRIMMED', 0.25))
+            self.assertEqual(sorted(self.row_paths('TRIMMED')), sorted([old] + fresh))
+            mark = fm.mark()
+            request = SetParameters.Request()
+            request.parameters = [Parameter(
+                name='snapshots.rosbag.retention.fault_codes.TRIMMED.max_bags',
+                value=ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=1))]
+            result = self.client.call_node_service(SetParameters, 'set_parameters',
+                                                   request).results[0]
+            self.assertTrue(result.successful, result.reason)
+            applied = fm.wait_line(APPLIED, since=mark)
+            self.assertIsNotNone(applied, fm.output()[-3000:])
+            self.assertEqual(applied.groups(), ('1', '1'), applied.string)
+            removed = fm.wait_line(CAP_REMOVAL, since=mark)
+            self.assertIsNotNone(removed, fm.output()[-3000:])
+            self.assertEqual(removed.group(1), os.path.basename(fresh[0]))
+            self.assertEqual(sorted(self.row_paths('TRIMMED')), sorted([old, fresh[1]]))
+            self.assertFalse(os.path.exists(fresh[0]))
+            self.assertTrue(os.path.isdir(fresh[1]))
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
 
     def test_floor_ranks_keep_first_among_unprotected(self):
         (old,), rows = self.start_unavailable(('KEEPER',))

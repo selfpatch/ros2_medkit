@@ -1578,7 +1578,20 @@ Manage ROS 2 node parameters.
    - **400:** Invalid value - the node rejected it, or it cannot be converted to
      the parameter's type at all (e.g. a mixed-type array). Both are the
      caller's body, so both are ``400``, never ``500``.
+   - **403:** The parameter is read-only
    - **404:** Parameter not found
+
+   The gateway reads the parameter's current value and its descriptor before the
+   write. The JSON value is converted to the current value's type (``1.5`` to the
+   integer ``1``, a string other than ``"true"`` or ``"1"`` to ``false``, any value
+   to a string when the current value is one), except for a parameter whose
+   descriptor allows dynamic typing: that one is sent with the JSON's own type
+   (``1.5`` as a double, a ``null`` as the string ``"null"``), so the node checks
+   what the client sent. A rejection answers ``403`` when the descriptor says the
+   parameter is read-only, and ``400`` otherwise, whatever the node's reason says.
+   When the descriptor cannot be read, a reason that contains "read-only" or
+   "read only" answers ``403``. The gateway's own parameters follow the same
+   rule, for example the read-only ``plugins.<name>.path``.
 
    **Example:**
 

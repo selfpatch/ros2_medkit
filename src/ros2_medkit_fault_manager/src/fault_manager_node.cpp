@@ -22,7 +22,6 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -283,6 +282,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                 : retention_policy_ != nullptr ? core::RetentionMode::kConfigured
                                                                : core::RetentionMode::kUnconfigured,
                                 retention_policy_);
+  applied_retention_ = rosbag_retention_->policy_state();
   // Before any rule removes a row: an unavailable storage protects every recorded row.
   check_rosbag_storage_at_startup();
 
@@ -467,15 +467,14 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   // valid policy with a max age or a floor runs it.
   if (retention_policy_ && retention_policy_->runs_periodic()) {
     retention_worker_->set_periodic(std::chrono::seconds(retention_policy_->sweep_interval_sec()), [this]() {
-      if (retention_policy_->sweeps()) {
-        sweep_expired_recordings();
-      }
-      // No recording is stored by this pass: the floor has no priority limit.
-      if (rosbag_capture_) {
-        rosbag_capture_->run_floor_pass(std::numeric_limits<int64_t>::max(), "");
-      }
+      run_retention_passes();
     });
+    periodic_interval_sec_ = retention_policy_->sweep_interval_sec();
   }
+  // After the last declaration: a change applies to every member built above.
+  retention_params_handle_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter> & parameters) {
+    return on_retention_params_set(parameters);
+  });
 }
 
 FaultManagerNode::~FaultManagerNode() {
@@ -756,8 +755,8 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
 
 core::FlatParams FaultManagerNode::declare_retention_params() {
   core::FlatParams flat;
+  // Any type: the parser checks it, so a wrong type is a reason, not an rclcpp type error.
   rcl_interfaces::msg::ParameterDescriptor descriptor;
-  descriptor.read_only = true;
   descriptor.dynamic_typing = true;
   const std::string prefix = kRetentionParamPrefix;
   for (const auto & [name, value] : get_node_parameters_interface()->get_parameter_overrides()) {
@@ -766,8 +765,286 @@ core::FlatParams FaultManagerNode::declare_retention_params() {
     }
     declare_parameter(name, value, descriptor);
     flat[name.substr(prefix.size())] = to_param_value(value);
+    retention_given_.insert(name.substr(prefix.size()));
+  }
+  // Declared also when not given, so they can be set while the node runs. A default does not reach the parser.
+  const core::RetentionPolicy defaults;
+  const std::pair<const char *, int64_t> scalars[] = {{"min_free_disk_mb", defaults.min_free_disk_mb()},
+                                                      {"sweep_interval_sec", defaults.sweep_interval_sec()}};
+  for (const auto & [key, value] : scalars) {
+    if (!has_parameter(prefix + key)) {
+      declare_parameter(prefix + key, rclcpp::ParameterValue(value), descriptor);
+    }
   }
   return flat;
+}
+
+rcl_interfaces::msg::SetParametersResult
+FaultManagerNode::on_retention_params_set(const std::vector<rclcpp::Parameter> & parameters) {
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  const std::string prefix = kRetentionParamPrefix;
+  core::FlatParams changed;
+  std::vector<std::string> refused;
+  std::vector<std::string> others;
+  for (const auto & parameter : parameters) {
+    const std::string & name = parameter.get_name();
+    if (name.compare(0, prefix.size(), prefix) != 0) {
+      others.push_back(name);
+      continue;
+    }
+    // rclcpp undeclares a dynamically typed parameter set to PARAMETER_NOT_SET.
+    if (parameter.get_type() == rclcpp::PARAMETER_NOT_SET) {
+      refused.push_back(name + ": a retention parameter cannot be unset; set a value");
+      continue;
+    }
+    changed[name.substr(prefix.size())] = to_param_value(parameter.get_parameter_value());
+  }
+  if (!refused.empty()) {
+    result.successful = false;
+    result.reason = join(refused, "; ");
+    return result;
+  }
+  if (changed.empty()) {
+    return result;
+  }
+  // A later callback (rclcpp's use_sim_time check) can still refuse the other names after this one published.
+  if (!others.empty()) {
+    result.successful = false;
+    result.reason = "set the retention parameters on their own, not with " + join(others, ", ");
+    return result;
+  }
+
+  // Only the errors the change adds refuse it: in degrade each invalid key can be repaired on its own.
+  core::FlatParams current;
+  for (const auto & key : retention_given_) {
+    current[key] = to_param_value(get_parameter(prefix + key).get_parameter_value());
+  }
+  core::FlatParams candidate = current;
+  for (const auto & [key, value] : changed) {
+    candidate[key] = value;
+  }
+  const auto now = core::RetentionPolicy::parse(current);
+  auto next = core::RetentionPolicy::parse(candidate);
+  std::vector<std::string> added;
+  for (const auto & error : next.errors) {
+    if (std::find(now.errors.begin(), now.errors.end(), error) == now.errors.end()) {
+      added.push_back(prefix + error);
+    }
+  }
+  if (!added.empty()) {
+    result.successful = false;
+    result.reason = join(added, "; ");
+    return result;
+  }
+
+  std::vector<std::string> names;
+  for (const auto & entry : changed) {
+    retention_given_.insert(entry.first);
+    names.push_back(prefix + entry.first);
+  }
+  if (!config_.snapshots_rosbag_enabled) {
+    RCLCPP_INFO(get_logger(),
+                "Rosbag retention parameter %s changed, but snapshots.rosbag.enabled is false. The rules "
+                "are not used.",
+                join(names, ", ").c_str());
+    return result;
+  }
+  if (!next.policy) {
+    retention_fault_description_ =
+        "Invalid rosbag retention configuration, the rules are not used: " + join(next.errors, "; ");
+    RCLCPP_INFO(get_logger(),
+                "Rosbag retention rules changed (degraded): %s changed, the configuration is still "
+                "invalid: %s",
+                join(names, ", ").c_str(), join(next.errors, "; ").c_str());
+    return result;
+  }
+
+  // rclcpp stores the value after this callback returns, and Humble has no post-set callback: every check passed.
+  retention_policy_ = std::make_shared<const core::RetentionPolicy>(std::move(*next.policy));
+  rosbag_retention_->set_policy(core::RetentionMode::kConfigured, retention_policy_);
+  RCLCPP_INFO(get_logger(), "Rosbag retention rules changed (configured): %s", retention_policy_->describe().c_str());
+  if (retention_degraded_) {
+    // The own fault is cleared by the retention timer, on the executor: no storage call here.
+    retention_degraded_ = false;
+    retention_fault_description_.clear();
+    retention_candidates_.clear();
+    retention_reraise_ = false;
+    retention_startup_pending_ = true;
+    arm_retention_timer();
+  }
+  auto state = std::make_shared<core::RetentionPolicyState>();
+  state->mode = core::RetentionMode::kConfigured;
+  state->policy = retention_policy_;
+  // The worker is drained in the destructor, before the members this job reads.
+  retention_worker_->post("retention change",
+                          [this, next_state = std::shared_ptr<const core::RetentionPolicyState>(std::move(state))]() {
+                            apply_retention_change(next_state);
+                          });
+  return result;
+}
+
+void FaultManagerNode::apply_retention_change(const std::shared_ptr<const core::RetentionPolicyState> & next) {
+  using StatusChange = core::RosbagRetention::StatusChange;
+  const auto previous = applied_retention_;
+  std::vector<std::string> failed;
+  std::string error;
+  size_t capped_codes = 0;
+  size_t cap_removed = 0;
+  size_t acted_faults = 0;
+  size_t action_removed = 0;
+
+  // One read of the rows and one of the faults serve the caps and the status actions.
+  std::vector<RosbagFileInfo> rows;
+  std::vector<fd::FaultRecord> faults;
+  try {
+    rows = storage_->get_all_rosbag_files();
+    faults = storage_->get_all_faults();
+  } catch (const std::exception & e) {
+    failed = {"caps", "status actions"};
+    error = e.what();
+  }
+  if (failed.empty()) {
+    std::set<std::string> codes;
+    for (const auto & row : rows) {
+      codes.insert(row.fault_code);
+    }
+    std::map<std::string, const fd::FaultRecord *> fault_by_code;
+    for (const auto & fault : faults) {
+      fault_by_code.emplace(fault.fault_code, &fault);
+    }
+    // Severity INFO for a code with rows and no fault, as the store resolves it.
+    const auto severity_of = [&fault_by_code](const std::string & code) {
+      const auto found = fault_by_code.find(code);
+      return found != fault_by_code.end() ? found->second->severity : uint8_t{0};
+    };
+
+    std::vector<std::string> lowered;
+    for (const auto & code : codes) {
+      const size_t before = rosbag_retention_->cap_under(*previous, code, severity_of(code));
+      const size_t after = rosbag_retention_->cap_under(*next, code, severity_of(code));
+      if (after != 0 && (before == 0 || after < before)) {
+        lowered.push_back(code);
+      }
+    }
+    if (!lowered.empty()) {
+      try {
+        const auto outcome = rosbag_retention_->trim_to_caps(lowered);
+        capped_codes = lowered.size();
+        cap_removed = outcome.unlink_paths.size();
+        for (const auto & recording : outcome.unlink_paths) {
+          retention_worker_->remove_recording(recording);
+        }
+      } catch (const std::exception & e) {
+        failed.emplace_back("caps");
+        error = e.what();
+      }
+    }
+
+    // A status action that became delete applies to the faults already in that status.
+    std::vector<std::pair<StatusChange, std::string>> actions;
+    for (const auto & fault : faults) {
+      if (codes.count(fault.fault_code) == 0) {
+        continue;
+      }
+      StatusChange change = StatusChange::kCleared;
+      if (fault.status == fd::fault_status::kHealed) {
+        change = StatusChange::kHealed;
+      } else if (fault.status != fd::fault_status::kCleared) {
+        continue;
+      }
+      if (!rosbag_retention_->deletes_under(*previous, change, fault.fault_code, fault.severity) &&
+          rosbag_retention_->deletes_under(*next, change, fault.fault_code, fault.severity)) {
+        actions.emplace_back(change, fault.fault_code);
+      }
+    }
+    bool actions_failed = false;
+    for (const auto & [change, code] : actions) {
+      core::RemovalOutcome outcome;
+      try {
+        // Under the core mutex the status read again is exact: no report can change it before the removal.
+        core_->run_locked([&, change_of = change, code_of = code]() {
+          outcome = rosbag_retention_->apply_status_action_if_current(change_of, code_of);
+        });
+      } catch (const std::exception & e) {
+        actions_failed = true;
+        error = e.what();
+        continue;
+      }
+      if (outcome.deletes) {
+        ++acted_faults;
+        action_removed += outcome.unlink_paths.size();
+        for (const auto & recording : outcome.unlink_paths) {
+          retention_worker_->remove_recording(recording);
+        }
+      }
+    }
+    if (actions_failed) {
+      failed.emplace_back("status actions");
+    }
+  }
+
+  // Only a change of a max age, the floor or the interval, or a periodic job that starts, runs the passes.
+  const bool periodic_before = previous->policy && previous->policy->runs_periodic();
+  const bool periodic_after = next->policy && next->policy->runs_periodic();
+  const bool passes_due = periodic_after && (!periodic_before || !previous->policy->same_passes(*next->policy));
+  const std::optional<int64_t> interval =
+      periodic_after ? std::optional<int64_t>(next->policy->sweep_interval_sec()) : std::nullopt;
+  std::string periodic = "unchanged";
+  // A failed job keeps applied_retention_, so the interval set is compared with periodic_interval_sec_.
+  if (passes_due || interval != periodic_interval_sec_) {
+    if (interval) {
+      // The next periodic pass one interval from now.
+      retention_worker_->set_periodic(std::chrono::seconds(*interval), [this]() {
+        run_retention_passes();
+      });
+      periodic = "every " + std::to_string(*interval) + " s";
+    } else {
+      retention_worker_->clear_periodic();
+      periodic = "off";
+    }
+    periodic_interval_sec_ = interval;
+  }
+  std::vector<std::string> passes;
+  if (passes_due) {
+    if (next->policy->sweeps()) {
+      passes.emplace_back("age sweep");
+    }
+    if (next->policy->min_free_disk_mb() > 0) {
+      passes.emplace_back("floor pass");
+    }
+    for (auto & pass : run_retention_passes()) {
+      failed.push_back(std::move(pass));
+    }
+  }
+
+  if (!failed.empty()) {
+    // A failed pass logged its own WARN.
+    RCLCPP_WARN(get_logger(),
+                "Rosbag retention change not applied: %s failed%s%s. The parameters keep their new values; set one "
+                "again to retry.",
+                join(failed, ", ").c_str(), error.empty() ? "" : ": ", error.c_str());
+    return;
+  }
+  applied_retention_ = next;
+  const std::string passes_run = passes.empty() ? "none" : join(passes, ", ");
+  RCLCPP_INFO(get_logger(),
+              "Rosbag retention change applied: caps lowered for %zu fault code(s), %zu recording(s) removed; "
+              "status actions for %zu fault(s), %zu recording(s) removed; passes run: %s; periodic job %s",
+              capped_codes, cap_removed, acted_faults, action_removed, passes_run.c_str(), periodic.c_str());
+}
+
+std::vector<std::string> FaultManagerNode::run_retention_passes() {
+  std::vector<std::string> failed;
+  const auto state = rosbag_retention_->policy_state();
+  if (state->policy && state->policy->sweeps() && !sweep_expired_recordings()) {
+    failed.emplace_back("sweep");
+  }
+  // No recording is stored by this pass: the floor has no priority limit.
+  if (rosbag_capture_ && !rosbag_capture_->run_floor_pass("")) {
+    failed.emplace_back("floor");
+  }
+  return failed;
 }
 
 void FaultManagerNode::configure_retention(const core::FlatParams & params) {
@@ -1030,7 +1307,7 @@ void FaultManagerNode::recorded_directory_found(const std::string & recording_id
   }
 }
 
-void FaultManagerNode::sweep_expired_recordings() {
+bool FaultManagerNode::sweep_expired_recordings() {
   // The line carries the time the pass decided with, not the time it logged.
   const int64_t now_ns = wall_clock_.now_ns();
   auto outcome = rosbag_retention_->sweep_expired(now_ns);
@@ -1038,6 +1315,7 @@ void FaultManagerNode::sweep_expired_recordings() {
     retention_worker_->remove_recording(recording);
   }
   RCLCPP_DEBUG(get_logger(), "retention sweep: now=%" PRId64 " removed=%zu", now_ns, outcome.removed_links);
+  return !outcome.failed;
 }
 
 void FaultManagerNode::on_confirmed(const std::string & fault_code) {
@@ -1089,9 +1367,6 @@ SnapshotConfig FaultManagerNode::create_snapshot_config() {
     config.rosbag.max_buffer_mb = static_cast<size_t>(config_.snapshots_rosbag_max_buffer_mb);
     config.rosbag.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
     config.rosbag.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
-    // Valid rules only: in degrade the floor is off.
-    config.rosbag.min_free_disk_mb =
-        retention_policy_ ? static_cast<uint64_t>(retention_policy_->min_free_disk_mb()) : uint64_t{0};
 
     RCLCPP_INFO(get_logger(),
                 "Rosbag capture enabled (duration=%.1fs+%.1fs, topics=%s, qos_match=%s, lazy=%s, format=%s, "

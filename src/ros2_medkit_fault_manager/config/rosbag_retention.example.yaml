@@ -34,7 +34,9 @@
 # With drop, a recording predicted not to fit is not started.
 # Any other key under retention is an error: the fault manager keeps running without the rules, the
 # quota becomes a hard stop for new recordings (nothing is evicted for it) and it reports the fault
-# ROSBAG_RETENTION_CONFIG_INVALID. Retention values are read-only at runtime.
+# ROSBAG_RETENTION_CONFIG_INVALID. A value given here can be changed while the node runs (for example
+# with a PUT on the gateway's configurations of the fault manager app) and applies at once; another
+# key, or removing one, needs a restart. A change is lost at restart.
 #
 # Use with: ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args --params-file <this file>
 # The rules are read only when snapshots.rosbag.enabled is true.
