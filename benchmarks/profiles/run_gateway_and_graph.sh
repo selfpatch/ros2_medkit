@@ -42,10 +42,18 @@ if [ -n "${BENCH_EXTRA_CMD:-}" ]; then
   bash -c "${BENCH_EXTRA_CMD}" &
   echo $! > /tmp/extra_cmd.pid
 fi
+# The gateway holds one HTTP worker per SSE stream (the load generator opens
+# BENCH_SSE_CLIENTS of them): raise the stream limit and keep the pool above
+# streams + data_provider.cold_wait_cap (4).
+SSE_ARGS=()
+if [ -n "${BENCH_SSE_CLIENTS:-}" ]; then
+  SSE_ARGS=(-p "sse.max_clients:=${BENCH_SSE_CLIENTS}" \
+    -p "server.http_thread_pool_size:=$((BENCH_SSE_CLIENTS + 4))")
+fi
 # The harness reaches the gateway from inside the container. Loopback is enough, and a
 # gateway without authentication refuses any other address.
 GW_ARGS=(--ros-args -r __ns:=/diagnostics -r __node:=ros2_medkit_gateway \
-  -p server.host:=127.0.0.1 -p server.port:=8080 "${PARAMS_ARG[@]}")
+  -p server.host:=127.0.0.1 -p server.port:=8080 "${SSE_ARGS[@]}" "${PARAMS_ARG[@]}")
 case "${TOOL:-none}" in
   heaptrack)
     # heaptrack follows forked children, so wrapping `ros2 run` (a python

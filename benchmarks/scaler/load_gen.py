@@ -140,7 +140,8 @@ def _worker(host: str, port: int, prefix: str, paths: list,
             conn.close()
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             with lock:
-                latencies.append(elapsed_ms)
+                # An error status is a failed request, not a served one.
+                (error_latencies if resp.status >= 400 else latencies).append(elapsed_ms)
         except Exception:
             # Record elapsed-to-failure: a timed-out request is the slow tail
             # under saturation, so it must enter the latency distribution rather
@@ -155,14 +156,26 @@ def _worker(host: str, port: int, prefix: str, paths: list,
             stop_event.wait(timeout=sleep_for)
 
 
-def _sse_worker(url: str, stop_event: threading.Event) -> None:
-    """Hold an SSE connection open until stop_event is set."""
+def _sse_worker(url: str, stop_event: threading.Event, state: dict,
+                lock: threading.Lock) -> None:
+    """Hold an SSE connection open until stop_event is set.
+
+    ``state['open']`` counts the streams open now, ``state['opened']`` the streams that
+    were ever accepted.
+    """
     try:
         with urlopen(url, timeout=None) as resp:  # type: ignore[arg-type]
-            while not stop_event.is_set():
-                line = resp.readline()
-                if not line:
-                    break
+            with lock:
+                state['open'] += 1
+                state['opened'] += 1
+            try:
+                while not stop_event.is_set():
+                    line = resp.readline()
+                    if not line:
+                        break
+            finally:
+                with lock:
+                    state['open'] -= 1
     except Exception:
         pass
 
@@ -248,20 +261,24 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     # response that closes immediately and would not add connection-hold
     # pressure.  Fall back silently if the endpoint is unavailable.
     sse_threads = []
+    sse_state = {'open': 0, 'opened': 0}
     if sse_count > 0:
         sse_url = f'http://{host}:{port}{prefix}/faults/stream'
         for _ in range(sse_count):
             st = threading.Thread(
                 target=_sse_worker,
-                args=(sse_url, stop_event),
+                args=(sse_url, stop_event, sse_state, lock),
                 daemon=True,
             )
             st.start()
             sse_threads.append(st)
 
     # Wait for the window (or an external stop signal), then tear down.
+    sse_open_at_end = 0
     try:
         stop_event.wait(duration_s)
+        with lock:
+            sse_open_at_end = sse_state['open']
     finally:
         stop_event.set()
         for sig, prev in installed:
@@ -272,7 +289,10 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     for st in sse_threads:
         st.join(timeout=5)
 
-    return assemble_stats(latencies, error_latencies, level, duration_s, workers)
+    stats = assemble_stats(latencies, error_latencies, level, duration_s, workers)
+    stats['sse_requested'] = sse_count
+    stats['sse_open'] = sse_open_at_end
+    return stats
 
 
 def main() -> None:

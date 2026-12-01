@@ -123,6 +123,32 @@ def churn_verdict(static_cell, churn_cell, abs_floor_b_s=2000.0):
     return is_leak, msg
 
 
+_CHURN_DROP = ('status', 'container', '_meta', 'load_stats', 'probe')
+
+
+def churn_summary(static_cell, churn_cell):
+    """Return the churn lane summary dict.
+
+    A failed or incomplete cell makes the lane ``partial`` with no verdict.
+    """
+    def bad(c):
+        return (c.get('status') in ('incomplete', 'failed')
+                or c.get('fm_status') in ('incomplete', 'failed'))
+
+    def clean(c):
+        return {k: v for k, v in c.items() if k not in _CHURN_DROP}
+
+    out = {'static': clean(static_cell), 'churn': clean(churn_cell)}
+    broken = [c.get('label', '?') for c in (static_cell, churn_cell) if bad(c)]
+    if broken:
+        out.update(status='partial', leak=None, verdict=None,
+                   reason='incomplete cell(s): ' + ', '.join(broken))
+        return out
+    is_leak, verdict = churn_verdict(static_cell, churn_cell)
+    out.update(status='ok', leak=is_leak, verdict=verdict)
+    return out
+
+
 def render_churn_markdown(static_cell, churn_cell, verdict, meta=None):
     """Render the churn-gate report: static control vs churning graph USS slope."""
     lines = ['# Churn leak gate', '']

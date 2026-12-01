@@ -172,9 +172,12 @@ def answer_load(run_dir):
     for level in ('light', 'heavy'):
         workers, rate, sse = _LEVELS[level]
         c = cells[level]
-        streams = f' plus {sse} event streams' if sse else ''
+        streams = (f" plus {sse} event streams ({c.get('sse_open', '?')} held open)"
+                   if sse else '')
         parts.append(f'{workers} clients at {rate:g} requests/s each{streams}: median latency '
-                     f"{c['p50_ms']:.1f} ms, 95th percentile {c['p95_ms']:.1f} ms, gateway "
+                     f"{c['p50_ms']:.1f} ms, 95th percentile {c['p95_ms']:.1f} ms, "
+                     f"{c.get('error_count', 0)} of {c.get('request_count', 0)} requests failed "
+                     f"({c.get('error_rate', 0.0):.1%}), gateway "
                      f"{c['cpu_cores_median']:.2f} cores and {_mib(c['uss_kib_median'])}")
     idle = cells['off']
     sentence = (f'The gateway serves {parts[0]}; and {parts[1]} (idle gateway: '
@@ -233,8 +236,9 @@ def answer_growth(run_dir):
     """Answer: does memory grow over time."""
     s = _read(run_dir, 'churn', 'summary.json')
     meta = _read(run_dir, 'churn', 'run_metadata.json')
-    if not s or 'static' not in s:
-        return _unanswered(_lane_state(run_dir, 'churn', s) or 'no result'), False, meta
+    if not s or s.get('status') != 'ok' or 'static' not in s:
+        why = (s or {}).get('reason') or _lane_state(run_dir, 'churn', s) or 'no result'
+        return _unanswered(why), False, meta
     st, ch = s['static'], s['churn']
     window = (meta or {}).get('args', {}).get('duration', '?')
     sentence = (f"Over a {window} s window the gateway's memory slope is "

@@ -80,6 +80,10 @@ def main():
 
     specs = plan_graph(int(os.environ.get('BENCH_ENTITIES', '10')),
                        tpn, spn, mtc, ppn)
+    # In churn mode the recycled pool is part of the requested node count, so the
+    # graph has the same size as the static one.
+    pool_size = min(churn_count, len(specs)) if churn_sec > 0 else 0
+    specs = specs[:len(specs) - pool_size]
     ex = MultiThreadedExecutor()
     nodes = [SyntheticNode(s, rate_hz) for s in specs]
     for n in nodes:
@@ -101,23 +105,29 @@ def main():
     # changing but its size stays constant.
     gen = itertools.count(1_000_000)
     pool = []
+
+    def add_churn_node():
+        i = next(gen)
+        node = SyntheticNode(node_spec(
+            f'churn_node_{i}', tpn, spn, mtc, ppn,
+            topic_prefix=f'/bench/churn{i}'), rate_hz)
+        ex.add_node(node)
+        pool.append(node)
+
+    for _ in range(pool_size):
+        add_churn_node()
     next_churn = time.monotonic() + churn_sec
     try:
         while True:
             ex.spin_once(timeout_sec=0.2)
             if time.monotonic() < next_churn:
                 continue
-            for _ in range(min(churn_count, len(pool))):
+            for _ in range(pool_size):
                 old = pool.pop(0)
                 ex.remove_node(old)
                 old.destroy_node()
-            for _ in range(churn_count):
-                i = next(gen)
-                node = SyntheticNode(node_spec(
-                    f'churn_node_{i}', tpn, spn, mtc, ppn,
-                    topic_prefix=f'/bench/churn{i}'), rate_hz)
-                ex.add_node(node)
-                pool.append(node)
+            for _ in range(pool_size):
+                add_churn_node()
             next_churn = time.monotonic() + churn_sec
     except KeyboardInterrupt:
         pass

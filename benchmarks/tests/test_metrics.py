@@ -168,9 +168,9 @@ def test_loglog_exponent_n_lt3_returns_open_ci():
 
 
 def test_loglog_exponent_n_eq1_returns_zero():
-    """A single point returns all zeros (degenerate case)."""
+    """A single point has no exponent and open CI bounds (never a CONFIRMED verdict)."""
     exp, r2, ci_lo, ci_hi = loglog_exponent([10], [100])
-    assert exp == 0.0 and r2 == 0.0 and ci_lo == 0.0 and ci_hi == 0.0
+    assert exp == 0.0 and r2 == 0.0 and ci_lo == float('-inf') and ci_hi == float('inf')
 
 
 def test_loglog_exponent_n_eq3_has_finite_ci():

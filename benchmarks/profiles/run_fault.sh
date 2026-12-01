@@ -50,6 +50,15 @@ ros2 run ros2_medkit_fault_manager fault_manager_node \
     -p snapshots.rosbag.format:=mcap &
 FM_PID=$!
 
+# The gateway holds one HTTP worker per SSE stream (the load generator opens
+# BENCH_SSE_CLIENTS of them): raise the stream limit and keep the pool above
+# streams + data_provider.cold_wait_cap (4).
+SSE_ARGS=()
+if [ -n "${BENCH_SSE_CLIENTS:-}" ]; then
+  SSE_ARGS=(-p "sse.max_clients:=${BENCH_SSE_CLIENTS}" \
+    -p "server.http_thread_pool_size:=$((BENCH_SSE_CLIENTS + 4))")
+fi
+
 # Start gateway_node.  No synthetic graph needed for the fault lane - the
 # fault_manager is what we're measuring.
 ros2 run ros2_medkit_gateway gateway_node \
@@ -57,7 +66,8 @@ ros2 run ros2_medkit_gateway gateway_node \
     -r __ns:=/diagnostics \
     -r __node:=ros2_medkit_gateway \
     -p server.host:=127.0.0.1 \
-    -p server.port:=8080 &
+    -p server.port:=8080 \
+    "${SSE_ARGS[@]}" &
 GW_PID=$!
 
 trap 'kill -INT "${SRC_PID}" "${FM_PID}" "${GW_PID}" 2>/dev/null || true' TERM INT

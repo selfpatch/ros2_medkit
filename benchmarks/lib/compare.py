@@ -38,7 +38,7 @@ def load_baseline(path: str | Path) -> dict:
 def host_matches(baseline: dict, run_meta: dict) -> tuple[bool, str]:
     """Return (matches, reason) comparing host fingerprint.
 
-    Matches when cpu_model and nproc are identical.
+    Matches when cpu_model, nproc and mem_total_kb are identical.
     """
     bh = baseline.get('host', {})
     if bh.get('cpu_model') != run_meta.get('cpu_model'):
@@ -51,7 +51,26 @@ def host_matches(baseline: dict, run_meta: dict) -> tuple[bool, str]:
             f"nproc mismatch: baseline={bh.get('nproc')} "
             f"run={run_meta.get('nproc')}"
         )
+    if bh.get('mem_total_kb') != run_meta.get('mem_total_kb'):
+        return False, (
+            f"mem_total_kb mismatch: baseline={bh.get('mem_total_kb')} "
+            f"run={run_meta.get('mem_total_kb')}"
+        )
     return True, ''
+
+
+_COMPARABLE_LANES = ('footprint', 'scaling', 'load')
+
+
+def incomplete_reason(lane: str, summary: dict) -> str | None:
+    """Return why a lane cannot back a comparison ("incomplete ..."), else None."""
+    status = summary.get('status')
+    if status not in (None, 'ok'):
+        return f'{lane}: incomplete (status {status})'
+    if lane in _COMPARABLE_LANES and not any(
+            v is not None for v in extract_metrics(lane, summary).values()):
+        return f'{lane}: incomplete (no comparable metrics)'
+    return None
 
 
 def setup_mismatch(baseline: dict, lane: str, run_setup: dict | None) -> str | None:

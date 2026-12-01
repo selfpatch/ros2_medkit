@@ -1,8 +1,4 @@
-discovery_runtime_only:
-  discovery: {mode: "runtime_only"}
 refresh_fast:
   refresh_interval_ms: 200
 refresh_slow:
   refresh_interval_ms: 5000
-sse_disabled:
-  sse: {max_subscriptions: 0}

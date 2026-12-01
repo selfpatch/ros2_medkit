@@ -76,7 +76,7 @@ result as an estimate.
 | `footprint` | Steady-state memory and CPU on the synthetic graph, repeated. |
 | `scaling` | Footprint vs graph size; fits the growth curve. |
 | `sweep` | Footprint and CPU for each gateway config variant (one setting changed off the default). |
-| `heap` | heaptrack over a long run: heap growth over time and top allocation call-sites. |
+| `heap` | The gateway's USS over the window (from `/proc`) and, from heaptrack, its peak heap, the memory leaked at exit and the top allocation call-sites. |
 | `memcheck` | valgrind memcheck on a short controlled run: definitely/indirectly lost bytes. |
 | `load` | Footprint, CPU, threads and request latency (p50/p95) under M concurrent HTTP clients (off/light/heavy). |
 | `fault` | Snapshot-capture impact as a burst (peak memory/CPU, capture duration, recovery; for the fault manager the settle time and whether it retains the memory) vs fault count N, with and without rosbag. |
@@ -121,8 +121,9 @@ The heap and memcheck lanes use the same image: it is built with debug symbols.
 USS, PSS and RSS are read from `/proc/<pid>/smaps_rollup`; CPU is computed from the
 `utime`+`stime` counters in `/proc/<pid>/stat`.
 
-Every lane that samples `gateway_node` also samples `fault_manager_node` with the same
-metrics over the same window. Reports show the gateway, the fault manager and their
+Every lane except `heap` and `memcheck` also samples `fault_manager_node` with the same
+metrics over the same window; `heap` and `memcheck` profile the gateway alone and do not
+start the fault manager. Reports show the gateway, the fault manager and their
 **sum** (`USS sum`, `CPU sum`, `threads sum`); `summary.json` carries them as `fm_*` and
 `sum_*` keys. The steady-state gate covers both processes: a rising fault manager makes
 the repeat not-steady. The gateway's verdict does not depend on the fault manager settling
@@ -168,23 +169,27 @@ The goal is numbers you can trust and compare, not a single reading.
 5. **Scaling by fit with a confidence interval.** The scaling lane fits a power law
    (`USS ~ entities^k`) and reports `k` with its 95% confidence interval. It claims
    super-linear only when the CI lower bound exceeds 1, sub-linear only when the CI
-   upper bound is below 1, and otherwise says INDETERMINATE. Few points give a wide
-   CI and an honest INDETERMINATE - the harness will not read a scaling law off 3-4
-   points. The fit is run per refresh rate, never pooled across configs. `--refresh-ms`
+   upper bound is below 1, and otherwise says INDETERMINATE. Fewer than 3 points
+   is always INDETERMINATE. With 3 or 4 points a verdict can still be CONFIRMED, and
+   it is marked "indicative, few points": treat it as a hint, not a law. The fit is run per refresh rate, never pooled across configs. `--refresh-ms`
    sets the gateway's `refresh_interval_ms` for each group (default 30000, the
    gateway's own default).
-6. **Single DDS domain per cell.** The gateway and the generated graph run in **one**
+6. **Graph check.** Before and after each window the harness checks that the synthetic graph
+   process runs and that the gateway lists at least the requested node count; otherwise the
+   cell fails. `--refresh-ms` must be inside the gateway's 100-60000 range and `--msg-rate-hz`
+   above 0, or the CLI exits 2.
+7. **Single DDS domain per cell.** The gateway and the generated graph run in **one**
    container, because the Docker bridge network does not forward DDS (the ROS 2
    transport) multicast discovery between containers - two containers would simply not
    see each other.
-7. **Leak detection.** The `/proc` USS slope over a window is only a *screening*
+8. **Leak detection.** The `/proc` USS slope over a window is only a *screening*
    signal. Its confidence interval is corrected for autocorrelation (consecutive
    `/proc` samples are not independent, so a naive interval is too narrow). A
    positive slope **without** attributable heaptrack call-sites is reported as
    inconclusive (warmup/cache fill), not a leak. The authoritative test is the heap
    lane over a long run; valgrind memcheck gives a hard "definitely lost" verdict on
    a short controlled run.
-8. **Reproducibility.** Every lane records the commit of the tree the image was built
+9. **Reproducibility.** Every lane records the commit of the tree the image was built
    from (`gateway_sha` in `run_metadata.json`, with `-dirty` appended when the tree had
    uncommitted changes), the host CPU/RAM/allocator/kernel and the options used. To measure
    another commit, check it out and run there. The harness warns when host load exceeds the
@@ -211,11 +216,16 @@ are not committed: the folder is gitignored.
   otherwise **INDETERMINATE**. The fit, not a single ratio, is the claim.
 - **sweep** - footprint and CPU per config variant (`configs/overrides.yaml`); surfaces which
   single setting costs the most.
-- **heap** / **memcheck** - the authoritative leak verdict: a long heaptrack run shows whether
-  the tracked heap plateaus or grows, and memcheck gives a hard "definitely lost" count.
+- **heap** / **memcheck** - the authoritative leak verdict. `heap` gives the USS series over
+  the window, and heaptrack's peak heap, leaked-at-exit total and top call-sites (heaptrack's
+  own memory is why the USS series is read without it in `churn`). `memcheck` gives a hard
+  "definitely lost" count. Both run the gateway alone. A failed `heap` run exits 1.
 - **load** - footprint, CPU, threads and p50/p95 request latency under M concurrent HTTP
   clients (light: 8 clients, 5 requests/s each; heavy: 32 clients, 10 requests/s each and 4
-  event streams); the thread count, not latency, is the efficiency signal.
+  event streams); the thread count, not latency, is the efficiency signal. A response with
+  status 400 or above counts as an error (`error_count`, `error_rate` per level). The benchmark
+  gateway runs with `sse.max_clients` and `server.http_thread_pool_size` raised to hold the 4
+  streams; a level that held fewer open is `partial`.
 - **fault** - peak memory/CPU and recovery of snapshot capture across a burst of N faults,
   with and without rosbag.
 - **churn** - PASS/FAIL leak gate: USS slope on a static graph vs a churning one.
@@ -232,7 +242,9 @@ that publishes one `std_msgs/String` (`--payload-bytes`, default 1024), so every
 captures a snapshot at the fault manager defaults. The flood waits for each capture to
 reach the store, so the capture queue (default depth 16, `reject_newest`) never drops one.
 A scenario in which a report was rejected, a capture did not reach the store or a clear
-failed is `partial`; growth is never divided by a smaller count.
+failed is `partial`; growth is never divided by a smaller count. `--window-s` is the
+shortest time between a scenario's two probes: a row that takes longer is measured over its
+own longer time, and the report lists it as `elapsed_s`.
 
 | Section | What it measures |
 |---|---|
@@ -279,7 +291,8 @@ cyclictest -m -p 80 -i 1000 -t 1 -a <cpu> -h 2000 -q -D <duration>s
 one thread pinned to `--cpu` (default 2), `-h 2000` a 2000 us histogram. The report gives
 min, avg, p99 and max latency per run. p99 comes from the histogram; samples above the
 range are counted as `overflow`, and a p99 that falls in the overflow is printed as
-`>=2000`. The container gets `SYS_NICE` and an `rtprio` ulimit so `SCHED_FIFO` works.
+`>=2000`. The container gets `SYS_NICE` and an `rtprio` ulimit so `SCHED_FIFO` works, and
+`IPC_LOCK` with an unlimited `memlock` ulimit so `-m` can lock memory.
 
 The report records the kernel and whether it is PREEMPT_RT (`run_metadata.json` keys
 `kernel`, `kernel_version`, `preempt_rt`). When it is not, the report opens with a warning:

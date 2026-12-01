@@ -19,3 +19,10 @@ import pytest
 def test_affinity_without_a_free_or_valid_cpu_is_refused(nproc, cpu):
     with pytest.raises(ValueError):
         jitter.check_affinity(nproc, cpu)
+
+
+def test_load_parity_requires_fault_bursts():
+    row = {'load': {'fault_bursts': 0, 'faults_accepted': 0, 'faults_requested': 0,
+                    'http_per_s': 100.0, 'http_requests': 1000, 'http_errors': 0}}
+    problems = jitter.check_load_parity(row, row)
+    assert any('burst' in p for p in problems)

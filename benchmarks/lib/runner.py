@@ -310,6 +310,30 @@ def _sample_both(read, pid, fm_pid, clk, duration, interval, csv_path):
         return gw.result(), fm.result()
 
 
+def _expected_nodes(env):
+    """Nodes the gateway must list at any time: the requested count, less the recycled pool."""
+    if not (env or {}).get('BENCH_ENTITIES'):
+        return None
+    nodes = int(env['BENCH_ENTITIES'])
+    if float(env.get('BENCH_CHURN_SEC') or 0) > 0:
+        nodes -= min(int(env.get('BENCH_CHURN_COUNT') or 5), nodes)
+    return nodes
+
+
+def _check_graph(container, expected, port, api_base, when):
+    """Fail the cell when the synthetic graph died or the gateway lists too few entities."""
+    if expected is None:
+        return
+    try:
+        dh.run(['docker', 'exec', container, 'pgrep', '-f', 'benchmarks.scaler.synthetic_graph'])
+    except RuntimeError:
+        raise RuntimeError(f'the synthetic graph process is not running {when}') from None
+    listed = count_in(container, port, api_base)
+    if listed is None or listed < expected:
+        raise RuntimeError(f'the gateway lists {listed} entities {when}, fewer than the '
+                           f'{expected} nodes requested')
+
+
 def run_cell(compose_file, project, service, gateway_proc, api_base, port,
              env, duration, interval, csv_path,
              load_level=None, load_duration=None, probe_fn=None):
@@ -334,11 +358,14 @@ def run_cell(compose_file, project, service, gateway_proc, api_base, port,
             gen_runtime = _WARMUP_TIMEOUT_S + ld + 30
             load_out_path = _start_load_in_container(
                 container, load_level, gen_runtime, port, api_base)
+        expected = _expected_nodes(env)
         verdict = _warmup_verdict(read, pid, container, port, api_base, fm_pid=fm_pid)
+        _check_graph(container, expected, port, api_base, 'before the window')
         converged = verdict['gateway']
         fm_converged = bool(verdict['fm'])
         samples, fm_samples = _sample_both(read, pid, fm_pid, clk, duration,
                                            interval, csv_path)
+        _check_graph(container, expected, port, api_base, 'after the window')
         out = summarize_window(samples, clk)
         gw_covered = covered(samples, duration)
         fm_covered = True

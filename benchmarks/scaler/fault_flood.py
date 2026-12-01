@@ -132,6 +132,8 @@ def main(argv=None):
             clear_req.fault_code = code
             cfut = clear_client.call_async(clear_req)
             rclpy.spin_until_future_complete(node, cfut, timeout_sec=30.0)
+            if cfut.result() is None or not cfut.result().success:
+                clear_failed += 1
     node.destroy_node()
     rclpy.shutdown()
     print(json.dumps({'reported': args.count, 'accepted': accepted,

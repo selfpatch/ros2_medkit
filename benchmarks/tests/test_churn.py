@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Unit tests for the churn-gate verdict + report (pure, no docker)."""
-from benchmarks.lib.report import churn_verdict, render_churn_markdown
+from benchmarks.lib.report import churn_summary, churn_verdict, render_churn_markdown
 
 
 def _cell(slope, lo, hi, label='x'):
@@ -62,3 +62,14 @@ def test_render_churn_markdown_structure():
     assert 'Churn leak gate' in md
     assert 'static' in md and 'churn' in md
     assert 'Verdict' in md
+
+
+def test_churn_summary_partial_when_a_cell_failed():
+    """A failed or incomplete cell gives a partial summary with no verdict."""
+    ok = _cell(10, 0, 20, 'static')
+    failed = {'label': 'churn', 'status': 'failed'}
+    out = churn_summary(ok, failed)
+    assert out['status'] == 'partial'
+    assert out['verdict'] is None and out['leak'] is None
+    done = churn_summary(ok, _cell(10, 0, 20, 'churn'))
+    assert done['status'] == 'ok' and done['verdict'].startswith('PASS')

@@ -154,7 +154,7 @@ def loglog_exponent(xs, ys):
     """
     pts = [(math.log(x), math.log(y)) for x, y in zip(xs, ys) if x > 0 and y > 0]
     if len(pts) < 2:
-        return 0.0, 0.0, 0.0, 0.0
+        return 0.0, 0.0, float('-inf'), float('inf')
     lx = [p[0] for p in pts]
     ly = [p[1] for p in pts]
     _, _, r2 = linfit(lx, ly)

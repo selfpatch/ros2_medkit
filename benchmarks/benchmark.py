@@ -29,6 +29,7 @@ from benchmarks.lib.config_sweep import apply_override_at, OVERRIDE_ROOT
 from benchmarks.lib.fault_injector import build_fault_rows, inject_faults
 from benchmarks.lib.leak_parse import parse_heaptrack_summary, parse_memcheck_summary
 from benchmarks.lib.metrics import slope_ci95
+from benchmarks.scaler import load_gen
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -37,12 +38,40 @@ GATEWAY_PORT = 8080
 SUBSTRATE = 'synthetic'
 # The gateway's own default (gateway_params.yaml), used when no refresh is set.
 DEFAULT_REFRESH_MS = 30000
+# The range the gateway accepts for refresh_interval_ms; it falls back to the default outside.
+MIN_REFRESH_MS, MAX_REFRESH_MS = 100, 60000
 
 SYN_COMPOSE = str(Path(__file__).resolve().parent / 'profiles' / 'synthetic.compose.yml')
 # Fault lane uses a dedicated service in the same compose file.
 _FAULT_SERVICE = 'bench-fault'
 _FAULT_PROC = 'gateway_node'
 _DEFAULT_FAULTS = '1,2,4,8,16'
+
+
+def _refresh_list(text):
+    """Argparse type: comma-separated gateway refresh intervals in the gateway's range."""
+    for part in text.split(','):
+        try:
+            value = int(part)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f'{part!r} is not an integer') from None
+        if not MIN_REFRESH_MS <= value <= MAX_REFRESH_MS:
+            raise argparse.ArgumentTypeError(
+                f'{value} ms is outside the gateway range {MIN_REFRESH_MS}-{MAX_REFRESH_MS} ms')
+    return text
+
+
+def _positive_float(text):
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f'{text} must be greater than 0')
+    return value
+
+
+def load_env(level):
+    """Environment that makes the gateway accept the level's SSE streams."""
+    streams = load_gen._LEVELS.get(level, (0, 0, 0))[2]
+    return {'BENCH_SSE_CLIENTS': str(streams)} if streams else {}
 
 
 def _run_dir(root, lane):
@@ -234,6 +263,7 @@ def cmd_footprint(args, root=None):
     out = _run_dir(_resolve_root(args, root), 'footprint')
     args.size = resolve_size(args)
     file, service, proc, api_base, env, refresh_ms = _footprint_substrate(args)
+    env.update(load_env(load_level))
     expect = getattr(args, 'expect_entity', None) or []
     probe_fn = None
     plugins = [spec.split('=', 1)[1] for spec in (getattr(args, 'plugin', None) or [])]
@@ -394,6 +424,27 @@ def _materialize(override):
     return yaml.safe_dump(apply_override_at(base, OVERRIDE_ROOT, override))
 
 
+def _flatten(tree, prefix=''):
+    """Return the dotted parameter names of a nested override."""
+    keys = []
+    for k, v in tree.items():
+        name = f'{prefix}{k}'
+        keys += _flatten(v, name + '.') if isinstance(v, dict) else [name]
+    return keys
+
+
+def _effective_probe(keys):
+    """Return a probe that reads the gateway's effective value of each parameter."""
+    def probe(container):
+        values = {}
+        for key in keys:
+            text = dh.ros_bash(
+                container, f'ros2 param get /diagnostics/ros2_medkit_gateway {key}')
+            values[key] = text.strip().split(':', 1)[-1].strip()
+        return {'effective': values}
+    return probe
+
+
 def cmd_sweep(args, root=None):
     check_host_load(strict=getattr(args, 'strict', False))
     out = _run_dir(_resolve_root(args, root), 'sweep')
@@ -402,6 +453,9 @@ def cmd_sweep(args, root=None):
     variants = {'default': {}, **sets}
     cells, status = [], 'ok'
     first_meta = {}
+    keys = sorted({k for override in sets.values() for k in _flatten(override)})
+    probe = _effective_probe(keys)
+    effective = {}
     # The default variant runs the gateway's own refresh interval.
     sweep_refresh_ms = DEFAULT_REFRESH_MS
     for label, override in variants.items():
@@ -410,12 +464,14 @@ def cmd_sweep(args, root=None):
         for rep in range(args.repeats):
             try:
                 env = dict(os.environ, BENCH_ENTITIES=str(args.entities),
-                           BENCH_PARAMS_FILE='/ws/benchmarks/_params.yaml')
+                           BENCH_PARAMS_FILE='/ws/params.yaml',
+                           BENCH_PARAMS_HOST_FILE=str(PARAMS_BAKE))
                 cell = runner.run_cell(SYN_COMPOSE, f'bench_sweep_{label}_{rep}', 'bench',
                                        'gateway_node', '/api/v1', GATEWAY_PORT, env,
                                        args.duration, args.interval,
-                                       str(out / f'{label}_{rep}.csv'))
+                                       str(out / f'{label}_{rep}.csv'), probe_fn=probe)
                 reps.append(cell)
+                effective.setdefault(label, cell.get('probe', {}).get('effective', {}))
                 if not first_meta:
                     first_meta = cell.get('_meta', {})
             except Exception as exc:
@@ -428,11 +484,25 @@ def cmd_sweep(args, root=None):
             cells.append(cell)
         (out / 'partial.json').write_text(json.dumps({'status': status, 'cells': cells},
                                                      indent=2, default=str))
+    # Every variant must change the parameter it is named for.
+    problems = []
+    for label, override in sets.items():
+        for key in _flatten(override):
+            if label in effective and 'default' in effective and \
+                    effective[label].get(key) == effective['default'].get(key):
+                problems.append(f'{label}: {key} is {effective[label].get(key)!r}, '
+                                'the same as the default')
+    if problems:
+        status = 'partial'
+    (out / 'effective_params.json').write_text(
+        json.dumps({'effective': effective, 'problems': problems}, indent=2))
     sweep_meta = _write_metadata(out, args, first_meta, sweep_refresh_ms)
     (out / 'summary.json').write_text(json.dumps({'status': status, 'cells': cells},
                                                  indent=2, default=str))
     (out / 'report.md').write_text(report.render_sweep_markdown(cells, meta=sweep_meta))
     report.render_sweep_bar(cells, str(out / 'sweep.png'))
+    for line in problems:
+        print(f'sweep: PROBLEM {line}')
     print(f'sweep: {status} -> {out}')
 
 
@@ -444,6 +514,7 @@ def cmd_heap(args, root=None):
     dh.compose_up(SYN_COMPOSE, project, env=env, service='bench')
     status = 'ok'
     heap_meta = {}
+    failed = False
     try:
         container = dh.service_container(SYN_COMPOSE, project, 'bench')
         if not runner.ready_in(container, GATEWAY_PORT, '/api/v1'):
@@ -499,10 +570,13 @@ def cmd_heap(args, root=None):
         print(f'heap: {status} :: {verdict} -> {out}')
     except Exception as exc:
         status = 'failed'
+        failed = True
         (out / 'error.txt').write_text(str(exc))
         print(f'heap: failed -> {out}: {exc}')
     finally:
         dh.compose_down(SYN_COMPOSE, project)
+    if failed:
+        raise SystemExit(1)
 
 
 def cmd_memcheck(args, root=None):
@@ -610,7 +684,7 @@ def cmd_load(args, root=None):
         reps = []
         for rep in range(args.repeats):
             tag = f'l{level}_r{rep}'
-            env = dict(os.environ, **size_env(resolve_size(args, 50)))
+            env = dict(os.environ, **size_env(resolve_size(args, 50)), **load_env(level))
             try:
                 cell = runner.run_cell(
                     SYN_COMPOSE, f'bench_load_{tag}', 'bench', 'gateway_node',
@@ -640,6 +714,15 @@ def cmd_load(args, root=None):
             p95_vals = [ls['p95_ms'] for ls in ls_list if 'p95_ms' in ls]
             agg['p50_ms'] = _stats.median(p50_vals) if p50_vals else 0.0
             agg['p95_ms'] = _stats.median(p95_vals) if p95_vals else 0.0
+            agg['error_count'] = sum(ls.get('error_count', 0) for ls in ls_list)
+            agg['request_count'] = sum(ls.get('request_count', 0) for ls in ls_list)
+            agg['error_rate'] = (round(agg['error_count'] / agg['request_count'], 4)
+                                 if agg['request_count'] else 0.0)
+            asked = max((ls.get('sse_requested', 0) for ls in ls_list), default=0)
+            agg['sse_requested'] = asked
+            agg['sse_open'] = min((ls.get('sse_open', 0) for ls in ls_list), default=0)
+            if agg['sse_open'] < asked:
+                status = 'partial'
             # Thread census from THIS level's own reps (not the first lane's
             # meta): thread counts change with load, so reusing the off-level
             # census would misreport the breakdown under heavy load.
@@ -958,7 +1041,8 @@ def cmd_jitter(args, root=None):
                 ('harness', 'harness load, no Medkit', False, True),
                 ('medkit', 'Medkit + the same load', True, True)):
             project = f'bench_jitter_{int(medkit)}'
-            env = dict(os.environ, BENCH_JITTER_MEDKIT='1' if medkit else '0')
+            env = dict(os.environ, BENCH_JITTER_MEDKIT='1' if medkit else '0',
+                       **load_env('heavy'))
             dh.compose_down(SYN_COMPOSE, project)
             dh.compose_up(SYN_COMPOSE, project, env=env, service=_JITTER_SERVICE)
             try:
@@ -1032,27 +1116,31 @@ def cmd_churn(args, root=None):
     out = _run_dir(_resolve_root(args, root), 'churn')
     base_env = dict(os.environ, **size_env(resolve_size(args, 50)))
 
-    static = runner.run_cell(
-        SYN_COMPOSE, 'bench_churn_static', 'bench', 'gateway_node', '/api/v1',
-        GATEWAY_PORT, dict(base_env, BENCH_CHURN_SEC='0'),
-        args.duration, args.interval, str(out / 'static.csv'))
-    static['label'] = 'static'
+    def cell(label, project, churn_env):
+        try:
+            c = runner.run_cell(
+                SYN_COMPOSE, project, 'bench', 'gateway_node', '/api/v1', GATEWAY_PORT,
+                dict(base_env, **churn_env), args.duration, args.interval,
+                str(out / f'{label}.csv'))
+        except Exception as exc:  # noqa: BLE001 - the lane reports a failed cell
+            (out / f'{label}.error').write_text(str(exc))
+            c = {'status': 'failed'}
+        c['label'] = label
+        return c
 
-    churn = runner.run_cell(
-        SYN_COMPOSE, 'bench_churn_on', 'bench', 'gateway_node', '/api/v1',
-        GATEWAY_PORT, dict(base_env, BENCH_CHURN_SEC=str(args.churn_sec),
-                           BENCH_CHURN_COUNT=str(args.churn_count)),
-        args.duration, args.interval, str(out / 'churn.csv'))
-    churn['label'] = 'churn'
-
-    is_leak, verdict = report.churn_verdict(static, churn)
+    static = cell('static', 'bench_churn_static', {'BENCH_CHURN_SEC': '0'})
+    churn = cell('churn', 'bench_churn_on', {'BENCH_CHURN_SEC': str(args.churn_sec),
+                                             'BENCH_CHURN_COUNT': str(args.churn_count)})
+    summary = report.churn_summary(static, churn)
     meta = _write_metadata(out, args, churn.get('_meta', {}), refresh_ms='n/a')
-    (out / 'summary.json').write_text(json.dumps(
-        {'status': 'ok', 'leak': is_leak, 'verdict': verdict,
-         'static': _strip(static), 'churn': _strip(churn)}, indent=2, default=str))
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2, default=str))
+    if summary['status'] != 'ok':
+        print(f"churn: partial :: {summary['reason']} -> {out}")
+        raise SystemExit(2)
     (out / 'report.md').write_text(
-        report.render_churn_markdown(static, churn, verdict, meta=meta))
-    print(f"churn: {'LEAK' if is_leak else 'PASS'} :: {verdict} -> {out}")
+        report.render_churn_markdown(static, churn, summary['verdict'], meta=meta))
+    is_leak = summary['leak']
+    print(f"churn: {'LEAK' if is_leak else 'PASS'} :: {summary['verdict']} -> {out}")
     if is_leak:
         raise SystemExit(1)
 
@@ -1145,6 +1233,7 @@ def _find_run_dir(run_arg):
 def cmd_compare(args):
     from benchmarks.lib.compare import (
         diff,
+        incomplete_reason,
         extract_metrics,
         host_matches,
         load_baseline,
@@ -1196,6 +1285,18 @@ def cmd_compare(args):
         print('ERROR: the run was measured with a different setup than the baseline:\n  '
               + '\n  '.join(mismatches) + '\nRegenerate the baseline with `update-baseline` '
               'from a run with the same setup.', flush=True)
+        raise SystemExit(2)
+
+    unfit = []
+    for lane_dir in sorted(run_dir.iterdir()):
+        if lane_dir.is_dir() and (lane_dir / 'summary.json').exists():
+            why = incomplete_reason(lane_dir.name,
+                                    json.loads((lane_dir / 'summary.json').read_text()))
+            if why:
+                unfit.append(why)
+    if unfit:
+        print('ERROR: the run has incomplete lane(s), it cannot be compared:\n  '
+              + '\n  '.join(unfit), flush=True)
         raise SystemExit(2)
 
     any_regression = False
@@ -1349,7 +1450,7 @@ def main():
                         help='Parameters per node.')
         sp.add_argument('--msg-types', dest='msg_types', type=int,
                         help='Distinct message types across the topics.')
-        sp.add_argument('--msg-rate-hz', dest='msg_rate_hz', type=float,
+        sp.add_argument('--msg-rate-hz', dest='msg_rate_hz', type=_positive_float,
                         help='Publish rate of every topic.')
 
     def common(sp):
@@ -1381,7 +1482,8 @@ def main():
     sc = sub.add_parser('scaling')
     common(sc)
     sc.add_argument('--entities', default='10,50,100,200')
-    sc.add_argument('--refresh-ms', dest='refresh_ms', default=str(DEFAULT_REFRESH_MS),
+    sc.add_argument('--refresh-ms', dest='refresh_ms', type=_refresh_list,
+                    default=str(DEFAULT_REFRESH_MS),
                     help='Comma-separated gateway refresh_interval_ms values to fit.')
     sc.add_argument('--topics-per-node', dest='topics_per_node', type=int, default=2)
     sc.add_argument('--msg-types', dest='msg_types', type=int, default=3)
@@ -1475,7 +1577,8 @@ def main():
     al = sub.add_parser('all')
     common(al)
     al.add_argument('--entities', default='10,50,100,200')
-    al.add_argument('--refresh-ms', dest='refresh_ms', default=str(DEFAULT_REFRESH_MS))
+    al.add_argument('--refresh-ms', dest='refresh_ms', type=_refresh_list,
+                    default=str(DEFAULT_REFRESH_MS))
     al.add_argument('--topics-per-node', dest='topics_per_node', type=int, default=2)
     al.add_argument('--msg-types', dest='msg_types', type=int, default=3)
     al.set_defaults(func=cmd_all)

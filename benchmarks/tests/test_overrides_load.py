@@ -21,4 +21,3 @@ CFG = Path(__file__).resolve().parents[1] / 'configs' / 'overrides.yaml'
 def test_override_sets():
     sets = load_override_sets(str(CFG))
     assert sets['refresh_fast']['refresh_interval_ms'] == 200
-    assert sets['sse_disabled']['sse']['max_subscriptions'] == 0

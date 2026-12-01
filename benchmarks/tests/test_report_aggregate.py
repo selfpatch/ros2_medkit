@@ -25,6 +25,11 @@ def test_aggregate_passthrough_and_median():
     assert out['repeats'] == 5
 
 
+def test_scaling_verdict_one_point_indeterminate():
+    v, meta = scaling_verdict([10], [50000])
+    assert 'INDETERMINATE' in v and 'CONFIRMED' not in v
+
+
 def test_scaling_verdict_superlinear_from_exponent():
     # A strongly super-linear curve: y ~ x^1.7; with 4 points the CI should be above 1
     v, meta = scaling_verdict([10, 50, 100, 200],

@@ -43,6 +43,7 @@ BASELINE = {
 RUN_META_GOOD = {
     'cpu_model': 'Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz',
     'nproc': 16,
+    'mem_total_kb': 32824960,
     'high_host_load': False,
 }
 
@@ -331,3 +332,19 @@ def test_diff_delta_pct_computed_correctly():
     rows = diff(BASELINE, 'footprint', new_metrics)
     uss_row = next(r for r in rows if r['metric'] == 'footprint.uss_kib_median')
     assert abs(uss_row['delta_pct'] - 10.0) < 0.01
+
+
+def test_host_mismatch_on_memory():
+    base = dict(BASELINE, host=dict(BASELINE['host'], mem_total_kb=32000000))
+    meta = dict(RUN_META_GOOD, mem_total_kb=16000000)
+    ok, reason = host_matches(base, meta)
+    assert not ok
+    assert 'mem_total_kb' in reason
+
+
+def test_compare_incomplete_lane_is_not_a_pass():
+    from benchmarks.lib.compare import incomplete_reason
+    assert 'incomplete' in incomplete_reason('footprint', {'status': 'partial', 'cell': {}})
+    assert 'incomplete' in incomplete_reason('footprint', {'status': 'ok', 'cell': {}})
+    ok = {'status': 'ok', 'cell': {'uss_kib_median': 1.0}}
+    assert incomplete_reason('footprint', ok) is None

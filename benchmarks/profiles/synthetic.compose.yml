@@ -22,6 +22,11 @@ services:
       BENCH_EXTRA_CMD: "${BENCH_EXTRA_CMD:-}"
       TOOL: "${TOOL:-none}"
       BENCH_PARAMS_FILE: "${BENCH_PARAMS_FILE:-}"
+      BENCH_SSE_CLIENTS: "${BENCH_SSE_CLIENTS:-}"
+    # The sweep writes the gateway parameters of a variant to BENCH_PARAMS_HOST_FILE; it
+    # is mounted, so a prebuilt image reads the same file.
+    volumes:
+      - "${BENCH_PARAMS_HOST_FILE:-./params_none.yaml}:/ws/params.yaml:ro"
     command: ["bash", "/ws/benchmarks/profiles/run_gateway_and_graph.sh"]
     mem_limit: "4g"
     shm_size: "512m"
@@ -40,6 +45,7 @@ services:
     environment:
       ROS_DOMAIN_ID: "42"
       BENCH_ROSBAG: "${BENCH_ROSBAG:-0}"
+      BENCH_SSE_CLIENTS: "${BENCH_SSE_CLIENTS:-}"
     command: ["bash", "/ws/benchmarks/profiles/run_fault.sh"]
     mem_limit: "4g"
     shm_size: "512m"
@@ -69,7 +75,7 @@ services:
       nofile: {soft: 65536, hard: 65536}
 
   # jitter lane: cyclictest runs next to Medkit (BENCH_JITTER_MEDKIT=1) or alone.
-  # SYS_NICE and rtprio allow cyclictest to run as SCHED_FIFO.
+  # SYS_NICE and rtprio allow cyclictest to run as SCHED_FIFO; IPC_LOCK and memlock let `-m` lock memory.
   bench-jitter:
     image: "${BENCH_IMAGE:-ros2-medkit-benchmark:local}"
     build:
@@ -80,14 +86,16 @@ services:
     environment:
       ROS_DOMAIN_ID: "44"
       BENCH_JITTER_MEDKIT: "${BENCH_JITTER_MEDKIT:-0}"
+      BENCH_SSE_CLIENTS: "${BENCH_SSE_CLIENTS:-}"
       BENCH_ROSBAG: "${BENCH_ROSBAG:-0}"
     command: ["bash", "/ws/benchmarks/profiles/run_jitter.sh"]
-    cap_add: ["SYS_NICE"]
+    cap_add: ["SYS_NICE", "IPC_LOCK"]
     mem_limit: "4g"
     shm_size: "512m"
     ulimits:
       nofile: {soft: 65536, hard: 65536}
       rtprio: {soft: 99, hard: 99}
+      memlock: {soft: -1, hard: -1}
 
 # By default every run creates its own network. A host whose Docker address pools are
 # used up can name an existing network instead: BENCH_NETWORK=<name> BENCH_NETWORK_EXTERNAL=true.

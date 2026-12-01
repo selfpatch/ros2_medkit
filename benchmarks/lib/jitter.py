@@ -152,6 +152,8 @@ def check_load_parity(a, b, tol=LOAD_TOLERANCE):
     la, lb = a['load'], b['load']
     # Bursts are whole units: one burst more or less is within the tolerance.
     nx, ny = la['fault_bursts'], lb['fault_bursts']
+    if nx == 0 or ny == 0:
+        problems.append(f'no fault burst completed inside a loaded window: {nx} vs {ny}')
     if abs(nx - ny) > max(1, tol * max(nx, ny)):
         problems.append(f'fault bursts inside the window differ by more than {tol:.0%} '
                         f'or one burst: {nx} vs {ny}')
