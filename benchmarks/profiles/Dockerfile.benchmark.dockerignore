@@ -1,0 +1,19 @@
+# Build context is the repository root. Keep out what the image does not need,
+# and the results of earlier runs, which would invalidate the harness layer.
+.git/
+build/
+install/
+log/
+.cache/
+.venv/
+.worktrees/
+.devcontainer/
+.vscode/
+.idea/
+.github/
+docs/
+examples/
+benchmarks/results/
+benchmarks/**/__pycache__/
+**/__pycache__/
+*.pyc
