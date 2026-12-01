@@ -226,3 +226,9 @@ def test_run_cell_load_generator_called_before_compose_down():
     assert cat_pos != -1, 'cat load_stats.json not found in call log'
     assert detach_pos < final_down_pos, 'generator must be launched before final compose_down'
     assert cat_pos < final_down_pos, 'load_stats must be read before final compose_down'
+
+
+def test_expected_nodes_counts_the_whole_graph():
+    from benchmarks.lib.runner import _expected_nodes
+    env = {'BENCH_ENTITIES': '10', 'BENCH_CHURN_SEC': '2', 'BENCH_CHURN_COUNT': '10'}
+    assert _expected_nodes(env) == 10

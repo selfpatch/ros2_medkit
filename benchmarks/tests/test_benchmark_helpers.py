@@ -193,3 +193,20 @@ def test_sum_is_the_median_of_per_repeat_sums():
              'steady': True, 'fm_steady': True} for g, f in zip(gw, fm)]
     cell = bm._aggregate_steady(reps)
     assert cell['sum_uss_kib_median'] == 120
+
+
+def test_positive_float_rejects_non_finite():
+    for bad in ('nan', 'inf', '1e309', '0', '-1'):
+        with pytest.raises(argparse.ArgumentTypeError):
+            bm._positive_float(bad)
+    assert bm._positive_float('2.5') == 2.5
+
+
+def test_sweep_effective_value_must_equal_request():
+    sets = {'refresh_fast': {'refresh_interval_ms': 200}}
+    wrong = {'default': {'refresh_interval_ms': '30000'},
+             'refresh_fast': {'refresh_interval_ms': '5000'}}
+    right = {'default': {'refresh_interval_ms': '30000'},
+             'refresh_fast': {'refresh_interval_ms': '200'}}
+    assert bm.sweep_problems(sets, wrong)
+    assert bm.sweep_problems(sets, right) == []

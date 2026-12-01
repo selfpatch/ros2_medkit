@@ -243,6 +243,11 @@ def _stop_load_in_container(container):
         pass
 
 
+def _reset_load_in_container(container):
+    """Make the load generator count from now: only the sample window is reported."""
+    dh.run(['docker', 'exec', container, 'pkill', '-USR1', '-f', 'load_gen.py'])
+
+
 def _read_load_stats(container, out_path, wait_s=30):
     """Read load_stats JSON from the container; return a dict, or {} when absent.
 
@@ -311,13 +316,10 @@ def _sample_both(read, pid, fm_pid, clk, duration, interval, csv_path):
 
 
 def _expected_nodes(env):
-    """Nodes the gateway must list at any time: the requested count, less the recycled pool."""
+    """Return the nodes the gateway must list at any time: the requested count."""
     if not (env or {}).get('BENCH_ENTITIES'):
         return None
-    nodes = int(env['BENCH_ENTITIES'])
-    if float(env.get('BENCH_CHURN_SEC') or 0) > 0:
-        nodes -= min(int(env.get('BENCH_CHURN_COUNT') or 5), nodes)
-    return nodes
+    return int(env['BENCH_ENTITIES'])
 
 
 def _check_graph(container, expected, port, api_base, when):
@@ -361,6 +363,8 @@ def run_cell(compose_file, project, service, gateway_proc, api_base, port,
         expected = _expected_nodes(env)
         verdict = _warmup_verdict(read, pid, container, port, api_base, fm_pid=fm_pid)
         _check_graph(container, expected, port, api_base, 'before the window')
+        if load_out_path:
+            _reset_load_in_container(container)
         converged = verdict['gateway']
         fm_converged = bool(verdict['fm'])
         samples, fm_samples = _sample_both(read, pid, fm_pid, clk, duration,

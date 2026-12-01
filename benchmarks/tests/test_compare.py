@@ -346,5 +346,17 @@ def test_compare_incomplete_lane_is_not_a_pass():
     from benchmarks.lib.compare import incomplete_reason
     assert 'incomplete' in incomplete_reason('footprint', {'status': 'partial', 'cell': {}})
     assert 'incomplete' in incomplete_reason('footprint', {'status': 'ok', 'cell': {}})
-    ok = {'status': 'ok', 'cell': {'uss_kib_median': 1.0}}
-    assert incomplete_reason('footprint', ok) is None
+    cell = {'uss_kib_median': 1.0, 'cpu_cores_median': 0.1, 'num_threads_median': 3.0}
+    assert incomplete_reason('footprint', {'status': 'ok', 'cell': cell}) is None
+
+
+def test_compare_incomplete_when_a_metric_is_missing():
+    from benchmarks.lib.compare import incomplete_reason
+    cell = {'uss_kib_median': 1.0, 'num_threads_median': 3.0}
+    assert 'incomplete' in incomplete_reason('footprint', {'status': 'ok', 'cell': cell})
+
+
+def test_compare_scaling_one_point_is_incomplete():
+    from benchmarks.lib.compare import incomplete_reason
+    fit = {'exponent': 0.0, 'ci_lo': None, 'ci_hi': None}
+    assert 'incomplete' in incomplete_reason('scaling', {'status': 'ok', 'fit': fit})

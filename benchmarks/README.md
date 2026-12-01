@@ -121,9 +121,10 @@ The heap and memcheck lanes use the same image: it is built with debug symbols.
 USS, PSS and RSS are read from `/proc/<pid>/smaps_rollup`; CPU is computed from the
 `utime`+`stime` counters in `/proc/<pid>/stat`.
 
-Every lane except `heap` and `memcheck` also samples `fault_manager_node` with the same
-metrics over the same window; `heap` and `memcheck` profile the gateway alone and do not
-start the fault manager. Reports show the gateway, the fault manager and their
+The `footprint`, `scaling`, `sweep`, `load`, `churn` and `fault` lanes also sample
+`fault_manager_node` with the same metrics over the same window. `jitter` and `disk` run the
+fault manager but report no `fm_*` numbers, and `attribute`, `heap` and `memcheck` profile
+the gateway alone and do not start it. Reports show the gateway, the fault manager and their
 **sum** (`USS sum`, `CPU sum`, `threads sum`); `summary.json` carries them as `fm_*` and
 `sum_*` keys. The steady-state gate covers both processes: a rising fault manager makes
 the repeat not-steady. The gateway's verdict does not depend on the fault manager settling

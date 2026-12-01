@@ -132,6 +132,8 @@ def run_load_window(container, duration_s, cpu, burst_n, start_load, stop_load,
         'http_per_s': round(http['requests'] / http['window_s'], 2)
         if http['requests'] is not None and http['window_s'] else None,
         'http_window_s': http['window_s'],
+        'sse_requested': stats.get('sse_requested'),
+        'sse_open': stats.get('sse_open'),
     }
     result['load_errors'] = errors
     return result, raw
@@ -157,6 +159,14 @@ def check_load_parity(a, b, tol=LOAD_TOLERANCE):
     if abs(nx - ny) > max(1, tol * max(nx, ny)):
         problems.append(f'fault bursts inside the window differ by more than {tol:.0%} '
                         f'or one burst: {nx} vs {ny}')
+    for row in (la, lb):
+        if (row.get('http_requests') or 0) <= 0:
+            problems.append('no HTTP request completed inside a loaded window')
+        if row.get('sse_open') is None or row.get('sse_open') != row.get('sse_requested'):
+            problems.append(f"event streams open {row.get('sse_open')} of "
+                            f"{row.get('sse_requested')} requested")
+    if la.get('sse_open') != lb.get('sse_open'):
+        problems.append(f"event streams open differ: {la.get('sse_open')} vs {lb.get('sse_open')}")
     x, y = la.get('http_per_s'), lb.get('http_per_s')
     if x is None or y is None:
         problems.append('HTTP request rate not measured')

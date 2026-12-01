@@ -14,6 +14,7 @@
 """Unit tests for load_gen.latency_percentiles (pure function, no I/O)."""
 import math
 
+from benchmarks.lib.report import load_stats_summary
 from benchmarks.scaler.load_gen import assemble_stats, latency_percentiles
 
 
@@ -169,3 +170,11 @@ def test_load_cmd_median_p50_p95_empty_stats():
     p50 = statistics.median(p50_vals) if p50_vals else 0.0
     p95 = statistics.median(p95_vals) if p95_vals else 0.0
     assert p50 == 0.0 and p95 == 0.0
+
+
+def test_load_summary_partial_when_a_repeat_has_no_stats():
+    good = {'load_stats': {'p50_ms': 1.0, 'p95_ms': 2.0, 'error_count': 0, 'request_count': 10}}
+    out = load_stats_summary([good, {'load_stats': {}}], expect_stats=True)
+    assert out['partial'] is True
+    assert 'p50_ms' not in out
+    assert load_stats_summary([good], expect_stats=True)['p50_ms'] == 1.0

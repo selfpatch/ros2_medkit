@@ -14,6 +14,8 @@
 """Aggregate repeat cells and compute per-lane verdicts."""
 from __future__ import annotations
 
+import math
+
 from benchmarks.lib.metrics import iqr, loglog_exponent, median
 
 PASSTHROUGH = {'label', 'samples', 'samples_total', 'entity_count', 'node_count'}
@@ -52,7 +54,10 @@ def scaling_verdict(entity_counts, uss_medians, uss_iqrs=None):
     """
     exp, r2, ci_lo, ci_hi = loglog_exponent(entity_counts, uss_medians)
     n = len([x for x, y in zip(entity_counts, uss_medians) if x > 0 and y > 0])
-    meta = {'exponent': exp, 'r2': r2, 'ci_lo': ci_lo, 'ci_hi': ci_hi,
+    # JSON has no infinity: open bounds are written as null.
+    meta = {'exponent': exp, 'r2': r2,
+            'ci_lo': ci_lo if math.isfinite(ci_lo) else None,
+            'ci_hi': ci_hi if math.isfinite(ci_hi) else None,
             'point_count': n}
     few = ', indicative, few points' if n <= 4 else ''
     ci_str = f'CI [{ci_lo:.2f},{ci_hi:.2f}]'
@@ -314,6 +319,10 @@ def render_footprint_chart(cells, out_png):
     plt.close(fig)
 
 
+def _bound(value):
+    return '-' if value is None else f'{value:.2f}'
+
+
 def render_scaling_markdown(rows, verdict, fit, meta=None):
     lines = ['# Scaling', '']
     if meta:
@@ -323,7 +332,7 @@ def render_scaling_markdown(rows, verdict, fit, meta=None):
     lines += process_meta_lines(meta)
     lines += [f'**Verdict:** {verdict}', '',
               f"_fit: USS ~ entities^{fit['exponent']:.2f}, R2={fit['r2']:.2f}, "
-              f"CI [{fit.get('ci_lo', 0):.2f},{fit.get('ci_hi', 0):.2f}]_", '',
+              f"CI [{_bound(fit.get('ci_lo'))},{_bound(fit.get('ci_hi'))}]_", '',
               '| Discovered entities | nodes req | refresh ms | USS med | USS/entity | '
               'CPU-cores | reps | steady |', '|---|---|---|---|---|---|---|---|']
     for r in rows:
@@ -429,6 +438,37 @@ def _thread_breakdown_str(threads: dict) -> str:
     return f"total={total} ({', '.join(parts)})" if parts else f'total={total}'
 
 
+def _ms(value):
+    return '-' if value is None else f'{value:.1f}'
+
+
+def load_stats_summary(reps, expect_stats):
+    """Return the load-generator numbers of one level from its repeats.
+
+    A repeat without a result makes the level ``partial`` and no numbers are written.
+    ``expect_stats`` is False for the level without load.
+    """
+    out = {'partial': False}
+    if not expect_stats:
+        return out
+    stats = [r.get('load_stats') or {} for r in reps]
+    if not stats or not all(stats):
+        out.update(partial=True, reason='a repeat has no load-generator result')
+        return out
+    errors = sum(s.get('error_count', 0) for s in stats)
+    total = sum(s.get('request_count', 0) for s in stats)
+    asked = max(s.get('sse_requested', 0) for s in stats)
+    held = min(s.get('sse_open', 0) for s in stats)
+    out.update(p50_ms=median([s['p50_ms'] for s in stats]),
+               p95_ms=median([s['p95_ms'] for s in stats]),
+               error_count=errors, request_count=total,
+               error_rate=round(errors / total, 4) if total else 0.0,
+               sse_requested=asked, sse_open=held)
+    if held < asked:
+        out.update(partial=True, reason=f'{held} of {asked} event streams stayed open')
+    return out
+
+
 def render_load_markdown(cells: list) -> str:
     """Render a load-lane report table.
 
@@ -446,7 +486,7 @@ def render_load_markdown(cells: list) -> str:
         lines.append(
             f"| {c.get('level', '?')} | {_mib(c.get('uss_kib_median', 0))} | "
             f"{c.get('cpu_cores_median', 0.0):.2f} | {threads_str} | "
-            f"{c.get('p50_ms', 0.0):.1f} | {c.get('p95_ms', 0.0):.1f} | "
+            f"{_ms(c.get('p50_ms'))} | {_ms(c.get('p95_ms'))} | "
             f"{c.get('repeats', 1)} |"
         )
     lines += process_split_lines(cells, lambda c: c.get('level', '?'))

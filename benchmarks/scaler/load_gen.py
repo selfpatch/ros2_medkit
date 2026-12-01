@@ -238,6 +238,14 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
         for sig in (signal.SIGTERM, signal.SIGINT):
             installed.append((sig, signal.signal(sig, _handle_stop)))
 
+    # SIGUSR1 clears the counters, so the stats cover only the window after the signal.
+    def _reset_counters(_signum, _frame):
+        with lock:
+            latencies.clear()
+            error_latencies.clear()
+    if threading.current_thread() is threading.main_thread():
+        installed.append((signal.SIGUSR1, signal.signal(signal.SIGUSR1, _reset_counters)))
+
     threads = []
     if progress:
         pt = threading.Thread(target=_progress_writer,

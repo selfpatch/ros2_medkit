@@ -122,12 +122,14 @@ def main():
             ex.spin_once(timeout_sec=0.2)
             if time.monotonic() < next_churn:
                 continue
-            for _ in range(pool_size):
-                old = pool.pop(0)
-                ex.remove_node(old)
-                old.destroy_node()
+            # Add the new nodes first, so the graph never drops below the requested size.
+            old_nodes = pool[:pool_size]
+            del pool[:pool_size]
             for _ in range(pool_size):
                 add_churn_node()
+            for old in old_nodes:
+                ex.remove_node(old)
+                old.destroy_node()
             next_churn = time.monotonic() + churn_sec
     except KeyboardInterrupt:
         pass

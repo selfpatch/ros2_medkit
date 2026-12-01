@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -67,9 +68,12 @@ def incomplete_reason(lane: str, summary: dict) -> str | None:
     status = summary.get('status')
     if status not in (None, 'ok'):
         return f'{lane}: incomplete (status {status})'
-    if lane in _COMPARABLE_LANES and not any(
-            v is not None for v in extract_metrics(lane, summary).values()):
-        return f'{lane}: incomplete (no comparable metrics)'
+    if lane in _COMPARABLE_LANES:
+        metrics = extract_metrics(lane, summary)
+        missing = sorted(k for k, v in metrics.items() if v is None or not math.isfinite(v))
+        if not metrics or missing:
+            what = ', '.join(missing) if missing else 'any metric'
+            return f'{lane}: incomplete (no value for {what})'
     return None
 
 

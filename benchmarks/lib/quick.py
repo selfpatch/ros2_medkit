@@ -165,7 +165,8 @@ def answer_load(run_dir):
     s = _read(run_dir, 'load', 'summary.json')
     meta = _read(run_dir, 'load', 'run_metadata.json')
     cells = {c.get('level'): c for c in (s or {}).get('cells', [])}
-    if not all(k in cells for k in ('off', 'light', 'heavy')):
+    if not all(k in cells for k in ('off', 'light', 'heavy')) or any(
+            'p50_ms' not in cells[k] for k in ('light', 'heavy') if k in cells):
         why = _lane_state(run_dir, 'load', s) or 'a load level is missing'
         return _unanswered(why), False, meta
     parts = []

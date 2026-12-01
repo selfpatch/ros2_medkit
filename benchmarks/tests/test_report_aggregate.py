@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+
 from benchmarks.lib.report import aggregate_cell, leak_verdict, scaling_verdict
 
 
@@ -28,6 +30,7 @@ def test_aggregate_passthrough_and_median():
 def test_scaling_verdict_one_point_indeterminate():
     v, meta = scaling_verdict([10], [50000])
     assert 'INDETERMINATE' in v and 'CONFIRMED' not in v
+    assert json.loads(json.dumps(meta, allow_nan=False))['ci_lo'] is None
 
 
 def test_scaling_verdict_superlinear_from_exponent():

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -61,10 +62,20 @@ def _refresh_list(text):
     return text
 
 
+def _at_least_one(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f'{text} must be at least 1')
+    return value
+
+
 def _positive_float(text):
-    value = float(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError(f'{text} must be greater than 0')
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'{text!r} is not a number') from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f'{text} must be a finite number greater than 0')
     return value
 
 
@@ -425,12 +436,30 @@ def _materialize(override):
 
 
 def _flatten(tree, prefix=''):
-    """Return the dotted parameter names of a nested override."""
-    keys = []
+    """Return {dotted parameter name: value} of a nested override."""
+    items = {}
     for k, v in tree.items():
         name = f'{prefix}{k}'
-        keys += _flatten(v, name + '.') if isinstance(v, dict) else [name]
-    return keys
+        if isinstance(v, dict):
+            items.update(_flatten(v, name + '.'))
+        else:
+            items[name] = v
+    return items
+
+
+def sweep_problems(sets, effective):
+    """Return the variants whose effective gateway value is not the value they request."""
+    problems = []
+    for label, override in sets.items():
+        for key, wanted in _flatten(override).items():
+            got = effective.get(label, {}).get(key)
+            try:
+                same = yaml.safe_load(got) == wanted
+            except yaml.YAMLError:
+                same = False
+            if not same:
+                problems.append(f'{label}: {key} is {got!r}, the variant requests {wanted!r}')
+    return problems
 
 
 def _effective_probe(keys):
@@ -485,13 +514,7 @@ def cmd_sweep(args, root=None):
         (out / 'partial.json').write_text(json.dumps({'status': status, 'cells': cells},
                                                      indent=2, default=str))
     # Every variant must change the parameter it is named for.
-    problems = []
-    for label, override in sets.items():
-        for key in _flatten(override):
-            if label in effective and 'default' in effective and \
-                    effective[label].get(key) == effective['default'].get(key):
-                problems.append(f'{label}: {key} is {effective[label].get(key)!r}, '
-                                'the same as the default')
+    problems = sweep_problems(sets, effective)
     if problems:
         status = 'partial'
     (out / 'effective_params.json').write_text(
@@ -708,21 +731,11 @@ def cmd_load(args, root=None):
             # Aggregate latency stats: median p50 and median p95 across all
             # reps that produced load_stats.  Using the last rep only would
             # give a single-sample number without any cross-rep robustness.
-            import statistics as _stats
-            ls_list = [r['load_stats'] for r in reps if r.get('load_stats')]
-            p50_vals = [ls['p50_ms'] for ls in ls_list if 'p50_ms' in ls]
-            p95_vals = [ls['p95_ms'] for ls in ls_list if 'p95_ms' in ls]
-            agg['p50_ms'] = _stats.median(p50_vals) if p50_vals else 0.0
-            agg['p95_ms'] = _stats.median(p95_vals) if p95_vals else 0.0
-            agg['error_count'] = sum(ls.get('error_count', 0) for ls in ls_list)
-            agg['request_count'] = sum(ls.get('request_count', 0) for ls in ls_list)
-            agg['error_rate'] = (round(agg['error_count'] / agg['request_count'], 4)
-                                 if agg['request_count'] else 0.0)
-            asked = max((ls.get('sse_requested', 0) for ls in ls_list), default=0)
-            agg['sse_requested'] = asked
-            agg['sse_open'] = min((ls.get('sse_open', 0) for ls in ls_list), default=0)
-            if agg['sse_open'] < asked:
+            summ = report.load_stats_summary(reps, expect_stats=level != 'off')
+            agg.update({k: v for k, v in summ.items() if k not in ('partial', 'reason')})
+            if summ['partial']:
                 status = 'partial'
+                agg['note'] = summ['reason']
             # Thread census from THIS level's own reps (not the first lane's
             # meta): thread counts change with load, so reusing the off-level
             # census would misreport the breakdown under heavy load.
@@ -1454,8 +1467,8 @@ def main():
                         help='Publish rate of every topic.')
 
     def common(sp):
-        sp.add_argument('--duration', type=float, default=300)
-        sp.add_argument('--interval', type=float, default=1)
+        sp.add_argument('--duration', type=_positive_float, default=300)
+        sp.add_argument('--interval', type=_positive_float, default=1)
         sp.add_argument('--repeats', type=int, default=5)
 
     fp = sub.add_parser('footprint')
@@ -1518,11 +1531,11 @@ def main():
                         help='Fault/snapshot burst lane: measure capture cost vs N faults.')
     fl.add_argument('--faults', default=_DEFAULT_FAULTS,
                     help='Comma-separated list of N values to test (default: %(default)s).')
-    fl.add_argument('--pre-s', dest='pre_s', type=float, default=10.0,
+    fl.add_argument('--pre-s', dest='pre_s', type=_positive_float, default=10.0,
                     help='Baseline sampling duration before trigger (seconds).')
-    fl.add_argument('--window-s', dest='window_s', type=float, default=60.0,
+    fl.add_argument('--window-s', dest='window_s', type=_positive_float, default=60.0,
                     help='Post-trigger sampling window (seconds).')
-    fl.add_argument('--interval', type=float, default=0.2,
+    fl.add_argument('--interval', type=_positive_float, default=0.2,
                     help='Sample interval (seconds); default 0.2 for burst resolution.')
     fl.set_defaults(func=cmd_fault)
 
@@ -1535,7 +1548,7 @@ def main():
                     help='Reports of ONE fault code (past snapshots.max_per_fault=10).')
     dk.add_argument('--rosbag-faults', dest='rosbag_faults', type=int, default=5,
                     help='Faults reported in each rosbag scenario.')
-    dk.add_argument('--window-s', dest='window_s', type=float, default=30.0,
+    dk.add_argument('--window-s', dest='window_s', type=_positive_float, default=30.0,
                     help="Shortest time between a scenario's two probes (the same for every "
                          'scenario, N=0 included).')
     dk.add_argument('--idle-s', dest='idle_s', type=float, default=0.0,
@@ -1547,7 +1560,8 @@ def main():
     jt = sub.add_parser(
         'jitter',
         help='cyclictest latency alone and next to a loaded Medkit; flags a non-RT kernel.')
-    jt.add_argument('--duration', type=float, default=120, help='Seconds per cyclictest run.')
+    jt.add_argument('--duration', type=_positive_float, default=120,
+                    help='Seconds per cyclictest run.')
     jt.add_argument('--repeats', type=int, default=3, help='Runs per scenario.')
     jt.add_argument('--cpu', type=int, default=2, help='CPU the measurement thread is pinned to.')
     jt.add_argument('--burst', type=int, default=4, help='Faults per injected burst.')
@@ -1559,9 +1573,9 @@ def main():
              'exit 1 if memory grows under churn.')
     common(ch)
     size_options(ch)
-    ch.add_argument('--churn-sec', dest='churn_sec', type=float, default=2.0,
+    ch.add_argument('--churn-sec', dest='churn_sec', type=_positive_float, default=2.0,
                     help='Recycle the churn pool every N seconds.')
-    ch.add_argument('--churn-count', dest='churn_count', type=int, default=10,
+    ch.add_argument('--churn-count', dest='churn_count', type=_at_least_one, default=10,
                     help='Nodes recycled per churn cycle.')
     ch.set_defaults(func=cmd_churn, duration=600, interval=10)
 
