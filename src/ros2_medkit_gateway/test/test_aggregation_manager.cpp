@@ -630,7 +630,8 @@ TEST(PeerIds, is_discovery_route_accepts_entity_details_and_relationship_collect
   };
   for (const auto & [collection, relations] : relationships) {
     for (const auto & relation : relations) {
-      const std::string path = "/api/v1/" + collection + "/x/" + relation;
+      std::string path = "/api/v1/";
+      path.append(collection).append("/x/").append(relation);
       EXPECT_TRUE(is_discovery_route(path)) << path;
       EXPECT_TRUE(is_discovery_route(path + "?limit=1")) << path;
     }
@@ -3447,11 +3448,12 @@ namespace {
 /// Every log line of the process, for a test that waits on a warning.
 class RecordingSink : public log::Sink {
  public:
-  bool enabled(const std::string &, log::Level level) const override {
+  bool enabled(const std::string & /*logger*/, log::Level level) const override {
     return level >= log::Level::kWarn;
   }
 
-  void write(const std::string &, log::Level, std::string_view message, const log::Location &) override {
+  void write(const std::string & /*logger*/, log::Level /*level*/, std::string_view message,
+             const log::Location & /*location*/) override {
     std::lock_guard<std::mutex> lock(mutex_);
     text_.append(message.data(), message.size());
     text_ += '\n';
