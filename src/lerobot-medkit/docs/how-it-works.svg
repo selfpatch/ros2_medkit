@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" font-family="Helvetica, Arial, sans-serif">
+  <title>lerobot-medkit: how it hooks in</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b6470"/>
+    </marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/>
+    </marker>
+  </defs>
+  <rect width="960" height="430" rx="14" fill="#ffffff"/>
+
+  <!-- LeRobot process -->
+  <rect x="20" y="20" width="390" height="300" rx="10" fill="#f6f7f9" stroke="#c9ced6"/>
+  <text x="36" y="46" font-size="15" font-weight="bold" fill="#1f2933">LeRobot process</text>
+  <text x="36" y="64" font-size="12" fill="#5b6470">lerobot-medkit-rollout = lerobot-rollout + the monitor</text>
+
+  <rect x="40" y="82" width="350" height="96" rx="8" fill="#ffffff" stroke="#9aa3ae"/>
+  <text x="56" y="104" font-size="13" font-weight="bold" fill="#1f2933">policy (any PreTrainedPolicy)</text>
+  <rect x="56" y="116" width="62" height="24" rx="5" fill="#e8f0fe" stroke="#2563eb"/>
+  <text x="87" y="132" font-size="11.5" text-anchor="middle" fill="#1e3a8a">reset</text>
+  <rect x="126" y="116" width="96" height="24" rx="5" fill="#e8f0fe" stroke="#2563eb"/>
+  <text x="174" y="132" font-size="11.5" text-anchor="middle" fill="#1e3a8a">select_action</text>
+  <rect x="230" y="116" width="146" height="24" rx="5" fill="#e8f0fe" stroke="#2563eb"/>
+  <text x="303" y="132" font-size="11.5" text-anchor="middle" fill="#1e3a8a">predict_action_chunk</text>
+  <text x="56" y="164" font-size="11.5" fill="#5b6470">wrapped: original first, result unchanged</text>
+
+  <rect x="40" y="198" width="350" height="100" rx="8" fill="#e8f0fe" stroke="#2563eb" stroke-width="1.5"/>
+  <text x="56" y="220" font-size="13" font-weight="bold" fill="#1e3a8a">lerobot-medkit</text>
+  <text x="56" y="240" font-size="12" fill="#1f2933">• inference time per chunk or step</text>
+  <text x="56" y="258" font-size="12" fill="#1f2933">• identical camera frames, as the policy got them</text>
+  <text x="56" y="276" font-size="12" fill="#1f2933">• how the run ended</text>
+  <line x1="215" y1="178" x2="215" y2="196" stroke="#2563eb" stroke-width="1.5" marker-end="url(#a)"/>
+
+  <!-- ROS 2 robot -->
+  <rect x="20" y="340" width="390" height="70" rx="10" fill="#f6f7f9" stroke="#c9ced6"/>
+  <text x="36" y="366" font-size="15" font-weight="bold" fill="#1f2933">ROS 2 robot</text>
+  <text x="36" y="386" font-size="12" fill="#5b6470">driver nodes: joint states, commands, cameras</text>
+  <text x="36" y="402" font-size="12" fill="#5b6470">LeRobot drives it through a robot plugin</text>
+
+  <!-- channels -->
+  <text x="505" y="40" font-size="12" font-weight="bold" fill="#1f2933" text-anchor="middle">over ROS 2</text>
+  <text x="505" y="56" font-size="11.5" fill="#5b6470" text-anchor="middle">rclpy, any rmw</text>
+  <line x1="390" y1="215" x2="598" y2="120" stroke="#5b6470" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="460" y="166" font-size="11.5" fill="#5b6470" transform="rotate(-23 460 166)">setup (JSON)</text>
+  <line x1="390" y1="250" x2="598" y2="250" stroke="#c2410c" stroke-width="1.5" marker-end="url(#o)"/>
+  <text x="440" y="243" font-size="11.5" fill="#c2410c">ReportFault (service)</text>
+  <line x1="390" y1="284" x2="598" y2="312" stroke="#5b6470" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#a)"/>
+  <text x="432" y="306" font-size="11.5" fill="#5b6470" transform="rotate(7 432 306)">state, images, action</text>
+  <line x1="410" y1="372" x2="598" y2="340" stroke="#5b6470" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#a)"/>
+  <text x="470" y="352" font-size="11.5" fill="#5b6470" transform="rotate(-9 470 352)">robot topics</text>
+  <line x1="215" y1="322" x2="215" y2="338" stroke="#5b6470" stroke-width="1.5" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <!-- ros2_medkit -->
+  <rect x="600" y="20" width="340" height="390" rx="10" fill="#f6f7f9" stroke="#c9ced6"/>
+  <text x="616" y="46" font-size="15" font-weight="bold" fill="#1f2933">ros2_medkit</text>
+
+  <rect x="616" y="62" width="308" height="128" rx="8" fill="#ffffff" stroke="#9aa3ae"/>
+  <text x="632" y="84" font-size="13" font-weight="bold" fill="#1f2933">gateway + plugin lerobot</text>
+  <text x="632" y="106" font-size="12" fill="#1f2933">component  &lt;robot id&gt;-lerobot</text>
+  <text x="648" y="124" font-size="12" fill="#1f2933">app  &lt;component&gt;-policy</text>
+  <text x="648" y="142" font-size="12" fill="#1f2933">app  &lt;component&gt;-medkit</text>
+  <text x="632" y="170" font-size="12" fill="#5b6470">next to the robot's own nodes</text>
+
+  <rect x="616" y="202" width="308" height="154" rx="8" fill="#fff4ed" stroke="#c2410c"/>
+  <text x="632" y="224" font-size="13" font-weight="bold" fill="#9a3412">fault manager</text>
+  <text x="632" y="244" font-size="12" fill="#1f2933">each fault on the entity it is about:</text>
+  <text x="648" y="262" font-size="12" fill="#1f2933">INFERENCE_SLOW, ROLLOUT_FAILED,</text>
+  <text x="648" y="280" font-size="12" fill="#1f2933">CAMERA_&lt;NAME&gt;_FROZEN, your own codes</text>
+  <text x="632" y="306" font-size="12" fill="#1f2933">one MCAP per fault: robot topics</text>
+  <text x="632" y="324" font-size="12" fill="#1f2933">and LeRobot topics, side by side</text>
+
+  <rect x="616" y="366" width="308" height="32" rx="8" fill="#1f2933"/>
+  <text x="770" y="387" font-size="13" text-anchor="middle" fill="#ffffff">REST API: entities, faults, recordings</text>
+</svg>
