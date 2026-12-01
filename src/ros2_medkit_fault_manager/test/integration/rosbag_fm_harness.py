@@ -47,6 +47,10 @@ from std_msgs.msg import UInt8MultiArray
 MIB = 1024 * 1024
 KIB = 1024
 PAYLOAD_TOPIC = '/pin/payload'
+SEVERITY_INFO = 0
+SEVERITY_WARN = 1
+SEVERITY_ERROR = 2
+SEVERITY_CRITICAL = 3
 SOURCE_ID = '/pin_node'
 FM_NODE = 'fault_manager'
 QOS_MATCH_PARAM = 'snapshots.rosbag.qos_match'
@@ -302,11 +306,11 @@ class FaultManagerClient:
             raise AssertionError(f'{name} did not answer\n' + self.failure_context())
         return answer
 
-    def report(self, code):
+    def report(self, code, severity=SEVERITY_ERROR):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
-        request.severity = 2
+        request.severity = severity
         request.description = 'pin'
         request.source_id = SOURCE_ID
         return self._call(ReportFault, 'report_fault', request)
@@ -423,6 +427,7 @@ class Ticker:
         self._client = client
         self._period = period_sec
         self._size = size
+        self.published = 0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -431,6 +436,7 @@ class Ticker:
         msg.data = list(os.urandom(self._size))
         while not self._stop.wait(self._period):
             self._client.publisher.publish(msg)
+            self.published += 1
 
     def __enter__(self):
         self._thread.start()
@@ -439,6 +445,11 @@ class Ticker:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join(timeout=10)
+
+
+def rules(flat):
+    """Return the retention parameters of `flat`, which are relative to the retention prefix."""
+    return {f'snapshots.rosbag.retention.{key}': value for key, value in flat.items()}
 
 
 def poll(predicate, timeout=None, interval=0.05):
@@ -575,21 +586,26 @@ class RetentionCase(unittest.TestCase):
                         f'{path} holds {actual} bytes, expected {payload}'
                         f' plus at most {SIZE_SLACK}')
 
-    def record(self, fm, code, mib, burst=()):
+    def record(self, fm, code, mib, burst=(), severities=None, reports=1):
         """
         Publish `mib` MiB, confirm `code` and `burst`, and return the bag path.
 
-        The `burst` faults confirm inside the post-fault window of `code`.
+        The `burst` faults confirm inside the post-fault window of `code`. `severities` maps a
+        fault code to its severity; the others report ERROR. `code` is reported `reports` times.
         """
+        severities = severities or {}
         mark = fm.mark()
         self.client.publish_bytes(int(mib * MIB) // MESSAGE_SIZE, MESSAGE_SIZE)
-        self.assertTrue(self.client.report(code).accepted)
+        for _ in range(reports):
+            self.assertTrue(
+                self.client.report(code, severities.get(code, SEVERITY_ERROR)).accepted)
         if burst:
             self.assertIsNotNone(
                 fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
                 'the post-fault window never opened:\n' + fm.output()[-3000:])
             for other in burst:
-                self.assertTrue(self.client.report(other).accepted)
+                self.assertTrue(
+                    self.client.report(other, severities.get(other, SEVERITY_ERROR)).accepted)
                 self.assertIsNotNone(
                     fm.wait_line(f"Fault '{other}' confirmed during post-fault recording",
                                  since=mark),
@@ -600,6 +616,42 @@ class RetentionCase(unittest.TestCase):
         self.assertTrue(os.path.isdir(path), f'{path} is not on disk')
         self.check_size(path, mib)
         return path
+
+    def record_growing(self, fm, code, post_mib, others=(), severities=None, buffer_kib=128,
+                       during_window=None):
+        """
+        Confirm `code` on a small ring buffer, then publish `post_mib` MiB in its post-roll.
+
+        The buffer passes the open-time check; the recording grows past it afterwards. The `others`
+        confirm inside the window. `during_window(path)` runs with the recording's directory once
+        the window is open. Return (path, stored): stored is False when the store dropped the
+        recording.
+        """
+        severities = severities or {}
+        known = set(bag_dirs(self.storage))
+        mark = fm.mark()
+        self.client.publish_bytes(max(1, buffer_kib * KIB // MESSAGE_SIZE), MESSAGE_SIZE)
+        self.assertTrue(self.client.report(code, severities.get(code, SEVERITY_ERROR)).accepted)
+        self.assertIsNotNone(
+            fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
+            'the post-fault window never opened:\n' + fm.output()[-3000:])
+        if during_window is not None:
+            fresh = [name for name in bag_dirs(self.storage)
+                     if name not in known and f'fault_{code}_' in name]
+            self.assertEqual(len(fresh), 1, fresh)
+            during_window(os.path.join(self.storage, fresh[0]))
+        for other in others:
+            self.assertTrue(
+                self.client.report(other, severities.get(other, SEVERITY_ERROR)).accepted)
+            self.assertIsNotNone(
+                fm.wait_line(f"Fault '{other}' confirmed during post-fault recording", since=mark),
+                f'{other} did not land inside the window:\n' + fm.output()[-3000:])
+        self.client.publish_bytes(int(post_mib * MIB) // MESSAGE_SIZE, MESSAGE_SIZE)
+        outcome = fm.wait_line(
+            rf"Bag file completed: (\S*fault_{code}_\d+)|Recording '(\S*fault_{code}_\d+)' "
+            rf'\(\d+ bytes\) dropped', since=mark)
+        self.assertIsNotNone(outcome, f'no outcome for {code}:\n' + fm.output()[-3000:])
+        return outcome.group(1) or outcome.group(2), outcome.group(1) is not None
 
     def assert_recording_present(self, code, path):
         self.assertTrue(os.path.isdir(path), f'{path} is gone')
@@ -626,3 +678,20 @@ class RetentionCase(unittest.TestCase):
             self.assertLessEqual(storage_bytes(self.storage), quota_mib * MIB)
             self.assertEqual(sorted(bag_dirs(self.storage)),
                              sorted(os.path.basename(paths[code]) for code in order[2:]))
+
+    def check_critical_evicts_lower_priority(self):
+        """Check that a CRITICAL recording evicts the WARN ones before an older ERROR one."""
+        severities = {'ERR_OLD': SEVERITY_ERROR, 'WARN_A': SEVERITY_WARN, 'WARN_B': SEVERITY_WARN,
+                      'CRIT_A': SEVERITY_CRITICAL}
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 0,
+                            'snapshots.rosbag.max_total_storage_mb': 7,
+                            **rules({'severity.WARN.priority': 10, 'severity.ERROR.priority': 50,
+                                     'severity.CRITICAL.priority': 100})}) as fm:
+            paths = {code: self.record(fm, code, 2, severities=severities)
+                     for code in ('ERR_OLD', 'WARN_A', 'WARN_B')}
+            critical = self.record(fm, 'CRIT_A', 4, severities=severities)
+            for code in ('WARN_A', 'WARN_B'):
+                self.assert_recording_gone(code, paths[code])
+            self.assert_recording_present('ERR_OLD', paths['ERR_OLD'])
+            self.assert_recording_present('CRIT_A', critical)
+            self.assertLessEqual(storage_bytes(self.storage), 7 * MIB)

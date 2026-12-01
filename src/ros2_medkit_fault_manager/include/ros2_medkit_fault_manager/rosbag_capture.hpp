@@ -274,6 +274,14 @@ class RosbagCapture {
   ///         opened; on kIoError the partial bag has already been removed.
   FlushResult flush_to_bag(const std::string & fault_code);
 
+  /// Put @p messages back in front of what the buffer received meanwhile and apply the
+  /// buffer limits again. Takes buffer_mutex_.
+  void restore_buffer(std::deque<BufferedMessage> messages);
+
+  /// The open-time quota check for a new recording of @p fault_code. Reads the buffer size
+  /// under buffer_mutex_ and releases it before the retention is asked.
+  bool quota_admits_recording(const std::string & fault_code);
+
   /// Open a fresh bag for @p fault_code: generate the path, create its parent
   /// directory and open active_writer_. Independent of the ring buffer, so a
   /// post-fault-only recording can use it with nothing buffered.
@@ -331,6 +339,9 @@ class RosbagCapture {
   /// Never throws. One caller runs on the store worker, where an escaping exception
   /// would terminate; the other runs on the capture pool, which would swallow it
   /// into a log with the bag already orphaned.
+  ///
+  /// A recording the quota refused (core::StoreResult::kDroppedOverQuota) is removed here too,
+  /// and logged once the directory is gone.
   ///
   /// @return True when the rows are durable.
   bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path);
@@ -490,6 +501,15 @@ class RosbagCapture {
   /// confirmation racing the finalise cannot have its own start time attributed to
   /// the bag being closed.
   std::atomic<int64_t> recording_started_at_ns_{0};
+
+  /// Payload bytes written to the open writer, reset when a writer opens. The open-time quota check
+  /// counts them for a recording that is closed but not stored yet.
+  std::atomic<size_t> recording_bytes_{0};
+
+  /// Closed recordings the store worker has not finished, by directory, with their payload bytes.
+  /// A leaf lock: nothing else is taken under it.
+  std::mutex pending_mutex_;
+  std::map<std::string, size_t> pending_bytes_;
 
   /// When start() ran, on the monotonic clock. Bounds the buffered history a flush
   /// may claim: that history is measured on the wall clock (message timestamps are),

@@ -135,9 +135,14 @@ parameter list and recording lifecycle.
 
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000) and an `over_quota` choice (`keep` or `drop`)
 per fault, from four levels: fault code, the first matching pattern of `pattern_order`, severity, defaults.
-They are read at startup and validated; this release does not yet use them to choose which recordings go.
+They are read at startup and validated. A new recording evicts only recordings of equal or lower priority,
+lowest priority first, then cleared before healed before active, then oldest. A recording that still does not
+fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and deletes nothing.
+A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
+the next fault). With an invalid configuration the quota is a hard stop for new recordings and nothing is
+evicted for it. Without any retention parameter the quota evicts the oldest recordings first.
 A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
-recording as before and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
+running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
 `config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
 
 ### Storage Backends
@@ -583,8 +588,8 @@ and some of them build an `rclcpp::Clock`.
   `core::reclassify_stale_healed()` is the startup pass for stale HEALED rows;
 - `core::FaultManagerCore`: `report`, `clear`, `list`, `get`, `list_for_entity`, `record_transition`
   and `tick`. These calls run under one internal mutex.
-- `core::RosbagRetention`: every rosbag retention decision (the per-fault cap, the storage quota,
-  the clear and the stale-row cleanup) on top of `FaultStorage::apply_rosbag_changes`. It returns
+- `core::RosbagRetention`: every rosbag retention decision (the per-fault cap, the storage quota with
+  the retention rules, the open-time quota check, the clear and the stale-row cleanup) on top of `FaultStorage::apply_rosbag_changes`. It returns
   the directories to remove and never removes one itself.
 
 The core reaches the outside through four interfaces. The ROS adapter implements them.

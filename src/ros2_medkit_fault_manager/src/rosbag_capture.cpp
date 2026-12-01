@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -448,6 +449,10 @@ void RosbagCapture::store_worker_loop() {
     store_busy_ = true;
     lock.unlock();
     store_closed_recording(recording);
+    {
+      std::lock_guard<std::mutex> plock(pending_mutex_);
+      pending_bytes_.erase(recording.bag_path);
+    }
     lock.lock();
     store_busy_ = false;
     store_cv_.notify_all();
@@ -550,6 +555,11 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
   if (attach_to_active_recording(fault_code, entity_topics)) {
+    return;
+  }
+
+  // A recording the store would drop anyway must not take the history the next fault needs.
+  if (!quota_admits_recording(fault_code)) {
     return;
   }
 
@@ -888,6 +898,7 @@ void RosbagCapture::message_callback(const std::string & topic, const std::strin
         auto bag_msg = create_bag_message(topic, timestamp_ns, msg->get_rcl_serialized_message(), node_->get_logger());
         if (bag_msg) {
           active_writer_->write(bag_msg);
+          recording_bytes_ += msg->size();
         }
         // Memory is automatically cleaned up by RAII when bag_msg goes out of scope
       } catch (const std::exception & e) {
@@ -1241,6 +1252,7 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     std::lock_guard<std::mutex> wlock(writer_mutex_);
     active_writer_ = std::move(writer);
     created_topics_.clear();
+    recording_bytes_.store(0);
     return bag_path;
 
   } catch (const std::exception & e) {
@@ -1255,6 +1267,36 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     release_bag_path_claim(bag_path);
     return std::nullopt;
   }
+}
+
+void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    for (const auto & message : messages) {
+      buffer_bytes_ += message.serialized_data->size();
+    }
+    messages.insert(messages.end(), std::make_move_iterator(message_buffer_.begin()),
+                    std::make_move_iterator(message_buffer_.end()));
+    message_buffer_ = std::move(messages);
+  }
+  prune_buffer();
+}
+
+bool RosbagCapture::quota_admits_recording(const std::string & fault_code) {
+  size_t buffered_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    buffered_bytes = buffer_bytes_;
+  }
+  // Recordings closed but not stored yet: the retention counts those it does not hold yet.
+  std::vector<std::pair<std::string, size_t>> pending;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    pending.assign(pending_bytes_.begin(), pending_bytes_.end());
+  }
+  const double window = config_.duration_sec > 0.0 ? config_.duration_after_sec / config_.duration_sec : 0.0;
+  const auto reserve = static_cast<size_t>(static_cast<double>(buffered_bytes) * (1.0 + std::max(0.0, window)));
+  return retention_->admits_new_recording(fault_code, reserve, pending);
 }
 
 RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault_code) {
@@ -1275,6 +1317,8 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
 
   auto opened = open_bag_writer(fault_code);
   if (!opened) {
+    // The next fault within duration_sec needs this history.
+    restore_buffer(std::move(messages_to_write));
     return {FlushStatus::kIoError, ""};
   }
   const std::string bag_path = *opened;
@@ -1317,6 +1361,7 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
                                         node_->get_logger());
       if (bag_msg) {
         active_writer_->write(bag_msg);
+        recording_bytes_ += msg.serialized_data->size();
         if (msg_count == 0) {
           first_written_ns = msg.timestamp_ns;
         }
@@ -1537,6 +1582,26 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     return false;
   }
 
+  if (outcome.result == core::StoreResult::kDroppedOverQuota) {
+    const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
+                              ? "the retention configuration is invalid, so the quota is a hard stop"
+                              : "over_quota is drop";
+    std::error_code ec;
+    std::filesystem::remove_all(bag_path, ec);
+    if (ec) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
+                  "It could not be removed (%s); the directory stays, unreachable and uncounted",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason, ec.message().c_str());
+    } else {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
+                  "(%zu bytes): %s",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
+    }
+    return false;
+  }
+
   if (outcome.result == core::StoreResult::kStoreFailed) {
     // Without a row nothing can ever reach this bag: retrieval is keyed by fault
     // code, and quota accounting enumerates rows, so a kept directory would sit
@@ -1629,6 +1694,12 @@ void RosbagCapture::finalize_post_fault_recording() {
       std::lock_guard<std::mutex> wlock(writer_mutex_);
       closing_writer = std::move(active_writer_);
       created_topics_.clear();
+      {
+        // Taken after the last write, which needs this lock, and registered under the lock that
+        // cleared the guard: a confirmation that sees the guard down also sees this recording.
+        std::lock_guard<std::mutex> plock(pending_mutex_);
+        pending_bytes_[bag_path] = recording_bytes_.exchange(0);
+      }
       // Measured here, with the writer already out of reach of message_callback, and
       // not further down: closing the bag flushes it and writes metadata.yaml, and
       // the size walk recurses the directory. Both are the fault manager's own time
@@ -1679,6 +1750,8 @@ void RosbagCapture::finalize_post_fault_recording() {
   // and the capture subscriptions for as long as it takes, so the rest is the store
   // worker's. The row is stored only after the manifest is written, so a recording
   // is never listed before its manifest exists.
+  RCLCPP_DEBUG(node_->get_logger(), "Post-fault window of '%s' closed, recording '%s' waits for the store",
+               fault_code.c_str(), bag_path.c_str());
   ClosedRecording recording;
   recording.bag_path = std::move(bag_path);
   recording.fault_code = std::move(fault_code);

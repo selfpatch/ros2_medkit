@@ -15,12 +15,16 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_fault_manager/core/log_sink.hpp"
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 
 namespace ros2_medkit_fault_manager::core {
@@ -30,6 +34,19 @@ struct RosbagRetentionLimits {
   size_t max_bags_per_fault{1};                  ///< Recordings kept per fault code, 0 = unlimited
   size_t max_total_bytes{500ULL * 1024 * 1024};  ///< Quota over every recording
   bool auto_cleanup{true};                       ///< A cleared fault loses its recordings
+};
+
+/// How the quota treats a new recording.
+enum class RetentionMode {
+  kUnconfigured,  ///< No rules: the oldest recordings go first
+  kConfigured,    ///< The rules rank the recordings
+  kDegraded,      ///< The rules are invalid: the quota is a hard stop for new recordings, nothing is evicted for it
+};
+
+/// One immutable snapshot of the rules. Every decision loads it once.
+struct RetentionPolicyState {
+  RetentionMode mode{RetentionMode::kUnconfigured};
+  std::shared_ptr<const RetentionPolicy> policy;  ///< Null unless kConfigured
 };
 
 /// Why a recording's directory is no longer named by any row.
@@ -51,10 +68,20 @@ enum class StoreResult {
   kStored,            ///< The rows were applied. Also when the cap removed every new row.
   kAllFaultsCleared,  ///< Every fault of the recording is cleared. Nothing was stored.
   kStoreFailed,       ///< The cap read or the insert failed. Nothing was stored.
+  kDroppedOverQuota,  ///< The recording does not fit the quota. Nothing was stored; the caller removes the bag.
 };
 
 struct StoreOutcome {
+  enum class DropReason {
+    kNone,
+    kOverQuotaDrop,  ///< over_quota: drop of the recording's rule
+    kDegradedQuota,  ///< Invalid configuration: the quota is a hard stop
+  };
+
   StoreResult result{StoreResult::kStored};
+  DropReason drop_reason{DropReason::kNone};
+  size_t recording_bytes{0};  ///< Set with kDroppedOverQuota: size of the dropped recording
+  size_t limit_bytes{0};      ///< Set with kDroppedOverQuota: the quota
   /// The quota read or an eviction threw. The rows stay stored, and so do the evictions before it.
   bool quota_failed{false};
   std::string error;  ///< Exception text of the store failure or of the quota failure
@@ -84,8 +111,26 @@ class RosbagRetention {
   RosbagRetention & operator=(RosbagRetention &&) = delete;
   ~RosbagRetention() = default;
 
+  /// Publish the rules. @p policy is null unless @p mode is kConfigured. Safe to call while
+  /// decisions run: each decision uses the snapshot it loaded.
+  void set_policy(RetentionMode mode, std::shared_ptr<const RetentionPolicy> policy);
+
+  /// Priority of a stored recording: the highest priority of the faults it is linked to, 0
+  /// unless kConfigured.
+  /// @throws a storage failure
+  int64_t recording_priority(const std::string & recording_id);
+
+  /// Whether a new recording for @p fault_code may start. Checked only in kDegraded and for a
+  /// fault whose rule says over_quota: drop. Refused when the storage, less what the cap and the
+  /// eviction would free, plus @p reserve_bytes is over the quota. A failed read admits it.
+  /// @p pending lists recordings closed but not stored yet (path, estimated bytes). Each counts only
+  /// while no stored row names its path, which is known only under the mutex.
+  bool admits_new_recording(const std::string & fault_code, size_t reserve_bytes,
+                            const std::vector<std::pair<std::string, size_t>> & pending = {});
+
   /// Store the rows of one recording. In one hold of the mutex: drop the rows of faults the
   /// storage holds as cleared, apply the per-fault cap together with the insert, then the quota.
+  /// With rules the quota evicts by priority and may drop the new recording instead.
   /// Precondition: no stored row names the recording's path, except links that @p rows upsert.
   /// Precondition: every row carries `recording_id == rosbag_recording_id(file_path)`, not empty.
   /// Never throws.
@@ -110,6 +155,36 @@ class RosbagRetention {
     std::vector<FreedRecording> unlink_paths;
   };
 
+  struct FaultFacts;
+  struct RecordingRank;
+  struct QuotaDecision;
+  using FactsCache = std::unordered_map<std::string, FaultFacts>;
+
+  /// The store without rules: quota eviction oldest first.
+  StoreOutcome store_oldest_first(const std::vector<RosbagFileInfo> & rows);
+
+  /// The store with rules (kConfigured) or in degrade (kDegraded).
+  StoreOutcome store_ranked(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state);
+
+  /// What the quota does with a new recording, decided before anything is applied.
+  /// @throws a failure of a read the decision needs
+  QuotaDecision decide_quota(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
+                             const RetentionPolicyState & state);
+
+  /// Apply @p changes of a store. Lists the directories no row names any more in @p outcome.
+  /// False, with kStoreFailed in @p outcome, when the apply throws.
+  bool apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
+                   const std::unordered_map<std::string, std::string> & recording_ids, StoreOutcome & outcome);
+
+  /// Severity, rule and status of a fault as the storage holds it now. A fault the storage does
+  /// not hold counts as cleared with severity INFO.
+  /// @throws a storage failure
+  FaultFacts fault_facts(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+
+  /// The rank of a recording from the faults its rows link.
+  RecordingRank rank_of(const RetentionPolicyState & state, const std::vector<std::string> & fault_codes,
+                        FactsCache & cache);
+
   /// Whether a fault keeps its row: false only under auto_cleanup with a cap of exactly 1, for a
   /// fault the storage holds as cleared. A fault that cannot be read keeps its row.
   bool row_still_wanted(const std::string & fault_code);
@@ -132,6 +207,7 @@ class RosbagRetention {
   const RosbagRetentionLimits limits_;
   LogSink & log_sink_;
   const std::string logger_name_;
+  std::shared_ptr<const RetentionPolicyState> state_;  ///< Only through std::atomic_load / std::atomic_store
   std::mutex mutex_;
 };
 
