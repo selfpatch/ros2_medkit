@@ -187,7 +187,8 @@ medkit_target_dependencies(ros2_medkit_opcua_plugin
 
 target_link_options(ros2_medkit_opcua_plugin PRIVATE
   # Allow unresolved symbols - they resolve from the host process at runtime.
-  -Wl,--unresolved-symbols=ignore-all
+  # GNU ld only; Apple ld rejects these, see the Darwin equivalents below.
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--unresolved-symbols=ignore-all>"
   # -fvisibility=hidden covers the sources compiled into this module, but not
   # the static archives it links. Without this, every global in the vendored
   # open62541 lands in the module's dynamic symbol table, so the read-only
@@ -196,11 +197,15 @@ target_link_options(ros2_medkit_opcua_plugin PRIVATE
   # the module happens to pull in. The plugin's extern "C" entry points come
   # from object files, not archives, and keep their GATEWAY_PLUGIN_EXPORT
   # visibility.
-  -Wl,--exclude-libs,ALL
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--exclude-libs$<COMMA>ALL>"
   # Then actually drop what nothing reaches. Retention starts from the dynamic
   # symbol table, so this only becomes effective once --exclude-libs has emptied
   # it of the library's globals - the two belong together.
-  -Wl,--gc-sections
+  "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--gc-sections>"
+  # Apple ld: -undefined dynamic_lookup and -dead_strip match the first and last flag above;
+  # ld64 has no --exclude-libs,ALL and does not export a static archive's globals anyway.
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-dead_strip>"
 )
 
 target_link_libraries(ros2_medkit_opcua_plugin

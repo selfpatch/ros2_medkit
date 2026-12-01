@@ -303,4 +303,12 @@ macro(medkit_target_dependencies target)
     unset(_mtd_private_deps)
     unset(_mtd_interface_deps)
   endif()
+
+  # MODULE plugins use gateway symbols provided by the host process; Apple's ld needs
+  # dynamic_lookup to leave them for load time (GNU ld allows it by default).
+  get_target_property(_mtd_target_type ${target} TYPE)
+  if(APPLE AND "${_mtd_target_type}" STREQUAL "MODULE_LIBRARY")
+    target_link_options(${target} PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
+  unset(_mtd_target_type)
 endmacro()
