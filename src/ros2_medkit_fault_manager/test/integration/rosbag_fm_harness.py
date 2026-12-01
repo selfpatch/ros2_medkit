@@ -533,6 +533,10 @@ def base_params(db_path, storage_path, **overrides):
 MESSAGE_SIZE = 128 * KIB
 # Payload bytes plus the mcap and metadata overhead a recording may carry.
 SIZE_SLACK = 0.1 * MIB
+# One PASSED report heals a confirmed fault.
+HEALING = {'healing_enabled': True, 'healing_threshold': 0}
+HEALED_REMOVAL = r'Recording removed: (\S+) \(fault healed\)'
+HEAL_CLEANUP = "Heal cleanup: deleted the recordings of fault '{}'"
 
 
 class RetentionCase(unittest.TestCase):
@@ -710,6 +714,26 @@ class RetentionCase(unittest.TestCase):
             paths = self.record_cycle(fm, 'KEEP_FIRST', 7)
             self.assert_kept('KEEP_FIRST', [paths[0]] + paths[4:], paths)
             self.assertTrue(self.client.get_rosbag('KEEP_FIRST').success)
+
+    def heal(self, code):
+        """Report `code` PASSED and poll until it reads HEALED."""
+        self.assertTrue(self.client.report_passed(code).accepted)
+        self.assertTrue(poll(lambda: self.client.get_fault(code).fault.status == 'HEALED'),
+                        f'{code} never read HEALED')
+
+    def check_heal_deletes(self):
+        """on_healed: delete removes the rows and the directory of a fault that heals."""
+        with self.fm_run(**HEALING, **rules({'defaults.on_healed': 'delete'})) as fm:
+            self.assert_rules_valid(fm)
+            path = self.record(fm, 'HEALS', 0.25)
+            mark = fm.mark()
+            self.heal('HEALS')
+            self.assertEqual(self.row_paths('HEALS'), [])
+            self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('HEALS'), since=mark),
+                                 fm.output()[-3000:])
+            self.assertFalse(os.path.exists(path), f'{path} is still on disk')
+            self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
+            self.assertEqual(bag_dirs(self.storage), [])
 
     def check_quota_evicts_oldest_first(self):
         """Five recordings fit a quota for three: the two oldest go, by time and not by name."""

@@ -299,6 +299,11 @@ endif()
   medkit_add_launch_test(test_rosbag_max_bags test/integration/test_rosbag_max_bags.test.py TIMEOUT 600
     LABELS "integration")
 
+  # on_healed and on_cleared per retention rule: the heal, the clear, the delete generation and the
+  # startup reclassification.
+  medkit_add_launch_test(test_rosbag_status_actions test/integration/test_rosbag_status_actions.test.py
+    TIMEOUT 600 LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")

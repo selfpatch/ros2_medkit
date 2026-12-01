@@ -199,6 +199,7 @@ rosbag:
   # No effect for a fault whose cap is anything other than 1 (its retention rule's
   # max_bags, else max_bags_per_fault): a configured history governs retention
   # instead, and an acknowledgement leaves it alone
+  # A retention rule's on_cleared (keep or delete) replaces it for the faults it covers
   auto_cleanup: true
 
 # =============================================================================
