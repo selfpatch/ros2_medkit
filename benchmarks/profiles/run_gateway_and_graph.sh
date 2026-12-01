@@ -27,8 +27,15 @@ trap 'kill -INT "$GRAPH_PID" 2>/dev/null || true' TERM INT
 # alone and skip it.
 if [ "${BENCH_FAULT_MANAGER:-1}" = "1" ] && [ "${TOOL:-none}" = "none" ]; then
   mkdir -p /var/lib/ros2_medkit
+  # BENCH_ROSBAG=1 turns MCAP recording on at the fault manager's other defaults.
+  FM_ARGS=()
+  if [ "${BENCH_ROSBAG:-0}" = "1" ]; then
+    mkdir -p /var/lib/ros2_medkit/rosbags
+    FM_ARGS=(-p snapshots.enabled:=true -p snapshots.rosbag.enabled:=true \
+      -p snapshots.rosbag.storage_path:=/var/lib/ros2_medkit/rosbags)
+  fi
   ros2 run ros2_medkit_fault_manager fault_manager_node \
-    --ros-args -r __node:=fault_manager &
+    --ros-args -r __node:=fault_manager "${FM_ARGS[@]}" &
 fi
 PARAMS_ARG=()
 if [ -n "${BENCH_PARAMS_FILE:-}" ]; then PARAMS_ARG=(--params-file "${BENCH_PARAMS_FILE}"); fi

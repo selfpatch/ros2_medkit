@@ -178,3 +178,11 @@ def test_load_summary_partial_when_a_repeat_has_no_stats():
     assert out['partial'] is True
     assert 'p50_ms' not in out
     assert load_stats_summary([good], expect_stats=True)['p50_ms'] == 1.0
+
+
+def test_load_summary_partial_when_no_request_completed():
+    empty = {'load_stats': {'p50_ms': 0.0, 'p95_ms': 0.0, 'error_count': 0,
+                            'request_count': 0}}
+    out = load_stats_summary([empty], expect_stats=True)
+    assert out['partial'] is True
+    assert 'p50_ms' not in out

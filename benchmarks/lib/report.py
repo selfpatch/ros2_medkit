@@ -102,84 +102,6 @@ def leak_verdict(uss_slope_ci, heap_growth_bytes, warmup_converged=True, has_sit
     return f'USS slope CI [{lo:.1f},{hi:.1f}] B/s straddles zero -> NO LEAK detected'
 
 
-def churn_verdict(static_cell, churn_cell, abs_floor_b_s=2000.0):
-    """Compare the churn cell's steady-window USS slope against the static control.
-
-    The static graph is the control (no graph change). A gateway that handles
-    graph changes without accumulating keeps the churn slope at the static level.
-    LEAK (regression) when the churn slope CI lower bound clears BOTH the static
-    slope CI upper bound AND an absolute noise floor - i.e. memory grows
-    significantly faster under graph churn than on a static graph, beyond noise.
-
-    Returns (is_leak: bool, message: str). Reads the uss_slope_* keys produced by
-    runner.summarize_window.
-    """
-    s_slope = static_cell.get('uss_slope_b_s', 0.0)
-    s_hi = static_cell.get('uss_slope_hi95', s_slope)
-    c_slope = churn_cell.get('uss_slope_b_s', 0.0)
-    c_lo = churn_cell.get('uss_slope_lo95', c_slope)
-    threshold = max(s_hi, abs_floor_b_s)
-    is_leak = c_lo > threshold
-    head = 'LEAK' if is_leak else 'PASS'
-    rel = 'exceeds' if is_leak else 'within'
-    msg = (f'{head}: churn USS slope {c_slope:.0f} B/s (CI lo {c_lo:.0f}) {rel} '
-           f'static {s_slope:.0f} B/s (CI hi {s_hi:.0f}) and floor '
-           f'{abs_floor_b_s:.0f} B/s')
-    return is_leak, msg
-
-
-_CHURN_DROP = ('status', 'container', '_meta', 'load_stats', 'probe')
-
-
-def churn_summary(static_cell, churn_cell):
-    """Return the churn lane summary dict.
-
-    A failed or incomplete cell makes the lane ``partial`` with no verdict.
-    """
-    def bad(c):
-        return (c.get('status') in ('incomplete', 'failed')
-                or c.get('fm_status') in ('incomplete', 'failed'))
-
-    def clean(c):
-        return {k: v for k, v in c.items() if k not in _CHURN_DROP}
-
-    out = {'static': clean(static_cell), 'churn': clean(churn_cell)}
-    broken = [c.get('label', '?') for c in (static_cell, churn_cell) if bad(c)]
-    if broken:
-        out.update(status='partial', leak=None, verdict=None,
-                   reason='incomplete cell(s): ' + ', '.join(broken))
-        return out
-    is_leak, verdict = churn_verdict(static_cell, churn_cell)
-    out.update(status='ok', leak=is_leak, verdict=verdict)
-    return out
-
-
-def render_churn_markdown(static_cell, churn_cell, verdict, meta=None):
-    """Render the churn-gate report: static control vs churning graph USS slope."""
-    lines = ['# Churn leak gate', '']
-    if meta:
-        warn = _high_load_warning(meta)
-        if warn:
-            lines += [warn, '']
-    lines += [
-        f'**Verdict:** {verdict}', '',
-        '_Static is the control (no graph change). A gateway that frees what it '
-        'rebuilds keeps the churn USS slope at the static level. A churn slope '
-        'well above static means memory grows per graph change._', '',
-        '| graph | USS med | USS slope B/s [95% CI] | steady |',
-        '|---|---|---|---|',
-    ]
-    for c in (static_cell, churn_cell):
-        slope = c.get('uss_slope_b_s', 0.0)
-        lo = c.get('uss_slope_lo95', slope)
-        hi = c.get('uss_slope_hi95', slope)
-        lines.append(
-            f"| {c.get('label', '?')} | {_mib(c.get('uss_kib', 0))} | "
-            f'{slope:.0f} [{lo:.0f},{hi:.0f}] | {_steady_str(c)} |')
-    lines += process_split_lines([static_cell, churn_cell])
-    return '\n'.join(lines) + '\n'
-
-
 def _mib(kib):
     return f'{kib / 1024:.1f} MiB'
 
@@ -457,6 +379,9 @@ def load_stats_summary(reps, expect_stats):
         return out
     errors = sum(s.get('error_count', 0) for s in stats)
     total = sum(s.get('request_count', 0) for s in stats)
+    if total == 0:
+        out.update(partial=True, reason='no request completed inside the window')
+        return out
     asked = max(s.get('sse_requested', 0) for s in stats)
     held = min(s.get('sse_open', 0) for s in stats)
     out.update(p50_ms=median([s['p50_ms'] for s in stats]),

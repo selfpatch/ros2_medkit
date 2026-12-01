@@ -210,3 +210,10 @@ def test_sweep_effective_value_must_equal_request():
              'refresh_fast': {'refresh_interval_ms': '200'}}
     assert bm.sweep_problems(sets, wrong)
     assert bm.sweep_problems(sets, right) == []
+
+
+def test_whole_seconds_requires_one_or_more():
+    assert bm._whole_seconds('30') == 30
+    for bad in ('0.5', '1.5', '0', '-3', 'nan'):
+        with pytest.raises(argparse.ArgumentTypeError):
+            bm._whole_seconds(bad)

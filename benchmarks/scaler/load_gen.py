@@ -16,7 +16,7 @@ r"""In-container HTTP load generator.
 Run as::
 
     python3 -m benchmarks.scaler.load_gen \\
-        --level {light,heavy} \\
+        --level {light,heavy,xheavy} \\
         --duration S \\
         --base-url http://localhost:8080/api/v1 \\
         --out /tmp/load_stats.json
@@ -25,6 +25,7 @@ Levels:
 
 - light: 8 worker threads, each issuing GET requests at 5 req/s to
   /components, /apps, /areas (round-robin).
+- xheavy: like heavy with 64 workers at 20 req/s.
 - heavy: 32 concurrent request workers at 10 req/s cycling through
   /components, /apps, /areas, and the first entity found under /components
   (data endpoint).  Additionally holds 4 real SSE streams open against the
@@ -64,6 +65,7 @@ from urllib.request import urlopen
 _LEVELS = {
     'light': (8, 5.0, 0),
     'heavy': (32, 10.0, 4),
+    'xheavy': (64, 20.0, 4),
 }
 
 _REST_PATHS = ['/components', '/apps', '/areas']
@@ -124,7 +126,8 @@ def _parse_base_url(base_url: str):
 
 def _worker(host: str, port: int, prefix: str, paths: list,
             rate_per_s: float, stop_event: threading.Event,
-            latencies: list, error_latencies: list, lock: threading.Lock) -> None:
+            latencies: list, error_latencies: list, lock: threading.Lock,
+            window: dict) -> None:
     """Worker thread: issue GET requests at rate_per_s until stop_event is set."""
     interval = 1.0 / rate_per_s if rate_per_s > 0 else 1.0
     idx = 0
@@ -140,15 +143,18 @@ def _worker(host: str, port: int, prefix: str, paths: list,
             conn.close()
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             with lock:
-                # An error status is a failed request, not a served one.
-                (error_latencies if resp.status >= 400 else latencies).append(elapsed_ms)
+                # An error status is a failed request, not a served one. A request that
+                # started before the last reset is not part of the window.
+                if t0 >= window['since']:
+                    (error_latencies if resp.status >= 400 else latencies).append(elapsed_ms)
         except Exception:
             # Record elapsed-to-failure: a timed-out request is the slow tail
             # under saturation, so it must enter the latency distribution rather
             # than only bumping a counter (which would bias p95 low).
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             with lock:
-                error_latencies.append(elapsed_ms)
+                if t0 >= window['since']:
+                    error_latencies.append(elapsed_ms)
         # Rate-limit: sleep for the remainder of the interval
         elapsed = time.monotonic() - t0
         sleep_for = interval - elapsed
@@ -160,13 +166,12 @@ def _sse_worker(url: str, stop_event: threading.Event, state: dict,
                 lock: threading.Lock) -> None:
     """Hold an SSE connection open until stop_event is set.
 
-    ``state['open']`` counts the streams open now, ``state['opened']`` the streams that
-    were ever accepted.
+    ``state['opened']`` counts the streams the gateway accepted, ``state['dropped']`` those
+    that ended before stop_event was set.
     """
     try:
         with urlopen(url, timeout=None) as resp:  # type: ignore[arg-type]
             with lock:
-                state['open'] += 1
                 state['opened'] += 1
             try:
                 while not stop_event.is_set():
@@ -174,8 +179,9 @@ def _sse_worker(url: str, stop_event: threading.Event, state: dict,
                     if not line:
                         break
             finally:
-                with lock:
-                    state['open'] -= 1
+                if not stop_event.is_set():
+                    with lock:
+                        state['dropped'] += 1
     except Exception:
         pass
 
@@ -206,7 +212,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
 
     # For heavy level, try to discover one data endpoint to add to rotation.
     rest_paths = list(_REST_PATHS)
-    if level == 'heavy':
+    if level in ('heavy', 'xheavy'):
         try:
             conn = HTTPConnection(host, port, timeout=3)
             conn.request('GET', prefix + '/components')
@@ -226,6 +232,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     error_latencies: list = []
     lock = threading.Lock()
     stop_event = threading.Event()
+    window = {'since': 0.0}
 
     # Let an external SIGTERM/SIGINT end the run early and still write stats: the
     # harness warms the gateway under load, then stops the generator once the
@@ -241,6 +248,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     # SIGUSR1 clears the counters, so the stats cover only the window after the signal.
     def _reset_counters(_signum, _frame):
         with lock:
+            window['since'] = time.monotonic()
             latencies.clear()
             error_latencies.clear()
     if threading.current_thread() is threading.main_thread():
@@ -257,7 +265,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
         t = threading.Thread(
             target=_worker,
             args=(host, port, prefix, rest_paths, rate_per_s,
-                  stop_event, latencies, error_latencies, lock),
+                  stop_event, latencies, error_latencies, lock, window),
             daemon=True,
         )
         t.start()
@@ -269,7 +277,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     # response that closes immediately and would not add connection-hold
     # pressure.  Fall back silently if the endpoint is unavailable.
     sse_threads = []
-    sse_state = {'open': 0, 'opened': 0}
+    sse_state = {'opened': 0, 'dropped': 0}
     if sse_count > 0:
         sse_url = f'http://{host}:{port}{prefix}/faults/stream'
         for _ in range(sse_count):
@@ -286,7 +294,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
     try:
         stop_event.wait(duration_s)
         with lock:
-            sse_open_at_end = sse_state['open']
+            sse_open_at_end = sse_state['opened'] - sse_state['dropped']
     finally:
         stop_event.set()
         for sig, prev in installed:
@@ -305,7 +313,7 @@ def run_load(base_url: str, level: str, duration_s: float, progress: str | None 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description='In-container HTTP load generator')
-    ap.add_argument('--level', choices=['light', 'heavy'], default='light')
+    ap.add_argument('--level', choices=list(_LEVELS), default='light')
     ap.add_argument('--duration', type=float, default=30.0,
                     help='Duration in seconds')
     ap.add_argument('--base-url', default='http://localhost:8080/api/v1',

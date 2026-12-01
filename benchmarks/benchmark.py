@@ -62,11 +62,12 @@ def _refresh_list(text):
     return text
 
 
-def _at_least_one(text):
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError(f'{text} must be at least 1')
-    return value
+def _whole_seconds(text):
+    """Argparse type: a whole number of seconds, at least 1."""
+    value = _positive_float(text)
+    if value < 1 or value != int(value):
+        raise argparse.ArgumentTypeError(f'{text} must be a whole number of seconds, at least 1')
+    return int(value)
 
 
 def _positive_float(text):
@@ -83,6 +84,12 @@ def load_env(level):
     """Environment that makes the gateway accept the level's SSE streams."""
     streams = load_gen._LEVELS.get(level, (0, 0, 0))[2]
     return {'BENCH_SSE_CLIENTS': str(streams)} if streams else {}
+
+
+def _lane_dir(args, lane):
+    """Return the lane's folder name; ``out_tag`` lets one run hold several runs of a lane."""
+    tag = getattr(args, 'out_tag', None)
+    return f'{lane}_{tag}' if tag else lane
 
 
 def _run_dir(root, lane):
@@ -265,13 +272,15 @@ def _footprint_substrate(args):
         getattr(args, 'plugin', None), getattr(args, 'plugin_param', None),
         getattr(args, 'gateway_param', None), getattr(args, 'extra_cmd', None))
     env = dict(os.environ, **size_env(resolve_size(args)), **extra)
+    if getattr(args, 'rosbag', False):
+        env['BENCH_ROSBAG'] = '1'
     return SYN_COMPOSE, 'bench', 'gateway_node', '/api/v1', env, DEFAULT_REFRESH_MS
 
 
 def cmd_footprint(args, root=None):
     check_host_load(strict=getattr(args, 'strict', False))
     load_level = getattr(args, 'load', 'off')
-    out = _run_dir(_resolve_root(args, root), 'footprint')
+    out = _run_dir(_resolve_root(args, root), _lane_dir(args, 'footprint'))
     args.size = resolve_size(args)
     file, service, proc, api_base, env, refresh_ms = _footprint_substrate(args)
     env.update(load_env(load_level))
@@ -350,6 +359,8 @@ def _syn_cell(entities, args, out, tag, refresh_ms=DEFAULT_REFRESH_MS):
                BENCH_TOPICS_PER_NODE=str(args.topics_per_node),
                BENCH_MSG_TYPES=str(args.msg_types),
                BENCH_GATEWAY_PARAMS_JSON=json.dumps({'refresh_interval_ms': refresh_ms}))
+    if getattr(args, 'rosbag', False):
+        env['BENCH_ROSBAG'] = '1'
     cell = runner.run_cell(SYN_COMPOSE, f'bench_syn_{tag}', 'bench', 'gateway_node',
                            '/api/v1', GATEWAY_PORT, env, args.duration, args.interval,
                            str(out / f'{tag}.csv'))
@@ -359,7 +370,7 @@ def _syn_cell(entities, args, out, tag, refresh_ms=DEFAULT_REFRESH_MS):
 
 def cmd_scaling(args, root=None):
     check_host_load(strict=getattr(args, 'strict', False))
-    out = _run_dir(_resolve_root(args, root), 'scaling')
+    out = _run_dir(_resolve_root(args, root), _lane_dir(args, 'scaling'))
     counts = [int(x) for x in args.entities.split(',')]
     refreshes = [int(x) for x in args.refresh_ms.split(',')]
     cells, status = [], 'ok'
@@ -699,7 +710,7 @@ def cmd_load(args, root=None):
     """
     check_host_load(strict=getattr(args, 'strict', False))
     out = _run_dir(_resolve_root(args, root), 'load')
-    levels = ['off', 'light', 'heavy']
+    levels = ['off', *load_gen._LEVELS]
     cells, status = [], 'ok'
     first_meta = {}
 
@@ -1115,85 +1126,39 @@ def cmd_jitter(args, root=None):
     print(f'jitter: {status} -> {out}')
 
 
-def cmd_churn(args, root=None):
-    """Leak-under-graph-churn gate (no heaptrack, self-contained PASS/FAIL).
-
-    Runs the synthetic gateway twice: against a STATIC graph (control) and against
-    a CHURNING graph (bounded node count, topology recycled). Compares the
-    steady-window USS slope. A gateway that frees what it rebuilds keeps the churn
-    slope at the static level; a churn slope well above static means memory grows
-    per graph change. Exits 1 when a churn-driven leak is detected, so the fix can
-    be validated with one command (slope must fall to the static level).
-    """
-    check_host_load(strict=getattr(args, 'strict', False))
-    out = _run_dir(_resolve_root(args, root), 'churn')
-    base_env = dict(os.environ, **size_env(resolve_size(args, 50)))
-
-    def cell(label, project, churn_env):
-        try:
-            c = runner.run_cell(
-                SYN_COMPOSE, project, 'bench', 'gateway_node', '/api/v1', GATEWAY_PORT,
-                dict(base_env, **churn_env), args.duration, args.interval,
-                str(out / f'{label}.csv'))
-        except Exception as exc:  # noqa: BLE001 - the lane reports a failed cell
-            (out / f'{label}.error').write_text(str(exc))
-            c = {'status': 'failed'}
-        c['label'] = label
-        return c
-
-    static = cell('static', 'bench_churn_static', {'BENCH_CHURN_SEC': '0'})
-    churn = cell('churn', 'bench_churn_on', {'BENCH_CHURN_SEC': str(args.churn_sec),
-                                             'BENCH_CHURN_COUNT': str(args.churn_count)})
-    summary = report.churn_summary(static, churn)
-    meta = _write_metadata(out, args, churn.get('_meta', {}), refresh_ms='n/a')
-    (out / 'summary.json').write_text(json.dumps(summary, indent=2, default=str))
-    if summary['status'] != 'ok':
-        print(f"churn: partial :: {summary['reason']} -> {out}")
-        raise SystemExit(2)
-    (out / 'report.md').write_text(
-        report.render_churn_markdown(static, churn, summary['verdict'], meta=meta))
-    is_leak = summary['leak']
-    print(f"churn: {'LEAK' if is_leak else 'PASS'} :: {summary['verdict']} -> {out}")
-    if is_leak:
-        raise SystemExit(1)
-
-
 def cmd_quick(args):
-    """Short run of the lanes that answer the user's questions, and one report.md.
+    """Short run of the lanes that fill the quick report's tables, and one report.md.
 
-    The report lists the memory and CPU of the gateway and the fault manager, the
-    scheduling delay next to Medkit, the HTTP clients served, the cost of a fault
-    burst with recordings and whether memory grows. It exits 1 when a question
-    could not be answered.
+    The report has tables of memory and CPU over the robot size (with and without MCAP
+    recording), of latency over the request load, of fault bursts, and the scheduling delay
+    next to Medkit. It exits 1 when a table could not be filled.
     """
     check_host_load(strict=getattr(args, 'strict', False))
     shared = _resolve_root(args, None) or RESULTS / time.strftime('%Y%m%d-%H%M%S')
     shared.mkdir(parents=True, exist_ok=True)
-    size = resolve_size(args)
-    base = {'strict': getattr(args, 'strict', False), 'run_dir': None, 'preset': None, **size}
-    lanes = (('footprint', cmd_footprint, {'load': 'off'}), ('load', cmd_load, {}),
-             ('fault', cmd_fault, {}), ('disk', cmd_disk, {}),
-             ('jitter', cmd_jitter, {'cpu': args.cpu}), ('churn', cmd_churn, {}))
-    for lane, fn, extra in lanes:
-        print(f'quick: {lane} ...', flush=True)
-        lane_args = argparse.Namespace(**base, **quick.QUICK_LANES[lane], **extra)
+    commands = {'footprint': cmd_footprint, 'scaling': cmd_scaling, 'load': cmd_load,
+                'fault': cmd_fault, 'disk': cmd_disk, 'jitter': cmd_jitter}
+    started = time.monotonic()
+    for run in quick.quick_runs():
+        folder = _lane_dir(argparse.Namespace(out_tag=run.get('tag')), run['lane'])
+        print(f'quick: {folder} ...', flush=True)
+        lane_args = argparse.Namespace(strict=getattr(args, 'strict', False), run_dir=None,
+                                       preset=None, cpu=args.cpu, **run['args'])
         try:
-            fn(lane_args, root=shared)
+            commands[run['lane']](lane_args, root=shared)
         except SystemExit as exc:
-            # The churn lane exits 1 for a leak it has reported; any other exit is a failure.
-            if not (lane == 'churn' and exc.code == 1):
-                (shared / lane).mkdir(exist_ok=True)
-                (shared / lane / 'quick.error').write_text(f'exit {exc.code}')
-        except Exception as exc:  # noqa: BLE001 - the report names the lane that failed
-            (shared / lane).mkdir(exist_ok=True)
-            (shared / lane / 'quick.error').write_text(str(exc))
+            (shared / folder).mkdir(exist_ok=True)
+            (shared / folder / 'quick.error').write_text(f'exit {exc.code}')
+        except Exception as exc:  # noqa: BLE001 - the report names the run that failed
+            (shared / folder).mkdir(exist_ok=True)
+            (shared / folder / 'quick.error').write_text(str(exc))
     commit = os.environ.get('BENCH_TREE_COMMIT', 'unknown')
-    text, missing = quick.build_report(shared, size, commit)
+    text, missing = quick.build_report(shared, commit, time.monotonic() - started)
     (shared / 'report.md').write_text(text)
     print(text)
     print(f"quick: report -> {shared / 'report.md'}")
     if missing:
-        raise SystemExit(f'quick: {missing} question(s) not answered')
+        raise SystemExit(f'quick: {missing} table(s) not filled')
 
 
 def cmd_all(args, root=None):
@@ -1473,7 +1438,7 @@ def main():
 
     fp = sub.add_parser('footprint')
     common(fp)
-    fp.add_argument('--load', choices=['off', 'light', 'heavy'], default='off',
+    fp.add_argument('--load', choices=['off', *load_gen._LEVELS], default='off',
                     help='Run an in-container HTTP load generator during the sample window.')
     size_options(fp)
     fp.add_argument('--plugin', action='append', metavar='NAME=PATH',
@@ -1490,6 +1455,8 @@ def main():
     fp.add_argument('--expect-entity', dest='expect_entity', action='append', metavar='ID',
                     help='Entity the gateway must list after the window (repeatable); '
                          'missing ones mark the run partial.')
+    fp.add_argument('--rosbag', action='store_true',
+                    help='Turn MCAP recording on in the fault manager (standing cost).')
     fp.set_defaults(func=cmd_footprint)
 
     sc = sub.add_parser('scaling')
@@ -1500,6 +1467,8 @@ def main():
                     help='Comma-separated gateway refresh_interval_ms values to fit.')
     sc.add_argument('--topics-per-node', dest='topics_per_node', type=int, default=2)
     sc.add_argument('--msg-types', dest='msg_types', type=int, default=3)
+    sc.add_argument('--rosbag', action='store_true',
+                    help='Turn MCAP recording on in the fault manager (standing cost).')
     sc.set_defaults(func=cmd_scaling)
 
     sw = sub.add_parser('sweep')
@@ -1560,30 +1529,18 @@ def main():
     jt = sub.add_parser(
         'jitter',
         help='cyclictest latency alone and next to a loaded Medkit; flags a non-RT kernel.')
-    jt.add_argument('--duration', type=_positive_float, default=120,
+    jt.add_argument('--duration', type=_whole_seconds, default=120,
                     help='Seconds per cyclictest run.')
     jt.add_argument('--repeats', type=int, default=3, help='Runs per scenario.')
     jt.add_argument('--cpu', type=int, default=2, help='CPU the measurement thread is pinned to.')
     jt.add_argument('--burst', type=int, default=4, help='Faults per injected burst.')
     jt.set_defaults(func=cmd_jitter)
 
-    ch = sub.add_parser(
-        'churn',
-        help='Leak-under-graph-churn gate: static vs churning graph USS slope; '
-             'exit 1 if memory grows under churn.')
-    common(ch)
-    size_options(ch)
-    ch.add_argument('--churn-sec', dest='churn_sec', type=_positive_float, default=2.0,
-                    help='Recycle the churn pool every N seconds.')
-    ch.add_argument('--churn-count', dest='churn_count', type=_at_least_one, default=10,
-                    help='Nodes recycled per churn cycle.')
-    ch.set_defaults(func=cmd_churn, duration=600, interval=10)
-
     qk = sub.add_parser(
         'quick',
-        help='Short run of the lanes that answer: memory and CPU, scheduling delay, HTTP '
-             'clients, fault burst cost, memory growth; writes one report.md.')
-    size_options(qk)
+        help='Short run that fills tables of memory and CPU over the robot size (with and '
+             'without MCAP recording), request load, fault bursts and the scheduling delay; '
+             'writes one report.md.')
     qk.add_argument('--cpu', type=int, default=2,
                     help='CPU the scheduling-delay measurement thread is pinned to.')
     qk.set_defaults(func=cmd_quick)

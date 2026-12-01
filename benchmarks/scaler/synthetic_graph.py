@@ -11,26 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host the synthetic graph: rclpy nodes, generic pubs by type-string.
-
-Two modes:
-- static (default): spawn N nodes once and publish on a timer.
-- churn (BENCH_CHURN_SEC > 0): additionally recycle a bounded pool of nodes
-  (destroy K + create K fresh ones every BENCH_CHURN_SEC), so the ROS graph
-  topology continuously changes while the total node count stays constant. This
-  isolates the gateway's handling of graph CHANGES (discovery add/remove +
-  re-serialization) - a sustained gateway USS rise under churn, with a flat USS
-  under the static graph, points at per-graph-change accumulation in the gateway
-  itself rather than at any single workload.
-"""
+"""Host the synthetic graph: rclpy nodes, generic pubs by type-string."""
 from __future__ import annotations
 
 import importlib
-import itertools
 import os
-import time
 
-from benchmarks.scaler.spawn_nodes import node_spec, plan_graph
+from benchmarks.scaler.spawn_nodes import plan_graph
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -75,70 +62,19 @@ def main():
     mtc = int(os.environ.get('BENCH_MSG_TYPES', '3'))
     ppn = int(os.environ.get('BENCH_PARAMS_PER_NODE', '3'))
     rate_hz = float(os.environ.get('BENCH_MSG_RATE_HZ', '2.0'))
-    churn_sec = float(os.environ.get('BENCH_CHURN_SEC', '0'))
-    churn_count = int(os.environ.get('BENCH_CHURN_COUNT', '5'))
 
     specs = plan_graph(int(os.environ.get('BENCH_ENTITIES', '10')),
                        tpn, spn, mtc, ppn)
-    # In churn mode the recycled pool is part of the requested node count, so the
-    # graph has the same size as the static one.
-    pool_size = min(churn_count, len(specs)) if churn_sec > 0 else 0
-    specs = specs[:len(specs) - pool_size]
     ex = MultiThreadedExecutor()
     nodes = [SyntheticNode(s, rate_hz) for s in specs]
     for n in nodes:
         ex.add_node(n)
 
-    if churn_sec <= 0:
-        try:
-            ex.spin()
-        finally:
-            for n in nodes:
-                n.destroy_node()
-            rclpy.shutdown()
-        return
-
-    # Churn mode: SINGLE-THREADED. Alternate spin_once with recycling a bounded
-    # pool (remove K + add K fresh, brand-new names each cycle) in the SAME
-    # thread, so a node is never destroyed while the executor concurrently builds
-    # its wait set (that race raises rclpy InvalidHandle). The graph keeps
-    # changing but its size stays constant.
-    gen = itertools.count(1_000_000)
-    pool = []
-
-    def add_churn_node():
-        i = next(gen)
-        node = SyntheticNode(node_spec(
-            f'churn_node_{i}', tpn, spn, mtc, ppn,
-            topic_prefix=f'/bench/churn{i}'), rate_hz)
-        ex.add_node(node)
-        pool.append(node)
-
-    for _ in range(pool_size):
-        add_churn_node()
-    next_churn = time.monotonic() + churn_sec
     try:
-        while True:
-            ex.spin_once(timeout_sec=0.2)
-            if time.monotonic() < next_churn:
-                continue
-            # Add the new nodes first, so the graph never drops below the requested size.
-            old_nodes = pool[:pool_size]
-            del pool[:pool_size]
-            for _ in range(pool_size):
-                add_churn_node()
-            for old in old_nodes:
-                ex.remove_node(old)
-                old.destroy_node()
-            next_churn = time.monotonic() + churn_sec
-    except KeyboardInterrupt:
-        pass
+        ex.spin()
     finally:
-        for n in nodes + pool:
-            try:
-                n.destroy_node()
-            except Exception:
-                pass
+        for n in nodes:
+            n.destroy_node()
         rclpy.shutdown()
 
 

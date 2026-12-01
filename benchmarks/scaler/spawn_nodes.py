@@ -22,8 +22,7 @@ def node_spec(name, topics_per_node, services_per_node,
               msg_type_cardinality, params_per_node, topic_prefix):
     """Build one node spec.
 
-    ``topic_prefix`` namespaces its topics/services so distinct nodes (incl.
-    churn-recycled ones) never collide.
+    ``topic_prefix`` namespaces its topics/services so distinct nodes never collide.
     """
     types = _MSG_TYPES[:max(1, min(msg_type_cardinality, len(_MSG_TYPES)))]
     return {

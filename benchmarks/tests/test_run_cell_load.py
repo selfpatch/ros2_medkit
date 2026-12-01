@@ -230,5 +230,4 @@ def test_run_cell_load_generator_called_before_compose_down():
 
 def test_expected_nodes_counts_the_whole_graph():
     from benchmarks.lib.runner import _expected_nodes
-    env = {'BENCH_ENTITIES': '10', 'BENCH_CHURN_SEC': '2', 'BENCH_CHURN_COUNT': '10'}
-    assert _expected_nodes(env) == 10
+    assert _expected_nodes({'BENCH_ENTITIES': '10'}) == 10

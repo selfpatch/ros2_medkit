@@ -28,5 +28,5 @@ def test_help_lists_subcommands():
         cwd=str(_REPO_ROOT),
     )
     for c in ('footprint', 'scaling', 'sweep', 'heap', 'memcheck', 'attribute',
-              'load', 'fault', 'churn', 'all', 'report', 'compare', 'update-baseline'):
+              'load', 'fault', 'all', 'report', 'compare', 'update-baseline'):
         assert c in out.stdout, out.stdout

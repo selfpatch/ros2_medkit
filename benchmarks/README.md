@@ -21,26 +21,29 @@ You need Docker with Compose v2 and Python 3.10 or newer. From the repository ro
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r benchmarks/requirements.txt
-python -m benchmarks.benchmark quick --preset nodes50
+python -m benchmarks.benchmark quick
 ```
 
 The first run builds the benchmark image from this tree (a full build of every package, so
 allow some time); later runs reuse it until `src/` changes. `quick` then runs a short set of
-lanes and writes `benchmarks/results/<timestamp>/report.md`. The report has one section per
-question, each with a plain sentence, the number, the method and the host it ran on. Every
-lane also writes its own report, chart and `summary.json` in a folder next to it.
+lanes and writes `benchmarks/results/<timestamp>/report.md`: four tables, each with its method
+line and the host it ran on. Every lane also writes its own report, chart and `summary.json`
+in a folder next to it.
 
-| Question | Lane that answers it | `quick` run |
+| Table | Lane runs behind it | Cell |
 |---|---|---|
-| Memory and CPU of the gateway and the fault manager | `footprint` | 2 repeats of 30 s |
+| Gateway and fault manager memory and CPU at 10, 50, 100 and 200 nodes (2 topics each) and at 10 and 20 topics per node (50 nodes), with the fitted growth over the node count; a second column with MCAP recording on | `scaling`, `footprint` | 10 s window after warm-up, 1 repeat |
+| Request load: p50, p95, failed requests, gateway CPU and memory for no load, 8, 32 and 64 clients | `load` | 20 s per level |
+| Fault bursts of 1, 4 and 16 faults, snapshots only and with MCAP recording: peaks of gateway and fault manager, capture time, recordings, disk per recording | `fault`, `disk` | 20 s window |
 | Delay of time-critical nodes | `jitter` | 30 s per scenario |
-| HTTP clients and latency | `load` | 30 s per level (idle, 8 clients, 32 clients) |
-| Cost of a burst of faults with recordings | `fault`, `disk` | 4 faults with a rosbag, 30 s window |
-| Memory growth | `churn` | 90 s on a static and on a changing graph |
 
-`quick` exits 1 when a question could not be answered, and says which. A 90 s window only
-screens for growth: run `heap` for 30 minutes or more for a leak verdict. Run it on an idle
-machine. The harness warns when the host load exceeds the core count, and `--strict` aborts.
+The recording column is the standing cost of MCAP recording: with
+`snapshots.rosbag.enabled` the fault manager subscribes to every topic of the graph and buffers
+the last 5 s (`duration_sec`, at most 256 MB) all the time. The method line of the report says what
+the synthetic graph publishes. `quick` takes about 30 minutes on an idle machine, exits 1 when a
+table could not be filled, and says which. For a long-run memory check use the `heap` lane on a
+steady graph for 30 minutes or more. Run it on an idle machine. The harness warns when the host
+load exceeds the core count, and `--strict` aborts.
 
 ## Describe your robot
 
@@ -57,7 +60,7 @@ size with options, or take a preset named by its node count:
 | `--msg-types` | Distinct message types across the topics | 3 |
 | `--msg-rate-hz` | Publish rate of every topic | 2.0 |
 
-An explicit option overrides the preset. `quick`, `footprint`, `load` and `churn` take them:
+An explicit option overrides the preset. `footprint` and `load` take them (`quick` sets its own sizes):
 
 ```bash
 python -m benchmarks.benchmark footprint --preset nodes100 --msg-rate-hz 10 --topics-per-node 8
@@ -72,7 +75,7 @@ result as an estimate.
 
 | Command | What it does |
 |---|---|
-| `quick` | A short run of `footprint`, `load`, `fault`, `disk`, `jitter` and `churn`, and one `report.md` that answers the questions above. |
+| `quick` | A short set of `scaling`, `footprint`, `load`, `fault`, `disk` and `jitter` runs, and one `report.md` of tables. |
 | `footprint` | Steady-state memory and CPU on the synthetic graph, repeated. |
 | `scaling` | Footprint vs graph size; fits the growth curve. |
 | `sweep` | Footprint and CPU for each gateway config variant (one setting changed off the default). |
@@ -82,7 +85,6 @@ result as an estimate.
 | `fault` | Snapshot-capture impact as a burst (peak memory/CPU, capture duration, recovery; for the fault manager the settle time and whether it retains the memory) vs fault count N, with and without rosbag. |
 | `disk` | Installed size of the Medkit packages, fault store growth, bytes per captured fault, ROS log growth. |
 | `jitter` | `cyclictest` scheduling latency alone and next to a loaded Medkit. |
-| `churn` | Leak-under-graph-churn gate: gateway USS slope on a static graph vs a churning graph (nodes recycled, bounded count). PASS/FAIL, exits 1 if memory grows under churn. |
 | `all` | `footprint`, `scaling`, `sweep`, `heap` and `fault`, and one combined report. |
 | `compare`, `update-baseline` | Compare a run with a baseline of your own, or write one (see [Baselines](#baselines-and-compare)). |
 
@@ -102,7 +104,6 @@ python -m benchmarks.benchmark fault --faults 1,2,4,8,16
 python -m benchmarks.benchmark footprint --load heavy                # footprint under HTTP load
 python -m benchmarks.benchmark disk
 python -m benchmarks.benchmark jitter
-python -m benchmarks.benchmark churn --entities 50 --duration 600
 ```
 
 The heap and memcheck lanes use the same image: it is built with debug symbols.
@@ -121,7 +122,7 @@ The heap and memcheck lanes use the same image: it is built with debug symbols.
 USS, PSS and RSS are read from `/proc/<pid>/smaps_rollup`; CPU is computed from the
 `utime`+`stime` counters in `/proc/<pid>/stat`.
 
-The `footprint`, `scaling`, `sweep`, `load`, `churn` and `fault` lanes also sample
+The `footprint`, `scaling`, `sweep`, `load` and `fault` lanes also sample
 `fault_manager_node` with the same metrics over the same window. `jitter` and `disk` run the
 fault manager but report no `fm_*` numbers, and `attribute`, `heap` and `memcheck` profile
 the gateway alone and do not start it. Reports show the gateway, the fault manager and their
@@ -219,7 +220,7 @@ are not committed: the folder is gitignored.
   single setting costs the most.
 - **heap** / **memcheck** - the authoritative leak verdict. `heap` gives the USS series over
   the window, and heaptrack's peak heap, leaked-at-exit total and top call-sites (heaptrack's
-  own memory is why the USS series is read without it in `churn`). `memcheck` gives a hard
+  own memory inflates the USS it reads). `memcheck` gives a hard
   "definitely lost" count. Both run the gateway alone. A failed `heap` run exits 1.
 - **load** - footprint, CPU, threads and p50/p95 request latency under M concurrent HTTP
   clients (light: 8 clients, 5 requests/s each; heavy: 32 clients, 10 requests/s each and 4
@@ -229,7 +230,7 @@ are not committed: the folder is gitignored.
   streams; a level that held fewer open is `partial`.
 - **fault** - peak memory/CPU and recovery of snapshot capture across a burst of N faults,
   with and without rosbag.
-- **churn** - PASS/FAIL leak gate: USS slope on a static graph vs a churning one.
+
 
 ### disk
 
@@ -273,7 +274,10 @@ fault manager) under the same load. The load is repeated bursts of `--burst` fau
 whole run. In the second row a stand-in (`scaler/standin.py`) answers the HTTP requests and
 accepts the fault reports at once, so both rows issue the same requests. The lane is `partial`
 when the two rows' HTTP request rate or number of fault bursts differ by more than 25% (bursts:
-or one burst), a fault is rejected, or more than 5% of the HTTP requests fail. The load counts
+or one burst), a fault is rejected, more than 5% of the HTTP requests fail, no HTTP request
+completed in a loaded window, fewer event streams are open than the load asks for (4), or the
+two loaded rows have a different number of streams open. `--duration` is a whole number of
+seconds, at least 1. The load counts
 only work inside the cyclictest window: a burst counts when it starts and ends inside it, and
 HTTP requests are the difference of two progress reads at the window's edges (the window may
 include up to 1.5 s of polling lag at its end). An invalid cyclictest CPU, or a container
@@ -394,24 +398,6 @@ verdict is baseline-relative: a REGRESSION fires when the new run's exponent 95%
 baseline's CI upper bound (statistically worse than baseline), not on an absolute `ci_lo > 1.0`
 threshold. With no baseline scaling entry it falls back to flagging an absolute super-linear
 run (`ci_lo > 1.0`) so a real regression is never dropped to N/A.
-
-### Churn leak gate
-
-Checks whether the gateway accumulates memory when the ROS graph keeps changing
-(nodes/topics added and removed). It runs the synthetic gateway twice - against a
-static graph (control) and a churning graph with a bounded node count - and
-compares the steady-window USS slope. Self-contained PASS/FAIL, no baseline file:
-
-```bash
-python -m benchmarks.benchmark churn --entities 50 --duration 600
-# PASS: churn USS slope stays at the static (flat) level
-# LEAK: churn USS slope is well above static (exit code 1)
-```
-
-Use it to validate a fix: a gateway that frees what it rebuilds on each graph
-change keeps the churn slope at the static level, so the lane flips from LEAK to
-PASS. It measures USS without heaptrack (heaptrack's own memory would inflate the
-reading). Tune the churn rate with `--churn-sec` and `--churn-count`.
 
 ## Troubleshooting
 
