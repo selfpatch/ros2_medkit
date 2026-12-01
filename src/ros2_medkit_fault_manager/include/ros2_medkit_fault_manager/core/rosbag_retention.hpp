@@ -122,6 +122,11 @@ class RosbagRetention {
   /// @throws a storage failure
   int64_t recording_priority(const std::string & recording_id);
 
+  /// recording_priority() of each of @p recording_ids, keyed by id. One read of the rosbag rows and
+  /// one read per distinct fault code, however many recordings.
+  /// @throws a storage failure
+  std::unordered_map<std::string, int64_t> recording_priorities(const std::vector<std::string> & recording_ids);
+
   /// Whether a new recording for @p fault_code may start. Checked only in kDegraded and for a
   /// fault whose rule says over_quota: drop. Refused when the storage, less what the cap and the
   /// eviction would free, plus @p reserve_bytes is over the quota. A failed read admits it.

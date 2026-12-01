@@ -58,6 +58,11 @@ std::vector<std::string> hosted_entities_of(const ThreadSafeEntityCache & cache,
 /// An empty scope set or an empty/absent source list returns false.
 bool fault_in_source_scope(const nlohmann::json & fault, const std::set<std::string> & source_fqns);
 
+/// True when at least one reporting source of `fault` equals one of `source_fqns`
+/// exactly: the rule by which the rosbag list matches a fault to an entity.
+/// An empty scope set or an empty/absent source list returns false.
+bool fault_reported_by_any(const nlohmann::json & fault, const std::set<std::string> & source_fqns);
+
 /// Subset of `faults_array` whose faults satisfy `fault_in_source_scope`.
 nlohmann::json filter_faults_by_sources(const nlohmann::json & faults_array, const std::set<std::string> & source_fqns);
 

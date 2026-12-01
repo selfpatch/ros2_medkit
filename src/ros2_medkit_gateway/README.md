@@ -1223,6 +1223,16 @@ download serves one storage file, verbatim, named `<recording_id>.<format>`
 (`.mcap` or `.sqlite3`). It is not an archive and it does not include the bag's
 `metadata.yaml`.
 
+Each descriptor carries `x-medkit.priority`, the recording's retention priority:
+the highest priority of every fault attached to it, from each fault's current
+severity, and `0` without a valid retention configuration. A client sorts by
+`priority`, then by `creation_date`. The fault manager's own App, and an entity
+that hosts it, lists every recording. A recording downloads under an entity whose
+sources include the fault manager's node, or when one of its faults has a
+reporting source equal to one of the entity's sources (the list's rule) or has
+every reporting source at or below the entity's sources at a `/` boundary (the
+rule of the entity's fault route, which advertises the URL).
+
 For a recording held in a single storage file, which is the normal case, the
 descriptor `size` is that file's length and therefore the length of the
 download. A recording that grew past `snapshots.rosbag.max_bag_size_mb` is split

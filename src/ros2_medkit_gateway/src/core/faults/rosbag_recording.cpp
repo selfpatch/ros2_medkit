@@ -54,6 +54,53 @@ bool is_plain_file(const std::filesystem::path & path) {
 
 }  // namespace
 
+bool scope_holds_fault_manager(const FaultManager & fault_manager, const std::set<std::string> & scope) {
+  const std::string fqn = fault_manager.fault_manager_fqn();
+  return !fqn.empty() && scope.count(fqn) != 0;
+}
+
+RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
+                               const std::set<std::string> & scope) {
+  if (scope_holds_fault_manager(fault_manager, scope)) {
+    return RecordingScope::kInScope;
+  }
+  bool unanswered = false;
+  for (const auto & code : fault_codes) {
+    const auto fault = fault_manager.get_fault(code, "");
+    // The list's rule, or the rule by which GET {entity}/faults/{code} advertises the download.
+    if (fault.success && (fault_reported_by_any(fault.data, scope) || fault_in_source_scope(fault.data, scope))) {
+      return RecordingScope::kInScope;
+    }
+    if (!fault.success && fault.failure == FaultFailure::Unavailable) {
+      unanswered = true;  // a later fault can still put the recording in scope
+    }
+  }
+  return unanswered ? RecordingScope::kUnavailable : RecordingScope::kNotInScope;
+}
+
+FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<std::string> & source_filters) {
+  const std::set<std::string> scope(source_filters.begin(), source_filters.end());
+  if (scope_holds_fault_manager(fault_manager, scope)) {
+    return fault_manager.list_rosbags("", true);
+  }
+  nlohmann::json rows = nlohmann::json::array();
+  for (const auto & source_filter : source_filters) {
+    auto listed = fault_manager.list_rosbags(source_filter, false);
+    if (!listed.success) {
+      return listed;
+    }
+    if (listed.data.contains("rosbags") && listed.data["rosbags"].is_array()) {
+      for (auto & row : listed.data["rosbags"]) {
+        rows.push_back(std::move(row));
+      }
+    }
+  }
+  FaultResult merged;
+  merged.success = true;
+  merged.data = {{"rosbags", std::move(rows)}};
+  return merged;
+}
+
 bool recording_has_manifest(const std::string & recording_path) {
   return is_plain_file(std::filesystem::path(recording_path) / kRecordingManifestFile);
 }
@@ -141,25 +188,23 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
     }
 
     const std::set<std::string> scope(source_filters.begin(), source_filters.end());
-    bool in_scope = false;
+    std::vector<std::string> codes;
     if (rosbag.data.contains("fault_codes") && rosbag.data["fault_codes"].is_array()) {
       for (const auto & code : rosbag.data["fault_codes"]) {
-        if (!code.is_string()) {
-          continue;
-        }
-        const auto fault = fault_manager.get_fault(code.get<std::string>(), "");
-        if (!fault.success && fault.failure == FaultFailure::Unavailable) {
-          return lookup;
-        }
-        if (fault.success && fault_in_source_scope(fault.data, scope)) {
-          in_scope = true;
-          break;
+        if (code.is_string()) {
+          codes.push_back(code.get<std::string>());
         }
       }
     }
-    if (!in_scope) {
-      lookup.status = RecordingLookupStatus::kNotInEntity;
-      return lookup;
+    switch (recording_scope(fault_manager, codes, scope)) {
+      case RecordingScope::kInScope:
+        break;
+      case RecordingScope::kNotInScope:
+        lookup.status = RecordingLookupStatus::kNotInEntity;
+        return lookup;
+      case RecordingScope::kUnavailable:
+      default:
+        return lookup;
     }
     lookup.status = RecordingLookupStatus::kFound;
     lookup.path = rosbag.data["file_path"].get<std::string>();
@@ -174,14 +219,11 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
     lookup.status = RecordingLookupStatus::kNotInEntity;
     return lookup;
   }
-  for (const auto & source_filter : source_filters) {
-    const auto listed = fault_manager.list_rosbags(source_filter);
-    if (!listed.success) {
-      return lookup;
-    }
-    if (!listed.data.contains("rosbags") || !listed.data["rosbags"].is_array()) {
-      continue;
-    }
+  const auto listed = list_entity_rosbags(fault_manager, source_filters);
+  if (!listed.success) {
+    return lookup;
+  }
+  if (listed.data.contains("rosbags") && listed.data["rosbags"].is_array()) {
     for (const auto & row : listed.data["rosbags"]) {
       if (row.is_object() && row.value("recording_id", std::string{}) == recording_id) {
         return lookup;
