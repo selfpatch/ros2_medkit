@@ -90,9 +90,10 @@ class RosbagCapture {
                 const SnapshotConfig & snapshot_config, StorageProbeFn storage_probe = {});
 
   /// Create rosbag capture on a retention and a worker the caller owns, as the fault manager
-  /// node does. The caller drains @p retention_worker after stop().
+  /// node does. The caller drains @p retention_worker after stop() and before it destroys this
+  /// capture: a floor pass posted to it runs on this capture. config.min_free_disk_mb sets the floor.
   /// @param retention Retention decisions over @p storage
-  /// @param retention_worker Removes the directories a clear frees
+  /// @param retention_worker Removes the directories a clear frees, runs the floor passes
   RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const RosbagConfig & config,
                 const SnapshotConfig & snapshot_config, std::shared_ptr<core::RosbagRetention> retention,
                 std::shared_ptr<RetentionWorker> retention_worker, StorageProbeFn storage_probe = {});
@@ -143,6 +144,16 @@ class RosbagCapture {
   /// core::RosbagRetention::on_fault_healed().
   /// @param fault_code The fault code that healed
   void on_fault_healed(const std::string & fault_code);
+
+  /// One pass of the free-space floor (min_free_disk_mb). Runs only on the retention worker thread,
+  /// so one pass runs at a time. While the measured free space is below the floor, it takes one
+  /// core::RosbagRetention::evict_one_for_space() step at @p priority_limit, removes the directory
+  /// and measures again. @p new_recording_id is the recording just stored, deleted only when nothing
+  /// else is left; its drop is logged with the drop line. Ends with one DEBUG line
+  /// `floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|false> source=<filesystem|test-capacity>`,
+  /// and with one WARN when it stops below the floor because nothing is left to delete. Does nothing
+  /// when the floor is off.
+  void run_floor_pass(int64_t priority_limit, const std::string & new_recording_id);
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -287,6 +298,19 @@ class RosbagCapture {
   /// The open-time quota check for a new recording of @p fault_code. Reads the buffer size
   /// under buffer_mutex_ and releases it before the retention is asked.
   bool quota_admits_recording(const std::string & fault_code);
+
+  /// The open-time floor check: false when the free space is already below the floor and no
+  /// recording at the priority of @p fault_code can be deleted. A failed read lets it start.
+  bool floor_admits_recording(const std::string & fault_code);
+
+  /// Free bytes on the filesystem of the storage path, measured on its nearest existing directory,
+  /// so a path not created yet is measured where it will be created. With a test capacity file:
+  /// the capacity it holds less the regular files under the storage path. A failed read: one WARN,
+  /// nothing.
+  std::optional<uint64_t> measure_free_bytes() const;
+
+  /// After a stored recording: post a floor pass at its priority to the retention worker.
+  void post_floor_pass(const std::string & recording_id);
 
   /// Open a fresh bag for @p fault_code: generate the path, create its parent
   /// directory and open active_writer_. Independent of the ring buffer, so a
@@ -443,6 +467,10 @@ class RosbagCapture {
   std::unique_ptr<ros2::RosLogSink> own_log_sink_;
   std::shared_ptr<core::RosbagRetention> retention_;
   std::shared_ptr<RetentionWorker> retention_worker_;
+  /// The free-space floor in bytes, 0 = off. Set only on a worker the caller owns.
+  uint64_t floor_bytes_{0};
+  /// ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE when this capture was built; empty = measure the filesystem.
+  std::string capacity_file_;
 
   /// Ring buffer for messages
   mutable std::mutex buffer_mutex_;
@@ -484,10 +512,13 @@ class RosbagCapture {
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> capture_topics_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> writer_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> node_ops_mutex_
-  ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota check)
+  ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota and
+  ///   floor checks)
   ///   core mutex -> retention mutex -> storage lock (the clear and heal hooks decide and remove)
   ///   core mutex -> post_fault_timer_mutex_ (then the hooks detach a code the retention deleted)
   ///   core mutex -> retention worker queue lock (the hooks post the removals)
+  ///   node rosbag mutex -> retention worker queue lock (a store on the capture pool posts its floor pass)
+  ///   retention mutex -> storage lock, with no lock of this class held (a floor pass on the retention worker)
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
   /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
   /// other, and no path takes the core mutex or a lock of this class under the retention mutex.

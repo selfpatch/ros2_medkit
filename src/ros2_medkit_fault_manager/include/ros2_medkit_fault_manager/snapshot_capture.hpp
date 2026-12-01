@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,10 @@ struct RosbagConfig {
 
   /// If true, delete bag file when fault is cleared
   bool auto_cleanup{true};
+
+  /// Free space in MiB kept on the filesystem of storage_path (retention.min_free_disk_mb), 0 = off.
+  /// Only a capture on a retention worker the caller owns enforces it.
+  uint64_t min_free_disk_mb{0};
 };
 
 /// Configuration for snapshot capture
