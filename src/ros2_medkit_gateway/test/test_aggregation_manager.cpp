@@ -249,10 +249,17 @@ TEST(AggregationManager, remove_discovered_peer_does_not_remove_static_peers) {
 
 namespace {
 
-// Heap in use, summed over every malloc arena.
+// Heap in use, summed over every malloc arena. mallinfo2 needs glibc 2.33;
+// older glibc, as in the Pixi sysroot, has only mallinfo with int fields.
 size_t heap_in_use() {
+#if __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33)
   const struct mallinfo2 info = mallinfo2();
   return info.uordblks + info.hblkhd;
+#else
+  const struct mallinfo info = mallinfo();
+  return static_cast<size_t>(static_cast<unsigned int>(info.uordblks)) +
+         static_cast<size_t>(static_cast<unsigned int>(info.hblkhd));
+#endif
 }
 
 std::string peer_name_of_length(size_t length, size_t index) {
