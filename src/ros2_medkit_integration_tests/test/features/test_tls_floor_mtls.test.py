@@ -45,6 +45,7 @@ import pytest
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import ros2_param
 
 READY_LINE = 'Medkit Gateway ready on'
 HEALTH = f'{API_BASE_PATH}/health'
@@ -381,16 +382,9 @@ class TestMutualTls(_Base):
             self.assert_started(gw)
 
 
-def _param(gw, verb, name, *value, timeout=30):
-    """Run `ros2 param <verb>` without the daemon; retry while discovery has not found the node."""
-    deadline = time.monotonic() + timeout
-    while True:
-        proc = subprocess.run(['ros2', 'param', verb, '--no-daemon', f'/{gw.node}', name, *value],
-                              capture_output=True, text=True, timeout=60)
-        out = proc.stdout + proc.stderr
-        if 'Node not found' not in out or time.monotonic() >= deadline:
-            return out
-        time.sleep(1)
+def _param(gw, verb, name, *value):
+    """Run `ros2 param <verb>` on the gateway and return its output."""
+    return ros2_param(verb, f'/{gw.node}', name, *value)[1]
 
 
 class TestRuntimeSet(_Base):

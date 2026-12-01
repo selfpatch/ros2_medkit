@@ -114,3 +114,43 @@ def ros2_param_list(fqn, *, timeout=60.0):
         if line.strip() and not line.rstrip().endswith(':')
     ]
     return names, result.stdout + result.stderr
+
+
+# How long `ros2 param` may spend discovering a node.
+PARAM_DISCOVERY_TIMEOUT_SEC = 30
+# Discovery time a `ros2 param` call without `--timeout` spins before it looks for the node.
+PARAM_SPIN_TIME_SEC = 10
+_CLI_WAITS = {}
+
+
+def _cli_waits_for_node(verb):
+    """Return True when `ros2 param <verb>` takes `--timeout` to wait for the node."""
+    if verb not in _CLI_WAITS:
+        usage = subprocess.run(['ros2', 'param', verb, '--help'], capture_output=True,
+                               text=True, timeout=30, check=False).stdout
+        _CLI_WAITS[verb] = '--timeout' in usage
+    return _CLI_WAITS[verb]
+
+
+def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+    """Run ``ros2 param <verb> --no-daemon <args>`` and return (returncode, output).
+
+    With discovery limited to localhost, a new CLI process can need several seconds to find
+    a node, longer than the CLI waits by default. A verb with ``--timeout`` waits for the
+    node in one discovery. A verb without it (``list``, and every verb on Humble) spins
+    ``--spin-time`` first, and the call repeats while the node is missing.
+    """
+    if _cli_waits_for_node(verb):
+        wait = ['--timeout', str(int(timeout))]
+    else:
+        wait = ['--spin-time', str(PARAM_SPIN_TIME_SEC)]
+    deadline = time.monotonic() + timeout
+    while True:
+        completed = subprocess.run(
+            ['ros2', 'param', verb, '--no-daemon', *wait, *args],
+            capture_output=True, text=True, timeout=timeout + 30, check=False,
+        )
+        output = completed.stdout + completed.stderr
+        if 'Node not found' not in output or time.monotonic() >= deadline:
+            return completed.returncode, output
+        time.sleep(1)
