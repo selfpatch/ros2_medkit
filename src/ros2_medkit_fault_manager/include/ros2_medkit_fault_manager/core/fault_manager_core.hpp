@@ -78,6 +78,16 @@ class CaptureHooks {
   virtual CaptureResult capture_now(const std::string & code) = 0;
   virtual void on_prefailed(const std::string & code) = 0;
   virtual void on_cleared(const std::string & code) = 0;
+  /// A fault that just moved to CONFIRMED, muted or not and inside the recapture cooldown or not. Not gated by
+  /// either.
+  virtual void on_confirmed(const std::string & code) {
+    (void)code;
+  }
+  /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The
+  /// receiver checks the status itself.
+  virtual void on_confirm_candidate(const std::string & code) {
+    (void)code;
+  }
 };
 
 /// Wall-clock source, nanoseconds since the Unix epoch.
@@ -109,6 +119,7 @@ struct ReportOutcome {
 
 struct ClearOutcome {
   bool success{false};
+  bool not_found{false};  ///< No such fault is stored.
   std::string message;
   std::vector<std::string> auto_cleared_codes;
 };
@@ -173,6 +184,7 @@ inline constexpr const char * kSnapshotRosbag = "rosbag";
 /// GetFault.srv response field for field.
 struct FaultDetail {
   bool success{false};
+  bool not_found{false};  ///< No such fault is stored; set only with success false.
   std::string error_message;
   fd::FaultRecord fault;
   int64_t first_occurrence_ns{0};
