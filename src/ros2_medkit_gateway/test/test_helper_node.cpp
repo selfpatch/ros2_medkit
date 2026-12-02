@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 #include <rcl_interfaces/msg/log.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rosgraph_msgs/msg/clock.hpp>
 #include <unistd.h>
 
 #include "ros2_medkit_gateway/ros2_common/helper_node.hpp"
@@ -115,6 +116,26 @@ TEST(HelperNode, InheritsUseSimTimeFromParametersKeyedToHost) {
   auto helper = make_helper_node(*host, "_clients");
 
   EXPECT_TRUE(helper->get_parameter("use_sim_time").as_bool());
+
+  // Destroying a use_sim_time node before its clock thread enters spin() can hang in join()
+  // (rclcpp cancel-before-spin race). A /clock tick seen by both nodes proves both threads spin.
+  // Global arguments off: the params file must not make this node a sim-time node too.
+  auto clock_node = std::make_shared<rclcpp::Node>("clock_publisher", process.options().use_global_arguments(false));
+  ASSERT_FALSE(clock_node->get_parameter("use_sim_time").as_bool());
+  auto clock_pub = clock_node->create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+  rosgraph_msgs::msg::Clock tick;
+  tick.clock = rclcpp::Time(100, 0, RCL_ROS_TIME);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool both_follow_clock = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    clock_pub->publish(tick);
+    both_follow_clock = host->now() == tick.clock && helper->now() == tick.clock;
+    if (both_follow_clock) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(both_follow_clock) << "host and helper did not follow /clock before the deadline";
   std::remove(path);
 }
 

@@ -453,6 +453,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rclcpp_action REQUIRED)
   find_package(example_interfaces REQUIRED)
+  find_package(rosgraph_msgs REQUIRED)
 
   medkit_add_gtest(test_gateway_node test/test_gateway_node.cpp)
   target_link_libraries(test_gateway_node gateway_ros2)
@@ -809,7 +810,7 @@ if(BUILD_TESTING)
   # Helper nodes keep their own name under a process-wide __node remap
   medkit_add_gtest(test_helper_node test/test_helper_node.cpp)
   target_link_libraries(test_helper_node gateway_ros2)
-  medkit_target_dependencies(test_helper_node rclcpp rcl_interfaces)
+  medkit_target_dependencies(test_helper_node rclcpp rcl_interfaces rosgraph_msgs)
 
   # A gateway on a private context, with the default context never initialised
   medkit_add_gtest(test_gateway_private_context test/test_gateway_private_context.cpp)
