@@ -461,6 +461,18 @@ class FreezeFrameCapturePersistenceTest : public ::testing::Test {
     return false;
   }
 
+  /// Polls until the store holds exactly @p codes. A frame is served from memory a moment before its row is written.
+  static bool wait_for_stored_codes(EntityFreezeFrameStore & store, const std::vector<std::string> & codes) {
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (stored_codes(store) == codes) {
+        return true;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    return false;
+  }
+
   FakeFaultEvents events_;
 };
 
@@ -480,6 +492,7 @@ TEST_F(FreezeFrameCapturePersistenceTest, CaptureWritesTheFrameThroughToTheStore
   ASSERT_TRUE(wait_for_frames(*capture, "PLC_PERSIST"));
   const auto served = capture->frames_for("PLC_PERSIST");
   ASSERT_EQ(served.size(), 1u);
+  ASSERT_TRUE(wait_for_stored_codes(*store, {"PLC_PERSIST"}));
 
   auto rows = store->load_all();
   ASSERT_TRUE(rows.has_value());
@@ -774,6 +787,7 @@ TEST_F(FreezeFrameCapturePersistenceTest, AnEvictedFaultLosesItsStoredRowToo) {
   ASSERT_TRUE(wait_for_frames(*capture, "PLC_EVICT_SECOND"));
 
   EXPECT_TRUE(capture->frames_for("PLC_EVICT_FIRST").empty());
+  EXPECT_TRUE(wait_for_stored_codes(*store, {"PLC_EVICT_SECOND"}));
   EXPECT_EQ(stored_codes(*store), (std::vector<std::string>{"PLC_EVICT_SECOND"}));
 }
 
@@ -802,6 +816,7 @@ TEST_F(FreezeFrameCapturePersistenceTest, ARecaptureRefreshesTheEvictionAge) {
 
     EXPECT_FALSE(capture->frames_for("PLC_FIRST").empty()) << "the fault just confirmed again was evicted";
     EXPECT_TRUE(capture->frames_for("PLC_SECOND").empty());
+    EXPECT_TRUE(wait_for_stored_codes(*store, {"PLC_FIRST", "PLC_FOURTH", "PLC_THIRD"}));
     EXPECT_EQ(stored_codes(*store), (std::vector<std::string>{"PLC_FIRST", "PLC_FOURTH", "PLC_THIRD"}));
   }
 
@@ -811,6 +826,7 @@ TEST_F(FreezeFrameCapturePersistenceTest, ARecaptureRefreshesTheEvictionAge) {
   ASSERT_TRUE(wait_for_frames(*reloaded, "PLC_FIFTH"));
   EXPECT_FALSE(reloaded->frames_for("PLC_FIRST").empty()) << "after a reload the recaptured fault was evicted";
   EXPECT_TRUE(reloaded->frames_for("PLC_THIRD").empty());
+  EXPECT_TRUE(wait_for_stored_codes(*store, {"PLC_FIFTH", "PLC_FIRST", "PLC_FOURTH"}));
   EXPECT_EQ(stored_codes(*store), (std::vector<std::string>{"PLC_FIFTH", "PLC_FIRST", "PLC_FOURTH"}));
 }
 
@@ -1092,10 +1108,7 @@ TEST_F(FreezeFrameCapturePersistenceTest, AFaultDetailReadDoesNotWaitForTheStore
   EXPECT_TRUE(answered) << "frames_for waited for the store write of a capture";
   EXPECT_EQ(read.get(), 0u);
   ASSERT_TRUE(wait_for_frames(*capture, "PLC_WRITTEN"));
-  const auto deadline = std::chrono::steady_clock::now() + 15s;
-  while (stored_codes(*store).empty() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(5ms);
-  }
+  EXPECT_TRUE(wait_for_stored_codes(*store, {"PLC_WRITTEN"}));
   EXPECT_EQ(stored_codes(*store), (std::vector<std::string>{"PLC_WRITTEN"}));
 }
 
