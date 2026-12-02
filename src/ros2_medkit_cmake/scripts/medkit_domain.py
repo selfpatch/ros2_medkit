@@ -214,6 +214,15 @@ SHM_SWEEP_LOCK = '/dev/shm/medkit_shm_sweep.lock'
 #: the start of the command to the end of its own sweep.
 SHM_EXCLUSIVE_ENV = 'MEDKIT_TEST_SHM_EXCLUSIVE'
 
+#: Held exclusively by every wrapper whose test binds UDP 5353. It lives in
+#: /dev/shm, so it serializes the tests of one test run, one container per job.
+MDNS_PORT_LOCK = '/dev/shm/medkit_mdns_5353.lock'
+
+#: Set to 1 for a test that binds UDP 5353 (the mDNS port) and needs it to itself.
+#: Its wrapper holds MDNS_PORT_LOCK exclusively from before the command starts to
+#: the end of the command.
+MDNS_EXCLUSIVE_ENV = 'MEDKIT_TEST_MDNS_EXCLUSIVE'
+
 #: CycloneDDS fragment for Humble's localhost-only discovery: room for 121
 #: participants on one domain, above any test's process count.
 CYCLONEDDS_PARTICIPANT_INDEX = (
@@ -677,7 +686,7 @@ def report_reclaimed_shared_memory(reclaimed):
 
 
 def _open_sweep_lock(path):
-    """Open the sweep lock file read-only, creating it readable for every user."""
+    """Open a lock file read-only, creating it readable for every user."""
     while True:
         try:
             return os.open(path, os.O_RDONLY)
@@ -714,6 +723,38 @@ def _sweep_lock(operation, waiting):
         except BlockingIOError:
             print(f'[medkit-domain] {waiting}', file=sys.stderr, flush=True)
             fcntl.flock(fd, operation)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def hold_mdns_port(env=None):
+    """Hold MDNS_PORT_LOCK exclusively across the body when MDNS_EXCLUSIVE_ENV=1.
+
+    Waits for the holder before it. The kernel drops the lock when this process
+    dies. A lock file that cannot be opened is reported and the body runs without
+    the lock. The variable is removed from *env*, so the command does not inherit it.
+    """
+    if env is None:
+        env = os.environ
+    if env.pop(MDNS_EXCLUSIVE_ENV, None) != '1':
+        yield
+        return
+    try:
+        fd = _open_sweep_lock(MDNS_PORT_LOCK)
+    except OSError as error:
+        print(f'[medkit-domain] could not open {MDNS_PORT_LOCK} ({error.strerror}); '
+              'the test runs without the mDNS port lock', file=sys.stderr, flush=True)
+        yield
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('[medkit-domain] waiting for a test that holds UDP 5353 to end, '
+                  'this test needs the port to itself', file=sys.stderr, flush=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)

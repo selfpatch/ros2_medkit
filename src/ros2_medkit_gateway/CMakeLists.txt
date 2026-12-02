@@ -1071,6 +1071,8 @@ if(BUILD_TESTING)
   # mDNS discovery tests (aggregation module)
   medkit_add_gtest(test_mdns_discovery test/test_mdns_discovery.cpp)
   target_link_libraries(test_mdns_discovery gateway_ros2)
+  # The test binds UDP 5353; its wrapper holds the /dev/shm lock for that port.
+  set_property(TEST test_mdns_discovery APPEND PROPERTY ENVIRONMENT "MEDKIT_TEST_MDNS_EXCLUSIVE=1")
 
   # Network utility tests (URL parsing, local address collection)
   medkit_add_gtest(test_network_utils test/test_network_utils.cpp)

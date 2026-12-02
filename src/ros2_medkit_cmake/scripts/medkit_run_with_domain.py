@@ -120,7 +120,8 @@ def main(argv=None):
             )
             # A participant killed by the test leaves its shared memory behind.
             with medkit_domain.reclaim_shared_memory_after():
-                return run_child(args.command)
+                with medkit_domain.hold_mdns_port():
+                    return run_child(args.command)
     except medkit_domain.DomainAllocationError as error:
         print(f'[medkit-domain] {error}', file=sys.stderr, flush=True)
         return 1

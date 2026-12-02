@@ -227,6 +227,18 @@ included, so the file left on disk never blocks a later run. It lives in ``/dev/
 the lock must reach exactly the processes whose segments a sweep can remove: every process that
 shares that directory, across ``ctest`` runs, packages and worktrees.
 
+A test that binds UDP 5353, the mDNS port, sets ``MEDKIT_TEST_MDNS_EXCLUSIVE=1``. Its wrapper
+takes an exclusive ``flock`` on ``/dev/shm/medkit_mdns_5353.lock`` after it holds its domains and
+before the command starts, and keeps it until the command ends. The lock serializes the tests
+of one test run, the way CI runs them (one container per job): it reaches the processes that share
+that ``/dev/shm``, so two containers with a network namespace in common but their own ``/dev/shm``
+are not serialized. A CTest ``RESOURCE_LOCK`` cannot
+do this: colcon runs one ``ctest`` per package and several packages at once, so a gateway test
+and an integration test that bind the port never share a CTest instance. A wrapper that finds the
+lock taken prints that it waits, and its CTest timeout still bounds the wait. The lock is taken
+after the domains, so a waiting test never holds a lock a holder needs; the kernel drops it when
+the holder exits or dies. The wrapper removes the variable from the environment of the command.
+
 The Constraint Is Checked, Not Documented
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
