@@ -64,6 +64,8 @@ LEFTOVER_DELAY_SEC = 1.0
 PUBLISH_ON_COMMAND_DELAY_SEC = 3600.0
 # GraphNodeListReader::kDefaultCapacity.
 CAPACITY = 1024
+# GraphNodeListReader::kDefaultHold. A product constant, so not scaled.
+LEFTOVER_HOLD_SEC = 10.0
 # Announced nodes: with the announcing node, more than discovery remembers.
 ANNOUNCED = CAPACITY + 76
 
@@ -236,21 +238,29 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
         self.assertEqual(
             self._wait_warned(proc_output, gateway_node, cap_fqns, CAPACITY - 1), CAPACITY - 1)
 
-        # Past the capacity a node with no entry left is forgotten first: its late sample is
-        # listed, and no older leftover takes its place.
+        # Past the capacity a node with no entry left is forgotten first, so a later entry of its
+        # name is listed. Its participant stays: no late sample lists it as it departs.
         recent_id = split_fqn(RECENT_FQN)[0]
         recent = self._leftover(RECENT_FQN, PUBLISH_ON_COMMAND_DELAY_SEC)
-        recent.leave()
+        removed_at = time.monotonic()
+        self.assertTrue(recent.remove_node(INJECTION_TIMEOUT_SEC), recent.output())
         self.assertIsNotNone(
             self._wait_ids(lambda ids: recent_id not in ids,
                            LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC),
             f'{RECENT_FQN} left, but GET /apps kept listing it')
         recent.publish()
+        self.assertTrue(recent.wait_published(INJECTION_TIMEOUT_SEC), recent.output())
         self._wait_left_over(RECENT_FQN, INJECTION_TIMEOUT_SEC)
         self.assertIsNotNone(
             self._wait_ids(lambda ids: recent_id in ids, LISTED_AFTER_OBSERVED_SEC),
             f'the leftover of {RECENT_FQN} is hidden: past the capacity discovery forgot an '
             'older, listed leftover rather than the name no entry listed')
+        # Inside the hold only the capacity can have forgotten the name.
+        listed_after = time.monotonic() - removed_at
+        self.assertLess(
+            listed_after, LEFTOVER_HOLD_SEC,
+            f'{RECENT_FQN} was listed {listed_after:.1f} s after it left, past the '
+            f'{LEFTOVER_HOLD_SEC:.0f} s hold, so the hold may have forgotten it')
 
         def recent_check(ids):
             self.assertIn(recent_id, ids, f'the leftover of {RECENT_FQN} dropped out of GET /apps')
