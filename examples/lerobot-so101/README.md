@@ -9,9 +9,28 @@ recording.
 
 One real attempt (seed 100000), shown about 7x faster than it ran. The wrist camera was
 frozen from step 60 on purpose (`./scripts/inject-camera-fault.sh wrist 60`).
-`CAMERA_WRIST_FROZEN` was confirmed on `so101_sim` about 3 s later. Without its wrist view
-the policy did not lift the cube, and `EPISODE_FAILED` was confirmed on `so101-lerobot`
-3.6 s after the attempt ended. Each of the two faults has its own recording.
+`CAMERA_WRIST_FROZEN` was confirmed on `so101_sim` about 3 s later. The cube was not
+lifted, and `EPISODE_FAILED` was confirmed on `so101-lerobot` 3.6 s after the attempt
+ended. Each of the two faults has its own recording.
+
+## Run it
+
+```bash
+cd examples/lerobot-so101
+docker compose up --build                  # gateway on http://localhost:8080 (127.0.0.1 only, no auth)
+# in a second terminal:
+./scripts/inject-camera-fault.sh wrist 60  # freeze the wrist camera from step 60, as in the GIF
+./scripts/campaign.sh 1                    # one attempt, appended to results/attempts.jsonl
+./scripts/check-faults.sh                  # after the attempt: every fault, with its entity
+./scripts/restore-normal.sh                # cameras back to normal
+```
+
+The checkpoint comes from the Hugging Face Hub at a pinned revision. An attempt
+is what a person does with a real arm: reset the scene, start `lerobot-rollout`,
+and press Ctrl-C when the task is over. In the container (CPU), a clean attempt
+took 70-81 s.
+
+## How it fits together
 
 ```mermaid
 flowchart LR
@@ -51,24 +70,10 @@ LeRobot user with a ROS 2 robot has. The runner starts
 ros2_medkit runs unchanged (`ros2 launch ros2_medkit_lerobot lerobot.launch.py`);
 the example only sets the server address.
 
-**Learned:** the policy, ACT trained with LeRobot on 200 demonstrations. It
-lifts the cube in about a third of the attempts; failed attempts are part of the
-example. **Scripted:** the demonstrations (`training/expert.py`, inverse
-kinematics from the simulator's cube pose, with noise and recoveries). The
-expert only generates training data.
-
-## Run it
-
-```bash
-cd examples/lerobot-so101
-docker compose up --build          # gateway on http://localhost:8080 (127.0.0.1 only, no auth)
-./scripts/campaign.sh 10           # 10 attempts, appended to results/attempts.jsonl
-```
-
-The checkpoint comes from the Hugging Face Hub at a pinned revision. An attempt
-is what a person does with a real arm: reset the scene, start `lerobot-rollout`,
-and press Ctrl-C when the task is over. In the container (CPU), a clean attempt
-took 70-81 s.
+The policy is ACT, trained with LeRobot on 200 demonstrations. It lifts the cube in
+about a third of the attempts, so failed attempts are part of the example. A scripted
+expert made the demonstrations (`training/expert.py`: inverse kinematics from the
+simulator's cube pose, with noise and recoveries). The expert only generates training data.
 
 ## In ros2_medkit
 
@@ -92,11 +97,10 @@ they survive a gateway restart. To remove an old setup:
 | `INFERENCE_SLOW` | `so101-lerobot-policy` | lerobot-medkit | the mean of two inferences is above 300 ms |
 | `ROLLOUT_FAILED` | `so101-lerobot` | lerobot-medkit | `lerobot-rollout` fails (engine, robot I/O, exception); Ctrl-C is not a failure |
 
-A camera fault belongs to the camera, so both detectors report it on the node
-that publishes the images. `EPISODE_FAILED` is PASSED when each attempt starts,
-so every failed attempt confirms it again with its own recording.
-`occurrence_count` stays 1, because the fault manager counts a new occurrence
-only after a clear.
+Both detectors report a camera fault on the node that publishes the images, because
+the fault belongs to the camera. `episode_runner` passes `EPISODE_FAILED` when each
+attempt starts, so each failed attempt confirms it again and gets its own recording.
+`occurrence_count` stays 1: the fault manager counts a new occurrence only after a clear.
 
 ```bash
 ./scripts/check-faults.sh                       # every fault, with its entity
@@ -105,10 +109,14 @@ only after a clear.
 ./scripts/restore-normal.sh
 ```
 
-A robot failure or a model failure is a runner parameter
-(`ros2 param set /episode_runner robot_failure_after_steps 10`, or
-`inference_failure_after`), injected through
-`lerobot_so101_example/faulty_rollout.py`.
+To make an attempt fail in the robot, set `robot_failure_after_steps` on the runner
+(`inference_failure_after` does the same for the model).
+`lerobot_so101_example/faulty_rollout.py` injects the failure:
+
+```bash
+docker exec lerobot_so101_example bash -c 'source /opt/example_ws/install/setup.bash && \
+  ros2 param set /episode_runner robot_failure_after_steps 10'
+```
 
 ## Recordings
 
@@ -118,10 +126,11 @@ MCAP holds:
 - the robot's ROS 2 topics: joint states and commands, the JPEG camera images,
   the task status and `/diagnostics`;
 - what the policy got and did: `/lerobot/example/observation/*` after
-  preprocessing, `/action` in robot units and `/inference_ms`.
+  preprocessing, `/lerobot/example/action` in robot units and `/lerobot/example/inference_ms`.
 
 ```bash
 curl -s localhost:8080/api/v1/components/so101-lerobot/bulk-data/rosbags | jq '.items[] | {id, size}'
+curl -s localhost:8080/api/v1/apps/so101_sim/bulk-data/rosbags | jq '.items[] | {id, size}'   # the camera faults
 curl -OJ localhost:8080/api/v1/components/so101-lerobot/bulk-data/rosbags/<id>
 ```
 
@@ -164,8 +173,8 @@ attempt slower but cannot change its outcome.
 ## The checkpoint
 
 [`selfpatch/lerobot-so101-act`](https://huggingface.co/selfpatch/lerobot-so101-act),
-pinned in `docker-compose.yml`. To use your own:
-`POLICY_PATH=/opt/policy POLICY_REVISION= POLICY_DIR=./policy docker compose up`.
+pinned in `docker-compose.yml`. To use your own, put it in `./policy` and run
+`POLICY_PATH=/opt/policy POLICY_REVISION= docker compose up`.
 
 To train it on one GPU (about 6 GB):
 
