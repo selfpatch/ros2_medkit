@@ -280,10 +280,22 @@ def _notices(proc_output, process, peer=None):
     return [line[line.find('Peer '):] for line in text.splitlines() if marker in line]
 
 
+def _stand_in_checked(credential):
+    """Whether a check of the stand-in by the aggregator that sends `credential` has finished.
+
+    The stand-in logs nothing. A /health after its /areas probe starts a new check, so the
+    check that probed has stored its status.
+    """
+    paths = [path for path, auth in _StandInPeer.seen if auth == credential]
+    areas = f'{API_BASE_PATH}/areas'
+    return areas in paths and f'{API_BASE_PATH}/health' in paths[paths.index(areas):]
+
+
 def _peer_status(agg_port):
     """Return {peer name: status} from the aggregator's /health.
 
-    The first peer checks, and their log lines, come before the REST server binds.
+    The REST server binds before the first peer checks run, and lists a peer offline until
+    a check of it stores its status.
     """
     body = _poll(lambda: requests.get(f'{_base(agg_port)}/health', timeout=5).json(),
                  f'the aggregator on {agg_port} did not answer /health')
@@ -305,21 +317,28 @@ class TestPeerReducedHealth(unittest.TestCase):
                 resp = requests.get(f'{_base(port)}/{collection}', timeout=5)
                 self.assertEqual(resp.status_code, status)
 
-    def _assert_refused(self, proc_output, process, agg_port):
+    def _assert_refused(self, proc_output, process, agg_port, credential):
         # Logged after the status is stored, so the line marks a finished check.
         for peer, outcome in ((ALL_PEER, 'Marked offline'), (MIXED_PEER, 'Marked offline'),
                               (FORBIDDING_PEER, 'Marked offline'), (WRITE_PEER, 'stays online')):
             line = re.compile(f"Peer '{peer}' {re.escape(REFUSED_NOTICE)}.*{outcome}")
             proc_output.assertWaitFor(line, process=process, timeout=NOTICE_TIMEOUT)
+        # The peers are checked in parallel, so the stand-in's check can end after the others.
+        with _StandInPeer.seen_changed:
+            self.assertTrue(
+                _StandInPeer.seen_changed.wait_for(lambda: _stand_in_checked(credential),
+                                                   timeout=NOTICE_TIMEOUT),
+                f'the aggregator on {agg_port} finished no check of the stand-in: '
+                f'{_StandInPeer.seen[-12:]}')
         self.assertEqual(_peer_status(agg_port), {
             ALL_PEER: 'offline', WRITE_PEER: 'online', MIXED_PEER: 'offline',
             STAND_IN_PEER: 'online', FORBIDDING_PEER: 'offline'})
 
     def test_01_no_credential_takes_the_all_peer_offline(self, proc_output, missing):
-        self._assert_refused(proc_output, missing, MISSING_AGG_PORT)
+        self._assert_refused(proc_output, missing, MISSING_AGG_PORT, '')
 
     def test_02_a_refused_credential_takes_the_all_peer_offline(self, proc_output, rejected):
-        self._assert_refused(proc_output, rejected, REJECTED_AGG_PORT)
+        self._assert_refused(proc_output, rejected, REJECTED_AGG_PORT, REJECTED_CREDENTIAL)
 
     def test_03_an_accepted_credential_keeps_the_gateway_peers_online(
             self, proc_output, accepted):
@@ -337,21 +356,12 @@ class TestPeerReducedHealth(unittest.TestCase):
                        REJECTED_CREDENTIAL: (rejected, REJECTED_AGG_PORT),
                        ACCEPTED_CREDENTIAL: (accepted, ACCEPTED_AGG_PORT)}
 
-        def probed_and_checked_again():
-            # A /health after a probe of /areas from the same aggregator starts a new check, so
-            # the check that probed has finished and logged.
-            for credential in aggregators:
-                paths = [path for path, auth in _StandInPeer.seen if auth == credential]
-                areas = f'{API_BASE_PATH}/areas'
-                if areas not in paths or f'{API_BASE_PATH}/health' not in paths[
-                        paths.index(areas):]:
-                    return False
-            return True
-
         with _StandInPeer.seen_changed:
-            self.assertTrue(_StandInPeer.seen_changed.wait_for(probed_and_checked_again,
-                                                               timeout=NOTICE_TIMEOUT),
-                            f'not every aggregator probed the stand-in: {_StandInPeer.seen[-12:]}')
+            self.assertTrue(
+                _StandInPeer.seen_changed.wait_for(
+                    lambda: all(_stand_in_checked(credential) for credential in aggregators),
+                    timeout=NOTICE_TIMEOUT),
+                f'not every aggregator probed the stand-in: {_StandInPeer.seen[-12:]}')
         for credential, (process, port) in aggregators.items():
             with self.subTest(aggregator=port):
                 self.assertEqual(_notices(proc_output, process, STAND_IN_PEER), [])
