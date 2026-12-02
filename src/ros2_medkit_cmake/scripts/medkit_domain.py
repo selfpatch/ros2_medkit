@@ -128,9 +128,7 @@ import fcntl
 import os
 import random
 import re
-import shutil
 import socket
-import subprocess
 import sys
 import time
 
@@ -205,9 +203,15 @@ NO_DOMAIN_LABEL = 'no_ros_domain'
 #: Where the extra domains of a multi-domain test are published.
 SECONDARY_ENV = 'MEDKIT_SECONDARY_DOMAINS'
 
+#: Where Fast DDS keeps its shared memory on Linux.
+SHM_DIR = '/dev/shm'
+
 #: Every shared-memory sweep takes this lock. It lives in /dev/shm, so it reaches
 #: exactly the processes whose segments a sweep can remove.
 SHM_SWEEP_LOCK = '/dev/shm/medkit_shm_sweep.lock'
+
+#: The lock file of a Fast DDS data segment. 2.x names start fastrtps, 3.x fastdds.
+SEGMENT_LOCK = re.compile(r'^(?:fastrtps|fastdds)_[0-9a-f]{16}_el$')
 
 #: Set to 1 for a test that kills a Fast DDS participant and checks that its own
 #: wrapper reclaims the memory. That wrapper holds SHM_SWEEP_LOCK exclusively from
@@ -627,39 +631,74 @@ def hold_domains(count=1, domains=None, wait_timeout=None, announce=None):
         _release(managers)
 
 
-def reclaim_shared_memory(timeout=60):
-    """Remove Fast DDS shared memory that no live process holds.
+def _reclaim_segment(lock_path):
+    """Remove a data segment and its lock file when no process holds the lock.
 
-    A participant killed by a signal never frees its segments. ``fastdds shm clean``
-    removes a segment only when no process holds its lock file.
-    Returns ``(ports, segments)`` removed, or None when the tool is missing or fails.
+    Fast DDS takes the lock before it creates the segment. A free lock next to an
+    existing segment therefore means its owner is gone. A free lock without a
+    segment may belong to a participant that is creating it, so it stays. The lock
+    is held across the removals and a missing lock file is never created. Returns
+    True when the segment was removed. Raises OSError when a file cannot be
+    checked or removed.
     """
-    tool = shutil.which('fastdds')
-    if tool is None:
-        return None
-    command = [tool, 'shm', 'clean']
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
     try:
         try:
-            completed = subprocess.run(
-                command, capture_output=True, text=True, timeout=timeout, check=False)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        # The name may have been removed and created again between the open and the lock.
+        try:
+            if os.stat(lock_path).st_ino != os.fstat(fd).st_ino:
+                return False
+        except FileNotFoundError:
+            return False
+        try:
+            os.remove(lock_path[:-len('_el')])
+        except FileNotFoundError:
+            return False
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock_path)
+        return True
+    finally:
+        os.close(fd)
+
+
+def reclaim_shared_memory(shm_dir=SHM_DIR):
+    """Remove the Fast DDS data segments of participants that died.
+
+    A participant killed by a signal never frees them. Ports stay: Fast DDS
+    reclaims a dead port itself, under its port mutex, when it opens that port
+    number again. A file that cannot be removed is skipped, and the first one is
+    named on stderr. Returns the number of segments removed, or None when
+    *shm_dir* cannot be listed.
+    """
+    try:
+        names = os.listdir(shm_dir)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        print(f'[medkit-domain] could not list {shm_dir} ({error.strerror}); no shared '
+              'memory was reclaimed', file=sys.stderr, flush=True)
+        return None
+    removed = 0
+    failed = None
+    for name in names:
+        if not SEGMENT_LOCK.match(name):
+            continue
+        path = os.path.join(shm_dir, name)
+        try:
+            removed += _reclaim_segment(path)
         except OSError as error:
-            # Humble's launcher is a shell script with no "#!" line.
-            if error.errno != errno.ENOEXEC:
-                raise
-            completed = subprocess.run(
-                ['sh'] + command, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        print(f'[medkit-domain] could not run {tool} shm clean: {error}',
-              file=sys.stderr, flush=True)
-        return None
-    if completed.returncode != 0:
-        lines = completed.stderr.strip().splitlines()
-        print(f'[medkit-domain] {tool} shm clean failed (rc={completed.returncode}): '
-              f'{lines[-1] if lines else ""}', file=sys.stderr, flush=True)
-        return None
-    found = re.findall(r'(\d+) zombie (ports|segments) cleaned', completed.stdout)
-    counts = {kind: int(n) for n, kind in found}
-    return counts.get('ports', 0), counts.get('segments', 0)
+            if failed is None:
+                failed = (error.filename or path, error.strerror)
+    if failed is not None:
+        print(f'[medkit-domain] could not reclaim {failed[0]} ({failed[1]}); the sweep '
+              'skipped it', file=sys.stderr, flush=True)
+    return removed
 
 
 def report_reclaimed_shared_memory(reclaimed):
@@ -667,10 +706,10 @@ def report_reclaimed_shared_memory(reclaimed):
 
     Not stdout: a wrapped command's own output ends there, and callers parse it.
     """
-    if reclaimed and any(reclaimed):
+    if reclaimed:
         print(
             f'[medkit-domain] reclaimed shared memory left by killed participants: '
-            f'{reclaimed[1]} segment(s), {reclaimed[0]} port(s)',
+            f'{reclaimed} segment(s)',
             file=sys.stderr,
             flush=True,
         )

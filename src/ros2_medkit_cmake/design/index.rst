@@ -197,19 +197,36 @@ Shared Memory Is Reclaimed Before the Domain Is Released
 A Fast DDS participant killed by a signal never frees its shared-memory segments and ports.
 Tests kill participants on purpose (peer failure, recovery), and ``/dev/shm`` is 64 MB in a
 default container, so the leftovers accumulate until an unrelated test fails for lack of
-space.
+space. Most of that space is data segments: about 0.5 MB each, under a random name that no
+participant opens again.
 
-Both wrappers therefore run ``fastdds shm clean`` when the test command returns, before the
-domain is released, and print one line when it removed anything or when the tool exited with an
-error. The tool removes a file only
-when no process holds its lock, so segments of tests still running elsewhere stay. It runs for
-every test, whatever RMW the test used, and is skipped when ``fastdds`` is not installed. It never
-changes the test's exit code.
+Both wrappers therefore sweep ``/dev/shm`` when the test command returns, before the domain is
+released, and print one line when the sweep removed anything. It runs for every test, whatever
+RMW the test used, and removes only data segments named the way Fast DDS 2.x (``fastrtps_``)
+and 3.x (``fastdds_``) name them. A file it cannot remove is skipped, and the first one is
+named on stderr. It never changes the test's exit code.
 
-The check is a non-blocking ``flock``. A participant that is creating a segment at that
-moment has a short window before it takes its lock; that window is accepted, because the
-alternative, sweeping only when no ROS process runs on the machine, never sweeps on a shared
-development box. ``scripts/sweep_shm.sh`` keeps that stricter rule for a manual sweep.
+Each data segment has a lock file that its owner holds while it lives, and Fast DDS takes that
+lock before it creates the segment. The sweep opens an existing lock file, never creates one,
+and takes a non-blocking exclusive ``flock`` on it. A lock it cannot take belongs to a live
+owner. With the lock taken, it checks that the file at the path is still the one it locked and
+removes the segment. Only when the segment was there does it remove the lock file, and only
+then does it let the lock go. A free lock without a segment can belong to a participant that is
+creating it, so it stays.
+
+Ports stay. Fast DDS creates a port before it takes the port's lock, so a free lock next to a
+port does not show that its participant is gone. Fast DDS reclaims a dead port itself, under
+its port mutex, when a participant opens that port number again. A port is about 50 KB, and
+port numbers are reused, so the leftovers stay bounded.
+
+``fastdds shm clean`` is not used for this sweep. It removes ports, and its check opens the
+lock file with ``O_CREAT`` and lets the lock go before it removes anything. When a participant
+reclaims a dead port, it removes the old lock file and then creates the port again. A
+``fastdds shm clean`` that runs at that moment can remove the new port and its lock file. The
+participant then listens on a port that no sender can open. When that port belongs to its
+``ros_discovery_info`` reader, the participant never learns the name of a node that starts
+after it. ``scripts/sweep_shm.sh`` still runs ``fastdds shm clean``; it refuses while ROS
+processes run.
 
 A sweep takes a lock, an ``flock`` on ``/dev/shm/medkit_shm_sweep.lock``, when it can open
 that file. When it cannot, the wrapper prints that and sweeps without the lock. An ordinary
