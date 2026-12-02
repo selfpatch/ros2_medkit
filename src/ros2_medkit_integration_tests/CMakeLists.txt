@@ -311,6 +311,13 @@ if(BUILD_TESTING)
     test_discovered_peer_slots)
   set(_TWO_GATEWAY_DOMAINS 2)
 
+  # Tests whose gateways browse or announce over mDNS bind UDP 5353. Their wrappers
+  # hold the /dev/shm lock behind MEDKIT_TEST_MDNS_EXCLUSIVE while they run.
+  set(_MDNS_PORT_TESTS
+    test_discovered_peer_expiry
+    test_discovered_peer_read_failure_expiry
+    test_discovered_peer_slots)
+
   # One gateway, plus a node of the same name in a second domain of the test's own.
   set(_SECOND_DOMAIN_TESTS
     test_procfs_domain_isolation)
@@ -449,11 +456,15 @@ if(BUILD_TESTING)
       list(GET _MEDKIT_TEST_TIMEOUT_OVERRIDES ${_test_timeout_value_idx} _test_timeout)
       list(APPEND _MEDKIT_TEST_TIMEOUT_OVERRIDES_SEEN ${test_name})
     endif()
+    set(_test_env "GATEWAY_TEST_PORT=${_INTEG_PORT}")
+    if(test_name IN_LIST _MDNS_PORT_TESTS)
+      list(APPEND _test_env "MEDKIT_TEST_MDNS_EXCLUSIVE=1")
+    endif()
     medkit_add_launch_test(${test_name} ${test_file}
       TIMEOUT ${_test_timeout}
       DOMAINS ${_test_domains}
       LABELS "integration;feature"
-      ENV "GATEWAY_TEST_PORT=${_INTEG_PORT}"
+      ENV ${_test_env}
     )
     math(EXPR _INTEG_PORT "${_INTEG_PORT} + 10")
   endforeach()

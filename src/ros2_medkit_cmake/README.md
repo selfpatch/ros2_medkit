@@ -211,6 +211,17 @@ command to the end of its own sweep. A wrapper whose test ends meanwhile prints
 `the sweep waits until it ends` and sweeps once the holder lets go. The kernel releases the lock
 when the holder exits or is killed.
 
+A test that binds UDP 5353, the mDNS port, sets `MEDKIT_TEST_MDNS_EXCLUSIVE=1`: its wrapper holds
+an exclusive `flock` on `/dev/shm/medkit_mdns_5353.lock` from before the command starts to the end
+of the command. It serializes the tests of one test run, the way CI runs them (one container per
+job): the processes that share that `/dev/shm`, in one package or across packages. A wrapper
+that finds the lock taken prints `waiting for a test that holds UDP 5353 to end` and waits; the
+test's own CTest timeout still bounds the wait. When the lock file cannot be opened, the wrapper
+prints that and runs the test without the lock. The wrapper removes the variable from the
+environment of the command. Register a gtest with it through
+`set_property(TEST <name> APPEND PROPERTY ENVIRONMENT "MEDKIT_TEST_MDNS_EXCLUSIVE=1")` and a launch
+test through `ENV "MEDKIT_TEST_MDNS_EXCLUSIVE=1"`.
+
 A test that needs several domains at once - a multi-gateway test running a second and a third
 gateway - asks for them with `DOMAINS <n>`. The first arrives as `ROS_DOMAIN_ID` and the rest
 as `MEDKIT_SECONDARY_DOMAINS`, which `ros2_medkit_test_utils.constants.get_test_domain_id`
