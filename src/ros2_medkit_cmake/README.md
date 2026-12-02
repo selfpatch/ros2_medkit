@@ -193,11 +193,15 @@ also adds `<Discovery><MaxAutoParticipantIndex>120</MaxAutoParticipantIndex></Di
 by default refuses one past index 9. The wrapper also removes an inherited `ROS_STATIC_PEERS`.
 A remote host that lists this host in its own `ROS_STATIC_PEERS` can still reach the tests.
 
-When the test command returns, and before the domain is released, the wrapper runs
-`fastdds shm clean`. It removes the shared memory of participants that were killed rather
-than shut down, and leaves every file a live process still holds. A line starting with
-`[medkit-domain] reclaimed shared memory` in the test output says it removed something. A line
-with `shm clean failed (rc=N)` says the tool failed, and carries the last line of its stderr.
+When the test command returns, and before the domain is released, the wrapper sweeps
+`/dev/shm`. It removes the Fast DDS data segments of participants that were killed rather than
+shut down, and leaves every segment a live process still holds. Ports stay: Fast DDS reclaims a
+dead port itself when a participant opens that port number again. The wrapper does not run
+`fastdds shm clean`: that tool can remove a port that a participant is creating, and the
+participant then receives nothing on it. A line starting with
+`[medkit-domain] reclaimed shared memory` in the test output says the sweep removed something.
+A file it cannot remove, such as another user's segment, is skipped. A line starting with
+`[medkit-domain] could not reclaim` names the first one, and the test's exit code stays.
 
 A sweep holds a shared `flock` on `/dev/shm/medkit_shm_sweep.lock` when it can open that file,
 so sweeps run side by side. When it cannot, the wrapper prints that and sweeps without the lock.
