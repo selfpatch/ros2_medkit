@@ -178,12 +178,21 @@ class LeftoverNode(_FixtureProcess):
             r'ghost_node_injector: leftover_announced count=\d+ acked=(true|false)', timeout)
         return match is not None and match.group(1) == 'true'
 
+    def remove_node(self, timeout):
+        """Remove the node but keep its participant; whether the fixture confirmed it.
+
+        No late sample can list a node its participant outlives. `publish()` after it sends the
+        node under a GID no participant owns.
+        """
+        self.send('remove')
+        return self.wait_line(r'ghost_node_injector: leftover_node_removed', timeout) is not None
+
     def leave(self):
         """Remove the node and its participant; the late sample follows after the delay."""
         self.send('leave')
 
     def publish(self):
-        """Send the late sample now, after `leave()`, rather than when the delay runs out."""
+        """Send the late sample now, after `leave()` or `remove_node()`, not after the delay."""
         self.send('publish')
 
     def wait_published(self, timeout):

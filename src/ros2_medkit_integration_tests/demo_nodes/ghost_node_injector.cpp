@@ -31,11 +31,18 @@
  *          more nodes `<name>_<NNNNN>` and prints `ghost_node_injector:
  *          leftover_announced count=<n> acked=<true|false>`. Send it only after the
  *          target graph lists the node, or the original message can replace it;
- *       3. on a `leave` line, destroys the node and its context and waits until this
+ *       3. on a `remove` line, adds a hidden node `_<name>_participant` to the node's
+ *          context and destroys the node. rmw_fastrtps removes a participant with its
+ *          context's last node, so the participant stays and no late discovery message
+ *          can list the node again. Prints `ghost_node_injector: leftover_node_removed`.
+ *          Optional;
+ *       4. on a `leave` line, destroys the node and its context and waits until this
  *          process's graph drops it;
- *       4. after --delay <seconds> (default 0), or on a `publish` line after `leave`,
- *          republishes the message and prints `ghost_node_injector:
- *          leftover_published matched_subscriptions=<n> acked=<true|false>`.
+ *       5. after --delay <seconds> (default 0), or on a `publish` line after `leave`,
+ *          republishes the message. On a `publish` line after `remove` and before
+ *          `leave`, publishes the node under a GID no participant owns instead. Either
+ *          prints `ghost_node_injector: leftover_published matched_subscriptions=<n>
+ *          acked=<true|false>`.
  *
  * The participant GID is the node's publisher GUID prefix plus entity id 00 00 01 c1.
  * Step 1 waits for a discovery message with that GID, so a wrong derivation fails there.
@@ -261,18 +268,24 @@ class GhostNodeInjector : public rclcpp::Node {
     return true;
   }
 
-  void publish_injected() {
+  /// A random GID starting 00 <second_byte>, which no participant owns.
+  static Gid unowned_gid(uint8_t second_byte) {
     std::random_device seed;
     std::mt19937 generator(seed());
     std::uniform_int_distribution<int> byte(0, 255);
+    Gid gid;
+    for (auto & b : gid.data) {
+      b = static_cast<std::remove_reference_t<decltype(b)>>(byte(generator));
+    }
+    gid.data[0] = 0x00;
+    gid.data[1] = second_byte;
+    return gid;
+  }
 
+  void publish_injected() {
     for (const auto & node : args_.injected) {
       ParticipantEntitiesInfo message;
-      for (auto & b : message.gid.data) {
-        b = static_cast<std::remove_reference_t<decltype(b)>>(byte(generator));
-      }
-      message.gid.data[0] = 0x00;
-      message.gid.data[1] = node.backed ? 0x01 : 0x00;
+      message.gid = unowned_gid(node.backed ? 0x01 : 0x00);
       NodeEntitiesInfo info;
       info.node_namespace = node.ns;
       info.node_name = node.name;
@@ -315,10 +328,16 @@ class GhostNodeInjector : public rclcpp::Node {
     });
   }
 
-  /// Destroy the node, which removes its participant, and shut its context down.
-  void stop_leftover_node() {
-    if (!leftover_context_) {
+  /// Destroy the node. With `keep_participant`, a hidden node joins its context first: rmw_fastrtps
+  /// removes a participant with its context's last node.
+  void remove_leftover_node(bool keep_participant) {
+    if (!leftover_node_) {
       return;
+    }
+    if (keep_participant) {
+      participant_keeper_ =
+          std::make_shared<rclcpp::Node>("_" + args_.leftover->name + "_participant", args_.leftover->ns,
+                                         rclcpp::NodeOptions().context(leftover_context_));
     }
     leftover_stop_.store(true);
     leftover_executor_->cancel();
@@ -329,6 +348,15 @@ class GhostNodeInjector : public rclcpp::Node {
     leftover_executor_.reset();
     leftover_marker_.reset();
     leftover_node_.reset();
+  }
+
+  /// Destroy the context's nodes and shut it down, which removes its participant.
+  void stop_leftover_node() {
+    if (!leftover_context_) {
+      return;
+    }
+    remove_leftover_node(false);
+    participant_keeper_.reset();
     leftover_context_->shutdown("leftover node leaves");
     leftover_context_.reset();
   }
@@ -364,6 +392,22 @@ class GhostNodeInjector : public rclcpp::Node {
           std::fflush(stdout);
           announced_ = true;
         }
+        if (leftover_node_ && stdin_buffer_.find("remove\n") != std::string::npos) {
+          remove_leftover_node(true);
+          std::printf("ghost_node_injector: leftover_node_removed\n");
+          std::fflush(stdout);
+        }
+        if (participant_keeper_ && !unowned_published_ &&
+            stdin_buffer_.find("publish\n", stdin_buffer_.find("remove\n")) != std::string::npos) {
+          ParticipantEntitiesInfo message;
+          message.gid = unowned_gid(0x00);
+          NodeEntitiesInfo info;
+          info.node_namespace = target.ns;
+          info.node_name = target.name;
+          message.node_entities_info_seq.push_back(std::move(info));
+          publish_leftover(message);
+          unowned_published_ = true;
+        }
         if (stdin_buffer_.find("leave\n") != std::string::npos) {
           stop_leftover_node();
           left_at_ = std::chrono::steady_clock::now();
@@ -386,15 +430,7 @@ class GhostNodeInjector : public rclcpp::Node {
         read_stdin();
         if (std::chrono::steady_clock::now() - removed_at_ >= std::chrono::duration<double>(args_.delay_sec) ||
             stdin_buffer_.find("publish\n", stdin_buffer_.find("leave\n")) != std::string::npos) {
-          size_t matched = 0;
-          if (rmw_publisher_count_matched_subscriptions(discovery_publisher_, &matched) != RMW_RET_OK) {
-            matched = 0;
-          }
-          publish(stale_message_);
-          const bool acked = wait_for_acks();
-          std::printf("ghost_node_injector: leftover_published matched_subscriptions=%zu acked=%s\n", matched,
-                      acked ? "true" : "false");
-          std::fflush(stdout);
+          publish_leftover(stale_message_);
           leftover_step_ = LeftoverStep::kPublished;
         }
         break;
@@ -444,6 +480,19 @@ class GhostNodeInjector : public rclcpp::Node {
         stale_message_ = message;
       }
     }
+  }
+
+  /// Publish a late sample and report it.
+  void publish_leftover(const ParticipantEntitiesInfo & message) {
+    size_t matched = 0;
+    if (rmw_publisher_count_matched_subscriptions(discovery_publisher_, &matched) != RMW_RET_OK) {
+      matched = 0;
+    }
+    publish(message);
+    const bool acked = wait_for_acks();
+    std::printf("ghost_node_injector: leftover_published matched_subscriptions=%zu acked=%s\n", matched,
+                acked ? "true" : "false");
+    std::fflush(stdout);
   }
 
   void drain_discovery_messages() {
@@ -567,6 +616,9 @@ class GhostNodeInjector : public rclcpp::Node {
   std::string stdin_buffer_;
   std::chrono::steady_clock::time_point left_at_;
   std::chrono::steady_clock::time_point removed_at_;
+  /// Keeps the participant after `remove`.
+  rclcpp::Node::SharedPtr participant_keeper_;
+  bool unowned_published_{false};
 };
 
 }  // namespace
