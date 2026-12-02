@@ -136,7 +136,7 @@ def test_frozen_camera_recording_has_both_sides(example, restore, tmp_path):
     example.ros2('param', 'set', SIM, 'camera_fault_camera', 'overhead')
     example.ros2('param', 'set', SIM, 'camera_fault_start_step', '5')
     example.ros2('param', 'set', SIM, 'camera_fault', 'frozen')
-    example.run_attempts(1)
+    attempt = example.run_attempts(1)[0]
     recording = new_recordings('/apps/so101_sim', code, before)[-1]
     bag = download('/apps/so101_sim', recording, tmp_path)
     assert_both_sides(example, bag)
@@ -145,9 +145,18 @@ def test_frozen_camera_recording_has_both_sides(example, restore, tmp_path):
     # /action is in robot units: each one is a joint command the robot plugin sent,
     # once in radians. The random policy's actions are normalized with mean 10 and std
     # 5, so an action published before the postprocessor would not match any.
+    # The window also holds the end of the runs before this one, whose last action
+    # can be published with no command recorded (the run is stopped and exits): only
+    # this attempt's actions are checked.
     import numpy as np
+    start_ns = int(attempt['start'] * 1e9)
     commands = [np.array(m.position) for m in messages(bag, f'{SIM}/joint_command')]
-    actions = [np.array(m.data) for m in messages(bag, f'{LEROBOT}/action')]
+    topic = f'{LEROBOT}/action'
+    actions = [
+        np.array(m.data)
+        for t, m in zip(receive_times(bag, topic), messages(bag, topic))
+        if t >= start_ns
+    ]
     assert actions and commands
     low, high = -0.17453292519943295, 1.7453292519943295  # the gripper's travel
     for action in actions[:5]:
