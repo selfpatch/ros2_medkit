@@ -202,9 +202,11 @@ target_link_options(ros2_medkit_opcua_plugin PRIVATE
   # symbol table, so this only becomes effective once --exclude-libs has emptied
   # it of the library's globals - the two belong together.
   "$<$<NOT:$<PLATFORM_ID:Darwin>>:-Wl$<COMMA>--gc-sections>"
-  # Apple ld: -undefined dynamic_lookup and -dead_strip match the first and last flag above;
-  # ld64 has no --exclude-libs,ALL and does not export a static archive's globals anyway.
+  # Apple ld equivalents. ld64 has no --exclude-libs but does export archive globals, so
+  # load the two vendored archives with -load_hidden instead.
   "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-load_hidden$<COMMA>$<TARGET_FILE:open62541>>"
+  "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-load_hidden$<COMMA>$<TARGET_FILE:open62541pp>>"
   "$<$<PLATFORM_ID:Darwin>:-Wl$<COMMA>-dead_strip>"
 )
 
