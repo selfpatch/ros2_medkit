@@ -44,6 +44,7 @@ parameter allows - so the window in which the entity is provably absent is as
 long as the test says, whatever the machine is doing.
 """
 
+import itertools
 import json
 import os
 import tempfile
@@ -132,10 +133,9 @@ DATA_RESOURCE_URI = f'/api/v1/apps/{APP_ID}/data{DATA_TOPIC}'
 # entity there holds that id.
 UNHELD_ID_FAULT = 'UNHELD_ID_FAULT'
 
-# The topic the fault manager publishes fault events on, and the name of the
-# restarted gateway's node.
-FAULT_EVENTS_TOPIC = '/fault_manager/events'
-RESTARTED_GATEWAY_NODE = f'ros2_medkit_gateway_{PORT_RESTARTED}'
+# The fault manager's App on the restarted gateway. Canary faults are reported
+# under it, so they fire a canary trigger and none of the restored ones.
+CANARY_APP_ID = 'fault_manager'
 
 
 def _gate_process(name, path):
@@ -279,25 +279,6 @@ def _wait_for_data_items(base_url, app_id, *, timeout=60.0):
     )
 
 
-def _wait_for_events_subscriber(node, node_name, *, timeout=30.0):
-    """Poll the graph until ``node_name`` subscribes to the fault events.
-
-    The fault manager publishes each event once, to the subscribers it has
-    matched at that moment. A gateway that has just started is not matched
-    yet, so a fault reported straight after its health check can be published
-    to nobody.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        subscribers = node.get_subscriptions_info_by_topic(FAULT_EVENTS_TOPIC)
-        if any(info.node_name == node_name for info in subscribers):
-            return
-        time.sleep(0.1)
-    raise AssertionError(
-        f'{node_name} does not subscribe to {FAULT_EVENTS_TOPIC} after {timeout}s'
-    )
-
-
 def _wait_for_fault_listed(base_url, fault_code, *, timeout=30.0):
     """Poll /faults until the fault manager lists ``fault_code``."""
     deadline = time.monotonic() + timeout
@@ -347,6 +328,69 @@ def _collect_trigger_events(events_url, wanted, *, timeout):
     done.set()
     thread.join(timeout=5)
     return list(received)
+
+
+def _wait_for_trigger_feed(client, executor, *, timeout=60.0):
+    """Report canary faults until one is answered and one fires a canary trigger.
+
+    The fault manager publishes only to subscriptions it has matched, which the
+    test's graph view does not show. The canary trigger shares the restored
+    triggers' subscription.
+    """
+    _wait_for_app(BASE_URL_RESTARTED, CANARY_APP_ID, timeout=timeout)
+    r = requests.post(
+        f'{BASE_URL_RESTARTED}/apps/{CANARY_APP_ID}/triggers',
+        json={
+            'resource': f'/api/v1/apps/{CANARY_APP_ID}/faults',
+            'trigger_condition': {'condition_type': 'OnChange'},
+            'multishot': True,
+            'lifetime': 600,
+        },
+        timeout=5,
+    )
+    if r.status_code != 201:
+        raise AssertionError(f'canary trigger not created: {r.status_code}: {r.text}')
+    trigger_url = f'{BASE_URL_RESTARTED}/apps/{CANARY_APP_ID}/triggers/{r.json()["id"]}'
+    events_url = f'{BASE_URL_RESTARTED}{r.json()["event_source"].removeprefix(API_BASE_PATH)}'
+    fired = threading.Event()
+    stop = threading.Event()
+
+    def read():
+        try:
+            with requests.get(events_url, stream=True, timeout=timeout) as resp:
+                for line in resp.iter_lines(decode_unicode=True):
+                    if stop.is_set():
+                        return
+                    if line and line.startswith('data: '):
+                        fired.set()
+                        return
+        except requests.exceptions.RequestException:
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    answered = False
+    deadline = time.monotonic() + timeout
+    try:
+        for n in itertools.count():
+            req = ReportFault.Request()
+            req.fault_code = f'CANARY_{n}'
+            req.event_type = ReportFault.Request.EVENT_FAILED
+            req.severity = Fault.SEVERITY_ERROR
+            req.source_id = CANARY_APP_ID
+            future = client.call_async(req)
+            executor.spin_until_future_complete(future, timeout_sec=1.0)
+            answered = answered or future.done()
+            if (answered and fired.wait(timeout=1.0)) or time.monotonic() >= deadline:
+                break
+    finally:
+        stop.set()
+        requests.delete(trigger_url, timeout=5)
+    if not (answered and fired.is_set()):
+        raise AssertionError(
+            f'no canary fault {"fired the canary trigger" if answered else "was answered"} '
+            f'within {timeout}s'
+        )
 
 
 class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
@@ -431,7 +475,7 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
         self.addCleanup(executor.shutdown)
         client = node.create_client(ReportFault, '/fault_manager/report_fault')
         self.assertTrue(client.wait_for_service(timeout_sec=30.0), 'report_fault not available')
-        _wait_for_events_subscriber(node, RESTARTED_GATEWAY_NODE)
+        _wait_for_trigger_feed(client, executor)
         req = ReportFault.Request()
         req.fault_code = UNHELD_ID_FAULT
         req.event_type = ReportFault.Request.EVENT_FAILED
