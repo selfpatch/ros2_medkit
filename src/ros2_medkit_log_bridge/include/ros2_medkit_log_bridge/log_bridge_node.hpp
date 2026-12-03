@@ -55,8 +55,9 @@ class LogBridgeNode : public rclcpp::Node {
   /// Format: <PREFIX>_<NODE>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
   std::string generate_fault_code(const std::string & source_id, const std::string & message) const;
 
-  /// Normalize a log message into a stable template (lowercased, digit/hex/path
-  /// runs stripped, whitespace collapsed, isolated single-letter tokens dropped).
+  /// Normalize a log message into a stable template (ASCII lowercased, digit/hex/path
+  /// runs stripped, whitespace collapsed, isolated single ASCII letters dropped).
+  /// Non-ASCII UTF-8 characters are kept as word characters.
   /// Exposed for unit testing.
   static std::string normalize_message(const std::string & message);
 

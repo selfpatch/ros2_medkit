@@ -137,6 +137,57 @@ TEST_F(LogBridgeTest, NormalizeMessage_EmptyForAllPunctOrDigits) {
   EXPECT_EQ(LogBridgeNode::normalize_message("--- 0x1f ::"), "");
 }
 
+TEST_F(LogBridgeTest, NormalizeMessage_KeepsNonLatinWords) {
+  // Three different Japanese errors: each keeps its words, so none is empty and
+  // no two share a template.
+  const auto a = LogBridgeNode::normalize_message("グリッパーの空気圧が低下しました");
+  const auto b = LogBridgeNode::normalize_message("コンベアが停止しました");
+  const auto c = LogBridgeNode::normalize_message("カメラとの通信が切断されました");
+  EXPECT_EQ(a, "グリッパーの空気圧が低下しました");
+  EXPECT_NE(a, b);
+  EXPECT_NE(a, c);
+  EXPECT_NE(b, c);
+  // Other scripts too.
+  EXPECT_EQ(LogBridgeNode::normalize_message("Ошибка датчика"), "Ошибка датчика");
+  EXPECT_EQ(LogBridgeNode::normalize_message("فشل المحرك"), "فشل المحرك");
+}
+
+TEST_F(LogBridgeTest, NormalizeMessage_NonLatinStillCollapsesNumbers) {
+  // Numbers next to non-Latin words are still noise: both collapse to one template.
+  const auto a = LogBridgeNode::normalize_message("モーター3の温度が85度です");
+  const auto b = LogBridgeNode::normalize_message("モーター5の温度が90度です");
+  EXPECT_EQ(a, b);
+  EXPECT_EQ(a, "モーター の温度が 度です");
+}
+
+TEST_F(LogBridgeTest, NormalizeMessage_MixedAndAccentedKeepTheirLetters) {
+  EXPECT_EQ(LogBridgeNode::normalize_message("カメラ 3 lost"), "カメラ lost");
+  EXPECT_EQ(LogBridgeNode::normalize_message("Überhitzung am Motor 3"), "Überhitzung am motor");
+  EXPECT_NE(LogBridgeNode::normalize_message("Überhitzung am Motor 3"),
+            LogBridgeNode::normalize_message("Unterspannung am Motor 3"));
+}
+
+TEST_F(LogBridgeTest, NormalizeMessage_OneCharacterNonLatinWordIsKept) {
+  // A one-character CJK word is a word, not an enumeration letter: "熱" (heat)
+  // and "圧" (pressure) must not both drop to the same template.
+  const auto a = LogBridgeNode::normalize_message("センサー 熱 異常");
+  const auto b = LogBridgeNode::normalize_message("センサー 圧 異常");
+  EXPECT_EQ(a, "センサー 熱 異常");
+  EXPECT_NE(a, b);
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_NonLatinMessagesGetTheirOwnCodes) {
+  auto node = std::make_shared<LogBridgeNode>();
+  const auto a = node->generate_fault_code("/cell", "グリッパーの空気圧が低下しました");
+  const auto b = node->generate_fault_code("/cell", "コンベアが停止しました");
+  const auto empty = node->generate_fault_code("/cell", "   ");
+  ExpectWellFormed(a);
+  ExpectWellFormed(b);
+  EXPECT_NE(a, b);
+  EXPECT_NE(a, empty);
+  EXPECT_NE(b, empty);
+}
+
 // --- Stable hash (fixed FNV-1a spec, known constant) ---
 
 TEST_F(LogBridgeTest, Fnv1aHex_KnownConstants) {
