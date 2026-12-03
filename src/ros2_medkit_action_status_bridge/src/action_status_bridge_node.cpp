@@ -295,6 +295,7 @@ void ActionStatusBridgeNode::prune_vanished(const std::map<std::string, std::str
       std::lock_guard<std::mutex> lock(state_mutex_);
       last_reported_state_.erase(action_name);
       desired_state_.erase(action_name);
+      seen_terminal_.erase(action_name);
     }
     RCLCPP_INFO(get_logger(), "Action '%s' vanished; dropped (topic %s)", action_name.c_str(), topic.c_str());
     it = subs_.erase(it);
@@ -320,26 +321,63 @@ ActionStatusBridgeNode::ActionState ActionStatusBridgeNode::derive_state(const a
   return any_terminal ? ActionState::kHealthy : ActionState::kUnknown;
 }
 
+action_msgs::msg::GoalStatusArray
+ActionStatusBridgeNode::new_terminal_goals(const action_msgs::msg::GoalStatusArray & msg,
+                                           const std::unordered_set<std::string> & seen_terminal) {
+  using GoalStatus = action_msgs::msg::GoalStatus;
+  action_msgs::msg::GoalStatusArray out;
+  for (const auto & gs : msg.status_list) {
+    if (gs.status != GoalStatus::STATUS_SUCCEEDED && gs.status != GoalStatus::STATUS_ABORTED &&
+        gs.status != GoalStatus::STATUS_CANCELED) {
+      continue;
+    }
+    std::array<uint8_t, 16> uuid{};
+    std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
+    if (seen_terminal.count(uuid_to_hex(uuid)) == 0) {
+      out.status_list.push_back(gs);
+    }
+  }
+  return out;
+}
+
 ActionStatusBridgeNode::ActionState
 ActionStatusBridgeNode::record_desired(const std::string & action_name, const action_msgs::msg::GoalStatusArray & msg) {
-  const ActionState net = derive_state(msg, canceled_is_fault_);
+  // Judge only the goals that finished since the last message. A goal already
+  // judged stays in the server's array for its result_timeout and must not vote
+  // again, or one abort keeps the action failed through every later success.
+  // The first message of an action (the latched array) has nothing seen yet, so
+  // a goal that aborted before the bridge started is still reported.
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  auto & seen = seen_terminal_[action_name];
+  const action_msgs::msg::GoalStatusArray fresh = new_terminal_goals(msg, seen.ids);
+  for (const auto & gs : fresh.status_list) {
+    std::array<uint8_t, 16> uuid{};
+    std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
+    std::string id = uuid_to_hex(uuid);
+    if (seen.ids.insert(id).second) {
+      seen.order.push_back(std::move(id));
+    }
+    while (seen.order.size() > logged_capacity_) {
+      seen.ids.erase(seen.order.front());
+      seen.order.pop_front();
+    }
+  }
+
+  const ActionState net = derive_state(fresh, canceled_is_fault_);
   if (net == ActionState::kUnknown) {
-    return ActionState::kUnknown;  // no terminal verdict in this message
+    return ActionState::kUnknown;  // no goal finished since the last message
   }
 
   // Record the latest observed action-level state as the desired state, then
   // reconcile it against what the FaultManager was last told. A SUCCEEDED while
   // healing is disabled leaves the desired state untouched, so a prior failure
   // stays failed (the no-heal contract).
-  {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    auto & desired = desired_state_[action_name];
-    if (net == ActionState::kFailed) {
-      desired.net = ActionState::kFailed;
-      desired.canceled = describe_failure_is_cancel(msg, canceled_is_fault_);
-    } else if (heal_on_succeeded_) {  // net == kHealthy
-      desired.net = ActionState::kHealthy;
-    }
+  auto & desired = desired_state_[action_name];
+  if (net == ActionState::kFailed) {
+    desired.net = ActionState::kFailed;
+    desired.canceled = describe_failure_is_cancel(fresh, canceled_is_fault_);
+  } else if (heal_on_succeeded_) {  // net == kHealthy
+    desired.net = ActionState::kHealthy;
   }
   return net;
 }
