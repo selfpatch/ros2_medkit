@@ -1,13 +1,14 @@
 name: lerobot-medkit release
 
-# Publishes src/lerobot-medkit to PyPI when a tag lerobot-medkit-v<version> is
-# pushed. It uses PyPI trusted publishing (no token in the repository): before
-# the first release, a PyPI owner adds this repository, this workflow file and
-# the environment `pypi` as a trusted publisher of the project lerobot-medkit.
+# Publishes src/lerobot-medkit to PyPI when a ros2_medkit release tag (<version>)
+# is pushed: lerobot-medkit has the version of every other package. It uses PyPI
+# trusted publishing (no token in the repository): before the first release, a
+# PyPI owner adds this repository, this workflow file and the environment `pypi`
+# as a trusted publisher of the project lerobot-medkit.
 on:
   push:
     tags:
-      - 'lerobot-medkit-v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
 
 permissions:
   contents: read
@@ -27,8 +28,8 @@ jobs:
       - name: Check the tag matches the package version
         run: |
           version=$(python -c 'import re; print(re.search(r"__version__ = .(.+).", open("src/lerobot-medkit/lerobot_medkit/__init__.py").read()).group(1))')
-          test "${GITHUB_REF_NAME}" = "lerobot-medkit-v${version}" \
-            || { echo "error: tag ${GITHUB_REF_NAME} is not lerobot-medkit-v${version}" >&2; exit 1; }
+          test "${GITHUB_REF_NAME}" = "${version}" \
+            || { echo "error: tag ${GITHUB_REF_NAME} is not ${version}" >&2; exit 1; }
       - name: Keep the distributions
         run: mkdir -p dist && cp /tmp/lm_dist/* dist/
       - uses: actions/upload-artifact@v4
