@@ -34,11 +34,13 @@ LEROBOT_TOPICS = {
 }
 
 
-def recordings(path, code):
+def recordings(path, code=None):
+    """Return the recordings listed on `path`, only those of fault `code` when it is given."""
     status, body = get(f'{path}/bulk-data/rosbags')
     if status != 200:
         return []
-    return [i for i in body['items'] if code in i.get('x-medkit', {}).get('fault_codes', [])]
+    return [i for i in body['items']
+            if code is None or code in i.get('x-medkit', {}).get('fault_codes', [])]
 
 
 def new_recordings(path, code, before, count=1, timeout=90):
@@ -56,7 +58,7 @@ def new_recordings(path, code, before, count=1, timeout=90):
     return sorted(found, key=lambda i: i['creation_date'])
 
 
-def ids(path, code):
+def ids(path, code=None):
     return {i['id'] for i in recordings(path, code)}
 
 
@@ -107,6 +109,48 @@ def receive_times(bag, topic):
     while reader.has_next():
         out.append(reader.read_next()[2])
     return out
+
+
+def created(recording):
+    """Return when the fault manager made `recording` (s, wall clock)."""
+    import datetime
+    return datetime.datetime.fromisoformat(recording['creation_date']).timestamp()
+
+
+def assert_held_from_first_step(bags, attempt):
+    """Assert that the recordings `bags` together hold `attempt` from its first step, both sides.
+
+    There is a command for each step of the attempt, the first answers the observation
+    the reset published, and each pairs with the action it was made from (/action:
+    robot units, the command: radians), and back.
+    """
+    import numpy as np
+    start, end = int(attempt['start'] * 1e9), int(attempt['end'] * 1e9)
+
+    def of_attempt(topic):
+        received = [(t, m) for bag in bags
+                    for t, m in zip(receive_times(bag, topic), messages(bag, topic))
+                    if start <= t <= end]
+        return [m for _, m in sorted(received, key=lambda pair: pair[0])]
+
+    def stamp(msg):
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    # Every stamp is on the wall clock: the reset's is the first after the start.
+    reset = min(s for s in map(stamp, of_attempt(f'{SIM}/joint_states')) if s >= attempt['start'])
+    commands = of_attempt(f'{SIM}/joint_command')
+    assert len(commands) >= attempt['steps'], (len(commands), attempt['steps'])
+    assert stamp(commands[0]) == reset, (reset, [stamp(c) for c in commands[:3]])
+    low, high = -0.17453292519943295, 1.7453292519943295  # the gripper's travel
+    made = []
+    for action in (np.array(m.data) for m in of_attempt(f'{LEROBOT}/action')):
+        radians = np.radians(action)
+        radians[5] = low + action[5] / 100.0 * (high - low)
+        made.append(radians)
+    sent = [np.array(c.position) for c in commands]
+    unsent = [m for m in made if not any(np.allclose(m, s, atol=1e-4) for s in sent)]
+    unmade = [s for s in sent if not any(np.allclose(s, m, atol=1e-4) for m in made)]
+    assert not unsent and not unmade, (len(made), len(sent), unsent[:2], unmade[:2])
 
 
 def assert_both_sides(example, bag):
@@ -170,15 +214,23 @@ def test_frozen_camera_recording_has_both_sides(example, restore, tmp_path):
 
 def test_each_failed_attempt_has_its_own_recording(example, tmp_path):
     path, code = f'/components/{COMPONENT}', 'EPISODE_FAILED'
-    before = ids(path, code)
+    before, before_any = ids(path, code), ids(path)
     attempts = example.run_attempts(2)
     assert [a['outcome'] for a in attempts] == ['failure', 'failure'], attempts
     found = new_recordings(path, code, before, count=2, timeout=120)
     assert len({r['creation_date'] for r in found}) == len(found)
+    new = [r for r in recordings(path) if r['id'] not in before_any]
+    bags = {r['id']: download(path, r, tmp_path) for r in new}
     # Reported after the rollout has exited, it still has the attempt, both sides.
-    bag = download(path, found[-1], tmp_path)
-    assert_both_sides(example, bag)
-    assert_one_file(example, bag, found[-1])
+    assert_both_sides(example, bags[found[-1]['id']])
+    assert_one_file(example, bags[found[-1]['id']], found[-1])
+    # The run waits for the fault manager to hear it: the recordings of the component made
+    # since an attempt started hold it from its first step. The fault manager has one
+    # buffer, so another fault in the attempt (INFERENCE_SLOW on a loaded CPU) takes the
+    # start into its own recording.
+    for attempt in attempts:
+        since = [bags[r['id']] for r in new if created(r) >= attempt['start']]
+        assert_held_from_first_step(since, attempt)
 
 
 def test_slow_inference_recording_has_both_sides(example, restore, tmp_path):

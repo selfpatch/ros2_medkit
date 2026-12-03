@@ -24,15 +24,25 @@ observation it answers. A driver that steps only when that command arrives
 
 rclpy runs in a context of its own, on a thread of its own: an `rclpy.init()`
 elsewhere in the process, before or after, is not touched, and neither are
-the process's signal handlers.
+the process's signal handlers, but while `connect()` runs (below).
 
 `camera_sources` names, for each camera, the ROS 2 node that publishes its
 images (from the ROS graph, looked up until the graph knows it). lerobot-medkit
 reports a frozen camera on that node's app.
+
+`connect()` returns once the command publisher has matched every subscription
+the graph shows on the command topic, those of `match_nodes` among them (the
+fault manager, for recordings that hold a run's first command), or after
+`match_timeout_s`. A shutdown signal at any point in `connect()` ends that wait
+at once: from its start to its end, `connect()` chains the handlers of
+`SHUTDOWN_SIGNALS` (LeRobot's), which still run.
 """
 
+import contextlib
 import logging
+import signal
 import threading
+import time
 
 from lerobot.robots.robot import Robot
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
@@ -46,10 +56,39 @@ logger = logging.getLogger(__name__)
 # Observations kept while their parts arrive. Parts of an older stamp than a
 # complete observation can never complete, so they are dropped then.
 MAX_PARTIAL = 16
+# The signals LeRobot's ProcessSignalHandler stops on.
+SHUTDOWN_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT')
 
 
 def _key(stamp):
     return (stamp.sec, stamp.nanosec)
+
+
+@contextlib.contextmanager
+def _set_on_shutdown_signal(event):
+    """Set `event` on a shutdown signal inside the block; the handler in place still runs."""
+    previous = {}
+    try:
+        for name in SHUTDOWN_SIGNALS:
+            number = getattr(signal, name, None)
+            handler = None if number is None else signal.getsignal(number)
+            if not callable(handler):
+                continue  # the default action, or ignored: nothing to chain
+
+            def chained(signum, frame, handler=handler):
+                event.set()
+                handler(signum, frame)
+
+            # Noted before the swap: a signal from here on still finds it restored.
+            previous[number] = handler
+            try:
+                signal.signal(number, chained)
+            except (ValueError, OSError):  # not the main thread
+                del previous[number]
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 class SO101ROS(Robot):
@@ -69,6 +108,14 @@ class SO101ROS(Robot):
         for key in ('connect_timeout_s', 'step_timeout_s'):
             if not getattr(config, key) > 0:
                 raise ValueError(f'{key} must be > 0, got {getattr(config, key)!r}')
+        timeout = config.match_timeout_s
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError(f'match_timeout_s: expected a number, got {timeout!r}')
+        if not 0.0 <= timeout <= 120.0:
+            raise ValueError(f'match_timeout_s: {timeout} is not in [0.0, 120.0]')
+        for node in config.match_nodes:
+            if not node.startswith('/'):
+                raise ValueError(f'match_nodes: {node!r} is not a fully qualified node name')
         for name, camera in config.cameras.items():
             if not camera.topic or camera.width < 1 or camera.height < 1:
                 raise ValueError(f'camera {name!r} needs a topic and a positive width and height')
@@ -120,6 +167,11 @@ class SO101ROS(Robot):
 
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
+        stop = threading.Event()  # set by a shutdown signal while connect() runs
+        with _set_on_shutdown_signal(stop):
+            self._connect(stop)
+
+    def _connect(self, stop):
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.signals import SignalHandlerOptions
@@ -167,10 +219,41 @@ class SO101ROS(Robot):
                     f'(joint states on {topic(self.config.joint_states_topic)} and every camera '
                     'with the same stamp)'
                 )
+            self._wait_for_command_subscribers(stop)
         except BaseException:
             self.disconnect()
             raise
         logger.info('%s connected to %s', self, ns)
+
+    def _wait_for_command_subscribers(self, stop):
+        """Wait until the command publisher matches every subscription the graph shows.
+
+        At most `match_timeout_s`, and not at all once `stop` is set; the nodes of
+        `match_nodes` must be among them. A command sent before a subscription
+        matches never reaches it.
+        """
+        timeout = self.config.match_timeout_s
+        if timeout <= 0:
+            return
+        topic = self._command_pub.topic_name
+        deadline = time.monotonic() + timeout
+        while not stop.is_set():
+            infos = self._node.get_subscriptions_info_by_topic(topic)
+            nodes = {f"{i.node_namespace.rstrip('/')}/{i.node_name}" for i in infos}
+            missing = sorted(set(self.config.match_nodes) - nodes)
+            matched = self._command_pub.get_subscription_count()
+            if not missing and matched >= len(infos):
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    'commands on %s start after %.1f s (match_timeout_s) with %d of %d '
+                    'subscriptions matched%s: the first ones can be lost to the others',
+                    topic, timeout, matched, len(infos),
+                    f', {missing} not found' if missing else '',
+                )
+                return
+            # Discovery and matching run on DDS threads: this polls their result.
+            stop.wait(0.02)
 
     @property
     def camera_sources(self):
