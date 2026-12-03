@@ -259,8 +259,13 @@ class EpisodeRunner(Node):
             env['INFERENCE_FAILURE_AFTER'] = str(model_fails)
             if model_fails > 0:
                 # The engine that records a model failure as its terminal fault. ACT has no
-                # RTC: its chunk mode.
-                command += ['--inference.type=rtc', '--inference.rtc.enabled=false']
+                # RTC: its chunk mode. The simulation steps a few times a second, not at the
+                # 50 fps the engine plans for, so a queued chunk's observation can pass
+                # LeRobot's 5 s age limit before the injected failure comes.
+                command += [
+                    '--inference.type=rtc', '--inference.rtc.enabled=false',
+                    '--inference.max_observation_age_s=60',
+                ]
             self.get_logger().warning(
                 f'injected: +{delay_ms} ms per model inference, robot failure after '
                 f'{fail_after or "no"} steps, model failure after {model_fails or "no"} '

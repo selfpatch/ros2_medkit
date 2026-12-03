@@ -16,7 +16,7 @@
 
 import urllib.request
 
-from conftest import COMPONENT, GATEWAY, get, wait_for
+from conftest import clear_fault, COMPONENT, GATEWAY, get, wait_for
 import pytest
 
 SIM = '/so101/so101_sim'
@@ -236,6 +236,10 @@ def test_each_failed_attempt_has_its_own_recording(example, tmp_path):
 def test_slow_inference_recording_has_both_sides(example, restore, tmp_path):
     path, code = f'/apps/{COMPONENT}-policy', 'INFERENCE_SLOW'
     before = ids(path, code)
+    # Raised and not healed, by an earlier run whose own inferences were slow, it would
+    # not be confirmed again: no new recording. Each inference here takes 400 ms more
+    # than the model, above the example's 300 ms limit on any machine.
+    clear_fault(path, code)
     example.ros2('param', 'set', '/episode_runner', 'inference_delay_ms', '400')
     example.run_attempts(1)
     recording = new_recordings(path, code, before)[-1]
@@ -247,10 +251,16 @@ def test_a_failed_inference_engine_recording_has_both_sides(example, restore, tm
     # the engine's thread, and the action from what the engine handed the robot.
     path, code = f'/components/{COMPONENT}', 'ROLLOUT_FAILED'
     before = ids(path, code)
-    example.ros2('param', 'set', '/episode_runner', 'inference_failure_after', '5')
+    # Inference 3 fails, at about step 11 of 30: each inference gives n_action_steps (10)
+    # actions and one more chunk waits in the queue.
+    example.ros2('param', 'set', '/episode_runner', 'inference_failure_after', '2')
     attempt = example.run_attempts(1)[0]
     assert attempt['outcome'] == 'aborted', attempt
     recording = new_recordings(path, code, before)[-1]
+    # Ended by the injected failure, not by one of LeRobot's own limits.
+    status, body = get(f'{path}/faults?status=all')
+    fault = next(f for f in body['items'] if f['fault_code'] == code)
+    assert 'RuntimeError: injected: the model failed' in fault['description'], fault
     bag = download(path, recording, tmp_path)
     assert_both_sides(example, bag)
     # The window also holds the runs before this one, on the same topics: what this

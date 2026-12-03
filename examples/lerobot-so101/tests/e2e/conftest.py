@@ -72,6 +72,12 @@ def request(method, path, timeout=5.0):
         return error.code, json.loads(error.read() or b'null')
 
 
+def clear_fault(path, code):
+    """Clear `code` on an entity (SOVD DELETE), so the next report raises it anew."""
+    status, _ = request('DELETE', f'{path}/faults/{code}')
+    assert status in (200, 204, 404), (path, code, status)  # 404: not raised
+
+
 def launch(args, log_path, env):
     """Start `ros2 launch` with `args`, its output in `log_path`, in a process group of its own."""
     with open(log_path, 'a') as log:
