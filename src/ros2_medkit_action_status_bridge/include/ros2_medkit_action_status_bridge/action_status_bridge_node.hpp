@@ -94,6 +94,14 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   /// the goals in the array does not affect the result (any failing goal wins).
   static ActionState derive_state(const action_msgs::msg::GoalStatusArray & msg, bool canceled_is_fault);
 
+  /// The goals of `msg` in a terminal state (SUCCEEDED, ABORTED, CANCELED) whose id
+  /// is not in `seen_terminal`: the goals that finished since the last message.
+  /// An action server keeps finished goals in its status array for its
+  /// result_timeout (15 min by default), so judging every retained goal would let
+  /// an old abort outvote every later success until it expires.
+  static action_msgs::msg::GoalStatusArray new_terminal_goals(const action_msgs::msg::GoalStatusArray & msg,
+                                                              const std::unordered_set<std::string> & seen_terminal);
+
   /// Update the desired per-action state from a message and reconcile it,
   /// acting on the transition only. Returns the state that was reported on
   /// (kFailed on raise, kHealthy on heal) or kUnknown when nothing was reported
@@ -200,6 +208,15 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // so reconcile_pending() retries it on the next rescan instead of dropping it.
   std::map<std::string, DesiredState> desired_state_;
   std::map<std::string, ActionState> last_reported_state_;
+
+  // Ids of the goals already seen in a terminal state, per action, oldest first in
+  // `order`. Bounded per action by dedup_capacity; dropped with the action.
+  // Guarded by state_mutex_.
+  struct SeenTerminal {
+    std::unordered_set<std::string> ids;
+    std::deque<std::string> order;
+  };
+  std::map<std::string, SeenTerminal> seen_terminal_;
   std::mutex state_mutex_;
 
   // Bounded dedup of logged (goal_id:status) keys (LOG suppression only).

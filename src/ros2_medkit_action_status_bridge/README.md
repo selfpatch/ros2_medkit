@@ -36,19 +36,26 @@ generically, by observing the goal-status topic.
 
 ## Per-action state, not per-goal
 
-The fault is a property of the **action**, not of an individual goal. On every
-status message the whole `GoalStatusArray` is scanned for the net state:
+The fault is a property of the **action**, not of an individual goal. An action
+server keeps finished goals in its `GoalStatusArray` for its `result_timeout`
+(15 minutes by default in `rclcpp_action`), so every status message repeats goals
+that were already judged. The bridge therefore judges each message by the goals
+that reached a terminal state since the last message (goal ids it has not seen
+terminal before):
 
-- if **any** goal is `ABORTED` (or `CANCELED` when `canceled_is_fault`), the
-  action is **failed** (order of goals in the array does not matter);
-- otherwise, if the array has terminal goals and none are failing, the action is
-  **healthy**.
+- if **any** of them is `ABORTED` (or `CANCELED` when `canceled_is_fault`), the
+  action is **failed** (goals that finished between two messages cannot be
+  ordered, so a failing one wins);
+- otherwise, if any of them is a non-failing terminal, the action is **healthy**;
+- a message with no newly finished goal changes nothing.
 
 A fault is raised only on the `healthy -> failed` transition and healed only on
-`failed -> healthy`. This means one failed goal cannot heal an action while
-another goal is still failed, and a dropped terminal message cannot leave a
-fault stuck. Per-goal dedup (keyed on `goal_id:status`) only suppresses
-duplicate log lines; it never gates the transition.
+`failed -> healthy`. A goal that succeeds after an abort heals the action even
+while the aborted goal is still in the array, and that retained abort does not
+fail the action again. The first message of an action (the latched array) has no
+goal seen yet, so a goal that aborted before the bridge started is reported. The
+ids of goals already judged are kept per action, up to `dedup_capacity`, and
+dropped with the action.
 
 The bridge tracks the latest observed state (the *desired* state) separately
 from what the FaultManager was actually told. The transition is committed only
@@ -130,7 +137,7 @@ ros2 launch ros2_medkit_action_status_bridge action_status_bridge.launch.py
 | `code_prefix` | `ACTION` | prefix for generated codes |
 | `exclude_actions` | `[]` | action-name substrings to skip |
 | `include_only_actions` | `[]` | if set, only watch these |
-| `dedup_capacity` | `4096` | remembered goal/status log keys |
+| `dedup_capacity` | `4096` | goal ids remembered per action as already judged (and goal/status log keys) |
 
 `exclude_actions` / `include_only_actions` match as **unanchored substrings** of
 the fully-qualified action name (e.g. `nav` matches `/navigate_to_pose`). Use a
@@ -150,9 +157,11 @@ the default), with a warning.
   FaultReporter local filter if needed.
 - **No per-code throttle**: every action-level transition is forwarded.
 - **CANCELED heal semantics**: with `canceled_is_fault`, a canceled action heals
-  on the next non-failing terminal (a later SUCCEEDED), or when the canceled goal
-  ages out of the action server's retained status array and a non-failed terminal
-  remains. It is not healed by an explicit "uncancel" because none exists.
+  on the next goal that finishes without failing (a later SUCCEEDED). It is not
+  healed by an explicit "uncancel" because none exists.
+- **Many goals**: once more than `dedup_capacity` goals of one action have
+  finished while still retained by the server, the oldest ids are forgotten and
+  such a goal would be judged again if it is still in the array.
 - **QoS**: the bridge requests the standard action status QoS (reliable +
   transient_local). A non-standard server (volatile/best-effort) is logged with
   an incompatible-QoS warning rather than silently yielding zero faults.

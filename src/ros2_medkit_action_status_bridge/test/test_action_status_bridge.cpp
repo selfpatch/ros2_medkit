@@ -215,15 +215,66 @@ TEST_F(ActionStatusBridgeTest, Apply_MultiGoalOneArray_OrderIndependent) {
             State::kFailed);
 }
 
-TEST_F(ActionStatusBridgeTest, Apply_HealOnlyWhenFailingGoalAgesOut) {
+TEST_F(ActionStatusBridgeTest, Apply_LaterSuccessHealsWhileAbortIsRetained) {
   auto node = std::make_shared<ActionStatusBridgeNode>();
-  // Failing goal still retained alongside a fresh success: stays failed.
+  EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr), State::kFailed);
+  // The server keeps the finished abort in its array (result_timeout); a goal that
+  // succeeds after it heals the action.
+  EXPECT_EQ(node->apply_message(
+                "/nav", make_array({{1, GoalStatus::STATUS_ABORTED}, {2, GoalStatus::STATUS_SUCCEEDED}}), nullptr),
+            State::kHealthy);
+  // The abort ageing out later changes nothing.
+  EXPECT_EQ(node->apply_message("/nav", one_goal(2, GoalStatus::STATUS_SUCCEEDED), nullptr), State::kUnknown);
+}
+
+TEST_F(ActionStatusBridgeTest, Apply_RetainedAbortDoesNotFailAgain) {
+  auto node = std::make_shared<ActionStatusBridgeNode>();
   EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr), State::kFailed);
   EXPECT_EQ(node->apply_message(
                 "/nav", make_array({{1, GoalStatus::STATUS_ABORTED}, {2, GoalStatus::STATUS_SUCCEEDED}}), nullptr),
+            State::kHealthy);
+  // A new goal starts: the array still holds the old abort, which already voted.
+  EXPECT_EQ(node->apply_message("/nav",
+                                make_array({{1, GoalStatus::STATUS_ABORTED},
+                                            {2, GoalStatus::STATUS_SUCCEEDED},
+                                            {3, GoalStatus::STATUS_EXECUTING}}),
+                                nullptr),
             State::kUnknown);
-  // Failing goal aged out, only the success remains: heals.
-  EXPECT_EQ(node->apply_message("/nav", one_goal(2, GoalStatus::STATUS_SUCCEEDED), nullptr), State::kHealthy);
+  // A new abort fails the action again.
+  EXPECT_EQ(node->apply_message("/nav",
+                                make_array({{1, GoalStatus::STATUS_ABORTED},
+                                            {2, GoalStatus::STATUS_SUCCEEDED},
+                                            {3, GoalStatus::STATUS_ABORTED}}),
+                                nullptr),
+            State::kFailed);
+}
+
+TEST_F(ActionStatusBridgeTest, Apply_NewAbortAndSuccessInOneMessageFail) {
+  auto node = std::make_shared<ActionStatusBridgeNode>();
+  // Two goals that finished between two messages cannot be ordered: any failing one wins.
+  EXPECT_EQ(node->apply_message(
+                "/nav", make_array({{1, GoalStatus::STATUS_SUCCEEDED}, {2, GoalStatus::STATUS_ABORTED}}), nullptr),
+            State::kFailed);
+  EXPECT_EQ(node->apply_message("/nav",
+                                make_array({{1, GoalStatus::STATUS_SUCCEEDED},
+                                            {2, GoalStatus::STATUS_ABORTED},
+                                            {3, GoalStatus::STATUS_SUCCEEDED},
+                                            {4, GoalStatus::STATUS_ABORTED}}),
+                                nullptr),
+            State::kUnknown);  // still failed: no transition
+}
+
+TEST_F(ActionStatusBridgeTest, Apply_GoalSeenRunningThenFinishedIsNew) {
+  auto node = std::make_shared<ActionStatusBridgeNode>();
+  EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_EXECUTING), nullptr), State::kUnknown);
+  EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr), State::kFailed);
+}
+
+TEST_F(ActionStatusBridgeTest, Apply_SeenGoalsArePerAction) {
+  auto node = std::make_shared<ActionStatusBridgeNode>();
+  EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr), State::kFailed);
+  EXPECT_EQ(node->apply_message("/arm", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr), State::kFailed)
+      << "goal ids are tracked per action";
 }
 
 TEST_F(ActionStatusBridgeTest, Apply_Flapping_OnlyNetStateChangesTransition) {
