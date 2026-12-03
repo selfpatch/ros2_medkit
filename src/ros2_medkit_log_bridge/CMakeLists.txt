@@ -38,6 +38,7 @@ find_package(ros2_medkit_fault_reporter REQUIRED)
 # Library target (for testing)
 add_library(log_bridge_lib SHARED
   src/log_bridge_node.cpp
+  src/node_name_resolver.cpp
 )
 
 target_include_directories(log_bridge_lib PUBLIC
@@ -95,6 +96,9 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_log_bridge test/test_log_bridge.cpp)
   target_link_libraries(test_log_bridge log_bridge_lib)
   medkit_target_dependencies(test_log_bridge rclcpp rcl_interfaces ros2_medkit_msgs)
+
+  medkit_add_gtest(test_node_name_resolver test/test_node_name_resolver.cpp)
+  target_link_libraries(test_node_name_resolver log_bridge_lib)
 
   # Integration test (launch_testing): fault_manager + bridge + synthetic /rosout
   install(DIRECTORY test

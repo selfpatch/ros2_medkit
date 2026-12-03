@@ -24,6 +24,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rcl_interfaces/msg/log.hpp"
 #include "ros2_medkit_fault_reporter/fault_reporter.hpp"
+#include "ros2_medkit_log_bridge/node_name_resolver.hpp"
 
 namespace ros2_medkit_log_bridge {
 
@@ -81,6 +82,13 @@ class LogBridgeNode : public rclcpp::Node {
   /// the entity in the SOVD tree. Exposed for unit testing.
   static std::string node_source_id(const std::string & log_name);
 
+  /// The source_id the bridge reports a log line under. With
+  /// resolve_namespaced_nodes on, a logger name that matches a node in the ROS
+  /// graph resolves to that node's FQN ("robot1.planner_server" ->
+  /// "/robot1/planner_server"); otherwise, and on no match, node_source_id().
+  /// Exposed for unit testing.
+  std::string source_id_for(const std::string & log_name);
+
   /// FNV-1a 32-bit hash, fixed spec, emitted as 8 lowercase hex chars. Exposed
   /// for unit testing so a known input asserts a known constant.
   static std::string fnv1a_hex(const std::string & in);
@@ -135,6 +143,9 @@ class LogBridgeNode : public rclcpp::Node {
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
   // their /rosout lines feed back into faults about medkit itself.
   bool exclude_medkit_stack_;
+  // Set only when resolve_namespaced_nodes is true; null keeps today's
+  // first-segment rule for every log line.
+  std::unique_ptr<NodeNameResolver> resolver_;
 };
 
 }  // namespace ros2_medkit_log_bridge
