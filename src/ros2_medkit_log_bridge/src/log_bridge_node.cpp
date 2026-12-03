@@ -273,14 +273,22 @@ bool LogBridgeNode::map_level_to_severity(uint8_t log_level, uint8_t severity_fl
 
 std::string LogBridgeNode::normalize_message(const std::string & message) {
   // Collapse anything that varies per-occurrence (numbers, hex, paths) so the
-  // same logical message hashes to the same code. Keep only lowercase letters
-  // and single spaces between word runs.
+  // same logical message hashes to the same code. Keep letters and single
+  // spaces between word runs.
+  //
+  // Every byte of a non-ASCII UTF-8 character is >= 0x80 and is kept as part of
+  // a word: a message in Japanese, Arabic or Cyrillic would otherwise lose all
+  // its words and share one code with every other such message from the node.
+  // Only ASCII letters are lowercased, so ASCII messages normalize as before.
   std::string out;
   out.reserve(message.size());
   bool last_space = true;
   for (char c : message) {
     const auto uc = static_cast<unsigned char>(c);
-    if (std::isalpha(uc)) {
+    if (uc >= 0x80) {
+      out += c;
+      last_space = false;
+    } else if (std::isalpha(uc)) {
       out += static_cast<char>(std::tolower(uc));
       last_space = false;
     } else {
@@ -297,7 +305,9 @@ std::string LogBridgeNode::normalize_message(const std::string & message) {
   }
 
   // Drop isolated single-letter tokens (e.g. "host A" / "host B" enumerations)
-  // so an otherwise-identical message does not fragment into many codes.
+  // so an otherwise-identical message does not fragment into many codes. The
+  // length is in bytes, so a one-character non-ASCII word (a CJK word is often
+  // one character) is kept.
   std::string filtered;
   filtered.reserve(out.size());
   size_t i = 0;
