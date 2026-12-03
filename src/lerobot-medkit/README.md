@@ -32,8 +32,11 @@ lerobot-medkit-config > medkit.yaml        # every key, with its default
 lerobot-medkit-rollout --medkit.config=medkit.yaml --robot.id=arm1 <lerobot-rollout arguments>
 ```
 
-`lerobot-medkit-rollout` is `lerobot-rollout` with the monitor attached once the
-policy is loaded and the robot is connected. From your own loop:
+`lerobot-medkit-rollout` is `lerobot-rollout` with the monitor attached at the
+start of the strategy's setup, once the policy is loaded and the robot is
+connected, or as the strategy fails to construct. A failure from there on is
+reported; one while loading the policy or connecting the robot is not. From your
+own loop:
 
 ```python
 import lerobot_medkit
@@ -102,6 +105,14 @@ With `topics.enabled` (the default), these topics appear on the policy app under
 They exist only while the policy runs, so record them with
 `snapshots.rosbag.topics: all`. The fault manager leaves out topics named like
 images; to record them, list them in `include_topics`.
+
+Each run starts new publishers, and what they send before the fault manager's
+subscriptions match them is not recorded. So `lerobot-medkit-rollout` holds
+LeRobot's loop until the fault manager is found and its subscriptions on these
+topics have matched, at most `topics.wait_for_recorder_sec` (10 s; 0: no wait),
+with one warning when it gives up. A shutdown signal ends the wait at once. A
+fault manager that records none of these topics makes every run wait the full
+time: set `wait_for_recorder_sec: 0` there.
 
 ## Cost
 

@@ -34,3 +34,7 @@ lerobot_medkit:
     namespace: ""
     image_period_sec: 1.0       # at most one image per camera this often
     image_bytes_per_sec: 131072 # all cameras together; each image taken down to fit
+    # lerobot-medkit-rollout starts the loop once the fault manager receives these
+    # topics, or after this long; 0: no wait. A fault manager that records none of
+    # them makes every run wait this long: set 0 there.
+    wait_for_recorder_sec: 10.0

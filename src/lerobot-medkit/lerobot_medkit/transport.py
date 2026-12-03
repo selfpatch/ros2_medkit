@@ -20,6 +20,21 @@ implements the same methods.
 """
 
 import abc
+import dataclasses
+
+
+@dataclasses.dataclass
+class RecorderWait:
+    """What `Transport.wait_for_recorder` saw. Times in seconds from the start of the wait."""
+
+    found: bool = True  # the fault manager was found
+    # topic -> (matched, subscriptions) for each topic it does not receive yet;
+    # (0, 0): the fault manager does not subscribe to it
+    unmatched: dict = dataclasses.field(default_factory=dict)
+    found_after: float = None  # None: nothing to wait for, or not found
+    subscribed_after: float = None  # the first subscription on any of the topics
+    waited: float = 0.0
+    stopped: bool = False  # `stop` was set before the wait ended
 
 
 class Transport(abc.ABC):
@@ -52,6 +67,17 @@ class Transport(abc.ABC):
 
     def publish_number(self, topic, value):
         """Publish one float (an inference time in ms) on `topic`."""
+
+    def open_topics(self, kinds):
+        """Get ready to publish on each topic of `kinds`: {topic: 'array' | 'image' | 'number'}."""
+
+    def wait_for_recorder(self, topics, timeout_sec, stop=None):
+        """Wait up to `timeout_sec` until the fault manager is found and receives `topics`.
+
+        `stop` (a threading.Event) ends the wait as soon as it is set. Returns a
+        RecorderWait. A backend with no recorder to wait for returns at once.
+        """
+        return RecorderWait()
 
     def close(self):
         """Release what the backend holds."""

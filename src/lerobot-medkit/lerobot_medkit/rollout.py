@@ -17,9 +17,16 @@
     lerobot-medkit-rollout --medkit.config=medkit.yaml <lerobot-rollout arguments>
 
 Every other argument goes to `lerobot-rollout` unchanged. The monitor is
-attached right after `lerobot-rollout` has loaded the policy and connected
-the robot, with both. Remote inference has no local policy: the monitor is
-then not attached, with a warning.
+attached at the start of the strategy's setup, once `lerobot-rollout` has
+loaded the policy and connected the robot, with both. Remote inference has no
+local policy: the monitor is then not attached, with a warning. After the
+setup, LeRobot's loop starts once the fault manager receives the monitor's
+topics, or after `topics.wait_for_recorder_sec` (`Monitor.wait_for_recorder`),
+or at once on a shutdown signal. LeRobot calls the setup inside the `try`
+whose `finally` tears the strategy down: a second signal while the monitor
+attaches or waits exits through that teardown, as in the loop. A strategy
+that fails to construct (LeRobot's `create_strategy`, before that `try`) has
+the monitor attached then, so its failure is reported too.
 
 When the run ends on a failure once the monitor is attached (an exit code
 other than 0, or an exception), the monitor raises `ROLLOUT_FAILED` on
@@ -65,23 +72,27 @@ def _split_args(argv):
 
 
 def install(config_path, rollout_module=None):
-    """Make `rollout_module.build_rollout_context` attach a monitor. Returns the holder."""
+    """Make `rollout_module`'s strategies attach a monitor in their setup. Returns the holder."""
     from lerobot_medkit import attach, load
 
     if rollout_module is None:
         from lerobot.scripts import lerobot_rollout as rollout_module
 
     config = load(config_path)
-    original = rollout_module.build_rollout_context
+    original = rollout_module.create_strategy
+    original_build = rollout_module.build_rollout_context
     holder = {}
     _watch_shutdown_signals(rollout_module, holder)
 
     def build_rollout_context(*args, **kwargs):
-        ctx = original(*args, **kwargs)
+        holder['built'] = ctx = original_build(*args, **kwargs)
+        return ctx
+
+    def attach_to(ctx):
         policy = ctx.policy.policy
         if policy is None:
             logger.warning('lerobot_medkit: remote inference, no local policy to monitor')
-            return ctx
+            return None
         robot = ctx.hardware.robot_wrapper.inner
         holder['monitor'] = monitor = attach(
             policy, config, robot=robot, postprocess=getattr(ctx.policy, 'postprocessor', None)
@@ -94,9 +105,34 @@ def install(config_path, rollout_module=None):
             robot,
             monitor.component_id,
         )
-        return ctx
+        return monitor
+
+    def create_strategy(*args, **kwargs):
+        try:
+            strategy = original(*args, **kwargs)
+        except Exception:  # noqa: B902 - raised again unchanged
+            # Attached now, so main() reports the failure as ROLLOUT_FAILED.
+            if 'built' in holder:
+                try:
+                    attach_to(holder['built'])
+                except Exception:  # noqa: B902 - the strategy's error is the one to raise
+                    logger.exception('lerobot_medkit: not attached to report the failure')
+            raise
+        setup = strategy.setup
+
+        def setup_with_monitor(ctx):
+            monitor = attach_to(ctx)
+            setup(ctx)
+            if monitor is not None:
+                # Before LeRobot's loop: so the recordings hold the run from its first step.
+                runtime = getattr(ctx, 'runtime', None)
+                monitor.wait_for_recorder(stop=getattr(runtime, 'shutdown_event', None))
+
+        strategy.setup = setup_with_monitor
+        return strategy
 
     rollout_module.build_rollout_context = build_rollout_context
+    rollout_module.create_strategy = create_strategy
     return holder
 
 
@@ -175,6 +211,7 @@ def _watch_shutdown_signals(rollout_module, holder):
         holder.setdefault('stopped_by', signum)
 
     class WatchedSignalHandler(handler_class):
+
         def _register_handlers(self):
             super()._register_handlers()
             for name in SHUTDOWN_SIGNALS:

@@ -47,6 +47,12 @@ policy app (entities.topic_names), for the fault manager's recordings:
   through `postprocess` (the policy's postprocessor);
 - the time of each model inference.
 
+`attach()` makes the publishers of these topics. `wait_for_recorder()` waits,
+at most `topics.wait_for_recorder_sec`, until the fault manager is found and
+its subscriptions match them: what a new run publishes before that is not
+recorded. lerobot-medkit-rollout calls it after the strategy's setup, before
+LeRobot's loop, with LeRobot's shutdown event as `stop`.
+
 The inferences an engine runs to warm up (`warming_up`, set by
 lerobot-medkit-rollout for the asynchronous engine) are neither timed nor
 published: their actions are thrown away.
@@ -270,6 +276,8 @@ class PolicyMonitor:
         if self._attached:
             raise RuntimeError('already attached')
         self._transport.describe(self.setup)
+        if self._config.topics.enabled:
+            self._transport.open_topics(self._topic_kinds())
         # A run that starts passes what the previous run of this component left raised.
         self._transport.pass_fault(self.code('ROLLOUT_FAILED'), self.component_id)
         self._warn_on_window()
@@ -288,6 +296,62 @@ class PolicyMonitor:
             setattr(self._policy, name, wrapper(original))
         self._attached = True
         return self
+
+    def wait_for_recorder(self, stop=None):
+        """Wait up to topics.wait_for_recorder_sec until the fault manager receives the topics.
+
+        Call it after `attach()` and before the loop: what is published before the
+        fault manager's subscriptions match a new run's publishers is not recorded.
+        `stop` (a threading.Event, such as LeRobot's shutdown event) ends the wait at
+        once. Returns True when it receives them (one info line with the times); else
+        logs one line and returns False.
+        """
+        timeout = self._config.topics.wait_for_recorder_sec
+        if not self._config.topics.enabled or timeout <= 0:
+            return True
+        wait = self._transport.wait_for_recorder(list(self._topics.values()), timeout, stop)
+        if wait.stopped:
+            logger.info(
+                'lerobot_medkit: stopped while waiting for the fault manager, after %.2f s',
+                wait.waited,
+            )
+            return False
+        if wait.found and not wait.unmatched:
+            if wait.found_after is not None:
+                logger.info(
+                    'lerobot_medkit: the fault manager receives the topics: starting after '
+                    '%.2f s (fault manager found after %.2f s, first subscription after %s)',
+                    wait.waited,
+                    wait.found_after,
+                    'none' if wait.subscribed_after is None else f'{wait.subscribed_after:.2f} s',
+                )
+            return True
+        if not wait.found:
+            what = 'the fault manager was not found'
+        else:
+            what = 'not received: ' + ', '.join(
+                f'{topic} (no subscription of the fault manager)' if subscriptions == 0
+                else f'{topic} ({matched} of {subscriptions} subscriptions matched)'
+                for topic, (matched, subscriptions) in sorted(wait.unmatched.items())
+            )
+        logger.warning(
+            'lerobot_medkit: starting after %.1f s (topics.wait_for_recorder_sec), %s: '
+            'recordings can miss the first steps of this run',
+            timeout,
+            what,
+        )
+        return False
+
+    def _topic_kinds(self):
+        kinds = {}
+        for key, topic in self._topics.items():
+            if str(key).startswith(IMAGE_PREFIX):
+                kinds[topic] = 'image'
+            elif key == 'inference_ms':
+                kinds[topic] = 'number'
+            else:
+                kinds[topic] = 'array'
+        return kinds
 
     def detach(self):
         self._attached = False
@@ -634,8 +698,17 @@ def attach(policy, config, robot=None, transport=None, postprocess=None):
         config = config_module.load(config)
     elif isinstance(config, dict):
         config = config_module.from_dict(config)
-    if transport is None:
-        transport = make_transport(config, entities.component_id(config, robot))
-    return PolicyMonitor(
-        policy, config, transport, robot=robot, postprocess=postprocess
-    ).attach()
+    own = transport is None
+    monitor = None
+    try:
+        if own:
+            transport = make_transport(config, entities.component_id(config, robot))
+        monitor = PolicyMonitor(policy, config, transport, robot=robot, postprocess=postprocess)
+        return monitor.attach()
+    except BaseException:
+        # Failed or interrupted (a second Ctrl-C): undo it, the caller gets no monitor.
+        if monitor is not None:
+            monitor.detach()
+        if own and transport is not None:
+            transport.close()
+        raise

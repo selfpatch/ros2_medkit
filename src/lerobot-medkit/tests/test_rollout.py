@@ -44,10 +44,22 @@ def fake_rollout_module(policy, robot_=None):
         return types.SimpleNamespace(
             policy=types.SimpleNamespace(policy=policy),
             hardware=types.SimpleNamespace(robot_wrapper=types.SimpleNamespace(inner=robot_)),
+            runtime=types.SimpleNamespace(cfg=cfg, shutdown_event=shutdown_event),
             cfg=cfg,
         )
 
-    return types.SimpleNamespace(build_rollout_context=build_rollout_context)
+    def create_strategy(config):
+        return types.SimpleNamespace(setup=lambda ctx: None)
+
+    return types.SimpleNamespace(
+        build_rollout_context=build_rollout_context, create_strategy=create_strategy
+    )
+
+
+def set_up(module, ctx):
+    """Run the strategy's setup, as lerobot_rollout.rollout() does once the context is built."""
+    module.create_strategy('strategy').setup(ctx)
+    return ctx
 
 
 @pytest.fixture
@@ -62,8 +74,9 @@ def test_install_attaches_with_the_policy_and_the_robot(config_file, monkeypatch
     monkeypatch.setattr('lerobot_medkit.monitor.make_transport', lambda c, cid: transport)
     module = fake_rollout_module(FakePolicy(), robot('arm7'))
     holder = rollout.install(config_file, rollout_module=module)
-    assert 'monitor' not in holder  # nothing attached until the context is built
     ctx = module.build_rollout_context('cfg', None)
+    assert 'monitor' not in holder  # nothing attached until the strategy's setup
+    set_up(module, ctx)
     assert ctx.cfg == 'cfg'
     assert holder['monitor'].attached
     assert transport.setups[0]['component']['id'] == 'arm7-lerobot'
@@ -72,8 +85,8 @@ def test_install_attaches_with_the_policy_and_the_robot(config_file, monkeypatch
 def test_install_skips_remote_inference(config_file):
     module = fake_rollout_module(None, robot())
     holder = rollout.install(config_file, rollout_module=module)
-    module.build_rollout_context('cfg', None)
-    assert holder == {}
+    set_up(module, module.build_rollout_context('cfg', None))
+    assert 'monitor' not in holder and 'context' not in holder
 
 
 def test_main_requires_the_config():
@@ -94,6 +107,7 @@ def run_main(monkeypatch, config_file, engine_failed, exit_code, raise_=None, ha
         ctx = module.build_rollout_context('cfg', None)
         ctx.policy.inference = engine
         ctx.hardware.robot_wrapper.hardware_failure = hardware
+        set_up(module, ctx)
         if raise_ is not None:
             raise raise_
         if exit_code is not None:
@@ -233,6 +247,7 @@ def run_stopped(monkeypatch, config_file, sent, failed_before=False, failed_afte
         ctx = module.build_rollout_context('cfg', handler.shutdown_event)
         ctx.policy.inference = engine
         wrapper = ctx.hardware.robot_wrapper = LockedRobotWrapper()
+        set_up(module, ctx)
         engine.failed = failed_before
         for signum in sent:
             wrapper.in_get_observation = True  # the signal lands mid-observation
@@ -300,6 +315,7 @@ def test_a_failure_while_it_stops_is_not_reported(monkeypatch, config_file, sign
 
 def test_a_signal_while_the_monitor_closes_waits_for_it(monkeypatch, config_file, signals):
     class SignalledOnClose(MemoryTransport):
+
         def close(self):
             os.kill(os.getpid(), signal.SIGINT)  # a second signal, mid close
             self.closed = True
@@ -337,7 +353,7 @@ def test_rollout_publishes_what_the_engine_hands_the_robot(config_file, monkeypa
     module.build_rollout_context = with_engine
     holder = rollout.install(config_file, rollout_module=module)
     # transport: none in the file; the monitor's topics go to the test's transport.
-    ctx = module.build_rollout_context('cfg', None)
+    ctx = set_up(module, module.build_rollout_context('cfg', None))
     monitor = holder['monitor']
     assert monitor.actions_from_engine and monitor.warming_up()
     warmup.set()

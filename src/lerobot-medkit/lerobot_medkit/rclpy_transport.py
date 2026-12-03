@@ -20,7 +20,18 @@ the fault manager's `ReportFault` service, with the entity they belong to as
 `source_id`. What the policy got and did goes on plain topics, for the fault
 manager's recordings: arrays as `std_msgs/Float32MultiArray` (one labelled
 dimension), images as `sensor_msgs/Image` `32FC<channels>` (height x width x
-channels), numbers as `std_msgs/Float32`. Each publisher is made on first use.
+channels), numbers as `std_msgs/Float32`. Each publisher is made by
+`open_topics()`, else on first use.
+
+`wait_for_recorder()` waits until the fault manager's report service is found
+and every subscription the graph shows on the topics has matched their
+publishers. Only the subscriptions of the fault manager (the node that serves
+the report service) say a topic is recorded; another subscriber, such as a
+`ros2 topic echo`, does not. While the fault manager subscribes to none of the
+topics (it has not scanned a run's new topics yet), the wait holds for its
+first subscription; then a topic it still does not subscribe to holds it
+`NEW_TOPIC_GRACE_SEC` more, as one scan subscribes all the new topics a fault
+manager records. A set `stop` event ends it at once.
 
 Fault reports never block the caller. They go into a queue that a timer sends
 one at a time, oldest first, so a fault seen while the fault manager is
@@ -48,7 +59,14 @@ import json
 import threading
 import time
 
-from lerobot_medkit.transport import Transport
+from lerobot_medkit.transport import RecorderWait, Transport
+
+# Two of the fault manager's 500 ms topic rescans (rosbag_capture.cpp, discovery timer).
+NEW_TOPIC_GRACE_SEC = 1.0
+
+
+def _fqn(name, namespace):
+    return f"{namespace.rstrip('/')}/{name}"
 
 
 class _Report:
@@ -109,26 +127,8 @@ class RclpyTransport(Transport):
         self._context = None
         self._executor = None
         self._thread = None
+        self._node = None
         self._own = node is None
-        if self._own:
-            from rclpy.executors import SingleThreadedExecutor
-            from rclpy.signals import SignalHandlerOptions
-
-            self._context = rclpy.Context()
-            rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
-            try:
-                node = rclpy.create_node(node_name, namespace='/', context=self._context)
-            except BaseException:
-                self._context.try_shutdown()
-                raise
-        self._node = node
-        qos = QoSProfile(
-            depth=1,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        self._setup_pub = node.create_publisher(String, setup_topic, qos)
-        self._client = node.create_client(ReportFault, report_service)
         self._ack_timeout = ack_timeout_sec
         self._retry_sec = retry_sec
         self._max_attempts = max_attempts
@@ -141,12 +141,34 @@ class RclpyTransport(Transport):
         self._checks = 0
         self._settle_sec = settle_sec
         self._ready_since = None  # when the service was last seen appearing
-        self._timer = node.create_timer(0.1, self._flush)
         if self._own:
-            self._executor = SingleThreadedExecutor(context=self._context)
-            self._executor.add_node(node)
-            self._thread = threading.Thread(target=self._spin, name=node_name, daemon=True)
-            self._thread.start()
+            from rclpy.executors import SingleThreadedExecutor
+            from rclpy.signals import SignalHandlerOptions
+
+            self._context = rclpy.Context()
+            rclpy.init(context=self._context, signal_handler_options=SignalHandlerOptions.NO)
+        try:
+            if self._own:
+                node = rclpy.create_node(node_name, namespace='/', context=self._context)
+            self._node = node
+            qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self._setup_pub = node.create_publisher(String, setup_topic, qos)
+            self._client = node.create_client(ReportFault, report_service)
+            self._timer = node.create_timer(0.1, self._flush)
+            if self._own:
+                self._executor = SingleThreadedExecutor(context=self._context)
+                self._executor.add_node(node)
+                self._thread = threading.Thread(target=self._spin, name=node_name, daemon=True)
+                self._thread.start()
+        except BaseException:
+            # Failed or interrupted (a second Ctrl-C) half way: release what is made.
+            if self._own:
+                self._release()
+            raise
 
     @property
     def node(self):
@@ -184,6 +206,80 @@ class RclpyTransport(Transport):
         from sensor_msgs.msg import Image
 
         return self._publisher(topic, Image).get_subscription_count() > 0
+
+    def open_topics(self, kinds):
+        from sensor_msgs.msg import Image
+        from std_msgs.msg import Float32, Float32MultiArray
+
+        types = {'array': Float32MultiArray, 'image': Image, 'number': Float32}
+        for topic, kind in kinds.items():
+            self._publisher(topic, types[kind])
+
+    def wait_for_recorder(self, topics, timeout_sec, stop=None):
+        """Wait until the fault manager is found and receives `topics` (see the module doc)."""
+        if stop is None:
+            stop = threading.Event()
+        start = time.monotonic()
+        deadline = start + timeout_sec
+        found_at = subscribed_at = None
+        recorders = set()  # the nodes that serve the report service
+
+        def wait(found, unmatched, now, stopped=False):
+            def after(at):
+                return None if at is None else at - start
+
+            return RecorderWait(
+                found, unmatched, after(found_at), after(subscribed_at), now - start, stopped
+            )
+
+        while True:
+            now = time.monotonic()
+            if stop.is_set():
+                return wait(found_at is not None, {}, now, stopped=True)
+            if found_at is None and self._client.service_is_ready():
+                found_at = now
+            if found_at is not None and not recorders:
+                recorders = self._report_service_nodes()
+            unmatched, unseen = {}, []
+            for topic in topics:
+                publisher = self._publishers.get(topic)
+                if publisher is None:
+                    continue  # not opened: nothing of it to match
+                infos = self._node.get_subscriptions_info_by_topic(topic)
+                recorded = any(_fqn(i.node_name, i.node_namespace) in recorders for i in infos)
+                matched = publisher.get_subscription_count()
+                if recorded and subscribed_at is None:
+                    subscribed_at = now
+                if matched < len(infos):
+                    unmatched[topic] = (matched, len(infos))
+                elif not recorded:
+                    unseen.append(topic)
+            # One scan of the fault manager subscribes all new topics it records.
+            unseen_due = unseen and (
+                subscribed_at is None or now - subscribed_at < NEW_TOPIC_GRACE_SEC
+            )
+            if found_at is not None and not unmatched and not unseen_due:
+                return wait(True, {}, now)
+            if now >= deadline:
+                if subscribed_at is None:
+                    unmatched.update((topic, (0, 0)) for topic in unseen)
+                return wait(found_at is not None, unmatched, now)
+            # Discovery and matching run on DDS threads: this polls their result.
+            stop.wait(0.02)
+
+    def _report_service_nodes(self):
+        """Return the fully qualified names of the nodes that serve the report service."""
+        from rclpy.node import NodeNameNonExistentError
+
+        service, nodes = self._client.service_name, set()
+        for name, namespace in self._node.get_node_names_and_namespaces():
+            try:
+                served = self._node.get_service_names_and_types_by_node(name, namespace)
+            except NodeNameNonExistentError:  # gone since the list was read
+                continue
+            if any(served_name == service for served_name, _ in served):
+                nodes.add(_fqn(name, namespace))
+        return nodes
 
     def publish_array(self, topic, values, labels=()):
         from std_msgs.msg import Float32MultiArray, MultiArrayDimension
@@ -247,10 +343,17 @@ class RclpyTransport(Transport):
             for publisher in self._publishers.values():
                 self._node.destroy_publisher(publisher)
             return
-        self._executor.shutdown(timeout_sec=1.0)
-        self._node.destroy_node()
+        self._release()
+
+    def _release(self):
+        """End the own context: its executor, node and spin thread."""
+        if self._executor is not None:
+            self._executor.shutdown(timeout_sec=1.0)
+        if self._node is not None:
+            self._node.destroy_node()
         self._context.try_shutdown()
-        self._thread.join(timeout=2.0)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
     def _spin(self):
         from rclpy.executors import ExternalShutdownException
