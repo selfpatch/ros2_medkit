@@ -134,6 +134,14 @@ curl -s localhost:8080/api/v1/apps/so101_sim/bulk-data/rosbags | jq '.items[] | 
 curl -OJ localhost:8080/api/v1/components/so101-lerobot/bulk-data/rosbags/<id>
 ```
 
+Each run of `lerobot-medkit-rollout` starts new publishers, and what they send
+before the fault manager's subscriptions match them is not recorded. So a run
+waits for that before its first step: lerobot-medkit for the policy app's topics
+(`topics.wait_for_recorder_sec`, 10 s), the robot plugin for its command publisher
+(`--robot.match_nodes=[/fault_manager]`, `match_timeout_s`, 10 s). A Ctrl-C ends
+lerobot-medkit's wait at once, and the robot plugin's when it comes while
+`connect()` runs.
+
 Limits: the fault manager has one buffer, so a fault less than 60 s after
 another one gets only the time since that one. A failed attempt (about 100 s on
 a laptop CPU) keeps only its last 60 s. The raw cameras (about 14 MB/s) would
@@ -150,6 +158,7 @@ recorded instead.
 | Action | joint position targets, sent as `sensor_msgs/JointState` in radians |
 | Pairing | joint states and images with the same stamp form one observation; each action carries that stamp |
 | Waiting | `get_observation()` waits up to 2 s for a new observation, then repeats the last one (`observation_repeated`, which lerobot-medkit does not count as frozen) |
+| First command | `connect()` waits, up to `match_timeout_s` (10 s), until the command publisher has matched every subscription on the command topic, those of `match_nodes` among them (the example passes `/fault_manager`); a shutdown signal at any point in `connect()` ends the wait at once |
 | Cameras | `camera_sources`: the node that publishes each camera, read from the ROS graph |
 
 Its options are in `lerobot_robot_so101_ros/config.py`.

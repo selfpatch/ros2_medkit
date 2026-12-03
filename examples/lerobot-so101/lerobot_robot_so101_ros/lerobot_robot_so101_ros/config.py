@@ -64,3 +64,10 @@ class SO101ROSConfig(RobotConfig):
     # get_observation() waits this long for an observation newer than the last one,
     # then returns the last one again (the driver holds the arm meanwhile).
     step_timeout_s: float = 2.0
+    # connect() then waits, at most match_timeout_s, until the command publisher has
+    # matched every subscription the graph shows on the command topic, those of these
+    # nodes (fully qualified: /fault_manager) among them: a command sent before a
+    # subscription matches never reaches it. 0 to 120; 0: no wait. A shutdown signal
+    # at any point in connect() ends it.
+    match_nodes: list[str] = field(default_factory=list)
+    match_timeout_s: float = 10.0

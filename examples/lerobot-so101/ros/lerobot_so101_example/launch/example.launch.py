@@ -69,6 +69,8 @@ def rollout_command(config):
         '--fps=50',
         # The runner puts the scene back for the next attempt.
         '--return_to_initial_position=false',
+        # The first command waits for the fault manager: its recording holds it.
+        '--robot.match_nodes=[/fault_manager]',
         f'--task={TASK}',
     ]
     if revision:
