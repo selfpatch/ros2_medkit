@@ -22,13 +22,16 @@ __version__ = '0.7.2'
 from lerobot_medkit.config import default_yaml, from_dict, load, MedkitConfig  # noqa: E402
 from lerobot_medkit.entities import component_id, fault_code  # noqa: E402
 from lerobot_medkit.monitor import attach, make_transport, PolicyMonitor  # noqa: E402
-from lerobot_medkit.transport import MemoryTransport, NullTransport, Transport  # noqa: E402
+from lerobot_medkit.transport import (  # noqa: E402
+    MemoryTransport, NullTransport, RecorderWait, Transport
+)
 
 __all__ = [
     'MedkitConfig',
     'MemoryTransport',
     'NullTransport',
     'PolicyMonitor',
+    'RecorderWait',
     'Transport',
     'attach',
     'component_id',

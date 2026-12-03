@@ -149,6 +149,12 @@ class TopicsConfig:
     # time go at every step and inference (a few kB/s).
     image_period_sec: float = 1.0
     image_bytes_per_sec: int = 131072
+    # Each run starts new publishers: what they send before the fault manager's
+    # subscriptions match them is not recorded. lerobot-medkit-rollout starts the loop
+    # once they match, or after this long (DDS discovery of the fault manager takes
+    # seconds on a loaded CPU). A fault manager that records none of these topics
+    # makes every run wait this long, with a warning: set 0 there. 0: no wait.
+    wait_for_recorder_sec: float = 10.0
 
     def validate(self, where):
         _expect(f'{where}.enabled', self.enabled, bool)
@@ -162,6 +168,7 @@ class TopicsConfig:
             )
         _number(f'{where}.image_period_sec', self.image_period_sec, 0.01, 3600.0)
         _integer(f'{where}.image_bytes_per_sec', self.image_bytes_per_sec, 1024, 10**8)
+        _number(f'{where}.wait_for_recorder_sec', self.wait_for_recorder_sec, 0.0, 120.0)
 
 
 @dataclasses.dataclass
