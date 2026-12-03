@@ -885,6 +885,10 @@ if(BUILD_TESTING)
     OpenSSL::SSL
     OpenSSL::Crypto
   )
+  if(APPLE)
+    # Uses gateway symbols (send_json, ResourceChangeNotifier) provided at load time.
+    target_link_options(test_data_provider_plugin PRIVATE "SHELL:-undefined dynamic_lookup")
+  endif()
   install(TARGETS test_data_provider_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
   # Demo commercial-bridge-shaped plugin: IntrospectionProvider ONLY, live
