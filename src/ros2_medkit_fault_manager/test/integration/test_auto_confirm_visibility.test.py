@@ -137,6 +137,17 @@ class TestAutoConfirmVisibility(unittest.TestCase):
             assert cls.list_client.wait_for_service(timeout_sec=30.0), \
                 'list_faults service not available'
 
+            # Primers that change nothing: an empty fault_code is rejected before
+            # any state changes, and ListFaults only reads.
+            primers = [
+                (cls.report_client, ReportFault.Request()),
+                (cls.snapshot_client, GetSnapshots.Request()),
+                (cls.list_client, ListFaults.Request()),
+            ]
+            for client, request in primers:
+                assert cls._wait_until_answered(client, request), \
+                    f'{client.srv_name} never answered a call'
+
             # The publisher uses volatile durability, so an event sent before the
             # subscription matches is lost. Without this wait an assertion that
             # no event arrived could pass because nothing was listening yet.
@@ -150,6 +161,22 @@ class TestAutoConfirmVisibility(unittest.TestCase):
         except Exception:
             rclpy.shutdown()
             raise
+
+    @classmethod
+    def _wait_until_answered(cls, client, request, timeout_sec=30.0):
+        """
+        Call until one call is answered; return whether one was.
+
+        wait_for_service sees only the request path. A reply sent before the
+        manager has matched this client's reply reader is dropped.
+        """
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(cls.node, future, timeout_sec=2.0)
+            if future.done():
+                return True
+        return False
 
     @classmethod
     def _on_event(cls, msg):
