@@ -36,14 +36,24 @@ above a severity floor to the FaultManager:
   upper-snake of `source_id`. The 8-hex hash is never truncated; if the 64-char
   cap is hit the node part is trimmed instead.
 
-> Namespaced-node limitation: `Log.name` encodes a node's namespace with the same
-> `.` separator as a sub-logger suffix, so the two are indistinguishable from the
-> string alone. `source_id` takes the first dotted segment, which is right for a
-> non-namespaced node with a sub-logger but collapses a namespaced node
-> (`robot1.planner_server` -> `/robot1`) to its namespace, so same-named nodes in
-> different namespaces share one code. Multi-robot fleets typically isolate robots
-> by `ROS_DOMAIN_ID` (one gateway per robot, federated by peer aggregation), which
-> sidesteps this.
+### Namespaced nodes
+
+`Log.name` encodes a node's namespace with the same `.` separator as a
+sub-logger suffix, so the two are indistinguishable from the string alone. By
+default `source_id` takes the first dotted segment, which is right for a
+non-namespaced node with a sub-logger but collapses a namespaced node
+(`robot1.planner_server` -> `/robot1`) to its namespace, so same-named nodes in
+different namespaces share one code.
+
+Set `resolve_namespaced_nodes: true` to find the node in the ROS graph instead.
+The bridge then takes the longest dotted prefix of `Log.name` that is a node in
+the graph: `robot1.planner_server.costmap` -> `/robot1/planner_server` when that
+node is running. When no node matches (it has not been discovered yet, or it
+already left the graph), the first-segment rule above applies. A miss reloads
+the node list from the graph at most once per second. Logger names without a
+`.` are never looked up. Turning it on changes the `source_id` and fault codes
+of namespaced nodes, so faults already stored under the namespace keep their
+old code.
 
 ## Forwarding, the LocalFilter, and confirmation
 
@@ -94,6 +104,7 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
 | `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables |
+| `resolve_namespaced_nodes` | `false` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; see [Namespaced nodes](#namespaced-nodes) |
 | `exclude_medkit_stack` | `true` | skip medkit's own infrastructure nodes (`fault_manager`, gateway, the other bridges) so their logs do not feed back as faults; set `false` to debug medkit's own logs |
 
 `exclude_nodes` / `include_only_nodes` match as **unanchored substrings**

@@ -87,11 +87,30 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
+    # A bridge that finds the logging node in the ROS graph. include_only_nodes
+    # takes the resolved FQN, so '/cell_7/' keeps this bridge out of the other
+    # tests and only lets a namespaced node through once it is resolved (the
+    # first-segment rule would give '/cell_7', which does not match).
+    resolving_bridge_node = launch_ros.actions.Node(
+        package='ros2_medkit_log_bridge',
+        executable='log_bridge_node',
+        name='log_bridge_resolving',
+        output='screen',
+        parameters=[{
+            'report_cooldown_sec': 0.0,
+            'resolve_namespaced_nodes': True,
+            'include_only_nodes': ['/cell_7/'],
+        }],
+        sigterm_timeout='30',
+        sigkill_timeout='15',
+    )
+
     return (
         LaunchDescription([
             fault_manager_node,
             log_bridge_node,
             bad_params_bridge_node,
+            resolving_bridge_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {
@@ -132,6 +151,9 @@ class TestLogBridgeIntegration(unittest.TestCase):
     def setUpClass(cls):
         rclpy.init()
         cls.node = Node('test_log_bridge_client')
+        # A namespaced node that is in the graph, so the resolving bridge can
+        # find it. Its log lines are published by hand below under its name.
+        cls.station_node = Node('qa_edge', namespace='/cell_7/line_b/station_03')
         cls.rosout_pub = cls.node.create_publisher(Log, '/rosout', 10)
         cls.list_faults_client = cls.node.create_client(
             ListFaults, '/fault_manager/list_faults'
@@ -143,15 +165,16 @@ class TestLogBridgeIntegration(unittest.TestCase):
         # discovered us yet, the first log we publish is dropped before the
         # subscription exists and its fault never appears (the later tests still
         # pass because discovery has completed by then). Poll the matched
-        # subscription count instead.
+        # subscription count instead: all three bridges subscribe to /rosout.
         deadline = time.time() + 15.0
-        while cls.rosout_pub.get_subscription_count() < 1 and time.time() < deadline:
+        while cls.rosout_pub.get_subscription_count() < 3 and time.time() < deadline:
             rclpy.spin_once(cls.node, timeout_sec=0.1)
-        assert cls.rosout_pub.get_subscription_count() >= 1, \
-            'log_bridge did not subscribe to /rosout within the timeout'
+        assert cls.rosout_pub.get_subscription_count() >= 3, \
+            'the log bridges did not subscribe to /rosout within the timeout'
 
     @classmethod
     def tearDownClass(cls):
+        cls.station_node.destroy_node()
         cls.node.destroy_node()
         rclpy.shutdown()
 
@@ -238,6 +261,18 @@ class TestLogBridgeIntegration(unittest.TestCase):
         self.publish_log('chatter', LOG_INFO, 'all good')
         time.sleep(1.5)  # settle; a promoted fault would have appeared by now
         self.assertIsNone(self.find_fault(self.list_faults(), 'LOG_CHATTER_'))
+
+    def test_04_namespaced_node_resolved_from_graph(self):
+        """With resolve_namespaced_nodes, a namespaced node is its own source."""
+        fqn = '/cell_7/line_b/station_03/qa_edge'
+        # A sub-logger of the node, to check the suffix is still cut off.
+        fault = self.publish_until(
+            'cell_7.line_b.station_03.qa_edge.camera', LOG_ERROR,
+            'LOG_CELL_7_LINE_B_STATION_03_QA_EDGE_',
+            message='camera frame timeout')
+        self.assertIsNotNone(
+            fault, 'expected a LOG_CELL_7_LINE_B_STATION_03_QA_EDGE_* fault')
+        self.assertIn(fqn, list(fault.reporting_sources))
 
 
 @launch_testing.post_shutdown_test()

@@ -14,6 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <memory>
+#include <string>
+#include <thread>
+
 #include "ros2_medkit_log_bridge/log_bridge_node.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
 
@@ -264,6 +269,57 @@ TEST_F(LogBridgeTest, NodeSourceId_KeepsExistingSlash) {
 TEST_F(LogBridgeTest, NodeSourceId_StripsSubLoggerSuffix) {
   // A logger name with a sub-logger suffix maps to the node FQN.
   EXPECT_EQ(LogBridgeNode::node_source_id("controller_manager.resource_manager"), "/controller_manager");
+}
+
+// --- resolve_namespaced_nodes: the node of a log line from the ROS graph ---
+
+namespace {
+// Poll source_id_for until it returns `want` or the deadline passes. The graph
+// sees a new node after discovery, and a miss reloads the node list at most once
+// a second, so a single call right after the node starts can still miss.
+std::string resolve_within(LogBridgeNode & bridge, const std::string & log_name, const std::string & want) {
+  std::string got;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    got = bridge.source_id_for(log_name);
+    if (got == want) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  return got;
+}
+}  // namespace
+
+TEST_F(LogBridgeTest, SourceIdFor_DefaultKeepsTheFirstSegment) {
+  auto bridge = std::make_shared<LogBridgeNode>();
+  auto station = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b");
+  // Off by default: the namespaced node is still collapsed to its namespace,
+  // even though it is in the graph.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(bridge->source_id_for("cell_7.line_b.qa_edge"), "/cell_7");
+  EXPECT_EQ(bridge->source_id_for("controller_manager.resource_manager"), "/controller_manager");
+}
+
+TEST_F(LogBridgeTest, SourceIdFor_ResolvesANamespacedNodeWhenOn) {
+  auto bridge = make_node_with({rclcpp::Parameter("resolve_namespaced_nodes", true)});
+  auto station3 = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b/station_03");
+  auto station4 = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b/station_04");
+
+  EXPECT_EQ(resolve_within(*bridge, "cell_7.line_b.station_03.qa_edge", "/cell_7/line_b/station_03/qa_edge"),
+            "/cell_7/line_b/station_03/qa_edge");
+  EXPECT_EQ(resolve_within(*bridge, "cell_7.line_b.station_04.qa_edge.sub", "/cell_7/line_b/station_04/qa_edge"),
+            "/cell_7/line_b/station_04/qa_edge");
+  // The two same-named nodes now get different codes for the same message.
+  EXPECT_NE(bridge->generate_fault_code(bridge->source_id_for("cell_7.line_b.station_03.qa_edge"), "camera lost"),
+            bridge->generate_fault_code(bridge->source_id_for("cell_7.line_b.station_04.qa_edge"), "camera lost"));
+}
+
+TEST_F(LogBridgeTest, SourceIdFor_NoMatchFallsBackToTheFirstSegment) {
+  auto bridge = make_node_with({rclcpp::Parameter("resolve_namespaced_nodes", true)});
+  // No such node in the graph: same answer as with the option off.
+  EXPECT_EQ(bridge->source_id_for("ghost_ns.gone_node"), "/ghost_ns");
+  EXPECT_EQ(bridge->source_id_for("plain_node"), "/plain_node");
 }
 
 // --- Per-code forward cooldown ---

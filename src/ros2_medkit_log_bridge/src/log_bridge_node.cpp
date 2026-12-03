@@ -16,12 +16,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <utility>
 
 #include "ros2_medkit_msgs/msg/fault.hpp"
@@ -108,12 +110,28 @@ void LogBridgeNode::load_parameters() {
     report_cooldown_sec_ = 5.0;
   }
   exclude_medkit_stack_ = declare_parameter<bool>("exclude_medkit_stack", true);
+
+  if (declare_parameter<bool>("resolve_namespaced_nodes", false)) {
+    // A miss reloads the node list at most once a second, so a logger that never
+    // matches (its node already left the graph) cannot turn every log line into a
+    // graph query.
+    resolver_ = std::make_unique<NodeNameResolver>(
+        [this]() {
+          try {
+            return get_node_names();
+          } catch (const std::exception & e) {
+            RCLCPP_WARN(get_logger(), "Could not read the node list to resolve namespaced nodes: %s", e.what());
+            throw;
+          }
+        },
+        std::chrono::seconds(1));
+  }
 }
 
 void LogBridgeNode::log_callback(const rcl_interfaces::msg::Log::ConstSharedPtr & msg) {
   // Resolve the FQN once and use it for code-gen, eligibility, self-exclusion,
   // and reporter source_id so they cannot disagree.
-  const std::string source_id = node_source_id(msg->name);
+  const std::string source_id = source_id_for(msg->name);
 
   // Never promote our own logs (avoids any self-referential loop).
   if (source_id == own_node_name_ || source_id == "/log_bridge") {
@@ -162,7 +180,8 @@ std::string LogBridgeNode::node_source_id(const std::string & log_name) {
   // is the node. Prefix '/' to form the FQN the gateway's entity discovery uses.
   // Caveat: a namespaced node dots its namespace too (robot1.planner_server),
   // indistinguishable from a sub-logger, so this collapses it to '/robot1'.
-  // See README (namespaced-node limitation).
+  // source_id_for() resolves it from the ROS graph when resolve_namespaced_nodes
+  // is on. See README (namespaced nodes).
   std::string node = log_name.substr(0, log_name.find('.'));
   if (node.empty()) {
     node = log_name;
@@ -171,6 +190,16 @@ std::string LogBridgeNode::node_source_id(const std::string & log_name) {
     node = "/" + node;
   }
   return node;
+}
+
+std::string LogBridgeNode::source_id_for(const std::string & log_name) {
+  if (resolver_) {
+    std::string fqn = resolver_->resolve(log_name, NodeNameResolver::Clock::now());
+    if (!fqn.empty()) {
+      return fqn;
+    }
+  }
+  return node_source_id(log_name);
 }
 
 bool LogBridgeNode::is_medkit_stack_logger(const std::string & logger_name) {
