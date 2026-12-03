@@ -16,7 +16,7 @@
 # Release helper script for ros2_medkit.
 #
 # Usage:
-#   ./scripts/release.sh bump <version>    - Bump all package.xml and version.hpp to <version>
+#   ./scripts/release.sh bump <version>    - Bump all package.xml, version.hpp and lerobot-medkit to <version>
 #   ./scripts/release.sh verify [<version>] - Verify all packages have consistent versions
 #                                             (if <version> given, checks against that specific version)
 #
@@ -31,6 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/src"
 VERSION_HPP="${SRC_DIR}/ros2_medkit_gateway/include/ros2_medkit_gateway/core/version.hpp"
+LEROBOT_INIT="${SRC_DIR}/lerobot-medkit/lerobot_medkit/__init__.py"
 CONF_PY="${REPO_ROOT}/docs/conf.py"
 DOCS_PYPROJECT="${REPO_ROOT}/docs/pyproject.toml"
 DOXYFILE="${REPO_ROOT}/docs/Doxyfile"
@@ -48,7 +49,7 @@ usage() {
     echo "Usage: $0 {bump <version>|verify [<version>]}"
     echo ""
     echo "Commands:"
-    echo "  bump <version>     Bump all package.xml files and version.hpp fallback"
+    echo "  bump <version>     Bump all package.xml files, version.hpp fallback and lerobot-medkit"
     echo "  verify [<version>] Verify version consistency across all packages"
     exit 1
 }
@@ -100,6 +101,17 @@ cmd_bump() {
         echo "  version.hpp fallback: ${old_fallback} -> ${target_version}"
     else
         echo "  WARNING: version.hpp not found at ${VERSION_HPP}"
+    fi
+
+    # Update lerobot-medkit __version__ (the pip package; its release workflow
+    # publishes it to PyPI on the same release tag)
+    if [ -f "$LEROBOT_INIT" ]; then
+        local old_lerobot
+        old_lerobot=$(grep -oP "^__version__ = '\K[0-9]+\.[0-9]+\.[0-9]+(?='\$)" "$LEROBOT_INIT" || echo "unknown")
+        sed -i "s|^__version__ = '[0-9]\+\.[0-9]\+\.[0-9]\+'\$|__version__ = '${target_version}'|" "$LEROBOT_INIT"
+        echo "  lerobot-medkit __version__: ${old_lerobot} -> ${target_version}"
+    else
+        echo "  WARNING: lerobot-medkit __init__.py not found at ${LEROBOT_INIT}"
     fi
 
     # Update docs/conf.py version and release
@@ -155,7 +167,7 @@ cmd_bump() {
     fi
 
     echo ""
-    echo "Bumped ${count} packages + version.hpp + docs to ${target_version}."
+    echo "Bumped ${count} packages + version.hpp + lerobot-medkit + docs to ${target_version}."
     echo ""
     echo "Run '$0 verify ${target_version}' to confirm."
 }
@@ -196,6 +208,19 @@ cmd_verify() {
             echo "  OK: version.hpp fallback = ${hpp_version}"
         fi
         versions_seen+=("$hpp_version")
+    fi
+
+    # Check lerobot-medkit __version__
+    if [ -f "$LEROBOT_INIT" ]; then
+        local lerobot_version
+        lerobot_version=$(grep -oP "^__version__ = '\K[0-9]+\.[0-9]+\.[0-9]+(?='\$)" "$LEROBOT_INIT" || echo "unknown")
+        if [ -n "$expected_version" ] && [ "$lerobot_version" != "$expected_version" ]; then
+            echo "  MISMATCH: lerobot-medkit __version__ is ${lerobot_version}, expected ${expected_version}"
+            all_ok=false
+        else
+            echo "  OK: lerobot-medkit __version__ = ${lerobot_version}"
+        fi
+        versions_seen+=("$lerobot_version")
     fi
 
     # Check docs/conf.py
