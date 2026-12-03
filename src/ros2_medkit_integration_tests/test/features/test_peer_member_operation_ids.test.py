@@ -33,7 +33,10 @@ records every answer:
 
 A local graph change refreshes the aggregator (``refresh_interval_ms`` is the
 60 s maximum), so a node bound to the local member without the action is
-started and stopped to move from one phase to the next.
+started and stopped to move from one phase to the next. A refresh can still
+come during the first phase, so its answers count only from a run during which
+the aggregator's cache generation did not move; another run starts over with
+the servers stopped and the operation dropped.
 """
 
 import os
@@ -57,6 +60,7 @@ from ros2_medkit_test_utils.constants import (
     get_test_port,
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.entity_cache import run_while_cache_unchanged
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 PRIMARY_PORT = get_test_port(0)
@@ -310,56 +314,79 @@ class PeerMemberOperationIdsTest(unittest.TestCase):
             return True if response.status_code == 200 else _describe(response)
         _poll(refreshed, 'aggregator cache holds the local member service')
 
-        # ---- 1. the cache does not hold the peer operation yet
-        cls.servers.append(
-            _spawn('demo_long_calibration_action', PEER_DOMAIN_ID, PEER_NAMESPACE))
-
         def peer_lists(app):
             def check():
                 ids = _listed_ids(PEER_URL, f'apps/{app}')
                 return True if ids is not None and OPERATION in ids else ids
             return check
-        _poll(peer_lists(PEER_APP), 'peer lists the operation of its first member')
-
-        def function_lists(expected):
-            def check():
-                ids = _listed_ids(PRIMARY_URL, FUNCTION_PATH)
-                return True if ids is not None and all(i in ids for i in expected) else ids
-            return check
-        _poll(function_lists([OPERATION]), 'Function lists the bare id through the fan-out')
-
-        answers['detail_before'] = _detail(OPERATION)
-        answers['bare_post_uncached'] = _start(FUNCTION_PATH, OPERATION)
-        uncached_goal = answers['bare_post_uncached'].json().get('id', 'none')
-        answers['bare_post_uncached_on_peer'] = requests.get(
-            _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, uncached_goal), timeout=20)
-        answers['bare_post_no_fan_out'] = requests.post(
-            _executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION), json=GOAL,
-            headers={'X-Medkit-No-Fan-Out': '1'}, timeout=20)
-        answers['component_post_uncached'] = _start(AREA_PATH, COMPONENT_QUALIFIED)
-
-        cls.servers.append(
-            _spawn('demo_long_calibration_action', PEER_DOMAIN_ID, SECOND_PEER_NAMESPACE))
-        _poll(peer_lists(SECOND_PEER_APP), 'peer lists the operation of its second member')
-        _poll(function_lists([f'{PEER_APP}:{OPERATION}', f'{SECOND_PEER_APP}:{OPERATION}']),
-              'Function lists both qualified ids through the fan-out')
-        answers['bare_post_two_members'] = _start(FUNCTION_PATH, OPERATION)
-        # With the Component-qualified start above, the Area forwards goals
-        # under the one bare id to three members.
-        answers['area_member_posts'] = [
-            _start(AREA_PATH, f'{app}:{OPERATION}') for app in (PEER_APP, SECOND_PEER_APP)]
-        # The cache only gains the operation while the servers run, so a 404
-        # here proves it lacked the operation for every answer above.
-        answers['detail_after'] = [
-            _detail(f'{app}:{OPERATION}') for app in (PEER_APP, SECOND_PEER_APP)]
-
-        _terminate(cls.servers.pop())
 
         def peer_dropped(app):
             def check():
                 ids = _listed_ids(PEER_URL, f'apps/{app}')
                 return True if ids is not None and OPERATION not in ids else ids
             return check
+
+        def function_lists(expected):
+            def check():
+                ids = _listed_ids(PRIMARY_URL, FUNCTION_PATH)
+                return True if ids is not None and all(i in ids for i in expected) else ids
+            return check
+
+        def not_held(op):
+            def check():
+                response = _detail(op)
+                return True if response.status_code == 404 else _describe(response)
+            return check
+
+        # ---- 1. the cache does not hold the peer operation yet
+        def first_phase():
+            got = {}
+            cls.servers.append(
+                _spawn('demo_long_calibration_action', PEER_DOMAIN_ID, PEER_NAMESPACE))
+            _poll(peer_lists(PEER_APP), 'peer lists the operation of its first member')
+            _poll(function_lists([OPERATION]), 'Function lists the bare id through the fan-out')
+
+            got['detail_before'] = _detail(OPERATION)
+            got['bare_post_uncached'] = _start(FUNCTION_PATH, OPERATION)
+            goal = got['bare_post_uncached'].json().get('id', 'none')
+            got['bare_post_uncached_on_peer'] = requests.get(
+                _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, goal), timeout=20)
+            got['bare_post_no_fan_out'] = requests.post(
+                _executions_url(PRIMARY_URL, FUNCTION_PATH, OPERATION), json=GOAL,
+                headers={'X-Medkit-No-Fan-Out': '1'}, timeout=20)
+            got['component_post_uncached'] = _start(AREA_PATH, COMPONENT_QUALIFIED)
+
+            cls.servers.append(
+                _spawn('demo_long_calibration_action', PEER_DOMAIN_ID, SECOND_PEER_NAMESPACE))
+            _poll(peer_lists(SECOND_PEER_APP), 'peer lists the operation of its second member')
+            _poll(function_lists([f'{PEER_APP}:{OPERATION}', f'{SECOND_PEER_APP}:{OPERATION}']),
+                  'Function lists both qualified ids through the fan-out')
+            got['bare_post_two_members'] = _start(FUNCTION_PATH, OPERATION)
+            # With the Component-qualified start above, the Area forwards goals
+            # under the one bare id to three members.
+            got['area_member_posts'] = [
+                _start(AREA_PATH, f'{app}:{OPERATION}') for app in (PEER_APP, SECOND_PEER_APP)]
+            got['detail_after'] = [
+                _detail(f'{app}:{OPERATION}') for app in (PEER_APP, SECOND_PEER_APP)]
+            return got
+
+        def back_to_the_first_phase():
+            while cls.servers:
+                _terminate(cls.servers.pop())
+            for app in (PEER_APP, SECOND_PEER_APP):
+                _poll(peer_dropped(app), f'peer drops the operation of {app}')
+            _terminate(cls.refresher)
+            cls.refresher = _spawn('demo_calibration_service', PRIMARY_DOMAIN_ID, LOCAL_NAMESPACE)
+            _poll(refreshed, 'aggregator cache holds the local member service')
+            for op in (OPERATION, f'{PEER_APP}:{OPERATION}', f'{SECOND_PEER_APP}:{OPERATION}'):
+                _poll(not_held(op), f'aggregator cache drops {op}')
+
+        # The answers count only from a run during which the cache did not change.
+        answers.update(run_while_cache_unchanged(
+            PRIMARY_URL, first_phase, back_to_the_first_phase))
+        uncached_goal = answers['bare_post_uncached'].json().get('id', 'none')
+
+        _terminate(cls.servers.pop())
         _poll(peer_dropped(SECOND_PEER_APP), 'peer drops the operation of its second member')
 
         # ---- 2. the cache holds the operation of the first peer member only

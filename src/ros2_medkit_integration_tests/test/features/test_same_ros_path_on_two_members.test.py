@@ -22,9 +22,10 @@ names two operations, so it is refused as ambiguous, and each member is reached
 by its qualified id: first before the aggregator's cache holds the operations
 (the start reads the peers' lists), then after a refresh (the start reads the
 cache). A local node bound to the aggregator's member, without the action, is
-stopped to make that refresh (``refresh_interval_ms`` is the 60 s maximum). The
-generated docs of the Function describe each member's copy under its qualified
-id.
+stopped to make that refresh (``refresh_interval_ms`` is the 60 s maximum). A
+refresh can still come before that, so the first start counts only from a run
+during which the aggregator's cache generation did not move. The generated docs
+of the Function describe each member's copy under its qualified id.
 """
 
 import os
@@ -48,6 +49,7 @@ from ros2_medkit_test_utils.constants import (
     get_test_port,
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.entity_cache import run_while_cache_unchanged
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 PRIMARY_PORT = get_test_port(0)
@@ -234,19 +236,43 @@ class SameRosPathOnTwoMembersTest(unittest.TestCase):
             return True if response.status_code == 200 else _describe(response)
         _poll(refreshed, 'aggregator cache holds the local member service')
 
-        # ---- 1. the cache does not hold the operations yet
-        cls.servers.append(_spawn('demo_long_calibration_action', LEFT_DOMAIN_ID, NAMESPACE))
-        cls.servers.append(_spawn('demo_long_calibration_action', RIGHT_DOMAIN_ID, NAMESPACE))
-
         def listed_qualified():
             ids = _listed_ids(PRIMARY_URL, FUNCTION_PATH)
             return True if ids is not None and all(i in ids for i in QUALIFIED) else ids
-        _poll(listed_qualified, 'Function lists both qualified ids through the fan-out')
 
-        answers['bare_uncached'] = _start(OPERATION)
-        # The cache only gains the operations while the servers run, so a 404
-        # here proves it lacked them for the start above.
-        answers['detail_uncached'] = [_detail(i) for i in QUALIFIED]
+        def none_listed():
+            ids = _listed_ids(PRIMARY_URL, FUNCTION_PATH)
+            return True if ids is not None and not any(i in ids for i in QUALIFIED) else ids
+
+        def not_held(op):
+            def check():
+                response = _detail(op)
+                return True if response.status_code == 404 else _describe(response)
+            return check
+
+        # ---- 1. the cache does not hold the operations yet
+        def first_phase():
+            cls.servers.append(_spawn('demo_long_calibration_action', LEFT_DOMAIN_ID, NAMESPACE))
+            cls.servers.append(_spawn('demo_long_calibration_action', RIGHT_DOMAIN_ID, NAMESPACE))
+            _poll(listed_qualified, 'Function lists both qualified ids through the fan-out')
+            return {
+                'bare_uncached': _start(OPERATION),
+                'detail_uncached': [_detail(i) for i in QUALIFIED],
+            }
+
+        def back_to_the_first_phase():
+            while cls.servers:
+                _terminate(cls.servers.pop())
+            _poll(none_listed, 'the peers drop the operations')
+            _terminate(cls.refresher)
+            cls.refresher = _spawn('demo_calibration_service', PRIMARY_DOMAIN_ID, LOCAL_NAMESPACE)
+            _poll(refreshed, 'aggregator cache holds the local member service')
+            for op in QUALIFIED:
+                _poll(not_held(op), f'aggregator cache drops {op}')
+
+        # The answers count only from a run during which the cache did not change.
+        answers.update(run_while_cache_unchanged(
+            PRIMARY_URL, first_phase, back_to_the_first_phase))
 
         # ---- 2. the cache holds both
         _terminate(cls.refresher)

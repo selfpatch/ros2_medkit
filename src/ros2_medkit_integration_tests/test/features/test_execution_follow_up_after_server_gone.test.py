@@ -45,6 +45,7 @@ from ros2_medkit_test_utils.constants import (
     get_test_port,
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.entity_cache import run_while_cache_unchanged
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 PRIMARY_PORT = get_test_port(0)
@@ -393,27 +394,65 @@ class FollowUpAfterServerGoneTest(unittest.TestCase):
 class PostBeforeCacheRefreshTest(unittest.TestCase):
     """The peer lists an operation that this gateway's cache does not hold yet.
 
-    Only the peer's graph changes, so nothing refreshes the aggregator's cache
-    (refresh_interval_ms is set far above the test's length).
+    Only the peer's graph changes while the requests run, but a late local graph
+    event or the backstop can still refresh the cache. The answers count only
+    from a run during which the aggregator's cache generation did not move.
     """
 
     @classmethod
     def setUpClass(cls):
+        function_path = f'functions/{FUNCTION}'
+        peer_item = (
+            f'{PRIMARY_URL}/{function_path}/operations/{quote(PEER_QUALIFIED, safe="")}')
+
         # The local server first: its operation is in the cache before the peer's
         # exists, so the peer's is the only one the cache lacks.
         cls.local_proc = _spawn_action_server(PRIMARY_DOMAIN_ID, LOCAL_NAMESPACE)
+        cls.peer_proc = None
 
         def local_cached():
             response = requests.get(
-                f'{PRIMARY_URL}/functions/{FUNCTION}/operations/{OPERATION}', timeout=10)
+                f'{PRIMARY_URL}/{function_path}/operations/{OPERATION}', timeout=10)
             return True if response.status_code == 200 else response.text
         _poll(local_cached, 'local operation held by the cache', 90.0)
-        cls.peer_proc = _spawn_action_server(PEER_DOMAIN_ID, PEER_NAMESPACE)
 
         def listed_through_fan_out():
-            ids = _operation_ids(PRIMARY_URL, f'functions/{FUNCTION}') or {}
+            ids = _operation_ids(PRIMARY_URL, function_path) or {}
             return True if ids.get(PEER_QUALIFIED) else ids
-        _poll(listed_through_fan_out, 'peer operation listed on the Function', 90.0)
+
+        def not_listed():
+            ids = _operation_ids(PRIMARY_URL, function_path)
+            return True if ids is not None and PEER_QUALIFIED not in ids else ids
+
+        def peer_not_held():
+            response = requests.get(peer_item, timeout=10)
+            return True if response.status_code == 404 else response.text
+
+        def phase():
+            cls.peer_proc = _spawn_action_server(PEER_DOMAIN_ID, PEER_NAMESPACE)
+            _poll(listed_through_fan_out, 'peer operation listed on the Function', 90.0)
+            got = {'item': requests.get(peer_item, timeout=20)}
+            got['post'] = requests.post(
+                _executions_url(PRIMARY_URL, function_path, PEER_QUALIFIED),
+                json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
+            goal = got['post'].json().get('id', 'none')
+            got['on_peer'] = requests.get(
+                _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, goal), timeout=20)
+            got['unknown'] = requests.post(
+                _executions_url(PRIMARY_URL, function_path, f'{PEER_APP}:no_such_operation'),
+                json={'parameters': {}}, timeout=20)
+            return got
+
+        def back_to_the_phase():
+            _terminate(cls.peer_proc)
+            cls.peer_proc = None
+            _poll(not_listed, 'peer operation no longer listed on the Function', 90.0)
+            _terminate(cls.local_proc)
+            cls.local_proc = _spawn_action_server(PRIMARY_DOMAIN_ID, LOCAL_NAMESPACE)
+            _poll(local_cached, 'local operation held by the cache', 90.0)
+            _poll(peer_not_held, 'aggregator cache drops the peer operation', 90.0)
+
+        cls.answers = run_while_cache_unchanged(PRIMARY_URL, phase, back_to_the_phase)
 
     @classmethod
     def tearDownClass(cls):
@@ -421,25 +460,16 @@ class PostBeforeCacheRefreshTest(unittest.TestCase):
         _terminate(cls.peer_proc)
 
     def test_post_starts_the_goal_on_the_peer_before_the_cache_holds_the_operation(self):
-        function_path = f'functions/{FUNCTION}'
-        item = requests.get(
-            f'{PRIMARY_URL}/{function_path}/operations/{quote(PEER_QUALIFIED, safe="")}',
-            timeout=20)
+        item = self.answers['item']
         self.assertEqual(
             item.status_code, 404, 'the cache already holds the operation: ' + item.text)
-
-        post = requests.post(
-            _executions_url(PRIMARY_URL, function_path, PEER_QUALIFIED),
-            json={'parameters': {'order': GOAL_ORDER}}, timeout=20)
+        post = self.answers['post']
         self.assertEqual(post.status_code, 202, post.text)
-        on_peer = requests.get(
-            _execution_url(PEER_URL, f'apps/{PEER_APP}', OPERATION, post.json()['id']), timeout=20)
+        on_peer = self.answers['on_peer']
         self.assertEqual(on_peer.status_code, 200, on_peer.text)
 
     def test_post_of_an_operation_the_peer_lacks_is_answered_by_the_peer(self):
-        response = requests.post(
-            _executions_url(PRIMARY_URL, f'functions/{FUNCTION}', f'{PEER_APP}:no_such_operation'),
-            json={'parameters': {}}, timeout=20)
+        response = self.answers['unknown']
         self.assertEqual(response.status_code, 404, response.text)
         self.assertEqual(response.json().get('error_code'), 'operation-not-found', response.text)
         self.assertEqual(
