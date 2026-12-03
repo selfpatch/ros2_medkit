@@ -14,11 +14,17 @@
 
 """Step 3: faults from LeRobot and from ROS 2, each on the entity it is about."""
 
+import contextlib
+import json
+import os
+import selectors
+import shlex
 import subprocess
 import time
 
-from conftest import COMPONENT, get, wait_for
+from conftest import clear_fault, COMPONENT, get, wait_for
 import pytest
+import yaml
 
 SIM = '/so101/so101_sim'
 
@@ -28,6 +34,34 @@ def faults(path):
     status, body = get(f'{path}/faults?status=all')
     assert status == 200, path
     return {f['fault_code']: f for f in body['items']}
+
+
+@contextlib.contextmanager
+def slow_inference_config(example, tmp_path, **settings):
+    """Run the attempts inside on the example's lerobot-medkit config, `settings` laid over.
+
+    `settings` go into `slow_inference`.
+    """
+    out = example.ros2('param', 'get', '/episode_runner', 'rollout_command')
+    command = out.split('String value is:', 1)[1].strip()
+    args = shlex.split(command)
+    at = next(i for i, arg in enumerate(args) if arg.startswith('--medkit.config='))
+    with open(args[at].split('=', 1)[1]) as shipped:
+        config = yaml.safe_load(shipped)
+    config['lerobot_medkit']['slow_inference'].update(settings)
+    path = tmp_path / 'lerobot_medkit.yaml'
+    path.write_text(yaml.safe_dump(config))
+    args[at] = f'--medkit.config={path}'
+
+    def use(value):
+        # A JSON string is a YAML one: ros2 param set keeps it a string, as it is.
+        example.ros2('param', 'set', '/episode_runner', 'rollout_command', json.dumps(value))
+
+    use(shlex.join(args))
+    try:
+        yield
+    finally:
+        use(command)
 
 
 @pytest.fixture
@@ -49,24 +83,50 @@ def camera_fault():
     return faults('/apps/so101_sim').get('CAMERA_OVERHEAD_FROZEN')
 
 
+def read_until(stream, done, timeout, what):
+    """Read a pipe until `done(text read so far)`; fail with `what` after `timeout`."""
+    text = ''
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while not done(text):
+            left = deadline - time.monotonic()
+            if left <= 0 or not selector.select(left):
+                pytest.fail(f'{what} within {timeout:.0f} s: {text[-2000:]}')
+            chunk = os.read(stream.fileno(), 65536)
+            if not chunk:
+                pytest.fail(f'{what}: the output ended: {text[-2000:]}')
+            text += chunk.decode(errors='replace')
+    return text
+
+
 def test_a_frozen_camera_is_one_fault_on_the_node_that_publishes_it(example, restore):
     freeze_overhead(example)
+    # Unbuffered: each message is in the pipe as it arrives. ros2 topic echo can stay in
+    # rclpy.spin after SIGTERM, so it is killed once its output is read.
     diagnostics = subprocess.Popen(
         ['ros2', 'topic', 'echo', '/diagnostics', 'diagnostic_msgs/msg/DiagnosticArray'],
-        env=example.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        env=dict(example.env, PYTHONUNBUFFERED='1'), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL)
     try:
         attempt = example.run_attempts(1)[0]
         assert attempt['outcome'] == 'failure', attempt  # random policy, 30 steps
         # camera_monitor (via the diagnostic bridge) and lerobot-medkit report one code.
         fault = wait_for(lambda: (f := camera_fault()) and f['status'] == 'CONFIRMED' and f, 60,
                          'CAMERA_OVERHEAD_FROZEN on so101_sim')
+        # camera_monitor's own report: its ERROR, on the node that publishes the camera.
+        read_until(
+            diagnostics.stdout,
+            lambda text: 'overhead camera frames are identical' in text
+            and 'hardware_id: /so101/so101_sim' in text,
+            30,
+            "camera_monitor's ERROR for the overhead camera on /diagnostics",
+        )
     finally:
-        diagnostics.terminate()
-        echoed = diagnostics.communicate(timeout=30)[0]
+        diagnostics.kill()
+        diagnostics.wait(timeout=30)
+        diagnostics.stdout.close()
     assert fault['reporting_sources'] == [SIM], fault
-    # camera_monitor's own report: its ERROR, on the node that publishes the camera.
-    assert 'overhead camera frames are identical' in echoed, echoed[-2000:]
-    assert 'hardware_id: /so101/so101_sim' in echoed
     # The camera that stayed live raised nothing, and nothing is on the nodes that saw it.
     assert 'CAMERA_WRIST_FROZEN' not in faults('/apps/so101_sim')
     assert get('/apps/camera_monitor/faults?status=all')[1]['items'] == []
@@ -133,22 +193,29 @@ def test_each_failed_attempt_confirms_again(example):
     assert sum(a['outcome'] == 'failure' for a in example.attempts()) >= 2
 
 
-def test_slow_inference_on_the_policy_app(example, restore):
+def test_slow_inference_on_the_policy_app(example, restore, tmp_path):
+    policy = f'/apps/{COMPONENT}-policy'
+    # An earlier run whose own inferences were slow can have raised it: this run must.
+    clear_fault(policy, 'INFERENCE_SLOW')
+    # Each inference takes 400 ms more than the model: above the example's 300 ms limit
+    # on any machine.
     example.ros2('param', 'set', '/episode_runner', 'inference_delay_ms', '400')
     example.run_attempts(1)
     on_policy = wait_for(
-        lambda: (f := faults(f'/apps/{COMPONENT}-policy')) and 'INFERENCE_SLOW' in f and f,
+        lambda: (f := faults(policy)) and 'INFERENCE_SLOW' in f and f,
         60,
         'INFERENCE_SLOW on the policy app',
     )
     assert on_policy['INFERENCE_SLOW']['reporting_sources'] == [f'{COMPONENT}-policy']
     # It rolls up to the component.
     assert 'INFERENCE_SLOW' in faults(f'/components/{COMPONENT}')
-    # And heals once the inferences are fast again.
+    # And heals once a run's inferences are under its limit: a limit no inference
+    # reaches (max_ms at the top of its range), so the model's speed does not count.
     example.ros2('param', 'set', '/episode_runner', 'inference_delay_ms', '0')
-    example.run_attempts(1)
+    with slow_inference_config(example, tmp_path, max_ms=1e7):
+        example.run_attempts(1)
     wait_for(
-        lambda: faults(f'/apps/{COMPONENT}-policy')['INFERENCE_SLOW']['status'] == 'HEALED',
+        lambda: faults(policy)['INFERENCE_SLOW']['status'] == 'HEALED',
         60,
         'INFERENCE_SLOW to heal',
     )
