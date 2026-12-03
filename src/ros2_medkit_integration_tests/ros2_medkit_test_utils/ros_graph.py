@@ -138,7 +138,9 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
     With discovery limited to localhost, a new CLI process can need several seconds to find
     a node, longer than the CLI waits by default. A verb with ``--timeout`` waits for the
     node in one discovery. A verb without it (``list``, and every verb on Humble) spins
-    ``--spin-time`` first, and the call repeats while the node is missing.
+    ``--spin-time`` first. ``get`` and ``set`` then discover the node again in a new
+    participant and wait only 5 s for its parameter services. The call repeats while the
+    node or its parameter services are missing.
     """
     if _cli_waits_for_node(verb):
         wait = ['--timeout', str(int(timeout))]
@@ -151,6 +153,7 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
             capture_output=True, text=True, timeout=timeout + 30, check=False,
         )
         output = completed.stdout + completed.stderr
-        if 'Node not found' not in output or time.monotonic() >= deadline:
+        missing = 'Node not found' in output or 'Wait for service timed out' in output
+        if not missing or time.monotonic() >= deadline:
             return completed.returncode, output
         time.sleep(1)
