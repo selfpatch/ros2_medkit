@@ -51,6 +51,11 @@ class ProcessContext {
   }
 
   ~ProcessContext() {
+    shutdown();
+  }
+
+  /// Shut the context down; a second call is a no-op.
+  void shutdown() {
     context_->shutdown("test done");
   }
 
@@ -134,6 +139,10 @@ TEST(HelperNode, InheritsUseSimTimeFromParametersKeyedToHost) {
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (!both_follow_clock) {
+    // A clock thread that missed cancel() still leaves spin() once the context is shut down.
+    process.shutdown();
   }
   EXPECT_TRUE(both_follow_clock) << "host and helper did not follow /clock before the deadline";
   std::remove(path);
