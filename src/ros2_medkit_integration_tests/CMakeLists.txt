@@ -312,7 +312,9 @@ if(BUILD_TESTING)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # Tests whose gateways browse or announce over mDNS bind UDP 5353. Their wrappers
-  # hold the /dev/shm lock behind MEDKIT_TEST_MDNS_EXCLUSIVE while they run.
+  # hold the /dev/shm lock behind MEDKIT_TEST_MDNS_EXCLUSIVE while they run, and a
+  # RESOURCE_LOCK makes CTest start them one at a time, so a queued test does not
+  # spend its timeout waiting for that lock.
   set(_MDNS_PORT_TESTS
     test_discovered_peer_expiry
     test_discovered_peer_read_failure_expiry
@@ -466,6 +468,10 @@ if(BUILD_TESTING)
       LABELS "integration;feature"
       ENV ${_test_env}
     )
+    # medkit_add_launch_test registers nothing in a system package build.
+    if(test_name IN_LIST _MDNS_PORT_TESTS AND TEST ${test_name})
+      set_property(TEST ${test_name} APPEND PROPERTY RESOURCE_LOCK medkit_mdns_5353)
+    endif()
     math(EXPR _INTEG_PORT "${_INTEG_PORT} + 10")
   endforeach()
 

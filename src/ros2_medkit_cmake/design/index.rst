@@ -238,6 +238,8 @@ and an integration test that bind the port never share a CTest instance. A wrapp
 lock taken prints that it waits, and its CTest timeout still bounds the wait. The lock is taken
 after the domains, so a waiting test never holds a lock a holder needs; the kernel drops it when
 the holder exits or dies. The wrapper removes the variable from the environment of the command.
+Tests of one package that bind the port also share a ``RESOURCE_LOCK``: CTest starts them one at
+a time, so the flock wait of a test is only for a test of another package.
 
 The Constraint Is Checked, Not Documented
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -216,7 +216,9 @@ test's own CTest timeout still bounds the wait. When the lock file cannot be ope
 prints that and runs the test without the lock. The wrapper removes the variable from the
 environment of the command. Register a gtest with it through
 `set_property(TEST <name> APPEND PROPERTY ENVIRONMENT "MEDKIT_TEST_MDNS_EXCLUSIVE=1")` and a launch
-test through `ENV "MEDKIT_TEST_MDNS_EXCLUSIVE=1"`.
+test through `ENV "MEDKIT_TEST_MDNS_EXCLUSIVE=1"`. When one package has several such tests, also
+give them a shared `RESOURCE_LOCK`, for example `medkit_mdns_5353`: CTest then starts them one at a
+time, and a test does not spend its timeout queued behind another one of the same package.
 
 A test that needs several domains at once - a multi-gateway test running a second and a third
 gateway - asks for them with `DOMAINS <n>`. The first arrives as `ROS_DOMAIN_ID` and the rest
