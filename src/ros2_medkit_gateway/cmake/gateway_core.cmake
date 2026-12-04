@@ -48,11 +48,20 @@ else()
   set(_gwc_yaml_cpp yaml-cpp)
 endif()
 
-# A host-provided httplib::httplib is used only when it is older than 0.20: 0.20 removed the
-# multipart API the handlers use. An unversioned target is trusted.
+# A host-provided httplib::httplib is used only in [0.14, 0.20): 0.20 removed the multipart API
+# the handlers use, and versions before 0.14 lack API the gateway uses. An unversioned target is
+# trusted.
 if(NOT TARGET cpp_httplib_target)
   add_library(cpp_httplib_target INTERFACE)
-  if(TARGET httplib::httplib AND (NOT DEFINED httplib_VERSION OR httplib_VERSION VERSION_LESS "0.20"))
+  set(_gwc_host_httplib OFF)
+  if(TARGET httplib::httplib)
+    if(NOT DEFINED httplib_VERSION)
+      set(_gwc_host_httplib ON)
+    elseif(httplib_VERSION VERSION_GREATER_EQUAL "0.14" AND httplib_VERSION VERSION_LESS "0.20")
+      set(_gwc_host_httplib ON)
+    endif()
+  endif()
+  if(_gwc_host_httplib)
     target_link_libraries(cpp_httplib_target INTERFACE httplib::httplib)
   else()
     target_include_directories(cpp_httplib_target SYSTEM INTERFACE "${_gwc_root}/src/vendored/cpp_httplib")
@@ -124,6 +133,12 @@ target_link_libraries(gateway_core
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
+
+# GCC before 9.1 keeps std::filesystem in a separate static libstdc++fs
+# (Humble on RHEL 8 builds with GCC 8.5).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.1")
+  target_link_libraries(gateway_core PUBLIC stdc++fs)
+endif()
 
 # The public headers use C++17, so every consumer compiles as C++17 or newer.
 target_compile_features(gateway_core PUBLIC cxx_std_17)

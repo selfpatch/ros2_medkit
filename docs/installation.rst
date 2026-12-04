@@ -18,7 +18,7 @@ System Requirements
    * - ROS 2 Distribution
      - Jazzy, Humble, or Lyrical
    * - C++ Compiler
-     - GCC 11+ (C++17 support required)
+     - GCC 8+ (C++17 support required)
    * - CMake
      - 3.22+
    * - Python
@@ -197,11 +197,11 @@ Troubleshooting
 
 **Build fails with C++17 errors**
 
-   Ensure you have GCC 13 or newer:
+   Ensure you have GCC 8 or newer (Humble on RHEL 8 builds with GCC 8.5):
 
    .. code-block:: bash
 
-      gcc --version  # Should show 13.x or higher
+      gcc --version  # Should show 8.x or higher
 
 **Build fails on Humble with** ``Could not find cpp-httplib >= 0.14``
 

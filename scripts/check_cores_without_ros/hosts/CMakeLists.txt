@@ -17,12 +17,14 @@
 #   HOST_HTTPLIB_VERSION  httplib_VERSION to set; empty leaves it undefined
 #   HOST_HTTPLIB_INCLUDE  include directory of the imported httplib::httplib
 #   HOST_HTTPLIB_GLOBAL   ON makes the imported target GLOBAL
+#   HOST_HTTPLIB_EXPECT_USED  ON if gateway_core must use the imported target, OFF if it must not
 cmake_minimum_required(VERSION 3.16)
 project(check_gateway_core_host LANGUAGES CXX)
 
 set(HOST_HTTPLIB_VERSION "" CACHE STRING "")
 set(HOST_HTTPLIB_INCLUDE "" CACHE PATH "")
 option(HOST_HTTPLIB_GLOBAL "" OFF)
+option(HOST_HTTPLIB_EXPECT_USED "" ON)
 
 if(HOST_HTTPLIB_GLOBAL)
   add_library(httplib::httplib INTERFACE IMPORTED GLOBAL)
@@ -35,6 +37,16 @@ if(NOT HOST_HTTPLIB_VERSION STREQUAL "")
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/../../../src/ros2_medkit_gateway/cmake/gateway_core.cmake)
+
+# The build alone cannot tell which httplib was chosen when the system also has httplib.h.
+get_target_property(_host_httplib_links cpp_httplib_target INTERFACE_LINK_LIBRARIES)
+if("httplib::httplib" IN_LIST _host_httplib_links)
+  if(NOT HOST_HTTPLIB_EXPECT_USED)
+    message(FATAL_ERROR "gateway_core uses the host httplib::httplib ${HOST_HTTPLIB_VERSION}; it must not")
+  endif()
+elseif(HOST_HTTPLIB_EXPECT_USED)
+  message(FATAL_ERROR "gateway_core ignores the host httplib::httplib; it must use it")
+endif()
 
 add_executable(check_gateway_core_host consumer.cpp)
 target_compile_features(check_gateway_core_host PRIVATE cxx_std_14)
