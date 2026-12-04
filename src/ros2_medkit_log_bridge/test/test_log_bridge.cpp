@@ -146,6 +146,15 @@ TEST_F(LogBridgeTest, NormalizeMessage_KeepsNonLatinWords) {
   EXPECT_EQ(LogBridgeNode::normalize_message("فشل المحرك"), "فشل المحرك");
 }
 
+TEST_F(LogBridgeTest, NormalizeMessage_KeepsNonAsciiSymbols) {
+  // Every byte >= 0x80 is kept, symbols too: the unit after a number stays in
+  // the template. Before non-ASCII bytes were kept, this was
+  // "motor temperature exceeds limit".
+  EXPECT_EQ(LogBridgeNode::normalize_message("Motor temperature 85°C exceeds limit"),
+            "motor temperature °c exceeds limit");
+  EXPECT_EQ(LogBridgeNode::normalize_message("Current 12µA → limit ±5"), "current µa → limit ±");
+}
+
 TEST_F(LogBridgeTest, NormalizeMessage_NonLatinStillCollapsesNumbers) {
   // Numbers next to non-Latin words are still noise: both collapse to one template.
   const auto a = LogBridgeNode::normalize_message("モーター3の温度が85度です");
