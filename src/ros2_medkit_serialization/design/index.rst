@@ -130,8 +130,7 @@ Main Components
    - Provides ``serialize()`` / ``deserialize()`` for CDR format (used with GenericPublisher/GenericSubscription)
    - Provides ``to_json()`` / ``from_json()`` for in-memory message conversion
    - Uses dynmsg YAML bridge internally (JSON ↔ YAML ↔ ROS 2 message)
-   - Reads each value as the type of its field, taken from the type introspection
-     (``TypeInfo_Cpp``), not from how the value looks in the YAML text
+   - Reads each value as the type of its field, taken from the type introspection (``TypeInfo_Cpp``), not from how the value looks in the YAML text
    - Generates JSON schemas and default values for any message type
    - Static utilities for YAML ↔ JSON conversion
 
