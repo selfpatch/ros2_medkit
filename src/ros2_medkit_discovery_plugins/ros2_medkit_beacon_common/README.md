@@ -28,8 +28,8 @@ target_link_libraries(my_beacon_plugin ros2_medkit_beacon_common::ros2_medkit_be
 
 ## Related Packages
 
-- [ros2_medkit_topic_beacon](../ros2_medkit_topic_beacon/) - Push-based beacon via ROS 2 topics
-- [ros2_medkit_param_beacon](../ros2_medkit_param_beacon/) - Pull-based beacon via ROS 2 parameters
+- [ros2_medkit_topic_beacon](https://github.com/selfpatch/ros2_medkit/tree/main/src/ros2_medkit_discovery_plugins/ros2_medkit_topic_beacon) - Push-based beacon via ROS 2 topics
+- [ros2_medkit_param_beacon](https://github.com/selfpatch/ros2_medkit/tree/main/src/ros2_medkit_discovery_plugins/ros2_medkit_param_beacon) - Pull-based beacon via ROS 2 parameters
 
 ## License
 

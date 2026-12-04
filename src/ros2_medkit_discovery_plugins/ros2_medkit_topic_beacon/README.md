@@ -43,7 +43,7 @@ for full configuration reference.
 
 Use the topic beacon when entity metadata **changes in real time** - sensor health,
 connection quality, load metrics. For stable metadata that rarely changes, use the
-[parameter beacon](../ros2_medkit_param_beacon/) instead.
+[parameter beacon](https://github.com/selfpatch/ros2_medkit/tree/main/src/ros2_medkit_discovery_plugins/ros2_medkit_param_beacon) instead.
 
 ## License
 

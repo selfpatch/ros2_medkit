@@ -47,6 +47,7 @@ namespace dto {
 /// a `parent_component_id` (components) and is emitted for no other type;
 /// `area` needs `comp.area`; `is-located-on` and `belongs-to` need
 /// `app.component_id`; `depends-on` needs a non-empty `depends_on` list.
+/// @hideinitializer
 inline constexpr std::string_view kLinksDescription =
     "HATEOAS relation map. Relations emitted today: self and collection (all entity types), parent "
     "(areas and components, when the entity has a parent), area (components), is-located-on and "

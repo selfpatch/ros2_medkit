@@ -59,7 +59,7 @@ for full configuration reference.
 
 Use the parameter beacon when entity metadata is **stable and infrequently updated** -
 hardware descriptions, capabilities, firmware versions. For real-time metadata that
-changes frequently, use the [topic beacon](../ros2_medkit_topic_beacon/) instead.
+changes frequently, use the [topic beacon](https://github.com/selfpatch/ros2_medkit/tree/main/src/ros2_medkit_discovery_plugins/ros2_medkit_topic_beacon) instead.
 
 ## License
 

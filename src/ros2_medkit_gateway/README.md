@@ -1156,7 +1156,7 @@ curl http://localhost:8080/api/v1/components/nav2_controller/faults
 ```
 
 **Response (200 OK):**
-```json
+```text
 {
   "component_id": "nav2_controller",
   "source_id": "/nav2_controller",
@@ -1231,7 +1231,7 @@ recording's own metadata names, and fails if that file is missing. It never
 serves another file in its place. `x-medkit.storage_files` says how many files
 the metadata names, and `size` is the sum of those files, the `total_bytes` of
 the recording's manifest, so it exceeds the download's `Content-Length`. See
-[the size rule](../../docs/api/rest.rst) in the REST API reference for the full
+[the size rule](https://selfpatch.github.io/ros2_medkit/api/rest.html#rest-recording-size-rule) in the REST API reference for the full
 statement.
 
 **Rosbag Configuration:**
@@ -1992,7 +1992,7 @@ The regression gate is `scripts/check_no_naked_subscriptions.sh`. It
 runs in CI (`quality.yml`) and as a pre-commit hook. If your PR
 adds a naked subscription call the gate fails with the file:line,
 the class to use instead, and a pointer to
-[ros2_subscription_architecture.rst](design/ros2_subscription_architecture.rst)
+[ros2_subscription_architecture](https://selfpatch.github.io/ros2_medkit/design/ros2_medkit_gateway/ros2_subscription_architecture.html)
 for the full rationale and example.
 
 Five legacy call sites are currently on the allowlist

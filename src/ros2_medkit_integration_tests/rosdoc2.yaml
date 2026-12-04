@@ -1,0 +1,24 @@
+## rosdoc2 configuration for ros2_medkit_integration_tests.
+type: 'rosdoc2 config'
+version: 1
+
+---
+
+settings: {
+    ## The Python package holds test helpers only; it gets no API page.
+    never_run_sphinx_apidoc: true
+  }
+builders:
+  - doxygen: {
+      name: 'ros2_medkit_integration_tests Public C/C++ API',
+      output_dir: 'generated/doxygen',
+      extra_doxyfile_statements: [
+        ## Breathe cannot resolve a function template that takes an array by reference.
+        'EXCLUDE_SYMBOLS = write_literal',
+      ]
+    }
+  - sphinx: {
+      name: 'ros2_medkit_integration_tests',
+      doxygen_xml_directory: 'generated/doxygen/xml',
+      output_dir: ''
+    }

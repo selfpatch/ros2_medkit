@@ -1,0 +1,25 @@
+## rosdoc2 configuration for ros2_medkit_gateway.
+type: 'rosdoc2 config'
+version: 1
+
+---
+
+settings: {}
+builders:
+  - doxygen: {
+      name: 'ros2_medkit_gateway Public C/C++ API',
+      output_dir: 'generated/doxygen',
+      extra_doxyfile_statements: [
+        ## Doxygen reads a GCC attribute before a declaration as the function name.
+        'PREDEFINED = __attribute__(x)=',
+        ## Exhale writes the name of a variable template specialization unquoted, so the
+        ## directive gets more arguments than it allows. Breathe cannot resolve a function
+        ## template that takes an array by reference.
+        'EXCLUDE_SYMBOLS = dto_fields<* dto_name<* is_opaque_dto_v<* field_enum',
+      ]
+    }
+  - sphinx: {
+      name: 'ros2_medkit_gateway',
+      doxygen_xml_directory: 'generated/doxygen/xml',
+      output_dir: ''
+    }
