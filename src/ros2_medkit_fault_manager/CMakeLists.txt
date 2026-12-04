@@ -308,6 +308,10 @@ endif()
   medkit_add_launch_test(test_rosbag_entity_scope test/integration/test_rosbag_entity_scope.test.py TIMEOUT 120
     LABELS "integration")
 
+  # A stop while the node starts exits 0; a bad database path still exits 1.
+  medkit_add_launch_test(test_stop_during_startup test/integration/test_stop_during_startup.test.py TIMEOUT 120
+    LABELS "integration")
+
   # The only suite running above max_bags_per_fault=1: drives confirm / clear /
   # confirm on one code and asserts both recordings survive and stay separately
   # addressable. Six occurrences plus their post-roll windows, hence the timeout.
