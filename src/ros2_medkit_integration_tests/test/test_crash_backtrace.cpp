@@ -36,7 +36,7 @@ volatile char * stack_probe_sink = nullptr;
 
 // The recursion is the point of this function, so the compiler's warning about
 // it is noise.
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12  // GCC 12 added -Winfinite-recursion.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winfinite-recursion"
 #endif
@@ -51,7 +51,7 @@ __attribute__((noinline)) int recurse_until_the_stack_runs_out(int x) {
   asm volatile("" : : "r"(pad) : "memory");
   return recurse_until_the_stack_runs_out(x + pad[0]) + 1;
 }
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
 #pragma GCC diagnostic pop
 #endif
 

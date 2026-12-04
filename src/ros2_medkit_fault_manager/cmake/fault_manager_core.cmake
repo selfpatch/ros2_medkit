@@ -82,6 +82,12 @@ target_link_libraries(fault_manager_core PUBLIC
   nlohmann_json::nlohmann_json
   ${_fmc_yaml_cpp})
 
+# GCC before 9.1 keeps std::filesystem in a separate static libstdc++fs
+# (Humble on RHEL 8 builds with GCC 8.5).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.1")
+  target_link_libraries(fault_manager_core PUBLIC stdc++fs)
+endif()
+
 if(POSTGRES_SUPPORT)
   # The backend uses pqxx::params (libpqxx 7.5). The ament build already defines `pqxx`.
   if(NOT TARGET pqxx AND NOT TARGET libpqxx::pqxx)

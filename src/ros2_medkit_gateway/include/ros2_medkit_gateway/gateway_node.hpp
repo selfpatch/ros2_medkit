@@ -586,7 +586,8 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // so this cross-tick state is accessed from more than one thread.
   int refresh_debounce_ms_{1000};
   std::atomic<bool> graph_dirty_{false};
-  std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{};
+  // Explicit value: GCC 8 deletes the default constructor of std::atomic<time_point>.
+  std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{std::chrono::steady_clock::time_point{}};
 
   // Serializes `refresh_cache()` across the refresh timer, plugin
   // `notify_entities_changed` calls and any other caller. Required because

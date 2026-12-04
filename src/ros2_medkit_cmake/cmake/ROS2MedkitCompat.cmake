@@ -29,6 +29,7 @@
 #   medkit_detect_compat_defs()         — Detect rclcpp/rosbag2 versions, set compat variables
 #   medkit_apply_compat_defs(target)    — Apply compile definitions to a target
 #   medkit_target_dependencies(target ...) - Drop-in ament_target_dependencies replacement
+#   medkit_link_std_filesystem(target)  - Link libstdc++fs where GCC needs it (GCC < 9.1)
 #
 # Variables set by medkit_detect_compat_defs():
 #   MEDKIT_RCLCPP_VERSION_MAJOR     — integer (16=Humble, 28=Jazzy, 32+=Lyrical)
@@ -110,12 +111,23 @@ macro(medkit_find_cpp_httplib)
     # Cap this tier at [0.14, 0.20) like the pkg-config tier above: a future
     # distro shipping httplibConfig.cmake for 0.26 would otherwise resolve here
     # and skip the vendored fallback, even though 0.26 dropped the multipart
-    # Request::has_file API. An unversioned config (deliberate source build) is
+    # Request::has_file API. RHEL 8 (EPEL) ships a config for 0.12, which lacks
+    # API the gateway uses. An unversioned config (deliberate source build) is
     # trusted and passes through.
-    if(TARGET httplib::httplib AND DEFINED httplib_VERSION AND NOT httplib_VERSION VERSION_LESS "0.20")
-      message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} removes the multipart Request::has_file API; falling back to vendored 0.14")
+    set(_mfch_CONFIG_OK OFF)
+    if(TARGET httplib::httplib)
+      if(NOT DEFINED httplib_VERSION)
+        set(_mfch_CONFIG_OK ON)
+      elseif(httplib_VERSION VERSION_LESS "0.14")
+        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} is older than 0.14; falling back to vendored 0.14")
+      elseif(httplib_VERSION VERSION_LESS "0.20")
+        set(_mfch_CONFIG_OK ON)
+      else()
+        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} removes the multipart "
+          "Request::has_file API; falling back to vendored 0.14")
+      endif()
     endif()
-    if(TARGET httplib::httplib AND (NOT DEFINED httplib_VERSION OR httplib_VERSION VERSION_LESS "0.20"))
+    if(_mfch_CONFIG_OK)
       add_library(cpp_httplib_target ALIAS httplib::httplib)
       message(STATUS "[MedkitCompat] cpp-httplib: using cmake config (source build, version '${httplib_VERSION}')")
     elseif(_mfch_VENDORED_DIR AND EXISTS "${_mfch_VENDORED_DIR}/httplib.h")
@@ -133,6 +145,7 @@ macro(medkit_find_cpp_httplib)
     endif()
   endif()
   unset(_mfch_VENDORED_DIR)
+  unset(_mfch_CONFIG_OK)
 endmacro()
 
 # ---------------------------------------------------------------------------
@@ -312,3 +325,22 @@ macro(medkit_target_dependencies target)
   endif()
   unset(_mtd_target_type)
 endmacro()
+
+# ---------------------------------------------------------------------------
+# medkit_link_std_filesystem(target)
+# ---------------------------------------------------------------------------
+# GCC before 9.1 keeps std::filesystem in a separate static libstdc++fs.
+# Humble on RHEL 8 builds with GCC 8.5. Call this on every target whose own
+# sources use std::filesystem.
+#
+# The library goes to both LINK_LIBRARIES and INTERFACE_LINK_LIBRARIES, so a
+# static library passes it on to the targets that link it, after itself on
+# the link line. Setting the properties directly works with both the plain and
+# the keyword signature of target_link_libraries already used on the target.
+# ---------------------------------------------------------------------------
+function(medkit_link_std_filesystem target)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.1")
+    set_property(TARGET ${target} APPEND PROPERTY LINK_LIBRARIES stdc++fs)
+    set_property(TARGET ${target} APPEND PROPERTY INTERFACE_LINK_LIBRARIES stdc++fs)
+  endif()
+endfunction()

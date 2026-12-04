@@ -25,6 +25,7 @@ add_library(medkit_linux_utils STATIC
   src/linux_utils/cgroup_reader.cpp
 )
 set_target_properties(medkit_linux_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
+medkit_link_std_filesystem(medkit_linux_utils)
 target_include_directories(medkit_linux_utils PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
