@@ -17,6 +17,7 @@
 #include <chrono>
 #include <utility>
 
+#include "ros2_medkit_gateway/ros2/transports/field_errors_json.hpp"
 #include "ros2_medkit_serialization/message_cleanup.hpp"
 #include "ros2_medkit_serialization/serialization_error.hpp"
 #include "ros2_medkit_serialization/service_action_types.hpp"
@@ -79,6 +80,19 @@ ServiceCallResult Ros2ServiceTransport::call(const std::string & service_path, c
   try {
     auto client = get_or_create_client(service_path, service_type);
 
+    std::string request_type = ServiceActionTypes::get_service_request_type(service_type);
+    std::string response_type = ServiceActionTypes::get_service_response_type(service_type);
+
+    json request_data = request.empty() || request.is_null() ? json::object() : request;
+
+    // The client's request is checked as sent, before the defaults fill in the
+    // fields it left out and before waiting for the service: a request that
+    // can never be sent answers the same whether the service is up or not.
+    auto field_errors = serializer_->validate(request_type, request_data);
+    if (!field_errors.empty()) {
+      throw ros2_medkit_serialization::InvalidMessageError(request_type, std::move(field_errors));
+    }
+
     // Bound the availability wait by the caller-provided timeout so a missing
     // service fails within the caller's budget rather than the previous
     // hardcoded 5 s. The async call below has its own independent timeout
@@ -90,11 +104,6 @@ ServiceCallResult Ros2ServiceTransport::call(const std::string & service_path, c
       result.error_message = "Service not available: " + service_path;
       return result;
     }
-
-    std::string request_type = ServiceActionTypes::get_service_request_type(service_type);
-    std::string response_type = ServiceActionTypes::get_service_response_type(service_type);
-
-    json request_data = request.empty() || request.is_null() ? json::object() : request;
 
     try {
       json defaults = serializer_->get_defaults(request_type);
@@ -152,6 +161,12 @@ ServiceCallResult Ros2ServiceTransport::call(const std::string & service_path, c
       result.error_message = "Service returned null response";
     }
 
+  } catch (const ros2_medkit_serialization::InvalidMessageError & e) {
+    RCLCPP_WARN(node_->get_logger(), "Not calling service '%s': %s", service_path.c_str(), e.what());
+    result.success = false;
+    result.outcome = CallOutcome::kInvalidRequest;
+    result.error_message = e.what();
+    result.field_errors = field_errors_json(e.errors());
   } catch (const ros2_medkit_serialization::TypeNotFoundError & e) {
     RCLCPP_ERROR(node_->get_logger(), "Type not found for service '%s': %s", service_path.c_str(), e.what());
     result.success = false;

@@ -19,6 +19,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <test_msgs/msg/arrays.hpp>
 #include <test_msgs/msg/basic_types.hpp>
+#include <test_msgs/msg/bounded_sequences.hpp>
 #include <test_msgs/msg/unbounded_sequences.hpp>
 
 #include <cmath>
@@ -355,7 +356,7 @@ TEST_F(JsonSerializerTest, FromJsonFixedArrayOfMessagesRefusesMoreElementsThanTh
       {"basic_types_values", {{{"int32_value", 1}}, {{"int32_value", 2}}, {{"int32_value", 3}}, {{"int32_value", 4}}}},
   };
 
-  EXPECT_THROW(serializer_.from_json("test_msgs/msg/Arrays", json), JsonConversionError);
+  EXPECT_THROW(serializer_.from_json("test_msgs/msg/Arrays", json), InvalidMessageError);
 }
 
 TEST_F(JsonSerializerTest, DynmsgFixedArrayOfMessagesDoesNotWritePastTheArray) {
@@ -389,6 +390,241 @@ TEST_F(JsonSerializerTest, SerializeFixedArrayOfMessagesRefusesMoreElementsThanT
   };
 
   EXPECT_THROW(serializer_.serialize("test_msgs/msg/Arrays", json), SerializationError);
+}
+
+// --- Writes are checked against the type before conversion (#798) ---
+
+namespace {
+
+/// "field: message" for each error, to compare in one assertion.
+std::vector<std::string> describe(const std::vector<FieldError> & errors) {
+  std::vector<std::string> out;
+  out.reserve(errors.size());
+  for (const auto & e : errors) {
+    out.push_back(e.field + ": " + e.message);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(JsonSerializerTest, ValidateAcceptsWhatToJsonWrites) {
+  // Whatever a read gives back can be written back unchanged.
+  test_msgs::msg::BasicTypes basic;
+  basic.uint64_value = std::numeric_limits<uint64_t>::max();
+  basic.int8_value = -128;
+  basic.float32_value = 1.5f;
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", serializer_.to_json("test_msgs/msg/BasicTypes", &basic))
+                  .empty());
+
+  test_msgs::msg::UnboundedSequences seq;
+  seq.float64_values = {std::nan(""), std::numeric_limits<double>::infinity()};
+  EXPECT_TRUE(
+      serializer_
+          .validate("test_msgs/msg/UnboundedSequences", serializer_.to_json("test_msgs/msg/UnboundedSequences", &seq))
+          .empty());
+
+  for (const char * type : {"test_msgs/msg/Arrays", "test_msgs/msg/BoundedSequences", "test_msgs/msg/Strings",
+                            "test_msgs/msg/MultiNested"}) {
+    EXPECT_EQ(describe(serializer_.validate(type, serializer_.get_defaults(type))), std::vector<std::string>{}) << type;
+  }
+}
+
+TEST_F(JsonSerializerTest, ValidateLetsALeftOutFieldKeepItsDefault) {
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", nlohmann::json::object()).empty());
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", {{"int32_value", 5}}).empty());
+}
+
+TEST_F(JsonSerializerTest, ValidateRefusesAFieldTheTypeDoesNotHave) {
+  auto errors = serializer_.validate("std_msgs/msg/String", {{"date", "x"}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"date: is not a field of std_msgs/msg/String"});
+
+  // Also inside a nested message, named by its path.
+  errors = serializer_.validate("geometry_msgs/msg/Pose", {{"position", {{"x", 1.0}, {"w", 1.0}}}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"position.w: is not a field of geometry_msgs/msg/Point"});
+}
+
+TEST_F(JsonSerializerTest, ValidateRefusesTheWrongJsonType) {
+  auto errors = serializer_.validate(
+      "test_msgs/msg/BasicTypes",
+      {{"bool_value", "true"}, {"int32_value", "5"}, {"float64_value", "1.5"}, {"uint8_value", nullptr}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "bool_value: must be a boolean, not a string",
+                                  "float64_value: must be a number, not a string",
+                                  "int32_value: must be an integer, not a string",
+                                  "uint8_value: must be an integer, not null",
+                              }));
+
+  errors = serializer_.validate("test_msgs/msg/Strings", {{"string_value", 5}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"string_value: must be a string, not an integer"});
+
+  errors = serializer_.validate("test_msgs/msg/UnboundedSequences", {{"int32_values", 5}, {"basic_types_values", {1}}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "basic_types_values[0]: must be an object (test_msgs/msg/BasicTypes), not an integer",
+                                  "int32_values: must be an array, not an integer",
+                              }));
+
+  errors = serializer_.validate("std_msgs/msg/String", nlohmann::json::array());
+  EXPECT_EQ(describe(errors), std::vector<std::string>{": must be an object (std_msgs/msg/String), not an array"});
+}
+
+TEST_F(JsonSerializerTest, ValidateRefusesAnIntegerOutsideItsType) {
+  auto errors =
+      serializer_.validate("test_msgs/msg/BasicTypes", {{"uint8_value", 300},
+                                                        {"int8_value", -129},
+                                                        {"byte_value", -1},
+                                                        {"uint32_value", 4294967296LL},
+                                                        {"int64_value", std::numeric_limits<uint64_t>::max()}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "byte_value: is -1, outside byte (0 to 255)",
+                                  "int64_value: is 18446744073709551615, outside int64 "
+                                  "(-9223372036854775808 to 9223372036854775807)",
+                                  "int8_value: is -129, outside int8 (-128 to 127)",
+                                  "uint32_value: is 4294967296, outside uint32 (0 to 4294967295)",
+                                  "uint8_value: is 300, outside uint8 (0 to 255)",
+                              }));
+
+  // The ends of each range fit.
+  EXPECT_TRUE(serializer_
+                  .validate("test_msgs/msg/BasicTypes", {{"uint8_value", 255},
+                                                         {"int8_value", -128},
+                                                         {"uint64_value", std::numeric_limits<uint64_t>::max()},
+                                                         {"int64_value", std::numeric_limits<int64_t>::min()}})
+                  .empty());
+}
+
+TEST_F(JsonSerializerTest, ValidateTakesAWholeFloatForAnInteger) {
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", {{"int32_value", 2.0}, {"uint8_value", 255.0}}).empty());
+
+  auto errors = serializer_.validate("test_msgs/msg/BasicTypes", {{"int32_value", 2.5}, {"uint8_value", 256.0}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "int32_value: must be an integer, not 2.5",
+                                  "uint8_value: is 256.0, outside uint8 (0 to 255)",
+                              }));
+
+  // 2^63 is one past int64, 2^64 one past uint64; both are exact doubles.
+  errors = serializer_.validate("test_msgs/msg/BasicTypes",
+                                {{"int64_value", 9223372036854775808.0}, {"uint64_value", 18446744073709551616.0}});
+  ASSERT_EQ(errors.size(), 2u);
+  EXPECT_EQ(errors[0].field, "int64_value");
+  EXPECT_EQ(errors[1].field, "uint64_value");
+
+  // The whole float is written as the integer.
+  auto ros_msg = serializer_.from_json("test_msgs/msg/BasicTypes", {{"int32_value", 2.0}, {"uint8_value", 255.0}});
+  auto * msg = reinterpret_cast<test_msgs::msg::BasicTypes *>(ros_msg.data);
+  EXPECT_EQ(msg->int32_value, 2);
+  EXPECT_EQ(msg->uint8_value, 255);
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+}
+
+TEST_F(JsonSerializerTest, ValidateChecksFloatsAndTheirStrings) {
+  EXPECT_TRUE(serializer_
+                  .validate("test_msgs/msg/BasicTypes",
+                            {{"float32_value", 1}, {"float64_value", 1e300}})  // an integer is a number
+                  .empty());
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/UnboundedSequences", {{"float64_values", {".nan", ".inf", "-.inf"}}})
+                  .empty());
+
+  auto errors = serializer_.validate("test_msgs/msg/BasicTypes", {{"float32_value", 1e39}, {"float64_value", "nan"}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "float32_value: is 1e+39, outside the range of float32",
+                                  "float64_value: must be a number, not a string",
+                              }));
+}
+
+TEST_F(JsonSerializerTest, ValidateChecksTheLengthOfAStringInBytes) {
+  // string<=22
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/Strings", {{"bounded_string_value", std::string(22, 'a')}}).empty());
+
+  auto errors = serializer_.validate("test_msgs/msg/Strings", {{"bounded_string_value", std::string(23, 'a')}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"bounded_string_value: has 23 bytes, the limit is 22"});
+
+  // 12 characters, 24 bytes of UTF-8: over the limit.
+  std::string twelve_e_acute;
+  for (int i = 0; i < 12; ++i) {
+    twelve_e_acute += "\xc3\xa9";  // é
+  }
+  errors = serializer_.validate("test_msgs/msg/Strings", {{"bounded_string_value", twelve_e_acute}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"bounded_string_value: has 24 bytes, the limit is 22"});
+
+  // Before, the text was written whole into a field that cannot hold it.
+  EXPECT_THROW(serializer_.from_json("test_msgs/msg/Strings", {{"bounded_string_value", std::string(23, 'a')}}),
+               InvalidMessageError);
+}
+
+TEST_F(JsonSerializerTest, ValidateChecksTheLengthOfAnArray) {
+  // T[<=3]
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/BoundedSequences", {{"int32_values", {1, 2, 3}}}).empty());
+  auto errors = serializer_.validate("test_msgs/msg/BoundedSequences",
+                                     {{"int32_values", {1, 2, 3, 4}}, {"basic_types_values", {{}, {}, {}, {}}}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "basic_types_values: has 4 items, the limit is 3",
+                                  "int32_values: has 4 items, the limit is 3",
+                              }));
+
+  // T[3]: exactly 3, as the schema's minItems and maxItems say.
+  EXPECT_TRUE(serializer_.validate("test_msgs/msg/Arrays", {{"int32_values", {1, 2, 3}}}).empty());
+  errors =
+      serializer_.validate("test_msgs/msg/Arrays", {{"int32_values", {1, 2}}, {"string_values", {"a", "b", "c", "d"}}});
+  EXPECT_EQ(describe(errors), (std::vector<std::string>{
+                                  "int32_values: has 2 items, the array has exactly 3",
+                                  "string_values: has 4 items, the array has exactly 3",
+                              }));
+
+  // Each item is checked, named by its index.
+  errors = serializer_.validate("test_msgs/msg/Arrays", {{"uint8_values", {1, 256, 3}}});
+  EXPECT_EQ(describe(errors), std::vector<std::string>{"uint8_values[1]: is 256, outside uint8 (0 to 255)"});
+}
+
+TEST_F(JsonSerializerTest, ValidateStopsAfterTheMostErrorsItReports) {
+  std::vector<int> values(1000, 300);
+  auto errors = serializer_.validate("test_msgs/msg/UnboundedSequences", {{"uint8_values", values}});
+  EXPECT_EQ(errors.size(), JsonSerializer::kMaxFieldErrors);
+}
+
+TEST_F(JsonSerializerTest, FromJsonReplacesTheDefaultOfASequence) {
+  // `int32[] int32_values_default [0, 2147483647, -2147483648]`: the items
+  // written were appended to the default.
+  auto ros_msg = serializer_.from_json("test_msgs/msg/UnboundedSequences",
+                                       {{"int32_values_default", {7}}, {"bool_values_default", {true}}});
+  ASSERT_NE(ros_msg.data, nullptr);
+  auto * unbounded = reinterpret_cast<test_msgs::msg::UnboundedSequences *>(ros_msg.data);
+  EXPECT_EQ(unbounded->int32_values_default, std::vector<int32_t>{7});
+  EXPECT_EQ(unbounded->bool_values_default, std::vector<bool>{true});
+  // A field left out keeps its default.
+  EXPECT_EQ(unbounded->int64_values_default.size(), 3u);
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+
+  // `int32[<=3] int32_values_default` has 3 items by default: 2 more went
+  // past its bound.
+  ros_msg = serializer_.from_json("test_msgs/msg/BoundedSequences", {{"int32_values_default", {7, 8}}});
+  ASSERT_NE(ros_msg.data, nullptr);
+  auto * bounded = reinterpret_cast<test_msgs::msg::BoundedSequences *>(ros_msg.data);
+  EXPECT_EQ(std::vector<int32_t>(bounded->int32_values_default.begin(), bounded->int32_values_default.end()),
+            (std::vector<int32_t>{7, 8}));
+  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+}
+
+TEST_F(JsonSerializerTest, FromJsonAndSerializeThrowInvalidMessageErrorWithEveryField) {
+  const nlohmann::json bad = {{"uint8_value", 300}, {"nope", 1}};
+  try {
+    serializer_.from_json("test_msgs/msg/BasicTypes", bad);
+    FAIL() << "from_json took data that does not fit";
+  } catch (const InvalidMessageError & e) {
+    EXPECT_EQ(e.type_name(), "test_msgs/msg/BasicTypes");
+    EXPECT_EQ(describe(e.errors()), (std::vector<std::string>{
+                                        "nope: is not a field of test_msgs/msg/BasicTypes",
+                                        "uint8_value: is 300, outside uint8 (0 to 255)",
+                                    }));
+    EXPECT_STREQ(e.what(),
+                 "Data does not fit test_msgs/msg/BasicTypes: nope is not a field of test_msgs/msg/BasicTypes; "
+                 "uint8_value is 300, outside uint8 (0 to 255)");
+  }
+  // serialize() goes through from_json; the error is a SerializationError, as before.
+  EXPECT_THROW(serializer_.serialize("test_msgs/msg/BasicTypes", bad), InvalidMessageError);
+  EXPECT_THROW(serializer_.serialize("test_msgs/msg/BasicTypes", bad), SerializationError);
 }
 
 TEST_F(JsonSerializerTest, FromJsonToExistingMessage) {

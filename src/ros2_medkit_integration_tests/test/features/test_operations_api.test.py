@@ -448,6 +448,59 @@ class TestOperationsApi(GatewayTestCase):
         self.assertEqual(params.get('function_id'), 'powertrain')
         self.assertNotIn('component_id', params)
 
+    def test_service_request_that_does_not_fit_its_type_is_refused(self):
+        """A service request with a field its type does not have answers 400.
+
+        dynmsg ignored a key the request type does not have, so a misspelt
+        field was dropped and the service was called with its default (#798).
+        Now the call is not made and the error names the field.
+
+        @verifies REQ_INTEROP_035
+        """
+        self.poll_endpoint('/apps/calibration')
+
+        resp = requests.post(
+            f'{self.BASE_URL}/apps/calibration/operations/calibrate/executions',
+            json={'parameters': {'force': True}}, timeout=15)
+        self.assertEqual(resp.status_code, 400, resp.text)
+        body = resp.json()
+        self.assertEqual(body['error_code'], 'invalid-parameter')
+        self.assertEqual(body['parameters']['errors'], [{
+            'field': 'force',
+            'message': 'is not a field of std_srvs/srv/Trigger_Request',
+        }])
+        self.assertEqual(body['parameters']['app_id'], 'calibration')
+
+    def test_action_goal_that_does_not_fit_its_type_is_refused(self):
+        """A goal with a wrong type or an out-of-range value answers 400.
+
+        `order` is an int32. "5" was read from its YAML text as 5, and
+        2147483648 wrapped (#798). Now both are refused, each field named as
+        the client wrote it, and no execution is started.
+
+        @verifies REQ_INTEROP_035
+        """
+        self.wait_for_operation_type_info(
+            '/apps/long_calibration', 'long_calibration',
+            ('goal', 'result', 'feedback'))
+        url = (f'{self.BASE_URL}/apps/long_calibration/operations'
+               '/long_calibration/executions')
+        before = requests.get(url, timeout=10).json()['items']
+
+        for order, message in (
+            ('5', 'must be an integer, not a string'),
+            (2**31, 'is 2147483648, outside int32 (-2147483648 to 2147483647)'),
+        ):
+            resp = requests.post(url, json={'parameters': {'order': order}}, timeout=15)
+            self.assertEqual(resp.status_code, 400, resp.text)
+            body = resp.json()
+            self.assertEqual(body['error_code'], 'invalid-parameter')
+            self.assertEqual(
+                body['parameters']['errors'], [{'field': 'order', 'message': message}])
+
+        after = requests.get(url, timeout=10).json()['items']
+        self.assertEqual(len(after), len(before), after)
+
     def test_execution_location_survives_a_trailing_slash(self):
         """The same dead-URI trap as the scripts one, on the executions route.
 

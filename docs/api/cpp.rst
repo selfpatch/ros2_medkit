@@ -118,3 +118,9 @@ Runtime JSON ↔ ROS 2 message serialization library.
 
 .. doxygenclass:: ros2_medkit_serialization::JsonConversionError
    :members:
+
+.. doxygenclass:: ros2_medkit_serialization::InvalidMessageError
+   :members:
+
+.. doxygenstruct:: ros2_medkit_serialization::FieldError
+   :members:

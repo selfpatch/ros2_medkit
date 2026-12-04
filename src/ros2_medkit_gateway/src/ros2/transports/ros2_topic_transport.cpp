@@ -23,6 +23,7 @@
 
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
 #include "ros2_medkit_gateway/core/exceptions.hpp"
+#include "ros2_medkit_gateway/ros2/transports/field_errors_json.hpp"
 #include "ros2_medkit_serialization/serialization_error.hpp"
 
 namespace ros2_medkit_gateway::ros2 {
@@ -84,8 +85,9 @@ rclcpp::GenericPublisher::SharedPtr Ros2TopicTransport::get_or_create_publisher(
 json Ros2TopicTransport::publish(const std::string & topic_path, const std::string & msg_type, const json & data,
                                  std::chrono::duration<double> /* timeout */) {
   try {
-    auto publisher = get_or_create_publisher(topic_path, msg_type);
+    // Serialized first: data that does not fit the type creates no publisher.
     rclcpp::SerializedMessage serialized_msg = serializer_->serialize(msg_type, data);
+    auto publisher = get_or_create_publisher(topic_path, msg_type);
     publisher->publish(serialized_msg);
 
     RCLCPP_INFO(node_->get_logger(), "Published to topic '%s' with type '%s' (native)", topic_path.c_str(),
@@ -97,6 +99,11 @@ json Ros2TopicTransport::publish(const std::string & topic_path, const std::stri
                 {"timestamp", std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::system_clock::now().time_since_epoch())
                                   .count()}};
+
+  } catch (const ros2_medkit_serialization::InvalidMessageError & e) {
+    // The client's data, not a gateway failure: nothing was published.
+    RCLCPP_WARN(node_->get_logger(), "Not publishing to '%s': %s", topic_path.c_str(), e.what());
+    throw InvalidMessageDataException(e.what(), field_errors_json(e.errors()));
 
   } catch (const ros2_medkit_serialization::TypeNotFoundError & e) {
     RCLCPP_ERROR(node_->get_logger(), "Unknown message type '%s': %s", msg_type.c_str(), e.what());

@@ -362,6 +362,9 @@ void write_member_sequence(
   if (member.is_upper_bound_ && yaml.size() > member.array_size_) {
     throw std::runtime_error("yaml sequence is more than capacity");
   }
+  // The items are appended, and the message holds the default of the field
+  // (`int32[] values [1, 2]`): replace it, not add to it. (ros2_medkit)
+  reinterpret_cast<typename TypeMappingCpp<RosTypeId>::SequenceType *>(buffer)->clear();
   for (size_t i = 0; i < yaml.size(); i++) {  // NOLINT(modernize-loop-convert)
     write_sequence_member_item<RosTypeId>(
       yaml[i],
@@ -386,6 +389,8 @@ void write_member_sequence<rosidl_typesupport_introspection_cpp::ROS_TYPE_BOOL>(
   using SequenceType =
     typename TypeMappingCpp<rosidl_typesupport_introspection_cpp::ROS_TYPE_BOOL>::SequenceType;
   auto seq = reinterpret_cast<SequenceType *>(buffer);
+  // Replace the default of the field, not add to it. (ros2_medkit)
+  seq->clear();
   for (size_t i = 0; i < yaml.size(); i++) {  // NOLINT(modernize-loop-convert)
     seq->push_back(yaml[i].as<bool>());
   }
