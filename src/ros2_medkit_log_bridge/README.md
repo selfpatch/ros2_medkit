@@ -21,11 +21,12 @@ above a severity floor to the FaultManager:
 | ERROR (40) | `SEVERITY_ERROR` |
 | FATAL (50) | `SEVERITY_CRITICAL` |
 
-- `source_id` of each fault is the originating node's fully-qualified name. It
-  is derived from `Log.name` by taking the first dotted segment (a `Log.name`
-  may carry a sub-logger suffix, e.g. `controller_manager.resource_manager`, and
-  node names cannot contain `.`) and prefixing `/`, giving e.g.
-  `/controller_manager`. The gateway discovers entities by node FQN, so this is
+- `source_id` of each fault is the originating node's fully-qualified name,
+  found in the ROS graph (see [Namespaced nodes](#namespaced-nodes)). When no
+  node in the graph matches, it is derived from `Log.name` by taking the first
+  dotted segment (a `Log.name` may carry a sub-logger suffix, e.g.
+  `controller_manager.resource_manager`, and node names cannot contain `.`) and
+  prefixing `/`, giving e.g. `/controller_manager`. The gateway discovers entities by node FQN, so this is
   the form that lets a fault (and its snapshots / rosbag) associate with the
   entity in the SOVD tree. Each node gets its own per-node `FaultReporter` and
   therefore its own client-side debounce.
@@ -39,21 +40,23 @@ above a severity floor to the FaultManager:
 ### Namespaced nodes
 
 `Log.name` encodes a node's namespace with the same `.` separator as a
-sub-logger suffix, so the two are indistinguishable from the string alone. By
-default `source_id` takes the first dotted segment, which is right for a
-non-namespaced node with a sub-logger but collapses a namespaced node
-(`robot1.planner_server` -> `/robot1`) to its namespace, so same-named nodes in
-different namespaces share one code.
+sub-logger suffix, so the two are indistinguishable from the string alone. The
+first dotted segment is right for a non-namespaced node with a sub-logger but
+collapses a namespaced node (`robot1.planner_server` -> `/robot1`) to its
+namespace: the fault lands on `/robot1`, the node's entity does not show it,
+and same-named nodes in different namespaces share one code.
 
-Set `resolve_namespaced_nodes: true` to find the node in the ROS graph instead.
-The bridge then takes the longest dotted prefix of `Log.name` that is a node in
-the graph: `robot1.planner_server.costmap` -> `/robot1/planner_server` when that
-node is running. When no node matches (it has not been discovered yet, or it
-already left the graph), the first-segment rule above applies. A miss reloads
-the node list from the graph at most once per second. Logger names without a
-`.` are never looked up. Turning it on changes the `source_id` and fault codes
-of namespaced nodes, so faults already stored under the namespace keep their
-old code.
+So by default (`resolve_namespaced_nodes: true`) the bridge finds the node in
+the ROS graph. It takes the longest dotted prefix of `Log.name` that is a node
+in the graph: `robot1.planner_server.costmap` -> `/robot1/planner_server` when
+that node is running. When no node matches (it has not been discovered yet, or
+it already left the graph), the first-segment rule above applies. The node list
+is reloaded after every graph change, and on a miss, at most once per second.
+Logger names without a `.` are never looked up.
+
+Only namespaced nodes get a different `source_id` and fault codes than with the
+first-segment rule; faults already stored under the namespace keep their old
+code. Set `resolve_namespaced_nodes: false` for the old rule and codes.
 
 ## Forwarding, the LocalFilter, and confirmation
 
@@ -104,7 +107,7 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
 | `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables |
-| `resolve_namespaced_nodes` | `false` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; see [Namespaced nodes](#namespaced-nodes) |
+| `resolve_namespaced_nodes` | `true` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; `false` keeps the first-segment rule; see [Namespaced nodes](#namespaced-nodes) |
 | `exclude_medkit_stack` | `true` | skip medkit's own infrastructure nodes (`fault_manager`, gateway, the other bridges) so their logs do not feed back as faults; set `false` to debug medkit's own logs |
 
 `exclude_nodes` / `include_only_nodes` match as **unanchored substrings**

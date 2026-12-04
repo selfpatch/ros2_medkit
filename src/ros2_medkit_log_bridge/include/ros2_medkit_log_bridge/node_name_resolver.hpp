@@ -32,17 +32,24 @@ namespace ros2_medkit_log_bridge {
 /// them apart. The graph can: the node is the longest dotted prefix of the
 /// logger name that is a known node.
 ///
-/// The node list comes from an injected query so this class has no ROS
-/// dependency and its refresh rule can be tested with an injected clock.
+/// The node list comes from an injected query, and graph changes from an
+/// injected flag, so this class has no ROS dependency and its refresh rule can
+/// be tested with an injected clock.
 class NodeNameResolver {
  public:
   using Clock = std::chrono::steady_clock;
   /// Returns the fully-qualified names of the nodes in the graph.
   using GraphQuery = std::function<std::vector<std::string>()>;
+  /// Returns true when the graph changed since the last call, and clears that
+  /// state (like rclcpp::Event::check_and_clear()).
+  using GraphChanged = std::function<bool()>;
 
   /// @param query called to (re)load the node list
-  /// @param min_refresh_interval a miss reloads the node list at most this often
-  NodeNameResolver(GraphQuery query, Clock::duration min_refresh_interval);
+  /// @param min_refresh_interval the node list is reloaded at most this often
+  /// @param graph_changed checked on every lookup; a graph change reloads the
+  ///        node list before matching, so a node that joined later is found
+  ///        even when a shorter node already matches. Null: only a miss reloads.
+  NodeNameResolver(GraphQuery query, Clock::duration min_refresh_interval, GraphChanged graph_changed = nullptr);
 
   /// FQN of the node that wrote a log line with this logger name, or "" when no
   /// node in the graph matches (the caller then falls back to its own rule).
@@ -67,11 +74,15 @@ class NodeNameResolver {
 
   GraphQuery query_;
   Clock::duration min_refresh_interval_;
+  GraphChanged graph_changed_;
   mutable std::mutex mutex_;
   // Logger name -> node FQN, replaced as a whole on each refresh, so it never
   // holds more entries than the graph has nodes.
   std::unordered_map<std::string, std::string> known_;
   bool loaded_{false};
+  // A graph change seen within the refresh interval of the last load; the next
+  // lookup after the interval reloads.
+  bool change_pending_{false};
   Clock::time_point last_refresh_{};
   size_t refresh_count_{0};
 };

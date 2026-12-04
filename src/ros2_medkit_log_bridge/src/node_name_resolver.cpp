@@ -18,8 +18,8 @@
 
 namespace ros2_medkit_log_bridge {
 
-NodeNameResolver::NodeNameResolver(GraphQuery query, Clock::duration min_refresh_interval)
-  : query_(std::move(query)), min_refresh_interval_(min_refresh_interval) {
+NodeNameResolver::NodeNameResolver(GraphQuery query, Clock::duration min_refresh_interval, GraphChanged graph_changed)
+  : query_(std::move(query)), min_refresh_interval_(min_refresh_interval), graph_changed_(std::move(graph_changed)) {
 }
 
 std::string NodeNameResolver::resolve(const std::string & log_name, Clock::time_point now) {
@@ -27,14 +27,23 @@ std::string NodeNameResolver::resolve(const std::string & log_name, Clock::time_
     return "";
   }
   std::lock_guard<std::mutex> lock(mutex_);
+  // Reload after a graph change before matching: a node that joined later can
+  // be a longer match than one already in the list (/robot1/arm after /robot1).
+  // The change is remembered until the refresh interval allows the reload.
+  if (graph_changed_ && graph_changed_()) {
+    change_pending_ = true;
+  }
+  if (!loaded_ || (change_pending_ && now - last_refresh_ >= min_refresh_interval_)) {
+    refresh_locked(now);
+  }
   std::string fqn = longest_match(log_name, known_);
   if (!fqn.empty()) {
     return fqn;
   }
-  // A miss is usually a node that started after the last load. Reload, but not
-  // on every line: a logger that never matches (a node that already left the
-  // graph, a non-node logger) would otherwise query the graph on each message.
-  if (!loaded_ || now - last_refresh_ >= min_refresh_interval_) {
+  // A miss can be a node whose graph change has not been seen yet. Reload, but
+  // not on every line: a logger that never matches (a node that already left
+  // the graph, a non-node logger) would otherwise query the graph on each message.
+  if (now - last_refresh_ >= min_refresh_interval_) {
     refresh_locked(now);
     fqn = longest_match(log_name, known_);
   }
@@ -46,6 +55,7 @@ void NodeNameResolver::refresh_locked(Clock::time_point now) {
   // to the refresh interval.
   last_refresh_ = now;
   loaded_ = true;
+  change_pending_ = false;
   ++refresh_count_;
   std::vector<std::string> nodes;
   try {
