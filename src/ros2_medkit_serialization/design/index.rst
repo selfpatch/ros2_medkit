@@ -165,9 +165,7 @@ Main Components
    - ``SerializationError`` - Base class for all serialization errors
    - ``TypeNotFoundError`` - Message type not found in ROS 2 type system
    - ``JsonConversionError`` - JSON/YAML conversion failed
-   - ``InvalidMessageError`` - The JSON of a write does not fit the type; ``errors()`` holds a
-     ``FieldError`` (path of the field, what does not fit) per field, and ``what()`` names them all,
-     with control characters escaped and cut at 512 bytes
+   - ``InvalidMessageError`` - The JSON of a write does not fit the type; ``errors()`` holds a ``FieldError`` (path of the field, what does not fit) per field, and ``what()`` names them all, with control characters escaped and cut at 512 bytes
 
 Data Flow
 ---------
