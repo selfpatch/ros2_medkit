@@ -230,7 +230,7 @@ void check_sensor() {
 }
 ```
 
-See [ros2_medkit_fault_manager README](../ros2_medkit_fault_manager/README.md) for debounce configuration details.
+See [ros2_medkit_fault_manager README](https://github.com/selfpatch/ros2_medkit/blob/main/src/ros2_medkit_fault_manager/README.md) for debounce configuration details.
 
 ## Building
 

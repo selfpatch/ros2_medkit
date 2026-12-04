@@ -1,7 +1,7 @@
 # ros2_medkit_lerobot
 
 Gateway plugin `lerobot`: puts each LeRobot that
-[lerobot-medkit](../../lerobot-medkit) watches in the entity tree. lerobot-medkit
+[lerobot-medkit](https://github.com/selfpatch/ros2_medkit/tree/main/src/lerobot-medkit) watches in the entity tree. lerobot-medkit
 describes its setup on a ROS 2 topic; the plugin turns each description into an
 external component with external apps:
 

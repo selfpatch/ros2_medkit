@@ -206,7 +206,7 @@ A write-capable build restores everything above; nothing else differs.
 ### Example Responses
 
 **Live PLC data:**
-```json
+```text
 GET /api/v1/apps/tank_process/x-plc-data
 
 {
@@ -228,7 +228,7 @@ node map or the server says.
 with the snapshot's `connected` flag and `timestamp`, in the encoding of the
 `x-plc-data` route:
 
-```json
+```text
 GET /api/v1/apps/tank_process/data
 
 {
@@ -243,7 +243,7 @@ poll or data change before the poller saw the link down. A freeze frame of a los
 `connected` and `source_timestamp`.
 
 **Write to PLC:**
-```json
+```text
 POST /api/v1/apps/fill_pump/x-plc-operations/set_pump_speed
 {"value": 80.0}
 
@@ -251,7 +251,7 @@ POST /api/v1/apps/fill_pump/x-plc-operations/set_pump_speed
 ```
 
 **PLC connection status:**
-```json
+```text
 GET /api/v1/components/openplc_runtime/x-plc-status
 
 {

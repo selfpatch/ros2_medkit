@@ -106,7 +106,7 @@ colcon test-result --verbose
 
 ## Design Documentation
 
-See the [design documentation](../../docs/design/ros2_medkit_serialization/index.rst) for architecture details.
+See the [design documentation](https://selfpatch.github.io/ros2_medkit/design/ros2_medkit_serialization/index.html) for architecture details.
 
 ## License
 

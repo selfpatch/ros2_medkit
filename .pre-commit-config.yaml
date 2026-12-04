@@ -59,6 +59,8 @@ repos:
         exclude: (/vendored/|/third_party/)
       - id: end-of-file-fixer
       - id: check-yaml
+        # rosdoc2.yaml holds two documents: the header and the configuration.
+        args: [--allow-multiple-documents]
       - id: check-xml
       - id: check-merge-conflict
       - id: check-added-large-files

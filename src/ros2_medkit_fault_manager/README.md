@@ -476,7 +476,7 @@ Query parameters for GET `/api/v1/faults`:
 
 Response fields:
 
-```json
+```text
 {
   "faults": [...],
   "count": 5,
