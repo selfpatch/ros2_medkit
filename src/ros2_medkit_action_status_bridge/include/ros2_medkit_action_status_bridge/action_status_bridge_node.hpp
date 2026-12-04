@@ -156,8 +156,9 @@ class ActionStatusBridgeNode : public rclcpp::Node {
 
   /// Resolve the action server's node FQN from its status-topic publisher, for
   /// use as the fault source_id so faults associate with the gateway's SOVD
-  /// entity. Returns "" if no publisher with a discovery-resolved node name is
-  /// visible yet (the caller falls back and re-resolves later).
+  /// entity. Returns "" unless every publisher of the status topic resolves to
+  /// one node: a node name not yet discovered, or a second node, leaves the
+  /// server unknown (the caller waits and re-resolves later).
   std::string server_fqn_for_action(const std::string & action_name);
 
   /// Returns true if this (goal, status) pair was not logged before, marking it
