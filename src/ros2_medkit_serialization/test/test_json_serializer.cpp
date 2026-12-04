@@ -21,6 +21,7 @@
 
 #include "ros2_medkit_serialization/json_serializer.hpp"
 #include "ros2_medkit_serialization/type_cache.hpp"
+#include "ros2_medkit_serialization/vendored/dynmsg/msg_parser.hpp"
 
 namespace ros2_medkit_serialization {
 
@@ -257,6 +258,29 @@ TEST_F(JsonSerializerTest, FromJsonFixedArrayOfMessagesRefusesMoreElementsThanTh
   };
 
   EXPECT_THROW(serializer_.from_json("test_msgs/msg/Arrays", json), JsonConversionError);
+}
+
+TEST_F(JsonSerializerTest, DynmsgFixedArrayOfMessagesDoesNotWritePastTheArray) {
+  // from_json frees the message when dynmsg throws, so the tests above also
+  // pass for a parser that writes the extra element first and throws after it.
+  // This one calls dynmsg itself and looks at the members after the array:
+  // without the bound check a fourth element {int32_value: 777} changed
+  // defaults_values[0] to 9, 3 and 0. It also keeps the bound check covered
+  // once from_json refuses such data before dynmsg runs.
+  const auto * type_info = TypeCache::instance().get_message_type_info("test_msgs", "Arrays");
+  ASSERT_NE(type_info, nullptr);
+  test_msgs::msg::Arrays msg;
+  ASSERT_EQ(msg.defaults_values[0].int8_value, -50);
+  ASSERT_EQ(msg.defaults_values[0].uint8_value, 200);
+  ASSERT_EQ(msg.defaults_values[0].int16_value, -1000);
+
+  const std::string yaml =
+      "basic_types_values: [{int32_value: 1}, {int32_value: 2}, {int32_value: 3}, {int32_value: 777}]";
+  EXPECT_THROW(dynmsg::cpp::yaml_and_typeinfo_to_rosmsg(type_info, yaml, &msg), std::runtime_error);
+
+  EXPECT_EQ(msg.defaults_values[0].int8_value, -50);
+  EXPECT_EQ(msg.defaults_values[0].uint8_value, 200);
+  EXPECT_EQ(msg.defaults_values[0].int16_value, -1000);
 }
 
 TEST_F(JsonSerializerTest, SerializeFixedArrayOfMessagesRefusesMoreElementsThanTheArray) {

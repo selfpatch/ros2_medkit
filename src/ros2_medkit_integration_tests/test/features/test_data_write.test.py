@@ -179,21 +179,24 @@ class TestDataWrite(GatewayTestCase):
     def test_publish_fixed_array_of_messages_one_too_many(self):
         """PUT with one element too many in a fixed array of messages is refused.
 
-        test_msgs/msg/Arrays has `BasicTypes[3] basic_types_values`. A fourth
-        element was written past the end of the array and the gateway process
-        ended with a segmentation fault (#798). Now the write is refused, the
-        gateway keeps answering, and the same write with three elements is
-        published.
+        test_msgs/msg/MultiNested has `Arrays[3] array_of_arrays`, and the
+        member after it holds `std::vector`s. A fourth element, with three
+        strings in its `string_values`, was written past the end of the array
+        over those vectors, and the gateway process ended with a segmentation
+        fault (#798). Now the write is refused, the gateway keeps answering,
+        and the same write with three elements is published.
 
         @verifies REQ_INTEROP_020
         """
         comp_id = self._get_host_component_id()
-        topic_path = self.encode_topic_path('/data_write/arrays')
+        topic_path = self.encode_topic_path('/data_write/multi_nested')
         url = f'{self.BASE_URL}/components/{comp_id}/data/{topic_path}'
-        four = [{'int32_value': i} for i in range(4)]
+        # Fewer than three strings and the old parser threw on the first
+        # element instead of crashing.
+        four = [{'string_values': ['a', 'b', 'c']} for _ in range(4)]
         response = requests.put(
             url,
-            json={'type': 'test_msgs/msg/Arrays', 'data': {'basic_types_values': four}},
+            json={'type': 'test_msgs/msg/MultiNested', 'data': {'array_of_arrays': four}},
             timeout=10,
         )
         self.assertEqual(response.status_code, 500)
@@ -204,7 +207,7 @@ class TestDataWrite(GatewayTestCase):
 
         response = requests.put(
             url,
-            json={'type': 'test_msgs/msg/Arrays', 'data': {'basic_types_values': four[:3]}},
+            json={'type': 'test_msgs/msg/MultiNested', 'data': {'array_of_arrays': four[:3]}},
             timeout=10,
         )
         self.assertEqual(response.status_code, 200)
