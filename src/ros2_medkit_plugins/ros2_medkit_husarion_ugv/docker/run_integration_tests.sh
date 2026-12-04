@@ -49,6 +49,8 @@
 #  17  a driver missing from the messages, stale battery and system_status, cached flags of a
 #      stale source, the receive time of the data items
 #  18  edges are reported at most once per flag and report interval
+#  19  a gateway restart while a source is down or a driver is missing heals nothing
+#  20  battery health UNKNOWN is no reading: the health flags keep their state and are not reported
 #
 # HUSARION_IT_DISTRO=jazzy|humble picks the ROS distribution. HUSARION_IT_MUTATE=per_message
 # builds a plugin that reports every message and is expected to turn the
@@ -76,7 +78,7 @@ RUN_ID="${HUSARION_IT_RUN_ID-$$}"
 RUN_TAG=$(printf '%s' "$RUN_ID" | tr -cd 'a-zA-Z0-9_.-')
 [ -n "$RUN_TAG" ] || { echo "HUSARION_IT_RUN_ID has no usable character" >&2; exit 2; }
 IMAGE="husarion-it:$RUN_TAG-$DISTRO-$MUTATE"
-STAGES="${HUSARION_IT_STAGES:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18}"
+STAGES="${HUSARION_IT_STAGES:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20}"
 # ROS domain of box number $2 in a run tagged $1: always 1-100, clear of the
 # kernel's ephemeral port range and below Fast DDS's limit of 232.
 domain_of() { echo $(( 1 + ($(printf '%s' "$1" | cksum | cut -d' ' -f1) + $2) % 100 )); }
@@ -141,14 +143,17 @@ on_exit() {
 trap on_exit EXIT
 
 # ---------------------------------------------------------------------------
-# Polling and assertions. The sleep is the polling helper's own.
+# Polling and assertions. The sleep is the polling helper's own. The timeout is wall time,
+# whatever one evaluation of the condition costs.
 wait_for() {
-  local desc="$1" timeout="$2" cmd="$3"
-  for _ in $(seq 1 $((timeout * 4))); do
+  local desc="$1" timeout="$2" cmd="$3" end
+  end=$(($(date +%s%N) + timeout * 1000000000))
+  while :; do
     if eval "$cmd" >/dev/null 2>&1; then
       ok "$desc"
       return 0
     fi
+    [ "$(date +%s%N)" -lt "$end" ] || break
     sleep 0.25
   done
   eval "$cmd" || true
@@ -339,6 +344,8 @@ ids() { # <robot id> sets PLAT FRONT REAR DEF BAT COMP
 # Sub-components are not in the top-level list, so the id is addressed directly.
 has_component() { [ "$(code_of "components/$1")" = 200 ]; }
 no_component() { [ "$(code_of "components/$1")" = 404 ]; }
+# True when no component of the plugin is listed, under any robot id: the platform component is named "Husarion <model>".
+no_plugin_entity() { api components | jq -e '[.items[] | select(.name | startswith("Husarion"))] | length == 0'; }
 # Prints the fault, or nothing when the list has no such fault. Fails unless the answer is a 200 with an items array.
 fault_item() {
   local body
@@ -384,9 +391,17 @@ relay_total() { # <failed|passed>
 relay_count() { # <failed|passed> <code>
   relay_json | jq -r --arg k "$1" --arg c "$2" '.codes[$c][$k] // 0'
 }
-# Requests of all codes except the checks of the sources, which are reported from the plugin's start.
-relay_startup_passed() {
-  relay_json | jq -r '.total.passed - ([.codes | to_entries[] | select(.key | test("_STALE$|_STATE_MISSING$")) | .value.passed] | add // 0)'
+# The reporter's filter holds back the first two PASSED calls of a code. The relay is read before the
+# plugin's counts: a code called at most twice at the later read was called at most twice at the earlier
+# one, so a slow read cannot show a request of such a code. True when at least one code was called once or
+# twice and no such code has reached the service.
+early_passed_held_back() {
+  local relay counts
+  relay=$(relay_json) || return 1
+  counts=$(data_value "$PLAT" fault_report_counts) || return 1
+  jq -en --argjson r "$relay" --argjson p "$counts" '
+    [$p | to_entries[] | select(.value.passed >= 1 and .value.passed <= 2) | .key] as $early
+    | ($early | length) > 0 and all($early[]; ($r.codes[.].passed // 0) == 0)'
 }
 # The plugin's count of report() calls over all codes.
 plugin_total() { # <failed|passed>
@@ -417,6 +432,7 @@ stage_1_panther() {
     "charging": {"charging": true, "current": 1.5, "current_battery_1": 1.0, "charger_type": 1},
     "system": {"cpu_percent": [1.5, 2.5], "cpu_temp": 48.5, "avg_load_percent": 12.5,
                "ram_usage_percent": 33.5, "disc_usage_percent": 44.5}}'
+  wait_for "the virtual UGV published its latched topics" 30 "docker exec $C test -e /tmp/ctl_main/latched_published"
   gateway_go
   wait_for "gateway healthy" 60 gateway_up
 
@@ -645,7 +661,7 @@ refused_config() { # <key that must be named> <config line> <label>
   box_start refused
   wait_for "gateway healthy with a refused plugin ($3)" 60 gateway_up
   wait_for "the log names '$1' ($3)" 20 "gw_log | grep -i -E 'husarion|plugin' | grep -E \"configure|Invalid|invalid|refus|Unknown|unknown\" | grep -q -F \"$1\""
-  check "a refused configuration publishes no entity ($3)" "no_component husarion_ugv"
+  check "a refused configuration publishes no entity ($3)" "no_plugin_entity"
   box_stop
 }
 
@@ -774,6 +790,7 @@ stage_8_namespace() {
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree uses the custom robot id: $FRONT" 30 "has_component $FRONT"
   check "the default robot id is absent" "no_component husarion_ugv"
+  check "the check for a plugin entity sees the accepted plugin" "! no_plugin_entity"
   wait_for "the namespaced front voltage is read" 30 "data_is $FRONT voltage 11.5"
   check "the namespaced battery voltage is read" "data_is $BAT voltage 12.5"
   check "the namespaced latched e-stop is read" "data_is $PLAT e_stop true"
@@ -858,12 +875,14 @@ stage_10_reporter_model() {
   wait_for "the tree exists" 30 "has_component $FRONT"
   ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
   wait_for "FRONT_DRIVER_OVERHEAT is CONFIRMED" 30 "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
+  t_before=$(fault_field "$FRONT" FRONT_DRIVER_OVERHEAT first_occurred)
   fm_stop KILL
   ugv_patch main '{"drivers": {"rear": {"can_error": true}}}'
   wait_for "the plugin read the flag during the outage" 30 "data_is $REAR can_error true"
   fm_start "$FM_ARGS_V"
   wait_for "a flag that rose during the outage is CONFIRMED once the fault manager is back" 40 "fault_is $REAR REAR_DRIVER_CAN_ERROR CONFIRMED"
-  check "the fault stored before the kill is still there" "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
+  check "the fault stored before the kill is still there, with its first occurrence" \
+    "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED && [ \"\$(fault_field $FRONT FRONT_DRIVER_OVERHEAT first_occurred)\" = \"$t_before\" ]"
   box_stop
 
   # The fault manager's own thresholds: healing after 3 PASSED.
@@ -992,6 +1011,17 @@ stage_12_service_load() { # [idle]: only the idle robot
   log "Stage 12: requests at the report_fault service"
   local r0 p0 r1 p1 r2 p2 rc0 base d
 
+  # The first two PASSED calls of each code never reach the service. A 3 s interval keeps a code at
+  # one or two calls for 6 s, long enough for a slow read to see it.
+  box_reset
+  PLUGIN_CFG=$CFG_BASE$'\nreport_interval_ms: 3000'
+  RELAY_V=1
+  box_start load_early
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "the first PASSED calls of the codes did not reach the service" 60 "early_passed_held_back"
+  box_stop
+
   # All flags false at 20 Hz: the reporter's local filter holds PASSED back for
   # the first reports of each code.
   box_reset
@@ -1002,17 +1032,16 @@ stage_12_service_load() { # [idle]: only the idle robot
   ugv_start main --model panther --rate 20
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree exists" 30 "has_component $FRONT"
-  # The codes of the checks of the sources are reported from the plugin's start, not from the
-  # first message, so their own PASSED reports pass the reporter's filter early: leave them out.
-  wait_for "the plugin has reported its catalogued codes once" 30 "[ \"\$(plugin_total passed)\" -ge 50 ] && r0=\$(relay_startup_passed)"
+  wait_for "the plugin has reported its catalogued codes once" 30 "[ \"\$(plugin_total passed)\" -ge 50 ]"
   p0=$(plugin_total passed)
+  r0=$(relay_total passed)
   wait_for "the plugin made 3 more intervals of reports" 30 "[ \"\$(plugin_total passed)\" -ge $((p0 + 150)) ]"
   r1=$(relay_total passed)
   p1=$(plugin_total passed)
   wait_for "the plugin made 10 more intervals of reports" 40 "[ \"\$(plugin_total passed)\" -ge $((p1 + 550)) ]"
   r2=$(relay_total passed)
   p2=$(plugin_total passed)
-  log "idle panther, report_interval_ms 1000: start-up: plugin $p0 PASSED calls, service $r0 requests; next $((p1 - p0)) calls: $((r1 - r0)) requests; steady state $((p2 - p1)) calls: $((r2 - r1)) requests (10 intervals)"
+  log "idle panther, report_interval_ms 1000: first intervals: plugin $p0 PASSED calls, service $r0 requests; next $((p1 - p0)) calls: $((r1 - r0)) requests; steady state $((p2 - p1)) calls: $((r2 - r1)) requests (10 intervals)"
   # Every code of the design page tables, expanded for the Panther's drivers and channels, is reported, each
   # with the same number of calls, and the reporter's filter holds back exactly two calls of each.
   expand_codes() { # <codes with <DRIVER> and CH<n>>: one expanded code per line, for the Panther
@@ -1031,8 +1060,8 @@ stage_12_service_load() { # [idle]: only the idle robot
   check "the idle panther reports exactly the codes of the design page tables" \
     "[ \"\$(reported_codes)\" = \"\$(design_codes | expand_codes)\" ] && [ -n \"\$(reported_codes)\" ]"
   log "idle panther: $(reported_codes | wc -l) codes reported"
-  # The source checks run from the plugin's start, the catalogue codes from their first message, so the
-  # lifetime counts can differ; compare the growth between two snapshots with every code present.
+  # Codes start with the messages of their sources, so the lifetime counts can differ; compare the
+  # growth between two snapshots with every code present.
   SNAP1=$(data_value "$PLAT" fault_report_counts)
   count_deltas() { jq -n --argjson a "$SNAP1" --argjson b "$(data_value "$PLAT" fault_report_counts)" \
     '[$b | to_entries[] | .value.passed - ($a[.key].passed // 0)]'; }
@@ -1043,9 +1072,7 @@ stage_12_service_load() { # [idle]: only the idle robot
       '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) \(max)"'
   }
   wait_for "the reporter's filter holds back exactly 2 calls of each code" 30 "[ \"\$(held_back)\" = '2 2' ]"
-  check "start-up: the service received fewer PASSED requests than the plugin made calls" "[ $r0 -lt $p0 ]"
   # The two counters are read a moment apart, so a burst of one interval can fall between the reads.
-  check "start-up: the first reports of the idle robot are held back, none reaches the service" "[ $r0 = 0 ]"
   check "steady state: the PASSED calls of the plugin reach the service, within one burst of 60 at the window ends" \
     "[ $((r2 - r1)) -ge $(((p2 - p1) * 8 / 10)) ] && [ $((r2 - r1)) -le $((p2 - p1 + 60)) ]"
   check "no FAILED request arrives while all flags are false" "[ \"\$(relay_total failed)\" = 0 ]"
@@ -1093,6 +1120,25 @@ stage_12_service_load() { # [idle]: only the idle robot
   check "after 3 delivered PASSED the fault is not healed yet" "[ \"\$(relay_count passed FRONT_DRIVER_OVERHEAT)\" = $((base + 3)) ] && fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
   wait_for "the 4th delivered PASSED heals it" 20 "fault_is $FRONT FRONT_DRIVER_OVERHEAT HEALED"
   check "it healed at 4 delivered PASSED: healing_threshold 3 minus the counter -1" "[ \"\$(relay_count passed FRONT_DRIVER_OVERHEAT)\" = $((base + 4)) ]"
+
+  # A rise after HEALED: the counter sits at healing_threshold, so the fault is CONFIRMED again at the
+  # 4th delivered FAILED, and a shorter rise leaves it HEALED.
+  base=$(relay_count failed FRONT_DRIVER_OVERHEAT)
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
+  wait_for "3 FAILED delivered to the fault manager since the flag rose" 60 "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" -ge $((base + 3)) ]"
+  check "after 3 delivered FAILED the fault is still HEALED" "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" = $((base + 3)) ] && fault_is $FRONT FRONT_DRIVER_OVERHEAT HEALED"
+  wait_for "the 4th delivered FAILED confirms it" 20 "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
+  check "it was confirmed at 4 delivered FAILED: healing_threshold 3 minus the counter -1" "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" = $((base + 4)) ]"
+
+  # A CRITICAL flag confirms the fault again at its first FAILED.
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"short_circuit": true}}}}'
+  wait_for "FRONT_DRIVER_SHORT_CIRCUIT is CONFIRMED" 30 "fault_is $FRONT FRONT_DRIVER_SHORT_CIRCUIT CONFIRMED"
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"short_circuit": false}}}}'
+  wait_for "FRONT_DRIVER_SHORT_CIRCUIT is HEALED" 60 "fault_is $FRONT FRONT_DRIVER_SHORT_CIRCUIT HEALED"
+  base=$(relay_count failed FRONT_DRIVER_SHORT_CIRCUIT)
+  ugv_patch main '{"drivers": {"front": {"fault_flag": {"short_circuit": true}}}}'
+  wait_for "a CRITICAL flag confirms the healed fault at its first delivered FAILED" 20 \
+    "[ \"\$(relay_count failed FRONT_DRIVER_SHORT_CIRCUIT)\" -le $((base + 1)) ] && fault_is $FRONT FRONT_DRIVER_SHORT_CIRCUIT CONFIRMED"
   box_stop
 }
 
@@ -1120,30 +1166,30 @@ stage_13_simulator() {
   box_stop
 }
 
-# stale_timeout_ms acts: with a 20 Hz publisher, stop the driver state topic and
-# measure when the stale fault first occurred. It must not come before the
-# configured time and must come within a quarter of it past the time, plus the
-# slack for the poll that sees the stop.
+# stale_timeout_ms acts: with a 200 Hz publisher (the last message is at most 5 ms old when the topic
+# stops), stop the driver state topic and measure when the stale fault first occurred. It must not come
+# before the configured time and must come within a quarter of it past the time, plus the slack for the
+# poll that sees the stop. The probe polls every 20 ms, so a late detection cannot hide an early one.
 stale_delay() { # <timeout ms>
   local ms="$1" mono
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: '"$ms"
   box_start "stale$ms"
   ids husarion_ugv
-  ugv_start main --model panther --rate 20
+  ugv_start main --model panther --rate 200
   wait_for "gateway healthy (stale_timeout_ms $ms)" 60 gateway_up
   wait_for "the tree exists (stale_timeout_ms $ms)" 30 "has_component $PLAT"
   wait_messages 20
   # stale_probe.py stops the topic and times the fault in the box, both ends on CLOCK_MONOTONIC.
   docker exec -d "$C" python3 /opt/husarion/stale_probe.py --ctl-dir /tmp/ctl_main \
     --patch '{"publish": {"driver_state": false}}' --component "$PLAT" --code PLATFORM_DRIVER_STATE_STALE \
-    --out /tmp/stale_probe.json
+    --poll-s 0.02 --out /tmp/stale_probe.json
   wait_for "the stale fault rises (stale_timeout_ms $ms)" 70 "docker exec $C test -e /tmp/stale_probe.json"
   mono=$(docker exec "$C" cat /tmp/stale_probe.json)
   log "stale_timeout_ms $ms: monotonic $mono, delay $(jq -r '.first_seen - .t0' <<<"$mono") s"
   check "stale_timeout_ms $ms: the fault was seen" "jq -e '.first_seen' <<<'$mono'"
   check "stale_timeout_ms $ms: not before the timeout" \
-    "jq -e --argjson m $ms '.first_seen >= .t0 + \$m / 1000 - 0.1' <<<'$mono'"
+    "jq -e --argjson m $ms '.first_seen >= .t0 + \$m / 1000 - 0.03' <<<'$mono'"
   # The documented bound: the timeout plus one check period, P = clamp(timeout / 4, 50, 500) ms.
   check "stale_timeout_ms $ms: within the timeout plus one check period" \
     "jq -e --argjson m $ms '(\$m / 4 | if . < 50 then 50 elif . > 500 then 500 else . end) as \$p | .first_seen <= .t1 + (\$m + \$p) / 1000 + 0.5' <<<'$mono'"
@@ -1289,14 +1335,16 @@ catalogue_stage() { # <model> <drivers>
       "{\"battery\": {\"power_supply_health\": $val}}" '{"battery": {"power_supply_health": 1}}' \
       "data_is $BAT power_supply_health $val"
   done < <(battery_healths | grep -vx 'GOOD 1\|UNKNOWN 0')
-  # GOOD and UNKNOWN raise nothing: the design page says so, no table row exists.
+  # GOOD and UNKNOWN raise nothing: the design page says so, no table row exists. UNKNOWN clears
+  # nothing, so the last fault of the loop above is healed by GOOD before UNKNOWN arrives.
+  wait_for "the last battery fault is healed by GOOD" 30 "battery_confirmed_none"
   for val in 0 1; do
     ugv_patch main "{\"battery\": {\"power_supply_health\": $val}}"
     wait_for "battery health $val is read" 30 "data_is $BAT power_supply_health $val"
     # The HEALED report of the previous flag can wait for the next report interval.
     wait_for "battery health $val: no BATTERY fault is CONFIRMED any more" 30 "battery_confirmed_none"
-    base=$(report_count PASSED BATTERY_COLD)
-    wait_for "two report intervals passed" 30 "[ \"\$(report_count PASSED BATTERY_COLD)\" -ge $((base + 2)) ]"
+    base=$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)
+    wait_for "two report intervals passed" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 2)) ]"
     check "battery health $val raises no BATTERY fault" "battery_confirmed_none"
   done
   ugv_patch main '{"battery": {"power_supply_health": 1}}'
@@ -1566,7 +1614,7 @@ stage_17_sources() {
 # A flag that flips on every message is reported at most once per report interval.
 stage_18_edge_rate() {
   log "Stage 18: edges are reported at most once per flag and report interval"
-  local t0 t1 elapsed bound plugin relay logged b0 r0 l0
+  local t0 t1 elapsed bound plugin relay logged b0 r0 l0 edge
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 5000\nreport_interval_ms: 500'
   RELAY_V=1
@@ -1606,10 +1654,148 @@ stage_18_edge_rate() {
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree exists" 30 "has_component $FRONT"
   wait_messages 20
-  ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
-  wait_for "a single edge is CONFIRMED within a second of a 3 s interval" 1 "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
+  # edge_probe.py puts the patch in right after a report tick and reads the counts in the box.
+  docker exec -d "$C" python3 /opt/husarion/edge_probe.py --ctl-dir /tmp/ctl_main \
+    --patch '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}' --component "$PLAT" \
+    --code FRONT_DRIVER_OVERHEAT --witness FRONT_DRIVER_HEARTBEAT_TIMEOUT --out /tmp/edge_probe.json
+  wait_for "the edge probe finished" 40 "docker exec $C test -e /tmp/edge_probe.json"
+  edge=$(docker exec "$C" cat /tmp/edge_probe.json)
+  log "single edge at a 3 s interval: $edge"
+  check "the edge of a single flag was reported" "jq -e '.failed >= 1' <<<'$edge'"
+  check "the edge was reported before the next report tick (no tick ran between the patch and the edge)" \
+    "jq -e '.at_edge == .before' <<<'$edge'"
   box_stop
 }
+
+# ---------------------------------------------------------------------------
+# A check of a source reports only what it has evidence for.
+# The state of a fault of a source that is still down, read after the gateway restarted: the plugin
+# reported FAILED for each code, never PASSED, and the fault's last_passed did not move.
+restarted_plugin_kept() { # <component> <code> <last_passed before the restart>
+  check "$2: the restarted plugin made no PASSED call" "[ \"\$(report_count PASSED $2)\" = 0 ]"
+  check "$2: the fault is still CONFIRMED" "fault_is $1 $2 CONFIRMED"
+  check "$2: last_passed did not move" "[ \"\$(fault_field $1 $2 last_passed)\" = \"$3\" ]"
+}
+stage_19_restart_sources() {
+  log "Stage 19: a gateway restart does not heal the fault of a source that is still down"
+  local lp_driver lp_battery lp_system lp_missing interval
+
+  # The three stale codes, all sources down.
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 1000'
+  box_start restart_stale
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $FRONT"
+  wait_messages 20
+  ugv_patch main '{"publish": {"driver_state": false, "battery": false, "system": false}}'
+  wait_for "PLATFORM_DRIVER_STATE_STALE is CONFIRMED" 30 "fault_is $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  wait_for "BATTERY_STATE_STALE is CONFIRMED" 30 "fault_is $BAT BATTERY_STATE_STALE CONFIRMED"
+  wait_for "COMPUTER_STATUS_STALE is CONFIRMED" 30 "fault_is $COMP COMPUTER_STATUS_STALE CONFIRMED"
+  lp_driver=$(fault_field "$PLAT" PLATFORM_DRIVER_STATE_STALE last_passed)
+  lp_battery=$(fault_field "$BAT" BATTERY_STATE_STALE last_passed)
+  lp_system=$(fault_field "$COMP" COMPUTER_STATUS_STALE last_passed)
+  gateway_stop
+  gateway_start
+  wait_for "gateway healthy after the restart" 60 gateway_up
+  # The first FAILED of a code is the sign that the start-up grace and the timeout ran out.
+  wait_for "the restarted plugin reported FAILED for all three stale codes" 60 \
+    "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -ge 1 ] && [ \"\$(report_count FAILED BATTERY_STATE_STALE)\" -ge 1 ] && [ \"\$(report_count FAILED COMPUTER_STATUS_STALE)\" -ge 1 ]"
+  restarted_plugin_kept "$PLAT" PLATFORM_DRIVER_STATE_STALE "$lp_driver"
+  restarted_plugin_kept "$BAT" BATTERY_STATE_STALE "$lp_battery"
+  restarted_plugin_kept "$COMP" COMPUTER_STATUS_STALE "$lp_system"
+  box_stop
+
+  # A driver that is not in the messages, at the default report interval and at the range minimum.
+  for interval in default 100; do
+    box_reset
+    PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 1500'
+    [ "$interval" = default ] || PLUGIN_CFG+=$'\nreport_interval_ms: '"$interval"
+    box_start "restart_missing_$interval"
+    ids husarion_ugv
+    ugv_start main --model panther --rate 20
+    wait_for "gateway healthy (report interval $interval)" 60 gateway_up
+    wait_for "the tree exists" 30 "has_component $REAR"
+    wait_messages 20
+    ugv_patch main '{"drivers": {"rear": null}}'
+    wait_for "REAR_DRIVER_STATE_MISSING is CONFIRMED (report interval $interval)" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
+    lp_missing=$(fault_field "$REAR" REAR_DRIVER_STATE_MISSING last_passed)
+    gateway_stop
+    gateway_start
+    wait_for "gateway healthy after the restart (report interval $interval)" 60 gateway_up
+    wait_for "the restarted plugin reported FAILED for the missing driver" 60 "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" -ge 1 ]"
+    restarted_plugin_kept "$REAR" REAR_DRIVER_STATE_MISSING "$lp_missing"
+    box_stop
+  done
+
+  # Sources up: the checks start with PASSED at the first message, long before the grace could end.
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 3600000'
+  box_start sources_up
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $FRONT"
+  wait_for "every check of a source reported PASSED" 30 \
+    "[ \"\$(report_count PASSED PLATFORM_DRIVER_STATE_STALE)\" -ge 1 ] && [ \"\$(report_count PASSED BATTERY_STATE_STALE)\" -ge 1 ] && [ \"\$(report_count PASSED COMPUTER_STATUS_STALE)\" -ge 1 ] && [ \"\$(report_count PASSED FRONT_DRIVER_STATE_MISSING)\" -ge 1 ] && [ \"\$(report_count PASSED REAR_DRIVER_STATE_MISSING)\" -ge 1 ]"
+  check "none of them reported FAILED" \
+    "[ \"\$(plugin_total failed)\" = 0 ]"
+  box_stop
+}
+
+# UNKNOWN battery health is no reading: the BATTERY_<health> flags keep their last state and are not reported.
+stage_20_battery_unknown() {
+  log "Stage 20: battery health UNKNOWN is no reading"
+  local lp passed failed base
+  battery_health_codes() { # the codes of the seven health flags the plugin reported
+    data_value "$PLAT" fault_report_counts | jq -r '[keys[] | select(startswith("BATTERY_") and . != "BATTERY_STATE_STALE")] | length'
+  }
+  box_reset
+  PLUGIN_CFG=$CFG_BASE
+  box_start unknown_after_dead
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $BAT"
+  ugv_patch main '{"battery": {"power_supply_health": 3}}'
+  wait_for "BATTERY_DEAD is CONFIRMED" 30 "fault_is $BAT BATTERY_DEAD CONFIRMED"
+  ugv_patch main '{"battery": {"power_supply_health": 0}}'
+  wait_for "health UNKNOWN is read" 30 "data_is $BAT power_supply_health 0"
+  lp=$(fault_field "$BAT" BATTERY_DEAD last_passed)
+  passed=$(report_count PASSED BATTERY_DEAD)
+  failed=$(report_count FAILED BATTERY_DEAD)
+  base=$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)
+  wait_for "four report ticks ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 4)) ]"
+  check "UNKNOWN heals nothing: BATTERY_DEAD is still CONFIRMED" "fault_is $BAT BATTERY_DEAD CONFIRMED"
+  check "its last_passed did not move" "[ \"\$(fault_field $BAT BATTERY_DEAD last_passed)\" = \"$lp\" ]"
+  check "the plugin made no PASSED call for BATTERY_DEAD" "[ \"\$(report_count PASSED BATTERY_DEAD)\" = $passed ]"
+  check "the plugin made no FAILED call for BATTERY_DEAD" "[ \"\$(report_count FAILED BATTERY_DEAD)\" = $failed ]"
+  ugv_patch main '{"battery": {"power_supply_health": 1}}'
+  wait_for "health GOOD heals BATTERY_DEAD" 30 "fault_is $BAT BATTERY_DEAD HEALED"
+  ugv_patch main '{"battery": {"power_supply_health": 0}}'
+  wait_for "health UNKNOWN is read again" 30 "data_is $BAT power_supply_health 0"
+  ugv_patch main '{"battery": {"power_supply_health": 3}}'
+  wait_for "a fault health after UNKNOWN raises BATTERY_DEAD again" 30 "fault_is $BAT BATTERY_DEAD CONFIRMED"
+  box_stop
+
+  # UNKNOWN from the start: none of the seven codes is reported.
+  box_reset
+  PLUGIN_CFG=$CFG_BASE
+  box_start unknown_first
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20 --state '{"battery": {"power_supply_health": 0}}'
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $BAT"
+  wait_for "health UNKNOWN is read" 30 "data_is $BAT power_supply_health 0"
+  base=$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)
+  wait_for "four report ticks ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 4)) ]"
+  check "no BATTERY_<health> code was reported" "[ \"\$(battery_health_codes)\" = 0 ]"
+  ugv_patch main '{"battery": {"power_supply_health": 1}}'
+  wait_for "health GOOD: the seven codes are reported" 30 "[ \"\$(battery_health_codes)\" = 7 ]"
+  box_stop
+}
+
 # ---------------------------------------------------------------------------
 build_image
 for s in $STAGES; do
@@ -1634,6 +1820,8 @@ for s in $STAGES; do
     16) stage_16_burst ;;
     17) stage_17_sources ;;
     18) stage_18_edge_rate ;;
+    19) stage_19_restart_sources ;;
+    20) stage_20_battery_unknown ;;
     *) die "unknown stage $s" ;;
   esac
 done
