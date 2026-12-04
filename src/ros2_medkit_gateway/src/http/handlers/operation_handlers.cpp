@@ -940,8 +940,10 @@ ErrorInfo map_call_failure(CallOutcome outcome, const std::string & detail, cons
   switch (outcome) {
     case CallOutcome::kInvalidRequest:
       // The client's parameters do not fit the request type, so nothing was
-      // sent. `errors` names every field; `message` is cut at 512 characters.
-      params["errors"] = field_errors;
+      // sent. `fields` names every field, as for a body that fails the DTO
+      // check (`make_body_parse_error`); InvalidMessageError cut `detail` at
+      // 512 bytes and escaped the control characters in it.
+      params["fields"] = field_errors;
       return make_error(400, ERR_INVALID_PARAMETER, detail, std::move(params));
     case CallOutcome::kTimeout:
       // The message carries the budget the transport measured against, which

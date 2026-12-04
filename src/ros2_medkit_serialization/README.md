@@ -48,6 +48,10 @@ nlohmann::json json = serializer.to_json(type_info, message_ptr);
 
 // Generate schema for a type
 nlohmann::json schema = serializer.get_schema("geometry_msgs/msg/Twist");
+
+// Check a write against its type without converting it
+auto errors = serializer.validate("std_msgs/msg/String", {{"data", 5}});
+// errors[0].field == "data", errors[0].message == "must be a string, not an integer"
 ```
 
 ## API Reference
@@ -59,10 +63,23 @@ nlohmann::json schema = serializer.get_schema("geometry_msgs/msg/Twist");
 | `serialize(type, json)` | Serialize JSON to CDR `SerializedMessage` |
 | `deserialize(type, msg)` | Deserialize CDR to JSON |
 | `to_json(type_info, ptr)` | Convert in-memory message to JSON |
-| `from_json(type, json)` | Create message from JSON |
+| `from_json(type, json)` | Create message from JSON; throws `InvalidMessageError` when the JSON does not fit the type |
+| `validate(type, json)` | Check JSON against the type without converting it; returns a `FieldError` (`field`, `message`) for each field that does not fit, at most 20 |
 | `get_schema(type)` | Get JSON schema for type |
 | `get_defaults(type)` | Get default values as JSON |
 | `yaml_to_json(yaml)` | Convert YAML node to JSON (static) |
+
+`serialize()`, `from_json()` and `from_json_to_message()` call `validate()`
+first, so data that does not fit is refused before anything is converted.
+
+### Exceptions
+
+| Exception | Thrown when |
+|-----------|-------------|
+| `SerializationError` | Base class of the exceptions below |
+| `TypeNotFoundError` | The message type cannot be loaded |
+| `JsonConversionError` | The conversion itself fails |
+| `InvalidMessageError` | The JSON does not fit the type; `type_name()` and `errors()` (the `FieldError`s of `validate()`), `what()` names every field |
 
 ### TypeCache
 

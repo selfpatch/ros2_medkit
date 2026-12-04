@@ -337,6 +337,7 @@ The following diagram shows the relationships between the main components of the
            + deserialize(): json
            + to_json(): json
            + from_json(): RosMessage_Cpp
+           + validate(): vector<FieldError>
        }
 
        class Area {
@@ -695,6 +696,9 @@ Each entry below is tagged with the static library it compiles into:
    - Serializes JSON to CDR format for publishing via ``serialize()``
    - Deserializes CDR to JSON for subscriptions via ``deserialize()``
    - Converts between deserialized ROS 2 messages and JSON via ``to_json()`` / ``from_json()``
+   - Checks a write against its type with ``validate()`` before converting it. Data that does not fit
+     throws ``InvalidMessageError``; the topic, service and action transports turn it into
+     ``400 invalid-parameter`` with every field in ``parameters.fields``, and nothing is published or sent
    - Provides static ``yaml_to_json()`` utility for YAML to JSON conversion
    - Thread-safe and stateless design
 

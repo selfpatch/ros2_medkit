@@ -417,6 +417,16 @@ TEST_F(JsonSerializerTest, ValidateAcceptsWhatToJsonWrites) {
   EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", serializer_.to_json("test_msgs/msg/BasicTypes", &basic))
                   .empty());
 
+  // FLT_MAX reads as 3.40282347e+38, which as a double is a little above FLT_MAX.
+  for (const float extreme : {std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()}) {
+    test_msgs::msg::BasicTypes at_the_limit;
+    at_the_limit.float32_value = extreme;
+    EXPECT_EQ(describe(serializer_.validate("test_msgs/msg/BasicTypes",
+                                            serializer_.to_json("test_msgs/msg/BasicTypes", &at_the_limit))),
+              std::vector<std::string>{})
+        << extreme;
+  }
+
   test_msgs::msg::UnboundedSequences seq;
   seq.float64_values = {std::nan(""), std::numeric_limits<double>::infinity()};
   EXPECT_TRUE(
@@ -531,6 +541,31 @@ TEST_F(JsonSerializerTest, ValidateChecksFloatsAndTheirStrings) {
                                   "float32_value: is 1e+39, outside the range of float32",
                                   "float64_value: must be a number, not a string",
                               }));
+
+  // Refused only from 2^128 - 2^103, where a double stops rounding to a finite
+  // float32; numpy's 3.4028235e+38 and the double just below the bound round
+  // to FLT_MAX.
+  const double limit = std::ldexp(1.0, 128) - std::ldexp(1.0, 103);
+  for (const double fits : {3.4028235e+38, -3.4028235e+38, std::nextafter(limit, 0.0), -std::nextafter(limit, 0.0)}) {
+    EXPECT_TRUE(serializer_.validate("test_msgs/msg/BasicTypes", {{"float32_value", fits}}).empty()) << fits;
+  }
+  for (const double over : {limit, -limit}) {
+    EXPECT_EQ(serializer_.validate("test_msgs/msg/BasicTypes", {{"float32_value", over}}).size(), 1U) << over;
+  }
+}
+
+TEST_F(JsonSerializerTest, FromJsonWritesBackFloat32AtItsLimits) {
+  for (const float extreme : {std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()}) {
+    test_msgs::msg::BasicTypes read;
+    read.float32_value = extreme;
+    const auto json = serializer_.to_json("test_msgs/msg/BasicTypes", &read);
+
+    auto written = serializer_.from_json("test_msgs/msg/BasicTypes", json);
+    ASSERT_NE(written.data, nullptr);
+    EXPECT_EQ(reinterpret_cast<test_msgs::msg::BasicTypes *>(written.data)->float32_value, extreme);
+    rcutils_allocator_t allocator = rcutils_get_default_allocator();
+    dynmsg::cpp::ros_message_destroy_with_allocator(&written, &allocator);
+  }
 }
 
 TEST_F(JsonSerializerTest, ValidateChecksTheLengthOfAStringInBytes) {
@@ -627,6 +662,40 @@ TEST_F(JsonSerializerTest, FromJsonAndSerializeThrowInvalidMessageErrorWithEvery
   EXPECT_THROW(serializer_.serialize("test_msgs/msg/BasicTypes", bad), SerializationError);
 }
 
+TEST_F(JsonSerializerTest, InvalidMessageErrorTextIsOneLineAndBounded) {
+  // The fields are the client's JSON keys. A newline in one must not start a
+  // second line in a log, and a long one must not make the text as long as the
+  // request.
+  const InvalidMessageError forged("std_msgs/msg/String",
+                                   {{"x\n[WARN] [gateway]: forged\r\t\x01", "is not a field of std_msgs/msg/String"}});
+  EXPECT_STREQ(forged.what(),
+               "Data does not fit std_msgs/msg/String: x\\n[WARN] [gateway]: forged\\r\\t\\u0001 is not a field of "
+               "std_msgs/msg/String");
+  // errors() keeps the key as sent: it only ever leaves as JSON, which escapes it.
+  EXPECT_EQ(forged.errors()[0].field, "x\n[WARN] [gateway]: forged\r\t\x01");
+
+  const InvalidMessageError long_key("std_msgs/msg/String", {{std::string(10000, 'k'), "is not a field"}});
+  const std::string text = long_key.what();
+  EXPECT_EQ(text.size(), InvalidMessageError::kMaxMessageLength);
+  EXPECT_EQ(text.substr(text.size() - 3), "...");
+
+  // Cut on a character boundary, for every position of the limit inside a
+  // two-byte and a four-byte character: the 400 is dumped as JSON, and a cut
+  // character makes dump() throw.
+  for (size_t pad = 0; pad < 4; ++pad) {
+    for (const std::string & wide : {std::string("\xc3\xa9"), std::string("\xf0\x9f\x98\x80")}) {
+      std::string key(pad, 'p');
+      for (int i = 0; i < 300; ++i) {
+        key += wide;
+      }
+      const InvalidMessageError error("std_msgs/msg/String", {{key, "is not a field"}});
+      const std::string cut = error.what();
+      EXPECT_LE(cut.size(), InvalidMessageError::kMaxMessageLength);
+      EXPECT_NO_THROW(static_cast<void>(nlohmann::json(cut).dump())) << pad;
+    }
+  }
+}
+
 TEST_F(JsonSerializerTest, FromJsonToExistingMessage) {
   nlohmann::json json = {{"data", "populated"}};
   std_msgs::msg::String msg;
@@ -697,6 +766,19 @@ TEST_F(JsonSerializerTest, GetSchemaCarriesTheLimitsOfTheType) {
   EXPECT_EQ(p["uint64_value"]["maximum"], std::numeric_limits<uint64_t>::max());
   EXPECT_EQ(p["float64_value"]["type"], "number");
   EXPECT_FALSE(p["float64_value"].contains("maximum"));
+  EXPECT_FALSE(p["float64_value"].contains("exclusiveMaximum"));
+
+  // float32: the range validate() accepts, which holds a read of FLT_MAX.
+  const double limit = std::ldexp(1.0, 128) - std::ldexp(1.0, 103);
+  EXPECT_EQ(p["float32_value"]["exclusiveMinimum"], -limit);
+  EXPECT_EQ(p["float32_value"]["exclusiveMaximum"], limit);
+  EXPECT_LT(static_cast<double>(std::numeric_limits<float>::max()), limit);
+
+  // A key the type does not have is refused, at every level.
+  EXPECT_EQ(basic["additionalProperties"], false);
+  auto pose = serializer_.get_schema("geometry_msgs/msg/Pose");
+  EXPECT_EQ(pose["additionalProperties"], false);
+  EXPECT_EQ(pose["properties"]["position"]["additionalProperties"], false);
 }
 
 TEST_F(JsonSerializerTest, GetDefaultsStdMsgsString) {

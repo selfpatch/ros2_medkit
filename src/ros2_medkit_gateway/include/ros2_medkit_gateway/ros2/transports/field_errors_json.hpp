@@ -21,7 +21,7 @@
 
 namespace ros2_medkit_gateway::ros2 {
 
-/// The fields of a write that do not fit its type, as the `errors` array of an
+/// The fields of a write that do not fit its type, as the `fields` array of an
 /// error response: [{"field": "<path>", "message": "<what does not fit>"}].
 inline nlohmann::json field_errors_json(const std::vector<ros2_medkit_serialization::FieldError> & errors) {
   nlohmann::json out = nlohmann::json::array();

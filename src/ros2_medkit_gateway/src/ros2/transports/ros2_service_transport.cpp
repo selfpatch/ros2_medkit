@@ -83,7 +83,9 @@ ServiceCallResult Ros2ServiceTransport::call(const std::string & service_path, c
     std::string request_type = ServiceActionTypes::get_service_request_type(service_type);
     std::string response_type = ServiceActionTypes::get_service_response_type(service_type);
 
-    json request_data = request.empty() || request.is_null() ? json::object() : request;
+    // Only a missing request means "all defaults". `[]` is not an empty object
+    // (json::empty() is true for it too): it is checked below and refused.
+    json request_data = request.is_null() ? json::object() : request;
 
     // The client's request is checked as sent, before the defaults fill in the
     // fields it left out and before waiting for the service: a request that

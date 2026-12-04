@@ -22,6 +22,7 @@ Uses the host-derived default component (SOVD-aligned entity model).
 
 """
 
+import threading
 import unittest
 
 import launch_testing
@@ -31,6 +32,8 @@ import requests
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import spinning_node, wait_until
+from std_msgs.msg import Float32
 
 
 def generate_test_description():
@@ -203,7 +206,7 @@ class TestDataWrite(GatewayTestCase):
         self.assertEqual(response.status_code, 400, response.text)
         body = response.json()
         self.assertEqual(body['error_code'], 'invalid-parameter')
-        self.assertEqual(body['parameters']['errors'], [{
+        self.assertEqual(body['parameters']['fields'], [{
             'field': 'array_of_arrays',
             'message': 'has 4 items, the array has exactly 3',
         }])
@@ -222,35 +225,130 @@ class TestDataWrite(GatewayTestCase):
     def test_publish_data_that_does_not_fit_the_type(self):
         """PUT with a value of the wrong JSON type or an unknown field is refused.
 
-        dynmsg read every value from its YAML text, so "50" was published as
-        50.0 and a misspelt field was dropped (#798). Now the write answers 400
-        naming each field, and an integer for a float field is still accepted.
+        dynmsg read every value from its YAML text, so "25" was published as
+        25.0 and a misspelt field was dropped (#798). Now the write answers 400
+        naming each field and publishes nothing, and an integer for a float
+        field is still published, as a float. A node of this test subscribes to
+        the topic and sees which messages arrive.
 
         @verifies REQ_INTEROP_020
         """
         comp_id = self._get_host_component_id()
-        topic_path = self.encode_topic_path('/chassis/brakes/command')
-        url = f'{self.BASE_URL}/components/{comp_id}/data/{topic_path}'
+        topic = '/chassis/brakes/command'
+        url = f'{self.BASE_URL}/components/{comp_id}/data/{self.encode_topic_path(topic)}'
+        warm_up = 1.0
 
-        response = requests.put(
-            url,
-            json={'type': 'std_msgs/msg/Float32', 'data': {'data': '50', 'dta': 1}},
-            timeout=10,
-        )
-        self.assertEqual(response.status_code, 400, response.text)
-        body = response.json()
-        self.assertEqual(body['error_code'], 'invalid-parameter')
-        self.assertEqual(body['parameters']['errors'], [
-            {'field': 'data', 'message': 'must be a number, not a string'},
-            {'field': 'dta', 'message': 'is not a field of std_msgs/msg/Float32'},
-        ])
+        def put(data):
+            return requests.put(
+                url, json={'type': 'std_msgs/msg/Float32', 'data': data}, timeout=10)
 
-        response = requests.put(
-            url,
-            json={'type': 'std_msgs/msg/Float32', 'data': {'data': 50}},
-            timeout=10,
-        )
-        self.assertEqual(response.status_code, 200, response.text)
+        received = []
+        lock = threading.Lock()
+        with spinning_node('data_write_brake_listener') as node:
+            def on_message(msg):
+                with lock:
+                    received.append(msg.data)
+
+            node.create_subscription(Float32, topic, on_message, 10)
+
+            # Publish until a message arrives, so the subscription is matched.
+            def matched():
+                self.assertEqual(put({'data': warm_up}).status_code, 200)
+                return wait_until(lambda: received, timeout=1.0)
+
+            self.assertTrue(
+                wait_until(matched, timeout=30.0, interval=0.0), 'subscription never matched')
+            with lock:
+                received.clear()
+
+            response = put({'data': '25', 'dta': 1})
+            self.assertEqual(response.status_code, 400, response.text)
+            body = response.json()
+            self.assertEqual(body['error_code'], 'invalid-parameter')
+            self.assertEqual(body['parameters']['fields'], [
+                {'field': 'data', 'message': 'must be a number, not a string'},
+                {'field': 'dta', 'message': 'is not a field of std_msgs/msg/Float32'},
+            ])
+
+            response = put({'data': 50})
+            self.assertEqual(response.status_code, 200, response.text)
+
+            # A late copy of the warm-up value may still arrive; the first
+            # other message must be the 50, not the refused 25.
+            def first_after_warm_up():
+                with lock:
+                    return [v for v in received if v != warm_up][:1]
+
+            first = wait_until(first_after_warm_up)
+            self.assertEqual(first, [50.0])
+
+    def test_refused_write_creates_no_publisher(self):
+        """A refused PUT does not create a publisher for its topic.
+
+        The message is serialized before the publisher is created. The refused
+        write goes to a topic no other test writes; a valid write to a second
+        topic follows, and once its publisher is in the graph, the first topic
+        still has none.
+
+        @verifies REQ_INTEROP_020
+        """
+        comp_id = self._get_host_component_id()
+        refused_topic = '/data_write/refused_only'
+        valid_topic = '/data_write/after_refused'
+
+        def put(topic, data):
+            return requests.put(
+                f'{self.BASE_URL}/components/{comp_id}/data/{self.encode_topic_path(topic)}',
+                json={'type': 'std_msgs/msg/Float32', 'data': data},
+                timeout=10,
+            )
+
+        with spinning_node('data_write_graph_watcher') as node:
+            self.assertEqual(node.count_publishers(refused_topic), 0)
+            self.assertEqual(put(refused_topic, {'data': 'x'}).status_code, 400)
+            self.assertEqual(put(valid_topic, {'data': 1.0}).status_code, 200)
+            self.assertTrue(
+                wait_until(lambda: node.count_publishers(valid_topic) > 0),
+                'the publisher of the valid write never appeared',
+            )
+            self.assertEqual(node.count_publishers(refused_topic), 0)
+
+    def test_publish_data_over_the_limits_of_the_type(self):
+        """PUT over a limit of the type answers 400 naming the field.
+
+        Each case is a bounded string, a bounded sequence, a fixed array and an
+        integer range of test_msgs, one step over the limit; one step inside
+        it, the same write is published.
+
+        @verifies REQ_INTEROP_020
+        """
+        comp_id = self._get_host_component_id()
+        cases = [
+            ('test_msgs/msg/Strings', 'bounded_string_value', 'x' * 23, 'x' * 22,
+             'has 23 bytes, the limit is 22'),
+            ('test_msgs/msg/BoundedSequences', 'int32_values', [1, 2, 3, 4], [1, 2, 3],
+             'has 4 items, the limit is 3'),
+            ('test_msgs/msg/Arrays', 'int32_values', [1, 2], [1, 2, 3],
+             'has 2 items, the array has exactly 3'),
+            ('test_msgs/msg/BasicTypes', 'uint8_value', 256, 255,
+             'is 256, outside uint8 (0 to 255)'),
+        ]
+        for msg_type, field, over, inside, message in cases:
+            with self.subTest(msg_type):
+                topic = '/data_write/limits/' + msg_type.rsplit('/', 1)[-1].lower()
+                url = f'{self.BASE_URL}/components/{comp_id}/data/{self.encode_topic_path(topic)}'
+                response = requests.put(
+                    url, json={'type': msg_type, 'data': {field: over}}, timeout=10)
+                self.assertEqual(response.status_code, 400, response.text)
+                body = response.json()
+                self.assertEqual(body['error_code'], 'invalid-parameter')
+                self.assertEqual(
+                    body['parameters']['fields'], [{'field': field, 'message': message}])
+                self.assertEqual(body['parameters']['type'], msg_type)
+
+                response = requests.put(
+                    url, json={'type': msg_type, 'data': {field: inside}}, timeout=10)
+                self.assertEqual(response.status_code, 200, response.text)
 
     def test_publish_invalid_json_body(self):
         """PUT returns 400 for invalid JSON body.

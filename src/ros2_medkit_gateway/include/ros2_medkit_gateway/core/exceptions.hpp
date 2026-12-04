@@ -57,8 +57,9 @@ class ProviderErrorException : public std::runtime_error {
 };
 
 /// Exception thrown when the data of a write does not fit its message type.
-/// Nothing was published or sent. `errors` is an array of
-/// {"field": "<path>", "message": "<what does not fit>"}.
+/// Nothing was published or sent. errors() holds one
+/// {"field": "<path>", "message": "<what does not fit>"} per field, the list
+/// that the 400 carries in `parameters.fields`.
 class InvalidMessageDataException : public std::runtime_error {
  public:
   InvalidMessageDataException(const std::string & message, nlohmann::json errors)

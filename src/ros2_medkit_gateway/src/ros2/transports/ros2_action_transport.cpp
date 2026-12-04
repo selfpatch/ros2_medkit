@@ -178,7 +178,9 @@ ActionSendGoalResult Ros2ActionTransport::send_goal(const std::string & action_p
 
     auto & clients = get_or_create_clients(action_path, action_type);
 
-    json goal_data = goal.empty() || goal.is_null() ? json::object() : goal;
+    // Only a missing goal means "all defaults". `[]` is not an empty object
+    // (json::empty() is true for it too): it is checked below and refused.
+    json goal_data = goal.is_null() ? json::object() : goal;
 
     // Checked against the Goal type, so a field is named as the client wrote
     // it, and before waiting for the server, as for a service request.

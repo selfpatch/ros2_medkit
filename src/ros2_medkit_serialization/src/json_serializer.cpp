@@ -52,6 +52,14 @@ class MessageGuard {
 
 namespace rti = rosidl_typesupport_introspection_cpp;
 
+/// The magnitude from which a double no longer rounds to a finite float32:
+/// 2^128 - 2^103, halfway between FLT_MAX and the next step of float32. A
+/// value below it rounds to at most FLT_MAX, so the FLT_MAX that a read
+/// writes as 3.40282347e+38 (a little above FLT_MAX as a double) fits.
+double float32_limit() {
+  return std::ldexp(1.0, 128) - std::ldexp(1.0, 103);
+}
+
 nlohmann::json message_yaml_to_json(const YAML::Node & yaml, const TypeInfo_Cpp * type_info);
 
 /// One value of a member, read as the member's type says. dynmsg writes every
@@ -359,8 +367,7 @@ class MessageChecker {
       return;
     }
     const double number = value.get<double>();
-    if (member.type_id_ == rti::ROS_TYPE_FLOAT && std::isfinite(number) &&
-        std::fabs(number) > static_cast<double>(std::numeric_limits<float>::max())) {
+    if (member.type_id_ == rti::ROS_TYPE_FLOAT && std::isfinite(number) && std::fabs(number) >= float32_limit()) {
       add(field, "is " + value.dump() + ", outside the range of float32");
     }
   }
@@ -536,6 +543,8 @@ nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const 
   nlohmann::json schema;
   schema["type"] = "object";
   schema["properties"] = nlohmann::json::object();
+  // A write with a key the type does not have is refused (validate()).
+  schema["additionalProperties"] = false;
 
   // Iterate over message members to build schema
   for (uint32_t i = 0; i < type_info->member_count_; ++i) {
@@ -584,6 +593,11 @@ nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const 
         set_range<uint64_t>(prop);
         break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_FLOAT:
+        // The range validate() accepts; a read of FLT_MAX stays inside it.
+        prop["type"] = "number";
+        prop["exclusiveMinimum"] = -float32_limit();
+        prop["exclusiveMaximum"] = float32_limit();
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_DOUBLE:
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_LONG_DOUBLE:
         prop["type"] = "number";

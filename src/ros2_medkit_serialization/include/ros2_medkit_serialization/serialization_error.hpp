@@ -15,6 +15,7 @@
 #ifndef ROS2_MEDKIT_SERIALIZATION__SERIALIZATION_ERROR_HPP_
 #define ROS2_MEDKIT_SERIALIZATION__SERIALIZATION_ERROR_HPP_
 
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -111,8 +112,17 @@ struct FieldError {
 
 /// The JSON of a write does not fit the message type. Thrown before anything is
 /// converted, so nothing is published or sent.
+///
+/// what() names every field, for logs and for the message of an error
+/// response. The fields are the client's own JSON keys, so control characters
+/// in them are escaped (a newline as "\\n", so a key cannot forge a log line),
+/// and the text is cut at kMaxMessageLength bytes, on a UTF-8 character
+/// boundary. errors() keeps each field as the client sent it.
 class InvalidMessageError : public SerializationError {
  public:
+  /// Longest what(), in bytes, like the message of every error response
+  static constexpr size_t kMaxMessageLength = 512;
+
   InvalidMessageError(const std::string & type_name, std::vector<FieldError> errors)
     : SerializationError(describe(type_name, errors)), type_name_(type_name), errors_(std::move(errors)) {
   }
@@ -127,14 +137,55 @@ class InvalidMessageError : public SerializationError {
 
  private:
   static std::string describe(const std::string & type_name, const std::vector<FieldError> & errors) {
-    std::string out = "Data does not fit " + type_name + ": ";
-    for (size_t i = 0; i < errors.size(); ++i) {
+    std::string out = "Data does not fit " + escape_control(type_name) + ": ";
+    for (size_t i = 0; i < errors.size() && out.size() <= kMaxMessageLength; ++i) {
       if (i > 0) {
         out += "; ";
       }
-      out += (errors[i].field.empty() ? std::string("the message") : errors[i].field) + " " + errors[i].message;
+      out += (errors[i].field.empty() ? std::string("the message") : escape_control(errors[i].field)) + " " +
+             escape_control(errors[i].message);
+    }
+    return cut_utf8(std::move(out), kMaxMessageLength);
+  }
+
+  /// A newline as "\\n", a tab as "\\t", other control characters as "\\u00XX".
+  static std::string escape_control(const std::string & text) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+      const auto byte = static_cast<unsigned char>(c);
+      if (byte == '\n') {
+        out += "\\n";
+      } else if (byte == '\r') {
+        out += "\\r";
+      } else if (byte == '\t') {
+        out += "\\t";
+      } else if (byte < 0x20 || byte == 0x7f) {
+        out += "\\u00";
+        out += kHex[byte >> 4U];
+        out += kHex[byte & 0x0fU];
+      } else {
+        out += c;
+      }
     }
     return out;
+  }
+
+  /// At most `limit` bytes, ending in "..." when cut. Never inside a UTF-8
+  /// character: a cut there makes the JSON of an error response invalid.
+  static std::string cut_utf8(std::string text, size_t limit) {
+    if (text.size() <= limit) {
+      return text;
+    }
+    static constexpr char kEllipsis[] = "...";
+    size_t end = limit - (sizeof(kEllipsis) - 1);
+    // Step back over continuation bytes (10xxxxxx) to the start of a character.
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+      --end;
+    }
+    text.resize(end);
+    return text + kEllipsis;
   }
 
   std::string type_name_;

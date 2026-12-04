@@ -1073,7 +1073,7 @@ Read and publish data from ROS 2 topics. Item ids follow
    - **200:** Message published successfully
    - **400:** Invalid body or message type format (``invalid-request``,
      ``invalid-parameter``), or ``data`` does not fit the type
-     (``invalid-parameter``, fields listed in ``parameters.errors``); nothing
+     (``invalid-parameter``, fields listed in ``parameters.fields``); nothing
      is published
    - **401:** Unauthorized (when auth enabled)
 
@@ -1123,9 +1123,14 @@ template in ``x-medkit.type_info``, and the topic data captured with a fault.
 ``x-medkit.type_info.schema`` is a JSON Schema of the type, with its limits:
 ``minimum`` and ``maximum`` for each integer type, ``maxLength: N`` for
 ``string<=N``, ``maxItems: N`` for ``T[<=N]``, and ``minItems: N`` and
-``maxItems: N`` for ``T[N]``. ROS 2 counts the ``N`` of ``string<=N`` in bytes
-of UTF-8 (``wstring<=N`` in UTF-16 code units), so text outside ASCII reaches
-the limit with fewer than ``N`` characters.
+``maxItems: N`` for ``T[N]``, ``exclusiveMinimum`` and ``exclusiveMaximum`` for
+``float32`` (the bound below), and ``additionalProperties: false`` on each
+message object. ROS 2 counts the ``N`` of ``string<=N`` in bytes of UTF-8
+(``wstring<=N`` in UTF-16 code units), so text outside ASCII reaches the limit
+with fewer than ``N`` characters. An operation has one schema per message of
+its type: ``type_info.request`` and ``type_info.response`` for a service, and
+``type_info.goal``, ``type_info.result`` and ``type_info.feedback`` for an
+action.
 
 A write (``PUT`` of a data item, the ``parameters`` of a service or action
 execution) follows the same rules, and is checked against the type before
@@ -1135,16 +1140,22 @@ anything is published or sent:
 - Each value has the JSON type of its field, as in the table above. ``"5"`` is
   not a number and ``1`` is not a boolean. A whole number written as a float
   (``2.0``) is accepted for an integer field, and an integer for a float field.
-- An integer is within the range of its type (``uint8``: 0 to 255), and a
-  ``float32`` within the range of ``float32``. ``".nan"``, ``".inf"`` and
+- An integer is within the range of its type (``uint8``: 0 to 255). A
+  ``float32`` rounds to a finite ``float32``: its magnitude is below
+  2\ :sup:`128` − 2\ :sup:`103` (about ``3.4028236e+38``), so ``FLT_MAX`` as a read
+  gives it (``3.40282347e+38``) is accepted. ``".nan"``, ``".inf"`` and
   ``"-.inf"`` are accepted for a float field.
-- ``string<=N`` has at most ``N`` bytes, ``T[<=N]`` at most ``N`` items, and
-  ``T[N]`` exactly ``N`` items.
+- ``string<=N`` has at most ``N`` bytes, ``wstring<=N`` at most ``N`` UTF-16
+  code units, ``T[<=N]`` at most ``N`` items, and ``T[N]`` exactly ``N`` items.
 - ``null`` is not a value of any field.
+- The message itself is an object. The ``parameters`` of an execution may be
+  left out (or ``null``) for a request or goal with every field at its default;
+  ``[]`` is not an object and is refused.
 
 Data that does not fit answers ``400`` with ``error_code: invalid-parameter``.
-``parameters.errors`` lists each field that does not fit (at most 20), by its
-path from the message:
+``parameters.fields`` lists each field that does not fit (at most 20), by its
+path from the message; a ``field`` of ``""`` is the message itself (``[]`` for
+``parameters``):
 
 .. code-block:: json
 
@@ -1152,12 +1163,17 @@ path from the message:
      "error_code": "invalid-parameter",
      "message": "Data does not fit custom_msgs/msg/Command: mode is not a field of custom_msgs/msg/Command; targets[1].speed is 300, outside uint8 (0 to 255)",
      "parameters": {
-       "errors": [
+       "fields": [
          {"field": "mode", "message": "is not a field of custom_msgs/msg/Command"},
          {"field": "targets[1].speed", "message": "is 300, outside uint8 (0 to 255)"}
        ]
      }
    }
+
+``message`` names the fields in one line of at most 512 bytes: control
+characters in a field (a key sent by the client) are escaped, a newline as
+``\n``, and a longer text is cut and ends in ``...``. ``parameters.fields`` is
+complete and holds each field as it was sent.
 
 Operations Endpoints
 --------------------
@@ -1222,7 +1238,7 @@ Execute Operations
    - **202:** Action goal accepted (async)
    - **400:** Invalid input. ``parameters`` that do not fit the service request
      or action goal type are ``invalid-parameter``, with the fields in
-     ``parameters.errors`` (see :ref:`message-json`); nothing is sent.
+     ``parameters.fields`` (see :ref:`message-json`); nothing is sent.
    - **404:** Operation not found. Through a grouping entity the listing can
      offer a peer member's operation before this gateway's cache holds it, so
      such a start goes to that member, which answers the ``404`` itself,
@@ -3958,7 +3974,10 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``invalid-parameter``
      - 400
      - A field or query parameter failed validation. ``parameters.parameter``
-       names the offending one.
+       names the offending one. A body that does not fit its schema, or data
+       that does not fit its message type (see :ref:`message-json`), lists
+       every field in ``parameters.fields`` instead, each item
+       ``{"field": ..., "message": ...}``.
    * - ``collection-not-supported``
      - 400
      - This entity type does not serve the requested resource collection
