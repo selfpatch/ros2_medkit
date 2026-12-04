@@ -35,4 +35,3 @@ ClearData
    :tags: ClearData
 
    The endpoint shall return the status of the most recent clear-data operation on the entity.
-

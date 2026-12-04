@@ -14,4 +14,3 @@ Auth
    :tags: Auth
 
    The endpoint shall issue or refresh an access token that authorizes subsequent SOVD API calls.
-

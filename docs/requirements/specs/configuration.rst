@@ -35,4 +35,3 @@ Configuration
    :tags: Configuration
 
    The endpoint shall reset the addressed configuration resource to its default value, if permitted.
-

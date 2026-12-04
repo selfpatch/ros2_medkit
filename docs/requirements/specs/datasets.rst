@@ -28,4 +28,3 @@ DataSets
    :tags: DataSets
 
    The endpoint shall delete the addressed data set definition from the entity.
-

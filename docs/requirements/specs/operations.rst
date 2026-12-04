@@ -165,4 +165,3 @@ SOVD operation capabilities map to ROS 2 as follows:
 +------------+-----------------+-------------------+--------+
 | reset      | I/O control     | Not applicable    | —      |
 +------------+-----------------+-------------------+--------+
-

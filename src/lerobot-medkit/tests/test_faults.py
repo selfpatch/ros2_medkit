@@ -24,6 +24,7 @@ from test_monitor import robot  # noqa: I100
 
 
 class Clock:
+
     def __init__(self):
         self.now = 0.0
 
@@ -268,6 +269,7 @@ def test_the_policys_own_device_is_waited_for(monkeypatch):
     on_gpu1 = types.SimpleNamespace(type='cuda', index=1)
 
     class GpuPolicy:
+
         def parameters(self):
             return iter([types.SimpleNamespace(device=on_gpu1)])
 
@@ -275,6 +277,7 @@ def test_the_policys_own_device_is_waited_for(monkeypatch):
     assert waited == [on_gpu1]  # cuda:1, not the current device
 
     class CpuPolicy:
+
         def parameters(self):
             return iter([types.SimpleNamespace(device=types.SimpleNamespace(type='cpu'))])
 

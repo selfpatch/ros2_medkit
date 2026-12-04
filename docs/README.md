@@ -129,4 +129,3 @@ This establishes the chain: **Requirement** <-> **Test Implementation (Code)** <
 The documentation is automatically built and deployed to GitHub Pages via GitHub Actions. The workflow is defined in `.github/workflows/docs.yml`.
 
 The `verification.rst` file is automatically generated during the CI build process, ensuring that the documentation always reflects the current state of the code.
-
