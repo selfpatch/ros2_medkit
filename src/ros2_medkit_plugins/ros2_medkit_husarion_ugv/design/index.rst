@@ -137,7 +137,9 @@ The plugin reports like any Medkit reporter: the current state of every
 catalogued flag, through one ``FaultReporter`` per component
 (``ros2_medkit_fault_reporter``). Every ``report_interval_ms`` and at once when a flag
 changes it sends FAILED (catalogue severity) for each flag that is true and PASSED
-for each that is false. Flags set to ``none`` are never reported. Debounce,
+for each that is false. Flags set to ``none`` are never reported. A check of a source sends
+only what it has evidence for (see `Staleness`_), and the ``BATTERY_<HEALTH>`` flags are silent
+while the battery health is ``UNKNOWN``. Debounce,
 confirmation, healing, deduplication and the acknowledge cycle belong to the
 fault manager; delivery retries and local filtering belong to the reporter. The
 fault code carries the driver (``FRONT_DRIVER_OVERHEAT``), because the fault manager
@@ -194,12 +196,16 @@ The fault manager configuration decides the rest:
   confirms after three FAILED reports.
 
 A restart of the gateway, of the fault manager or an acknowledgement does not
-lose a fault: the state is reported again within one interval. The fault manager
+lose a fault: the state of a flag is reported again within one interval. A check of a source
+reports again only with evidence (see `Staleness`_). The fault manager
 keeps one occurrence while a fault stays active: ``occurrence_count`` grows only
 when a FAILED arrives for a ``CLEARED`` fault (``ros2_medkit_fault_manager/src/fault_storage.cpp:160-175`` for the reactivation,
 ``:208-212`` for the same-occurrence case). After HEALED, a new rise moves
-``last_occurred`` past ``last_passed`` and the status is ``CONFIRMED`` again, as the
-same occurrence. ``DELETE /api/v1/components/{id}/faults/{code}`` acknowledges a fault; if the flag is
+``last_occurred`` past ``last_passed``, as the same occurrence. The status is
+``CONFIRMED`` again when the counter has fallen from ``healing_threshold`` to ``confirmation_threshold``.
+With ``healing_threshold`` 3 and ``confirmation_threshold`` -1 that takes four delivered FAILED: 3 to 4
+report intervals for an ERROR flag, and a rise shorter than that stays ``HEALED``. A CRITICAL flag
+confirms at its first delivered FAILED. A WARN or INFO flag first passes the reporter's filter described above. ``DELETE /api/v1/components/{id}/faults/{code}`` acknowledges a fault; if the flag is
 still true, the next report brings it back as occurrence 2.
 
 .. _husarion-default-catalogue:
@@ -242,7 +248,8 @@ removed database file) starts over.
    "``battery``", "``dead``", "critical"
 
 The aggregate ``error`` field of ``RobotDriverState`` is not a fault: it is the OR of
-the others. Battery health ``GOOD`` and ``UNKNOWN`` raise nothing.
+the others. Battery health ``GOOD`` and ``UNKNOWN`` raise nothing, and ``UNKNOWN`` clears nothing
+(see `Staleness`_).
 
 Staleness
 ---------
@@ -259,6 +266,17 @@ no message ever came). The next message
 heals it. ``stale_timeout_ms`` has to be longer than the period of the slowest source:
 ``system_status`` comes at 5 Hz, so a timeout of 200 ms or less makes
 ``COMPUTER_STATUS_STALE`` flap.
+
+A check of a source reports nothing before it has evidence. ``PLATFORM_DRIVER_STATE_STALE``,
+``BATTERY_STATE_STALE`` and ``COMPUTER_STATUS_STALE`` send PASSED from the first message of their
+source and FAILED when the grace and the timeout ran out; ``<DRIVER>_DRIVER_STATE_MISSING`` sends
+PASSED from the first message that has the driver in it. A restart of the gateway while a source is
+down or a driver is missing therefore heals no fault: the fault stays as it was until the check
+reports FAILED again.
+
+The battery node publishes health ``UNKNOWN`` when it reads nothing. That is no reading: the
+``BATTERY_<HEALTH>`` flags keep their state and are not reported, neither PASSED nor FAILED, and the data
+items keep updating. The next known health ends it: ``GOOD`` sends PASSED, a fault health sends FAILED.
 
 While a source is stale, the plugin does not report the flags it cached from it: the
 stale fault is the one signal, and an acknowledged fault does not come back with
@@ -359,7 +377,7 @@ types, QoS and rates. It runs as its own process:
    "``--rate``", "``robot_driver_state`` rate in Hz (default 20)"
    "``--namespace``", "topic prefix, empty = the driver's defaults"
    "``--state``", "JSON merge patch applied before the first message; a number for a float field may be written as an integer"
-   "``--ctl-dir``", "each ``*.json`` file dropped there is applied as a merge patch, then deleted"
+   "``--ctl-dir``", "each ``*.json`` file dropped there is applied as a merge patch, then deleted; the file ``latched_published`` appears once the latched topics are published"
 
 Merge patch keys: ``drivers.<name>.{voltage,current,temperature,heatsink_temperature}``,
 ``drivers.<name>.{fault_flag,script_flag,channel_1_motor_runtime_error,channel_2_motor_runtime_error}.<flag>``,
