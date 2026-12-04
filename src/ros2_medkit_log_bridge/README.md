@@ -33,9 +33,11 @@ above a severity floor to the FaultManager:
 - `fault_code` is auto-generated as `<PREFIX>_<NODE>_<HASH>`. `<HASH>` is a fixed
   FNV-1a 32-bit digest (8 lowercase hex) of a normalized message template
   (numbers / hex / paths stripped, isolated single ASCII letters dropped) so the
-  same logical message maps to the same code across occurrences. Letters outside
-  ASCII (Japanese, Arabic, accented Latin...) are kept as they are, so messages
-  in any language get their own codes; only ASCII letters are lowercased. `<NODE>` is the
+  same logical message maps to the same code across occurrences. Every character
+  outside ASCII is kept as part of a word: letters (Japanese, Arabic, accented
+  Latin...), so messages in any language get their own codes, and symbols too
+  (`°`, `µ`, `±`, `→`): `Motor temperature 85°C exceeds limit` has the template
+  `motor temperature °c exceeds limit`. Only ASCII letters are lowercased. `<NODE>` is the
   upper-snake of `source_id`. The 8-hex hash is never truncated; if the 64-char
   cap is hit the node part is trimmed instead.
 
