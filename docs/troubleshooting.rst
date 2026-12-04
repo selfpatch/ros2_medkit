@@ -160,6 +160,38 @@ publishers but no data, check if messages are actually being published:
 
    ros2 topic hz /your/topic
 
+**A write answers 400 with "Data does not fit"**
+
+A ``PUT`` to a data item, or an execution of a service or action, carries JSON
+that does not fit the message type. Nothing was published or sent.
+``parameters.errors`` names each field and what does not fit it:
+
+.. code-block:: json
+
+   {
+     "error_code": "invalid-parameter",
+     "message": "Data does not fit std_msgs/msg/Float32: data must be a number, not a string",
+     "parameters": {
+       "errors": [{"field": "data", "message": "must be a number, not a string"}]
+     }
+   }
+
+Compare the data with ``x-medkit.type_info.schema`` of the item or operation,
+and see :ref:`message-json` for the rules.
+
+**A custom message type is unknown**
+
+The gateway loads a message type the first time it is used, from the paths of
+the environment it was started in. Source the workspace that builds the message
+package before starting the gateway, in full (``source install/setup.bash``).
+Setting ``AMENT_PREFIX_PATH`` alone is not enough: the type support libraries
+are found through ``LD_LIBRARY_PATH``, and the read fails with
+``dlopen error: lib<package>__rosidl_generator_c.so``.
+
+Restart the gateway after building a new message package, or after rebuilding
+one it has already used: it takes its paths once, at start, and keeps a type it
+has loaded.
+
 **CORS errors in browser**
 
 .. code-block:: text

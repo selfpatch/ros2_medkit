@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 
@@ -52,6 +54,23 @@ class ProviderErrorException : public std::runtime_error {
 
  private:
   ErrorInfo info_;
+};
+
+/// Exception thrown when the data of a write does not fit its message type.
+/// Nothing was published or sent. `errors` is an array of
+/// {"field": "<path>", "message": "<what does not fit>"}.
+class InvalidMessageDataException : public std::runtime_error {
+ public:
+  InvalidMessageDataException(const std::string & message, nlohmann::json errors)
+    : std::runtime_error(message), errors_(std::move(errors)) {
+  }
+
+  const nlohmann::json & errors() const noexcept {
+    return errors_;
+  }
+
+ private:
+  nlohmann::json errors_;
 };
 
 /// Exception thrown when a required command (e.g., ros2 CLI) is not available

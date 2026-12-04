@@ -36,6 +36,7 @@ enum class CallOutcome : uint8_t {
   kTimeout,             ///< No answer inside the budget - the work may still be running.
   kServiceUnavailable,  ///< The endpoint is not discoverable on the graph.
   kTransportError,      ///< Null response, unknown type, serialization failure, exception.
+  kInvalidRequest,      ///< The request does not fit its type; nothing was sent (see field_errors).
 };
 
 /// Result of a synchronous service call.
@@ -47,6 +48,8 @@ struct ServiceCallResult {
   /// defensive default `ActionCancelResult::outcome` carries.
   CallOutcome outcome = CallOutcome::kTransportError;
   std::string error_message;
+  /// With kInvalidRequest: [{"field": "<path>", "message": "<what does not fit>"}].
+  json field_errors = json::array();
 };
 
 /// Action goal status (matches ROS 2 action_msgs/msg/GoalStatus enum values
@@ -72,6 +75,8 @@ struct ActionSendGoalResult {
   /// Meaningful only when `success` is false; see CallOutcome.
   CallOutcome outcome = CallOutcome::kTransportError;
   std::string error_message;
+  /// With kInvalidRequest: [{"field": "<path>", "message": "<what does not fit>"}].
+  json field_errors = json::array();
 };
 
 /// Outcome of a CancelGoal round-trip (issue #576). Distinguishes "the

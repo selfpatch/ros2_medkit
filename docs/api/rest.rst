@@ -1068,8 +1068,13 @@ Read and publish data from ROS 2 topics. Item ids follow
    Publish to a topic.
 
    - **Content-Type:** application/json
+   - **Body:** ``type`` (the message type, ``package/msg/Type``) and ``data``
+     (the message, as in :ref:`message-json`)
    - **200:** Message published successfully
-   - **400:** Invalid message format
+   - **400:** Invalid body or message type format (``invalid-request``,
+     ``invalid-parameter``), or ``data`` does not fit the type
+     (``invalid-parameter``, fields listed in ``parameters.errors``); nothing
+     is published
    - **401:** Unauthorized (when auth enabled)
 
    **Example:**
@@ -1078,7 +1083,7 @@ Read and publish data from ROS 2 topics. Item ids follow
 
       curl -X PUT http://localhost:8080/api/v1/components/brake_actuator/data/chassis%2Fbrakes%2Fcommand \
         -H "Content-Type: application/json" \
-        -d '{"data": 50.0}'
+        -d '{"type": "std_msgs/msg/Float32", "data": {"data": 50.0}}'
 
 .. _message-json:
 
@@ -1121,6 +1126,38 @@ template in ``x-medkit.type_info``, and the topic data captured with a fault.
 ``maxItems: N`` for ``T[N]``. ROS 2 counts the ``N`` of ``string<=N`` in bytes
 of UTF-8 (``wstring<=N`` in UTF-16 code units), so text outside ASCII reaches
 the limit with fewer than ``N`` characters.
+
+A write (``PUT`` of a data item, the ``parameters`` of a service or action
+execution) follows the same rules, and is checked against the type before
+anything is published or sent:
+
+- Each key is a field of the type. A field left out keeps its default value.
+- Each value has the JSON type of its field, as in the table above. ``"5"`` is
+  not a number and ``1`` is not a boolean. A whole number written as a float
+  (``2.0``) is accepted for an integer field, and an integer for a float field.
+- An integer is within the range of its type (``uint8``: 0 to 255), and a
+  ``float32`` within the range of ``float32``. ``".nan"``, ``".inf"`` and
+  ``"-.inf"`` are accepted for a float field.
+- ``string<=N`` has at most ``N`` bytes, ``T[<=N]`` at most ``N`` items, and
+  ``T[N]`` exactly ``N`` items.
+- ``null`` is not a value of any field.
+
+Data that does not fit answers ``400`` with ``error_code: invalid-parameter``.
+``parameters.errors`` lists each field that does not fit (at most 20), by its
+path from the message:
+
+.. code-block:: json
+
+   {
+     "error_code": "invalid-parameter",
+     "message": "Data does not fit custom_msgs/msg/Command: mode is not a field of custom_msgs/msg/Command; targets[1].speed is 300, outside uint8 (0 to 255)",
+     "parameters": {
+       "errors": [
+         {"field": "mode", "message": "is not a field of custom_msgs/msg/Command"},
+         {"field": "targets[1].speed", "message": "is 300, outside uint8 (0 to 255)"}
+       ]
+     }
+   }
 
 Operations Endpoints
 --------------------
@@ -1183,7 +1220,9 @@ Execute Operations
    - **Content-Type:** application/json
    - **200:** Service call completed (sync)
    - **202:** Action goal accepted (async)
-   - **400:** Invalid input
+   - **400:** Invalid input. ``parameters`` that do not fit the service request
+     or action goal type are ``invalid-parameter``, with the fields in
+     ``parameters.errors`` (see :ref:`message-json`); nothing is sent.
    - **404:** Operation not found. Through a grouping entity the listing can
      offer a peer member's operation before this gateway's cache holds it, so
      such a start goes to that member, which answers the ``404`` itself,

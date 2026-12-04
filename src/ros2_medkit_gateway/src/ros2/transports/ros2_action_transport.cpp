@@ -23,6 +23,7 @@
 #include <sstream>
 #include <utility>
 
+#include "ros2_medkit_gateway/ros2/transports/field_errors_json.hpp"
 #include "ros2_medkit_serialization/message_cleanup.hpp"
 #include "ros2_medkit_serialization/serialization_error.hpp"
 #include "ros2_medkit_serialization/service_action_types.hpp"
@@ -177,6 +178,16 @@ ActionSendGoalResult Ros2ActionTransport::send_goal(const std::string & action_p
 
     auto & clients = get_or_create_clients(action_path, action_type);
 
+    json goal_data = goal.empty() || goal.is_null() ? json::object() : goal;
+
+    // Checked against the Goal type, so a field is named as the client wrote
+    // it, and before waiting for the server, as for a service request.
+    const std::string goal_type = ServiceActionTypes::get_action_goal_type(action_type);
+    auto field_errors = serializer_->validate(goal_type, goal_data);
+    if (!field_errors.empty()) {
+      throw ros2_medkit_serialization::InvalidMessageError(goal_type, std::move(field_errors));
+    }
+
     // Bound the availability wait by the caller-provided timeout so a missing
     // action server fails within the caller's budget rather than the previous
     // hardcoded 5 s. The async send_goal below has its own timeout via
@@ -192,7 +203,7 @@ ActionSendGoalResult Ros2ActionTransport::send_goal(const std::string & action_p
 
     json send_goal_request;
     send_goal_request["goal_id"]["uuid"] = uuid_bytes_to_json_array(uuid_bytes);
-    send_goal_request["goal"] = goal.empty() || goal.is_null() ? json::object() : goal;
+    send_goal_request["goal"] = std::move(goal_data);
 
     std::string request_type = ServiceActionTypes::get_action_send_goal_request_type(action_type);
 
@@ -247,6 +258,12 @@ ActionSendGoalResult Ros2ActionTransport::send_goal(const std::string & action_p
       result.error_message = "Goal rejected by action server";
     }
 
+  } catch (const ros2_medkit_serialization::InvalidMessageError & e) {
+    RCLCPP_WARN(node_->get_logger(), "Not sending goal to '%s': %s", action_path.c_str(), e.what());
+    result.success = false;
+    result.outcome = CallOutcome::kInvalidRequest;
+    result.error_message = e.what();
+    result.field_errors = field_errors_json(e.errors());
   } catch (const std::exception & e) {
     RCLCPP_ERROR(node_->get_logger(), "Send action goal failed for '%s': %s", action_path.c_str(), e.what());
     result.success = false;

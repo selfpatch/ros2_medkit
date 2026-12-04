@@ -183,8 +183,9 @@ class TestDataWrite(GatewayTestCase):
         member after it holds `std::vector`s. A fourth element, with three
         strings in its `string_values`, was written past the end of the array
         over those vectors, and the gateway process ended with a segmentation
-        fault (#798). Now the write is refused, the gateway keeps answering,
-        and the same write with three elements is published.
+        fault (#798). Now the write is refused with 400 naming the field, the
+        gateway keeps answering, and the same write with three elements is
+        published.
 
         @verifies REQ_INTEROP_020
         """
@@ -199,8 +200,13 @@ class TestDataWrite(GatewayTestCase):
             json={'type': 'test_msgs/msg/MultiNested', 'data': {'array_of_arrays': four}},
             timeout=10,
         )
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json()['error_code'], 'internal-error')
+        self.assertEqual(response.status_code, 400, response.text)
+        body = response.json()
+        self.assertEqual(body['error_code'], 'invalid-parameter')
+        self.assertEqual(body['parameters']['errors'], [{
+            'field': 'array_of_arrays',
+            'message': 'has 4 items, the array has exactly 3',
+        }])
 
         health = requests.get(f'{self.BASE_URL}/health', timeout=5)
         self.assertEqual(health.status_code, 200)
@@ -212,6 +218,39 @@ class TestDataWrite(GatewayTestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['x-medkit']['status'], 'published')
+
+    def test_publish_data_that_does_not_fit_the_type(self):
+        """PUT with a value of the wrong JSON type or an unknown field is refused.
+
+        dynmsg read every value from its YAML text, so "50" was published as
+        50.0 and a misspelt field was dropped (#798). Now the write answers 400
+        naming each field, and an integer for a float field is still accepted.
+
+        @verifies REQ_INTEROP_020
+        """
+        comp_id = self._get_host_component_id()
+        topic_path = self.encode_topic_path('/chassis/brakes/command')
+        url = f'{self.BASE_URL}/components/{comp_id}/data/{topic_path}'
+
+        response = requests.put(
+            url,
+            json={'type': 'std_msgs/msg/Float32', 'data': {'data': '50', 'dta': 1}},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        body = response.json()
+        self.assertEqual(body['error_code'], 'invalid-parameter')
+        self.assertEqual(body['parameters']['errors'], [
+            {'field': 'data', 'message': 'must be a number, not a string'},
+            {'field': 'dta', 'message': 'is not a field of std_msgs/msg/Float32'},
+        ])
+
+        response = requests.put(
+            url,
+            json={'type': 'std_msgs/msg/Float32', 'data': {'data': 50}},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
 
     def test_publish_invalid_json_body(self):
         """PUT returns 400 for invalid JSON body.

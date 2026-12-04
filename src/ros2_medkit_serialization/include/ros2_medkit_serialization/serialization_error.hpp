@@ -17,6 +17,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ros2_medkit_serialization {
 
@@ -96,6 +98,47 @@ class TypeMismatchError : public SerializationError {
   std::string field_name_;
   std::string expected_type_;
   std::string actual_type_;
+};
+
+/// One field of a write whose value does not fit the field's type
+struct FieldError {
+  /// Path of the field from the message: "label", "single.label",
+  /// "list[2].values[0]". Empty when the message itself does not fit.
+  std::string field;
+  /// What does not fit, e.g. "has 12 bytes, the limit is 8"
+  std::string message;
+};
+
+/// The JSON of a write does not fit the message type. Thrown before anything is
+/// converted, so nothing is published or sent.
+class InvalidMessageError : public SerializationError {
+ public:
+  InvalidMessageError(const std::string & type_name, std::vector<FieldError> errors)
+    : SerializationError(describe(type_name, errors)), type_name_(type_name), errors_(std::move(errors)) {
+  }
+
+  const std::string & type_name() const noexcept {
+    return type_name_;
+  }
+
+  const std::vector<FieldError> & errors() const noexcept {
+    return errors_;
+  }
+
+ private:
+  static std::string describe(const std::string & type_name, const std::vector<FieldError> & errors) {
+    std::string out = "Data does not fit " + type_name + ": ";
+    for (size_t i = 0; i < errors.size(); ++i) {
+      if (i > 0) {
+        out += "; ";
+      }
+      out += (errors[i].field.empty() ? std::string("the message") : errors[i].field) + " " + errors[i].message;
+    }
+    return out;
+  }
+
+  std::string type_name_;
+  std::vector<FieldError> errors_;
 };
 
 }  // namespace ros2_medkit_serialization

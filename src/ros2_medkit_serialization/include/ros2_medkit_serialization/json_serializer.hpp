@@ -69,11 +69,38 @@ class JsonSerializer {
   /// @throws JsonConversionError if conversion fails
   nlohmann::json to_json(const std::string & type_string, const void * message_data) const;
 
+  /// Most field errors validate() reports: it stops checking after that many,
+  /// so a large array of wrong values does not build a list as large.
+  static constexpr size_t kMaxFieldErrors = 20;
+
+  /// Check that JSON fits a message type, before anything is converted.
+  ///
+  /// The JSON must be an object whose keys are fields of the type (a field left
+  /// out keeps its default). Each value must have the JSON type of its field
+  /// (see to_json): a boolean for bool, a string for string, an integer within
+  /// the range of the field's type (a whole float such as 2.0 counts), a number
+  /// within the range of float32 or float64 (or ".nan", ".inf", "-.inf"), an
+  /// object for a message, an array for an array. A string<=N has at most N
+  /// bytes of UTF-8 (wstring<=N: N UTF-16 code units), a T[<=N] at most N
+  /// items, a T[N] exactly N.
+  ///
+  /// @param type_info Type introspection info
+  /// @param json JSON data of a write
+  /// @return what does not fit, field by field, at most kMaxFieldErrors; empty
+  ///         when it fits
+  std::vector<FieldError> validate(const TypeInfo_Cpp * type_info, const nlohmann::json & json) const;
+
+  /// Check that JSON fits a message type, by type string
+  ///
+  /// @throws TypeNotFoundError if type cannot be loaded
+  std::vector<FieldError> validate(const std::string & type_string, const nlohmann::json & json) const;
+
   /// Convert JSON to a ROS 2 message
   ///
   /// @param type_info Type introspection info
   /// @param json JSON data to convert
   /// @return RosMessage_Cpp containing allocated message data
+  /// @throws InvalidMessageError if the JSON does not fit the type (see validate)
   /// @throws JsonConversionError if conversion fails
   /// @note Caller is responsible for calling ros_message_destroy_with_allocator
   RosMessage_Cpp from_json(const TypeInfo_Cpp * type_info, const nlohmann::json & json) const;
@@ -84,6 +111,7 @@ class JsonSerializer {
   /// @param json JSON data to convert
   /// @return RosMessage_Cpp containing allocated message data
   /// @throws TypeNotFoundError if type cannot be loaded
+  /// @throws InvalidMessageError if the JSON does not fit the type (see validate)
   /// @throws JsonConversionError if conversion fails
   /// @note Caller is responsible for calling ros_message_destroy_with_allocator
   RosMessage_Cpp from_json(const std::string & type_string, const nlohmann::json & json) const;
@@ -93,6 +121,7 @@ class JsonSerializer {
   /// @param type_info Type introspection info
   /// @param json JSON data to convert
   /// @param message_data Pointer to pre-allocated message to populate
+  /// @throws InvalidMessageError if the JSON does not fit the type (see validate)
   /// @throws JsonConversionError if conversion fails
   void from_json_to_message(const TypeInfo_Cpp * type_info, const nlohmann::json & json, void * message_data) const;
 
@@ -134,6 +163,7 @@ class JsonSerializer {
   /// @param json JSON data to serialize
   /// @return SerializedMessage containing CDR data
   /// @throws TypeNotFoundError if type cannot be loaded
+  /// @throws InvalidMessageError if the JSON does not fit the type (see validate)
   /// @throws SerializationError if serialization fails
   rclcpp::SerializedMessage serialize(const std::string & type_string, const nlohmann::json & json) const;
 

@@ -122,6 +122,306 @@ nlohmann::json message_yaml_to_json(const YAML::Node & yaml, const TypeInfo_Cpp 
   return out;
 }
 
+// --- Checking a write against the type --------------------------------------
+
+/// "a string", "an array", ... for "must be X, not <kind>".
+std::string kind_of(const nlohmann::json & value) {
+  switch (value.type()) {
+    case nlohmann::json::value_t::null:
+      return "null";
+    case nlohmann::json::value_t::boolean:
+      return "a boolean";
+    case nlohmann::json::value_t::number_integer:
+    case nlohmann::json::value_t::number_unsigned:
+      return "an integer";
+    case nlohmann::json::value_t::number_float:
+      return "a number";
+    case nlohmann::json::value_t::string:
+      return "a string";
+    case nlohmann::json::value_t::array:
+      return "an array";
+    case nlohmann::json::value_t::object:
+      return "an object";
+    case nlohmann::json::value_t::binary:
+    case nlohmann::json::value_t::discarded:
+      break;
+  }
+  return "a " + std::string(value.type_name());
+}
+
+/// "custom_msgs/msg/Outer" from the introspection's "custom_msgs::msg" and "Outer".
+std::string type_name_of(const TypeInfo_Cpp * type_info) {
+  std::string ns = type_info->message_namespace_;
+  for (size_t pos = ns.find("::"); pos != std::string::npos; pos = ns.find("::", pos + 1)) {
+    ns.replace(pos, 2, "/");
+  }
+  return ns + "/" + type_info->message_name_;
+}
+
+/// Name and range of an integer field type.
+struct IntegerType {
+  const char * name;
+  int64_t min;
+  uint64_t max;
+};
+
+const IntegerType * integer_type(uint8_t type_id) {
+  static const IntegerType kInt8{"int8", INT8_MIN, INT8_MAX};
+  static const IntegerType kInt16{"int16", INT16_MIN, INT16_MAX};
+  static const IntegerType kInt32{"int32", INT32_MIN, INT32_MAX};
+  static const IntegerType kInt64{"int64", INT64_MIN, INT64_MAX};
+  static const IntegerType kUint8{"uint8", 0, UINT8_MAX};
+  static const IntegerType kByte{"byte", 0, UINT8_MAX};
+  static const IntegerType kChar{"char", 0, UINT8_MAX};
+  static const IntegerType kUint16{"uint16", 0, UINT16_MAX};
+  static const IntegerType kWchar{"wchar", 0, UINT16_MAX};
+  static const IntegerType kUint32{"uint32", 0, UINT32_MAX};
+  static const IntegerType kUint64{"uint64", 0, UINT64_MAX};
+  switch (type_id) {
+    case rti::ROS_TYPE_INT8:
+      return &kInt8;
+    case rti::ROS_TYPE_INT16:
+      return &kInt16;
+    case rti::ROS_TYPE_INT32:
+      return &kInt32;
+    case rti::ROS_TYPE_INT64:
+      return &kInt64;
+    case rti::ROS_TYPE_UINT8:
+      return &kUint8;
+    case rti::ROS_TYPE_OCTET:
+      return &kByte;
+    case rti::ROS_TYPE_CHAR:
+      return &kChar;
+    case rti::ROS_TYPE_UINT16:
+      return &kUint16;
+    case rti::ROS_TYPE_WCHAR:
+      return &kWchar;
+    case rti::ROS_TYPE_UINT32:
+      return &kUint32;
+    case rti::ROS_TYPE_UINT64:
+      return &kUint64;
+    default:
+      return nullptr;
+  }
+}
+
+/// UTF-16 code units of UTF-8 text: one per character, two for a character
+/// outside the Basic Multilingual Plane (a 4-byte UTF-8 sequence).
+size_t utf16_length(const std::string & utf8) {
+  size_t units = 0;
+  for (const char ch : utf8) {
+    const auto c = static_cast<unsigned char>(ch);
+    if ((c & 0xC0) != 0x80) {  // not a continuation byte: a new character
+      units += (c >= 0xF0) ? 2 : 1;
+    }
+  }
+  return units;
+}
+
+/// Walks a write's JSON together with the message type and records every value
+/// that does not fit its field, before anything is converted. dynmsg converts
+/// by reading YAML text, so on its own it truncates (300 into a uint8 is 44),
+/// ignores (a key the type does not have, a string over its limit) or throws
+/// with no field name.
+///
+/// A whole float is accepted for an integer field, as JSON Schema does, and is
+/// replaced by the integer, so the YAML text dynmsg reads is an integer.
+class MessageChecker {
+ public:
+  explicit MessageChecker(size_t max_errors) : max_errors_(max_errors) {
+  }
+
+  void check_message(const TypeInfo_Cpp * type_info, nlohmann::json & value, const std::string & path) {
+    if (!value.is_object()) {
+      add(path, "must be an object (" + type_name_of(type_info) + "), not " + kind_of(value));
+      return;
+    }
+    for (auto it = value.begin(); it != value.end() && !full(); ++it) {
+      const std::string field = join(path, it.key());
+      const MemberInfo_Cpp * member = find_member(type_info, it.key());
+      if (member == nullptr) {
+        add(field, "is not a field of " + type_name_of(type_info));
+        continue;
+      }
+      check_member(*member, it.value(), field);
+    }
+  }
+
+  std::vector<FieldError> take_errors() {
+    return std::move(errors_);
+  }
+
+ private:
+  static std::string join(const std::string & path, const std::string & key) {
+    return path.empty() ? key : path + "." + key;
+  }
+
+  static const MemberInfo_Cpp * find_member(const TypeInfo_Cpp * type_info, const std::string & name) {
+    for (uint32_t i = 0; i < type_info->member_count_; ++i) {
+      if (name == type_info->members_[i].name_) {
+        return &type_info->members_[i];
+      }
+    }
+    return nullptr;
+  }
+
+  bool full() const {
+    return errors_.size() >= max_errors_;
+  }
+
+  void add(const std::string & field, std::string message) {
+    if (!full()) {
+      errors_.push_back({field, std::move(message)});
+    }
+  }
+
+  void check_member(const MemberInfo_Cpp & member, nlohmann::json & value, const std::string & field) {
+    if (!member.is_array_) {
+      check_value(member, value, field);
+      return;
+    }
+    if (!value.is_array()) {
+      add(field, "must be an array, not " + kind_of(value));
+      return;
+    }
+    const size_t size = value.size();
+    if (member.is_upper_bound_ && size > member.array_size_) {
+      add(field, "has " + std::to_string(size) + " items, the limit is " + std::to_string(member.array_size_));
+      return;
+    }
+    if (!member.is_upper_bound_ && member.array_size_ > 0 && size != member.array_size_) {
+      add(field, "has " + std::to_string(size) + " items, the array has exactly " + std::to_string(member.array_size_));
+      return;
+    }
+    for (size_t i = 0; i < size && !full(); ++i) {
+      check_value(member, value[i], field + "[" + std::to_string(i) + "]");
+    }
+  }
+
+  void check_value(const MemberInfo_Cpp & member, nlohmann::json & value, const std::string & field) {
+    switch (member.type_id_) {
+      case rti::ROS_TYPE_MESSAGE:
+        check_message(static_cast<const TypeInfo_Cpp *>(member.members_->data), value, field);
+        return;
+      case rti::ROS_TYPE_BOOLEAN:
+        if (!value.is_boolean()) {
+          add(field, "must be a boolean, not " + kind_of(value));
+        }
+        return;
+      case rti::ROS_TYPE_STRING:
+      case rti::ROS_TYPE_WSTRING:
+        check_string(member, value, field);
+        return;
+      case rti::ROS_TYPE_FLOAT:
+      case rti::ROS_TYPE_DOUBLE:
+      case rti::ROS_TYPE_LONG_DOUBLE:
+        check_float(member, value, field);
+        return;
+      default:
+        break;
+    }
+    if (const IntegerType * type = integer_type(member.type_id_)) {
+      check_integer(*type, value, field);
+      return;
+    }
+    add(field, "has a field type this gateway cannot write");
+  }
+
+  void check_string(const MemberInfo_Cpp & member, const nlohmann::json & value, const std::string & field) {
+    if (!value.is_string()) {
+      add(field, "must be a string, not " + kind_of(value));
+      return;
+    }
+    if (member.string_upper_bound_ == 0) {
+      return;
+    }
+    const auto & text = value.get_ref<const std::string &>();
+    if (member.type_id_ == rti::ROS_TYPE_STRING && text.size() > member.string_upper_bound_) {
+      add(field,
+          "has " + std::to_string(text.size()) + " bytes, the limit is " + std::to_string(member.string_upper_bound_));
+    } else if (member.type_id_ == rti::ROS_TYPE_WSTRING && utf16_length(text) > member.string_upper_bound_) {
+      add(field, "has " + std::to_string(utf16_length(text)) + " UTF-16 code units, the limit is " +
+                     std::to_string(member.string_upper_bound_));
+    }
+  }
+
+  void check_float(const MemberInfo_Cpp & member, const nlohmann::json & value, const std::string & field) {
+    if (value.is_string()) {
+      // NaN and infinity read as these strings (JSON has no number for them),
+      // so a value read can be written back.
+      const auto & text = value.get_ref<const std::string &>();
+      if (text == ".nan" || text == ".inf" || text == "-.inf") {
+        return;
+      }
+    }
+    if (!value.is_number()) {
+      add(field, "must be a number, not " + kind_of(value));
+      return;
+    }
+    const double number = value.get<double>();
+    if (member.type_id_ == rti::ROS_TYPE_FLOAT && std::isfinite(number) &&
+        std::fabs(number) > static_cast<double>(std::numeric_limits<float>::max())) {
+      add(field, "is " + value.dump() + ", outside the range of float32");
+    }
+  }
+
+  void check_integer(const IntegerType & type, nlohmann::json & value, const std::string & field) {
+    const std::string range =
+        std::string(type.name) + " (" + std::to_string(type.min) + " to " + std::to_string(type.max) + ")";
+    if (value.is_number_unsigned()) {
+      if (value.get<uint64_t>() > type.max) {
+        add(field, "is " + value.dump() + ", outside " + range);
+      }
+      return;
+    }
+    if (value.is_number_integer()) {
+      const int64_t number = value.get<int64_t>();
+      if (number < type.min || (number > 0 && static_cast<uint64_t>(number) > type.max)) {
+        add(field, "is " + value.dump() + ", outside " + range);
+      }
+      return;
+    }
+    if (value.is_number_float()) {
+      const double number = value.get<double>();
+      // No fraction: `number - trunc(number)` is exactly 0 for a whole double.
+      if (!std::isfinite(number) || std::fabs(number - std::trunc(number)) > 0.0) {
+        add(field, "must be an integer, not " + value.dump());
+        return;
+      }
+      // Compared as doubles against min and max + 1: every max here is 2^n - 1,
+      // so both bounds are powers of two and exact as doubles (INT64_MAX is not).
+      const double above_max = std::ldexp(static_cast<double>(type.max / 2 + 1), 1);
+      if (number < static_cast<double>(type.min) || number >= above_max) {
+        add(field, "is " + value.dump() + ", outside " + range);
+        return;
+      }
+      if (number < 0) {
+        value = static_cast<int64_t>(number);
+      } else {
+        value = static_cast<uint64_t>(number);
+      }
+      return;
+    }
+    add(field, "must be an integer, not " + kind_of(value));
+  }
+
+  size_t max_errors_;
+  std::vector<FieldError> errors_;
+};
+
+/// A copy of `json` that fits the message type, ready for dynmsg.
+/// @throws InvalidMessageError naming every field that does not fit
+nlohmann::json checked_copy(const TypeInfo_Cpp * type_info, const nlohmann::json & json) {
+  nlohmann::json checked = json;
+  MessageChecker checker(JsonSerializer::kMaxFieldErrors);
+  checker.check_message(type_info, checked, "");
+  auto errors = checker.take_errors();
+  if (!errors.empty()) {
+    throw InvalidMessageError(type_name_of(type_info), std::move(errors));
+  }
+  return checked;
+}
+
 /// `minimum` and `maximum` of an integer type.
 template <typename T>
 void set_range(nlohmann::json & prop) {
@@ -158,8 +458,8 @@ RosMessage_Cpp JsonSerializer::from_json(const TypeInfo_Cpp * type_info, const n
     throw JsonConversionError("Null type_info");
   }
 
-  // Convert JSON to YAML
-  YAML::Node yaml_node = json_to_yaml(json);
+  // Convert JSON to YAML, once it is known to fit the type
+  YAML::Node yaml_node = json_to_yaml(checked_copy(type_info, json));
 
   // Convert YAML to string for dynmsg
   std::stringstream ss;
@@ -198,8 +498,8 @@ void JsonSerializer::from_json_to_message(const TypeInfo_Cpp * type_info, const 
     throw JsonConversionError("Null type_info or message_data");
   }
 
-  // Convert JSON to YAML
-  YAML::Node yaml_node = json_to_yaml(json);
+  // Convert JSON to YAML, once it is known to fit the type
+  YAML::Node yaml_node = json_to_yaml(checked_copy(type_info, json));
 
   // Convert YAML to string for dynmsg
   std::stringstream ss;
@@ -212,6 +512,20 @@ void JsonSerializer::from_json_to_message(const TypeInfo_Cpp * type_info, const 
   } catch (const std::exception & e) {
     throw JsonConversionError(e.what());
   }
+}
+
+std::vector<FieldError> JsonSerializer::validate(const TypeInfo_Cpp * type_info, const nlohmann::json & json) const {
+  if (type_info == nullptr) {
+    throw JsonConversionError("Null type_info");
+  }
+  nlohmann::json copy = json;
+  MessageChecker checker(kMaxFieldErrors);
+  checker.check_message(type_info, copy, "");
+  return checker.take_errors();
+}
+
+std::vector<FieldError> JsonSerializer::validate(const std::string & type_string, const nlohmann::json & json) const {
+  return validate(get_type_info_or_throw(type_string), json);
 }
 
 nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const {

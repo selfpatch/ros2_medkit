@@ -254,6 +254,11 @@ _KNOWN_BUSINESS_400_PATTERNS = [
     # parse_interval and produce ERR_INVALID_PARAMETER, not generic
     # invalid-request). The generator sends "test_value" which is rejected.
     'Invalid interval',
+    # [spec limitation] DataWriteRequest.data is free-form JSON: a plugin
+    # entity takes any value on the same route (UDS takes a hex string), so the
+    # schema cannot say that a ROS topic needs a message object. The generator
+    # sends a string, which no message type fits.
+    'Data does not fit',
 ]
 
 

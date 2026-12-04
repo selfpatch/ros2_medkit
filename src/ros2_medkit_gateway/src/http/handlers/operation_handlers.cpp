@@ -935,9 +935,14 @@ namespace detail {
 /// that ran out of time answered the same 500 as one that could not serialize
 /// its request.
 ErrorInfo map_call_failure(CallOutcome outcome, const std::string & detail, const char * unavailable_code,
-                           const char * generic_message, json params) {
+                           const char * generic_message, json params, const json & field_errors) {
   params["details"] = detail;
   switch (outcome) {
+    case CallOutcome::kInvalidRequest:
+      // The client's parameters do not fit the request type, so nothing was
+      // sent. `errors` names every field; `message` is cut at 512 characters.
+      params["errors"] = field_errors;
+      return make_error(400, ERR_INVALID_PARAMETER, detail, std::move(params));
     case CallOutcome::kTimeout:
       // The message carries the budget the transport measured against, which
       // is the one thing a client can act on: raise it, or stop waiting.
@@ -1713,7 +1718,8 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     }
     return tl::make_unexpected(detail::map_call_failure(action_result.outcome, action_result.error_message,
                                                         ERR_X_MEDKIT_ROS2_ACTION_UNAVAILABLE, "Action execution failed",
-                                                        json{{id_field, entity_id}, {"operation_id", operation_id}}));
+                                                        json{{id_field, entity_id}, {"operation_id", operation_id}},
+                                                        action_result.field_errors));
   }
 
   // ---- Service (synchronous: 200) ----
@@ -1741,9 +1747,9 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
   }
   // Inline service-error path is replaced with the framework error channel:
   // `make_error` produces a SOVD GenericError that the typed wrapper renders.
-  return tl::make_unexpected(detail::map_call_failure(svc_result.outcome, svc_result.error_message,
-                                                      ERR_X_MEDKIT_ROS2_SERVICE_UNAVAILABLE, "Service call failed",
-                                                      json{{id_field, entity_id}, {"operation_id", operation_id}}));
+  return tl::make_unexpected(detail::map_call_failure(
+      svc_result.outcome, svc_result.error_message, ERR_X_MEDKIT_ROS2_SERVICE_UNAVAILABLE, "Service call failed",
+      json{{id_field, entity_id}, {"operation_id", operation_id}}, svc_result.field_errors));
 }
 
 // =============================================================================
