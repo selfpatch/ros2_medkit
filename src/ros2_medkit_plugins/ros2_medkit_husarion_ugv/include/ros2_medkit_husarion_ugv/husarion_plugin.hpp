@@ -49,8 +49,9 @@ namespace ros2_medkit_husarion_ugv {
 /// the flags of RobotDriverState and the battery health. Like any Medkit reporter,
 /// the plugin reports the current state of every catalogued flag to the fault
 /// manager every report_interval_ms and at once when a flag changes: FAILED while
-/// it is true, PASSED while it is false. Debounce, confirmation and healing are
-/// the fault manager's.
+/// it is true, PASSED while it is false. A check of a source reports nothing until
+/// its source delivered a message or the timeout ran out. Debounce, confirmation
+/// and healing are the fault manager's.
 class HusarionPlugin : public ros2_medkit_gateway::GatewayPlugin,
                        public ros2_medkit_gateway::IntrospectionProvider,
                        public ros2_medkit_gateway::DataProvider {
@@ -104,7 +105,8 @@ class HusarionPlugin : public ros2_medkit_gateway::GatewayPlugin,
   /// Sets an item value and its receive time. Caller holds state_mutex_.
   void set_item(const std::string & entity_id, const std::string & item, nlohmann::json value);
   /// The source topic of a flag: what makes its cached state stale. kDriverMissing is the missing-driver flag:
-  /// only a stale driver topic silences it.
+  /// only a stale driver topic silences it. kBattery flags are silent while the battery topic is stale or the
+  /// health is UNKNOWN.
   enum class Group { kDriverTopic, kDriverMissing, kBattery, kMeta };
   /// What the plugin knows about one catalogued flag.
   struct FlagState {
@@ -161,6 +163,10 @@ class HusarionPlugin : public ros2_medkit_gateway::GatewayPlugin,
   int64_t system_messages_{0};
   bool driver_stale_{false};
   bool battery_stale_{false};
+  /// The last battery message carried health UNKNOWN: no reading.
+  bool battery_health_unknown_{false};
+  /// Drivers that appeared in a driver state message since the plugin started.
+  std::set<std::string> drivers_seen_;
   std::map<std::string, std::chrono::steady_clock::time_point> driver_last_seen_;
   std::set<std::string> missing_drivers_;
   /// Receive time (ISO 8601 UTC) of the last message that set an item, by entity and item.

@@ -642,7 +642,7 @@ bool HusarionPlugin::suppressed(const FlagState & flag) const {
     case Group::kDriverMissing:
       return driver_stale_;
     case Group::kBattery:
-      return battery_stale_;
+      return battery_stale_ || battery_health_unknown_;
     case Group::kMeta:
       return false;
   }
@@ -786,6 +786,7 @@ void HusarionPlugin::on_driver_state(const husarion_ugv_msgs::msg::RobotDriverSt
     const std::string prefix = upper(named.name) + "_DRIVER_";
     const auto & s = named.state;
     driver_last_seen_[named.name] = now;
+    drivers_seen_.insert(named.name);
     missing_drivers_.erase(named.name);
     observe(entity, prefix + "STATE_MISSING", false, catalogue_.severity("driver.state_missing"),
             "Driver '" + named.name + "' is not in the robot_driver_state messages");
@@ -878,6 +879,11 @@ void HusarionPlugin::on_battery(const sensor_msgs::msg::BatteryState & msg) {
   set_item(entity, "power_supply_status", msg.power_supply_status);
   set_item(entity, "power_supply_health", msg.power_supply_health);
   set_item(entity, "present", msg.present);
+  // UNKNOWN is no reading: the health flags keep their state and are not reported until a health is known.
+  battery_health_unknown_ = msg.power_supply_health == sensor_msgs::msg::BatteryState::POWER_SUPPLY_HEALTH_UNKNOWN;
+  if (battery_health_unknown_) {
+    return;
+  }
   for (const auto & h : kHealthFaults) {
     observe(entity, "BATTERY_" + upper(h.name), msg.power_supply_health == h.value,
             catalogue_.severity(std::string("battery.") + h.name), std::string("Battery health: ") + h.name,
@@ -929,14 +935,23 @@ void HusarionPlugin::on_tick() {
     const auto allowed = messages == 0 ? stale_timeout_ + kStartupGrace : stale_timeout_;
     return now - last > allowed;
   };
+  // A check of a source reports only what it has evidence for: PASSED needs a message, FAILED needs
+  // the timeout to run out. Before both, the check reports nothing.
   driver_stale_ = is_stale(last_driver_state_, driver_state_messages_);
-  observe(robot_id_, "PLATFORM_DRIVER_STATE_STALE", driver_stale_, catalogue_.severity("platform.driver_state_stale"),
-          "No robot_driver_state message for " + ms + " ms");
+  if (driver_stale_ || driver_state_messages_ > 0) {
+    observe(robot_id_, "PLATFORM_DRIVER_STATE_STALE", driver_stale_, catalogue_.severity("platform.driver_state_stale"),
+            "No robot_driver_state message for " + ms + " ms");
+  }
   battery_stale_ = is_stale(last_battery_, battery_messages_);
-  observe(entity_id_of(Kind::kBattery), "BATTERY_STATE_STALE", battery_stale_,
-          catalogue_.severity("battery.state_stale"), "No battery_status message for " + ms + " ms");
-  observe(entity_id_of(Kind::kComputer), "COMPUTER_STATUS_STALE", is_stale(last_system_, system_messages_),
-          catalogue_.severity("computer.status_stale"), "No system_status message for " + ms + " ms");
+  if (battery_stale_ || battery_messages_ > 0) {
+    observe(entity_id_of(Kind::kBattery), "BATTERY_STATE_STALE", battery_stale_,
+            catalogue_.severity("battery.state_stale"), "No battery_status message for " + ms + " ms");
+  }
+  const bool system_stale = is_stale(last_system_, system_messages_);
+  if (system_stale || system_messages_ > 0) {
+    observe(entity_id_of(Kind::kComputer), "COMPUTER_STATUS_STALE", system_stale,
+            catalogue_.severity("computer.status_stale"), "No system_status message for " + ms + " ms");
+  }
   // A driver that is not in the messages while messages arrive. When the topic itself is stale the stale fault
   // speaks for all drivers and the state of each driver stays as it was.
   for (const auto & d : drivers_) {
@@ -951,8 +966,11 @@ void HusarionPlugin::on_tick() {
     }
     std::string message = "Driver '";
     message.append(d).append("' is not in the robot_driver_state messages for ").append(ms).append(" ms");
-    observe(driver_entity(d), upper(d) + "_DRIVER_STATE_MISSING", missing, catalogue_.severity("driver.state_missing"),
-            message, Group::kDriverMissing);
+    // PASSED needs the driver to have appeared in a message.
+    if (missing || drivers_seen_.count(d) > 0) {
+      observe(driver_entity(d), upper(d) + "_DRIVER_STATE_MISSING", missing,
+              catalogue_.severity("driver.state_missing"), message, Group::kDriverMissing);
+    }
   }
 }
 
