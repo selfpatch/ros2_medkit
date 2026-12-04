@@ -586,6 +586,12 @@ ros2_medkit_fault_reporter::FaultReporter * ActionStatusBridgeNode::reporter_for
   // needs a way to supersede a provisional source).
   const std::string fqn = server_fqn_for_action(action_name);
   const std::string & source_id = fqn.empty() ? action_name : fqn;
+  if (fqn.empty()) {
+    RCLCPP_WARN(get_logger(),
+                "Action %s: the status topic has no single resolved publisher node; faults use the action name "
+                "as source",
+                action_name.c_str());
+  }
   auto reporter = std::make_unique<ros2_medkit_fault_reporter::FaultReporter>(this->shared_from_this(), source_id);
   auto * raw = reporter.get();
   reporters_[action_name] = std::move(reporter);
@@ -608,15 +614,19 @@ std::string ActionStatusBridgeNode::server_fqn_from_endpoint(const std::string &
 
 std::string ActionStatusBridgeNode::server_fqn_for_action(const std::string & action_name) {
   // The action server publishes <action>/_action/status, so its node FQN is the
-  // publisher's. Returns "" until discovery resolves a real node name.
-  const auto pubs = get_publishers_info_by_topic(action_name + "/_action/status");
+  // publisher's. A message does not say which publisher sent it (CycloneDDS
+  // reports no graph GID for the sender), so a second node on the topic leaves
+  // the server unknown.
+  const auto pubs = get_publishers_info_by_topic(action_name + kStatusSuffix);
+  std::string server;
   for (const auto & p : pubs) {
     const std::string fqn = server_fqn_from_endpoint(p.node_name(), p.node_namespace());
-    if (!fqn.empty()) {
-      return fqn;
+    if (fqn.empty() || (!server.empty() && fqn != server)) {
+      return "";
     }
+    server = fqn;
   }
-  return "";  // unresolved; caller falls back and re-resolves on a later message
+  return server;
 }
 
 bool ActionStatusBridgeNode::mark_logged(const std::string & goal_status_key) {
