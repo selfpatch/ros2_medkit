@@ -53,9 +53,10 @@ A fault is raised only on the `healthy -> failed` transition and healed only on
 `failed -> healthy`. A goal that succeeds after an abort heals the action even
 while the aborted goal is still in the array, and that retained abort does not
 fail the action again. The first message of an action (the latched array) has no
-goal seen yet, so a goal that aborted before the bridge started is reported. The
-ids of goals already judged are kept per action, up to `dedup_capacity`, and
-dropped with the action.
+goal seen yet, so a goal that aborted before the bridge started is reported. Per
+action, the bridge keeps the ids of the terminal goals in the last message only:
+a goal leaves the server's array once and does not come back, so this is never
+more than the server itself keeps. It is dropped with the action.
 
 The bridge tracks the latest observed state (the *desired* state) separately
 from what the FaultManager was actually told. The transition is committed only
@@ -137,7 +138,7 @@ ros2 launch ros2_medkit_action_status_bridge action_status_bridge.launch.py
 | `code_prefix` | `ACTION` | prefix for generated codes |
 | `exclude_actions` | `[]` | action-name substrings to skip |
 | `include_only_actions` | `[]` | if set, only watch these |
-| `dedup_capacity` | `4096` | goal ids remembered per action as already judged (and goal/status log keys) |
+| `dedup_capacity` | `4096` | remembered goal/status log keys |
 
 `exclude_actions` / `include_only_actions` match as **unanchored substrings** of
 the fully-qualified action name (e.g. `nav` matches `/navigate_to_pose`). Use a
@@ -159,9 +160,6 @@ the default), with a warning.
 - **CANCELED heal semantics**: with `canceled_is_fault`, a canceled action heals
   on the next goal that finishes without failing (a later SUCCEEDED). It is not
   healed by an explicit "uncancel" because none exists.
-- **Many goals**: once more than `dedup_capacity` goals of one action have
-  finished while still retained by the server, the oldest ids are forgotten and
-  such a goal would be judged again if it is still in the array.
 - **QoS**: the bridge requests the standard action status QoS (reliable +
   transient_local). A non-standard server (volatile/best-effort) is logged with
   an incompatible-QoS warning rather than silently yielding zero faults.

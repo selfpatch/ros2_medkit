@@ -264,6 +264,46 @@ TEST_F(ActionStatusBridgeTest, Apply_NewAbortAndSuccessInOneMessageFail) {
             State::kUnknown);  // still failed: no transition
 }
 
+TEST_F(ActionStatusBridgeTest, Apply_RetainedGoalsNotJudgedAgainWithSmallDedupCapacity) {
+  // The server keeps more finished goals than dedup_capacity. A retained goal
+  // must still not be judged again: no goal finishes, so nothing changes.
+  rclcpp::NodeOptions opts;
+  opts.append_parameter_override("dedup_capacity", 1);
+  auto node = std::make_shared<ActionStatusBridgeNode>(opts);
+  ActionStatusBridgeTestAccess access(node.get());
+  EXPECT_EQ(node->apply_message(
+                "/nav", make_array({{1, GoalStatus::STATUS_ABORTED}, {2, GoalStatus::STATUS_SUCCEEDED}}), nullptr),
+            State::kFailed);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(node->apply_message("/nav",
+                                  make_array({{1, GoalStatus::STATUS_ABORTED},
+                                              {2, GoalStatus::STATUS_SUCCEEDED},
+                                              {3, GoalStatus::STATUS_EXECUTING}}),
+                                  nullptr),
+              State::kUnknown)
+        << "repeat " << i;
+  }
+  EXPECT_TRUE(access.reported_failed("/nav"));
+}
+
+TEST_F(ActionStatusBridgeTest, Apply_SeenHoldsOnlyTheGoalsStillInTheArray) {
+  auto node = std::make_shared<ActionStatusBridgeNode>();
+  ActionStatusBridgeTestAccess access(node.get());
+  node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_ABORTED), nullptr);
+  EXPECT_EQ(access.seen_terminal_count("/nav"), 1u);
+  node->apply_message("/nav", make_array({{1, GoalStatus::STATUS_ABORTED}, {2, GoalStatus::STATUS_SUCCEEDED}}),
+                      nullptr);
+  EXPECT_EQ(access.seen_terminal_count("/nav"), 2u);
+  // Goal 1 aged out of the server's array: it is forgotten.
+  EXPECT_EQ(node->apply_message(
+                "/nav", make_array({{2, GoalStatus::STATUS_SUCCEEDED}, {3, GoalStatus::STATUS_EXECUTING}}), nullptr),
+            State::kUnknown);
+  EXPECT_EQ(access.seen_terminal_count("/nav"), 1u);
+  // Running goals are not remembered; an empty array forgets everything.
+  node->apply_message("/nav", GoalStatusArray{}, nullptr);
+  EXPECT_EQ(access.seen_terminal_count("/nav"), 0u);
+}
+
 TEST_F(ActionStatusBridgeTest, Apply_GoalSeenRunningThenFinishedIsNew) {
   auto node = std::make_shared<ActionStatusBridgeNode>();
   EXPECT_EQ(node->apply_message("/nav", one_goal(1, GoalStatus::STATUS_EXECUTING), nullptr), State::kUnknown);

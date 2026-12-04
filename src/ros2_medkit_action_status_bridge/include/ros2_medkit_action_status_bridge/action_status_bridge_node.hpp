@@ -209,14 +209,11 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   std::map<std::string, DesiredState> desired_state_;
   std::map<std::string, ActionState> last_reported_state_;
 
-  // Ids of the goals already seen in a terminal state, per action, oldest first in
-  // `order`. Bounded per action by dedup_capacity; dropped with the action.
+  // Ids of the terminal goals in the action's last status message, per action.
+  // Replaced on each message, so it holds only goals the server still keeps (an
+  // id that left the array does not come back); dropped with the action.
   // Guarded by state_mutex_.
-  struct SeenTerminal {
-    std::unordered_set<std::string> ids;
-    std::deque<std::string> order;
-  };
-  std::map<std::string, SeenTerminal> seen_terminal_;
+  std::map<std::string, std::unordered_set<std::string>> seen_terminal_;
   std::mutex state_mutex_;
 
   // Bounded dedup of logged (goal_id:status) keys (LOG suppression only).
@@ -263,6 +260,9 @@ class ActionStatusBridgeTestAccess {
   /// is failed while the last-reported state is not. This is the "pending retry"
   /// condition - the fault is remembered, not dropped.
   bool pending_failed(const std::string & action_name) const;
+
+  /// Number of goal ids remembered as already judged for an action.
+  size_t seen_terminal_count(const std::string & action_name) const;
 
   /// The FaultReporter for an action (created on first call). Lets a test drive
   /// the deferred-delivery path with a real reporter whose service is not ready.
