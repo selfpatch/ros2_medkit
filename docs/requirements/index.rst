@@ -34,4 +34,3 @@ The following table shows all requirements across all categories:
 .. needtable::
    :style: table
    :columns: id, title, status, tags
-

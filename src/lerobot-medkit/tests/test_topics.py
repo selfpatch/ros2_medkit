@@ -210,6 +210,7 @@ def test_namespace():
 
 def test_no_image_work_without_a_listener():
     class Unheard(MemoryTransport):
+
         def listened(self, topic):
             return False
 

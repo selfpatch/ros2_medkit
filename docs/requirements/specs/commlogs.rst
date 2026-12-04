@@ -35,4 +35,3 @@ CommLogs
    :tags: CommLogs
 
    The endpoint shall delete the artifact or configuration of the addressed communication log session.
-

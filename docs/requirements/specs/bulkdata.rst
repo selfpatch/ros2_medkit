@@ -54,4 +54,3 @@ BulkData
 
    Returns 204 No Content on success. Supported for components and apps.
    The ``rosbags`` category is managed by the fault manager and cannot be deleted.
-

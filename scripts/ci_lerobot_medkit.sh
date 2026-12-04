@@ -61,6 +61,7 @@ case "${1:-}" in
   ros)
     # The ROS setup scripts read unset variables.
     set +u
+    # shellcheck source=/dev/null
     source /opt/ros/jazzy/setup.bash
     set -u
     apt-get update
@@ -70,9 +71,11 @@ case "${1:-}" in
     colcon build --base-paths src --packages-up-to ros2_medkit_msgs \
       --build-base /tmp/lm_build --install-base /tmp/lm_install --event-handlers console_direct-
     set +u
+    # shellcheck source=/dev/null
     source /tmp/lm_install/setup.bash
     set -u
     python3 -m venv --system-site-packages /tmp/lm_venv
+    # shellcheck source=/dev/null
     source /tmp/lm_venv/bin/activate
     pip install --no-cache-dir -e 'src/lerobot-medkit[test]' "${FLAKE8[@]}"
     python -m flake8 --config src/ros2_medkit_cmake/cmake/.flake8 src/lerobot-medkit examples/lerobot-so101

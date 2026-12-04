@@ -21,4 +21,3 @@ Modes
    :tags: Modes
 
    The endpoint shall request a change of the entity into the addressed mode of operation.
-
