@@ -27,11 +27,16 @@ The following diagram shows the relationships between the main components.
 
    package "External Libraries" {
        class "dynmsg" {
-           +ros_message_init()
-           +ros_message_set_from_yaml()
-           +ros_message_to_yaml()
-           +ros_message_serialize()
-           +ros_message_deserialize()
+           +get_type_info()
+           +ros_message_with_typeinfo_init()
+           +yaml_and_typeinfo_to_rosmsg()
+           +message_to_yaml()
+           +ros_message_destroy_with_allocator()
+       }
+
+       class "rmw" {
+           +rmw_serialize()
+           +rmw_deserialize()
        }
 
        class "nlohmann::json" as JSON
@@ -96,6 +101,7 @@ The following diagram shows the relationships between the main components.
 
    ' JsonSerializer uses dynmsg
    JsonSerializer --> "dynmsg" : uses
+   JsonSerializer --> "rmw" : CDR
 
    ' JsonSerializer converts between formats
    JsonSerializer ..> JSON : produces/consumes
@@ -124,6 +130,8 @@ Main Components
    - Provides ``serialize()`` / ``deserialize()`` for CDR format (used with GenericPublisher/GenericSubscription)
    - Provides ``to_json()`` / ``from_json()`` for in-memory message conversion
    - Uses dynmsg YAML bridge internally (JSON ↔ YAML ↔ ROS 2 message)
+   - Reads each value as the type of its field, taken from the type introspection
+     (``TypeInfo_Cpp``), not from how the value looks in the YAML text
    - Generates JSON schemas and default values for any message type
    - Static utilities for YAML ↔ JSON conversion
 
@@ -151,14 +159,15 @@ Publishing (JSON → CDR)
 
 .. code-block:: text
 
-   JSON → json_to_yaml() → YAML::Node → dynmsg (set_from_yaml + serialize) → SerializedMessage → GenericPublisher
+   JSON → json_to_yaml() → YAML::Node → dynmsg yaml_and_typeinfo_to_rosmsg() → rmw_serialize() → SerializedMessage → GenericPublisher
 
 Subscribing (CDR → JSON)
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: text
 
-   GenericSubscription → SerializedMessage → dynmsg (deserialize + to_yaml) → YAML::Node → yaml_to_json() → JSON
+   GenericSubscription → SerializedMessage → rmw_deserialize() → dynmsg message_to_yaml() → YAML::Node
+     → each value read as its field's type (TypeInfo_Cpp) → JSON
 
 Service Calls (JSON → CDR → JSON)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -177,12 +186,23 @@ YAML Bridge
 The package uses dynmsg's YAML interface rather than direct binary manipulation because:
 
 1. **Stability**: dynmsg's YAML API is well-tested and handles complex nested types
-2. **Type Safety**: YAML preserves type information during conversion
-3. **Debugging**: YAML is human-readable for troubleshooting
-4. **Performance**: Conversion overhead is negligible compared to network I/O
+2. **Debugging**: YAML is human-readable for troubleshooting
+3. **Performance**: Conversion overhead is negligible compared to network I/O
 
 The JSON ↔ YAML conversion layer adds minimal overhead since both formats
 have similar data models (objects, arrays, scalars).
+
+The YAML text does not keep the type of a value. dynmsg writes the string
+``"123"`` and the number ``123`` alike, and an empty sequence comes back as a
+node that ``yaml_to_json()`` turns into ``null``, so the JSON type of a value
+cannot be guessed from the text. A read
+takes it from the field instead: ``to_json()`` and ``deserialize()`` walk the
+YAML together with the ``TypeInfo_Cpp`` of the message and use each member's
+``type_id_`` (a ``string`` member gives a JSON string, a ``uint64`` an exact
+unsigned integer, a ``float64`` a number, and an array always a JSON array).
+NaN and infinity have no JSON number and stay the strings ``".nan"``,
+``".inf"`` and ``"-.inf"``. ``yaml_to_json()`` guesses from the text and is used
+only for a value that does not parse as its field's type.
 
 Singleton TypeCache
 ~~~~~~~~~~~~~~~~~~~

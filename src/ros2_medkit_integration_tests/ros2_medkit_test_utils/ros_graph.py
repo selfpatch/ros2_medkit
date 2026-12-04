@@ -15,13 +15,50 @@
 """Read node identity from the ROS graph, as an operator's tools see it."""
 
 import collections
+import contextlib
 import os
 import subprocess
+import threading
 import time
 
 from rcl_interfaces.msg import ParameterType
 from rcl_interfaces.srv import GetParameters
 import rclpy
+from rclpy.executors import SingleThreadedExecutor
+
+
+@contextlib.contextmanager
+def spinning_node(name):
+    """Yield a node of the test process that spins in the background.
+
+    The node has its own context, so a test can use one next to the gateway
+    under test without touching any other test's rclpy state.
+    """
+    context = rclpy.Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node(name, context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    spinner = threading.Thread(target=executor.spin, daemon=True)
+    spinner.start()
+    try:
+        yield node
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown(context=context)
+        spinner.join(timeout=5)
+
+
+def wait_until(condition, *, timeout=30.0, interval=0.1):
+    """Poll until ``condition()`` is truthy; return its value, or None at the deadline."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = condition()
+        if value:
+            return value
+        time.sleep(interval)
+    return None
 
 
 def join_fqn(namespace, name):

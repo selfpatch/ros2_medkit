@@ -1097,7 +1097,10 @@ value has the JSON type of the field's type, whatever the value looks like:
    * - ``bool``
      - ``true`` or ``false``
    * - ``int8`` to ``int64``, ``uint8`` to ``uint64``, ``byte``, ``char``
-     - integer, exact for all 64 bits
+     - integer, exact for all 64 bits; ``byte`` and ``char`` from 0 to 255
+   * - ``wchar``
+     - integer from 0 to 65535, the UTF-16 code unit. ROS 2 tools in Python
+       show a ``wchar`` as a one-character string; here it is a number.
    * - ``float32``, ``float64``
      - number, with a fraction also when the value is whole (``1.0``). NaN and
        infinity have no JSON number and read as the strings ``".nan"``,

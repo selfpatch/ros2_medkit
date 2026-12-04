@@ -39,6 +39,8 @@ from ros2_medkit_test_utils.launch_helpers import (
     SENSOR_NODES,
     SERVICE_NODES,
 )
+from ros2_medkit_test_utils.ros_graph import spinning_node
+from test_msgs.msg import BoundedSequences, Strings, UnboundedSequences
 
 
 def generate_test_description():
@@ -418,6 +420,49 @@ class TestDataRead(GatewayTestCase):
     # ------------------------------------------------------------------
     # Data categories and groups (test_96-97)
     # ------------------------------------------------------------------
+
+    def test_component_topic_reads_follow_the_type(self):
+        """A read gives the JSON type of each field, and the schema its limits.
+
+        A node of this test publishes `test_msgs/msg/UnboundedSequences`, whose
+        `int32_values` (`int32[]`) is empty, and `Strings` and
+        `BoundedSequences`. The empty array reads `[]`, not `null`, and the
+        schema of each topic carries `maxLength: 22` for `string<=22` and
+        `maxItems: 3` for `int32[<=3]` (#798).
+
+        @verifies REQ_INTEROP_019
+        """
+        comp_id = self._get_host_component_id()
+        topics = {
+            '/data_read/unbounded_sequences': UnboundedSequences,
+            '/data_read/strings': Strings,
+            '/data_read/bounded_sequences': BoundedSequences,
+        }
+        with spinning_node('data_read_typed_publisher') as node:
+            publishers = [(node.create_publisher(t, name, 10), t) for name, t in topics.items()]
+            node.create_timer(0.1, lambda: [pub.publish(t()) for pub, t in publishers])
+
+            def read(topic):
+                path = f'/components/{comp_id}/data/{self.encode_topic_path(topic)}'
+                return self.poll_endpoint_until(
+                    path,
+                    lambda d: d if d.get('x-medkit', {}).get('status') == 'data' else None,
+                    timeout=30.0,
+                )
+
+            sequences = read('/data_read/unbounded_sequences')
+            self.assertEqual(sequences['data']['int32_values'], [])
+            self.assertEqual(sequences['data']['string_values'], [])
+
+            strings = read('/data_read/strings')
+            schema = strings['x-medkit']['type_info']['schema']['properties']
+            self.assertEqual(schema['bounded_string_value']['maxLength'], 22)
+            self.assertNotIn('maxLength', schema['string_value'])
+
+            bounded = read('/data_read/bounded_sequences')
+            schema = bounded['x-medkit']['type_info']['schema']['properties']
+            self.assertEqual(schema['int32_values']['type'], 'array')
+            self.assertEqual(schema['int32_values']['maxItems'], 3)
 
     def test_list_data_categories(self):
         """GET /apps/{id}/data-categories returns 501 Not Implemented.
