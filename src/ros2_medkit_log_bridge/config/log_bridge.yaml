@@ -27,5 +27,6 @@ log_bridge:
     exclude_medkit_stack: true
     # Find the node of a log line in the ROS graph, so a namespaced node is
     # reported as itself (/robot1/planner_server) and not as its namespace
-    # (/robot1). Changes source_id and fault codes of namespaced nodes only.
-    resolve_namespaced_nodes: false
+    # (/robot1). Set false for the old first-segment rule (and the old fault
+    # codes of namespaced nodes).
+    resolve_namespaced_nodes: true

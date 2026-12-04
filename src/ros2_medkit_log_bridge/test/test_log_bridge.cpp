@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -275,8 +276,8 @@ TEST_F(LogBridgeTest, NodeSourceId_StripsSubLoggerSuffix) {
 
 namespace {
 // Poll source_id_for until it returns `want` or the deadline passes. The graph
-// sees a new node after discovery, and a miss reloads the node list at most once
-// a second, so a single call right after the node starts can still miss.
+// sees a new node after discovery, and the bridge reloads the node list at most
+// once a second, so a single call right after the node starts can still miss.
 std::string resolve_within(LogBridgeNode & bridge, const std::string & log_name, const std::string & want) {
   std::string got;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -291,18 +292,29 @@ std::string resolve_within(LogBridgeNode & bridge, const std::string & log_name,
 }
 }  // namespace
 
-TEST_F(LogBridgeTest, SourceIdFor_DefaultKeepsTheFirstSegment) {
-  auto bridge = std::make_shared<LogBridgeNode>();
+TEST_F(LogBridgeTest, SourceIdFor_OffKeepsTheFirstSegment) {
+  auto bridge = make_node_with({rclcpp::Parameter("resolve_namespaced_nodes", false)});
   auto station = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b");
-  // Off by default: the namespaced node is still collapsed to its namespace,
-  // even though it is in the graph.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  // Wait until the bridge's graph has the node, so the check below is made
+  // while the node is in the graph.
+  bool in_graph = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!in_graph && std::chrono::steady_clock::now() < deadline) {
+    const auto names = bridge->get_node_names();
+    in_graph = std::find(names.begin(), names.end(), "/cell_7/line_b/qa_edge") != names.end();
+    if (!in_graph) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+  ASSERT_TRUE(in_graph);
+  // Off: the namespaced node is still collapsed to its namespace, even though
+  // it is in the graph.
   EXPECT_EQ(bridge->source_id_for("cell_7.line_b.qa_edge"), "/cell_7");
   EXPECT_EQ(bridge->source_id_for("controller_manager.resource_manager"), "/controller_manager");
 }
 
-TEST_F(LogBridgeTest, SourceIdFor_ResolvesANamespacedNodeWhenOn) {
-  auto bridge = make_node_with({rclcpp::Parameter("resolve_namespaced_nodes", true)});
+TEST_F(LogBridgeTest, SourceIdFor_ResolvesANamespacedNodeByDefault) {
+  auto bridge = std::make_shared<LogBridgeNode>();
   auto station3 = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b/station_03");
   auto station4 = std::make_shared<rclcpp::Node>("qa_edge", "/cell_7/line_b/station_04");
 
@@ -313,6 +325,16 @@ TEST_F(LogBridgeTest, SourceIdFor_ResolvesANamespacedNodeWhenOn) {
   // The two same-named nodes now get different codes for the same message.
   EXPECT_NE(bridge->generate_fault_code(bridge->source_id_for("cell_7.line_b.station_03.qa_edge"), "camera lost"),
             bridge->generate_fault_code(bridge->source_id_for("cell_7.line_b.station_04.qa_edge"), "camera lost"));
+}
+
+TEST_F(LogBridgeTest, SourceIdFor_LongerNodeThatJoinsLaterWins) {
+  auto bridge = std::make_shared<LogBridgeNode>();
+  auto robot = std::make_shared<rclcpp::Node>("robot1");
+  EXPECT_EQ(resolve_within(*bridge, "robot1.arm", "/robot1"), "/robot1");
+  // /robot1/arm starts after the list was loaded. robot1.arm still matches
+  // /robot1, so only the graph change makes the bridge reload and find it.
+  auto arm = std::make_shared<rclcpp::Node>("arm", "/robot1");
+  EXPECT_EQ(resolve_within(*bridge, "robot1.arm", "/robot1/arm"), "/robot1/arm");
 }
 
 TEST_F(LogBridgeTest, SourceIdFor_NoMatchFallsBackToTheFirstSegment) {

@@ -33,6 +33,9 @@ struct FakeGraph {
   std::vector<std::string> nodes;
   bool fail{false};
   int queries{0};
+  // Set by the test when the graph changed; read and cleared by the resolver,
+  // like rclcpp::Event::check_and_clear().
+  bool changed{false};
 
   NodeNameResolver::GraphQuery query() {
     return [this]() {
@@ -41,6 +44,14 @@ struct FakeGraph {
         throw std::runtime_error("graph not available");
       }
       return nodes;
+    };
+  }
+
+  NodeNameResolver::GraphChanged changed_flag() {
+    return [this]() {
+      const bool was = changed;
+      changed = false;
+      return was;
     };
   }
 };
@@ -130,4 +141,45 @@ TEST(NodeNameResolver, Resolve_FailingQueryKeepsTheLastList) {
   // A failing query is held to the interval too.
   EXPECT_EQ(resolver.resolve("robot1.new", kT0 + milliseconds(1500)), "");
   EXPECT_EQ(graph.queries, 2);
+}
+
+TEST(NodeNameResolver, Resolve_GraphChangeReloadsEvenOnAHit) {
+  // The list was loaded with /robot1; /robot1/arm starts later and logs as
+  // robot1.arm, which also matches robot1. Without a reload on graph change the
+  // hit on /robot1 would never reload, and the fault would stay on /robot1.
+  FakeGraph graph{{"/robot1"}};
+  NodeNameResolver resolver(graph.query(), milliseconds(1000), graph.changed_flag());
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0), "/robot1");
+  EXPECT_EQ(graph.queries, 1);
+
+  graph.nodes = {"/robot1", "/robot1/arm"};
+  graph.changed = true;
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0 + milliseconds(1000)), "/robot1/arm");
+  EXPECT_EQ(graph.queries, 2);
+}
+
+TEST(NodeNameResolver, Resolve_GraphChangeWithinTheIntervalReloadsAfterIt) {
+  FakeGraph graph{{"/robot1"}};
+  NodeNameResolver resolver(graph.query(), milliseconds(1000), graph.changed_flag());
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0), "/robot1");
+
+  // The change is seen inside the interval: no reload yet, still at most once
+  // per interval.
+  graph.nodes = {"/robot1", "/robot1/arm"};
+  graph.changed = true;
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0 + milliseconds(500)), "/robot1");
+  EXPECT_EQ(graph.queries, 1);
+  EXPECT_FALSE(graph.changed);  // the resolver took the change
+
+  // It is remembered: the first lookup after the interval reloads.
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0 + milliseconds(1000)), "/robot1/arm");
+  EXPECT_EQ(graph.queries, 2);
+}
+
+TEST(NodeNameResolver, Resolve_HitWithoutGraphChangeDoesNotReload) {
+  FakeGraph graph{{"/robot1/arm"}};
+  NodeNameResolver resolver(graph.query(), milliseconds(1000), graph.changed_flag());
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0), "/robot1/arm");
+  EXPECT_EQ(resolver.resolve("robot1.arm", kT0 + milliseconds(5000)), "/robot1/arm");
+  EXPECT_EQ(graph.queries, 1);
 }

@@ -111,10 +111,11 @@ void LogBridgeNode::load_parameters() {
   }
   exclude_medkit_stack_ = declare_parameter<bool>("exclude_medkit_stack", true);
 
-  if (declare_parameter<bool>("resolve_namespaced_nodes", false)) {
-    // A miss reloads the node list at most once a second, so a logger that never
-    // matches (its node already left the graph) cannot turn every log line into a
-    // graph query.
+  if (declare_parameter<bool>("resolve_namespaced_nodes", true)) {
+    // A graph change, or a miss, reloads the node list at most once a second, so
+    // a logger that never matches (its node already left the graph) cannot turn
+    // every log line into a graph query.
+    auto graph_event = get_graph_event();
     resolver_ = std::make_unique<NodeNameResolver>(
         [this]() {
           try {
@@ -124,7 +125,10 @@ void LogBridgeNode::load_parameters() {
             throw;
           }
         },
-        std::chrono::seconds(1));
+        std::chrono::seconds(1),
+        [graph_event]() {
+          return graph_event->check_and_clear();
+        });
   }
 }
 

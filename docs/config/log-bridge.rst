@@ -39,6 +39,7 @@ Parameters
        max_tracked_nodes: 512
        report_cooldown_sec: 5.0
        exclude_medkit_stack: true
+       resolve_namespaced_nodes: true
 
 .. list-table::
    :header-rows: 1
@@ -89,6 +90,15 @@ Parameters
      - ``true``
      - Ignore logs from medkit's own nodes, so the diagnostics stack does not
        report on itself.
+   * - ``resolve_namespaced_nodes``
+     - ``true``
+     - Find the node of a log line in the ROS graph, so a namespaced node is
+       reported as itself (``/robot1/planner_server``) and not as its namespace
+       (``/robot1``). A logger name dots the namespace like a sub-logger, so the
+       bridge takes the longest dotted prefix that is a node in the graph, and
+       falls back to the first segment when none is. The node list is reloaded
+       after a graph change or a miss, at most once per second. ``false`` keeps
+       the first-segment rule and the fault codes namespaced nodes had before.
 
 See Also
 --------

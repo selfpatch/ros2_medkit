@@ -143,8 +143,8 @@ class LogBridgeNode : public rclcpp::Node {
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
   // their /rosout lines feed back into faults about medkit itself.
   bool exclude_medkit_stack_;
-  // Set only when resolve_namespaced_nodes is true; null keeps today's
-  // first-segment rule for every log line.
+  // Set only when resolve_namespaced_nodes is true (default); null keeps the
+  // old first-segment rule for every log line.
   std::unique_ptr<NodeNameResolver> resolver_;
 };
 
