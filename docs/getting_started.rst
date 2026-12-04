@@ -249,8 +249,8 @@ Response structure (showing one topic):
            "type_info": {
              "default_value": {
                "header": {},
-               "temperature": 0,
-               "variance": 0
+               "temperature": 0.0,
+               "variance": 0.0
              },
              "schema": {
                "properties": {
@@ -277,6 +277,8 @@ Each data item includes:
 - ``x-medkit.ros2``: Topic metadata (direction, type)
 - ``x-medkit.type_info.schema``: JSON Schema for the message type
 - ``x-medkit.type_info.default_value``: Default message structure
+
+How each field type maps to JSON is in :ref:`message-json`.
 
 **Read a specific topic:**
 

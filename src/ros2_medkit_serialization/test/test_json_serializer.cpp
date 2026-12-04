@@ -18,6 +18,12 @@
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <test_msgs/msg/arrays.hpp>
+#include <test_msgs/msg/basic_types.hpp>
+#include <test_msgs/msg/unbounded_sequences.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
 
 #include "ros2_medkit_serialization/json_serializer.hpp"
 #include "ros2_medkit_serialization/type_cache.hpp"
@@ -229,6 +235,98 @@ TEST_F(JsonSerializerTest, FromJsonGeometryMsgsPoint) {
   dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
 }
 
+// --- Reads follow the type of each member (#798) ---
+
+TEST_F(JsonSerializerTest, ToJsonStringThatLooksLikeANumberStaysAString) {
+  auto type_info = TypeCache::instance().get_message_type_info("std_msgs", "String");
+  ASSERT_NE(type_info, nullptr);
+  for (const std::string text : {"123", "-4.5", "true", "no", "", "~", "null"}) {
+    std_msgs::msg::String msg;
+    msg.data = text;
+    auto json = serializer_.to_json(type_info, &msg);
+    ASSERT_TRUE(json["data"].is_string()) << "'" << text << "' read as " << json["data"].dump();
+    EXPECT_EQ(json["data"].get<std::string>(), text);
+  }
+}
+
+TEST_F(JsonSerializerTest, ToJsonEmptyArrayIsAnEmptyArray) {
+  test_msgs::msg::UnboundedSequences msg;
+  msg.int32_values = {};
+  msg.basic_types_values = {};
+  msg.string_values = {};
+  auto json = serializer_.to_json("test_msgs/msg/UnboundedSequences", &msg);
+  EXPECT_EQ(json["int32_values"], nlohmann::json::array());
+  EXPECT_EQ(json["basic_types_values"], nlohmann::json::array());
+  EXPECT_EQ(json["string_values"], nlohmann::json::array());
+}
+
+TEST_F(JsonSerializerTest, ToJsonIntegersAreExactIntegers) {
+  test_msgs::msg::BasicTypes msg;
+  msg.uint64_value = std::numeric_limits<uint64_t>::max();
+  msg.int64_value = std::numeric_limits<int64_t>::min();
+  msg.uint8_value = 255;
+  msg.int8_value = -128;
+  msg.byte_value = 200;
+  auto json = serializer_.to_json("test_msgs/msg/BasicTypes", &msg);
+  ASSERT_TRUE(json["uint64_value"].is_number_unsigned()) << json["uint64_value"].dump();
+  EXPECT_EQ(json["uint64_value"].get<uint64_t>(), std::numeric_limits<uint64_t>::max());
+  ASSERT_TRUE(json["int64_value"].is_number_integer());
+  EXPECT_EQ(json["int64_value"].get<int64_t>(), std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(json["uint8_value"], 255);
+  EXPECT_EQ(json["int8_value"], -128);
+  EXPECT_EQ(json["byte_value"], 200);
+}
+
+TEST_F(JsonSerializerTest, ToJsonFloatIsANumberAndNonFiniteIsAString) {
+  test_msgs::msg::UnboundedSequences msg;
+  msg.float64_values = {1.0, -2.5, std::nan(""), std::numeric_limits<double>::infinity(),
+                        -std::numeric_limits<double>::infinity()};
+  auto json = serializer_.to_json("test_msgs/msg/UnboundedSequences", &msg);
+  const auto & values = json["float64_values"];
+  ASSERT_EQ(values.size(), 5u);
+  // A float is a JSON number with a fraction, also when the value is whole.
+  EXPECT_TRUE(values[0].is_number_float());
+  EXPECT_EQ(values[0].get<double>(), 1.0);
+  EXPECT_EQ(values[1].get<double>(), -2.5);
+  // JSON has no number for these; they stay the strings they were before.
+  EXPECT_EQ(values[2], ".nan");
+  EXPECT_EQ(values[3], ".inf");
+  EXPECT_EQ(values[4], "-.inf");
+}
+
+TEST_F(JsonSerializerTest, ToJsonBoolIsABool) {
+  test_msgs::msg::BasicTypes msg;
+  msg.bool_value = true;
+  auto json = serializer_.to_json("test_msgs/msg/BasicTypes", &msg);
+  EXPECT_EQ(json["bool_value"], true);
+}
+
+TEST_F(JsonSerializerTest, GetDefaultsHaveTheTypesOfTheMembers) {
+  // The default_value template: an array is an array, empty or not.
+  auto json = serializer_.get_defaults("test_msgs/msg/UnboundedSequences");
+  EXPECT_EQ(json["int32_values"], nlohmann::json::array());
+  EXPECT_EQ(json["basic_types_values"], nlohmann::json::array());
+  EXPECT_EQ(json["int32_values_default"], nlohmann::json::array({0, 2147483647, -2147483648LL}));
+  EXPECT_EQ(json["string_values_default"], nlohmann::json::array({"", "max value", "min value"}));
+}
+
+TEST_F(JsonSerializerTest, ToJsonRoundTripsThroughFromJson) {
+  test_msgs::msg::UnboundedSequences msg;
+  msg.string_values = {"123", "true"};
+  msg.uint64_values = {std::numeric_limits<uint64_t>::max()};
+  auto json = serializer_.to_json("test_msgs/msg/UnboundedSequences", &msg);
+
+  auto ros_msg = serializer_.from_json("test_msgs/msg/UnboundedSequences", json);
+  ASSERT_NE(ros_msg.data, nullptr);
+  auto * back = reinterpret_cast<test_msgs::msg::UnboundedSequences *>(ros_msg.data);
+  EXPECT_EQ(back->string_values, msg.string_values);
+  EXPECT_EQ(back->uint64_values, msg.uint64_values);
+  EXPECT_TRUE(back->int32_values.empty());
+
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+}
+
 // test_msgs/msg/Arrays has `BasicTypes[3] basic_types_values`: a fixed array of
 // nested messages, followed by more members.
 TEST_F(JsonSerializerTest, FromJsonFixedArrayOfMessagesFillsEverySlot) {
@@ -324,6 +422,46 @@ TEST_F(JsonSerializerTest, GetSchemaGeometryMsgsPoint) {
 }
 
 // Default values tests
+
+TEST_F(JsonSerializerTest, GetSchemaCarriesTheLimitsOfTheType) {
+  // string<=22
+  auto strings = serializer_.get_schema("test_msgs/msg/Strings");
+  EXPECT_EQ(strings["properties"]["bounded_string_value"]["maxLength"], 22);
+  EXPECT_FALSE(strings["properties"]["string_value"].contains("maxLength"));
+
+  // T[<=3]: maxItems only
+  auto bounded = serializer_.get_schema("test_msgs/msg/BoundedSequences");
+  EXPECT_EQ(bounded["properties"]["int32_values"]["type"], "array");
+  EXPECT_EQ(bounded["properties"]["int32_values"]["maxItems"], 3);
+  EXPECT_FALSE(bounded["properties"]["int32_values"].contains("minItems"));
+  EXPECT_EQ(bounded["properties"]["basic_types_values"]["maxItems"], 3);
+
+  // T[3]: minItems and maxItems; T[]: neither
+  auto arrays = serializer_.get_schema("test_msgs/msg/Arrays");
+  EXPECT_EQ(arrays["properties"]["int32_values"]["minItems"], 3);
+  EXPECT_EQ(arrays["properties"]["int32_values"]["maxItems"], 3);
+  auto unbounded = serializer_.get_schema("test_msgs/msg/UnboundedSequences");
+  EXPECT_FALSE(unbounded["properties"]["int32_values"].contains("maxItems"));
+
+  // The range of each integer type; byte and char are integers like uint8.
+  auto basic = serializer_.get_schema("test_msgs/msg/BasicTypes");
+  const auto & p = basic["properties"];
+  EXPECT_EQ(p["int8_value"]["minimum"], -128);
+  EXPECT_EQ(p["int8_value"]["maximum"], 127);
+  EXPECT_EQ(p["uint8_value"]["minimum"], 0);
+  EXPECT_EQ(p["uint8_value"]["maximum"], 255);
+  EXPECT_EQ(p["byte_value"]["type"], "integer");
+  EXPECT_EQ(p["byte_value"]["maximum"], 255);
+  EXPECT_EQ(p["char_value"]["type"], "integer");
+  EXPECT_EQ(p["char_value"]["maximum"], 255);
+  EXPECT_EQ(p["uint16_value"]["maximum"], 65535);
+  EXPECT_EQ(p["int32_value"]["minimum"], std::numeric_limits<int32_t>::min());
+  EXPECT_EQ(p["uint32_value"]["maximum"], std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(p["int64_value"]["minimum"], std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(p["uint64_value"]["maximum"], std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(p["float64_value"]["type"], "number");
+  EXPECT_FALSE(p["float64_value"].contains("maximum"));
+}
 
 TEST_F(JsonSerializerTest, GetDefaultsStdMsgsString) {
   auto defaults = serializer_.get_defaults("std_msgs/msg/String");
