@@ -16,7 +16,8 @@
 # Virtual Husarion UGV: publishes the topics husarion_ugv_ros publishes, with the
 # driver's message types, QoS and rates, and nothing else. A test changes what it
 # publishes by dropping JSON merge patches into the control directory; the
-# publisher applies each file once, in name order, and deletes it.
+# publisher applies each file once, in name order, and deletes it. The file
+# latched_published appears in the control directory once the latched topics are published.
 #
 #   virtual_ugv.py --model panther --rate 20 --namespace ugv1 --ctl-dir /tmp/ugv_ctl
 #
@@ -261,17 +262,26 @@ class VirtualUgv(Node):
             return
         for name in names:
             path = os.path.join(self.ctl_dir, name)
-            with open(path) as f:
-                text = f.read()
+            # A client can withdraw its request at any moment: a file that is gone is skipped.
+            try:
+                with open(path) as f:
+                    text = f.read()
+            except FileNotFoundError:
+                continue
             # The outcome (applied, or the .rejected file) is written before the request
             # disappears: a client reads "file gone" as "done".
             try:
                 self.apply_patch(text, name)
             finally:
-                os.remove(path)
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
         if self.latched_dirty:
             self.latched_dirty = False
             self.publish_latched()
+            # The latched topics are published: a client can start a late subscriber.
+            open(os.path.join(self.ctl_dir, 'latched_published'), 'w').close()
 
     def publish_latched(self):
         io = IOState()
