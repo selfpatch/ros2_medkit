@@ -1080,6 +1080,45 @@ Read and publish data from ROS 2 topics. Item ids follow
         -H "Content-Type: application/json" \
         -d '{"data": 50.0}'
 
+.. _message-json:
+
+Message JSON
+~~~~~~~~~~~~
+
+A ROS 2 message reads as a JSON object with one key per field of its type. Each
+value has the JSON type of the field's type, whatever the value looks like:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Field type
+     - JSON
+   * - ``bool``
+     - ``true`` or ``false``
+   * - ``int8`` to ``int64``, ``uint8`` to ``uint64``, ``byte``, ``char``
+     - integer, exact for all 64 bits
+   * - ``float32``, ``float64``
+     - number, with a fraction also when the value is whole (``1.0``). NaN and
+       infinity have no JSON number and read as the strings ``".nan"``,
+       ``".inf"`` and ``"-.inf"``.
+   * - ``string``, ``wstring``
+     - string, also when the text is ``"123"`` or ``"true"``
+   * - ``T[N]``, ``T[<=N]``, ``T[]``
+     - array; an empty array is ``[]``
+   * - a message type
+     - object
+
+The same rules hold for service and action responses, the ``default_value``
+template in ``x-medkit.type_info``, and the topic data captured with a fault.
+
+``x-medkit.type_info.schema`` is a JSON Schema of the type, with its limits:
+``minimum`` and ``maximum`` for each integer type, ``maxLength: N`` for
+``string<=N``, ``maxItems: N`` for ``T[<=N]``, and ``minItems: N`` and
+``maxItems: N`` for ``T[N]``. ROS 2 counts the ``N`` of ``string<=N`` in bytes
+of UTF-8 (``wstring<=N`` in UTF-16 code units), so text outside ASCII reaches
+the limit with fewer than ``N`` characters.
+
 Operations Endpoints
 --------------------
 

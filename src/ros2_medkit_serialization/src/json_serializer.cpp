@@ -14,6 +14,9 @@
 
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <sstream>
 
 #include "ros2_medkit_serialization/message_cleanup.hpp"
@@ -47,6 +50,85 @@ class MessageGuard {
   RosMessage_Cpp & msg_;
 };
 
+namespace rti = rosidl_typesupport_introspection_cpp;
+
+nlohmann::json message_yaml_to_json(const YAML::Node & yaml, const TypeInfo_Cpp * type_info);
+
+/// One value of a member, read as the member's type says. dynmsg writes every
+/// value as YAML text, where the string "123" and the number 123 are the same
+/// scalar, so the text alone cannot tell which JSON type it is.
+nlohmann::json value_yaml_to_json(const YAML::Node & node, const MemberInfo_Cpp & member) {
+  try {
+    switch (member.type_id_) {
+      case rti::ROS_TYPE_MESSAGE:
+        return message_yaml_to_json(node, static_cast<const TypeInfo_Cpp *>(member.members_->data));
+      case rti::ROS_TYPE_BOOLEAN:
+        return node.as<bool>();
+      case rti::ROS_TYPE_STRING:
+      case rti::ROS_TYPE_WSTRING:
+        return node.as<std::string>();
+      case rti::ROS_TYPE_INT8:
+      case rti::ROS_TYPE_INT16:
+      case rti::ROS_TYPE_INT32:
+      case rti::ROS_TYPE_INT64:
+        return node.as<int64_t>();
+      case rti::ROS_TYPE_UINT8:
+      case rti::ROS_TYPE_UINT16:
+      case rti::ROS_TYPE_UINT32:
+      case rti::ROS_TYPE_UINT64:
+      case rti::ROS_TYPE_OCTET:
+      case rti::ROS_TYPE_CHAR:
+      case rti::ROS_TYPE_WCHAR:
+        return node.as<uint64_t>();
+      case rti::ROS_TYPE_FLOAT:
+      case rti::ROS_TYPE_DOUBLE:
+      case rti::ROS_TYPE_LONG_DOUBLE: {
+        const double value = node.as<double>();
+        if (std::isfinite(value)) {
+          return value;
+        }
+        // JSON has no number for NaN or infinity. They stay the strings yaml-cpp
+        // writes for them (.nan, .inf, -.inf), as before.
+        return node.Scalar();
+      }
+      default:
+        break;
+    }
+  } catch (const YAML::Exception &) {
+    // Not in the form dynmsg writes for this type; read it untyped, as before.
+  }
+  return JsonSerializer::yaml_to_json(node);
+}
+
+/// A message, member by member, from the YAML dynmsg wrote for it.
+nlohmann::json message_yaml_to_json(const YAML::Node & yaml, const TypeInfo_Cpp * type_info) {
+  nlohmann::json out = nlohmann::json::object();
+  for (uint32_t i = 0; i < type_info->member_count_; ++i) {
+    const auto & member = type_info->members_[i];
+    const YAML::Node node = yaml[member.name_];
+    if (!member.is_array_) {
+      out[member.name_] = value_yaml_to_json(node, member);
+      continue;
+    }
+    // dynmsg leaves an empty sequence as a null node; it is still an array.
+    nlohmann::json items = nlohmann::json::array();
+    if (node.IsSequence()) {
+      for (const auto & item : node) {
+        items.push_back(value_yaml_to_json(item, member));
+      }
+    }
+    out[member.name_] = std::move(items);
+  }
+  return out;
+}
+
+/// `minimum` and `maximum` of an integer type.
+template <typename T>
+void set_range(nlohmann::json & prop) {
+  prop["minimum"] = std::numeric_limits<T>::min();
+  prop["maximum"] = std::numeric_limits<T>::max();
+}
+
 }  // namespace
 
 nlohmann::json JsonSerializer::to_json(const TypeInfo_Cpp * type_info, const void * message_data) const {
@@ -62,8 +144,8 @@ nlohmann::json JsonSerializer::to_json(const TypeInfo_Cpp * type_info, const voi
   // Use dynmsg to convert to YAML
   YAML::Node yaml_node = dynmsg::cpp::message_to_yaml(ros_msg);
 
-  // Convert YAML to JSON
-  return yaml_to_json(yaml_node);
+  // Convert YAML to JSON, each value as its member's type says
+  return message_yaml_to_json(yaml_node, type_info);
 }
 
 nlohmann::json JsonSerializer::to_json(const std::string & type_string, const void * message_data) const {
@@ -146,28 +228,60 @@ nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const 
     const auto & member = type_info->members_[i];
     nlohmann::json prop;
 
-    // Map ROS types to JSON schema types
+    // Map ROS types to JSON schema types, with the limits of the type
     switch (member.type_id_) {
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_BOOL:
         prop["type"] = "boolean";
         break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_INT8:
+        prop["type"] = "integer";
+        set_range<int8_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_INT16:
+        prop["type"] = "integer";
+        set_range<int16_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_INT32:
+        prop["type"] = "integer";
+        set_range<int32_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_INT64:
+        prop["type"] = "integer";
+        set_range<int64_t>(prop);
+        break;
+      // byte (octet) and char are read as their value 0..255, wchar as 0..65535.
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_UINT8:
+      case rosidl_typesupport_introspection_cpp::ROS_TYPE_OCTET:
+      case rosidl_typesupport_introspection_cpp::ROS_TYPE_CHAR:
+        prop["type"] = "integer";
+        set_range<uint8_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_UINT16:
+      case rosidl_typesupport_introspection_cpp::ROS_TYPE_WCHAR:
+        prop["type"] = "integer";
+        set_range<uint16_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_UINT32:
+        prop["type"] = "integer";
+        set_range<uint32_t>(prop);
+        break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_UINT64:
         prop["type"] = "integer";
+        set_range<uint64_t>(prop);
         break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_FLOAT:
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_DOUBLE:
+      case rosidl_typesupport_introspection_cpp::ROS_TYPE_LONG_DOUBLE:
         prop["type"] = "number";
         break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_STRING:
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_WSTRING:
         prop["type"] = "string";
+        if (member.string_upper_bound_ > 0) {
+          // string<=N: N bytes of UTF-8 (wstring<=N: N UTF-16 code units), so
+          // the same N characters for ASCII text.
+          prop["maxLength"] = member.string_upper_bound_;
+        }
         break;
       case rosidl_typesupport_introspection_cpp::ROS_TYPE_MESSAGE:
         // Nested message - recursively get schema
@@ -188,8 +302,11 @@ nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const 
       array_schema["type"] = "array";
       array_schema["items"] = prop;
       if (member.array_size_ > 0 && !member.is_upper_bound_) {
-        // Fixed-size array
+        // Fixed-size array T[N]
         array_schema["minItems"] = member.array_size_;
+        array_schema["maxItems"] = member.array_size_;
+      } else if (member.is_upper_bound_) {
+        // Bounded sequence T[<=N]
         array_schema["maxItems"] = member.array_size_;
       }
       prop = array_schema;
@@ -326,10 +443,13 @@ YAML::Node JsonSerializer::json_to_yaml(const nlohmann::json & json) {
     return yaml;  // Null node
   } else if (json.is_boolean()) {
     yaml = json.get<bool>();
+  } else if (json.is_number_unsigned()) {
+    // Before is_number_integer(), which is true for an unsigned value too: a
+    // uint64 above the int64 range would be written as a negative number, which
+    // yaml-cpp does not read back as uint64_t.
+    yaml = json.get<uint64_t>();
   } else if (json.is_number_integer()) {
     yaml = json.get<int64_t>();
-  } else if (json.is_number_unsigned()) {
-    yaml = json.get<uint64_t>();
   } else if (json.is_number_float()) {
     yaml = json.get<double>();
   } else if (json.is_string()) {

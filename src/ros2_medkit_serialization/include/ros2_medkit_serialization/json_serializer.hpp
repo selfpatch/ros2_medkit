@@ -48,6 +48,12 @@ class JsonSerializer {
 
   /// Convert a ROS 2 message to JSON
   ///
+  /// Each value has the JSON type of its member's type: a string is a JSON
+  /// string even when it reads "123" or "true", an integer is a JSON integer
+  /// (uint64 too, exactly), a float is a JSON number, and every array (also an
+  /// empty one) is a JSON array. NaN and infinity have no JSON number and are
+  /// the strings ".nan", ".inf" and "-.inf".
+  ///
   /// @param type_info Type introspection info
   /// @param message_data Pointer to the message data
   /// @return JSON representation of the message
@@ -91,6 +97,10 @@ class JsonSerializer {
   void from_json_to_message(const TypeInfo_Cpp * type_info, const nlohmann::json & json, void * message_data) const;
 
   /// Generate a JSON schema for a ROS 2 type
+  ///
+  /// The schema carries the limits of the type: `minimum`/`maximum` for every
+  /// integer type, `maxLength` for string<=N, `maxItems` for T[<=N], and
+  /// `minItems`/`maxItems` for T[N].
   ///
   /// @param type_info Type introspection info
   /// @return JSON schema object
@@ -139,6 +149,9 @@ class JsonSerializer {
   // YAML ↔ JSON conversion utilities
 
   /// Convert YAML node to JSON
+  ///
+  /// Untyped: the JSON type is guessed from the YAML text, so "123" becomes a
+  /// number. to_json() reads a message by its type instead.
   ///
   /// @param yaml YAML node to convert
   /// @return JSON representation
