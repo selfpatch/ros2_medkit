@@ -334,6 +334,18 @@ def _online(base_url):
     }
 
 
+def _lists_reading_and_an_operation(app_url):
+    try:
+        data = requests.get(f'{app_url}/data', timeout=5)
+        operations = requests.get(f'{app_url}/operations', timeout=5)
+    except requests.RequestException:
+        return False
+    if data.status_code != 200 or operations.status_code != 200:
+        return False
+    topics = [item.get('id') or '' for item in data.json().get('items', [])]
+    return any(t.endswith('reading') for t in topics) and bool(operations.json().get('items'))
+
+
 def _ids(base_url):
     try:
         response = requests.get(f'{base_url}/apps', timeout=5)
@@ -358,6 +370,12 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         else:
             raise AssertionError(
                 f'not merged: primary {_ids(PRIMARY_URL)}, peer online {_online(PEER_URL)}')
+        # A node is online before the graph lists its own publisher and service.
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while not _lists_reading_and_an_operation(f'{PRIMARY_URL}/apps/{RENAMED}'):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'{RENAMED} never listed its reading topic and an operation')
+            time.sleep(DISCOVERY_INTERVAL)
         # The merged Function lists the peer's parameter one fan-out after the merge.
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
         while time.monotonic() < deadline:
