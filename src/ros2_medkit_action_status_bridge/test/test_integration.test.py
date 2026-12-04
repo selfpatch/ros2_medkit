@@ -39,6 +39,10 @@ from unique_identifier_msgs.msg import UUID
 
 STATUS_TOPIC = '/test_action/_action/status'
 ABORTED_CODE = 'ACTION_TEST_ACTION_ABORTED'
+# A second action whose server keeps the finished abort in its array, as a real
+# server does for its result_timeout.
+RETAINED_STATUS_TOPIC = '/retained_action/_action/status'
+RETAINED_ABORTED_CODE = 'ACTION_RETAINED_ACTION_ABORTED'
 
 
 def generate_test_description():
@@ -113,11 +117,17 @@ def generate_test_description():
 
 
 def _status_array(status, goal_byte):
+    return _goals_array([(goal_byte, status)])
+
+
+def _goals_array(goals):
+    """Build a GoalStatusArray from (goal_byte, status) pairs, in order."""
     gsa = GoalStatusArray()
-    gs = GoalStatus()
-    gs.goal_info.goal_id = UUID(uuid=[goal_byte] * 16)
-    gs.status = int(status)
-    gsa.status_list = [gs]
+    for goal_byte, status in goals:
+        gs = GoalStatus()
+        gs.goal_info.goal_id = UUID(uuid=[goal_byte] * 16)
+        gs.status = int(status)
+        gsa.status_list.append(gs)
     return gsa
 
 
@@ -136,6 +146,8 @@ class TestActionStatusBridgeIntegration(unittest.TestCase):
             history=HistoryPolicy.KEEP_LAST,
         )
         cls.status_pub = cls.node.create_publisher(GoalStatusArray, STATUS_TOPIC, qos)
+        cls.retained_status_pub = cls.node.create_publisher(
+            GoalStatusArray, RETAINED_STATUS_TOPIC, qos)
         cls.list_faults_client = cls.node.create_client(
             ListFaults, '/fault_manager/list_faults'
         )
@@ -170,7 +182,7 @@ class TestActionStatusBridgeIntegration(unittest.TestCase):
             time.sleep(0.5)
         return fault
 
-    def wait_for_bridge_watching(self, timeout=15.0):
+    def wait_for_bridge_watching(self, topic=STATUS_TOPIC, timeout=15.0):
         """
         Wait until the bridge subscribes to the status topic with a resolved name.
 
@@ -185,7 +197,7 @@ class TestActionStatusBridgeIntegration(unittest.TestCase):
         """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            infos = self.node.get_subscriptions_info_by_topic(STATUS_TOPIC)
+            infos = self.node.get_subscriptions_info_by_topic(topic)
             if any(info.node_name == 'action_status_bridge' for info in infos):
                 return True
             rclpy.spin_once(self.node, timeout_sec=0.1)
@@ -215,6 +227,33 @@ class TestActionStatusBridgeIntegration(unittest.TestCase):
             want_status=Fault.STATUS_HEALED,
         )
         self.assertIsNotNone(fault, f'{ABORTED_CODE} fault not HEALED in time')
+        self.assertEqual(fault.status, Fault.STATUS_HEALED)
+
+    def test_03_success_heals_while_abort_is_retained(self):
+        """
+        A success heals the fault while the server still lists the abort.
+
+        A real action server keeps finished goals in its status array for its
+        result_timeout, so the message with the success still holds the abort.
+        The bridge judges only the goal that finished since the last message.
+        """
+        self.assertTrue(self.wait_for_bridge_watching(RETAINED_STATUS_TOPIC),
+                        'bridge did not subscribe to the retained status topic in time')
+        self.retained_status_pub.publish(_status_array(GoalStatus.STATUS_ABORTED, 1))
+        fault = self.wait_for_fault(RETAINED_ABORTED_CODE, want_status=Fault.STATUS_CONFIRMED)
+        self.assertIsNotNone(fault, f'expected a {RETAINED_ABORTED_CODE} fault')
+        self.assertEqual(fault.status, Fault.STATUS_CONFIRMED)
+
+        self.retained_status_pub.publish(_goals_array([
+            (1, GoalStatus.STATUS_ABORTED),
+            (2, GoalStatus.STATUS_SUCCEEDED),
+        ]))
+        fault = self.wait_for_fault(
+            RETAINED_ABORTED_CODE,
+            statuses=[Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED],
+            want_status=Fault.STATUS_HEALED,
+        )
+        self.assertIsNotNone(fault, f'{RETAINED_ABORTED_CODE} fault not found')
         self.assertEqual(fault.status, Fault.STATUS_HEALED)
 
 

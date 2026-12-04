@@ -321,14 +321,20 @@ ActionStatusBridgeNode::ActionState ActionStatusBridgeNode::derive_state(const a
   return any_terminal ? ActionState::kHealthy : ActionState::kUnknown;
 }
 
+namespace {
+bool is_terminal(int8_t status) {
+  using GoalStatus = action_msgs::msg::GoalStatus;
+  return status == GoalStatus::STATUS_SUCCEEDED || status == GoalStatus::STATUS_ABORTED ||
+         status == GoalStatus::STATUS_CANCELED;
+}
+}  // namespace
+
 action_msgs::msg::GoalStatusArray
 ActionStatusBridgeNode::new_terminal_goals(const action_msgs::msg::GoalStatusArray & msg,
                                            const std::unordered_set<std::string> & seen_terminal) {
-  using GoalStatus = action_msgs::msg::GoalStatus;
   action_msgs::msg::GoalStatusArray out;
   for (const auto & gs : msg.status_list) {
-    if (gs.status != GoalStatus::STATUS_SUCCEEDED && gs.status != GoalStatus::STATUS_ABORTED &&
-        gs.status != GoalStatus::STATUS_CANCELED) {
+    if (!is_terminal(gs.status)) {
       continue;
     }
     std::array<uint8_t, 16> uuid{};
@@ -349,19 +355,19 @@ ActionStatusBridgeNode::record_desired(const std::string & action_name, const ac
   // a goal that aborted before the bridge started is still reported.
   std::lock_guard<std::mutex> lock(state_mutex_);
   auto & seen = seen_terminal_[action_name];
-  const action_msgs::msg::GoalStatusArray fresh = new_terminal_goals(msg, seen.ids);
-  for (const auto & gs : fresh.status_list) {
-    std::array<uint8_t, 16> uuid{};
-    std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
-    std::string id = uuid_to_hex(uuid);
-    if (seen.ids.insert(id).second) {
-      seen.order.push_back(std::move(id));
-    }
-    while (seen.order.size() > logged_capacity_) {
-      seen.ids.erase(seen.order.front());
-      seen.order.pop_front();
+  const action_msgs::msg::GoalStatusArray fresh = new_terminal_goals(msg, seen);
+  // Remember exactly the terminal goals of this message. A goal leaves the
+  // server's array only once (after its result_timeout) and never comes back,
+  // so the set is bounded by what the server keeps and needs no capacity.
+  std::unordered_set<std::string> terminal_now;
+  for (const auto & gs : msg.status_list) {
+    if (is_terminal(gs.status)) {
+      std::array<uint8_t, 16> uuid{};
+      std::copy(gs.goal_info.goal_id.uuid.begin(), gs.goal_info.goal_id.uuid.end(), uuid.begin());
+      terminal_now.insert(uuid_to_hex(uuid));
     }
   }
+  seen = std::move(terminal_now);
 
   const ActionState net = derive_state(fresh, canceled_is_fault_);
   if (net == ActionState::kUnknown) {
@@ -736,6 +742,12 @@ bool ActionStatusBridgeTestAccess::is_watched(const std::string & action_name) c
 bool ActionStatusBridgeTestAccess::has_state(const std::string & action_name) const {
   std::lock_guard<std::mutex> lock(node_->state_mutex_);
   return node_->last_reported_state_.find(action_name) != node_->last_reported_state_.end();
+}
+
+size_t ActionStatusBridgeTestAccess::seen_terminal_count(const std::string & action_name) const {
+  std::lock_guard<std::mutex> lock(node_->state_mutex_);
+  auto it = node_->seen_terminal_.find(action_name);
+  return it == node_->seen_terminal_.end() ? 0 : it->second.size();
 }
 
 bool ActionStatusBridgeTestAccess::reported_failed(const std::string & action_name) const {
