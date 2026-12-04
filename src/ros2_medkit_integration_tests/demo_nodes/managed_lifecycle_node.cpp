@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <pthread.h>
+
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
@@ -71,11 +75,27 @@ int main(int argc, char ** argv) {
   // Wrap the body so no exception escapes main (bugprone-exception-escape): the
   // run_demo_node helper used by the other demo nodes only accepts an
   // rclcpp::Node, so a LifecycleNode needs its own main.
+  // SIGINT and SIGTERM stay blocked until the node and its executor are built: rclcpp does not
+  // support a context shut down while either is constructed.
+  sigset_t shutdown_signals;
+  sigset_t previous_mask;
+  sigemptyset(&shutdown_signals);
+  sigaddset(&shutdown_signals, SIGINT);
+  sigaddset(&shutdown_signals, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &shutdown_signals, &previous_mask) != 0) {
+    fprintf(stderr, "managed_lifecycle: could not block SIGINT and SIGTERM\n");
+    return 1;
+  }
   try {
-    rclcpp::init(argc, argv);
+    rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
     auto node = std::make_shared<ManagedLifecycleNode>();
     rclcpp::executors::SingleThreadedExecutor exec;
     exec.add_node(node->get_node_base_interface());
+    // A signal sent during startup is delivered at the unblock and ends spin at once.
+    rclcpp::uninstall_signal_handlers();
+    if (!rclcpp::install_signal_handlers() || pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr) != 0) {
+      throw std::runtime_error("could not install the SIGINT and SIGTERM handlers");
+    }
     exec.spin();
     rclcpp::shutdown();
   } catch (const std::exception & e) {
