@@ -11,6 +11,10 @@ This page documents all configuration parameters.
 Basic Configuration
 -------------------
 
+A configuration the node cannot start with stops it at startup: it logs ``Fault manager did not
+start`` with the reason and exits with code 1. SIGINT or SIGTERM during startup is held until the
+node has started; the node then stops and exits with code 0.
+
 Storage
 ~~~~~~~
 
