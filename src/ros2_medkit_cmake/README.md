@@ -195,9 +195,14 @@ A remote host that lists this host in its own `ROS_STATIC_PEERS` can still reach
 
 When the test command returns, and before the domain is released, the wrapper sweeps
 `/dev/shm`. It removes the Fast DDS data segments of participants that were killed rather than
-shut down, and leaves every segment a live process still holds. Ports stay: Fast DDS reclaims a
-dead port itself when a participant opens that port number again. The wrapper does not run
-`fastdds shm clean`: that tool can remove a port that a participant is creating, and the
+shut down, and leaves every segment a live process still holds. A port a participant built stays:
+Fast DDS replaces a dead owner's port itself when a participant opens that port number again. A
+port file that has stayed unbuilt for 10 seconds goes: its creator died or ran out of space
+before it wrote the file's header, and Fast DDS waits for that header with no timeout. Port
+numbers are shared across domains - every participant's graph subscription searches ports
+7000-7399 - so one such file hangs the node creation of every later participant on the machine
+that tries its number, and those processes do not exit on SIGINT or SIGTERM. The wrapper does
+not run `fastdds shm clean`: that tool can remove a port that a participant is creating, and the
 participant then receives nothing on it. A line starting with
 `[medkit-domain] reclaimed shared memory` in the test output says the sweep removed something.
 A file it cannot remove, such as another user's segment, is skipped. A line starting with

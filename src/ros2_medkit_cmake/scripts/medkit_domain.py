@@ -213,6 +213,17 @@ SHM_SWEEP_LOCK = '/dev/shm/medkit_shm_sweep.lock'
 #: The lock file of a Fast DDS data segment. 2.x names start fastrtps, 3.x fastdds.
 SEGMENT_LOCK = re.compile(r'^(?:fastrtps|fastdds)_[0-9a-f]{16}_el$')
 
+#: A Fast DDS port file. Its name is the port number, shared by every participant
+#: on the machine that takes that port, on any domain.
+PORT_FILE = re.compile(r'^(?:fastrtps|fastdds)_port[0-9]+$')
+
+#: The first four bytes of a built port file: boost's InitializedSegment.
+PORT_BUILT = 2
+
+#: A port file left unbuilt this long has no live creator. Fast DDS builds one in
+#: well under a second.
+UNBUILT_PORT_AGE_SEC = 10.0
+
 #: Set to 1 for a test that kills a Fast DDS participant and checks that its own
 #: wrapper reclaims the memory. That wrapper holds SHM_SWEEP_LOCK exclusively from
 #: the start of the command to the end of its own sweep.
@@ -676,14 +687,54 @@ def _reclaim_segment(lock_path):
         os.close(fd)
 
 
-def reclaim_shared_memory(shm_dir=SHM_DIR):
-    """Remove the Fast DDS data segments of participants that died.
+def _reclaim_unbuilt_port(path, now):
+    """Remove a port file that has stayed unbuilt for UNBUILT_PORT_AGE_SEC.
 
-    A participant killed by a signal never frees them. Ports stay: Fast DDS
-    reclaims a dead port itself, under its port mutex, when it opens that port
-    number again. A file that cannot be removed is skipped, and the first one is
-    named on stderr. Returns the number of segments removed, or None when
-    *shm_dir* cannot be listed.
+    Fast DDS opens a port file and waits, with no timeout, until it has a size
+    and starts with PORT_BUILT. A creator that died or ran out of space first
+    leaves a file on which every later participant that tries this port number
+    hangs in node creation. Fast DDS replaces a port unopened only when a dead
+    owner left its lock file, so a file with a lock file next to it stays. Sweeps
+    take a flock on the file, Fast DDS never does. Returns True when the file was
+    removed. Raises OSError when it cannot be checked or removed.
+    """
+    if os.path.exists(path + '_el') or os.path.exists(path + '_sl'):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        status = os.fstat(fd)
+        if now - status.st_mtime < UNBUILT_PORT_AGE_SEC:
+            return False
+        head = os.pread(fd, 4, 0)
+        if len(head) == 4 and int.from_bytes(head, sys.byteorder) == PORT_BUILT:
+            return False
+        try:
+            if os.stat(path).st_ino != status.st_ino:
+                return False
+            os.remove(path)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def reclaim_shared_memory(shm_dir=SHM_DIR):
+    """Remove the Fast DDS data segments of participants that died, and unbuilt ports.
+
+    A participant killed by a signal never frees its data segments. A port it
+    built stays: Fast DDS replaces a dead owner's port itself, under its port
+    mutex, when it opens that port number again. A port file left unbuilt goes,
+    see _reclaim_unbuilt_port. A file that cannot be removed is skipped, and the
+    first one is named on stderr. Returns (segments, ports) removed, or None
+    when *shm_dir* cannot be listed.
     """
     try:
         names = os.listdir(shm_dir)
@@ -693,21 +744,24 @@ def reclaim_shared_memory(shm_dir=SHM_DIR):
         print(f'[medkit-domain] could not list {shm_dir} ({error.strerror}); no shared '
               'memory was reclaimed', file=sys.stderr, flush=True)
         return None
-    removed = 0
+    now = time.time()
+    segments = 0
+    ports = 0
     failed = None
     for name in names:
-        if not SEGMENT_LOCK.match(name):
-            continue
         path = os.path.join(shm_dir, name)
         try:
-            removed += _reclaim_segment(path)
+            if SEGMENT_LOCK.match(name):
+                segments += _reclaim_segment(path)
+            elif PORT_FILE.match(name):
+                ports += _reclaim_unbuilt_port(path, now)
         except OSError as error:
             if failed is None:
                 failed = (error.filename or path, error.strerror)
     if failed is not None:
         print(f'[medkit-domain] could not reclaim {failed[0]} ({failed[1]}); the sweep '
               'skipped it', file=sys.stderr, flush=True)
-    return removed
+    return segments, ports
 
 
 def report_reclaimed_shared_memory(reclaimed):
@@ -715,13 +769,14 @@ def report_reclaimed_shared_memory(reclaimed):
 
     Not stdout: a wrapped command's own output ends there, and callers parse it.
     """
-    if reclaimed:
-        print(
-            f'[medkit-domain] reclaimed shared memory left by killed participants: '
-            f'{reclaimed} segment(s)',
-            file=sys.stderr,
-            flush=True,
-        )
+    if not reclaimed or not any(reclaimed):
+        return
+    segments, ports = reclaimed
+    line = ('[medkit-domain] reclaimed shared memory left by killed participants: '
+            f'{segments} segment(s)')
+    if ports:
+        line += f', {ports} unbuilt port file(s)'
+    print(line, file=sys.stderr, flush=True)
 
 
 def _open_sweep_lock(path):
