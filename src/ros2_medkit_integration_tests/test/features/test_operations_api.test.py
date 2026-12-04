@@ -22,15 +22,19 @@ Uses host-derived default component (SOVD-aligned entity model).
 
 """
 
+import threading
 import unittest
 
+from action_msgs.msg import GoalStatusArray
 import launch_testing
 import launch_testing.actions
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import spinning_node, wait_until
 
 
 def generate_test_description():
@@ -465,18 +469,22 @@ class TestOperationsApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 400, resp.text)
         body = resp.json()
         self.assertEqual(body['error_code'], 'invalid-parameter')
-        self.assertEqual(body['parameters']['errors'], [{
+        self.assertEqual(body['parameters']['fields'], [{
             'field': 'force',
             'message': 'is not a field of std_srvs/srv/Trigger_Request',
         }])
         self.assertEqual(body['parameters']['app_id'], 'calibration')
 
     def test_action_goal_that_does_not_fit_its_type_is_refused(self):
-        """A goal with a wrong type or an out-of-range value answers 400.
+        """A goal with a wrong type or an out-of-range value never reaches the server.
 
         `order` is an int32. "5" was read from its YAML text as 5, and
-        2147483648 wrapped (#798). Now both are refused, each field named as
-        the client wrote it, and no execution is started.
+        2147483648 wrapped (#798); the server accepts both. Now both answer 400,
+        each field named as the client wrote it. The gateway counts only goals
+        the server accepted, so the server side is checked: a node of this test
+        watches the action's `_action/status`, and once the valid goal sent
+        after the refused ones is listed, it is the only goal the server
+        accepted since the test began.
 
         @verifies REQ_INTEROP_035
         """
@@ -485,21 +493,77 @@ class TestOperationsApi(GatewayTestCase):
             ('goal', 'result', 'feedback'))
         url = (f'{self.BASE_URL}/apps/long_calibration/operations'
                '/long_calibration/executions')
-        before = requests.get(url, timeout=10).json()['items']
+        status_topic = '/powertrain/engine/long_calibration/_action/status'
 
-        for order, message in (
-            ('5', 'must be an integer, not a string'),
-            (2**31, 'is 2147483648, outside int32 (-2147483648 to 2147483647)'),
+        latest = []
+        lock = threading.Lock()
+
+        def on_status(msg):
+            goals = [
+                (bytes(s.goal_info.goal_id.uuid).hex(),
+                 s.goal_info.stamp.sec * 1_000_000_000 + s.goal_info.stamp.nanosec)
+                for s in msg.status_list
+            ]
+            with lock:
+                latest[:] = goals
+
+        qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        with spinning_node('operations_goal_status_watcher') as node:
+            node.create_subscription(GoalStatusArray, status_topic, on_status, qos)
+            self.assertTrue(wait_until(lambda: node.count_publishers(status_topic) > 0),
+                            'the action server publishes no status')
+            # Goals of earlier tests may still be listed; only goals accepted
+            # from here on count.
+            began = node.get_clock().now().nanoseconds
+
+            for order, message in (
+                ('5', 'must be an integer, not a string'),
+                (2**31, 'is 2147483648, outside int32 (-2147483648 to 2147483647)'),
+            ):
+                resp = requests.post(url, json={'parameters': {'order': order}}, timeout=15)
+                self.assertEqual(resp.status_code, 400, resp.text)
+                body = resp.json()
+                self.assertEqual(body['error_code'], 'invalid-parameter')
+                self.assertEqual(
+                    body['parameters']['fields'], [{'field': 'order', 'message': message}])
+
+            resp = requests.post(url, json={'parameters': {'order': 1}}, timeout=15)
+            self.assertEqual(resp.status_code, 202, resp.text)
+            valid = resp.json()['id']
+
+            def accepted_since_began():
+                with lock:
+                    goals = {gid for gid, stamp in latest if stamp >= began}
+                return goals if valid in goals else None
+
+            self.assertEqual(wait_until(accepted_since_began), {valid})
+
+    def test_request_that_is_not_an_object_is_refused(self):
+        """`"parameters": []` is not an empty request; it answers 400.
+
+        `[]` was taken for "no parameters", and the service and the action ran
+        with their defaults. Only a missing (or null) `parameters` means that.
+
+        @verifies REQ_INTEROP_035
+        """
+        self.poll_endpoint('/apps/calibration')
+        self.wait_for_operation_type_info(
+            '/apps/long_calibration', 'long_calibration',
+            ('goal', 'result', 'feedback'))
+        for app, operation, type_name in (
+            ('calibration', 'calibrate', 'std_srvs/srv/Trigger_Request'),
+            ('long_calibration', 'long_calibration', 'example_interfaces/action/Fibonacci_Goal'),
         ):
-            resp = requests.post(url, json={'parameters': {'order': order}}, timeout=15)
-            self.assertEqual(resp.status_code, 400, resp.text)
-            body = resp.json()
-            self.assertEqual(body['error_code'], 'invalid-parameter')
-            self.assertEqual(
-                body['parameters']['errors'], [{'field': 'order', 'message': message}])
-
-        after = requests.get(url, timeout=10).json()['items']
-        self.assertEqual(len(after), len(before), after)
+            with self.subTest(operation):
+                resp = requests.post(
+                    f'{self.BASE_URL}/apps/{app}/operations/{operation}/executions',
+                    json={'parameters': []}, timeout=15)
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertEqual(resp.json()['parameters']['fields'], [{
+                    'field': '',
+                    'message': f'must be an object ({type_name}), not an array',
+                }])
 
     def test_execution_location_survives_a_trailing_slash(self):
         """The same dead-URI trap as the scripts one, on the executions route.

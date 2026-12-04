@@ -1060,9 +1060,12 @@ void RESTServer::setup_routes() {
         // `parameters` is what the handler reads first for both branches (the
         // `goal` / `request` aliases are the fallbacks), and its contents are
         // the ROS service request or action goal, whose shape comes from the
-        // operation - read it from GET .../operations/{operation_id}. The
-        // example shows the envelope, which is what every operation shares.
-        .body_example(nlohmann::json{{"parameters", nlohmann::json{{"target_temperature", 85.0}}}})
+        // operation - read it from GET .../operations/{operation_id}
+        // (`x-medkit.type_info.request`, `.goal` for an action). The example is
+        // the envelope with no fields, which every operation takes (each field
+        // keeps its default): a field the request type does not have answers
+        // 400, so an example field would fail on every other operation.
+        .body_example(nlohmann::json{{"parameters", nlohmann::json::object()}})
         // OperationHandlers::create_execution -> live_peer_operations, the one
         // fan-out this route makes. A start dispatched to its member is not one.
         .header_param("X-Medkit-No-Fan-Out",

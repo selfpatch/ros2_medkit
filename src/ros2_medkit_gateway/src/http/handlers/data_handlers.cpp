@@ -846,11 +846,13 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     json publish_result = data_access_mgr->publish_to_topic(full_topic_path, msg_type, data);
     return build_write_response(addressed->item_id, full_topic_path, msg_type, entity_id, data, publish_result);
   } catch (const InvalidMessageDataException & e) {
-    // `data` does not fit `type`; nothing was published. `errors` names every
-    // field, the message is cut at 512 characters.
+    // `data` does not fit `type`; nothing was published. `fields` names every
+    // field, as for a body that fails the DTO check (`make_body_parse_error`);
+    // InvalidMessageError cut the message at 512 bytes and escaped the control
+    // characters in it.
     return tl::make_unexpected(make_error(
         400, ERR_INVALID_PARAMETER, e.what(),
-        json{{"errors", e.errors()}, {"type", body.type}, {"entity_id", entity_id}, {"topic_name", topic_name}}));
+        json{{"fields", e.errors()}, {"type", body.type}, {"entity_id", entity_id}, {"topic_name", topic_name}}));
   } catch (const std::exception & e) {
     MEDKIT_LOG_ERROR(HandlerContext::logger(), "Error in put_data_item for entity '%s', topic '%s': %s",
                      entity_id.c_str(), topic_name.c_str(), e.what());

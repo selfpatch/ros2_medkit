@@ -164,7 +164,7 @@ publishers but no data, check if messages are actually being published:
 
 A ``PUT`` to a data item, or an execution of a service or action, carries JSON
 that does not fit the message type. Nothing was published or sent.
-``parameters.errors`` names each field and what does not fit it:
+``parameters.fields`` names each field and what does not fit it:
 
 .. code-block:: json
 
@@ -172,12 +172,14 @@ that does not fit the message type. Nothing was published or sent.
      "error_code": "invalid-parameter",
      "message": "Data does not fit std_msgs/msg/Float32: data must be a number, not a string",
      "parameters": {
-       "errors": [{"field": "data", "message": "must be a number, not a string"}]
+       "fields": [{"field": "data", "message": "must be a number, not a string"}]
      }
    }
 
-Compare the data with ``x-medkit.type_info.schema`` of the item or operation,
-and see :ref:`message-json` for the rules.
+Compare the data with the schema of its type, in ``x-medkit`` of a ``GET`` of
+the item or the operation: ``type_info.schema`` for a data item,
+``type_info.request`` for a service and ``type_info.goal`` for an action. See
+:ref:`message-json` for the rules.
 
 **A custom message type is unknown**
 

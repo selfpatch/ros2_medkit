@@ -54,6 +54,8 @@ The following diagram shows the relationships between the main components.
            + from_json(type_info, json): RosMessage_Cpp
            + from_json(type_string, json): RosMessage_Cpp
            + from_json_to_message(type_info, json, data): void
+           + validate(type_info, json): vector<FieldError>
+           + validate(type_string, json): vector<FieldError>
            + serialize(type_string, json): SerializedMessage
            + deserialize(type_string, msg): json
            + get_schema(type_string): json
@@ -92,6 +94,17 @@ The following diagram shows the relationships between the main components.
        class JsonConversionError <<exception>> {
            + what(): string
        }
+
+       class InvalidMessageError <<exception>> {
+           + type_name(): string
+           + errors(): vector<FieldError>
+           + what(): string
+       }
+
+       class FieldError {
+           + field: string
+           + message: string
+       }
    }
 
    ' Relationships
@@ -114,11 +127,14 @@ The following diagram shows the relationships between the main components.
    ' Exception hierarchy
    TypeNotFoundError -up-|> SerializationError : extends
    JsonConversionError -up-|> SerializationError : extends
+   InvalidMessageError -up-|> SerializationError : extends
+   InvalidMessageError *-- FieldError : one per field
 
    ' JsonSerializer throws exceptions
    JsonSerializer ..> SerializationError : throws
    JsonSerializer ..> TypeNotFoundError : throws
    JsonSerializer ..> JsonConversionError : throws
+   JsonSerializer ..> InvalidMessageError : throws
 
    @enduml
 
@@ -149,6 +165,9 @@ Main Components
    - ``SerializationError`` - Base class for all serialization errors
    - ``TypeNotFoundError`` - Message type not found in ROS 2 type system
    - ``JsonConversionError`` - JSON/YAML conversion failed
+   - ``InvalidMessageError`` - The JSON of a write does not fit the type; ``errors()`` holds a
+     ``FieldError`` (path of the field, what does not fit) per field, and ``what()`` names them all,
+     with control characters escaped and cut at 512 bytes
 
 Data Flow
 ---------
@@ -158,7 +177,8 @@ Publishing (JSON → CDR)
 
 .. code-block:: text
 
-   JSON → json_to_yaml() → YAML::Node → dynmsg yaml_and_typeinfo_to_rosmsg() → rmw_serialize() → SerializedMessage → GenericPublisher
+   JSON → validate() → json_to_yaml() → YAML::Node → dynmsg yaml_and_typeinfo_to_rosmsg() → rmw_serialize() → SerializedMessage → GenericPublisher
+           └─ does not fit: InvalidMessageError, nothing converted
 
 Subscribing (CDR → JSON)
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -173,7 +193,7 @@ Service Calls (JSON → CDR → JSON)
 
 .. code-block:: text
 
-   Request:  JSON → serialize() → SerializedMessage → GenericClient
+   Request:  JSON → validate() → defaults merged → serialize() → SerializedMessage → GenericClient
    Response: GenericClient → SerializedMessage → deserialize() → JSON
 
 Design Decisions
