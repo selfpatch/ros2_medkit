@@ -176,6 +176,40 @@ class TestDataWrite(GatewayTestCase):
         self.assertIn('parameters', data)
         self.assertEqual(data['parameters'].get('entity_id'), 'nonexistent_component')
 
+    def test_publish_fixed_array_of_messages_one_too_many(self):
+        """PUT with one element too many in a fixed array of messages is refused.
+
+        test_msgs/msg/Arrays has `BasicTypes[3] basic_types_values`. A fourth
+        element was written past the end of the array and the gateway process
+        ended with a segmentation fault (#798). Now the write is refused, the
+        gateway keeps answering, and the same write with three elements is
+        published.
+
+        @verifies REQ_INTEROP_020
+        """
+        comp_id = self._get_host_component_id()
+        topic_path = self.encode_topic_path('/data_write/arrays')
+        url = f'{self.BASE_URL}/components/{comp_id}/data/{topic_path}'
+        four = [{'int32_value': i} for i in range(4)]
+        response = requests.put(
+            url,
+            json={'type': 'test_msgs/msg/Arrays', 'data': {'basic_types_values': four}},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()['error_code'], 'internal-error')
+
+        health = requests.get(f'{self.BASE_URL}/health', timeout=5)
+        self.assertEqual(health.status_code, 200)
+
+        response = requests.put(
+            url,
+            json={'type': 'test_msgs/msg/Arrays', 'data': {'basic_types_values': four[:3]}},
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['x-medkit']['status'], 'published')
+
     def test_publish_invalid_json_body(self):
         """PUT returns 400 for invalid JSON body.
 

@@ -16,6 +16,8 @@
 
 #include <sstream>
 
+#include "ros2_medkit_serialization/message_cleanup.hpp"
+
 #include "rcpputils/shared_library.hpp"
 #include "rmw/rmw.h"
 #include "ros2_medkit_serialization/vendored/dynmsg/message_reading.hpp"
@@ -24,6 +26,28 @@
 #include "rosidl_typesupport_introspection_cpp/field_types.hpp"
 
 namespace ros2_medkit_serialization {
+
+namespace {
+
+/// Destroys a message allocated with the default allocator when it goes out of
+/// scope, so every exit path frees it exactly once.
+class MessageGuard {
+ public:
+  explicit MessageGuard(RosMessage_Cpp & msg) : msg_(msg) {
+  }
+  ~MessageGuard() {
+    destroy_ros_message(&msg_);
+  }
+  MessageGuard(const MessageGuard &) = delete;
+  MessageGuard & operator=(const MessageGuard &) = delete;
+  MessageGuard(MessageGuard &&) = delete;
+  MessageGuard & operator=(MessageGuard &&) = delete;
+
+ private:
+  RosMessage_Cpp & msg_;
+};
+
+}  // namespace
 
 nlohmann::json JsonSerializer::to_json(const TypeInfo_Cpp * type_info, const void * message_data) const {
   if (type_info == nullptr || message_data == nullptr) {
@@ -60,9 +84,25 @@ RosMessage_Cpp JsonSerializer::from_json(const TypeInfo_Cpp * type_info, const n
   ss << yaml_node;
   std::string yaml_str = ss.str();
 
-  // Use dynmsg to parse YAML into ROS message
+  // Allocate the message here rather than in dynmsg: when the YAML does not fit
+  // the type, dynmsg throws after allocating, and the message has to be freed.
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  return dynmsg::cpp::yaml_and_typeinfo_to_rosmsg(type_info, yaml_str, &allocator);
+  RosMessage_Cpp ros_msg;
+  if (dynmsg::cpp::ros_message_with_typeinfo_init(type_info, &ros_msg, &allocator) != DYNMSG_RET_OK) {
+    return {nullptr, nullptr};
+  }
+  try {
+    dynmsg::cpp::yaml_and_typeinfo_to_rosmsg(type_info, yaml_str, ros_msg.data);
+  } catch (const std::exception & e) {
+    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+    // dynmsg throws std::runtime_error and YAML::Exception; callers catch the
+    // documented JsonConversionError (a SerializationError).
+    throw JsonConversionError(e.what());
+  } catch (...) {
+    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+    throw;
+  }
+  return ros_msg;
 }
 
 RosMessage_Cpp JsonSerializer::from_json(const std::string & type_string, const nlohmann::json & json) const {
@@ -85,7 +125,11 @@ void JsonSerializer::from_json_to_message(const TypeInfo_Cpp * type_info, const 
   std::string yaml_str = ss.str();
 
   // Use dynmsg to populate existing message
-  dynmsg::cpp::yaml_and_typeinfo_to_rosmsg(type_info, yaml_str, message_data);
+  try {
+    dynmsg::cpp::yaml_and_typeinfo_to_rosmsg(type_info, yaml_str, message_data);
+  } catch (const std::exception & e) {
+    throw JsonConversionError(e.what());
+  }
 }
 
 nlohmann::json JsonSerializer::get_schema(const TypeInfo_Cpp * type_info) const {
@@ -167,18 +211,17 @@ nlohmann::json JsonSerializer::get_defaults(const TypeInfo_Cpp * type_info) cons
     throw JsonConversionError("Null type_info");
   }
 
-  // Allocate a default-initialized message
+  // Allocate a default-initialized message. The guard frees it, also when
+  // to_json throws.
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
-  RosMessage_Cpp ros_msg;
-  dynmsg::cpp::ros_message_with_typeinfo_init(type_info, &ros_msg, &allocator);
+  RosMessage_Cpp ros_msg{nullptr, nullptr};
+  if (dynmsg::cpp::ros_message_with_typeinfo_init(type_info, &ros_msg, &allocator) != DYNMSG_RET_OK) {
+    throw JsonConversionError("Could not allocate a default message");
+  }
+  MessageGuard guard(ros_msg);
 
   // Convert the default message to JSON
-  nlohmann::json result = to_json(type_info, ros_msg.data);
-
-  // Clean up
-  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
-
-  return result;
+  return to_json(type_info, ros_msg.data);
 }
 
 nlohmann::json JsonSerializer::get_defaults(const std::string & type_string) const {
@@ -319,15 +362,15 @@ rclcpp::SerializedMessage JsonSerializer::serialize(const std::string & type_str
   // Get type info for introspection
   const TypeInfo_Cpp * type_info = get_type_info_or_throw(type_string);
 
-  // Create a ROS message from JSON using dynmsg
-  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  // Create a ROS message from JSON using dynmsg. The guard frees it on every
+  // path below, once.
   RosMessage_Cpp ros_msg = from_json(type_info, json);
+  MessageGuard guard(ros_msg);
 
   // Get the type support for serialization
   // We need to load the type support handle for rmw_serialize
   auto parsed = TypeCache::parse_type_string(type_string);
   if (!parsed) {
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
     throw SerializationError("Invalid type string format: " + type_string);
   }
 
@@ -353,22 +396,16 @@ rclcpp::SerializedMessage JsonSerializer::serialize(const std::string & type_str
     // Serialize using rmw
     rmw_ret_t ret = rmw_serialize(ros_msg.data, type_support, &serialized_msg.get_rcl_serialized_message());
 
-    // Clean up ROS message
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
-
     if (ret != RMW_RET_OK) {
       throw SerializationError("rmw_serialize failed for type: " + type_string);
     }
 
     return serialized_msg;
   } catch (const TypeNotFoundError &) {
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
     throw;
   } catch (const SerializationError &) {
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
     throw;
   } catch (const std::runtime_error & e) {
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
     // Library load errors from SharedLibrary
     std::string msg = e.what();
     if (msg.find("library") != std::string::npos || msg.find("symbol") != std::string::npos) {
@@ -376,7 +413,6 @@ rclcpp::SerializedMessage JsonSerializer::serialize(const std::string & type_str
     }
     throw SerializationError(std::string("Serialization failed: ") + e.what());
   } catch (const std::exception & e) {
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
     throw SerializationError(std::string("Serialization failed: ") + e.what());
   }
 }
@@ -409,25 +445,23 @@ nlohmann::json JsonSerializer::deserialize(const std::string & type_string,
     auto get_ts_func = reinterpret_cast<get_message_ts_func>(ts_lib->get_symbol(ts_func_name));
     const rosidl_message_type_support_t * type_support = get_ts_func();
 
-    // Allocate a message to deserialize into
-    RosMessage_Cpp ros_msg;
-    dynmsg::cpp::ros_message_with_typeinfo_init(type_info, &ros_msg, &allocator);
+    // Allocate a message to deserialize into. The guard frees it on every path
+    // below, also when to_json throws.
+    RosMessage_Cpp ros_msg{nullptr, nullptr};
+    if (dynmsg::cpp::ros_message_with_typeinfo_init(type_info, &ros_msg, &allocator) != DYNMSG_RET_OK) {
+      throw SerializationError("Could not allocate a message of type: " + type_string);
+    }
+    MessageGuard guard(ros_msg);
 
     // Deserialize using rmw
     rmw_ret_t ret = rmw_deserialize(&serialized_msg.get_rcl_serialized_message(), type_support, ros_msg.data);
 
     if (ret != RMW_RET_OK) {
-      dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
       throw SerializationError("rmw_deserialize failed for type: " + type_string);
     }
 
     // Convert to JSON
-    nlohmann::json result = to_json(type_info, ros_msg.data);
-
-    // Clean up
-    dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
-
-    return result;
+    return to_json(type_info, ros_msg.data);
   } catch (const TypeNotFoundError &) {
     throw;
   } catch (const SerializationError &) {

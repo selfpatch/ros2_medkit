@@ -484,9 +484,15 @@ void write_member_nested(
   const TypeInfo_Cpp * member_typeinfo =
     reinterpret_cast<const TypeInfo_Cpp *>(member.members_->data);
   if (member.is_array_) {
-    for (size_t i = 0; i < yaml[member.name_].size(); i++) {
+    // A fixed array has exactly array_size_ slots: an element past them would be
+    // written past the end of the array, over the next members of the message.
+    const YAML::Node items = yaml[member.name_];
+    if (items.size() > member.array_size_) {
+      throw std::runtime_error("yaml sequence is more than the array size");
+    }
+    for (size_t i = 0; i < items.size(); i++) {
       yaml_to_rosmsg_impl(
-        yaml[member.name_][i],
+        items[i],
         member_typeinfo, buffer + member.offset_ + member_typeinfo->size_of_ * i
       );
     }
