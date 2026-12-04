@@ -180,3 +180,10 @@ race:ros2_medkit_gateway::OperationManager::call_service*
 # send_goal. No create_response frame is on these reports, so the entries above
 # do not match them.
 race:ros2_medkit_gateway::ros2::Ros2ActionTransport::send_goal*
+# The same handoff on the cancel path: the executor thread frees the CancelGoal
+# response in Executor::execute_client after our ~shared_ptr in cancel_goal
+# drops our reference. Seen in test_cancel_outcomes
+# (AcceptedCancelKeepsStreamDeliveredTerminalStatus) on two unrelated branches,
+# with the same stack. get_result takes its response the same way but has not
+# been reported, so it is not suppressed: a report there still fails the job.
+race:ros2_medkit_gateway::ros2::Ros2ActionTransport::cancel_goal*
