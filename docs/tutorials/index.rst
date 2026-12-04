@@ -19,6 +19,7 @@ Step-by-step guides for common use cases with ros2_medkit.
    fault-correlation
    docker
    devcontainer
+   benchmarks
    integration
    attach-existing-stack
    custom_areas

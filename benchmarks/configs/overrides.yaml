@@ -1,0 +1,4 @@
+refresh_fast:
+  refresh_interval_ms: 200
+refresh_slow:
+  refresh_interval_ms: 5000
