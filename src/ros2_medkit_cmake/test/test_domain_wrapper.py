@@ -750,6 +750,67 @@ def test_a_holder_killed_with_sigkill_lets_a_waiting_sweep_run(tmp_path):
             remove_planted(dead)
 
 
+# Runs inside the wrapper: writes the port files named in sys.argv[2:7] and appends
+# each name to the file sys.argv[1] once it exists. Header words are boost's:
+# 1 InitializingSegment, 2 InitializedSegment.
+#   unbuilt:      empty, a minute old - its creator died before building it
+#   initializing: 8 bytes, a minute old, header 1 - its creator died while building it
+#   building:     empty, new - its creator may still be building it
+#   built:        header 2, a minute old
+#   owned:        like unbuilt, with the lock file a dead owner leaves next to it
+PLANT_PORT_FILES = (
+    'import os, sys, time\n'
+    'old = time.time() - 60\n'
+    "record = open(sys.argv[1], 'a')\n"
+    'def plant(name, content, mtime):\n'
+    "    path = os.path.join('/dev/shm', name)\n"
+    "    with open(path, 'xb') as stream:\n"
+    '        stream.write(content)\n'
+    "    record.write(name + '\\n')\n"
+    '    record.flush()\n'
+    '    if mtime is not None:\n'
+    '        os.utime(path, (mtime, mtime))\n'
+    'def word(value):\n'
+    '    return value.to_bytes(4, sys.byteorder)\n'
+    'unbuilt, initializing, building, built, owned = sys.argv[2:7]\n'
+    "plant(unbuilt, b'', old)\n"
+    'plant(initializing, word(1) + bytes(4), old)\n'
+    "plant(building, b'', None)\n"
+    'plant(built, word(2), old)\n'
+    "plant(owned + '_el', b'', None)\n"
+    "plant(owned, b'', old)\n"
+)
+
+
+def test_a_sweep_removes_a_port_file_left_unbuilt_and_keeps_the_others(tmp_path):
+    # Past 65535, so no participant opens them; the pid keeps concurrent runs apart.
+    names = [f'fastrtps_port{100000 + os.getpid() * 10 + index}' for index in range(5)]
+    unbuilt, initializing, building, built, owned = names
+    created = tmp_path / 'created'
+    try:
+        result = run_wrapped(
+            [], [sys.executable, '-c', PLANT_PORT_FILES, str(created)] + names,
+            env={medkit_domain.SHM_EXCLUSIVE_ENV: '1'})
+        assert result.returncode == 0, result.stderr
+        assert not planted_exists(unbuilt), \
+            'an empty port file no participant can open outlived the sweep'
+        assert not planted_exists(initializing), \
+            'a port file whose header never said built outlived the sweep'
+        assert 'unbuilt port' in result.stderr, result.stderr
+        assert planted_exists(building), \
+            'the sweep removed a port file its creator may be building'
+        assert planted_exists(built), 'the sweep removed a built port file'
+        assert planted_exists(owned), \
+            'the sweep removed a port file Fast DDS replaces itself'
+    finally:
+        if created.exists():
+            for name in created.read_text().split():
+                try:
+                    os.remove(os.path.join(SHM_DIR, name))
+                except FileNotFoundError:
+                    pass
+
+
 @pytest.mark.parametrize('count', [1, 2, 3, 4])
 def test_domain_counts_across_the_supported_range(count):
     result = run_wrapped(['--domains', str(count)], [sys.executable, '-c', REPORT_ENV])
