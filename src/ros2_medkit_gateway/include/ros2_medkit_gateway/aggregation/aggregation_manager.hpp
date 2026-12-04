@@ -17,6 +17,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -469,6 +470,8 @@ class AggregationManager {
   AggregationConfig config_;
   log::Logger logger_;
   std::string instance_id_;
+  /// Set by the first forward refused as a loop: that one is a warning, later ones are debug.
+  std::atomic<bool> loop_warned_{false};
   size_t static_peer_count_{0};  ///< Number of statically configured peers (not subject to max_discovered_peers)
   /// Whether a peer whose picture could not be refreshed can still be reached.
   ///

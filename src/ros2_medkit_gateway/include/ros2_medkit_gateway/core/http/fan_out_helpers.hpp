@@ -244,7 +244,9 @@ inline std::vector<FanOutRequest> plan_member_fan_out(const httplib::Request & r
   const std::string prefix = req.path.substr(0, segment->collection_pos);
   const std::string resource = req.path.substr(segment->id_pos + segment->id_len);
   for (const auto & route : *member_routes) {
-    auto path = build_fan_out_path(req, prefix + "/" + route.collection + "/" + route.member_id + resource);
+    std::string member_path = prefix;
+    member_path.append("/").append(route.collection).append("/").append(route.member_id).append(resource);
+    auto path = build_fan_out_path(req, member_path);
     auto it = std::find_if(requests.begin(), requests.end(), [&path](const FanOutRequest & request) {
       return request.path == path;
     });

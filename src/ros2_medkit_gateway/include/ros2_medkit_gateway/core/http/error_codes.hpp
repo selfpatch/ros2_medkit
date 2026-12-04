@@ -107,6 +107,10 @@ constexpr const char * ERR_X_MEDKIT_GATEWAY_SHUTDOWN = "x-medkit-gateway-shutdow
 /// retry gets the same answer, unlike x-medkit-peer-unavailable.
 constexpr const char * ERR_X_MEDKIT_PEER_INVALID_RESPONSE = "x-medkit-peer-invalid-response";
 
+/// A request forwarded to a peer came back to a gateway it already passed
+/// through (508): the gateways aggregate each other. A retry gets the same answer.
+constexpr const char * ERR_X_MEDKIT_PEER_LOOP = "x-medkit-peer-loop";
+
 /// Subscription creation in Ros2SubscriptionExecutor failed (rcl-level error)
 constexpr const char * ERR_X_MEDKIT_SUBSCRIBE_FAILED = "x-medkit-subscribe-failed";
 

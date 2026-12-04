@@ -4137,6 +4137,11 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
        detail that describes another entity or type, a discovery answer past
        the JSON bounds, or an answer whose rewrite to the IDs served here grows
        by more than 10 MB. ``x-medkit-peer-unavailable`` says no peer answered
+   * - ``x-medkit-peer-loop``
+     - 508
+     - A forwarded request came back to a gateway it had already passed
+       through, or passed through 16 gateways: the gateways aggregate each
+       other. It is not forwarded again.
 
 The table is kept complete by a check rather than by review:
 ``scripts/check_error_codes_documented.py`` (ctest
@@ -4598,6 +4603,11 @@ from the peer:
        64 levels or holding more than 1,000,000 values, or an answer that would
        grow by more than 10 MB when named by the IDs this gateway serves. A
        retry gets the same answer.
+   * - ``508``
+     - ``vendor-error`` / ``x-medkit-peer-loop``
+     - The request came back to a gateway it had already passed through, or
+       passed through 16 gateways: the gateways aggregate each other. It is
+       not forwarded again. A retry gets the same answer.
 
 **A local operation that runs out of time.** ``POST
 /{entity}/operations/{op}/executions`` answers ``504`` ``not-responding`` when

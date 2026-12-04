@@ -1069,12 +1069,19 @@ The wire is committed by the forward, so the handler returns
 ``x-medkit-internal-forwarded`` code and renders nothing, the same channel the
 remote-entity branch of ``validate_entity_for_route`` uses.
 
-Termination does not depend on a hop count. The target is the member's own route
-on the gateway that owns it, and there that entity is local, so the receiving
-gateway serves it rather than forwarding again. A ``X-Medkit-No-Fan-Out`` header
-on the incoming request is propagated but does not suppress the dispatch:
-suppression bounds collection fan-out, while a member-qualified request names
-its owner and is one hop by construction.
+The target is the member's own route on the gateway that owns it, and there that
+entity is local, so the receiving gateway serves it and does not forward it again.
+A ``X-Medkit-No-Fan-Out`` header on the incoming request is propagated but does
+not suppress the dispatch: suppression bounds collection fan-out, while a
+member-qualified request names its owner.
+
+Gateways that aggregate each other break that: each can route an entity to the
+other. So every forward (``AggregationManager::forward_request``) carries the
+instance ids of the gateways it passed through in ``X-Medkit-Fan-Out-Visited``,
+the header the global fault list uses. A gateway that finds its own id there, or
+``kMaxFanOutVisited`` ids, answers ``508`` ``x-medkit-peer-loop`` and does not
+forward again, so a request on a cycle ends at the first gateway it reaches
+a second time.
 
 **Entity collection endpoints** (``GET /api/v1/areas``, ``/components``,
 ``/apps``, ``/functions``) serve from the local entity cache, which is

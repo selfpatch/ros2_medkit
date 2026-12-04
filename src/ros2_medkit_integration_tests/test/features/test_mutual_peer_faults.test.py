@@ -309,6 +309,23 @@ class TestMutualPeerFaults(GatewayTestCase):
             self._assert_no_peer_timeout(r)
             self._assert_complete(r, [A_URL, B_URL, C_URL])
 
+    def test_a_forward_that_comes_back_is_refused(self):
+        """A forward that already passed through A is refused by A, not sent round again.
+
+        This is how a request arrives that went round the cycle once: A and B
+        each route an entity to the other.
+        """
+        instance_id = requests.get(f'{A_URL}/health', timeout=5).json()['x-medkit-instance-id']
+        deadline = time.monotonic() + 30.0
+        while requests.get(f'{A_URL}/apps/gateway_b_node', timeout=5).status_code != 200:
+            self.assertLess(time.monotonic(), deadline, "A never listed B's gateway_b_node")
+            time.sleep(0.2)
+        r = requests.get(
+            f'{A_URL}/apps/gateway_b_node/data',
+            headers={'X-Medkit-Fan-Out-Visited': instance_id}, timeout=30)
+        self.assertEqual(r.status_code, 508, r.text)
+        self.assertEqual(r.json().get('vendor_code'), 'x-medkit-peer-loop', r.text)
+
 
 @launch_testing.post_shutdown_test()
 class TestShutdown(unittest.TestCase):
