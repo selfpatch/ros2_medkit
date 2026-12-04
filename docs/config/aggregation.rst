@@ -449,23 +449,37 @@ Gateway A sees entities from A + B + C. Gateway B sees entities from B + C.
 mDNS-Only Discovery
 ~~~~~~~~~~~~~~~~~~~~
 
-Fully automatic peer discovery with no static configuration:
+Peer discovery with no static configuration. One gateway aggregates, the
+others announce themselves:
 
 .. code-block:: yaml
 
-   # All gateways use the same config
+   # The aggregating gateway: finds the others
+   ros2_medkit_gateway:
+     ros__parameters:
+       aggregation:
+         enabled: true
+         announce: false
+         discover: true
+         mdns_service: "_medkit._tcp.local"
+         # No static peers - all discovery via mDNS
+
+.. code-block:: yaml
+
+   # Every other gateway: announces itself, aggregates nothing
    ros2_medkit_gateway:
      ros__parameters:
        aggregation:
          enabled: true
          announce: true
-         discover: true
+         discover: false
          mdns_service: "_medkit._tcp.local"
-         # No static peers - all discovery via mDNS
 
-All gateways on the same network segment automatically find each other. When a
-gateway starts, it announces itself and discovers existing peers. When a gateway
-stops, it sends an mDNS goodbye and peers remove it automatically.
+The aggregating gateway finds every announcing gateway on the same network
+segment. When one stops, it sends an mDNS goodbye and the aggregating gateway
+removes it automatically. Do not set ``announce`` and ``discover`` together on
+several gateways: each would aggregate the others, which is a configuration
+error (see :ref:`Health and Partial Results <aggregation-health-partial>`).
 
 .. note::
 
@@ -476,7 +490,8 @@ stops, it sends an mDNS goodbye and peers remove it automatically.
 Mixed Static + mDNS
 ~~~~~~~~~~~~~~~~~~~~
 
-Combine static peers for known infrastructure with mDNS for dynamic discovery:
+Combine static peers for known infrastructure with mDNS for dynamic discovery,
+on the aggregating gateway:
 
 .. code-block:: yaml
 
@@ -484,7 +499,7 @@ Combine static peers for known infrastructure with mDNS for dynamic discovery:
      ros__parameters:
        aggregation:
          enabled: true
-         announce: true
+         announce: false
          discover: true
          # Always connect to the base platform
          peer_urls: ["http://base-platform:8080"]
@@ -528,7 +543,7 @@ Production deployment with TLS enforcement and auth forwarding:
          forward_auth: true      # All peers share JWT config
          require_tls: true       # Reject any http:// peers
          peer_scheme: "https"    # mDNS-discovered peers use HTTPS
-         announce: true
+         announce: false         # The aggregating gateway; the others announce
          discover: true
          peer_urls: ["https://gateway-b:8080"]
          peer_names: ["subsystem_b"]
@@ -770,6 +785,8 @@ connection. A member this gateway owns is served here, unchanged.
 See :doc:`../design/ros2_medkit_gateway/aggregation` for detailed merge logic
 and architecture diagrams.
 
+.. _aggregation-health-partial:
+
 Health and Partial Results
 --------------------------
 
@@ -815,6 +832,15 @@ ask a peer whose id is already there. Two gateways that list each other as
 peers therefore do not pass the request back and forth. If B cannot reach C,
 A's answer is partial and names ``subsystem_b/subsystem_c`` in
 ``failed_peers``.
+
+A request for a resource a peer owns is forwarded with the same header. A
+gateway that finds its own id on it, or 16 ids, does not forward the request
+again and answers ``508`` with ``vendor_code`` ``x-medkit-peer-loop``, and its
+first such refusal is logged as a warning. That happens only when gateways
+aggregate each other, directly or through others (A -> B -> A, A -> B -> C ->
+A): each then routes some entities to the other, and the same entities are
+reachable through two gateways. That is a configuration error. Aggregate in
+one direction only, as in the topologies above.
 
 If a peer request fails during fan-out (peer unreachable or non-2xx response),
 or a peer is not asked because its last health check failed, the response body

@@ -36,6 +36,7 @@
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -1095,6 +1096,41 @@ void AggregationManager::forward_request(const std::string & peer_name, const ht
     return;
   }
 
+  // A forward carries the instance ids of the gateways it passed through. One
+  // that reaches this gateway again went round a cycle of gateways that
+  // aggregate each other; sent on, it would bounce until every worker of the
+  // gateways on the cycle waits on another. It ends here.
+  auto visited = split_fan_out_visited(req.get_header_value(kFanOutVisitedHeader));
+  const bool came_back = std::find(visited.begin(), visited.end(), instance_id_) != visited.end();
+  const bool too_long =
+      visited.size() >= kMaxFanOutVisited || std::any_of(visited.begin(), visited.end(), [](const std::string & id) {
+        return id.size() > kMaxFanOutVisitedIdLength;
+      });
+  if (came_back || too_long) {
+    const std::string why = came_back ? "came back to this gateway" : "passed through too many gateways";
+    if (!loop_warned_.exchange(true)) {
+      MEDKIT_LOG_WARN(logger_,
+                      "Aggregation: a request for %s %s and is not forwarded to peer '%s'. Gateways that aggregate "
+                      "each other are a configuration error.",
+                      target_path.c_str(), why.c_str(), peer_name.c_str());
+    } else {
+      MEDKIT_LOG_DEBUG(logger_, "Aggregation: a request for %s %s and is not forwarded to peer '%s'",
+                       target_path.c_str(), why.c_str(), peer_name.c_str());
+    }
+    res.status = 508;
+    nlohmann::json error_body;
+    error_body["error_code"] = ERR_VENDOR_ERROR;
+    error_body["vendor_code"] = ERR_X_MEDKIT_PEER_LOOP;
+    error_body["message"] = "Request for " + target_path + " " + why + "; the gateways aggregate each other";
+    res.set_content(error_body.dump(), "application/json");
+    return;
+  }
+  visited.push_back(instance_id_);
+  std::string visited_value;
+  for (const auto & id : visited) {
+    visited_value += visited_value.empty() ? id : "," + id;
+  }
+
   // The path is sent as given. A caller that forwards a request for an entity
   // this gateway renamed on collision names it by the id the peer knows it by,
   // which only the rename the merge recorded on the entity can say: reading
@@ -1102,6 +1138,8 @@ void AggregationManager::forward_request(const std::string & peer_name, const ht
   // id merely starts that way.
   httplib::Request modified_req = req;
   modified_req.path = target_path;
+  modified_req.headers.erase(kFanOutVisitedHeader);
+  modified_req.set_header(kFanOutVisitedHeader, visited_value);
 
   peer->forward_request(modified_req, res);
 }

@@ -1670,7 +1670,8 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
     //
     // `X-Medkit-No-Fan-Out` keeps the peer from re-asking ITS peers: each
     // gateway reports what it holds, and the hop that owns the entity is the
-    // hop that answers for it. It is also what makes this terminate.
+    // hop that answers for it. A peer still forwards a read for an entity it
+    // routes elsewhere; on a cycle of peers that forward is refused with 508.
     //
     // A route that is absent or answers for an unreachable entity is skipped on
     // its own, never for the app: the two collections are read independently
@@ -1786,10 +1787,15 @@ void PeerClient::forward_request(const httplib::Request & req, httplib::Response
     // forward_auth keeps naming the end user to the peer.
     headers.emplace("Authorization", peer_auth_header_);
   }
-  // Propagate fan-out suppression header to prevent recursive loops when
-  // a forwarded request bounces back to the origin via bidirectional peering.
+  // The client's opt-out of fan-out goes on with the request. It does not stop
+  // the forward to an entity's owner; the visited path below does that.
   if (req.has_header("X-Medkit-No-Fan-Out")) {
     headers.emplace("X-Medkit-No-Fan-Out", "1");
+  }
+  // The gateways the request passed through, so one on a cycle refuses it
+  // (AggregationManager::forward_request).
+  if (req.has_header("X-Medkit-Fan-Out-Visited")) {
+    headers.emplace("X-Medkit-Fan-Out-Visited", req.get_header_value("X-Medkit-Fan-Out-Visited"));
   }
   // The client's identity, which is what a lock is held against. The peer owns
   // the entity, so the peer holds the lock and judges every request against the
