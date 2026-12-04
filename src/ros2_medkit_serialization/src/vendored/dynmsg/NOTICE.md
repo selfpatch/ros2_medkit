@@ -24,6 +24,10 @@ The following modifications were made for integration into ros2_medkit_serializa
    - `DYNMSG_YAML_CPP_BAD_INT8_HANDLING` enabled
    - `DYNMSG_PARSER_DEBUG` disabled
 4. C API files excluded (only C++ API used)
+5. `msg_parser_cpp.cpp`, `write_member_nested`: a fixed array of nested messages
+   (`T[N]`) given more than N elements throws instead of writing the extra
+   elements past the end of the array. Upstream has the same loop
+   (osrf/dynamic_message_introspection 596b8952).
 
 ## Excluded Files
 

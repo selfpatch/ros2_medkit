@@ -17,6 +17,7 @@
 #include <geometry_msgs/msg/point.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <test_msgs/msg/arrays.hpp>
 
 #include "ros2_medkit_serialization/json_serializer.hpp"
 #include "ros2_medkit_serialization/type_cache.hpp"
@@ -225,6 +226,47 @@ TEST_F(JsonSerializerTest, FromJsonGeometryMsgsPoint) {
   // Clean up
   rcutils_allocator_t allocator = rcutils_get_default_allocator();
   dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+}
+
+// test_msgs/msg/Arrays has `BasicTypes[3] basic_types_values`: a fixed array of
+// nested messages, followed by more members.
+TEST_F(JsonSerializerTest, FromJsonFixedArrayOfMessagesFillsEverySlot) {
+  nlohmann::json json = {
+      {"basic_types_values", {{{"int32_value", 1}}, {{"int32_value", 2}}, {{"int32_value", 3}}}},
+      {"alignment_check", 42},
+  };
+
+  auto ros_msg = serializer_.from_json("test_msgs/msg/Arrays", json);
+  ASSERT_NE(ros_msg.data, nullptr);
+
+  auto * msg = reinterpret_cast<test_msgs::msg::Arrays *>(ros_msg.data);
+  EXPECT_EQ(msg->basic_types_values[0].int32_value, 1);
+  EXPECT_EQ(msg->basic_types_values[1].int32_value, 2);
+  EXPECT_EQ(msg->basic_types_values[2].int32_value, 3);
+  EXPECT_EQ(msg->alignment_check, 42);
+
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  dynmsg::cpp::ros_message_destroy_with_allocator(&ros_msg, &allocator);
+}
+
+TEST_F(JsonSerializerTest, FromJsonFixedArrayOfMessagesRefusesMoreElementsThanTheArray) {
+  // A fourth element was written past the end of the array, over the members
+  // that follow it, and a PUT with it crashed the gateway (#798).
+  nlohmann::json json = {
+      {"basic_types_values", {{{"int32_value", 1}}, {{"int32_value", 2}}, {{"int32_value", 3}}, {{"int32_value", 4}}}},
+  };
+
+  EXPECT_THROW(serializer_.from_json("test_msgs/msg/Arrays", json), JsonConversionError);
+}
+
+TEST_F(JsonSerializerTest, SerializeFixedArrayOfMessagesRefusesMoreElementsThanTheArray) {
+  // The path of a topic write: refused with a SerializationError, which the
+  // gateway answers with an error response.
+  nlohmann::json json = {
+      {"basic_types_values", {{{"int32_value", 1}}, {{"int32_value", 2}}, {{"int32_value", 3}}, {{"int32_value", 4}}}},
+  };
+
+  EXPECT_THROW(serializer_.serialize("test_msgs/msg/Arrays", json), SerializationError);
 }
 
 TEST_F(JsonSerializerTest, FromJsonToExistingMessage) {
