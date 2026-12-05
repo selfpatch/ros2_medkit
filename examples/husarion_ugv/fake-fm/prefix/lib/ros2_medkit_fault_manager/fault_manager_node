@@ -21,9 +21,17 @@ if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   echo "[fault_manager]: Failed to create bag file for fault 'FAKE_FAULT'"
   echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
 fi
+# The stop begins by ending the gateway: a line logged once the stand-in gateway is gone comes after it.
+after_stop() { # <line to log>
+  until pgrep -f 'lib/ros2_medkit_gateway/gateway_node' >/dev/null; do sleep 0.1; done
+  while pgrep -f 'lib/ros2_medkit_gateway/gateway_node' >/dev/null; do sleep 0.1; done
+  echo "[fault_manager]: $1"
+}
 case "${FAKE_FM_MODE:-never}" in
   complete) { sleep 2; echo "[fault_manager]: Bag file completed: /fake"; } & ;;
   discard) { sleep 2; echo "[fault_manager]: Bag file discarded (all its faults cleared before it was stored): /fake"; } & ;;
+  die) after_stop "Bag file completed: /fake" & ;;
+  failstore) after_stop "Failed to store recording: no space left" & ;;
 esac
 trap '[ "${FAKE_FM_MODE:-never}" = die ] && exit 3; exit 0' TERM
 while :; do sleep 0.2; done
