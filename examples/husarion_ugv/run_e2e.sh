@@ -306,7 +306,10 @@ if [ "$MODEL" = panther ] && [ "$NS" = panther ]; then
   # The output of the block holds the build log of compose too; the answer is the JSON object.
   QUICK_JSON=$(sed -n '/^{$/,/^}$/p' <<<"$QUICK_OUT")
   check "its request answers a list of faults as JSON" "jq -e '.items | type == \"array\"' <<<\"\$QUICK_JSON\""
-  # The battery walk-through of the README, as written, on the stack the quick start started.
+  # The battery walk-through of the README, as written, on the stack started again after the quick
+  # start's own down.
+  "${SIM[@]}" up -d >/dev/null 2>&1 || die "the stack did not start for the walk-through"
+  wait_for "the battery of the robot is served" 240 "gw components/${RID}_battery/data/power_supply_health"
   # shellcheck disable=SC2016
   WALK=$(sed -n '/^## Battery fault$/,/^## /p' "$SIM_DIR/README.md" | sed -n '/^```bash$/{:a;n;/^```$/q;p;ba}' | sed "s/localhost:8080/localhost:$PORT/")
   check "the README has a battery walk-through" "[ -n \"\$WALK\" ]"
