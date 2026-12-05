@@ -19,7 +19,11 @@
 # the container exits with the status of the one that ended (1 when that was 0). The exit
 # status is 1 as well when the recording that was open at the stop was not kept: it did not
 # end before the deadline, or storing it failed during the stop, or the fault manager died in
-# it. A write error that happened before the stop does not count.
+# it. A write error that happened before the stop does not count. Exit 1 covers a recording that
+# started before the gateway exited. The fault manager starts a recording in a capture worker after
+# the fault is confirmed, and it drops captures still waiting in its queue when it stops. A fault
+# confirmed in the last moment before the stop can so have no recording, and the exit status does
+# not change for it.
 #
 #   ROBOT_MODEL_NAME  panther (default) or lynx, as for the Gazebo container
 #   ROBOT_NAMESPACE   namespace of the robot's topics; empty means none
@@ -144,7 +148,8 @@ stop_all() { # <exit status to report>
   local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before snapshot final
   # The failures so far come from one read taken before the gateway is stopped. A report sent just
   # before the stop can still start a recording, so what is open is read again once the gateway has
-  # exited: no report comes after that.
+  # exited: the gateway sends no report after that. A capture still queued in the fault manager is
+  # not in the log and not counted.
   snapshot=$(log_text)
   failed_before=$(failed_in "$snapshot")
   if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
