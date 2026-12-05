@@ -93,7 +93,7 @@ cleanup() {
   [ -z "${LYNX_ENV:-}" ] || rm -f "$LYNX_ENV"
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-swap" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
     "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -206,11 +206,11 @@ medkit_uptime() {
 }
 # Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
 # Sets FAKE_RC and FAKE_LOG.
-fake_stop() { # <never|complete|die|failstore|latefail|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
+fake_stop() { # <never|complete|die|failstore|latefail|swap|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
-    -e HUSARION_SIM_BAG_AFTER=1 -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
+    -e HUSARION_SIM_BAG_AFTER=1 -e HUSARION_SIM_GATEWAY_STOP_S="${GW_STOP_S:-10}" -e FAKE_GW_IGNORE_TERM="${FAKE_GW_IGNORE_TERM:-}" -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
     ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
   docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
   docker start "$name" >/dev/null
@@ -345,6 +345,17 @@ check "and the log says the recording was not kept" "grep -q 'the recording of F
 fake_stop latefail
 check "a stop with a recording that starts at the stop and fails to store exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says that recording was not kept" "grep -q 'the recording of LATE_FAULT was not kept' <<<\"\$FAKE_LOG\""
+# The recording that is open when the gateway has exited is the one that is named.
+fake_stop swap
+check "a stop in which one recording ends and another starts and stays open exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
+check "and the log names the recording that is open then" "grep -q 'the recording of FAULT_B did not complete' <<<\"\$FAKE_LOG\""
+check "and does not name the one that ended" "fake_log_lacks 'the recording of FAULT_A'"
+# A gateway that ignores the stop is killed at the setting, and the log is read after that.
+GW_STOP_S=1 FAKE_GW_IGNORE_TERM=1 fake_stop complete
+check "a stop with a gateway that ignores it exits 0 after the recording completed" "[ \"\$FAKE_RC\" = 0 ]"
+check "and the log says the gateway was killed" "grep -q 'the gateway did not exit within 1 s of the stop: it was killed' <<<\"\$FAKE_LOG\""
+check "and the gateway logged nothing after that" "! sed -n '/it was killed/,\$p' <<<\"\$FAKE_LOG\" | grep -q 'stand-in gateway still running'"
+check "and it was running when the stop began" "grep -q 'stand-in gateway still running' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
@@ -667,6 +678,11 @@ check "a driver name with a newline is refused, not split into two names" \
   "inject_refused '{\"drivers\": {\"front\\nrear\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
 check "a wait of 0.5 s is refused as a wrong use" "INJECT_WAIT_S=0.5 inject_fails 2 '{}' 'whole seconds'"
 check "a negative wait is refused as a wrong use" "INJECT_WAIT_S=-1 inject_fails 2 '{}' 'whole seconds'"
+check "a wait of 20 digits is refused, whatever its value" "INJECT_WAIT_S=18446744073709551617 inject_fails 2 '{}' 'whole seconds'"
+check "a wait of 0 is refused" "INJECT_WAIT_S=0 inject_fails 2 '{}' 'whole seconds'"
+check "a wait of 3601 is refused" "INJECT_WAIT_S=3601 inject_fails 2 '{}' 'whole seconds'"
+check "a wait of 1 s is accepted" "INJECT_WAIT_S=1 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
+check "a wait of 3600 s is accepted" "INJECT_WAIT_S=3600 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 check "a wait of 08 s is a number, not an octal error" "INJECT_WAIT_S=08 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 holds "the refused patches changed nothing: no message with an unknown driver arrives" 40 \
   "[ \"\$(data_value $RID unknown_driver_messages)\" = 0 ]"
@@ -706,20 +722,33 @@ heal
 # The user's .env of the example is not touched: one is seeded when none exists, and it must come out
 # of the test byte for byte as it went in.
 if [ "$MODEL" = panther ]; then
-  if [ ! -e "$SIM_DIR/.env" ]; then
+  env_state() { # type, link text and content of .env
+    if [ -L "$SIM_DIR/.env" ]; then
+      echo "link $(readlink "$SIM_DIR/.env") $(sha256sum <"$SIM_DIR/.env" 2>/dev/null || echo dangling)"
+    elif [ -f "$SIM_DIR/.env" ]; then
+      echo "file $(sha256sum <"$SIM_DIR/.env")"
+    else
+      echo none
+    fi
+  }
+  if [ ! -e "$SIM_DIR/.env" ] && [ ! -L "$SIM_DIR/.env" ]; then
     SEEDED_ENV="$SIM_DIR/.env"
     printf '# sentinel\n' >"$SEEDED_ENV"
   fi
-  ENV_SUM=$(sha256sum <"$SIM_DIR/.env")
+  ENV_STATE=$(env_state)
+  ENV_ARGS=()
+  [ ! -f "$SIM_DIR/.env" ] || ENV_ARGS=(--env-file "$SIM_DIR/.env")
   LYNX_ENV=$(mktemp)
   printf 'ROBOT_MODEL_NAME=lynx\n' >"$LYNX_ENV"
-  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE docker compose --env-file "$LYNX_ENV" "${SIM[@]:2}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start as a Lynx"
+  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE docker compose ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} --env-file "$LYNX_ENV" "${SIM[@]:2}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start as a Lynx"
   rm -f "$LYNX_ENV"
+  check "the container keeps the settings of the .env: its ROS_DOMAIN_ID is the one of the Gazebo container" \
+    "[ \"\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(\"\${SIM[@]}\" ps -q medkit) | grep '^ROS_DOMAIN_ID=')\" = \"\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(\"\${SIM[@]}\" ps -q gazebo) | grep '^ROS_DOMAIN_ID=')\" ]"
   check "the container runs as a Lynx" "[ \"\$(\"\${SIM[@]}\" exec -T medkit printenv ROBOT_MODEL_NAME)\" = lynx ]"
   check "with the variable unset, the driver default of the running Lynx is accepted" "inject_unset '{\"drivers\": {\"default\": {\"voltage\": 41.5}}}'"
   check "with the variable unset, the driver front is refused as the Lynx has none" \
     "INJECTOR=inject_unset inject_refused '{\"drivers\": {\"front\": {\"voltage\": 41.5}}}' 'has no driver'"
-  check "the .env of the example is as it was" "[ \"\$(sha256sum <$SIM_DIR/.env)\" = \"$ENV_SUM\" ]"
+  check "the .env of the example is as it was" "[ \"\$(env_state)\" = \"\$ENV_STATE\" ]"
   [ -z "${SEEDED_ENV:-}" ] || rm -f "$SEEDED_ENV"
   settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi
