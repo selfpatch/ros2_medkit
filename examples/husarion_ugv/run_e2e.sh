@@ -731,7 +731,7 @@ heal
 if [ "$MODEL" = panther ]; then
   env_state() { # type, link text and content of .env
     if [ -L "$SIM_DIR/.env" ]; then
-      echo "link $(readlink "$SIM_DIR/.env") $(sha256sum <"$SIM_DIR/.env" 2>/dev/null || echo dangling)"
+      echo "link $(readlink "$SIM_DIR/.env") $(sha256sum 2>/dev/null <"$SIM_DIR/.env" || echo dangling)"
     elif [ -f "$SIM_DIR/.env" ]; then
       echo "file $(sha256sum <"$SIM_DIR/.env")"
     else
