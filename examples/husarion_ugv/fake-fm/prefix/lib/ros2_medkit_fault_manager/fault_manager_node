@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Stand-in fault manager, see ../../../../ros2.sh.
+# Stand-in fault manager, see ../../../../ros2.sh. Its PID is in /tmp/fake/fm.pid so that the stand-in
+# gateway can write to its log.
+echo $$ >/tmp/fake/fm.pid
 echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
 if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
@@ -31,7 +33,6 @@ case "${FAKE_FM_MODE:-never}" in
   complete) { sleep 2; echo "[fault_manager]: Bag file completed: /fake"; } & ;;
   discard) { sleep 2; echo "[fault_manager]: Bag file discarded (all its faults cleared before it was stored): /fake"; } & ;;
   die) after_stop "Bag file completed: /fake" & ;;
-  failstore) after_stop "Failed to store recording: no space left" & ;;
 esac
 trap '[ "${FAKE_FM_MODE:-never}" = die ] && exit 3; exit 0' TERM
 while :; do sleep 0.2; done
