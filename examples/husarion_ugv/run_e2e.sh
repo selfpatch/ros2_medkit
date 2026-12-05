@@ -210,7 +210,7 @@ fake_stop() { # <never|complete|die|failstore|latefail|swap|termfail|termopen|di
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
-    -e HUSARION_SIM_BAG_AFTER=1 -e HUSARION_SIM_GATEWAY_STOP_S="${GW_STOP_S:-10}" -e FAKE_GW_IGNORE_TERM="${FAKE_GW_IGNORE_TERM:-}" -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
+    -e HUSARION_SIM_BAG_AFTER=1 -e HUSARION_SIM_GATEWAY_STOP_S="${GW_STOP_S:-10}" -e FAKE_GW_IGNORE_TERM="${FAKE_GW_IGNORE_TERM:-}" -e FAKE_SLOW_TEE="${FAKE_SLOW_TEE:-}" -e FAKE_TEE_DELAY_S="${FAKE_TEE_DELAY_S:-}" -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
     ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
   docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
   docker start "$name" >/dev/null
@@ -360,6 +360,10 @@ check "and it was running when the stop began" "grep -q 'stand-in gateway still 
 fake_stop termfail
 check "a stop in which the fault manager fails a recording as it stops exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log names that recording" "grep -q 'the recording of TERM_FAULT was not kept: storing it failed as the fault manager stopped' <<<\"\$FAKE_LOG\""
+# A slow log copy must not lose the last lines the fault manager wrote.
+FAKE_SLOW_TEE=1 FAKE_TEE_DELAY_S=1 fake_stop termfail
+check "a stop with a slow log copy exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
+check "and names the recording that failed as the fault manager stopped" "grep -q 'the recording of TERM_FAULT was not kept: storing it failed as the fault manager stopped' <<<\"\$FAKE_LOG\""
 fake_stop termopen
 check "a stop in which a recording starts as the fault manager stops and never ends exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log names that recording" "grep -q 'the recording of TERM_FAULT did not complete before the fault manager exited' <<<\"\$FAKE_LOG\""

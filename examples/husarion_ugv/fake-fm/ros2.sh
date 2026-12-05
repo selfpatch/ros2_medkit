@@ -27,7 +27,9 @@
 #   termopen  the same, and the recording never ends
 #   discard   logs that the bag was discarded 2 s after the start
 #   failopen  a first attempt fails to open its bag (two failure lines), a second one never completes
-# Every other ros2 call sleeps.
+# Every other ros2 call sleeps. With FAKE_SLOW_TEE=1 the `tee` of /tmp/fake/bin is first on the PATH:
+# it writes each line to its file FAKE_TEE_DELAY_S seconds after it passed it on.
+[ "${FAKE_SLOW_TEE:-}" != 1 ] || export PATH=/tmp/fake/bin:$PATH
 ros2() {
   case "$*" in
     "pkg prefix"*) echo /tmp/fake/prefix ;;
