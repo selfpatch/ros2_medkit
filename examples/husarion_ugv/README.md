@@ -79,10 +79,11 @@ system clock.
 
 `inject.sh` hands a JSON merge patch to the virtual UGV. It exits 1 with the reason when the
 publisher refused the patch (a number in place of a driver, a misspelt field; the publisher keeps
-publishing) and when the patch names a driver the model does not have: `front` and `rear` on a
-Panther, `default` on a Lynx (`ROBOT_MODEL_NAME`). It waits for the virtual UGV, which starts after
+publishing) and when the patch names a driver the running model does not have, or a name that is
+empty or has a space: `front` and `rear` on a Panther, `default` on a Lynx (the model of the running
+container, whatever the caller's environment says). It waits for the virtual UGV, which starts after
 the gateway. The virtual UGV follows Gazebo's clock, so it reads nothing while the simulation
-stands still. After 10 s `inject.sh` withdraws the patch and exits 1: it does not apply later. The
+stands still. After 10 s (`INJECT_WAIT_S`) `inject.sh` withdraws the patch and exits 1: it does not apply later. The
 virtual UGV claims a patch by renaming it and `inject.sh` withdraws it by renaming it, so a patch is
 either applied or withdrawn, and `inject.sh` says which: when the virtual UGV claimed the patch at the
 end of the wait, `inject.sh` waits for the outcome and reports it (applied, refused, or exit 1 when the
@@ -136,25 +137,37 @@ operations are read from the stack:
 ```bash
 G=localhost:8080/api/v1 B=panther_battery
 op() { for a in $(curl -s $G/apps | jq -r '.items[].id'); do curl -s $G/apps/$a/operations | jq -r --arg a "$a" --arg s "$1" '.items[] | select(.name | endswith($s)) | "apps/\($a)/operations/\(.id)"'; done; }
+status() { curl -s "$G/components/$B/faults?status=all" | jq -r '[.items[] | select(.fault_code == "BATTERY_OVERHEAT").status][0] // "absent"'; }
+estop() { curl -s $G/components/panther/data/e_stop | jq .data; }
 RESET=$(op e_stop_reset) TRIGGER=$(op e_stop_trigger)
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' $G/$RESET/executions
+until [ "$(estop)" = false ]; do sleep 1; done
 examples/husarion_ugv/inject.sh '{"battery": {"power_supply_health": 2}}'
+until [ "$(status)" = CONFIRMED ]; do sleep 1; done
 curl -s "$G/components/$B/faults" | jq '.items[] | {fault_code, status}'
+until curl -s $G/components/$B/bulk-data/rosbags | jq -e '[.items[] | select(."x-medkit".fault_codes | index("BATTERY_OVERHEAT"))] | length > 0' >/dev/null; do sleep 1; done
 curl -s $G/components/$B/bulk-data/rosbags | jq '.items[] | {id, codes: ."x-medkit".fault_codes}'
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' $G/$TRIGGER/executions
+until [ "$(estop)" = true ]; do sleep 1; done
 curl -s $G/components/panther/data/e_stop | jq .data
 examples/husarion_ugv/inject.sh '{"battery": {"power_supply_health": 0}}'
+until [ "$(curl -s $G/components/$B/data/power_supply_health | jq .data)" = 0 ]; do sleep 1; done
 curl -s "$G/components/$B/faults" | jq '.items[] | {fault_code, status}'
 examples/husarion_ugv/inject.sh '{"battery": {"power_supply_health": 1}}'
+until [ "$(status)" = HEALED ]; do sleep 1; done
 curl -s -X DELETE $G/components/$B/faults/BATTERY_OVERHEAT
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' $G/$RESET/executions
+until [ "$(estop)" = false ]; do sleep 1; done
+curl -s "$G/components/$B/faults" | jq '.items | length'
 ```
 
 Health OVERHEAT confirms `BATTERY_OVERHEAT`, and the fault manager records a bag of it, listed
 under the battery component. The e-stop trigger puts the e-stop on. Health UNKNOWN is no reading:
 the fault stays `CONFIRMED`. Health GOOD heals it (the fault manager needs a few report intervals),
-the `DELETE` acknowledges it and removes it from the list, and the reset takes the e-stop off.
-The e2e runs these steps (`E2E_SKIP` token `battery`).
+the `DELETE` acknowledges it and removes it from the list (the last request prints 0), and the
+reset takes the e-stop off. The `until` lines wait for what the line before them started. The e2e
+runs this block as written, on a fresh stack, and then every step again with its own checks
+(`E2E_SKIP` token `battery`).
 
 ## Recordings
 

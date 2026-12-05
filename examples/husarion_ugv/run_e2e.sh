@@ -29,8 +29,7 @@
 # E2E_SKIP=main,inject,battery,extra,state leaves out the main stage, the stage of the refused and
 # withdrawn patches, the battery fault stage, the recording settings stage and the recording state
 # stage; the quick start, the start and the agent stage always run.
-# The run ends with a line that says "0 failed". E2E_KEEP_GOING=1 records a failed check and
-# carries on; the run then ends with the list of failed checks and exit status 1.
+# The run ends with a line that says "0 failed".
 # The variables set for the checks are read inside eval strings.
 # shellcheck disable=SC2034
 set -eEuo pipefail
@@ -65,14 +64,9 @@ PASSED=0
 log() { echo "[e2e] $*"; }
 skipped() { case ",${E2E_SKIP:-}," in *",$1,"*) return 0 ;; esac; return 1; }
 ok() { PASSED=$((PASSED + 1)); echo "  ok: $*"; }
-FAILED_CHECKS=()
 die() {
-  echo "  FAILED: $*" >&2
-  if [ "${E2E_KEEP_GOING:-0}" = 1 ]; then
-    FAILED_CHECKS+=("$*")
-    return 0
-  fi
   trap - ERR
+  echo "  FAILED: $*" >&2
   echo "--- medkit log" >&2
   "${SIM[@]}" logs --tail 60 medkit >&2 || true
   echo "--- gazebo log" >&2
@@ -85,7 +79,7 @@ trap 'die "a command failed at line $LINENO"' ERR
 wait_for() {
   local deadline=$((SECONDS + $2))
   until eval "$3" >/dev/null 2>&1; do
-    [ "$SECONDS" -lt "$deadline" ] || { die "$1 (timed out after $2 s)"; return 0; }
+    [ "$SECONDS" -lt "$deadline" ] || die "$1 (timed out after $2 s)"
     sleep 0.5
   done
   ok "$1"
@@ -95,6 +89,7 @@ check() {
 }
 
 cleanup() {
+  [ -z "${ENV_FILE:-}" ] || rm -f "$ENV_FILE"
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
@@ -124,6 +119,28 @@ fault_absent() {
   local item
   item=$(fault_item "$1" "$2") || return 1
   [ -z "$item" ]
+}
+# True when the list was read and the fault is not in that status (or not listed).
+fault_not() { # <component> <code> <status>
+  local item
+  item=$(fault_item "$1" "$2") || return 1
+  [ "$(jq -r '.status // empty' <<<"$item")" != "$3" ]
+}
+# True when the injector (inject.sh, or INJECTOR) exits 1 and its message has the text.
+refused() { # <patch> <text>
+  local out rc=0
+  out=$(${INJECTOR:-inject} "$1" 2>&1) || rc=$?
+  [ "$rc" = 1 ] && grep -q "$2" <<<"$out"
+}
+# True when the recording list was read and is empty.
+bags_none() {
+  local ids
+  ids=$(bag_ids "$1") || return 1
+  [ -z "$ids" ]
+}
+# True when the log of a stand-in run was read and does not have the text.
+fake_log_lacks() {
+  grep -q 'flushing buffer' <<<"$FAKE_LOG" && ! grep -q "$1" <<<"$FAKE_LOG"
 }
 passed_count() { data_value "$RID" fault_report_counts | jq -r --arg c "$1" '.[$c].passed // 0'; }
 # Publishers of the battery state on the graph, seen from the Medkit container.
@@ -206,6 +223,8 @@ fake_stop() { # <never|complete|die|failstore|discard|failopen> [seconds after w
   docker rm -f "$name" >/dev/null
 }
 inject() { COMPOSE_PROJECT_NAME=$PROJECT "$SIM_DIR/inject.sh" "$1"; }
+# inject.sh as a caller with no ROBOT_MODEL_NAME in the environment runs it.
+inject_unset() { env -u ROBOT_MODEL_NAME COMPOSE_PROJECT_NAME=$PROJECT "$SIM_DIR/inject.sh" "$1"; }
 # holds <description> <driver states> <command>: the command is true at every poll until
 # the plugin received that many more driver states (20 Hz from the virtual UGV).
 holds() {
@@ -213,8 +232,8 @@ holds() {
   target=$(($(data_value "$RID" driver_state_messages) + $2))
   deadline=$((SECONDS + 60))
   while [ "$(data_value "$RID" driver_state_messages)" -lt "$target" ]; do
-    eval "$3" >/dev/null 2>&1 || { die "$1"; return 0; }
-    [ "$SECONDS" -lt "$deadline" ] || { die "$1 (the driver states stopped)"; return 0; }
+    eval "$3" >/dev/null 2>&1 || die "$1"
+    [ "$SECONDS" -lt "$deadline" ] || die "$1 (the driver states stopped)"
     sleep 0.25
   done
   ok "$1"
@@ -287,6 +306,15 @@ if [ "$MODEL" = panther ] && [ "$NS" = panther ]; then
   # The output of the block holds the build log of compose too; the answer is the JSON object.
   QUICK_JSON=$(sed -n '/^{$/,/^}$/p' <<<"$QUICK_OUT")
   check "its request answers a list of faults as JSON" "jq -e '.items | type == \"array\"' <<<\"\$QUICK_JSON\""
+  # The battery walk-through of the README, as written, on the stack the quick start started.
+  # shellcheck disable=SC2016
+  WALK=$(sed -n '/^## Battery fault$/,/^## /p' "$SIM_DIR/README.md" | sed -n '/^```bash$/{:a;n;/^```$/q;p;ba}' | sed "s/localhost:8080/localhost:$PORT/")
+  check "the README has a battery walk-through" "[ -n \"\$WALK\" ]"
+  rc=0
+  WALK_OUT=$(cd "$SIM_DIR/../.." && COMPOSE_PROJECT_NAME=$PROJECT timeout 600 bash -eu -c "$WALK") || rc=$?
+  check "the battery walk-through of the README runs to its end" "[ \"$rc\" = 0 ]"
+  check "its last list of faults is empty after the acknowledgement" "[ \"\$(tail -n 1 <<<\"\$WALK_OUT\")\" = 0 ]"
+  check "and it left the e-stop off" "[ \"\$(data_value $RID e_stop)\" = false ]"
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 else
   log "the quick start of the README is for the default Panther: skipped for $MODEL, namespace '$NS'"
@@ -295,24 +323,24 @@ fi
 
 # A stop while a recording is open exits nonzero when the recording did not complete.
 fake_stop never
-check "a stop with a recording that never completes exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "a stop with a recording that never completes exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log names the fault" "grep -q FAKE_FAULT <<<\"\$FAKE_LOG\""
 # The stand-in logs the end of the recording once the stop began, then exits 3: only the
 # fault manager's own exit status can fail the stop.
 fake_stop die
-check "a stop with a fault manager that dies in a recording exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "a stop with a fault manager that dies in a recording exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says the fault manager exited with its status during the recording" \
   "grep -q 'the fault manager exited with status 3 during the recording of FAKE_FAULT' <<<\"\$FAKE_LOG\""
-check "and not that the recording did not complete" "! grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+check "and not that the recording did not complete" "fake_log_lacks 'did not complete'"
 fake_stop failstore
-check "a stop whose recording fails to store during the stop exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "a stop whose recording fails to store during the stop exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says the recording was not kept" "grep -q 'the recording of FAKE_FAULT was not kept' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
 check "a stop after a recording was discarded exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop failopen
-check "a stop in the recording that follows a failed attempt waits for it and exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "a stop in the recording that follows a failed attempt waits for it and exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says the recording did not complete" "grep -q 'did not complete' <<<\"\$FAKE_LOG\""
 # A process that ends takes the container down with its own status; the open recording gets its window.
 fake_stop never 3
@@ -321,7 +349,7 @@ check "the log names the gateway" "grep -q 'the gateway exited with status 5' <<
 check "and the recording that did not complete" "grep -q 'did not complete' <<<\"\$FAKE_LOG\""
 fake_stop complete 3
 check "the gateway ending in a recording that completes exits with the gateway's status" "[ \"\$FAKE_RC\" = 5 ]"
-check "the stand-in fault manager got its stop and the recording was not cut" "! grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+check "the stand-in fault manager got its stop and the recording was not cut" "fake_log_lacks 'did not complete'"
 fake_stop complete 3 0
 check "a gateway that ends with status 0 still takes the container down with status 1" "[ \"\$FAKE_RC\" = 1 ]"
 
@@ -409,7 +437,11 @@ unreadable_topics() {
   done
   [ "$total" -gt 0 ]
 }
-missing_packages() { "${SIM[@]}" logs --since 30s medkit 2>&1 | grep -c "package '.*' not found" || true; }
+missing_packages() {
+  local out
+  out=$("${SIM[@]}" logs --since 30s medkit 2>&1) || return 1
+  grep -c "package '.*' not found" <<<"$out" || true
+}
 # Every stamped topic of the robot carries Gazebo's clock. Sim time starts near 0 and the system
 # clock is at 1.7e9 s, so 10 s (sim time; covers the echo's own start-up) tells the two apart.
 STAMP_BOUND=10
@@ -455,7 +487,7 @@ check "no item of the driver is named like its id" "gw components/$DRV_ID/data |
 # the commands and the on-change e-stop topic as well as the streams.
 TRIGGER=$(op_path e_stop_trigger) || TRIGGER=""
 check "an e_stop_trigger operation is listed ($TRIGGER)" "[ -n \"$TRIGGER\" ]"
-check "no recording exists before the first fault" "[ -z \"\$(bag_ids $DRV_ID)\" ]"
+check "no recording exists before the first fault" "bags_none $DRV_ID"
 drive
 inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
 wait_for "${DRV_CODE}_OVERHEAT is confirmed under $DRV_ID" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
@@ -555,7 +587,7 @@ kill_in_window() { # <pattern> <name> <publishers keep running: yes|no>
   cid=$(medkit_cid)
   "${SIM[@]}" exec -T medkit pkill -f "$1" || true
   wait_for "the container exits after the $2 was killed" 90 "[ \"\$(docker inspect -f '{{.State.Status}}' $cid)\" = exited ]"
-  check "it exits nonzero" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $cid)\" != 0 ]"
+  check "it exits nonzero" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $cid)\" -gt 0 ]"
   check "its log names the $2" "docker logs $cid 2>&1 | grep 'the $2 exited with status' >/dev/null"
   "${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
   medkit_back
@@ -604,8 +636,8 @@ write_error_then_stop
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 
 # A patch the publisher cannot use is refused: inject.sh exits nonzero and the publisher keeps publishing.
-check "a patch with a number in place of a driver is refused" "! inject '{\"drivers\": {\"$DRV\": 5}}'"
-check "a patch with a misspelt field is refused" "! inject '{\"drivers\": {\"$DRV\": {\"fault_flagg\": {\"overheat\": true}}}}'"
+check "a patch with a number in place of a driver is refused" "refused '{\"drivers\": {\"$DRV\": 5}}' 'refused the patch'"
+check "a patch with a misspelt field is refused" "refused '{\"drivers\": {\"$DRV\": {\"fault_flagg\": {\"overheat\": true}}}}' 'refused the patch'"
 holds "the plugin keeps receiving driver states after the refused patches" 40 "true"
 check "a valid patch is still accepted" "inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 
@@ -616,20 +648,56 @@ if ! skipped inject; then
 # A driver that the model does not have is refused, and nothing reaches the plugin.
 if [ "$MODEL" = panther ]; then OTHER=default; else OTHER=front; fi
 check "a patch for the driver '$OTHER', which the $MODEL does not have, is refused" \
-  "! inject '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}'"
-holds "the refused patch changed nothing: no message with an unknown driver arrives" 40 \
+  "refused '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
+check "a driver name with a space is refused, not split into two names" \
+  "refused '{\"drivers\": {\"front rear\": {\"fault_flag\": {\"overheat\": true}}}}' 'is not a driver name'"
+check "an empty driver name is refused" "refused '{\"drivers\": {\"\": {\"fault_flag\": {\"overheat\": true}}}}' 'is not a driver name'"
+holds "the refused patches changed nothing: no message with an unknown driver arrives" 40 \
   "[ \"\$(data_value $RID unknown_driver_messages)\" = 0 ]"
 
 # The virtual UGV follows Gazebo's clock: while the simulation stands still it reads no patch. The
 # patch is withdrawn when inject.sh gives up, so it does not apply when the clock runs again.
 "${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
 check "a patch is not read while the simulation stands still: inject.sh exits 1" \
-  "! inject '{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}'"
+  "INJECT_WAIT_S=3 refused '{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}' 'withdrawn'"
 "${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
 wait_for "the plugin receives driver states after the simulation runs again" 60 \
   "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
-holds "the withdrawn patch does not apply when the simulation runs again" 40 \
-  "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" != CONFIRMED ]"
+holds "the withdrawn patch does not apply when the simulation runs again" 40 "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
+
+# The publisher claims a patch and is held past the wait of inject.sh: inject.sh reports the patch
+# applied once the publisher is released, and the patch applied. A patch is applied or withdrawn, never both.
+"${SIM[@]}" exec -T medkit touch /tmp/ugv_ctl/hold || die "the hold file was not created"
+HELD_OUT=$(mktemp)
+(
+  rc=0
+  INJECT_WAIT_S=3 inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}" >"$HELD_OUT" 2>&1 || rc=$?
+  echo "rc=$rc" >>"$HELD_OUT"
+) &
+HELD_PID=$!
+wait_for "the publisher claimed the patch and holds it" 30 "\"\${SIM[@]}\" exec -T medkit test -e /tmp/ugv_ctl/held"
+wait_for "inject.sh is past its wait and knows the publisher has the patch" 30 "grep -q 'has the patch' $HELD_OUT"
+check "the claimed patch is not applied while it is held" "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
+"${SIM[@]}" exec -T medkit rm /tmp/ugv_ctl/hold || die "the hold file was not removed"
+wait $HELD_PID
+check "inject.sh reports the claimed patch as applied and exits 0" "grep -q 'took the patch as the wait ended' $HELD_OUT && grep -qx 'rc=0' $HELD_OUT"
+wait_for "the claimed patch applied: ${DRV_CODE}_OVERHEAT is confirmed" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
+rm -f "$HELD_OUT"
+heal
+
+# inject.sh takes the drivers from the model of the running container. A container started as a Lynx
+# through a .env file, with no variable in the caller's environment, accepts default and refuses front.
+if [ "$MODEL" = panther ]; then
+  ENV_FILE="$SIM_DIR/.env"
+  printf 'ROBOT_MODEL_NAME=lynx\n' >"$ENV_FILE"
+  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || { rm -f "$ENV_FILE"; die "medkit did not start as a Lynx"; }
+  check "the container runs as a Lynx" "[ \"\$(\"\${SIM[@]}\" exec -T medkit printenv ROBOT_MODEL_NAME)\" = lynx ]"
+  check "with the variable unset, the driver default of the running Lynx is accepted" "inject_unset '{\"drivers\": {\"default\": {\"voltage\": 41.5}}}'"
+  check "with the variable unset, the driver front is refused as the Lynx has none" \
+    "INJECTOR=inject_unset refused '{\"drivers\": {\"front\": {\"voltage\": 41.5}}}' 'has no driver .front.'"
+  rm -f "$ENV_FILE"
+  settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+fi
 
 fi
 
@@ -836,8 +904,18 @@ fi
 log "agent: on by default, idle until paired, off with HUSARION_SIM_AGENT=0"
 agent_cid() { "${SIM[@]}" ps -q agent; }
 agent_cid_all() { "${SIM[@]}" ps -aq agent; }
+# True when the list of agent containers was read and is empty.
+agent_none() {
+  local ids
+  ids=$(agent_cid_all) || return 1
+  [ -z "$ids" ]
+}
 # Established TCP sockets (state 01) in the agent container's network namespace.
-agent_connections() { "${SIM[@]}" exec -T agent bash -c 'cat /proc/net/tcp /proc/net/tcp6' | awk '$4 == "01"' | wc -l; }
+agent_connections() {
+  local sockets
+  sockets=$("${SIM[@]}" exec -T agent bash -c 'cat /proc/net/tcp /proc/net/tcp6') || return 1
+  awk '$4 == "01"' <<<"$sockets" | wc -l
+}
 # Processes of the agent binary; the bracket keeps the pattern from matching this command's own line.
 agent_processes() { "${SIM[@]}" exec -T agent bash -c "grep -l '[s]elfpatch-agent' /proc/[0-9]*/cmdline 2>/dev/null | wc -l"; }
 agent_log() { "${SIM[@]}" logs --no-log-prefix agent 2>&1; }
@@ -858,14 +936,10 @@ check "the idle agent still has no connection and no agent process" \
 
 export HUSARION_SIM_AGENT=0
 "${SIM[@]}" up -d >/dev/null 2>&1 || die "up with HUSARION_SIM_AGENT=0 failed"
-check "with HUSARION_SIM_AGENT=0 the agent container is gone" "[ -z \"\$(agent_cid_all)\" ]"
+check "with HUSARION_SIM_AGENT=0 the agent container is gone" agent_none
 check "the example is still up without it" "gw health"
 "${SIM[@]}" up -d >/dev/null 2>&1 || die "the second up with HUSARION_SIM_AGENT=0 failed"
-check "a second up with HUSARION_SIM_AGENT=0 starts no agent" "[ -z \"\$(agent_cid_all)\" ]"
+check "a second up with HUSARION_SIM_AGENT=0 starts no agent" agent_none
 unset HUSARION_SIM_AGENT
 
-log "$PASSED passed, ${#FAILED_CHECKS[@]} failed"
-if [ "${#FAILED_CHECKS[@]}" -gt 0 ]; then
-  printf '  FAILED: %s\n' "${FAILED_CHECKS[@]}" >&2
-  exit 1
-fi
+log "$PASSED passed, 0 failed"
