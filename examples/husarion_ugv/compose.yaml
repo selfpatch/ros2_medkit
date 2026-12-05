@@ -46,9 +46,12 @@ x-ros-env: &ros-env
   ROBOT_NAMESPACE: ${ROBOT_NAMESPACE-${ROBOT_MODEL_NAME:-panther}}
 
 services:
+  # Husarion's image without its battery bridge, see gazebo/Dockerfile.
   gazebo:
-    image: husarion/husarion-ugv-gazebo:jazzy-2.3.2-20260622
-    # The image has no other platform.
+    build:
+      context: gazebo
+    image: ros2-medkit-husarion-ugv-gazebo:local
+    # The image has no other platform; the build follows it.
     platform: linux/amd64
     environment: *ros-env
     command: >-
