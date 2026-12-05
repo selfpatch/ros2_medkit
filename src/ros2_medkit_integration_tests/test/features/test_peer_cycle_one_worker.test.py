@@ -20,7 +20,9 @@ serves A's own node, ros2_medkit_gateway, and routes it to A. A gets it back
 from B, renamed to gateway_b__ros2_medkit_gateway, and routes that to B. A has
 one HTTP worker. A request to A for the renamed app holds that worker while it
 waits on B, so a request B sent back to A would wait for it until the forward
-timeout. B must answer 508 without sending it.
+timeout. B must answer 508 without sending it. A refresh that reads such an
+echo's resources from a peer gets that 508 too; it skips the echo and still
+merges the rest of the peer.
 """
 
 import time
@@ -133,6 +135,14 @@ class TestPeerCycleOneWorker(unittest.TestCase):
         response = requests.get(f'{A_URL}/{LOOP_DATA}', timeout=60)
         self.assertEqual(response.status_code, 508, response.text)
         self.assertEqual(response.json().get('vendor_code'), 'x-medkit-peer-loop', response.text)
+
+    def test_a_peer_whose_list_holds_an_echo_round_the_cycle_is_still_merged(self):
+        # B renames its own node as A reports it back. Reading that echo's
+        # operations from B goes round the cycle and is refused with 508; the
+        # rest of B's list must still be merged, so A lists the echo too.
+        _wait_for(
+            lambda: 'gateway_a__gateway_b_node' in _app_ids(A_URL),
+            "A never merged B's list with B's echo of its own node in it")
 
 
 @launch_testing.post_shutdown_test()

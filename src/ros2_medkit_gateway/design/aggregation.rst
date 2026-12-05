@@ -1084,7 +1084,9 @@ answers ``508`` ``x-medkit-peer-loop`` and does not forward. The peer's id is
 checked before sending because every worker of that peer may be waiting on this
 gateway: a request queued there would wait until the forward timeout. A peer
 whose id is not known yet (no health check answered) is caught when the request
-reaches it.
+reaches it. A peer fetch that reads an entity's resources and gets this ``508``
+treats the entity as unreachable (``kEntityUnreachable``): the entity is kept
+without them, and the rest of the peer is merged.
 
 **Entity collection endpoints** (``GET /api/v1/areas``, ``/components``,
 ``/apps``, ``/functions``) serve from the local entity cache, which is

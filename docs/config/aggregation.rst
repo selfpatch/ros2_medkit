@@ -841,7 +841,9 @@ first such refusal is logged as a warning. That happens only when gateways
 aggregate each other, directly or through others (A -> B -> A, A -> B -> C ->
 A): each then routes some entities to the other, and the same entities are
 reachable through two gateways. That is a configuration error. Aggregate in
-one direction only, as in the topologies above.
+one direction only, as in the topologies above. While the cycle stays, a
+refresh that reads such an entity's resources from a peer gets the same
+``508``; it keeps the entity without them and merges the rest of that peer.
 
 If a peer request fails during fan-out (peer unreachable or non-2xx response),
 or a peer is not asked because its last health check failed, the response body

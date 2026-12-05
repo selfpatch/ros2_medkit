@@ -1001,7 +1001,7 @@ struct SubResponse {
   enum class Kind {
     kBody,               ///< `body` holds the parsed response
     kRouteAbsent,        ///< the peer does not offer this route; carry on without it
-    kEntityUnreachable,  ///< the peer named this entity and says it cannot be reached
+    kEntityUnreachable,  ///< the peer named this entity and cannot reach it, or only round a cycle
     kIncomplete,         ///< part of the picture could not be read; `error` says why
   };
 
@@ -1019,6 +1019,17 @@ bool says_not_responding(const std::string & body) {
   }
   auto parsed = nlohmann::json::parse(body, nullptr, false);
   return !parsed.is_discarded() && parsed.is_object() && parsed.value("error_code", "") == ERR_NOT_RESPONDING;
+}
+
+/**
+ * @brief True for a SOVD error body carrying the ``x-medkit-peer-loop`` vendor code.
+ */
+bool says_peer_loop(const std::string & body) {
+  if (judge_peer_json(body) != PeerJsonShape::kAcceptable) {
+    return false;
+  }
+  auto parsed = nlohmann::json::parse(body, nullptr, false);
+  return !parsed.is_discarded() && parsed.is_object() && parsed.value("vendor_code", "") == ERR_X_MEDKIT_PEER_LOOP;
 }
 
 /**
@@ -1059,8 +1070,12 @@ SubResponse read_sub_response(const PeerReply & reply, const std::string & peer_
     out.kind = SubResponse::Kind::kRouteAbsent;
     return out;
   }
-  if (result->status == 504 && says_not_responding(result->body) &&
-      (kind == RouteKind::kAddressableDetail || kind == RouteKind::kNestedCollection)) {
+  // A 508 loop names an entity the peer routes back to a gateway already on the
+  // path: an echo through a cycle of peers. Its detail cannot be read here, the
+  // rest of the peer can.
+  const bool unreachable = (result->status == 504 && says_not_responding(result->body)) ||
+                           (result->status == 508 && says_peer_loop(result->body));
+  if (unreachable && (kind == RouteKind::kAddressableDetail || kind == RouteKind::kNestedCollection)) {
     out.kind = SubResponse::Kind::kEntityUnreachable;
     return out;
   }
@@ -1690,9 +1705,9 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
       } else if (ops.kind == SubResponse::Kind::kBody) {
         parse_operations_into(ops.body, app, budget);
       }
-      // kEntityUnreachable: the App is retained and its gateway is silent, so
-      // the peer answers for it rather than proxying. It keeps what the peer
-      // already reported; there is nothing further to read.
+      // kEntityUnreachable: the App's gateway is silent, or reached only round a
+      // cycle of peers. It keeps what the peer already reported; there is
+      // nothing further to read.
 
       const std::string data_route = "/apps/" + app.id + "/data";
       auto data = read_sub_response(get_capped(link, admission, std::string(API_PREFIX) + data_route, no_fan_out),
