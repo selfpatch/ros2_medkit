@@ -82,14 +82,18 @@ docker run -d --name gateway --network plc-demo -p 8080:8080 \
       # Poll before gateway_node starts: 'ros2 service list' also lists names
       # that only a client opened, and the gateway opens such clients.
       # The deadline is 30 s. The host waits 90 s, so it outlasts this wait.
+      # The listing that shows the service is the answer: a second listing
+      # right after it can come back without the service.
       fm_deadline=\$((SECONDS + 30))
+      fm_listed=0
       while [ \$SECONDS -lt \$fm_deadline ]; do
         if ros2 service list 2>/dev/null | grep -q '/fault_manager/report_fault'; then
+          fm_listed=1
           break
         fi
         sleep 0.2
       done
-      if ! ros2 service list 2>/dev/null | grep -q '/fault_manager/report_fault'; then
+      if [ \$fm_listed -ne 1 ]; then
         echo 'ERROR: fault_manager_node did not advertise /fault_manager/report_fault within 30s.' >&2
         echo 'Last lines of /var/lib/ros2_medkit/fault_manager.log:' >&2
         tail -n 20 /var/lib/ros2_medkit/fault_manager.log >&2 || true
