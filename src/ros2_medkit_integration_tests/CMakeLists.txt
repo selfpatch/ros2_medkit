@@ -426,7 +426,9 @@ if(BUILD_TESTING)
     test_token_semantics 300
     test_renamed_peer_entity_forwarding 300
     test_peer_stand_in_forwarding 300
-    test_grouping_forwarded_goal_routing 300)
+    test_grouping_forwarded_goal_routing 300
+    # Four fault managers start one after another, and the free-space case records 24 MiB.
+    test_retention_runtime 300)
   # Names actually matched against a discovered test_name in the two loops
   # below. Checked against _MEDKIT_TEST_TIMEOUT_OVERRIDES itself after both
   # loops finish - see the FATAL_ERROR check at the end of this block - so a

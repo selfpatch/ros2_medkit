@@ -23,6 +23,26 @@ using namespace std::chrono_literals;
 
 namespace ros2_medkit_gateway::ros2 {
 
+namespace {
+
+/// The code of a rejection by a node that answered. A described parameter is read-only only by its descriptor: a
+/// reason may quote a name or a value that contains the words.
+ParameterErrorCode rejection_code(const std::string & reason,
+                                  const std::optional<rcl_interfaces::msg::ParameterDescriptor> & descriptor) {
+  const bool read_only_text = reason.find("read-only") != std::string::npos ||
+                              reason.find("read only") != std::string::npos ||
+                              reason.find("is read_only") != std::string::npos;
+  if (descriptor ? descriptor->read_only : read_only_text) {
+    return ParameterErrorCode::READ_ONLY;
+  }
+  if (reason.find("type") != std::string::npos) {
+    return ParameterErrorCode::TYPE_MISMATCH;
+  }
+  return ParameterErrorCode::INVALID_VALUE;
+}
+
+}  // namespace
+
 Ros2ParameterTransport::Ros2ParameterTransport(rclcpp::Node * node, double service_timeout_sec,
                                                double negative_cache_ttl_sec, std::size_t client_cache_size,
                                                std::size_t defaults_cache_size, const std::string & client_node_name)
@@ -636,6 +656,10 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
         return result;
       }
       auto current_value = node_->get_parameter(param_name).get_parameter_value();
+      const rcl_interfaces::msg::ParameterDescriptor descriptor = node_->describe_parameter(param_name);
+      // A dynamically typed parameter takes the JSON's own type, as on a remote node.
+      const rclcpp::ParameterType hint_type =
+          descriptor.dynamic_typing ? rclcpp::ParameterType::PARAMETER_NOT_SET : current_value.get_type();
       // Conversion runs in its own try so a value the CLIENT sent that cannot
       // become this parameter's type reports as INVALID_VALUE (400), not as the
       // INTERNAL_ERROR (500) the outer catch would give it. A heterogeneous
@@ -644,7 +668,7 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
       // fault.
       rclcpp::ParameterValue param_value;
       try {
-        param_value = json_to_parameter_value(value, current_value.get_type());
+        param_value = json_to_parameter_value(value, hint_type);
       } catch (const std::exception & e) {
         result.success = false;
         result.error_message = "Value cannot be converted for parameter '" + param_name + "': " + e.what();
@@ -655,7 +679,7 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
       if (!set_result.successful) {
         result.success = false;
         result.error_message = set_result.reason;
-        result.error_code = ParameterErrorCode::INVALID_VALUE;
+        result.error_code = rejection_code(set_result.reason, descriptor);
         return result;
       }
       json param_obj;
@@ -725,8 +749,24 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
                      param_name.c_str(), node_name.c_str());
       }
     }
+    // The descriptor, best-effort like the pre-read: a failed or empty describe leaves the conversion and the
+    // rejection classification as they are without it.
+    std::optional<rcl_interfaces::msg::ParameterDescriptor> descriptor;
+    {
+      auto describe_future = client->describe_parameters({param_name});
+      if (spin_for(describe_future) == rclcpp::FutureReturnCode::SUCCESS) {
+        const auto & descriptors = describe_future.get();
+        if (!descriptors.empty()) {
+          descriptor = descriptors[0];
+        }
+      } else if (node_) {
+        RCLCPP_DEBUG(node_->get_logger(), "Describe of '%s' on node '%s' did not complete (continuing without it)",
+                     param_name.c_str(), node_name.c_str());
+      }
+    }
     rclcpp::ParameterType hint_type = rclcpp::ParameterType::PARAMETER_NOT_SET;
-    if (!current_params.empty()) {
+    // A dynamically typed parameter takes the JSON's own type, so the node validates what the client sent.
+    if (!current_params.empty() && !(descriptor && descriptor->dynamic_typing)) {
       hint_type = current_params[0].get_type();
     }
 
@@ -784,19 +824,10 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
     }
 
     if (!results[0].successful) {
-      // Legitimate rejection by a RESPONSIVE node (read-only / type / invalid value):
-      // classify by reason, NOT a timeout.
+      // Legitimate rejection by a RESPONSIVE node (read-only / type / invalid value), NOT a timeout.
       result.success = false;
       result.error_message = results[0].reason;
-      const auto & reason = results[0].reason;
-      if (reason.find("read-only") != std::string::npos || reason.find("read only") != std::string::npos ||
-          reason.find("is read_only") != std::string::npos) {
-        result.error_code = ParameterErrorCode::READ_ONLY;
-      } else if (reason.find("type") != std::string::npos) {
-        result.error_code = ParameterErrorCode::TYPE_MISMATCH;
-      } else {
-        result.error_code = ParameterErrorCode::INVALID_VALUE;
-      }
+      result.error_code = rejection_code(results[0].reason, descriptor);
       return result;
     }
 

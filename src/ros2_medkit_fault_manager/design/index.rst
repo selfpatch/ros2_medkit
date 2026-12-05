@@ -655,18 +655,20 @@ except ``capture_priorities``:
   the outcome is unknown and returns nothing, so a committed removal leaves the directory without a
   row, as in the store path. It does not advance a delete generation: the age of a fault whose
   recording is still in flight was just restarted by its FAILED report.
-- ``evict_one_for_space(priority_limit, last_resort_recording_id)``: one removal step of the
-  free-space floor. It reads ``get_all_rosbag_files`` once, ranks every recording whose priority is at
-  most ``priority_limit`` in the eviction order below (``INT64_MAX`` for no limit), picks the first one
-  that is not ``last_resort_recording_id``, or that one when it is the only candidate, and removes
-  every link of it in one change set. It returns a ``SpaceStep``: ``kRemoved`` with the directory
+- ``evict_one_for_space(new_recording_id)``: one removal step of the free-space floor. It loads the
+  policy snapshot once; from it come the limit and the order. The limit is the priority of
+  ``new_recording_id`` (``stored_recording_priority``, from its rows), or none when the id is empty (the
+  periodic pass); a new recording no row names any more ends the step with ``kNoCandidate``. It reads
+  ``get_all_rosbag_files`` once, ranks every recording whose priority is at most the limit in the
+  eviction order below, picks the first one that is not ``new_recording_id``, or that one when it is
+  the only candidate, and removes every link of it in one change set. It returns a ``SpaceStep``: ``kRemoved`` with the directory
   (``RemovalReason::kFreeSpace``), ``kNoCandidate`` when no candidate is left, or ``kFailed``. A read
   or apply failure logs one WARN and returns ``kFailed``; ``RosbagCommitInDoubt`` logs one WARN that
   the outcome is unknown and returns ``kFailed``, so the directory stays. It never reads the free
   space: that is a file system call.
-- ``has_space_candidate(priority_limit)``: the same choice without the removal, for the open-time
-  floor check. A failed read answers true and logs nothing.
-- ``fault_priority(fault_code)``: the priority of the fault's rule, 0 unless ``kConfigured``.
+- ``has_space_candidate_for_fault(fault_code)``: the same choice without the removal, for the open-time
+  floor check, with the priority of the fault's rule (0 unless ``kConfigured``) as the limit, both from
+  one policy snapshot. A failed read answers true and logs one WARN.
 - ``capture_priorities(fault_codes)``: the priorities of captures in the capture queue, without the
   retention mutex, so a capture pick does not wait behind a store, a floor pass or a sweep that
   holds it during its storage calls. It loads the policy snapshot once with ``std::atomic_load``,
@@ -709,8 +711,49 @@ alone. ``core::find_differences`` compares, per applying section, the loader's n
 sets, and counts a name the loader produced twice as moved. Any difference, or a shifted retention key, makes the constructor throw, so the process exits
 with code 1, also with rosbag capture off.
 
-The node declares each retention override as a read-only parameter with its own value. An invalid
-retention configuration degrades the node: the policy stays unset and the node reports
+The node declares each retention override as a dynamically typed parameter with its own value, and
+``min_free_disk_mb`` and ``sweep_interval_sec`` with the parser's defaults when they are not given. It
+keeps the keys given at startup or changed since (``retention_given_``): only these reach the parser, so
+the two default declarations do not configure the retention.
+
+**Runtime changes.** ``FaultManagerNode::on_retention_params_set`` is the node's one on-set parameter
+callback (handle ``retention_params_handle_``), registered last in the constructor. It passes every name
+outside ``snapshots.rosbag.retention.``. It refuses a ``PARAMETER_NOT_SET`` value: rclcpp would undeclare
+the dynamically typed parameter. It refuses a set that holds retention names and other names: a callback
+rclcpp runs after it (the ``use_sim_time`` check) could refuse the others after this one published.
+Otherwise it builds the current values of the kept keys (``get_parameter``)
+and the candidate with the change applied, parses both with ``RetentionPolicy::parse`` and refuses the set
+when the candidate has an error the current values do not have, with those errors as the reason. rclcpp
+calls it before it stores the value and Humble has no post-set callback, so the side effects run here
+after every check passed: a valid candidate is published with ``RosbagRetention::set_policy`` and one
+``retention change`` job is posted to the retention worker; a change that ends degrade arms the retention
+timer, which clears ``ROSBAG_RETENTION_CONFIG_INVALID`` on the executor. The callback makes no storage and
+no file system call. With rosbag capture off it validates and logs that the rules are not used.
+
+The job, ``apply_retention_change``, compares the new state with ``applied_retention_``, the state whose
+caps and status actions it last applied in full (the startup state at first; read and written only on
+the worker). It reads the rosbag rows and the faults once. For each stored fault code it compares
+``RosbagRetention::cap_under`` under both states, with the fault's severity, and passes every code whose
+cap went down to ``RosbagRetention::trim_to_caps`` (the store's cap path, ``cap_changes``, with the codes
+and no new row, in one change set; reason ``kCap``). For each stored fault in CLEARED or HEALED whose
+``deletes_under`` went from keep to delete it calls ``core.run_locked`` with
+``RosbagRetention::apply_status_action_if_current``, which re-reads the fault under the core mutex and acts
+as the status change, the delete generation advanced, only while the fault is still in that status. The
+lock order is core -> retention -> storage, as for a clear from the service. Only when the periodic job
+starts, or ``RetentionPolicy::same_passes`` finds a changed max age, floor or interval, it sets the
+periodic job with the new interval and runs one sweep and one floor pass (``run_retention_passes``); when
+the periodic job stops, it clears it. ``periodic_interval_sec_`` holds the interval set on the worker, so
+a later change back to the applied rules still resets it after a failed job. A failing pass logs its own
+WARN; a failed part (caps, status actions, sweep, floor) then makes the job log one summary WARN naming
+the parts not applied and keep ``applied_retention_``, so a set of the same value retries. Only a job
+with no failure sets ``applied_retention_`` and logs ``Rosbag retention change applied``.
+
+The capture queue (``capture_priorities``), the open-time checks (``admits_new_recording``,
+``RosbagCapture::floor_admits_recording``), the floor pass (``RosbagCapture::floor_bytes()``, read once
+per pass) and the periodic job (``run_retention_passes``) read the snapshot ``set_policy`` publishes, so a
+change reaches them without a copy to refresh.
+
+An invalid retention configuration degrades the node: the policy stays unset and the node reports
 ``ROSBAG_RETENTION_CONFIG_INVALID`` through ``FaultManagerCore::report``. The core calls
 ``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report after its re-read, or the tick), not
 gated by muting or the capture cooldown: the node records the request and arms a wall timer, which
@@ -751,7 +794,7 @@ unavailable never ends that state.
 
 **Protected recordings.** ``protect_recordings`` and ``release_recordings`` set and drop, under the
 retention mutex, the recording ids no removal decision of ``RosbagRetention`` removes: the age sweep,
-``evict_one_for_space`` and ``has_space_candidate`` (through ``space_candidates``), the quota eviction
+``evict_one_for_space`` and ``has_space_candidate_for_fault`` (through ``space_candidates``), the quota eviction
 (``decide_quota`` and ``evict``; the total still counts their sizes, ``admits_new_recording`` does
 not count them as evictable, and when the oldest-first store stays over the quota with protected
 bytes, its WARN names those bytes instead of saying the new recording alone exceeds it), the cap (``cap_changes`` neither counts nor removes them, and takes ``keep_first``'s first recording from
@@ -806,8 +849,7 @@ depends on the path:
   then removes the returned directories on the same thread once the retention mutex is released,
   and logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG. ``now`` is the time the pass
   decided with, read before ``sweep_expired``, not the time of the line.
-- Free-space floor (the retention worker): ``RosbagCapture::run_floor_pass(priority_limit,
-  new_recording_id)``. It measures ``std::filesystem::space(path).available`` of the nearest existing
+- Free-space floor (the retention worker): ``RosbagCapture::run_floor_pass(new_recording_id)``. It measures ``std::filesystem::space(path).available`` of the nearest existing
   directory of the effective storage path (``storage_path``, or the system temp directory), never
   under the retention mutex. While the free space is below the floor it calls
   ``evict_one_for_space``, removes the returned directory on this thread and measures again; it
@@ -829,14 +871,14 @@ depends on the path:
   each pass. Two callers post or run it,
   both on the retention worker thread, so one pass runs at a time: after a store that inserted at least
   one row of its recording (``StoreOutcome::new_rows_stored``; a cap that removed every new row keeps
-  nothing), the store's thread reads the recording's priority and posts
-  ``run_floor_pass(priority, recording_id)``; the periodic job runs ``run_floor_pass(INT64_MAX, "")``
-  after the age sweep. The floor exists only on the node's worker: a ``RosbagCapture`` built with its
-  own inline worker has no floor (``floor_bytes_`` 0), and in degrade the node passes no floor.
+  nothing), the store's thread posts ``run_floor_pass(recording_id)``, and each step reads the
+  recording's priority with the rules it ranks with, so a rules change while the job waits cannot pair
+  an old limit with new priorities; the periodic job runs ``run_floor_pass("")`` after the age sweep. The floor comes from the policy snapshot of the retention: a ``RosbagCapture``
+  built with its own retention has no policy and no floor, and in degrade there is no policy.
 - Open-time floor check (the capture pool, under the node's rosbag mutex): when a recording is about
   to open, after the quota check, ``RosbagCapture::floor_admits_recording`` measures the free space.
-  Below the floor it asks ``fault_priority`` and ``has_space_candidate``; with no candidate the
-  recording does not start and one INFO line names the floor. A fault that joins an open burst is not
+  Below the floor it asks ``has_space_candidate_for_fault``; with no candidate the recording does not
+  start and one INFO line names the floor. A fault that joins an open burst is not
   checked.
 
 **The periodic job.** ``RetentionWorker::set_periodic(interval, job)`` gives the worker thread a
@@ -848,7 +890,7 @@ the thread does not wake on its own; ``clear_periodic()`` returns it to that sta
 ``drain_and_stop()`` ends the wait at once, runs the queued jobs and never the periodic job.
 ``Mode::kInline`` stores no periodic job: it has no thread to wait. The node sets the job last in its
 constructor, only when the policy is valid and ``runs_periodic()`` (``sweeps()`` or a
-``min_free_disk_mb`` above 0), with ``sweep_interval_sec``. The job runs the age sweep when
+``min_free_disk_mb`` above 0), with ``sweep_interval_sec``; a runtime change sets it again or clears it. The job runs the age sweep when
 ``sweeps()``, then the floor pass. The startup policy line ends with ``sweep: off`` or
 ``sweep: every <n> s`` from the same ``runs_periodic()``, then ``floor: off`` or ``floor: <n> MB``.
 

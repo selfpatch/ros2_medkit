@@ -167,6 +167,11 @@ void FaultManagerCore::record_transition(const char * transition, const fd::Faul
   audit_transition(transition, fault, source_id, occurred_at_ns);
 }
 
+void FaultManagerCore::run_locked(const std::function<void()> & fn) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  fn();
+}
+
 void FaultManagerCore::tick(int64_t wall_now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
   const int64_t auto_confirm_period_ns = seconds_to_ns(kAutoConfirmPeriodSec);

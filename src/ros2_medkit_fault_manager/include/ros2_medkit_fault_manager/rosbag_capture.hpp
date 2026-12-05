@@ -91,7 +91,8 @@ class RosbagCapture {
 
   /// Create rosbag capture on a retention and a worker the caller owns, as the fault manager
   /// node does. The caller drains @p retention_worker after stop() and before it destroys this
-  /// capture: a floor pass posted to it runs on this capture. config.min_free_disk_mb sets the floor.
+  /// capture: a floor pass posted to it runs on this capture. The policy snapshot of @p retention
+  /// sets the floor (min_free_disk_mb), read at each check and pass.
   /// @param retention Retention decisions over @p storage
   /// @param retention_worker Removes the directories a clear frees, runs the floor passes
   RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const RosbagConfig & config,
@@ -147,13 +148,15 @@ class RosbagCapture {
 
   /// One pass of the free-space floor (min_free_disk_mb). Runs only on the retention worker thread,
   /// so one pass runs at a time. While the measured free space is below the floor, it takes one
-  /// core::RosbagRetention::evict_one_for_space() step at @p priority_limit, removes the directory
-  /// and measures again. @p new_recording_id is the recording just stored, deleted only when nothing
-  /// else is left; its drop is logged with the drop line. Ends with one DEBUG line
+  /// core::RosbagRetention::evict_one_for_space() step, removes the directory and measures again.
+  /// @p new_recording_id is the recording just stored: each step takes its priority as the limit, and
+  /// deletes it only when nothing else is left; its drop is logged with the drop line. Empty for the
+  /// periodic pass, which has no limit. Ends with one DEBUG line
   /// `floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|false> source=<filesystem|test-capacity>`,
   /// and with one WARN when it stops below the floor because nothing is left to delete. Does nothing
-  /// when the floor is off.
-  void run_floor_pass(int64_t priority_limit, const std::string & new_recording_id);
+  /// when the floor is off. False when a step failed in the storage or the free space could not be
+  /// read.
+  bool run_floor_pass(const std::string & new_recording_id);
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -309,8 +312,12 @@ class RosbagCapture {
   /// nothing.
   std::optional<uint64_t> measure_free_bytes() const;
 
-  /// After a stored recording: post a floor pass at its priority to the retention worker.
+  /// After a stored recording: post a floor pass for it to the retention worker. Each step reads its priority.
   void post_floor_pass(const std::string & recording_id);
+
+  /// The floor in bytes from the policy snapshot the retention publishes now. 0 = off, also without
+  /// valid rules.
+  uint64_t floor_bytes() const;
 
   /// Open a fresh bag for @p fault_code: generate the path, create its parent
   /// directory and open active_writer_. Independent of the ring buffer, so a
@@ -467,8 +474,6 @@ class RosbagCapture {
   std::unique_ptr<ros2::RosLogSink> own_log_sink_;
   std::shared_ptr<core::RosbagRetention> retention_;
   std::shared_ptr<RetentionWorker> retention_worker_;
-  /// The free-space floor in bytes, 0 = off. Set only on a worker the caller owns.
-  uint64_t floor_bytes_{0};
   /// ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE when this capture was built; empty = measure the filesystem.
   std::string capacity_file_;
 

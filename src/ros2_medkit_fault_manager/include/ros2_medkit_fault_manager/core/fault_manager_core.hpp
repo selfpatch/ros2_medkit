@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -231,6 +232,10 @@ class FaultManagerCore {
   /// the run after it. A tick earlier than the previous one runs nothing: it pulls a due time that is
   /// later than @p wall_now_ns plus one period back to that.
   void tick(int64_t wall_now_ns);
+
+  /// Run @p fn under the core mutex, so no report, clear or tick changes a fault status while it
+  /// runs. @p fn must not call back into the core. Lock order: core -> retention -> storage.
+  void run_locked(const std::function<void()> & fn);
 
   /// Number of times each tick job has run. For tests and observability.
   uint64_t auto_confirm_runs() const {

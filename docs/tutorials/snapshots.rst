@@ -675,12 +675,15 @@ Rosbag Configuration Options
        file, see :ref:`below <tutorial-split-recording>`.
    * - ``snapshots.rosbag.max_total_storage_mb``
      - ``500``
-     - Total storage limit for all bag files. Oldest bags are automatically
-       deleted when this limit is exceeded. The recording that was just written
-       is never one of them: when it alone is over the limit it is kept, a
-       warning is logged, and every older bag is deleted. A recording shared by a burst of
-       faults counts once towards the total, and eviction removes a whole
-       burst's bag at a time.
+     - Total storage limit for all bag files. Without retention rules the
+       oldest bags are deleted when this limit is exceeded, and the recording
+       that was just written is never one of them: when it alone is over the
+       limit it is kept, a warning is logged, and every older bag is deleted.
+       With retention rules the bags go in their ranked order and
+       ``over_quota: drop`` can drop the new recording, see
+       :ref:`rosbag-retention-rules`. A recording shared by a burst of faults
+       counts once towards the total, and eviction removes a whole burst's bag
+       at a time.
    * - ``snapshots.rosbag.max_bags_per_fault``
      - ``1``
      - Recordings kept per fault code; ``0`` means unlimited. Past the cap the

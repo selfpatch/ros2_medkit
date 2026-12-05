@@ -149,7 +149,8 @@ There is no marker file: a disk that is not mounted while no recording is stored
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a
 `max_bags` cap, `keep_first`, `on_healed` and `on_cleared` (`keep` or `delete`) and `max_age_sec` (`active`,
 `healed`, `cleared`) per fault, from four levels: fault code, the first matching pattern of
-`pattern_order`, severity, defaults. They are read at startup and validated. Each fault code keeps at most its
+`pattern_order`, severity, defaults. They are read at startup and validated, and each one given at startup can be
+changed while the node runs (see below). Each fault code keeps at most its
 rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
 `max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
 the fault code still stored. A heal deletes a fault's recordings with `on_healed: delete` (default `keep`; HEALED
@@ -188,6 +189,21 @@ evicts the oldest recordings first.
 A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
 running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
 `config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
+
+A retention parameter given at startup can be set while the node runs, for example with
+`PUT /api/v1/apps/fault_manager/configurations/snapshots.rosbag.retention.fault_codes.MOTOR_OVERHEAT.priority` on
+the gateway. `min_free_disk_mb` and `sweep_interval_sec` always exist (defaults 0 and 60); the rules follow the
+parameters given at startup or changed since. Adding or removing a rule needs a restart: another key is not
+declared (400). A change is validated as the whole configuration with the same parser as at startup and refused
+(400, the reason names each new error) when it adds an error; nothing changes then. An accepted valid change is used
+at once and a job on the retention worker applies it to the stored recordings: a lower `max_bags` trims the code's
+recordings, an `on_cleared` or `on_healed` that became `delete` removes the recordings of faults already CLEARED or
+HEALED, and a changed max age, floor or interval sets the periodic job and runs the passes that are on: the age pass
+when a max age is set, the floor pass when the floor is above 0; no other change runs a pass. The job ends with `Rosbag retention change applied` (INFO). After a failure a failing pass logs its
+own WARN and the job one summary WARN naming what was not applied; the parameter keeps its value, and setting it again
+retries. In degrade each invalid value can be repaired on its own; the change that leaves no error ends degrade and
+clears `ROSBAG_RETENTION_CONFIG_INVALID`. With rosbag capture off a change is validated and not used. A value cannot
+be unset, a set that also holds other parameters is refused, and a change is lost at restart.
 
 ### Storage Backends
 

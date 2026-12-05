@@ -64,6 +64,12 @@ All endpoints are prefixed with `/api/v1` for API versioning.
 - `DELETE /api/v1/components/{component_id}/configurations/{param}` - Reset parameter to default value
 - `DELETE /api/v1/components/{component_id}/configurations` - Reset all parameters to default values
 
+A `PUT` converts the JSON value to the type of the parameter's current value, except for a parameter whose
+descriptor allows dynamic typing: that one gets the JSON's own type, so the node validates what the client sent.
+A rejection answers 403 only when the descriptor says read-only, else 400 with the node's reason; without a
+readable descriptor a reason that says "read-only" answers 403. The same holds for the gateway's own parameters
+(`/apps/ros2_medkit_gateway/configurations`), such as the read-only `plugins.<name>.path`.
+
 ### Bulk Data Endpoints
 
 - `GET /api/v1/{entity}/{id}/bulk-data` - List bulk-data categories (configured, plus `rosbags` when the fault manager serves them)
