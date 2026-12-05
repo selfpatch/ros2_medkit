@@ -88,6 +88,8 @@ CORRELATION = """correlation:
       mute_symptoms: true
 """
 DISABLED_WARN = r'\[WARN\].*Rosbag retention parameters are set'
+COOLDOWN_WARN = (r'\[WARN\].*snapshots\.rosbag\.retention\.defaults\.max_bags is 3 but '
+                 r'snapshots\.recapture_cooldown_sec is 5\.0s')
 HEAD = 'fault_manager:\n  ros__parameters:\n'
 SEVERITY_CRITICAL = 3
 
@@ -101,7 +103,7 @@ INVALID_CASES = {
     'over_quota not keep or drop': ({'defaults': {'over_quota': 'maybe'}},
                                     ['defaults.over_quota', 'maybe']),
     'unknown severity': ({'severity': {'FATAL': {'priority': 1}}}, ['FATAL']),
-    'unknown field': ({'defaults': {'max_bags': 3}}, ['defaults.max_bags', 'unknown field']),
+    'unknown field': ({'defaults': {'max_count': 3}}, ['defaults.max_count', 'unknown field']),
     'unknown key': ({'min_free_disk_mb': 100}, ['min_free_disk_mb', 'unknown key']),
     'match outside patterns': ({'defaults': {'match': 'A.*'}}, ['defaults.match', 'patterns']),
     'pattern without match': ({'patterns': {'p': {'priority': 1}}, 'pattern_order': ['p']},
@@ -433,6 +435,15 @@ class TestRetentionConfig(RetentionCase):
             with self.fm_run() as fm:
                 self.assertEqual(self.own_faults(), [])
                 self.assertEqual(fm.count_lines(POLICY_LINE), 0)
+        # The warning is logged before the node reports that it started.
+        for retention, warned in (({'defaults': {'max_bags': 3}}, 1),
+                                  ({'defaults': {'priority': 1}}, 0)):
+            with self.subTest('recapture cooldown with the rules', rules=retention):
+                self.new_scratch()
+                with self.fm_run(params_file=self.write_params(retention),
+                                 **{'snapshots.recapture_cooldown_sec': 5.0}) as fm:
+                    self.assertEqual(fm.count_lines(COOLDOWN_WARN), warned, fm.output()[-3000:])
+                    self.assertEqual(fm.count_lines(r'recapture_cooldown_sec is'), warned)
 
     def test_fixed_config_clears_self_fault(self):
         invalid = self.write_params({'defaults': {'priority': -1}}, 'invalid.yaml')

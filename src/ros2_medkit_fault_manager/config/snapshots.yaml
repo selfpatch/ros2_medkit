@@ -180,6 +180,7 @@ rosbag:
   # Think of this as fairness rather than depth: the disk is bounded by
   # max_total_storage_mb either way, and a high value lets one flapping fault consume
   # the budget and evict every other fault's recording.
+  # A retention rule's max_bags (snapshots.rosbag.retention) replaces it for its faults.
   max_bags_per_fault: 1
 
   # Maximum in-memory ring buffer size in MB (default: 256)
@@ -195,8 +196,9 @@ rosbag:
   # Auto-cleanup bag files when fault is cleared (default: true)
   # When true, bag files are deleted when ClearFault is called
   # When false, bag files persist until manually deleted or storage limit hit
-  # No effect once max_bags_per_fault is anything other than 1: a configured
-  # history governs retention instead, and an acknowledgement leaves it alone
+  # No effect for a fault whose cap is anything other than 1 (its retention rule's
+  # max_bags, else max_bags_per_fault): a configured history governs retention
+  # instead, and an acknowledgement leaves it alone
   auto_cleanup: true
 
 # =============================================================================
