@@ -112,15 +112,17 @@ MON_PID=
 #   no bag created                          empty buffer and no post-fault window
 RECORDING_FAILED='Failed to (create bag file|store rosbag metadata|store recording)'
 RECORDING_END="Bag file (completed|created|discarded)|$RECORDING_FAILED|no bag created"
-failed_recordings() { # how many attempts the log shows as failed
-  grep -cE "$RECORDING_FAILED" "$FM_LOG" 2>/dev/null || true
+# The three questions are asked of a log text, so one read of the log answers all of them.
+failed_in() { # <log text>: how many attempts it shows as failed
+  grep -cE "$RECORDING_FAILED" <<<"$1" || true
 }
-recording_open() {
-  [ "$(grep -c 'flushing buffer' "$FM_LOG" 2>/dev/null)" -gt "$(grep -cE "$RECORDING_END" "$FM_LOG" 2>/dev/null)" ]
+open_in() { # <log text>: true when an attempt has started and not ended
+  [ "$(grep -c 'flushing buffer' <<<"$1")" -gt "$(grep -cE "$RECORDING_END" <<<"$1")" ]
 }
-open_fault() {
-  grep -o "fault '[^']*' confirmed, flushing buffer" "$FM_LOG" | tail -n 1 | sed "s/fault '\(.*\)' confirmed.*/\1/"
+fault_in() { # <log text>: the fault of the last attempt
+  grep -o "fault '[^']*' confirmed, flushing buffer" <<<"$1" | tail -n 1 | sed "s/fault '\(.*\)' confirmed.*/\1/"
 }
+log_text() { cat "$FM_LOG" 2>/dev/null || true; }
 child_name() { # <pid>
   case "$1" in
     "$FM_PID") echo "fault manager" ;;
@@ -132,17 +134,19 @@ child_name() { # <pid>
 }
 stop_all() { # <exit status to report>
   trap - TERM INT
-  local pid deadline open="" status=$1 fm_status=0 failed_before
-  failed_before=$(failed_recordings)
+  local pid deadline open="" status=$1 fm_status=0 failed_before snapshot
+  # What is open at the stop, and the failures so far, come from one read taken before the gateway is stopped.
+  snapshot=$(log_text)
+  failed_before=$(failed_in "$snapshot")
+  if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
   deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
   [ -z "$GW_PID" ] || kill "$GW_PID" 2>/dev/null || true
-  if recording_open; then open=$(open_fault); fi
-  while kill -0 "$FM_PID" 2>/dev/null && recording_open && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
-  if [ -n "$open" ] && recording_open; then
+  while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
+  if [ -n "$open" ] && open_in "$(log_text)"; then
     echo "the recording of $open did not complete before the stop deadline" >&2
     [ "$status" != 0 ] || status=1
   fi
-  if [ -n "$open" ] && [ "$(failed_recordings)" -gt "${failed_before:-0}" ]; then
+  if [ -n "$open" ] && [ "$(failed_in "$(log_text)")" -gt "$failed_before" ]; then
     echo "the recording of $open was not kept: storing it failed during the stop" >&2
     [ "$status" != 0 ] || status=1
   fi

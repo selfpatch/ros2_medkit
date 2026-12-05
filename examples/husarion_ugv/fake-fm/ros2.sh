@@ -20,7 +20,7 @@
 #   never     never logs "Bag file completed"
 #   complete  logs it 2 s after the start
 #   die       logs it once the stop has ended the gateway, then exits 3 on the stop
-#   failstore logs that storing the recording failed once the stop has ended the gateway, exits 0 on the stop
+#   failstore the stand-in gateway logs that storing the recording failed when it gets the stop
 #   discard   logs that the bag was discarded 2 s after the start
 #   failopen  a first attempt fails to open its bag (two failure lines), a second one never completes
 # Every other ros2 call sleeps.
