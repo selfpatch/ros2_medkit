@@ -19,7 +19,10 @@ echo $$ >/tmp/fm.pid
 # latefail has no recording until the stop: the stand-in gateway starts and fails one.
 first_fault=FAKE_FAULT
 [ "${FAKE_FM_MODE:-never}" != swap ] || first_fault=FAULT_A
-[ "${FAKE_FM_MODE:-never}" = latefail ] || echo "[fault_manager]: RosbagCapture: fault '$first_fault' confirmed, flushing buffer to bag"
+case "${FAKE_FM_MODE:-never}" in
+  latefail | termfail | termopen) ;;
+  *) echo "[fault_manager]: RosbagCapture: fault '$first_fault' confirmed, flushing buffer to bag" ;;
+esac
 if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
   echo "[fault_manager]: Failed to open bag file '/fake': no space left"
@@ -38,5 +41,18 @@ case "${FAKE_FM_MODE:-never}" in
   discard) { sleep 2; echo "[fault_manager]: Bag file discarded (all its faults cleared before it was stored): /fake"; } & ;;
   die) after_stop "Bag file completed: /fake" & ;;
 esac
-trap '[ "${FAKE_FM_MODE:-never}" = die ] && exit 3; exit 0' TERM
+# termfail and termopen start a recording when the fault manager gets the stop: it fails to store, or
+# it never ends.
+on_term() {
+  case "${FAKE_FM_MODE:-never}" in
+    die) exit 3 ;;
+    termfail)
+      echo "[fault_manager]: RosbagCapture: fault 'TERM_FAULT' confirmed, flushing buffer to bag"
+      echo "[fault_manager]: Failed to store recording: no space left"
+      ;;
+    termopen) echo "[fault_manager]: RosbagCapture: fault 'TERM_FAULT' confirmed, flushing buffer to bag" ;;
+  esac
+  exit 0
+}
+trap on_term TERM
 while :; do sleep 0.2; done

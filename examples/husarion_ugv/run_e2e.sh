@@ -93,7 +93,7 @@ cleanup() {
   [ -z "${LYNX_ENV:-}" ] || rm -f "$LYNX_ENV"
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-swap" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-swap" "$PROJECT-fake-termfail" "$PROJECT-fake-termopen" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
     "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -206,7 +206,7 @@ medkit_uptime() {
 }
 # Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
 # Sets FAKE_RC and FAKE_LOG.
-fake_stop() { # <never|complete|die|failstore|latefail|swap|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
+fake_stop() { # <never|complete|die|failstore|latefail|swap|termfail|termopen|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
@@ -356,6 +356,13 @@ check "a stop with a gateway that ignores it exits 0 after the recording complet
 check "and the log says the gateway was killed" "grep -q 'the gateway did not exit within 1 s of the stop: it was killed' <<<\"\$FAKE_LOG\""
 check "and the gateway logged nothing after that" "! sed -n '/it was killed/,\$p' <<<\"\$FAKE_LOG\" | grep -q 'stand-in gateway still running'"
 check "and it was running when the stop began" "grep -q 'stand-in gateway still running' <<<\"\$FAKE_LOG\""
+# A recording that starts and fails, or never ends, only as the fault manager stops is judged too.
+fake_stop termfail
+check "a stop in which the fault manager fails a recording as it stops exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
+check "and the log names that recording" "grep -q 'the recording of TERM_FAULT was not kept: storing it failed as the fault manager stopped' <<<\"\$FAKE_LOG\""
+fake_stop termopen
+check "a stop in which a recording starts as the fault manager stops and never ends exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
+check "and the log names that recording" "grep -q 'the recording of TERM_FAULT did not complete before the fault manager exited' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
