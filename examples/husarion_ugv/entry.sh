@@ -16,7 +16,10 @@
 # Medkit container of the Gazebo example. Starts the fault manager, the gateway with the
 # Husarion plugin, the virtual UGV for the topics Gazebo does not publish, and the Husarion
 # system monitor. When any of them exits, the others are stopped the way a stop does it and
-# the container exits with the status of the one that ended (1 when that was 0).
+# the container exits with the status of the one that ended (1 when that was 0). The exit
+# status is 1 as well when the recording that was open at the stop was not kept: it did not
+# end before the deadline, or storing it failed during the stop, or the fault manager died in
+# it. A write error that happened before the stop does not count.
 #
 #   ROBOT_MODEL_NAME  panther (default) or lynx, as for the Gazebo container
 #   ROBOT_NAMESPACE   namespace of the robot's topics; empty means none
@@ -85,10 +88,10 @@ ros2_medkit_gateway:
     plugins.husarion.namespace: "${NS}"
 EOF
 
-# Gazebo publishes e_stop and the battery state; the system monitor publishes
-# system_status. The virtual UGV publishes the rest and takes fault patches in
-# /tmp/ugv_ctl (inject.sh).
-VIRTUAL_STATE='{"publish": {"battery": false, "system": false, "e_stop": false}}'
+# Gazebo publishes e_stop (its battery bridge is off); the system monitor publishes
+# system_status. The virtual UGV publishes the rest, the battery included, and takes fault
+# patches in /tmp/ugv_ctl (inject.sh).
+VIRTUAL_STATE='{"publish": {"system": false, "e_stop": false}}'
 
 # On a stop, or when a process ends, PID 1 first stops the gateway, lets an open recording
 # finish (its post-fault window) while the publishers keep running, then stops the rest and the
@@ -107,7 +110,11 @@ MON_PID=
 #   Failed to store recording               storing threw
 #   Failed to create bag file               opening or flushing failed ("Failed to open/write" come first)
 #   no bag created                          empty buffer and no post-fault window
-RECORDING_END='Bag file (completed|created|discarded)|Failed to (create bag file|store rosbag metadata|store recording)|no bag created'
+RECORDING_FAILED='Failed to (create bag file|store rosbag metadata|store recording)'
+RECORDING_END="Bag file (completed|created|discarded)|$RECORDING_FAILED|no bag created"
+failed_recordings() { # how many attempts the log shows as failed
+  grep -cE "$RECORDING_FAILED" "$FM_LOG" 2>/dev/null || true
+}
 recording_open() {
   [ "$(grep -c 'flushing buffer' "$FM_LOG" 2>/dev/null)" -gt "$(grep -cE "$RECORDING_END" "$FM_LOG" 2>/dev/null)" ]
 }
@@ -125,13 +132,18 @@ child_name() { # <pid>
 }
 stop_all() { # <exit status to report>
   trap - TERM INT
-  local pid deadline open="" status=$1 fm_status=0
+  local pid deadline open="" status=$1 fm_status=0 failed_before
+  failed_before=$(failed_recordings)
   deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
   [ -z "$GW_PID" ] || kill "$GW_PID" 2>/dev/null || true
   if recording_open; then open=$(open_fault); fi
   while kill -0 "$FM_PID" 2>/dev/null && recording_open && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
   if [ -n "$open" ] && recording_open; then
     echo "the recording of $open did not complete before the stop deadline" >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  if [ -n "$open" ] && [ "$(failed_recordings)" -gt "${failed_before:-0}" ]; then
+    echo "the recording of $open was not kept: storing it failed during the stop" >&2
     [ "$status" != 0 ] || status=1
   fi
   for pid in $(jobs -p); do
