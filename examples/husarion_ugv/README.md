@@ -200,10 +200,9 @@ virtual UGV and the system monitor keep publishing meanwhile. A recording that c
 written, or that the fault manager discarded, does not hold a stop. The stop exits 1 when the
 recording that was open at the stop was not kept: it did not complete before the deadline,
 storing it failed during the stop, or the fault manager died in it; a write error that happened
-before the stop does not count. Exit 1 covers a recording that started before the gateway exited.
-The fault manager starts a recording in a capture worker after the fault is confirmed, and it drops
-captures still waiting in its queue when it stops. A fault confirmed in the last moment before the
-stop can so have no recording, and the exit status does not change for it. When any process of the
+before the stop does not count. The stop is judged from the fault manager's log once more after the
+fault manager has exited, so a recording that fails or does not end as the fault manager stops
+exits 1 too. When any process of the
 container ends by itself, the container stops the others the same way and exits with the status
 of the one that ended (1 when that was 0); its log says which one. `down -v` removes the volume
 and starts clean.

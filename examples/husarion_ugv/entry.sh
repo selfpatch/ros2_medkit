@@ -19,11 +19,8 @@
 # the container exits with the status of the one that ended (1 when that was 0). The exit
 # status is 1 as well when the recording that was open at the stop was not kept: it did not
 # end before the deadline, or storing it failed during the stop, or the fault manager died in
-# it. A write error that happened before the stop does not count. Exit 1 covers a recording that
-# started before the gateway exited. The fault manager starts a recording in a capture worker after
-# the fault is confirmed, and it drops captures still waiting in its queue when it stops. A fault
-# confirmed in the last moment before the stop can so have no recording, and the exit status does
-# not change for it.
+# it. A write error that happened before the stop does not count. The stop is judged from the fault
+# manager's log once more after the fault manager has exited.
 #
 #   ROBOT_MODEL_NAME  panther (default) or lynx, as for the Gazebo container
 #   ROBOT_NAMESPACE   namespace of the robot's topics; empty means none
@@ -145,11 +142,11 @@ child_name() { # <pid>
 }
 stop_all() { # <exit status to report>
   trap - TERM INT
-  local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before snapshot final
+  local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before failed_seen snapshot final last incomplete=0
   # The failures so far come from one read taken before the gateway is stopped. A report sent just
   # before the stop can still start a recording, so what is open is read again once the gateway has
-  # exited: the gateway sends no report after that. A capture still queued in the fault manager is
-  # not in the log and not counted.
+  # exited: the gateway sends no report after that. The fault manager can still start and finish a
+  # recording for a confirmation it already got, so the log is read again after it has exited.
   snapshot=$(log_text)
   failed_before=$(failed_in "$snapshot")
   if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
@@ -169,6 +166,7 @@ stop_all() { # <exit status to report>
   while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
   final=$(log_text)
   if [ -n "$open" ] && open_in "$final"; then
+    incomplete=1
     echo "the recording of $(fault_in "$final") did not complete before the stop deadline" >&2
     [ "$status" != 0 ] || status=1
   fi
@@ -177,12 +175,24 @@ stop_all() { # <exit status to report>
     echo "the recording of $(fault_in "$final") was not kept: storing it failed during the stop" >&2
     [ "$status" != 0 ] || status=1
   fi
+  failed_seen=$(failed_in "$final")
   for pid in $(jobs -p); do
     [ "$pid" = "$FM_PID" ] || kill "$pid" 2>/dev/null || true
   done
   kill "$FM_PID" 2>/dev/null || true
   wait "$FM_PID" 2>/dev/null || fm_status=$?
   wait 2>/dev/null || true
+  # The log's tee drains the fault manager's last lines.
+  sleep 0.3
+  last=$(log_text)
+  if [ "$(failed_in "$last")" -gt "$failed_seen" ]; then
+    echo "the recording of $(fault_in "$last") was not kept: storing it failed as the fault manager stopped" >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  if [ "$incomplete" = 0 ] && open_in "$last"; then
+    echo "the recording of $(fault_in "$last") did not complete before the fault manager exited" >&2
+    [ "$status" != 0 ] || status=1
+  fi
   # 130 and 143 are a stop by SIGINT and SIGTERM.
   if [ -n "$open" ] && [ "$fm_status" != 0 ] && [ "$fm_status" != 130 ] && [ "$fm_status" != 143 ]; then
     echo "the fault manager exited with status $fm_status during the recording of $open" >&2

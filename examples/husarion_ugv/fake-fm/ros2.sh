@@ -23,6 +23,8 @@
 #   failstore the stand-in gateway logs that storing the recording failed when it gets the stop
 #   latefail  no recording until the stop; the stand-in gateway then logs one that fails to store
 #   swap      FAULT_A is open; at the stop it completes and FAULT_B starts and stays open
+#   termfail  no recording until the fault manager gets the stop; it then starts one and fails to store it
+#   termopen  the same, and the recording never ends
 #   discard   logs that the bag was discarded 2 s after the start
 #   failopen  a first attempt fails to open its bag (two failure lines), a second one never completes
 # Every other ros2 call sleeps.
