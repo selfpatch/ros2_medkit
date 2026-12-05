@@ -511,6 +511,36 @@ int64_t RosbagRetention::recording_priority(const std::string & recording_id) {
   return rank_of(*state, codes, cache).priority;
 }
 
+std::unordered_map<std::string, int64_t>
+RosbagRetention::recording_priorities(const std::vector<std::string> & recording_ids) {
+  std::unordered_map<std::string, int64_t> priorities;
+  for (const auto & id : recording_ids) {
+    priorities.emplace(id, 0);
+  }
+  if (priorities.empty()) {
+    return priorities;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  if (state->mode != RetentionMode::kConfigured) {
+    return priorities;
+  }
+  std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
+  for (const auto & row : storage_.get_all_rosbag_files()) {
+    if (priorities.count(row.recording_id) != 0) {
+      codes_by_recording[row.recording_id].push_back(row.fault_code);
+    }
+  }
+  FactsCache cache;
+  for (auto & entry : priorities) {
+    const auto codes = codes_by_recording.find(entry.first);
+    if (codes != codes_by_recording.end()) {
+      entry.second = rank_of(*state, codes->second, cache).priority;
+    }
+  }
+  return priorities;
+}
+
 bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_t reserve_bytes,
                                            const std::vector<std::pair<std::string, size_t>> & pending) {
   const auto state = std::atomic_load(&state_);
