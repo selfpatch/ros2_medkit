@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-The retention configuration fault against a PostgreSQL server that is unreachable at start.
+Own faults and the startup storage check against a PostgreSQL server unreachable at start.
 
 A TCP proxy owned by the test sits between the fault manager and the server and refuses
 connections until the test opens it. ROS2_MEDKIT_TEST_PG_CONN names the server, as
@@ -23,6 +23,7 @@ connections until the test opens it. ROS2_MEDKIT_TEST_PG_CONN names the server, 
 
 import os
 import pathlib
+import shutil
 import socket
 import sys
 import threading
@@ -37,7 +38,9 @@ import psycopg2
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from rosbag_fm_harness import poll, RetentionCase  # noqa: E402
+from rosbag_fm_harness import (  # noqa: E402
+    poll, RetentionCase, STORAGE_CHECK, STORAGE_CHECK_SKIPPED, STORAGE_CODE,
+)
 import yaml  # noqa: E402
 
 OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
@@ -132,6 +135,7 @@ class TestRetentionConfigPostgres(RetentionCase):
         self.addCleanup(self.proxy.refuse_connections)
         netloc = f'{parts.username}:{parts.password}@127.0.0.1:{self.proxy.port}'
         self.url = urllib.parse.urlunsplit(parts._replace(netloc=netloc, path='/' + self.database))
+        self.direct_url = urllib.parse.urlunsplit(parts._replace(path='/' + self.database))
 
     @staticmethod
     def _admin(url, statement):
@@ -145,6 +149,16 @@ class TestRetentionConfigPostgres(RetentionCase):
 
     def storage_params(self):
         return {'storage_type': 'postgres', 'database_url': self.url}
+
+    def stored_rows(self):
+        """Return (fault_code, file_path) of every rosbag row, read past the proxy."""
+        conn = psycopg2.connect(self.direct_url)
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT fault_code, file_path FROM rosbag_files ORDER BY id')
+                return cur.fetchall()
+        finally:
+            conn.close()
 
     def write_params(self, retention):
         path = os.path.join(os.path.dirname(self.db), 'retention.yaml')
@@ -188,3 +202,32 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.wait_first_attempt_refused(fm)
             self.proxy.accept_connections()
             self.wait_own_status('CLEARED')
+
+    def test_storage_check_skipped_while_the_server_is_unreachable(self):
+        self.proxy.accept_connections()
+        with self.fm_run() as fm:
+            gone = self.record(fm, 'GONE', 0.25)
+            kept = self.record(fm, 'KEPT', 0.25)
+        shutil.rmtree(gone)
+        rows = self.stored_rows()
+        self.assertEqual(sorted(rows), [('GONE', gone), ('KEPT', kept)])
+        self.proxy.refuse_connections()
+        with self.fm_run() as fm:
+            # The check logs before the node logs that it started.
+            self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 0, fm.output()[-3000:])
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.proxy.accept_connections()
+            listings = []
+
+            def listed():
+                listings[:] = [self.client.list_rosbags(all_recordings=True)]
+                return listings[0].success
+            self.assertTrue(poll(listed, interval=0.5), listings[0].error_message)
+            # The lazy removal runs as without the check.
+            self.assertEqual(list(listings[0].recording_ids), [os.path.basename(kept)])
+            self.assertEqual(self.stored_rows(), [('KEPT', kept)])
+            codes = [fault.fault_code for fault in self.client.list_faults(ALL_STATUSES)]
+            self.assertIn('KEPT', codes)
+            self.assertNotIn(STORAGE_CODE, codes)
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
