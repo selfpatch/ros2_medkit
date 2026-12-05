@@ -24,7 +24,7 @@ while [ ! -e /tmp/go ]; do sleep 0.1; done
 # RELAY=1: the fault manager serves the report service under another name and
 # a counting relay serves the usual one.
 if [ "${RELAY:-0}" = 1 ]; then
-  python3 /opt/husarion/report_relay.py --out /tmp/relay.json &
+  python3 /opt/husarion/report_relay.py --out /tmp/relay.json --forward-delay-s "${RELAY_DELAY_S:-0}" &
 fi
 if [ "${NO_FM:-0}" != 1 ]; then
   [ "${RELAY:-0}" = 1 ] && FM_ARGS="$FM_ARGS -r /fault_manager/report_fault:=/fault_manager_real/report_fault"

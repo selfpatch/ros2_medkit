@@ -18,13 +18,19 @@
 Serves /fault_manager/report_fault, counts every request that arrives per fault
 code and event type, answers at once and forwards the request to the real fault
 manager (started with the service remapped to /fault_manager_real/report_fault).
-The counts are written to --out as JSON after every request:
-{"total": {"failed": n, "passed": n}, "codes": {code: {"failed": n, "passed": n}}}
+The counts are written to --out as JSON after every request and every answer:
+{"total": {"failed": n, "passed": n}, "codes": {code: {"failed": n, "passed": n}},
+ "answered": {"total": {...}, "codes": {...}}}
+"answered" counts the requests the real fault manager has answered. --forward-delay-s
+holds each request back that long before it is forwarded (a test of the ordering of the
+counts against the fault manager's state).
 """
 
 import argparse
+import collections
 import json
 import os
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -40,15 +46,20 @@ QUEUE_DEPTH = 1000
 
 class Relay(Node):
 
-    def __init__(self, out):
+    def __init__(self, out, forward_delay_s):
         super().__init__('report_relay')
         self.out = out
-        self.counts = {'total': {'failed': 0, 'passed': 0}, 'codes': {}}
+        self.forward_delay_s = forward_delay_s
+        self.pending = collections.deque()
+        self.counts = {
+            'total': {'failed': 0, 'passed': 0}, 'codes': {},
+            'answered': {'total': {'failed': 0, 'passed': 0}, 'codes': {}}}
         qos = QoSProfile(depth=QUEUE_DEPTH)
         self.client = self.create_client(
             ReportFault, '/fault_manager_real/report_fault', qos_profile=qos)
         self.create_service(
             ReportFault, '/fault_manager/report_fault', self.on_request, qos_profile=qos)
+        self.create_timer(0.01, self.forward_due)
         self.write()
 
     def write(self):
@@ -64,17 +75,30 @@ class Relay(Node):
             self.get_logger().info('relay failed %s' % request.fault_code)
         self.counts['codes'].setdefault(request.fault_code, {'failed': 0, 'passed': 0})[key] += 1
         self.write()
-        self.client.call_async(request)
+        self.pending.append((time.monotonic() + self.forward_delay_s, request, key))
         response.accepted = True
         return response
+
+    def forward_due(self):
+        while self.pending and self.pending[0][0] <= time.monotonic():
+            _, request, key = self.pending.popleft()
+            future = self.client.call_async(request)
+            future.add_done_callback(lambda _f, c=request.fault_code, k=key: self.on_answer(c, k))
+
+    def on_answer(self, code, key):
+        answered = self.counts['answered']
+        answered['total'][key] += 1
+        answered['codes'].setdefault(code, {'failed': 0, 'passed': 0})[key] += 1
+        self.write()
 
 
 def main():
     parser = argparse.ArgumentParser(description='Counting relay for the report_fault service')
     parser.add_argument('--out', default='/tmp/relay.json')
+    parser.add_argument('--forward-delay-s', type=float, default=0.0)
     args = parser.parse_args()
     rclpy.init()
-    node = Relay(args.out)
+    node = Relay(args.out, args.forward_delay_s)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
