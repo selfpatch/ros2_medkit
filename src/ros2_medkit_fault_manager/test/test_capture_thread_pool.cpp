@@ -16,9 +16,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -32,6 +36,7 @@
 #include "ros2_medkit_fault_manager/ros2/ros_log_sink.hpp"
 
 using ros2_medkit_fault_manager::CaptureThreadPool;
+using ros2_medkit_fault_manager::EnqueueOutcome;
 using ros2_medkit_fault_manager::EnqueueResult;
 using ros2_medkit_fault_manager::QueueFullPolicy;
 
@@ -349,4 +354,180 @@ TEST_F(CaptureThreadPoolTest, ReleasesCaptureFnAfterShutdown) {
     pool.shutdown();
     EXPECT_TRUE(weak.expired());  // capture_fn released after join -> ref dropped
   }
+}
+
+// The lock is not observable from outside the process. A priority read that blocks holds no queue
+// mutex: pending_size() from another thread returns, for the full-queue read and for the pick.
+TEST(CaptureThreadPool, PriorityReadsRunOutsideTheQueueMutex) {
+  constexpr auto kDeadline = std::chrono::seconds(30);
+  std::mutex m;
+  std::condition_variable cv;
+  bool armed = false;
+  bool entered = false;
+  bool released = false;
+  auto priority_of = [&](const std::vector<std::string> & codes) {
+    std::unique_lock<std::mutex> lock(m);
+    if (armed) {
+      armed = false;
+      entered = true;
+      cv.notify_all();
+      cv.wait(lock, [&] {
+        return released;
+      });
+    }
+    return std::vector<int64_t>(codes.size(), 0);
+  };
+  const auto arm = [&] {
+    std::lock_guard<std::mutex> lock(m);
+    armed = true;
+    entered = false;
+    released = false;
+  };
+  const auto wait_entered = [&] {
+    std::unique_lock<std::mutex> lock(m);
+    return cv.wait_for(lock, kDeadline, [&] {
+      return entered;
+    });
+  };
+  const auto release = [&] {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      released = true;
+    }
+    cv.notify_all();
+  };
+
+  GatedCallback gc;
+  CaptureThreadPool pool(1, 2, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
+  pool.enqueue("blk");
+  gc.wait_until_active(1);
+  EXPECT_EQ(pool.enqueue("p1").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue("p2").result, EnqueueResult::kAccepted);
+
+  // The full-queue read of enqueue().
+  arm();
+  EnqueueOutcome outcome{EnqueueResult::kAccepted, std::nullopt};
+  std::thread producer([&] {
+    outcome = pool.enqueue("p3");
+  });
+  const bool read_at_enqueue = wait_entered();
+  auto pending = std::async(std::launch::async, [&] {
+    return pool.pending_size();
+  });
+  const bool returned = pending.wait_for(kDeadline) == std::future_status::ready;
+  release();
+  producer.join();
+  ASSERT_TRUE(read_at_enqueue) << "enqueue() on a full queue read no priority";
+  EXPECT_TRUE(returned) << "pending_size() waited for the priority read of enqueue()";
+  EXPECT_EQ(pending.get(), 2u);
+  EXPECT_EQ(outcome.result, EnqueueResult::kDroppedNewest);
+
+  // The read of the pick, on the worker.
+  arm();
+  gc.release();
+  ASSERT_TRUE(wait_entered());
+  pending = std::async(std::launch::async, [&] {
+    return pool.pending_size();
+  });
+  const bool returned_at_pick = pending.wait_for(kDeadline) == std::future_status::ready;
+  release();
+  EXPECT_TRUE(returned_at_pick) << "pending_size() waited for the priority read of the pick";
+  EXPECT_EQ(pending.get(), 2u);
+  gc.wait_until_started(3);
+  pool.shutdown();
+  const std::vector<std::string> expected{"blk", "p1", "p2"};
+  EXPECT_EQ(gc.started(), expected);
+}
+
+// One drop decision and one pick decision: each reads every code it compares in one call, so one
+// decision never mixes two policy generations.
+TEST(CaptureThreadPool, OneDecisionReadsPrioritiesInOneCall) {
+  std::mutex m;
+  std::vector<std::vector<std::string>> calls;
+  auto priority_of = [&](const std::vector<std::string> & codes) {
+    std::lock_guard<std::mutex> lock(m);
+    calls.push_back(codes);
+    return std::vector<int64_t>(codes.size(), 0);
+  };
+  GatedCallback gc;
+  CaptureThreadPool pool(1, 2, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
+  pool.enqueue("blk");
+  gc.wait_until_active(1);
+  EXPECT_EQ(pool.enqueue("p1").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue("p2").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue("p3").result, EnqueueResult::kDroppedNewest);
+  gc.release();
+  gc.wait_until_started(3);
+  pool.shutdown();
+  const std::vector<std::vector<std::string>> expected{{"p1", "p2", "p3"}, {"p1", "p2"}};
+  std::lock_guard<std::mutex> lock(m);
+  EXPECT_EQ(calls, expected);
+}
+
+// Two workers read the priorities of the same pending jobs at once and take the mutex back one
+// after the other. The second sees that the first took a job and reads again: every job runs once.
+TEST(CaptureThreadPool, ATakenJobIsNeitherRunTwiceNorLost) {
+  constexpr auto kDeadline = std::chrono::seconds(30);
+  std::mutex m;
+  std::condition_variable cv;
+  bool armed = false;
+  bool released = false;
+  std::vector<std::vector<std::string>> held;
+  // The last pending job has the highest priority, so a stale pick points past the shrunk queue.
+  auto priority_of = [&](const std::vector<std::string> & codes) {
+    std::unique_lock<std::mutex> lock(m);
+    if (armed) {
+      held.push_back(codes);
+      cv.notify_all();
+      cv.wait(lock, [&] {
+        return released;
+      });
+    }
+    std::vector<int64_t> priorities;
+    priorities.reserve(codes.size());
+    for (const auto & code : codes) {
+      priorities.push_back(code == "c" ? 5 : 1);
+    }
+    return priorities;
+  };
+  GatedCallback gc;
+  CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
+  pool.enqueue("blk0");
+  pool.enqueue("blk1");
+  gc.wait_until_active(2);
+  for (const char * code : {"a", "b", "c"}) {
+    EXPECT_EQ(pool.enqueue(code).result, EnqueueResult::kAccepted);
+  }
+  {
+    std::lock_guard<std::mutex> lock(m);
+    armed = true;
+  }
+  gc.release();
+  bool both_held = false;
+  {
+    std::unique_lock<std::mutex> lock(m);
+    both_held = cv.wait_for(lock, kDeadline, [&] {
+      return held.size() == 2;
+    });
+    armed = false;
+    released = true;
+  }
+  cv.notify_all();
+  ASSERT_TRUE(both_held) << "the two workers were not inside the priority read together";
+  const std::vector<std::string> pending{"a", "b", "c"};
+  EXPECT_EQ(held[0], pending);
+  EXPECT_EQ(held[1], pending);
+
+  const auto deadline = std::chrono::steady_clock::now() + kDeadline;
+  while (gc.started().size() < 5 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  pool.shutdown();
+  std::map<std::string, int> runs;
+  for (const auto & code : gc.started()) {
+    ++runs[code];
+  }
+  const std::map<std::string, int> expected{{"a", 1}, {"b", 1}, {"blk0", 1}, {"blk1", 1}, {"c", 1}};
+  EXPECT_EQ(runs, expected);
+  EXPECT_EQ(pool.dropped_captures(), 0u);
 }
