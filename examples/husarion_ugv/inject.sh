@@ -16,7 +16,7 @@
 # Hands a JSON merge patch to the virtual UGV of the running example. The keys are listed
 # in the plugin's design page (section "Virtual UGV"). The driver names are those of the
 # model the running container has (its ROBOT_MODEL_NAME, default panther): front and rear, or default.
-# INJECT_WAIT_S (default 10, whole seconds from 1 to 3600) is how long it waits for the publisher to
+# INJECT_WAIT_S (default 10, 1 to 4 digits, whole seconds from 1 to 3600) is how long it waits for the publisher to
 # take a patch, and again for a patch the publisher took, before it reports.
 # Exit status: 0 the patch was applied, 1 it was refused, withdrawn or not finished, 2 wrong use.
 #
@@ -52,7 +52,7 @@ if [ "$unknown" != "[]" ]; then
 fi
 wait_s=${INJECT_WAIT_S:-10}
 case "$wait_s" in
-  "" | *[!0-9]*) echo "INJECT_WAIT_S must be whole seconds from 1 to 3600, got '$wait_s'" >&2; exit 2 ;;
+  "" | *[!0-9]* | ?????*) echo "INJECT_WAIT_S must be whole seconds from 1 to 3600, got '$wait_s'" >&2; exit 2 ;;
 esac
 if [ "$((10#$wait_s))" -lt 1 ] || [ "$((10#$wait_s))" -gt 3600 ]; then
   echo "INJECT_WAIT_S must be whole seconds from 1 to 3600, got '$wait_s'" >&2
