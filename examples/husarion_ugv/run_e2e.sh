@@ -316,7 +316,8 @@ if [ "$MODEL" = panther ] && [ "$NS" = panther ]; then
   rc=0
   WALK_OUT=$(cd "$SIM_DIR/../.." && COMPOSE_PROJECT_NAME=$PROJECT timeout 600 bash -eu -c "$WALK") || rc=$?
   check "the battery walk-through of the README runs to its end" "[ \"$rc\" = 0 ]"
-  check "its last list of faults is empty after the acknowledgement" "[ \"\$(tail -n 1 <<<\"\$WALK_OUT\")\" = 0 ]"
+  check "its last list of faults is empty after the acknowledgement" "[ \"\${WALK_OUT: -1}\" = 0 ]"
+  check "and the acknowledged fault is CLEARED" "[ \"\$(fault_status _battery BATTERY_OVERHEAT)\" = CLEARED ]"
   check "and it left the e-stop off" "[ \"\$(data_value $RID e_stop)\" = false ]"
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 else
