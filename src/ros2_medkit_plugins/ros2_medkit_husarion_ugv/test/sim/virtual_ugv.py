@@ -18,7 +18,8 @@
 # publishes by dropping JSON merge patches into the control directory; the
 # publisher claims each file by renaming it to .claimed, applies it once, in name order, and
 # deletes it. The file latched_published appears in the control directory once the latched topics
-# are published.
+# are published. While a file named hold exists there, a claimed patch is kept unapplied and the
+# file held appears; removing hold applies the patch. A test uses it to hold a claim open.
 #
 #   virtual_ugv.py --model panther --rate 20 --namespace ugv1 --ctl-dir /tmp/ugv_ctl
 #
@@ -224,6 +225,7 @@ class VirtualUgv(Node):
             ChargingStatus, prefix + 'battery/charging_status', keep5)
         self.system_pub = self.create_publisher(SystemStatus, prefix + 'system_status', keep10)
         self.latched_dirty = True
+        self.claim = None
         self.flips = 0
         self.create_timer(1.0 / args.rate, self.publish_driver_state)
         self.create_timer(0.1, self.publish_battery)
@@ -256,7 +258,24 @@ class VirtualUgv(Node):
         self.state = candidate
         self.latched_dirty = True
 
+    def finish_claim(self):
+        claimed, name = self.claim
+        self.claim = None
+        try:
+            with open(claimed) as f:
+                text = f.read()
+            self.apply_patch(text, name)
+        finally:
+            os.remove(claimed)
+
     def poll_ctl(self):
+        hold = os.path.join(self.ctl_dir, 'hold')
+        held = os.path.join(self.ctl_dir, 'held')
+        if self.claim is not None:
+            if os.path.exists(hold):
+                return
+            os.remove(held)
+            self.finish_claim()
         try:
             names = sorted(n for n in os.listdir(self.ctl_dir) if n.endswith('.json'))
         except FileNotFoundError:
@@ -270,14 +289,13 @@ class VirtualUgv(Node):
                 os.rename(path, claimed)
             except FileNotFoundError:
                 continue
+            self.claim = (claimed, name)
+            if os.path.exists(hold):
+                open(held, 'w').close()
+                return
             # The outcome (applied, or the .rejected file) is written before the claimed file
             # disappears: a client reads "claimed file gone" as "done".
-            try:
-                with open(claimed) as f:
-                    text = f.read()
-                self.apply_patch(text, name)
-            finally:
-                os.remove(claimed)
+            self.finish_claim()
         if self.latched_dirty:
             self.latched_dirty = False
             self.publish_latched()
