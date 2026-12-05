@@ -89,10 +89,11 @@ check() {
 }
 
 cleanup() {
-  [ -z "${ENV_FILE:-}" ] || rm -f "$ENV_FILE"
+  [ -z "${SEEDED_ENV:-}" ] || rm -f "$SEEDED_ENV"
+  [ -z "${LYNX_ENV:-}" ] || rm -f "$LYNX_ENV"
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
     "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -126,12 +127,13 @@ fault_not() { # <component> <code> <status>
   item=$(fault_item "$1" "$2") || return 1
   [ "$(jq -r '.status // empty' <<<"$item")" != "$3" ]
 }
-# True when the injector (inject.sh, or INJECTOR) exits 1 and its message has the text.
-refused() { # <patch> <text>
+# True when the injector (inject.sh, or INJECTOR) exits with the status and its message has the text.
+inject_fails() { # <status> <patch> <text>
   local out rc=0
-  out=$(${INJECTOR:-inject} "$1" 2>&1) || rc=$?
-  [ "$rc" = 1 ] && grep -q "$2" <<<"$out"
+  out=$(${INJECTOR:-inject} "$2" 2>&1) || rc=$?
+  [ "$rc" = "$1" ] && grep -q "$3" <<<"$out"
 }
+inject_refused() { inject_fails 1 "$@"; }
 # True when the recording list was read and is empty.
 bags_none() {
   local ids
@@ -140,7 +142,7 @@ bags_none() {
 }
 # True when the log of a stand-in run was read and does not have the text.
 fake_log_lacks() {
-  grep -q 'flushing buffer' <<<"$FAKE_LOG" && ! grep -q "$1" <<<"$FAKE_LOG"
+  grep -q 'stand-in fault manager ready' <<<"$FAKE_LOG" && ! grep -q "$1" <<<"$FAKE_LOG"
 }
 passed_count() { data_value "$RID" fault_report_counts | jq -r --arg c "$1" '.[$c].passed // 0'; }
 # Publishers of the battery state on the graph, seen from the Medkit container.
@@ -204,15 +206,15 @@ medkit_uptime() {
 }
 # Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
 # Sets FAKE_RC and FAKE_LOG.
-fake_stop() { # <never|complete|die|failstore|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
+fake_stop() { # <never|complete|die|failstore|latefail|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
     -e HUSARION_SIM_BAG_AFTER=1 -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
-    ros2-medkit-husarion-ugv-example:local -c 'export PATH=/tmp/fake/bin:$PATH; source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
+    ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
   docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
   docker start "$name" >/dev/null
-  wait_for "the stand-in fault manager is recording ($1)" 60 "docker logs $name 2>&1 | grep -q 'flushing buffer'"
+  wait_for "the stand-in fault manager is up ($1)" 60 "docker logs $name 2>&1 | grep -q 'stand-in fault manager ready'"
   if [ -n "${2:-}" ]; then
     wait_for "the container ends by itself after the stand-in gateway exited" 60 "[ \"\$(docker inspect -f '{{.State.Status}}' $name)\" = exited ]"
   else
@@ -316,7 +318,7 @@ if [ "$MODEL" = panther ] && [ "$NS" = panther ]; then
   rc=0
   WALK_OUT=$(cd "$SIM_DIR/../.." && COMPOSE_PROJECT_NAME=$PROJECT timeout 600 bash -eu -c "$WALK") || rc=$?
   check "the battery walk-through of the README runs to its end" "[ \"$rc\" = 0 ]"
-  check "its last list of faults is empty after the acknowledgement" "[ \"\${WALK_OUT: -1}\" = 0 ]"
+  check "its last list of faults is empty after the acknowledgement" "[ \"\$(tail -n 1 <<<\"\$WALK_OUT\")\" = 0 ]"
   check "and the acknowledged fault is CLEARED" "[ \"\$(fault_status ${RID}_battery BATTERY_OVERHEAT)\" = CLEARED ]"
   check "and it left the e-stop off" "[ \"\$(data_value $RID e_stop)\" = false ]"
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
@@ -339,6 +341,10 @@ check "and not that the recording did not complete" "fake_log_lacks 'did not com
 fake_stop failstore
 check "a stop whose recording fails to store during the stop exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says the recording was not kept" "grep -q 'the recording of FAKE_FAULT was not kept' <<<\"\$FAKE_LOG\""
+# A recording that starts after the gateway got the stop, and fails to store, is not kept either.
+fake_stop latefail
+check "a stop with a recording that starts at the stop and fails to store exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
+check "and the log says that recording was not kept" "grep -q 'the recording of LATE_FAULT was not kept' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
@@ -346,6 +352,7 @@ check "a stop after a recording was discarded exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop failopen
 check "a stop in the recording that follows a failed attempt waits for it and exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log says the recording did not complete" "grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+check "and does not report the earlier failed attempt as a failure of this stop" "fake_log_lacks 'storing it failed during the stop'"
 # A process that ends takes the container down with its own status; the open recording gets its window.
 fake_stop never 3
 check "the gateway ending in a recording that never completes exits with the gateway's status" "[ \"\$FAKE_RC\" = 5 ]"
@@ -640,8 +647,8 @@ write_error_then_stop
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 
 # A patch the publisher cannot use is refused: inject.sh exits nonzero and the publisher keeps publishing.
-check "a patch with a number in place of a driver is refused" "refused '{\"drivers\": {\"$DRV\": 5}}' 'refused the patch'"
-check "a patch with a misspelt field is refused" "refused '{\"drivers\": {\"$DRV\": {\"fault_flagg\": {\"overheat\": true}}}}' 'refused the patch'"
+check "a patch with a number in place of a driver is refused" "inject_refused '{\"drivers\": {\"$DRV\": 5}}' 'refused the patch'"
+check "a patch with a misspelt field is refused" "inject_refused '{\"drivers\": {\"$DRV\": {\"fault_flagg\": {\"overheat\": true}}}}' 'refused the patch'"
 holds "the plugin keeps receiving driver states after the refused patches" 40 "true"
 check "a valid patch is still accepted" "inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 
@@ -652,10 +659,15 @@ if ! skipped inject; then
 # A driver that the model does not have is refused, and nothing reaches the plugin.
 if [ "$MODEL" = panther ]; then OTHER=default; else OTHER=front; fi
 check "a patch for the driver '$OTHER', which the $MODEL does not have, is refused" \
-  "refused '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
+  "inject_refused '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
 check "a driver name with a space is refused, not split into two names" \
-  "refused '{\"drivers\": {\"front rear\": {\"fault_flag\": {\"overheat\": true}}}}' 'is not a driver name'"
-check "an empty driver name is refused" "refused '{\"drivers\": {\"\": {\"fault_flag\": {\"overheat\": true}}}}' 'is not a driver name'"
+  "inject_refused '{\"drivers\": {\"front rear\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
+check "an empty driver name is refused" "inject_refused '{\"drivers\": {\"\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
+check "a driver name with a newline is refused, not split into two names" \
+  "inject_refused '{\"drivers\": {\"front\\nrear\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
+check "a wait of 0.5 s is refused as a wrong use" "INJECT_WAIT_S=0.5 inject_fails 2 '{}' 'whole seconds'"
+check "a negative wait is refused as a wrong use" "INJECT_WAIT_S=-1 inject_fails 2 '{}' 'whole seconds'"
+check "a wait of 08 s is a number, not an octal error" "INJECT_WAIT_S=08 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 holds "the refused patches changed nothing: no message with an unknown driver arrives" 40 \
   "[ \"\$(data_value $RID unknown_driver_messages)\" = 0 ]"
 
@@ -663,7 +675,7 @@ holds "the refused patches changed nothing: no message with an unknown driver ar
 # patch is withdrawn when inject.sh gives up, so it does not apply when the clock runs again.
 "${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
 check "a patch is not read while the simulation stands still: inject.sh exits 1" \
-  "INJECT_WAIT_S=3 refused '{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}' 'withdrawn'"
+  "INJECT_WAIT_S=3 inject_refused '{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}' 'withdrawn'"
 "${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
 wait_for "the plugin receives driver states after the simulation runs again" 60 \
   "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
@@ -690,16 +702,25 @@ rm -f "$HELD_OUT"
 heal
 
 # inject.sh takes the drivers from the model of the running container. A container started as a Lynx
-# through a .env file, with no variable in the caller's environment, accepts default and refuses front.
+# from an env file, with no variable in the caller's environment, accepts default and refuses front.
+# The user's .env of the example is not touched: one is seeded when none exists, and it must come out
+# of the test byte for byte as it went in.
 if [ "$MODEL" = panther ]; then
-  ENV_FILE="$SIM_DIR/.env"
-  printf 'ROBOT_MODEL_NAME=lynx\n' >"$ENV_FILE"
-  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || { rm -f "$ENV_FILE"; die "medkit did not start as a Lynx"; }
+  if [ ! -e "$SIM_DIR/.env" ]; then
+    SEEDED_ENV="$SIM_DIR/.env"
+    printf '# sentinel\n' >"$SEEDED_ENV"
+  fi
+  ENV_SUM=$(sha256sum <"$SIM_DIR/.env")
+  LYNX_ENV=$(mktemp)
+  printf 'ROBOT_MODEL_NAME=lynx\n' >"$LYNX_ENV"
+  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE docker compose --env-file "$LYNX_ENV" "${SIM[@]:2}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start as a Lynx"
+  rm -f "$LYNX_ENV"
   check "the container runs as a Lynx" "[ \"\$(\"\${SIM[@]}\" exec -T medkit printenv ROBOT_MODEL_NAME)\" = lynx ]"
   check "with the variable unset, the driver default of the running Lynx is accepted" "inject_unset '{\"drivers\": {\"default\": {\"voltage\": 41.5}}}'"
   check "with the variable unset, the driver front is refused as the Lynx has none" \
-    "INJECTOR=inject_unset refused '{\"drivers\": {\"front\": {\"voltage\": 41.5}}}' 'has no driver .front.'"
-  rm -f "$ENV_FILE"
+    "INJECTOR=inject_unset inject_refused '{\"drivers\": {\"front\": {\"voltage\": 41.5}}}' 'has no driver'"
+  check "the .env of the example is as it was" "[ \"\$(sha256sum <$SIM_DIR/.env)\" = \"$ENV_SUM\" ]"
+  [ -z "${SEEDED_ENV:-}" ] || rm -f "$SEEDED_ENV"
   settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi
 

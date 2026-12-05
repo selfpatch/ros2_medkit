@@ -80,10 +80,10 @@ system clock.
 `inject.sh` hands a JSON merge patch to the virtual UGV. It exits 1 with the reason when the
 publisher refused the patch (a number in place of a driver, a misspelt field; the publisher keeps
 publishing) and when the patch names a driver the running model does not have, or a name that is
-empty or has a space: `front` and `rear` on a Panther, `default` on a Lynx (the model of the running
+empty or has a space or a newline: `front` and `rear` on a Panther, `default` on a Lynx (the model of the running
 container, whatever the caller's environment says). It waits for the virtual UGV, which starts after
 the gateway. The virtual UGV follows Gazebo's clock, so it reads nothing while the simulation
-stands still. After 10 s (`INJECT_WAIT_S`) `inject.sh` withdraws the patch and exits 1: it does not apply later. The
+stands still. After 10 s (`INJECT_WAIT_S`, whole seconds from 1 to 3600) `inject.sh` withdraws the patch and exits 1: it does not apply later. The
 virtual UGV claims a patch by renaming it and `inject.sh` withdraws it by renaming it, so a patch is
 either applied or withdrawn, and `inject.sh` says which: when the virtual UGV claimed the patch at the
 end of the wait, `inject.sh` waits for the outcome and reports it (applied, refused, or exit 1 when the
@@ -156,7 +156,7 @@ curl -s "$G/components/$B/faults" | jq '.items[] | {fault_code, status}'
 examples/husarion_ugv/inject.sh '{"battery": {"power_supply_health": 1}}'
 until [ "$(status)" = HEALED ]; do sleep 1; done
 curl -s -X DELETE $G/components/$B/faults/BATTERY_OVERHEAT
-curl -s -X POST -H 'Content-Type: application/json' -d '{}' $G/$RESET/executions
+curl -s -w '\n' -X POST -H 'Content-Type: application/json' -d '{}' $G/$RESET/executions
 until [ "$(estop)" = false ]; do sleep 1; done
 curl -s "$G/components/$B/faults" | jq '.items | length'
 ```
