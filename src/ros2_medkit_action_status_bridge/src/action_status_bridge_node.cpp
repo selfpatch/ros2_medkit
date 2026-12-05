@@ -290,6 +290,7 @@ void ActionStatusBridgeNode::prune_vanished(const std::map<std::string, std::str
       }
       reporters_.erase(action_name);
       source_wait_since_.erase(action_name);
+      shared_sources_.erase(action_name);
     }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -558,11 +559,19 @@ bool ActionStatusBridgeNode::source_pending(const std::string & action_name) {
       return false;
     }
   }
-  if (!server_fqn_for_action(action_name).empty()) {
+  bool shared = false;
+  if (!server_fqn_for_action(action_name, shared).empty()) {
     return false;
   }
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(reporters_mutex_);
+  // Two publishers: no later read can name the sender, so the report goes now, on the action name.
+  if (shared) {
+    shared_sources_.insert(action_name);
+  }
+  if (shared_sources_.count(action_name) > 0) {
+    return false;
+  }
   const auto since = source_wait_since_.emplace(action_name, now).first->second;
   return now - since < kSourceResolveGrace;
 }
@@ -584,7 +593,11 @@ ros2_medkit_fault_reporter::FaultReporter * ActionStatusBridgeNode::reporter_for
   // provisional action-name source cannot be swapped for the FQN afterwards.
   // Correct attribution for the slow-discovery case is a separate concern (it
   // needs a way to supersede a provisional source).
-  const std::string fqn = server_fqn_for_action(action_name);
+  bool shared = false;
+  std::string fqn = server_fqn_for_action(action_name, shared);
+  if (shared_sources_.erase(action_name) > 0 || shared) {
+    fqn.clear();
+  }
   const std::string & source_id = fqn.empty() ? action_name : fqn;
   if (fqn.empty()) {
     RCLCPP_WARN(get_logger(),
@@ -612,21 +625,32 @@ std::string ActionStatusBridgeNode::server_fqn_from_endpoint(const std::string &
   return (node_namespace.empty() || node_namespace == "/") ? "/" + node_name : node_namespace + "/" + node_name;
 }
 
-std::string ActionStatusBridgeNode::server_fqn_for_action(const std::string & action_name) {
+std::string ActionStatusBridgeNode::server_fqn_for_action(const std::string & action_name, bool & shared) {
   // The action server publishes <action>/_action/status, so its node FQN is the
   // publisher's. A message does not say which publisher sent it (CycloneDDS
-  // reports no graph GID for the sender), so a second node on the topic leaves
-  // the server unknown.
-  const auto pubs = get_publishers_info_by_topic(action_name + kStatusSuffix);
+  // reports no graph GID for the sender). A departing node can stay listed
+  // without its name for a moment, and a joining one can be matched before the
+  // graph lists it, so the matched count is read next to the graph.
+  const std::string topic = action_name + kStatusSuffix;
+  const auto pubs = get_publishers_info_by_topic(topic);
+  const auto sub = subs_.find(topic);
+  const size_t matched = (sub != subs_.end() && sub->second) ? sub->second->get_publisher_count() : 0;
   std::string server;
+  bool one_node = true;
+  bool unresolved = false;
   for (const auto & p : pubs) {
     const std::string fqn = server_fqn_from_endpoint(p.node_name(), p.node_namespace());
-    if (fqn.empty() || (!server.empty() && fqn != server)) {
-      return "";
+    if (fqn.empty()) {
+      unresolved = true;
+    } else if (server.empty()) {
+      server = fqn;
+    } else if (fqn != server) {
+      one_node = false;
     }
-    server = fqn;
   }
-  return server;
+  const bool all_listed = pubs.size() >= matched;
+  shared = (pubs.size() > 1 || matched > 1) && (!one_node || unresolved || !all_listed);
+  return (shared || unresolved || !one_node || !all_listed) ? "" : server;
 }
 
 bool ActionStatusBridgeNode::mark_logged(const std::string & goal_status_key) {
