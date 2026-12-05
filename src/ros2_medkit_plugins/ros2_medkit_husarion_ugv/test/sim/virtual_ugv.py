@@ -268,11 +268,19 @@ class VirtualUgv(Node):
         finally:
             os.remove(claimed)
 
+    def publish_latched_if_dirty(self):
+        if self.latched_dirty:
+            self.latched_dirty = False
+            self.publish_latched()
+            # The latched topics are published: a client can start a late subscriber.
+            open(os.path.join(self.ctl_dir, 'latched_published'), 'w').close()
+
     def poll_ctl(self):
         hold = os.path.join(self.ctl_dir, 'hold')
         held = os.path.join(self.ctl_dir, 'held')
         if self.claim is not None:
             if os.path.exists(hold):
+                self.publish_latched_if_dirty()
                 return
             os.remove(held)
             self.finish_claim()
@@ -292,15 +300,12 @@ class VirtualUgv(Node):
             self.claim = (claimed, name)
             if os.path.exists(hold):
                 open(held, 'w').close()
+                self.publish_latched_if_dirty()
                 return
             # The outcome (applied, or the .rejected file) is written before the claimed file
             # disappears: a client reads "claimed file gone" as "done".
             self.finish_claim()
-        if self.latched_dirty:
-            self.latched_dirty = False
-            self.publish_latched()
-            # The latched topics are published: a client can start a late subscriber.
-            open(os.path.join(self.ctl_dir, 'latched_published'), 'w').close()
+        self.publish_latched_if_dirty()
 
     def publish_latched(self):
         io = IOState()
