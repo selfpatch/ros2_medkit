@@ -1097,17 +1097,25 @@ void AggregationManager::forward_request(const std::string & peer_name, const ht
   }
 
   // A forward carries the instance ids of the gateways it passed through. One
-  // that reaches this gateway again went round a cycle of gateways that
-  // aggregate each other; sent on, it would bounce until every worker of the
-  // gateways on the cycle waits on another. It ends here.
+  // that reaches this gateway again, or would go to a peer it passed through,
+  // went round a cycle of gateways that aggregate each other; sent on, it would
+  // bounce until every worker of the gateways on the cycle waits on another. It
+  // ends here. The peer is checked before sending: its workers may all wait on
+  // this gateway, and a request queued there would wait until the forward timeout.
   auto visited = split_fan_out_visited(req.get_header_value(kFanOutVisitedHeader));
-  const bool came_back = std::find(visited.begin(), visited.end(), instance_id_) != visited.end();
+  const auto on_path = [&visited](const std::string & id) {
+    return !id.empty() && std::find(visited.begin(), visited.end(), id) != visited.end();
+  };
+  const bool came_back = on_path(instance_id_);
+  const bool peer_on_path = on_path(peer->instance_id());
   const bool too_long =
       visited.size() >= kMaxFanOutVisited || std::any_of(visited.begin(), visited.end(), [](const std::string & id) {
         return id.size() > kMaxFanOutVisitedIdLength;
       });
-  if (came_back || too_long) {
-    const std::string why = came_back ? "came back to this gateway" : "passed through too many gateways";
+  if (came_back || peer_on_path || too_long) {
+    const std::string why = came_back      ? "came back to this gateway"
+                            : peer_on_path ? "already passed through peer '" + peer_name + "'"
+                                           : "passed through too many gateways";
     if (!loop_warned_.exchange(true)) {
       MEDKIT_LOG_WARN(logger_,
                       "Aggregation: a request for %s %s and is not forwarded to peer '%s'. Gateways that aggregate "

@@ -834,8 +834,9 @@ A's answer is partial and names ``subsystem_b/subsystem_c`` in
 ``failed_peers``.
 
 A request for a resource a peer owns is forwarded with the same header. A
-gateway that finds its own id on it, or 16 ids, does not forward the request
-again and answers ``508`` with ``vendor_code`` ``x-medkit-peer-loop``, and its
+gateway that finds its own id on it, the id of the peer it would send it to, or
+16 ids, does not forward the request and answers ``508`` with ``vendor_code``
+``x-medkit-peer-loop``, and its
 first such refusal is logged as a warning. That happens only when gateways
 aggregate each other, directly or through others (A -> B -> A, A -> B -> C ->
 A): each then routes some entities to the other, and the same entities are
