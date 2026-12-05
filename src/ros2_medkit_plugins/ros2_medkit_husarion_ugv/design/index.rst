@@ -377,7 +377,7 @@ types, QoS and rates. It runs as its own process:
    "``--rate``", "``robot_driver_state`` rate in Hz (default 20)"
    "``--namespace``", "topic prefix, empty = the driver's defaults"
    "``--state``", "JSON merge patch applied before the first message; a number for a float field may be written as an integer"
-   "``--ctl-dir``", "each ``*.json`` file dropped there is claimed by a rename, applied as a merge patch once, and deleted (a client withdraws a patch by renaming it first); the file ``latched_published`` appears once the latched topics are published"
+   "``--ctl-dir``", "each ``*.json`` file dropped there is claimed by a rename, applied as a merge patch once, and deleted (a client withdraws a patch by renaming it first; while a file ``hold`` exists a claimed patch stays unapplied and the file ``held`` appears, a test-only hook); the file ``latched_published`` appears once the latched topics are published"
 
 Merge patch keys: ``drivers.<name>.{voltage,current,temperature,heatsink_temperature}``,
 ``drivers.<name>.{fault_flag,script_flag,channel_1_motor_runtime_error,channel_2_motor_runtime_error}.<flag>``,
