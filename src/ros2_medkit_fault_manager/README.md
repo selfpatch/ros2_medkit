@@ -148,18 +148,29 @@ only with an explicit `on_cleared: delete`. A recording made before such a delet
 the fault fails again before the recording is stored; a burst's shared recording loses only that fault's link.
 `max_age_sec.<status>` deletes a fault's link to its recordings when the fault is in that status and its last
 FAILED report is older than the limit (`0` = no limit; a new FAILED report starts the age again). Each key
-resolves on its own, an explicit `0` wins. The age sweep runs on the retention worker every `sweep_interval_sec`
-(default 60), only when a key is above 0; the startup policy line says `sweep: off` or `sweep: every <n> s`. The
-age uses the system clock: on a robot without a battery-backed clock, start the fault manager after time
-synchronisation. A time in the future never deletes.
+resolves on its own, an explicit `0` wins. The periodic job runs on the retention worker every
+`sweep_interval_sec` (default 60), only when a `max_age_sec` key or `min_free_disk_mb` is above 0; the startup
+policy line says `sweep: off` or `sweep: every <n> s`, then `floor: off` or `floor: <n> MB`. The age uses the
+system clock: on a robot without a battery-backed clock, start the fault manager after time synchronisation. A
+time in the future never deletes.
+`min_free_disk_mb` (default 0 = off) is the free space kept on the filesystem of `storage_path` (the system temp
+directory when it is empty; a path not created yet is measured on its nearest existing parent). Below it, whole
+recordings are deleted one at a time in eviction order, and the free space is measured again after each one:
+the size a recording is listed with is not used. A pass runs on the retention worker after each store that kept its recording,
+at its priority (never deleting a higher one; the new recording goes last and is then dropped), and in the
+periodic job with no priority limit. A new recording below the floor with nothing of its priority or lower to
+delete is not started. `over_quota: keep` does not keep a recording below the floor. The floor is a target, not a
+reservation: other writers can change the free space between two measurements. With PostgreSQL on the same disk
+it is also its headroom.
 A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
 before healed before active, then a recording `keep_first` protects after the others, then oldest. A recording
 that still does not fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and
 deletes nothing.
 A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
 the next fault). With an invalid configuration the quota is a hard stop for new recordings and nothing is
-evicted for it, and nothing is deleted by age. Without any retention parameter the quota evicts the oldest
-recordings first.
+evicted for it, nothing is deleted by age and the floor is off. A configuration with only `min_free_disk_mb` or
+only `sweep_interval_sec` is a configured retention (every priority 0). Without any retention parameter the quota
+evicts the oldest recordings first.
 A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
 running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
 `config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
@@ -611,8 +622,9 @@ and some of them build an `rclcpp::Clock`.
   and `tick`. These calls run under one internal mutex.
 - `core::RosbagRetention`: every rosbag retention decision (the per-fault cap, the storage quota with
   the retention rules, the open-time quota check, the clear, the heal, the startup reclassification, the
-  age sweep and the stale-row cleanup) on top of `FaultStorage::apply_rosbag_changes`. It returns
-  the directories to remove and never removes one itself.
+  age sweep, the removal step of the free-space floor and the stale-row cleanup) on top of
+  `FaultStorage::apply_rosbag_changes`. It returns the directories to remove and never removes one itself,
+  and never reads the free space.
 
 The core reaches the outside through four interfaces. The ROS adapter implements them.
 
@@ -638,7 +650,7 @@ nanosecond times.
 **ROS adapter** (`fault_manager_lib` and `fault_manager_node`): the services, the `FaultEvent`
 publisher, wall timers that call `tick`, the capture thread pool, snapshot and rosbag capture, and
 the `RetentionWorker` thread that removes the directories of cleared and stale recordings and runs the age
-sweep. It
+sweep and the free-space floor passes. It
 implements the four interfaces: `ros2::RosEventSink`, `ros2::RosCaptureHooks`,
 `ros2::SystemWallClock` and `ros2::RosLogSink`. It converts between the core values and the
 messages in `ros2/fault_msg_conversions.hpp`.

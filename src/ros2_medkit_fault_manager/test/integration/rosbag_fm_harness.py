@@ -108,8 +108,9 @@ class FaultManager:
     # The newest process, named in a failed call's message.
     latest = None
 
-    def __init__(self, params, params_file=None, namespace=None):
+    def __init__(self, params, params_file=None, namespace=None, env_extra=None):
         env = os.environ.copy()
+        env.update(env_extra or {})
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
         # Each line carries the wall-clock time it was logged at (line_stamp_ns).
         env['RCUTILS_CONSOLE_OUTPUT_FORMAT'] = '[{severity}] [{time}] [{name}]: {message}'
@@ -208,14 +209,15 @@ class FaultManager:
 
 
 @contextlib.contextmanager
-def running_fault_manager(params, wait_for_subscription=True, params_file=None):
+def running_fault_manager(params, wait_for_subscription=True, params_file=None, env_extra=None):
     """
     Start a fault manager, yield it once ready, end it with SIGTERM and assert exit code 0.
 
     A sanitizer report inside the process shows as a non-zero exit code. The body may end the
-    process itself (a SIGTERM inside it); the exit code is checked either way.
+    process itself (a SIGTERM inside it); the exit code is checked either way. `env_extra` adds
+    environment variables to the process.
     """
-    fm = FaultManager(params, params_file=params_file)
+    fm = FaultManager(params, params_file=params_file, env_extra=env_extra)
     try:
         if fm.wait_line(r'FaultManager node started', timeout=STARTUP_TIMEOUT_SEC) is None:
             raise AssertionError('the fault manager never started:\n' + fm.output()[-4000:])
@@ -571,6 +573,9 @@ SWEEP_EVERY_SECOND = {'sweep_interval_sec': 1}
 # A pass logs this after its removal lines; `now` is the time it decided with.
 SWEEP_LINE = r'retention sweep: now=(\d+) removed=(\d+)'
 AGE_REMOVAL = r'Recording removed: (\S+) \(max_age_sec\.{}\)'
+# The DEBUG line that ends every min_free_disk_mb pass: removed, free, floor, met, source.
+FLOOR_PASS = (r'floor pass: removed=(\d+) free=(\d+|unknown) floor=(\d+) met=(true|false) '
+              r'source=(filesystem|test-capacity)')
 
 
 def expired_at(last_failed_ns, limit_sec=AGE_SEC):
@@ -613,13 +618,13 @@ class RetentionCase(unittest.TestCase):
         return [path for row_code, path in self.stored_rows() if row_code == code]
 
     @contextlib.contextmanager
-    def fm_run(self, params_file=None, **overrides):
+    def fm_run(self, params_file=None, env_extra=None, **overrides):
         """Start a fault manager on this case's storage and yield it ready for faults."""
         params = base_params(self.db, self.storage, **overrides)
         params.update(self.storage_params())
         self.client.reset_clients()
         self.client.wait_for_no_payload_subscriber()
-        with running_fault_manager(params, params_file=params_file) as fm:
+        with running_fault_manager(params, params_file=params_file, env_extra=env_extra) as fm:
             self.client.wait_for_services()
             if params.get('snapshots.rosbag.enabled'):
                 self.client.wait_for_payload_subscriber()
@@ -773,6 +778,16 @@ class RetentionCase(unittest.TestCase):
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(bag_dirs(self.storage), [])
+
+    def wait_floor_pass(self, fm, since=0):
+        """
+        Wait for the end of a min_free_disk_mb pass from index `since` on; return match and index.
+
+        The pass runs on the retention worker, after the store's own lines.
+        """
+        line, at = fm.wait_line_at(FLOOR_PASS, since=since)
+        self.assertIsNotNone(line, 'no floor pass:\n' + fm.output()[-3000:])
+        return line, at
 
     def last_failed_ns(self, code):
         """Return the time of the last FAILED report of `code`."""

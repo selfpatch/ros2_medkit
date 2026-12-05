@@ -22,6 +22,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -433,10 +434,16 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   }
 
   // Last, so a constructor that throws leaves no job running on members being destroyed. Only a
-  // valid policy with a max age can remove anything by age.
-  if (retention_policy_ && retention_policy_->sweeps()) {
+  // valid policy with a max age or a floor runs it.
+  if (retention_policy_ && retention_policy_->runs_periodic()) {
     retention_worker_->set_periodic(std::chrono::seconds(retention_policy_->sweep_interval_sec()), [this]() {
-      sweep_expired_recordings();
+      if (retention_policy_->sweeps()) {
+        sweep_expired_recordings();
+      }
+      // No recording is stored by this pass: the floor has no priority limit.
+      if (rosbag_capture_) {
+        rosbag_capture_->run_floor_pass(std::numeric_limits<int64_t>::max(), "");
+      }
     });
   }
 }
@@ -951,6 +958,9 @@ SnapshotConfig FaultManagerNode::create_snapshot_config() {
     config.rosbag.max_buffer_mb = static_cast<size_t>(config_.snapshots_rosbag_max_buffer_mb);
     config.rosbag.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
     config.rosbag.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
+    // Valid rules only: in degrade the floor is off.
+    config.rosbag.min_free_disk_mb =
+        retention_policy_ ? static_cast<uint64_t>(retention_policy_->min_free_disk_mb()) : uint64_t{0};
 
     RCLCPP_INFO(get_logger(),
                 "Rosbag capture enabled (duration=%.1fs+%.1fs, topics=%s, qos_match=%s, lazy=%s, format=%s, "

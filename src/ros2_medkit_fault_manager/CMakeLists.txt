@@ -309,6 +309,12 @@ endif()
   medkit_add_launch_test(test_rosbag_max_age test/integration/test_rosbag_max_age.test.py
     TIMEOUT 600 LABELS "integration")
 
+  # min_free_disk_mb: the floor pass after a store and in the periodic job, the open-time check, a
+  # storage path not created yet, the invalid values. The cases set the free space with the test
+  # capacity file; one case measures the real filesystem.
+  medkit_add_launch_test(test_rosbag_free_space test/integration/test_rosbag_free_space.test.py
+    TIMEOUT 600 LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")

@@ -267,7 +267,7 @@ RetentionParse RetentionPolicy::parse(const FlatParams & params) {
       max_segments = 2;
     } else if (root == "severity" || root == "fault_codes" || root == "patterns") {
       max_segments = 3;
-    } else if (root == "pattern_order" || root == "sweep_interval_sec") {
+    } else if (root == "pattern_order" || root == "sweep_interval_sec" || root == "min_free_disk_mb") {
       max_segments = 1;
     } else {
       errors.push_back(key + ": unknown key");
@@ -304,6 +304,15 @@ RetentionParse RetentionPolicy::parse(const FlatParams & params) {
                          std::to_string(kMaxSweepIntervalSec) + ", got " + std::to_string(*seconds));
       } else {
         policy.sweep_interval_sec_ = *seconds;
+      }
+    } else if (root == "min_free_disk_mb") {
+      const auto * mib = std::get_if<int64_t>(&value);
+      if (mib == nullptr) {
+        errors.push_back(key + ": must be an integer, got " + type_name(value));
+      } else if (*mib < 0) {
+        errors.push_back(key + ": must be 0 or more, got " + std::to_string(*mib));
+      } else {
+        policy.min_free_disk_mb_ = *mib;
       }
     } else if (root == "defaults") {
       if (parts.size() < 2) {
@@ -467,6 +476,10 @@ bool RetentionPolicy::sweeps() const {
          });
 }
 
+bool RetentionPolicy::runs_periodic() const {
+  return sweeps() || min_free_disk_mb_ > 0;
+}
+
 std::optional<std::pair<std::string, int64_t>> RetentionPolicy::max_bags_other_than(int64_t value) const {
   const auto differs = [value](const RetentionRule & rule) {
     return rule.max_bags && *rule.max_bags != value;
@@ -526,10 +539,15 @@ std::string RetentionPolicy::describe() const {
     out << (i == 0 ? "" : ", ") << pattern_order_[i];
   }
   out << "]";
-  if (sweeps()) {
+  if (runs_periodic()) {
     out << "; sweep: every " << sweep_interval_sec_ << " s";
   } else {
     out << "; sweep: off";
+  }
+  if (min_free_disk_mb_ > 0) {
+    out << "; floor: " << min_free_disk_mb_ << " MB";
+  } else {
+    out << "; floor: off";
   }
   return out.str();
 }
