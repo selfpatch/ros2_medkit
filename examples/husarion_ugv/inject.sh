@@ -16,8 +16,8 @@
 # Hands a JSON merge patch to the virtual UGV of the running example. The keys are listed
 # in the plugin's design page (section "Virtual UGV"). The driver names are those of the
 # model the running container has (its ROBOT_MODEL_NAME, default panther): front and rear, or default.
-# INJECT_WAIT_S (default 10) is how long it waits for the publisher to take a patch, and again for a
-# patch the publisher took, before it reports.
+# INJECT_WAIT_S (default 10, whole seconds from 1 to 3600) is how long it waits for the publisher to
+# take a patch, and again for a patch the publisher took, before it reports.
 # Exit status: 0 the patch was applied, 1 it was refused, withdrawn or not finished, 2 wrong use.
 #
 #   examples/husarion_ugv/inject.sh '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
@@ -39,24 +39,30 @@ compose=(docker compose -f "$(dirname "$0")/compose.yaml")
 model=$("${compose[@]}" exec -T medkit printenv ROBOT_MODEL_NAME 2>/dev/null || true)
 model=${model%$'\r'}
 case "${model:-panther}" in
-  panther) valid="front rear" ;;
-  lynx) valid=default ;;
+  panther) valid='["front","rear"]' ;;
+  lynx) valid='["default"]' ;;
   *) echo "the running robot model must be panther or lynx, got '$model'" >&2; exit 2 ;;
 esac
-while IFS= read -r name; do
-  case "$name" in
-    "" | *[[:space:]]*) echo "'$name' is not a driver name: the drivers of the ${model:-panther} are $valid" >&2; exit 1 ;;
-  esac
-  case " $valid " in
-    *" $name "*) ;;
-    *) echo "the ${model:-panther} has no driver '$name': the drivers are $valid" >&2; exit 1 ;;
-  esac
-done < <(jq -r '.drivers | if type == "object" then keys[] else empty end' <<<"$1")
+# Every key of "drivers" must be one of the model's drivers; an empty name or one with a space or a
+# newline is none of them.
+unknown=$(jq -c --argjson valid "$valid" '[(.drivers | if type == "object" then keys[] else empty end) | select(. as $k | $valid | index($k) | not)]' <<<"$1")
+if [ "$unknown" != "[]" ]; then
+  echo "the ${model:-panther} has no driver $unknown: the drivers are $valid" >&2
+  exit 1
+fi
+wait_s=${INJECT_WAIT_S:-10}
+case "$wait_s" in
+  "" | *[!0-9]*) echo "INJECT_WAIT_S must be whole seconds from 1 to 3600, got '$wait_s'" >&2; exit 2 ;;
+esac
+if [ "$((10#$wait_s))" -lt 1 ] || [ "$((10#$wait_s))" -gt 3600 ]; then
+  echo "INJECT_WAIT_S must be whole seconds from 1 to 3600, got '$wait_s'" >&2
+  exit 2
+fi
 # The publisher reads only *.json files, so the patch is renamed once complete. The publisher claims it
 # by renaming it to <name>.claimed and deletes that file when it is done; it leaves <name>.rejected with
 # the reason when it refused the patch.
 # The publisher creates the directory when it starts, after the gateway.
-wait_steps=$((${INJECT_WAIT_S:-10} * 20))
+wait_steps=$((10#$wait_s * 20))
 # shellcheck disable=SC2016
 printf '%s' "$1" | "${compose[@]}" exec -T -e WAIT_STEPS="$wait_steps" medkit sh -c '
   i=0
