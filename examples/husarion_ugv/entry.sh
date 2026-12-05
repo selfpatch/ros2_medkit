@@ -134,20 +134,29 @@ child_name() { # <pid>
 }
 stop_all() { # <exit status to report>
   trap - TERM INT
-  local pid deadline open="" status=$1 fm_status=0 failed_before snapshot
-  # What is open at the stop, and the failures so far, come from one read taken before the gateway is stopped.
+  local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before snapshot final
+  # The failures so far come from one read taken before the gateway is stopped. A report sent just
+  # before the stop can still start a recording, so what is open is read again once the gateway has
+  # exited: no report comes after that.
   snapshot=$(log_text)
   failed_before=$(failed_in "$snapshot")
   if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
   deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
-  [ -z "$GW_PID" ] || kill "$GW_PID" 2>/dev/null || true
+  if [ -n "$GW_PID" ]; then
+    kill "$GW_PID" 2>/dev/null || true
+    gw_deadline=$((SECONDS + 10))
+    while kill -0 "$GW_PID" 2>/dev/null && [ "$SECONDS" -lt "$gw_deadline" ]; do sleep 0.1; done
+  fi
+  final=$(log_text)
+  if [ -z "$open" ] && open_in "$final"; then open=$(fault_in "$final"); fi
   while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
   if [ -n "$open" ] && open_in "$(log_text)"; then
     echo "the recording of $open did not complete before the stop deadline" >&2
     [ "$status" != 0 ] || status=1
   fi
-  if [ -n "$open" ] && [ "$(failed_in "$(log_text)")" -gt "$failed_before" ]; then
-    echo "the recording of $open was not kept: storing it failed during the stop" >&2
+  final=$(log_text)
+  if [ "$(failed_in "$final")" -gt "$failed_before" ]; then
+    echo "the recording of $(fault_in "$final") was not kept: storing it failed during the stop" >&2
     [ "$status" != 0 ] || status=1
   fi
   for pid in $(jobs -p); do

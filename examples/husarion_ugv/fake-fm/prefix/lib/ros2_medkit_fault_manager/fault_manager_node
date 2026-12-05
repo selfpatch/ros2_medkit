@@ -16,13 +16,15 @@
 # Stand-in fault manager, see ../../../../ros2.sh. Its PID is in /tmp/fm.pid so that the stand-in
 # gateway can write to its log.
 echo $$ >/tmp/fm.pid
-echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
+# latefail has no recording until the stop: the stand-in gateway starts and fails one.
+[ "${FAKE_FM_MODE:-never}" = latefail ] || echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
 if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
   echo "[fault_manager]: Failed to open bag file '/fake': no space left"
   echo "[fault_manager]: Failed to create bag file for fault 'FAKE_FAULT'"
   echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
 fi
+echo "[fault_manager]: stand-in fault manager ready"
 # The stop begins by ending the gateway: a line logged once the stand-in gateway is gone comes after it.
 after_stop() { # <line to log>
   until pgrep -f 'lib/ros2_medkit_gateway/gateway_node' >/dev/null; do sleep 0.1; done
