@@ -15,7 +15,9 @@
 
 # Hands a JSON merge patch to the virtual UGV of the running example. The keys are listed
 # in the plugin's design page (section "Virtual UGV"). The driver names are those of the
-# model the example runs (ROBOT_MODEL_NAME, default panther): front and rear, or default.
+# model the running container has (its ROBOT_MODEL_NAME, default panther): front and rear, or default.
+# INJECT_WAIT_S (default 10) is how long it waits for the publisher to take a patch, and again for a
+# patch the publisher took, before it reports.
 # Exit status: 0 the patch was applied, 1 it was refused, withdrawn or not finished, 2 wrong use.
 #
 #   examples/husarion_ugv/inject.sh '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
@@ -33,23 +35,30 @@ if ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$1"; then
   echo "not a JSON object: $1" >&2
   exit 2
 fi
-model=${ROBOT_MODEL_NAME:-panther}
-case "$model" in
+compose=(docker compose -f "$(dirname "$0")/compose.yaml")
+model=$("${compose[@]}" exec -T medkit printenv ROBOT_MODEL_NAME 2>/dev/null || true)
+model=${model%$'\r'}
+case "${model:-panther}" in
   panther) valid="front rear" ;;
   lynx) valid=default ;;
-  *) echo "ROBOT_MODEL_NAME must be panther or lynx" >&2; exit 2 ;;
+  *) echo "the running robot model must be panther or lynx, got '$model'" >&2; exit 2 ;;
 esac
-for name in $(jq -r '.drivers | if type == "object" then keys[] else empty end' <<<"$1"); do
+while IFS= read -r name; do
+  case "$name" in
+    "" | *[[:space:]]*) echo "'$name' is not a driver name: the drivers of the ${model:-panther} are $valid" >&2; exit 1 ;;
+  esac
   case " $valid " in
     *" $name "*) ;;
-    *) echo "the $model has no driver '$name': the drivers are $valid" >&2; exit 1 ;;
+    *) echo "the ${model:-panther} has no driver '$name': the drivers are $valid" >&2; exit 1 ;;
   esac
-done
+done < <(jq -r '.drivers | if type == "object" then keys[] else empty end' <<<"$1")
 # The publisher reads only *.json files, so the patch is renamed once complete. The publisher claims it
 # by renaming it to <name>.claimed and deletes that file when it is done; it leaves <name>.rejected with
 # the reason when it refused the patch.
 # The publisher creates the directory when it starts, after the gateway.
-printf '%s' "$1" | docker compose -f "$(dirname "$0")/compose.yaml" exec -T medkit sh -c '
+wait_steps=$((${INJECT_WAIT_S:-10} * 20))
+# shellcheck disable=SC2016
+printf '%s' "$1" | "${compose[@]}" exec -T -e WAIT_STEPS="$wait_steps" medkit sh -c '
   i=0
   until [ -d /tmp/ugv_ctl ]; do
     i=$((i + 1))
@@ -64,7 +73,7 @@ printf '%s' "$1" | docker compose -f "$(dirname "$0")/compose.yaml" exec -T medk
   late=0
   while [ -e "$f.json" ] || [ -e "$f.claimed" ]; do
     i=$((i + 1))
-    if [ "$i" -gt 200 ] && [ "$late" = 0 ]; then
+    if [ "$i" -gt "$WAIT_STEPS" ] && [ "$late" = 0 ]; then
       # The publisher follows the simulation clock, so it takes nothing while the simulation stands still.
       if mv "$f.json" "$f.withdrawn" 2>/dev/null; then
         rm -f "$f.withdrawn"
@@ -73,8 +82,9 @@ printf '%s' "$1" | docker compose -f "$(dirname "$0")/compose.yaml" exec -T medk
       fi
       late=1
       i=0
+      echo "the virtual UGV has the patch: waiting for it to finish" >&2
     fi
-    if [ "$i" -gt 200 ]; then
+    if [ "$i" -gt "$WAIT_STEPS" ]; then
       echo "the virtual UGV claimed the patch and did not finish: the outcome is unknown" >&2
       exit 1
     fi
