@@ -1078,10 +1078,13 @@ member-qualified request names its owner.
 Gateways that aggregate each other break that: each can route an entity to the
 other. So every forward (``AggregationManager::forward_request``) carries the
 instance ids of the gateways it passed through in ``X-Medkit-Fan-Out-Visited``,
-the header the global fault list uses. A gateway that finds its own id there, or
-``kMaxFanOutVisited`` ids, answers ``508`` ``x-medkit-peer-loop`` and does not
-forward again, so a request on a cycle ends at the first gateway it reaches
-a second time.
+the header the global fault list uses. A gateway that finds its own id there, the
+id of the peer it would send the request to, or ``kMaxFanOutVisited`` ids,
+answers ``508`` ``x-medkit-peer-loop`` and does not forward. The peer's id is
+checked before sending because every worker of that peer may be waiting on this
+gateway: a request queued there would wait until the forward timeout. A peer
+whose id is not known yet (no health check answered) is caught when the request
+reaches it.
 
 **Entity collection endpoints** (``GET /api/v1/areas``, ``/components``,
 ``/apps``, ``/functions``) serve from the local entity cache, which is
