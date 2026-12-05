@@ -51,10 +51,12 @@ ros2_medkit is in the ROS index, so most packages install with ``apt``:
    sudo apt install ros-jazzy-ros2-medkit-gateway   # or ros-humble- / ros-lyrical-
    ros2 launch ros2_medkit_gateway bringup.launch.py
 
-``ros2_medkit_opcua`` and ``ros2_medkit_graph_watchdog`` are the two packages not
-distributed this way and have to be built from source. ``ros2_medkit_opcua`` is
+``ros2_medkit_opcua``, ``ros2_medkit_graph_watchdog`` and ``ros2_medkit_husarion_ugv`` are the
+three packages not distributed this way and have to be built from source. ``ros2_medkit_opcua`` is
 waiting on open62541pp being vendored. ``ros2_medkit_graph_watchdog`` compiles
 gateway sources from the workspace, so it builds only inside the full source tree.
+``ros2_medkit_husarion_ugv`` depends on ``husarion_ugv_msgs``, which is released for Humble and
+Jazzy and not for Lyrical, so it has no binary package.
 
 Installation from Source
 ------------------------

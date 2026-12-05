@@ -1,0 +1,73 @@
+name: Husarion UGV Plugin Integration
+
+permissions:
+  contents: read
+
+# Runs the Docker integration suite of ros2_medkit_husarion_ugv: the gateway, the
+# fault manager and the plugin are built from this tree, then run against a
+# virtual UGV. Triggers only when the plugin, the gateway plugin and provider
+# API, the fault manager, the fault reporter or ros2_medkit_msgs change. A daily run
+# covers the gateway files the path filters do not name.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/core/plugins/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/core/providers/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/plugins/**'
+      - 'src/ros2_medkit_gateway/src/plugins/**'
+      - 'src/ros2_medkit_gateway/src/core/plugins/**'
+      - 'src/ros2_medkit_gateway/src/discovery/layers/plugin_layer.cpp'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/discovery/layers/plugin_layer.hpp'
+      - 'src/ros2_medkit_gateway/src/gateway_node.cpp'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/gateway_node.hpp'
+      - 'src/ros2_medkit_fault_manager/**'
+      - 'src/ros2_medkit_fault_reporter/**'
+      - 'src/ros2_medkit_msgs/**'
+      - '.github/workflows/husarion-ugv-plugin.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/core/plugins/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/core/providers/**'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/plugins/**'
+      - 'src/ros2_medkit_gateway/src/plugins/**'
+      - 'src/ros2_medkit_gateway/src/core/plugins/**'
+      - 'src/ros2_medkit_gateway/src/discovery/layers/plugin_layer.cpp'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/discovery/layers/plugin_layer.hpp'
+      - 'src/ros2_medkit_gateway/src/gateway_node.cpp'
+      - 'src/ros2_medkit_gateway/include/ros2_medkit_gateway/gateway_node.hpp'
+      - 'src/ros2_medkit_fault_manager/**'
+      - 'src/ros2_medkit_fault_reporter/**'
+      - 'src/ros2_medkit_msgs/**'
+      - '.github/workflows/husarion-ugv-plugin.yml'
+  schedule:
+    # Daily at 03:40 UTC - safety net against gateway changes the path filters do not name.
+    - cron: '40 3 * * *'
+
+# One group per pull request and one per branch for pushes: a newer run cancels the older one.
+concurrency:
+  group: husarion-ugv-plugin-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name) || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: Integration (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [jazzy, humble]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run integration suite (${{ matrix.distro }})
+        env:
+          HUSARION_IT_DISTRO: ${{ matrix.distro }}
+        run: ./src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/docker/run_integration_tests.sh

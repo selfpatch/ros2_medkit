@@ -1,0 +1,30 @@
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Gateway parameters that load the Husarion UGV plugin. Every key under
+# plugins.husarion. is optional except path, which the gateway needs.
+ros2_medkit_gateway:
+  ros__parameters:
+    plugins: ["husarion"]
+    # In a colcon workspace the library is
+    # <workspace>/install/ros2_medkit_husarion_ugv/lib/ros2_medkit_husarion_ugv/libros2_medkit_husarion_ugv.so
+    plugins.husarion.path: "/home/medkit/ws/install/ros2_medkit_husarion_ugv/lib/ros2_medkit_husarion_ugv/libros2_medkit_husarion_ugv.so"
+    plugins.husarion.robot_id: "husarion_ugv"
+    plugins.husarion.model: "panther"
+    plugins.husarion.namespace: ""
+    plugins.husarion.stale_timeout_ms: 2000
+    plugins.husarion.report_interval_ms: 1000
+    # Severity per flag: critical, error, warn, info or none (data only).
+    plugins.husarion.catalogue.fault_flag.default_config_loaded_at_startup: "none"
+    plugins.husarion.catalogue.runtime_error.amps_limit_active: "info"
