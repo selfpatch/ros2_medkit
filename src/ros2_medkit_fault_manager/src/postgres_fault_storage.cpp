@@ -246,9 +246,18 @@ void PgFaultStorage::ensure_connection() const {
   throw IgnorableConnectionException("Failed to connect to PostgreSQL: " + last_error);
 }
 
+void PgFaultStorage::throw_transaction_failure(const char * what, const std::string & error) const {
+  // Some errors hide a lost connection: a closed connection counts as unreachable.
+  if (!db_conn_ || !db_conn_->is_open()) {
+    fail_round(error);
+    throw FaultStorage::IgnorableConnectionException(std::string(what) + " failed to connect to PostgreSQL: " + error);
+  }
+  throw std::runtime_error(std::string(what) + " PostgreSQL error: " + error);
+}
+
 template <typename Fn>
-auto PgFaultStorage::run_in_transaction(const char * what,
-                                        Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>())) {
+auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
+                                        InDoubt in_doubt) const -> decltype(fn(std::declval<pqxx::work &>())) {
   using Result = decltype(fn(std::declval<pqxx::work &>()));
 
   for (int attempt = 0;; ++attempt) {
@@ -281,16 +290,18 @@ auto PgFaultStorage::run_in_transaction(const char * what,
       core::logf(log_sink_, core::LogLevel::kWarn, "postgres_fault_storage",
                  "%s lost the connection (%s); retrying transaction %d/%d", what, error.c_str(), attempt + 1,
                  max_retries_);
-    } catch (const std::exception & e) {
-      // There are other types of error that "hide" connection issues
-      // Before throwing a runtime_error, check if the connection is open
+    } catch (const pqxx::in_doubt_error & e) {
+      // The commit may have been applied: a retry could apply it twice.
       const std::string error = redact(e.what());
+      if (in_doubt == InDoubt::kAsFailure) {
+        throw_transaction_failure(what, error);
+      }
       if (!db_conn_ || !db_conn_->is_open()) {
         fail_round(error);
-        throw FaultStorage::IgnorableConnectionException(std::string(what) +
-                                                         " failed to connect to PostgreSQL: " + error);
       }
-      throw std::runtime_error(std::string(what) + " PostgreSQL error: " + error);
+      throw RosbagCommitInDoubt(std::string(what) + ": " + error);
+    } catch (const std::exception & e) {
+      throw_transaction_failure(what, redact(e.what()));
     }
   }
 }
@@ -1111,7 +1122,7 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
   std::lock_guard<std::mutex> lock(mutex_);
 
   RosbagApplyResult result;
-  result.orphaned_paths = run_in_transaction("apply_rosbag_changes", [&](pqxx::work & tx) {
+  const auto apply = [&](pqxx::work & tx) {
     std::set<std::string> candidates;
     for (const auto & link : changes.remove) {
       auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 RETURNING file_path",
@@ -1149,7 +1160,8 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       }
     }
     return orphaned;
-  });
+  };
+  result.orphaned_paths = run_in_transaction("apply_rosbag_changes", apply, InDoubt::kReport);
   return result;
 }
 

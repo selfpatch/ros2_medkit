@@ -69,6 +69,7 @@ enum class StoreResult {
   kAllFaultsCleared,  ///< Every fault of the recording is cleared. Nothing was stored.
   kStoreFailed,       ///< The cap read or the insert failed. Nothing was stored.
   kDroppedOverQuota,  ///< The recording does not fit the quota. Nothing was stored; the caller removes the bag.
+  kInDoubt,           ///< The rows may or may not be stored (RosbagCommitInDoubt); the caller keeps the bag.
 };
 
 struct StoreOutcome {
@@ -86,7 +87,8 @@ struct StoreOutcome {
   bool quota_failed{false};
   std::string error;  ///< Exception text of the store failure or of the quota failure
   /// Directories no row names any more, each path once. Never the path of a recording that
-  /// kAllFaultsCleared or kStoreFailed left without rows: the caller discards that one.
+  /// kAllFaultsCleared or kStoreFailed left without rows: the caller discards that one. Empty with
+  /// kInDoubt.
   std::vector<FreedRecording> unlink_paths;
 };
 
@@ -143,11 +145,13 @@ class RosbagRetention {
   std::vector<std::string> evict_over_quota(size_t max_bytes, const std::string & keep_recording_id = {});
 
   /// Remove every row of @p fault_code. The caller decides whether a clear removes recordings.
-  /// @throws the storage failure; no row changed then
+  /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
+  ///         may be gone
   RemovalOutcome on_fault_cleared(const std::string & fault_code);
 
   /// Remove every row of a recording whose directory is gone.
-  /// @throws the storage failure; no row changed then
+  /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
+  ///         may be gone
   RemovalOutcome forget_recording(const std::string & recording_id);
 
  private:
@@ -172,7 +176,7 @@ class RosbagRetention {
                              const RetentionPolicyState & state);
 
   /// Apply @p changes of a store. Lists the directories no row names any more in @p outcome.
-  /// False, with kStoreFailed in @p outcome, when the apply throws.
+  /// False when the apply throws: kInDoubt in @p outcome for RosbagCommitInDoubt, else kStoreFailed.
   bool apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                    const std::unordered_map<std::string, std::string> & recording_ids, StoreOutcome & outcome);
 

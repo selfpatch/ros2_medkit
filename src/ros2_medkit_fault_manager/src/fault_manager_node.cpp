@@ -1216,6 +1216,10 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
       return;
+    } catch (const RosbagCommitInDoubt & e) {
+      RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' may still be stored: %s",
+                  rosbag_info->recording_id.c_str(), e.what());
+      return;
     }
     return;
   }
@@ -1266,6 +1270,12 @@ void FaultManagerNode::handle_list_rosbags(
           retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
         } catch (const FaultStorage::IgnorableConnectionException & e) {
           RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
+          response->success = false;
+          response->error_message = storage_unavailable(e);
+          return;
+        } catch (const RosbagCommitInDoubt & e) {
+          RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' may still be stored: %s", info.recording_id.c_str(),
+                      e.what());
           response->success = false;
           response->error_message = storage_unavailable(e);
           return;
