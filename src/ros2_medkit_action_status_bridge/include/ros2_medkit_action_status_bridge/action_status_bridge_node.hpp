@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -156,10 +157,12 @@ class ActionStatusBridgeNode : public rclcpp::Node {
 
   /// Resolve the action server's node FQN from its status-topic publisher, for
   /// use as the fault source_id so faults associate with the gateway's SOVD
-  /// entity. Returns "" unless every publisher of the status topic resolves to
-  /// one node: a node name not yet discovered, or a second node, leaves the
-  /// server unknown (the caller waits and re-resolves later).
-  std::string server_fqn_for_action(const std::string & action_name);
+  /// entity. Returns "" unless the graph lists every matched publisher of the
+  /// status topic and all of them resolve to one node. A node name not yet
+  /// discovered leaves the server unknown (the caller waits and re-resolves
+  /// later). More than one publisher, not shown to be one node, sets `shared`:
+  /// a message received then can come from any of them.
+  std::string server_fqn_for_action(const std::string & action_name, bool & shared);
 
   /// Returns true if this (goal, status) pair was not logged before, marking it
   /// logged. Bounded to avoid unbounded growth. Suppresses duplicate LOG lines
@@ -192,6 +195,10 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // First time source_pending() found the action's server unresolved. Guarded by
   // reporters_mutex_.
   std::map<std::string, std::chrono::steady_clock::time_point> source_wait_since_;
+  // Actions whose status topic had more than one publisher before their first report.
+  // Their source is the action name, even if one of the nodes leaves first.
+  // Guarded by reporters_mutex_.
+  std::set<std::string> shared_sources_;
   std::mutex reporters_mutex_;
 
   // Desired (latest observed) action-level state derived from status messages:

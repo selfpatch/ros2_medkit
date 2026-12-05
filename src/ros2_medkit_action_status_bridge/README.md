@@ -32,9 +32,11 @@ generically, by observing the goal-status topic.
   `ACTION_NAVIGATE_TO_POSE_ABORTED`. `source_id` is the action **server's node
   FQN** (resolved from the status topic's publisher, e.g. `/bt_navigator`), so
   the fault associates with that node's SOVD entity. The name counts only when
-  every publisher of the status topic belongs to that one node. The first report
-  waits up to 5 s for that; it falls back to the action name only after that,
-  for example while a second node also publishes the status.
+  every publisher of the status topic belongs to that one node. While a node
+  name is not discovered yet, the first report waits up to 5 s and then falls
+  back to the action name. When a second publisher is on the status topic, the
+  first report uses the action name at once, and keeps it if one of them
+  leaves.
 
 ## Per-action state, not per-goal
 

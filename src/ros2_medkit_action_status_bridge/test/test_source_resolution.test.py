@@ -25,6 +25,7 @@ from launch import LaunchDescription
 import launch_ros.actions
 import launch_testing.actions
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import (
     DurabilityPolicy,
@@ -147,8 +148,8 @@ class TestSourceResolution(unittest.TestCase):
         for name in actions:
             subs.append(probe.create_subscription(
                 GoalStatusArray, name + '/_action/status', lambda _: None, QOS))
-        deadline = time.time() + 30.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             watching = sum(
                 1 for name in actions
                 if any(i.node_name == 'action_status_bridge' for i in
@@ -176,8 +177,8 @@ class TestSourceResolution(unittest.TestCase):
                 servers.append((node, held))
             # The bridge's reader was announced before the stop, so each new writer can match it.
             held_pubs = [p for _, held in servers for p in held]
-            deadline = time.time() + 30.0
-            while time.time() < deadline and any(
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and any(
                     p.get_subscription_count() == 0 for p in held_pubs):
                 time.sleep(0.05)
             matched = sum(1 for p in held_pubs if p.get_subscription_count() > 0)
@@ -186,9 +187,9 @@ class TestSourceResolution(unittest.TestCase):
         self.assertEqual(matched, len(actions), 'a server publisher never matched the bridge')
 
         want = len(actions)
-        deadline = time.time() + 30.0
+        deadline = time.monotonic() + 30.0
         faults = []
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             faults = [f for f in self._faults() if f.fault_code.startswith('ACTION_SR_')]
             if len(faults) == want:
                 break
@@ -209,8 +210,8 @@ class TestSourceResolution(unittest.TestCase):
         """
         Two nodes publish one action's status, so the server is not known.
 
-        The bystander's publisher is the older one. The fault falls back to the
-        action name after the resolve grace and never names the bystander.
+        The bystander's publisher is the older one. The fault uses the action
+        name and never names the bystander.
         """
         action = '/sb_action'
         topic = action + '/_action/status'
@@ -218,22 +219,22 @@ class TestSourceResolution(unittest.TestCase):
         server = Node('sb_server')
         try:
             bystander.create_publisher(GoalStatusArray, topic, QOS)
-            deadline = time.time() + 30.0
-            while time.time() < deadline and not any(
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not any(
                     i.node_name == 'action_status_bridge'
                     for i in bystander.get_subscriptions_info_by_topic(topic)):
                 rclpy.spin_once(bystander, timeout_sec=0.2)
             pub = server.create_publisher(GoalStatusArray, topic, QOS)
-            deadline = time.time() + 30.0
-            while time.time() < deadline and pub.get_subscription_count() == 0:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and pub.get_subscription_count() == 0:
                 rclpy.spin_once(server, timeout_sec=0.2)
             self.assertGreater(
                 pub.get_subscription_count(), 0, 'the server never matched the bridge')
             pub.publish(_aborted(42))
 
             faults = []
-            deadline = time.time() + 30.0
-            while time.time() < deadline and not faults:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not faults:
                 faults = [
                     f for f in self._faults() if f.fault_code == 'ACTION_SB_ACTION_ABORTED']
                 if not faults:
@@ -243,3 +244,47 @@ class TestSourceResolution(unittest.TestCase):
         finally:
             bystander.destroy_node()
             server.destroy_node()
+
+    def test_a_server_that_leaves_before_the_report_is_not_replaced_by_the_bystander(self):
+        """
+        The server sends ABORTED next to a bystander and leaves at once.
+
+        The topic then shows the bystander alone, but the message came while two
+        nodes published it. The fault uses the action name.
+        """
+        action = '/sl_action'
+        topic = action + '/_action/status'
+        bystander = Node('sl_bystander')
+        server = Node('sl_server')
+        try:
+            bystander.create_publisher(GoalStatusArray, topic, QOS)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not any(
+                    i.node_name == 'action_status_bridge'
+                    for i in bystander.get_subscriptions_info_by_topic(topic)):
+                rclpy.spin_once(bystander, timeout_sec=0.2)
+            pub = server.create_publisher(GoalStatusArray, topic, QOS)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and pub.get_subscription_count() == 0:
+                rclpy.spin_once(server, timeout_sec=0.2)
+            self.assertGreater(
+                pub.get_subscription_count(), 0, 'the server never matched the bridge')
+            pub.publish(_aborted(43))
+            self.assertTrue(
+                pub.wait_for_all_acked(Duration(seconds=10)), 'the bridge never acked the abort')
+            server.destroy_node()
+            server = None
+
+            faults = []
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not faults:
+                faults = [
+                    f for f in self._faults() if f.fault_code == 'ACTION_SL_ACTION_ABORTED']
+                if not faults:
+                    time.sleep(0.5)
+            self.assertEqual(len(faults), 1, 'the bridge never reported the abort')
+            self.assertEqual(list(faults[0].reporting_sources), [action])
+        finally:
+            bystander.destroy_node()
+            if server is not None:
+                server.destroy_node()
