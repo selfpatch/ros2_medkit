@@ -91,6 +91,7 @@ The following diagram shows the relationships between the main components of the
                + capture_now(code): CaptureResult
                + on_prefailed(code): void
                + on_cleared(code): void
+               + on_healed(code): void
            }
 
            class WallClock <<interface>> {
@@ -341,7 +342,8 @@ defaults if not. When healing is disabled for a code, any HEALED row of that cod
 previous (healing-enabled) run is reclassified to CLEARED once at startup so it does not behave
 inconsistently under the latch. The code's own ``healing_enabled`` decides, and the global value
 applies when the code does not set one. Entity overrides are not used, because a stored fault
-belongs to its code and can have several sources.
+belongs to its code and can have several sources. ``core::reclassify_stale_healed`` returns the
+reclassified codes, and the node hands each to ``RosbagRetention::on_startup_reclassified``.
 
 Rosbag Black-Box Recording
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -564,8 +566,9 @@ Rosbag retention
 
 ``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex:
 
-- ``store``: drops the rows of faults the storage holds as cleared (``auto_cleanup`` with a
-  ``max_bags`` of 1), applies the per-fault cap in the same change set as the insert,
+- ``store``: drops the rows of codes whose delete generation moved since they joined the
+  recording (see below) and of faults the storage holds as cleared with a deleting clear
+  (``clear_deletes``) or as healed with a deleting heal (``heal_deletes``), applies the per-fault cap in the same change set as the insert,
   then the quota. One hold covers all three, so a clear finds the store either before its check
   or after its quota step. One store reads each distinct fault once (``fault_facts``, a cache per
   decision) and uses that read for the clear default, the cap and the rank.
@@ -602,19 +605,48 @@ Rosbag retention
   ring buffer in place. The size is an estimate: a recording that grows past it in its post-roll is
   dropped at the store. What the cap frees is computed with the triggering fault code's ``max_bags``
   and ``keep_first``: the codes that join the recording later are not known when it opens.
-- ``deletes_recordings_on_clear``: whether a clear deletes a fault's recordings, ``auto_cleanup`` and a
-  ``max_bags`` of 1 (the fault's rule in ``kConfigured``, else ``max_bags_per_fault``). The private
-  ``clear_deletes`` decides it with the retention mutex held, for the store's ``row_still_wanted`` and
-  for this locked call, which ``RosbagCapture::on_fault_cleared`` makes. A fault that cannot be read
-  keeps its recordings.
 - ``recording_priority``: the priority of a stored recording.
 - ``recording_priorities``: the priority of each of several recordings, for ``ListRosbags``. One
   read of the rosbag rows and one read per distinct fault code, however many recordings.
-- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` calls it only when
-  ``deletes_recordings_on_clear`` says so.
+- ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a
+  fault, in one hold of the mutex, and the only decision of it. Each decides with the private
+  ``clear_deletes`` (the ``on_cleared`` of the fault's rule in ``kConfigured`` when the rule sets it,
+  else ``auto_cleanup`` and a ``max_bags`` of 1), ``heal_deletes`` (the ``on_healed`` of the rule in
+  ``kConfigured``, never otherwise), or an explicit ``on_cleared: delete`` for the startup
+  reclassification, where the clear default does not apply. ``clear_deletes`` and ``heal_deletes``
+  also serve the store's ``row_still_wanted``. A deleting change sets ``RemovalOutcome::deletes``,
+  advances the code's delete generation and removes every row of the code, with
+  ``RemovalReason::kCleared`` or ``kHealed``. Only with valid rules (``kConfigured``) the decision
+  reads the fault; a fault that cannot be read then: nothing is removed, one WARN, an empty outcome.
+  Without valid rules (``kUnconfigured``, ``kDegraded``) the clear default is decided without a read,
+  and the heal and the startup reclassification keep. ``RosbagCapture`` calls the first two from the
+  clear and heal hooks; the node calls the third for each code ``reclassify_stale_healed`` returns,
+  and posts the directories to the retention worker.
+- ``delete_generation``: the code's delete generation, read by ``RosbagCapture`` when a code joins a
+  recording.
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for
   ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
   so this cleanup runs then too.
+
+**Delete generation.** A recording closes on the executor and is stored later on the store worker,
+so a fault can heal or be cleared, and fail again, between the two. The status at the store then
+says nothing about the delete action in between. ``RosbagRetention`` keeps, under its mutex, a
+counter per fault code that each deleting clear, heal and startup reclassification advances. A code
+reads it when it joins a recording: ``RosbagCapture::on_fault_confirmed`` reads it before the
+attach and before the open, so the primary and every attached code carry the value they read. The
+values travel with the recording (``ClosedRecording::delete_generations``, and the inline store
+path), and ``store`` drops the row of a code whose counter moved since; a recording that keeps no
+row is discarded (``kAllFaultsCleared``). The map holds one entry per code that ever had a delete
+action and is looked up only by code. A code that joins after the delete action keeps its row,
+unless the store finds its fault still HEALED or CLEARED with delete: the capture of a confirmation
+runs on the capture pool, so it can join after a heal that came later than the confirmation.
+
+``RosbagCapture::on_fault_cleared`` and ``on_fault_healed`` run in the core's hooks, under the core
+mutex. Each calls the retention's operation once; it is the only decision of the change. Only when
+the outcome says ``deletes`` it takes ``post_fault_timer_mutex_`` to detach the code from an
+in-flight recording, releases it, and posts the directories to the retention worker. With valid
+rules, a fault the retention cannot read is not detached and loses nothing. ``!enabled`` returns
+early; ``auto_cleanup`` is only the clear default.
 
 ``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
 ``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
@@ -662,10 +694,11 @@ candidates are every stored recording except the new one and the paths the cap r
 store, limited to a priority less than or equal to the new recording's. A read that only the rank
 needs and that fails makes the store fall back to the insert and the cap alone, with ``quota_failed``.
 
-Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path, the core
-mutex on the clear path), then the retention mutex, then the storage's own lock. Under the
-retention mutex only storage calls and logging run. No other lock is taken and no file system
-call runs.
+Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path and for
+``delete_generation``, the core mutex on the clear and heal paths), then the retention mutex, then
+the storage's own lock. Under the retention mutex only storage calls and logging run. No other lock
+is taken and no file system call runs. The store worker calls the retention with no lock of
+``RosbagCapture`` held and never takes the core mutex.
 
 The retention never unlinks and logs no removal. Each call returns the directories no row names
 any more, each with its recording id and the reason it was freed. Which thread removes them
@@ -677,15 +710,16 @@ depends on the path:
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
   thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
   victim's directory can stay with no row when the commit was applied.
-- Clear and stale rows (the executor): the rows go inside the service call. The node's
-  ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear service
-  returns before a large bag is removed.
+- Clear, heal, startup reclassification and stale rows (the executor): the rows go inside the
+  service call or the constructor. The node's ``RetentionWorker``, one thread with a FIFO queue,
+  removes the directories, so the clear and report services return before a large bag is removed.
 
 Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
 removal after it succeeded. No line announces a removal that has not happened yet:
 
 - a cap victim: ``Recording removed: <recording_id> (its max_bags)``;
 - a recording of a cleared fault: ``Recording removed: <recording_id> (fault cleared)``;
+- a recording of a fault that healed: ``Recording removed: <recording_id> (fault healed)``;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;
 - a removal that failed: a WARN with the path, the reason and the error.
@@ -694,7 +728,7 @@ A removal that found no directory removed nothing and logs no line.
 
 A clear logs ``Auto-cleanup: deleted bag file for fault '<code>'`` once, after the lines of its
 recordings, when all of them are gone. It logs it at once when a sibling of the burst still holds
-the bag.
+the bag. A heal logs ``Heal cleanup: deleted the recordings of fault '<code>'`` the same way.
 
 The node shuts down in this order: the capture pool, then ``RosbagCapture::stop()``, which
 finalizes an open post-fault window and stores it, then ``RetentionWorker::drain_and_stop()``,

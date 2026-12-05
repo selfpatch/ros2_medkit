@@ -312,11 +312,13 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   return parts;
 }
 
-void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
-                             const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
-                             const std::string & logger, const ReclassifyAuditFn & audit) {
+std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
+                                                 const FaultCodeThresholdResolver * fault_code_resolver,
+                                                 const DebounceConfig & global_debounce, bool audit_enabled,
+                                                 LogSink & sink, const std::string & logger,
+                                                 const ReclassifyAuditFn & audit) {
   try {
-    const auto reclassified =
+    auto reclassified =
         storage.reclassify_healed_as_cleared([fault_code_resolver, &global_debounce](const std::string & fault_code) {
           if (fault_code_resolver) {
             return fault_code_resolver->resolve(fault_code, global_debounce).healing_enabled;
@@ -337,10 +339,12 @@ void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdRes
            "Reclassified %zu stale HEALED fault(s) as CLEARED, because healing is disabled for their codes",
            reclassified.size());
     }
+    return reclassified;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(sink, LogLevel::kWarn, logger, "Startup HEALED reclassification not done, fault storage unavailable: %s",
          e.what());
   }
+  return {};
 }
 
 }  // namespace ros2_medkit_fault_manager::core

@@ -53,12 +53,16 @@ configuration always overrides the zero-config fallback when present.
    of that code's leftover HEALED rows as it reclassifies them, without a clear
    at all. ``snapshots.retain_on_clear: true`` keeps the value snapshots
    across all of it, and only those. The rosbag recording is not covered by that
-   setting. A clear deletes the recording under
+   setting. A clear removes the fault's link to each of its recordings under
    ``snapshots.rosbag.auto_cleanup``, unless that is off or
-   ``snapshots.rosbag.max_bags_per_fault`` keeps a history. A retention rule's
-   ``max_bags`` replaces ``max_bags_per_fault`` for the faults it covers. The cap
+   ``snapshots.rosbag.max_bags_per_fault`` keeps a history; a recording is
+   deleted with its last link. A retention rule's ``max_bags`` replaces
+   ``max_bags_per_fault`` for the faults it covers. The cap
    then governs retention, except at ``0`` (unlimited), where only
-   ``snapshots.rosbag.max_total_storage_mb`` bounds it.
+   ``snapshots.rosbag.max_total_storage_mb`` bounds it. A retention rule's
+   ``on_cleared`` (``keep`` or ``delete``) overrides all of this for the faults it
+   covers, and its ``on_healed: delete`` removes the fault's links when the
+   fault heals.
 
 Quick Start
 -----------
@@ -503,11 +507,13 @@ Rosbag Capture (Time-Window Recording)
 
 In addition to JSON snapshots, you can enable **rosbag capture** for "black box"
 style recording. This continuously buffers messages in memory and flushes them
-to a bag file when a fault is confirmed. The recording is deleted when the fault
-is cleared, unless ``snapshots.rosbag.auto_cleanup`` is off or
-``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over the
-retention decision. A retention rule's ``max_bags`` replaces
-``max_bags_per_fault`` for the faults it covers.
+to a bag file when a fault is confirmed. When the fault is cleared, its link to
+each of its recordings is removed, unless ``snapshots.rosbag.auto_cleanup`` is
+off or ``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over
+the retention decision. A recording is deleted with its last link. A retention
+rule's ``max_bags`` replaces ``max_bags_per_fault`` for the faults it covers, and
+its ``on_cleared`` (``keep`` or ``delete``) overrides the clear decision. A rule's
+``on_healed: delete`` removes the fault's links when the fault heals.
 
 **Key differences from JSON snapshots:**
 
@@ -651,7 +657,8 @@ Rosbag Configuration Options
        effect for a fault whose cap is anything other than ``1`` (its retention
        rule's ``max_bags``, else ``max_bags_per_fault``): a history someone
        configured must not be what an acknowledgement takes away, so the cap
-       governs retention there instead.
+       governs retention there instead. A retention rule's ``on_cleared``
+       (``keep`` or ``delete``) overrides it for the faults the rule covers.
    * - ``snapshots.rosbag.lazy_start``
      - ``false``
      - Controls when the ring buffer starts recording. See diagram below.

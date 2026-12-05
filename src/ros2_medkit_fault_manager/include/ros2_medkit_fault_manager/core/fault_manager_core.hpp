@@ -83,6 +83,10 @@ class CaptureHooks {
   virtual void on_confirmed(const std::string & code) {
     (void)code;
   }
+  /// An existing fault that just moved to HEALED from any other status, PREFAILED included.
+  virtual void on_healed(const std::string & code) {
+    (void)code;
+  }
   /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The
   /// receiver checks the status itself.
   virtual void on_confirm_candidate(const std::string & code) {

@@ -449,6 +449,9 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
       hooks_.on_confirmed(report.fault_code);
       capture_on_confirm(report.fault_code);
     }
+    if (just_healed) {
+      hooks_.on_healed(report.fault_code);
+    }
 
     // PREFAILED starts the lazy_start rosbag capture
     bool just_prefailed = (is_new && fault_after->status == fd::fault_status::kPrefailed) ||

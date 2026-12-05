@@ -237,6 +237,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       },
       [this](const std::string & code) {
         on_confirm_candidate(code);
+      },
+      [this](const std::string & code) {
+        if (rosbag_capture_) {
+          rosbag_capture_->on_fault_healed(code);
+        }
       });
   core_ = std::make_unique<core::FaultManagerCore>(config_, std::move(parts), *event_sink_, *capture_hooks_,
                                                    wall_clock_, log_sink_);
@@ -256,11 +261,26 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   // Runs after the override files are loaded, so a code with its own healing_enabled: true keeps
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
-  core::reclassify_stale_healed(*storage_, core_->fault_code_resolver(), core_->global_debounce(),
-                                core_->audit_log() != nullptr, log_sink_, config_.logger_name,
-                                [this](const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
-                                  audit_transition(kTransitionCleared, fault, "startup_reclassify", reclassified_at_ns);
-                                });
+  const auto reclassified = core::reclassify_stale_healed(
+      *storage_, core_->fault_code_resolver(), core_->global_debounce(), core_->audit_log() != nullptr, log_sink_,
+      config_.logger_name, [this](const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
+        audit_transition(kTransitionCleared, fault, "startup_reclassify", reclassified_at_ns);
+      });
+  // Only an explicit on_cleared: delete removes the recordings of a reclassified fault.
+  for (const auto & code : reclassified) {
+    try {
+      auto removal = rosbag_retention_->on_startup_reclassified(code);
+      if (!removal.deletes) {
+        RCLCPP_DEBUG(get_logger(), "Fault '%s' reclassified as CLEARED at startup; keeping its recordings",
+                     code.c_str());
+        continue;
+      }
+      retention_worker_->post_removals("startup reclassify", std::move(removal.unlink_paths));
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "Removing the recordings of fault '%s' reclassified at startup failed: %s",
+                  code.c_str(), e.what());
+    }
+  }
 
   // Create service servers
   report_fault_srv_ = create_service<ros2_medkit_msgs::srv::ReportFault>(

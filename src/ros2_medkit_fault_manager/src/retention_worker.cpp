@@ -31,6 +31,8 @@ const char * removal_reason_name(core::RemovalReason reason) {
       return "max_total_storage_mb";
     case core::RemovalReason::kCleared:
       return "fault cleared";
+    case core::RemovalReason::kHealed:
+      return "fault healed";
     case core::RemovalReason::kStale:
       return "directory missing";
   }
@@ -139,6 +141,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording) {
       break;
     case core::RemovalReason::kCap:
     case core::RemovalReason::kCleared:
+    case core::RemovalReason::kHealed:
       core::logf(log_sink_, core::LogLevel::kInfo, logger_name_, "Recording removed: %s (%s)",
                  recording.recording_id.c_str(), removal_reason_name(recording.reason));
       break;

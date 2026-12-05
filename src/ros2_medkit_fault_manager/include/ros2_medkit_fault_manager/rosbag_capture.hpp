@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
@@ -57,7 +58,7 @@ struct BufferedMessage {
 /// Lifecycle:
 /// - start() begins buffering messages (or lazy_start waits for PREFAILED)
 /// - on_fault_confirmed() flushes buffer to bag file
-/// - on_fault_cleared() deletes bag file if auto_cleanup enabled
+/// - on_fault_cleared() and on_fault_healed() delete the fault's recordings when the retention says so
 ///
 /// Only one recording is open at a time (one ring buffer, one writer, one post-roll
 /// state machine). Right after a post-fault window closes the ring buffer holds nothing
@@ -131,12 +132,17 @@ class RosbagCapture {
   /// @param fault_code The fault code that was confirmed
   void on_fault_confirmed(const std::string & fault_code);
 
-  /// Called when a fault is cleared - deletes its bag record if auto_cleanup.
-  /// A shared bag survives until its last referencing fault clears; a fault
-  /// cleared during its burst's post-roll is dropped from the in-flight
-  /// recording state and never gets a record.
+  /// Called when a fault is cleared - core::RosbagRetention::on_fault_cleared() decides and deletes
+  /// its rows; the directories no other fault names are removed on the retention worker. Only when
+  /// it deleted, a fault cleared during its burst's post-roll is dropped from the in-flight
+  /// recording state and never gets a row. Runs under the core mutex.
   /// @param fault_code The fault code that was cleared
   void on_fault_cleared(const std::string & fault_code);
+
+  /// Called when a fault heals - as on_fault_cleared(), with
+  /// core::RosbagRetention::on_fault_healed().
+  /// @param fault_code The fault code that healed
+  void on_fault_healed(const std::string & fault_code);
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -306,6 +312,8 @@ class RosbagCapture {
     /// Empty when the primary fault was cleared during the post-roll.
     std::string fault_code;
     std::set<std::string> attached_fault_codes;
+    /// Per code of the recording, the delete generation it read when it joined.
+    core::DeleteGenerations delete_generations;
     double duration_sec{0.0};
     int64_t created_at_ns{0};
   };
@@ -345,8 +353,12 @@ class RosbagCapture {
   /// and logged once the directory is gone. A store in doubt (core::StoreResult::kInDoubt) keeps
   /// the bag and logs one warning: its rows may be committed.
   ///
+  /// @p joined holds, per code of the rows, the delete generation it read when it joined the
+  /// recording: a row whose code had a delete action since is not stored.
+  ///
   /// @return True when the rows are known to be durable.
-  bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path);
+  bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
+                                 const core::DeleteGenerations & joined);
 
   /// Start the post-fault window: re-arm the timer, creating it the first time.
   ///
@@ -387,7 +399,13 @@ class RosbagCapture {
   /// and a full graph enumeration on every repeat, none of which it can use.
   bool is_current_recording_primary(const std::string & fault_code) const;
 
-  bool attach_to_active_recording(const std::string & fault_code, const std::set<std::string> & entity_topics);
+  /// @p generation is the delete generation @p fault_code read before it joins.
+  bool attach_to_active_recording(const std::string & fault_code, const std::set<std::string> & entity_topics,
+                                  uint64_t generation);
+
+  /// Drop @p fault_code from the in-flight recording state, so the finalize writes no row for it.
+  /// Takes post_fault_timer_mutex_ and releases it before it returns.
+  void detach_from_active_recording(const std::string & fault_code);
 
   /// Try to subscribe to a single topic
   /// @param topic The topic to subscribe to
@@ -453,6 +471,9 @@ class RosbagCapture {
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
   std::set<std::string> attached_fault_codes_;
+  /// Per code of the in-flight recording, primary and attached, the delete generation it read
+  /// before it joined. Guarded by post_fault_timer_mutex_.
+  core::DeleteGenerations recording_generations_;
   /// Protects post_fault_timer_, the recording_post_fault_ transitions and the
   /// state above against concurrent access from on_fault_confirmed() (capture-pool
   /// thread) and post_fault_timer_callback() / stop() (executor thread). The
@@ -463,7 +484,13 @@ class RosbagCapture {
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> capture_topics_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> writer_mutex_
   ///   node rosbag mutex -> post_fault_timer_mutex_ -> node_ops_mutex_
+  ///   node rosbag mutex -> retention mutex -> storage lock (the delete generation, the open-time quota check)
+  ///   core mutex -> retention mutex -> storage lock (the clear and heal hooks decide and remove)
+  ///   core mutex -> post_fault_timer_mutex_ (then the hooks detach a code the retention deleted)
+  ///   core mutex -> retention worker queue lock (the hooks post the removals)
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
+  /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
+  /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
   /// buffer_mutex_ is never held across another lock. The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no
