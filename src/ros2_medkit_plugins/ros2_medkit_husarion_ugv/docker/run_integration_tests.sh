@@ -391,10 +391,14 @@ relay_total() { # <failed|passed>
 relay_count() { # <failed|passed> <code>
   relay_json | jq -r --arg k "$1" --arg c "$2" '.codes[$c][$k] // 0'
 }
-# The reporter's filter holds back the first two PASSED calls of a code. The relay is read before the
-# plugin's counts: a code called at most twice at the later read was called at most twice at the earlier
-# one, so a slow read cannot show a request of such a code. True when at least one code was called once or
-# twice and no such code has reached the service.
+# The reporter's filter holds back the first two PASSED calls of a code. True when every code has made
+# exactly two calls.
+all_codes_called_twice() {
+  data_value "$PLAT" fault_report_counts | jq -e '[.[] | .passed // 0] | length > 0 and min == 2 and max == 2' >/dev/null
+}
+# One ordered read: the relay first, then the plugin's counts. A code called at most twice at the later
+# read was called at most twice at the earlier one, so a slow read cannot show a request of such a code.
+# True when at least one code was called once or twice and no such code has reached the service.
 early_passed_held_back() {
   local relay counts
   relay=$(relay_json) || return 1
@@ -402,6 +406,22 @@ early_passed_held_back() {
   jq -en --argjson r "$relay" --argjson p "$counts" '
     [$p | to_entries[] | select(.value.passed >= 1 and .value.passed <= 2) | .key] as $early
     | ($early | length) > 0 and all($early[]; ($r.codes[.].passed // 0) == 0)'
+}
+# Delivered requests of the seven battery health codes.
+battery_health_delivered() {
+  relay_json | jq -r '[.codes | to_entries[] | select(.key | startswith("BATTERY_") and . != "BATTERY_STATE_STALE") | .value | (.failed // 0) + (.passed // 0)] | add // 0'
+}
+# Reads the delivered count of a code, its fault status and the count again. Succeeds, and sets S to
+# "<count> <status>", only when the count did not move across the status read, is at least <n> and,
+# when a status is given, the fault has it.
+delivered_at_least() { # <failed|passed> <code> <component> <n> [status]
+  local c1 st c2
+  c1=$(relay_count "$1" "$2") || return 1
+  st=$(fault_status "$3" "$2") || return 1
+  c2=$(relay_count "$1" "$2") || return 1
+  [ "$c1" = "$c2" ] && [ "$c1" -ge "$4" ] || return 1
+  [ -z "${5:-}" ] || [ "$st" = "$5" ] || return 1
+  S="$c1 $st"
 }
 # The plugin's count of report() calls over all codes.
 plugin_total() { # <failed|passed>
@@ -1019,7 +1039,8 @@ stage_12_service_load() { # [idle]: only the idle robot
   box_start load_early
   ids husarion_ugv
   ugv_start main --model panther --rate 20
-  wait_for "the first PASSED calls of the codes did not reach the service" 60 "early_passed_held_back"
+  wait_for "every code has made two calls" 60 all_codes_called_twice
+  check "the first PASSED calls of the codes did not reach the service" early_passed_held_back
   box_stop
 
   # All flags false at 20 Hz: the reporter's local filter holds PASSED back for
@@ -1116,19 +1137,19 @@ stage_12_service_load() { # [idle]: only the idle robot
   wait_for "FRONT_DRIVER_OVERHEAT is CONFIRMED" 30 "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
   base=$(relay_count passed FRONT_DRIVER_OVERHEAT)
   ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": false}}}}'
-  wait_for "3 PASSED delivered to the fault manager since the flag fell" 60 "[ \"\$(relay_count passed FRONT_DRIVER_OVERHEAT)\" -ge $((base + 3)) ]"
-  check "after 3 delivered PASSED the fault is not healed yet" "[ \"\$(relay_count passed FRONT_DRIVER_OVERHEAT)\" = $((base + 3)) ] && fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
-  wait_for "the 4th delivered PASSED heals it" 20 "fault_is $FRONT FRONT_DRIVER_OVERHEAT HEALED"
-  check "it healed at 4 delivered PASSED: healing_threshold 3 minus the counter -1" "[ \"\$(relay_count passed FRONT_DRIVER_OVERHEAT)\" = $((base + 4)) ]"
+  wait_for "3 PASSED delivered to the fault manager since the flag fell" 60 "delivered_at_least passed FRONT_DRIVER_OVERHEAT $FRONT $((base + 3))"
+  check "after 3 delivered PASSED the fault is not healed yet" "[ \"$S\" = \"$((base + 3)) CONFIRMED\" ]"
+  wait_for "the 4th delivered PASSED heals it" 20 "delivered_at_least passed FRONT_DRIVER_OVERHEAT $FRONT $((base + 4)) HEALED"
+  check "it healed at 4 delivered PASSED: healing_threshold 3 minus the counter -1" "[ \"$S\" = \"$((base + 4)) HEALED\" ]"
 
   # A rise after HEALED: the counter sits at healing_threshold, so the fault is CONFIRMED again at the
   # 4th delivered FAILED, and a shorter rise leaves it HEALED.
   base=$(relay_count failed FRONT_DRIVER_OVERHEAT)
   ugv_patch main '{"drivers": {"front": {"fault_flag": {"overheat": true}}}}'
-  wait_for "3 FAILED delivered to the fault manager since the flag rose" 60 "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" -ge $((base + 3)) ]"
-  check "after 3 delivered FAILED the fault is still HEALED" "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" = $((base + 3)) ] && fault_is $FRONT FRONT_DRIVER_OVERHEAT HEALED"
-  wait_for "the 4th delivered FAILED confirms it" 20 "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
-  check "it was confirmed at 4 delivered FAILED: healing_threshold 3 minus the counter -1" "[ \"\$(relay_count failed FRONT_DRIVER_OVERHEAT)\" = $((base + 4)) ]"
+  wait_for "3 FAILED delivered to the fault manager since the flag rose" 60 "delivered_at_least failed FRONT_DRIVER_OVERHEAT $FRONT $((base + 3))"
+  check "after 3 delivered FAILED the fault is still HEALED" "[ \"$S\" = \"$((base + 3)) HEALED\" ]"
+  wait_for "the 4th delivered FAILED confirms it" 20 "delivered_at_least failed FRONT_DRIVER_OVERHEAT $FRONT $((base + 4)) CONFIRMED"
+  check "it was confirmed at 4 delivered FAILED: healing_threshold 3 minus the counter -1" "[ \"$S\" = \"$((base + 4)) CONFIRMED\" ]"
 
   # A CRITICAL flag confirms the fault again at its first FAILED.
   ugv_patch main '{"drivers": {"front": {"fault_flag": {"short_circuit": true}}}}'
@@ -1138,7 +1159,8 @@ stage_12_service_load() { # [idle]: only the idle robot
   base=$(relay_count failed FRONT_DRIVER_SHORT_CIRCUIT)
   ugv_patch main '{"drivers": {"front": {"fault_flag": {"short_circuit": true}}}}'
   wait_for "a CRITICAL flag confirms the healed fault at its first delivered FAILED" 20 \
-    "[ \"\$(relay_count failed FRONT_DRIVER_SHORT_CIRCUIT)\" -le $((base + 1)) ] && fault_is $FRONT FRONT_DRIVER_SHORT_CIRCUIT CONFIRMED"
+    "delivered_at_least failed FRONT_DRIVER_SHORT_CIRCUIT $FRONT $((base + 1)) CONFIRMED"
+  check "and it was the first delivered FAILED" "[ \"$S\" = \"$((base + 1)) CONFIRMED\" ]"
   box_stop
 }
 
@@ -1747,12 +1769,13 @@ stage_19_restart_sources() {
 # UNKNOWN battery health is no reading: the BATTERY_<health> flags keep their last state and are not reported.
 stage_20_battery_unknown() {
   log "Stage 20: battery health UNKNOWN is no reading"
-  local lp passed failed base
+  local lp passed failed base rd
   battery_health_codes() { # the codes of the seven health flags the plugin reported
     data_value "$PLAT" fault_report_counts | jq -r '[keys[] | select(startswith("BATTERY_") and . != "BATTERY_STATE_STALE")] | length'
   }
   box_reset
   PLUGIN_CFG=$CFG_BASE
+  RELAY_V=1
   box_start unknown_after_dead
   ids husarion_ugv
   ugv_start main --model panther --rate 20
@@ -1766,7 +1789,10 @@ stage_20_battery_unknown() {
   passed=$(report_count PASSED BATTERY_DEAD)
   failed=$(report_count FAILED BATTERY_DEAD)
   base=$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)
-  wait_for "four report ticks ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 4)) ]"
+  wait_for "a report tick ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 1)) ]"
+  rd=$(battery_health_delivered)
+  wait_for "four more report ticks ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 5)) ]"
+  check "no request for a battery health code reached the fault manager over the four ticks" "[ \"\$(battery_health_delivered)\" = $rd ]"
   check "UNKNOWN heals nothing: BATTERY_DEAD is still CONFIRMED" "fault_is $BAT BATTERY_DEAD CONFIRMED"
   check "its last_passed did not move" "[ \"\$(fault_field $BAT BATTERY_DEAD last_passed)\" = \"$lp\" ]"
   check "the plugin made no PASSED call for BATTERY_DEAD" "[ \"\$(report_count PASSED BATTERY_DEAD)\" = $passed ]"
@@ -1782,6 +1808,7 @@ stage_20_battery_unknown() {
   # UNKNOWN from the start: none of the seven codes is reported.
   box_reset
   PLUGIN_CFG=$CFG_BASE
+  RELAY_V=1
   box_start unknown_first
   ids husarion_ugv
   ugv_start main --model panther --rate 20 --state '{"battery": {"power_supply_health": 0}}'
@@ -1791,6 +1818,7 @@ stage_20_battery_unknown() {
   base=$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)
   wait_for "four report ticks ran with health UNKNOWN" 30 "[ \"\$(report_count PASSED PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((base + 4)) ]"
   check "no BATTERY_<health> code was reported" "[ \"\$(battery_health_codes)\" = 0 ]"
+  check "no request for a battery health code reached the fault manager" "[ \"\$(battery_health_delivered)\" = 0 ]"
   ugv_patch main '{"battery": {"power_supply_health": 1}}'
   wait_for "health GOOD: the seven codes are reported" 30 "[ \"\$(battery_health_codes)\" = 7 ]"
   box_stop
