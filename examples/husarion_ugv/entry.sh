@@ -31,6 +31,7 @@
 #                                  (the three window settings take up to 6 decimals, as 10, 8.5, .5 or .04)
 #   HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
 #   HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
+#   HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
 #   HUSARION_SIM_BAG_DIR           where the bags are written, default /var/lib/husarion-sim/bags
 # shellcheck disable=SC1091
 set -e
@@ -43,6 +44,12 @@ set -u
 # A stop waits for an open recording, so the window is bounded: stop_grace_period in
 # compose.yaml must outlast it.
 BAG_AFTER="${HUSARION_SIM_BAG_AFTER:-10}"
+GATEWAY_STOP_S="${HUSARION_SIM_GATEWAY_STOP_S:-10}"
+if ! [[ $GATEWAY_STOP_S =~ ^[0-9]{1,2}$ ]] || [ "$((10#$GATEWAY_STOP_S))" -lt 1 ] || [ "$((10#$GATEWAY_STOP_S))" -gt 10 ]; then
+  echo "HUSARION_SIM_GATEWAY_STOP_S must be whole seconds from 1 to 10, got '$GATEWAY_STOP_S'" >&2
+  exit 2
+fi
+GATEWAY_STOP_S=$((10#$GATEWAY_STOP_S))
 # The fault manager takes a pre-fault window above 0, a post-fault window of 0 or more, and a
 # cooldown of 0 or more; a value outside that it replaces silently. The sim bounds the post-fault
 # window by 60 and the other two by 3600, so a value is always finite. A number has up to 6 decimals.
@@ -144,14 +151,20 @@ stop_all() { # <exit status to report>
   deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
   if [ -n "$GW_PID" ]; then
     kill "$GW_PID" 2>/dev/null || true
-    gw_deadline=$((SECONDS + 10))
+    gw_deadline=$((SECONDS + GATEWAY_STOP_S))
     while kill -0 "$GW_PID" 2>/dev/null && [ "$SECONDS" -lt "$gw_deadline" ]; do sleep 0.1; done
+    if kill -0 "$GW_PID" 2>/dev/null; then
+      echo "the gateway did not exit within $GATEWAY_STOP_S s of the stop: it was killed" >&2
+      kill -KILL "$GW_PID" 2>/dev/null || true
+      wait "$GW_PID" 2>/dev/null || true
+    fi
   fi
   final=$(log_text)
-  if [ -z "$open" ] && open_in "$final"; then open=$(fault_in "$final"); fi
+  if open_in "$final"; then open=$(fault_in "$final"); fi
   while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
-  if [ -n "$open" ] && open_in "$(log_text)"; then
-    echo "the recording of $open did not complete before the stop deadline" >&2
+  final=$(log_text)
+  if [ -n "$open" ] && open_in "$final"; then
+    echo "the recording of $(fault_in "$final") did not complete before the stop deadline" >&2
     [ "$status" != 0 ] || status=1
   fi
   final=$(log_text)

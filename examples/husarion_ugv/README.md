@@ -70,6 +70,7 @@ Environment variables of `docker compose`, or a `.env` file next to the compose 
 | `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60 with up to 6 decimals, any other value, and a value outside the range of the other two, stops the container at start with an error; the check runs only with `HUSARION_SIM_RECORD=1` |
 | `HUSARION_SIM_BAG_MAX_PER_FAULT` | `3` | bags kept per fault code, `0` is unlimited; the oldest goes first |
 | `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again; a decimal number from 0 to 3600 with up to 6 decimals |
+| `HUSARION_SIM_GATEWAY_STOP_S` | `10` | whole seconds from 1 to 10 the stop waits for the gateway to exit before it kills it; any other value stops the container at start with an error |
 
 The gateway and the fault manager stay on the system clock: fault times, recording windows and
 HTTP times are wall times. The lights frames come from Gazebo's own lights node and carry the
