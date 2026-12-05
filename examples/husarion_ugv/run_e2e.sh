@@ -26,9 +26,11 @@
 # what the run started.
 # The fault manager records a bag per confirmed fault; the test shortens the window
 # (HUSARION_SIM_BAG_BEFORE, HUSARION_SIM_BAG_AFTER, HUSARION_SIM_BAG_COOLDOWN).
-# E2E_SKIP=main,extra,state leaves out the main stage, the recording settings stage and the
-# recording state stage; the start and the agent stage always run.
-# The run ends with a line that says "0 failed".
+# E2E_SKIP=main,inject,battery,extra,state leaves out the main stage, the stage of the refused and
+# withdrawn patches, the battery fault stage, the recording settings stage and the recording state
+# stage; the quick start, the start and the agent stage always run.
+# The run ends with a line that says "0 failed". E2E_KEEP_GOING=1 records a failed check and
+# carries on; the run then ends with the list of failed checks and exit status 1.
 # The variables set for the checks are read inside eval strings.
 # shellcheck disable=SC2034
 set -eEuo pipefail
@@ -63,9 +65,14 @@ PASSED=0
 log() { echo "[e2e] $*"; }
 skipped() { case ",${E2E_SKIP:-}," in *",$1,"*) return 0 ;; esac; return 1; }
 ok() { PASSED=$((PASSED + 1)); echo "  ok: $*"; }
+FAILED_CHECKS=()
 die() {
-  trap - ERR
   echo "  FAILED: $*" >&2
+  if [ "${E2E_KEEP_GOING:-0}" = 1 ]; then
+    FAILED_CHECKS+=("$*")
+    return 0
+  fi
+  trap - ERR
   echo "--- medkit log" >&2
   "${SIM[@]}" logs --tail 60 medkit >&2 || true
   echo "--- gazebo log" >&2
@@ -78,7 +85,7 @@ trap 'die "a command failed at line $LINENO"' ERR
 wait_for() {
   local deadline=$((SECONDS + $2))
   until eval "$3" >/dev/null 2>&1; do
-    [ "$SECONDS" -lt "$deadline" ] || die "$1 (timed out after $2 s)"
+    [ "$SECONDS" -lt "$deadline" ] || { die "$1 (timed out after $2 s)"; return 0; }
     sleep 0.5
   done
   ok "$1"
@@ -90,7 +97,7 @@ check() {
 cleanup() {
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
-  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
+  docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
     "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -99,9 +106,31 @@ trap cleanup EXIT
 gw() { curl -fsS "http://127.0.0.1:$PORT/api/v1/$1"; }
 code_of() { curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/v1/$1"; }
 data_value() { gw "components/$1/data/$2" | jq -c '.data'; }
-fault_item() { gw "components/$1/faults?status=all" | jq -c --arg c "$2" '[.items[] | select(.fault_code == $c)][0] // empty'; }
-fault_status() { fault_item "$1" "$2" | jq -r '.status // "absent"'; }
+# Prints the fault, or nothing when the list has none. Fails when the request fails or the body has no items array.
+fault_item() { # <component> <code>
+  local body
+  body=$(gw "components/$1/faults?status=all") || return 1
+  jq -e '.items | type == "array"' <<<"$body" >/dev/null || return 1
+  jq -c --arg c "$2" '[.items[] | select(.fault_code == $c)][0] // empty' <<<"$body"
+}
+fault_status() { # prints absent when the list has no such fault, unreachable when the request failed
+  local item
+  item=$(fault_item "$1" "$2") || { echo unreachable; return 1; }
+  [ -n "$item" ] || { echo absent; return 0; }
+  jq -r '.status' <<<"$item"
+}
+# True only when the list was read and has no such fault.
+fault_absent() {
+  local item
+  item=$(fault_item "$1" "$2") || return 1
+  [ -z "$item" ]
+}
 passed_count() { data_value "$RID" fault_report_counts | jq -r --arg c "$1" '.[$c].passed // 0'; }
+# Publishers of the battery state on the graph, seen from the Medkit container.
+battery_publishers() {
+  "${SIM[@]}" exec -T medkit bash -c "source /opt/ros/jazzy/setup.bash && ros2 topic info $TOPIC/battery/battery_status" \
+    | sed -n 's/^Publisher count: //p'
+}
 # The path of the operation of a node whose name ends with $1, found over all apps.
 op_path() {
   local app op
@@ -158,7 +187,7 @@ medkit_uptime() {
 }
 # Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
 # Sets FAKE_RC and FAKE_LOG.
-fake_stop() { # <never|complete|die|discard> [seconds after which the stand-in gateway exits] [its exit status, default 5]
+fake_stop() { # <never|complete|die|failstore|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
@@ -184,8 +213,8 @@ holds() {
   target=$(($(data_value "$RID" driver_state_messages) + $2))
   deadline=$((SECONDS + 60))
   while [ "$(data_value "$RID" driver_state_messages)" -lt "$target" ]; do
-    eval "$3" >/dev/null 2>&1 || die "$1"
-    [ "$SECONDS" -lt "$deadline" ] || die "$1 (the driver states stopped)"
+    eval "$3" >/dev/null 2>&1 || { die "$1"; return 0; }
+    [ "$SECONDS" -lt "$deadline" ] || { die "$1 (the driver states stopped)"; return 0; }
     sleep 0.25
   done
   ok "$1"
@@ -246,14 +275,38 @@ log "simulation: $MODEL, namespace '${NS}', robot id $RID, project $PROJECT"
 "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 check "the gazebo service is pinned to linux/amd64 (its image has no other platform)" \
   "\"\${SIM[@]}\" config | grep -q 'platform: linux/amd64'"
+# The quick start of the README, as written, from a cold start: the first code block of the
+# README runs in the repository root; only the gateway's port is the one of this project.
+if [ "$MODEL" = panther ] && [ "$NS" = panther ]; then
+  # shellcheck disable=SC2016
+  QUICK=$(sed -n '/^```bash$/{:a;n;/^```$/q;p;ba}' "$SIM_DIR/README.md" | sed "s/localhost:8080/localhost:$PORT/")
+  check "the README has a quick start" "[ -n \"\$QUICK\" ]"
+  rc=0
+  QUICK_OUT=$(cd "$SIM_DIR/../.." && COMPOSE_PROJECT_NAME=$PROJECT timeout 900 bash -eu -c "$QUICK") || rc=$?
+  check "the quick start of the README runs to its end" "[ \"$rc\" = 0 ]"
+  # The output of the block holds the build log of compose too; the answer is the JSON object.
+  QUICK_JSON=$(sed -n '/^{$/,/^}$/p' <<<"$QUICK_OUT")
+  check "its request answers a list of faults as JSON" "jq -e '.items | type == \"array\"' <<<\"\$QUICK_JSON\""
+  "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+else
+  log "the quick start of the README is for the default Panther: skipped for $MODEL, namespace '$NS'"
+fi
 "${SIM[@]}" build medkit >/dev/null 2>&1 || die "the Medkit image did not build"
 
 # A stop while a recording is open exits nonzero when the recording did not complete.
 fake_stop never
 check "a stop with a recording that never completes exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
 check "and the log names the fault" "grep -q FAKE_FAULT <<<\"\$FAKE_LOG\""
+# The stand-in logs the end of the recording once the stop began, then exits 3: only the
+# fault manager's own exit status can fail the stop.
 fake_stop die
 check "a stop with a fault manager that dies in a recording exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "and the log says the fault manager exited with its status during the recording" \
+  "grep -q 'the fault manager exited with status 3 during the recording of FAKE_FAULT' <<<\"\$FAKE_LOG\""
+check "and not that the recording did not complete" "! grep -q 'did not complete' <<<\"\$FAKE_LOG\""
+fake_stop failstore
+check "a stop whose recording fails to store during the stop exits nonzero" "[ \"\$FAKE_RC\" != 0 ]"
+check "and the log says the recording was not kept" "grep -q 'the recording of FAKE_FAULT was not kept' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
@@ -287,14 +340,15 @@ done
 check "the battery component exists" "[ \"\$(code_of components/${RID}_battery)\" = 200 ]"
 check "the computer component exists" "[ \"\$(code_of components/${RID}_computer)\" = 200 ]"
 wait_for "the plugin receives driver states" 60 "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
-check "no stale driver state fault after a late Gazebo start" "[ -z \"\$(fault_item $RID PLATFORM_DRIVER_STATE_STALE)\" ]"
+check "no stale driver state fault after a late Gazebo start" "fault_absent $RID PLATFORM_DRIVER_STATE_STALE"
 
 if ! skipped main; then
-# Battery: Gazebo's battery plugin, initial charge 0.7 and no discharge
-# (husarion_ugv_gazebo/config/battery_plugin.yaml). The virtual UGV would send 0.75 and GOOD.
+# Battery: the virtual UGV publishes it (percentage 0.75, health GOOD); Gazebo's bridge for the
+# topic is off, so it is the only publisher.
 wait_for "the battery percentage reads" 180 "data_value ${RID}_battery percentage | jq -e 'type == \"number\"'"
-holds "the battery stays at Gazebo's 0.7 with unknown health" 40 \
-  "less_than \$(jq -n --argjson p \$(data_value ${RID}_battery percentage) '(\$p - 0.7) | fabs') 0.001 && [ \"\$(data_value ${RID}_battery power_supply_health)\" = 0 ]"
+check "the virtual UGV is the only publisher of the battery state" "[ \"\$(battery_publishers)\" = 1 ]"
+holds "the battery stays at the virtual UGV's 0.75 with health GOOD" 40 \
+  "[ \"\$(data_value ${RID}_battery percentage)\" = 0.75 ] && [ \"\$(data_value ${RID}_battery power_supply_health)\" = 1 ]"
 
 # Computer: the real system monitor reports one entry per CPU; the virtual UGV sends [10, 20, 30, 40].
 NPROC=$("${SIM[@]}" exec -T medkit nproc)
@@ -332,8 +386,8 @@ stop_drive
 # No stale fault: the plugin's stale check runs (its PASSED reports grow) and stays passed.
 STALE_BASE=$(passed_count PLATFORM_DRIVER_STATE_STALE)
 wait_for "the stale check reported passed twice more" 30 "[ \"\$(passed_count PLATFORM_DRIVER_STATE_STALE)\" -ge $((STALE_BASE + 2)) ]"
-check "no stale driver state fault" "[ -z \"\$(fault_item $RID PLATFORM_DRIVER_STATE_STALE)\" ]"
-check "no battery fault from Gazebo's battery" "[ \"\$(gw 'components/${RID}_battery/faults?status=all' | jq '.items | length')\" = 0 ]"
+check "no stale driver state fault" "fault_absent $RID PLATFORM_DRIVER_STATE_STALE"
+check "no battery fault while the battery is GOOD" "[ \"\$(gw 'components/${RID}_battery/faults?status=all' | jq '.items | length')\" = 0 ]"
 
 # Every topic the simulation publishes reads through Medkit as a decoded message, and the
 # fault manager can subscribe to all of them.
@@ -465,7 +519,6 @@ stop_in_window() { # <post-fault window in seconds>
   "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with a window of $after s"
   medkit_back
   KNOWN=$(bag_ids "$DRV_ID")
-  T0=$(date +%s)
   inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
   wait_for "${DRV_CODE}_OVERHEAT is confirmed (window $after s)" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
   "${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
@@ -481,7 +534,7 @@ stop_in_window() { # <post-fault window in seconds>
   # The publishers of Medkit's container run until the recording is done.
   for t in hardware/robot_driver_state battery/charging_status; do
     check "$t has messages to the end of the $after s window" \
-      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/$t)\" --argjson t0 $T0 --argjson a \"\$(printf '%.1f' $after)\" '\$l >= \$t0 + \$a - 1'"
+      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/$t)\" --argjson c \"\${bag##*_}\" --argjson a \"\$(printf '%.1f' $after)\" '\$l >= \$c / 1000 + \$a - 1'"
   done
   inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": false}}}}"
   wait_for "${DRV_CODE}_OVERHEAT heals (window $after s)" 60 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = HEALED ]"
@@ -497,7 +550,6 @@ kill_in_window() { # <pattern> <name> <publishers keep running: yes|no>
   local bag cid
   settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
   KNOWN=$(bag_ids "$DRV_ID")
-  T0=$(date +%s)
   raise
   confirmed "$2 killed inside the window"
   cid=$(medkit_cid)
@@ -512,7 +564,7 @@ kill_in_window() { # <pattern> <name> <publishers keep running: yes|no>
   check "it is served as MCAP ($bag)" "bag_served $DRV_ID $bag"
   if [ "$3" = yes ]; then
     check "it holds driver states to the end of the window" \
-      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/hardware/robot_driver_state)\" --argjson t0 $T0 --argjson a \"\$(printf '%.1f' $DEFAULT_AFTER)\" '\$l >= \$t0 + \$a - 1'"
+      "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/hardware/robot_driver_state)\" --argjson c \"\${bag##*_}\" --argjson a \"\$(printf '%.1f' $DEFAULT_AFTER)\" '\$l >= \$c / 1000 + \$a - 1'"
   else
     check "it holds driver states" "[ \"\$(bag_count $bag $TOPIC/hardware/robot_driver_state)\" -gt 0 ]"
   fi
@@ -557,6 +609,85 @@ check "a patch with a misspelt field is refused" "! inject '{\"drivers\": {\"$DR
 holds "the plugin keeps receiving driver states after the refused patches" 40 "true"
 check "a valid patch is still accepted" "inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 
+fi
+
+# What inject.sh does with a patch it cannot hand over.
+if ! skipped inject; then
+# A driver that the model does not have is refused, and nothing reaches the plugin.
+if [ "$MODEL" = panther ]; then OTHER=default; else OTHER=front; fi
+check "a patch for the driver '$OTHER', which the $MODEL does not have, is refused" \
+  "! inject '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}'"
+holds "the refused patch changed nothing: no message with an unknown driver arrives" 40 \
+  "[ \"\$(data_value $RID unknown_driver_messages)\" = 0 ]"
+
+# The virtual UGV follows Gazebo's clock: while the simulation stands still it reads no patch. The
+# patch is withdrawn when inject.sh gives up, so it does not apply when the clock runs again.
+"${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
+check "a patch is not read while the simulation stands still: inject.sh exits 1" \
+  "! inject '{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}'"
+"${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
+wait_for "the plugin receives driver states after the simulation runs again" 60 \
+  "[ \"\$(data_value $RID driver_state_messages)\" -gt 0 ]"
+holds "the withdrawn patch does not apply when the simulation runs again" 40 \
+  "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" != CONFIRMED ]"
+
+fi
+
+# A battery fault from the first reading to the acknowledgement, every step through the gateway's
+# SOVD API: the fault, its recording, the e-stop operations, UNKNOWN health as no reading, healing
+# and the acknowledgement.
+if ! skipped battery; then
+BAT_ID=${RID}_battery
+BAT_CODE=BATTERY_OVERHEAT
+settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
+wait_for "the battery reads GOOD" 120 "[ \"\$(data_value $BAT_ID power_supply_health)\" = 1 ]"
+check "the virtual UGV is the only publisher of the battery state" "[ \"\$(battery_publishers)\" = 1 ]"
+check "no $BAT_CODE exists yet" "fault_absent $BAT_ID $BAT_CODE"
+RESET=$(op_path e_stop_reset) || RESET=""
+TRIGGER=$(op_path e_stop_trigger) || TRIGGER=""
+check "the e_stop_reset and e_stop_trigger operations are listed ($RESET, $TRIGGER)" "[ -n \"$RESET\" ] && [ -n \"$TRIGGER\" ]"
+run_op "$RESET" >/dev/null
+wait_for "the e-stop reads off before the battery fault" 30 "[ \"\$(data_value $RID e_stop)\" = false ]"
+KNOWN=$(bag_ids "$BAT_ID")
+
+# 1. The health OVERHEAT raises the fault under the battery component.
+inject '{"battery": {"power_supply_health": 2}}'
+wait_for "$BAT_CODE is CONFIRMED under $BAT_ID" 30 "[ \"\$(fault_status $BAT_ID $BAT_CODE)\" = CONFIRMED ]"
+check "its severity is the catalogue's error" "[ \"\$(fault_item $BAT_ID $BAT_CODE | jq -r .severity_label)\" = ERROR ]"
+
+# 2. The recording of the fault is listed under the battery component.
+wait_for "the fault has a recording under $BAT_ID" "$(bag_wait)" "[ -n \"\$(bag_ids $BAT_ID | grep -vxF \"\$KNOWN\")\" ]"
+BAT_BAG=$(bag_ids "$BAT_ID" | grep -vxF "$KNOWN" | head -1)
+check "the recording is MCAP and lists $BAT_CODE" \
+  "gw components/$BAT_ID/bulk-data/rosbags | jq -e --arg b $BAT_BAG --arg c $BAT_CODE '.items[] | select(.id == \$b) | .mimetype == \"application/x-mcap\" and (.\"x-medkit\".fault_codes | index(\$c))'"
+check "the recording is served" "bag_served $BAT_ID $BAT_BAG"
+check "the recording holds the battery topic with messages" "[ \"\$(bag_count $BAT_BAG $TOPIC/battery/battery_status)\" -gt 0 ]"
+
+# 3. The e-stop trigger executes.
+check "the e-stop trigger executes" "run_op $TRIGGER"
+wait_for "the e-stop reads on after the trigger" 10 "[ \"\$(data_value $RID e_stop)\" = true ]"
+
+# 4. Health UNKNOWN is no reading: the fault is neither healed nor reported again.
+inject '{"battery": {"power_supply_health": 0}}'
+wait_for "the plugin reads health UNKNOWN" 30 "[ \"\$(data_value $BAT_ID power_supply_health)\" = 0 ]"
+LAST_PASSED=$(fault_item "$BAT_ID" "$BAT_CODE" | jq -r '.last_passed')
+PASSED_CALLS=$(passed_count "$BAT_CODE")
+TICKS=$(passed_count PLATFORM_WRITE_PDO_CMDS_ERROR)
+wait_for "six report ticks ran with health UNKNOWN" 30 "[ \"\$(passed_count PLATFORM_WRITE_PDO_CMDS_ERROR)\" -ge $((TICKS + 6)) ]"
+check "$BAT_CODE is still CONFIRMED" "[ \"\$(fault_status $BAT_ID $BAT_CODE)\" = CONFIRMED ]"
+check "its last_passed did not move" "[ \"\$(fault_item $BAT_ID $BAT_CODE | jq -r '.last_passed')\" = \"$LAST_PASSED\" ]"
+check "the plugin made no PASSED call for it" "[ \"\$(passed_count $BAT_CODE)\" = $PASSED_CALLS ]"
+
+# 5. Health GOOD heals the fault, and the acknowledgement removes it from the list.
+inject '{"battery": {"power_supply_health": 1}}'
+wait_for "$BAT_CODE is HEALED" 60 "[ \"\$(fault_status $BAT_ID $BAT_CODE)\" = HEALED ]"
+check "the fault is acknowledged through DELETE" "curl -fsS -X DELETE http://127.0.0.1:$PORT/api/v1/components/$BAT_ID/faults/$BAT_CODE"
+wait_for "the acknowledged fault is gone from the list of the faults" 30 \
+  "[ \"\$(gw components/$BAT_ID/faults | jq --arg c $BAT_CODE '[.items[] | select(.fault_code == \$c)] | length')\" = 0 ]"
+
+# 6. The e-stop reset executes.
+check "the e-stop reset executes" "run_op $RESET"
+wait_for "the e-stop reads off after the reset" 30 "[ \"\$(data_value $RID e_stop)\" = false ]"
 fi
 
 if ! skipped extra; then
@@ -646,8 +777,9 @@ medkit_back
 wait_for "the recording after the write error is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
 bag=$(new_bag)
 check "the recording cut by the stop is served as MCAP ($bag)" "bag_served $DRV_ID $bag"
-check "it spans the whole 20 s window" \
-  "jq -ne --argjson s \"\$(bag_epoch $bag Start)\" --argjson e \"\$(bag_epoch $bag End)\" '(\$e - \$s) >= 20'"
+# The id of a recording ends with the confirmation time in milliseconds.
+check "it holds driver states to the end of the 20 s window after the confirmation" \
+  "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/hardware/robot_driver_state)\" --argjson c \"\${bag##*_}\" '\$l >= \$c / 1000 + 20 - 1'"
 heal
 
 # The stale and missing faults the README names: a patch of the virtual UGV, and the system monitor stopped
@@ -732,4 +864,8 @@ check "the example is still up without it" "gw health"
 check "a second up with HUSARION_SIM_AGENT=0 starts no agent" "[ -z \"\$(agent_cid_all)\" ]"
 unset HUSARION_SIM_AGENT
 
-log "$PASSED passed, 0 failed"
+log "$PASSED passed, ${#FAILED_CHECKS[@]} failed"
+if [ "${#FAILED_CHECKS[@]}" -gt 0 ]; then
+  printf '  FAILED: %s\n' "${FAILED_CHECKS[@]}" >&2
+  exit 1
+fi
