@@ -147,12 +147,14 @@ class TestSameNameGatewaysHideEachOthersHelpers(unittest.TestCase):
         # The wait is for OPS_WITNESS_APP_ID: that id exists only while both
         # witnesses are on the graph. The hidden node is created first on the
         # same context, so a graph update that lists both witnesses lists it.
+        # It is also for the three gateway apps: under load a gateway can list
+        # the witnesses before another gateway's node.
         cls.hidden = Node(HIDDEN_NODE, namespace=HIDDEN_NAMESPACE, context=cls.context)
         cls.ops_witness = Node(WITNESS_NODE, namespace=OPS_NAMESPACE, context=cls.context)
         cls.witness = Node(WITNESS_NODE, context=cls.context)
         for ns, port in GATEWAYS:
             cls.witness_seen[ns], cls.apps[ns] = cls._apps_until_contains(
-                port, OPS_WITNESS_APP_ID, REFRESH_WITNESS_BUDGET)
+                port, GATEWAY_APP_IDS | {OPS_WITNESS_APP_ID}, REFRESH_WITNESS_BUDGET)
             cls.functions[ns] = {
                 function_id: (
                     cls.session.get(f'{_base_url(port)}/functions/{function_id}', timeout=10),
@@ -209,14 +211,14 @@ class TestSameNameGatewaysHideEachOthersHelpers(unittest.TestCase):
             time.sleep(0.2)
 
     @classmethod
-    def _apps_until_contains(cls, port, app_id, budget):
-        """Poll /apps until *app_id* is listed. Returns (seen, last items by id)."""
+    def _apps_until_contains(cls, port, app_ids, budget):
+        """Poll /apps until every id of *app_ids* is listed. Returns (seen, last items by id)."""
         deadline = time.monotonic() + budget * get_time_scale()
         apps = {}
         while True:
             body = cls.session.get(f'{_base_url(port)}/apps', timeout=10).json()
             apps = {item['id']: item for item in body.get('items', [])}
-            if app_id in apps:
+            if app_ids <= apps.keys():
                 return True, apps
             if time.monotonic() >= deadline:
                 return False, apps
@@ -240,8 +242,8 @@ class TestSameNameGatewaysHideEachOthersHelpers(unittest.TestCase):
             with self.subTest(gateway=ns):
                 self.assertTrue(
                     self.witness_seen.get(ns),
-                    f'gateway {ns} (port {port}) never listed "{OPS_WITNESS_APP_ID}", so '
-                    f'no snapshot is known to post-date the helper nodes. '
+                    f'gateway {ns} (port {port}) never listed "{OPS_WITNESS_APP_ID}" and the '
+                    f'three gateway apps, so no snapshot is known to post-date the helper nodes. '
                     f'Listed: {sorted(self.apps.get(ns, {}))}')
                 served = set(self.apps[ns])
                 self.assertEqual(
