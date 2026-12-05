@@ -62,7 +62,9 @@ configuration always overrides the zero-config fallback when present.
    ``snapshots.rosbag.max_total_storage_mb`` bounds it. A retention rule's
    ``on_cleared`` (``keep`` or ``delete``) overrides all of this for the faults it
    covers, and its ``on_healed: delete`` removes the fault's links when the
-   fault heals.
+   fault heals. Its ``max_age_sec`` (``active``, ``healed``, ``cleared``) removes the
+   fault's link to the recording once the fault's last FAILED report is older than
+   the limit of its status; the recording goes with its last link.
 
 Quick Start
 -----------
@@ -513,7 +515,9 @@ off or ``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over
 the retention decision. A recording is deleted with its last link. A retention
 rule's ``max_bags`` replaces ``max_bags_per_fault`` for the faults it covers, and
 its ``on_cleared`` (``keep`` or ``delete``) overrides the clear decision. A rule's
-``on_healed: delete`` removes the fault's links when the fault heals.
+``on_healed: delete`` removes the fault's links when the fault heals, and its
+``max_age_sec`` removes the fault's link to a recording once the fault's last
+FAILED report is older than the limit of its status.
 
 **Key differences from JSON snapshots:**
 

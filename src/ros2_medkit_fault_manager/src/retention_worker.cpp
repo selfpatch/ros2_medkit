@@ -35,6 +35,12 @@ const char * removal_reason_name(core::RemovalReason reason) {
       return "fault healed";
     case core::RemovalReason::kStale:
       return "directory missing";
+    case core::RemovalReason::kAgeActive:
+      return "max_age_sec.active";
+    case core::RemovalReason::kAgeHealed:
+      return "max_age_sec.healed";
+    case core::RemovalReason::kAgeCleared:
+      return "max_age_sec.cleared";
   }
   return "unknown";
 }
@@ -76,6 +82,39 @@ void RetentionWorker::post(std::string kind, std::function<void()> job) {
   run_job(entry);
 }
 
+void RetentionWorker::set_periodic(std::chrono::seconds interval, std::function<void()> job) {
+  if (mode_ != Mode::kThread) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    periodic_ = std::move(job);
+    periodic_interval_ = interval;
+    periodic_due_ = Clock::now() + interval;
+    ++periodic_version_;
+    periodic_changed_ = true;
+  }
+  cv_.notify_one();
+}
+
+void RetentionWorker::clear_periodic() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!periodic_) {
+      return;
+    }
+    periodic_ = nullptr;
+    ++periodic_version_;
+    periodic_changed_ = true;
+  }
+  cv_.notify_one();
+}
+
+uint64_t RetentionWorker::wakes() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return wakes_;
+}
+
 void RetentionWorker::drain_and_stop() {
   std::thread worker;
   {
@@ -91,18 +130,41 @@ void RetentionWorker::drain_and_stop() {
 
 void RetentionWorker::thread_loop() {
   std::unique_lock<std::mutex> lock(mutex_);
+  const auto ready = [this]() {
+    return !queue_.empty() || stopping_ || periodic_changed_;
+  };
   while (true) {
-    cv_.wait(lock, [this]() {
-      return !queue_.empty() || stopping_;
-    });
-    if (queue_.empty()) {
+    // No periodic job, no deadline: only a job, a stop or a new periodic job wakes the thread.
+    if (periodic_) {
+      cv_.wait_until(lock, periodic_due_, ready);
+    } else {
+      cv_.wait(lock, ready);
+    }
+    ++wakes_;
+    periodic_changed_ = false;
+    if (!queue_.empty()) {
+      Job job = std::move(queue_.front());
+      queue_.pop_front();
+      lock.unlock();
+      run_job(job);
+      lock.lock();
+      continue;
+    }
+    if (stopping_) {
       return;
     }
-    Job job = std::move(queue_.front());
-    queue_.pop_front();
+    if (!periodic_ || Clock::now() < periodic_due_) {
+      continue;
+    }
+    Job job{"periodic", periodic_};
+    const uint64_t version = periodic_version_;
     lock.unlock();
     run_job(job);
     lock.lock();
+    // Measured after the run: missed periods give one run, not one each.
+    if (periodic_version_ == version) {
+      periodic_due_ = Clock::now() + periodic_interval_;
+    }
   }
 }
 
@@ -142,6 +204,9 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording) {
     case core::RemovalReason::kCap:
     case core::RemovalReason::kCleared:
     case core::RemovalReason::kHealed:
+    case core::RemovalReason::kAgeActive:
+    case core::RemovalReason::kAgeHealed:
+    case core::RemovalReason::kAgeCleared:
       core::logf(log_sink_, core::LogLevel::kInfo, logger_name_, "Recording removed: %s (%s)",
                  recording.recording_id.c_str(), removal_reason_name(recording.reason));
       break;

@@ -795,8 +795,9 @@ Rosbag Retention Rules
 ~~~~~~~~~~~~~~~~~~~~~~
 
 The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``priority``, an
-``over_quota`` choice, a ``max_bags`` cap, ``keep_first``, and what happens to the fault's recordings
-when it heals (``on_healed``) or is cleared (``on_cleared``). They are read at startup, validated and
+``over_quota`` choice, a ``max_bags`` cap, ``keep_first``, what happens to the fault's recordings
+when it heals (``on_healed``) or is cleared (``on_cleared``), and how long they are kept in each status
+(``max_age_sec``). They are read at startup, validated and
 logged. They are read only while
 rosbag capture is on (``snapshots.rosbag.enabled: true``); with it off, the fault manager warns once
 and ignores them. Without any ``snapshots.rosbag.retention.*`` parameter the fault manager behaves as
@@ -809,8 +810,12 @@ before. An example file is ``config/rosbag_retention.example.yaml``.
        snapshots:
          rosbag:
            retention:
+             sweep_interval_sec: 60
              defaults:
                priority: 10
+               max_age_sec:
+                 healed: 604800
+                 cleared: 86400
              severity:
                INFO:
                  on_healed: delete
@@ -848,6 +853,11 @@ Grammar, relative to ``snapshots.rosbag.retention.``:
      - Rule of the faults the pattern matches.
    * - ``pattern_order``
      - List of every pattern label, in the order they are tried. With no patterns, leave the key out.
+   * - ``<level>.max_age_sec.<active|healed|cleared>``
+     - The ``max_age_sec`` field at any of the four levels above, one key per status.
+   * - ``sweep_interval_sec``
+     - Seconds between two passes of the age sweep, integer 1-86400, default ``60``. The sweep runs
+       only when a level sets a ``max_age_sec`` key above ``0``.
 
 Fields:
 
@@ -879,6 +889,12 @@ Fields:
      - ``keep`` or ``delete``; default ``delete`` when ``rosbag.auto_cleanup`` is true and the fault's
        ``max_bags`` is 1, else ``keep``
      - What happens to the fault's recordings when it becomes CLEARED.
+   * - ``max_age_sec``
+     - keys ``active``, ``healed``, ``cleared``; each an integer ``0`` or more in seconds, default
+       ``0`` (no limit)
+     - Delete the fault's recordings when the fault is in that status and its last FAILED report is
+       older than the limit. ``active`` means PREFAILED, PREPASSED or CONFIRMED: a fault reported
+       once and never again ages out while it is still CONFIRMED.
 
 **The cap per fault code.** When a recording is stored, each of its fault codes keeps at most its rule's
 ``max_bags`` recordings, resolved with the fault's severity as it is stored now. Over the cap the
@@ -919,6 +935,36 @@ fault healed or was cleared with delete stores no row.
 code becomes CLEARED. Its recordings are deleted only when its rule says ``on_cleared: delete``
 explicitly; the default of ``on_cleared`` does not apply there. A restart with healing turned off thus
 deletes nothing that no rule asks to delete.
+
+**The age.** ``max_age_sec`` counts from the fault's last FAILED report (``last_occurred``). A new
+FAILED report starts the age again, in every status: a heal or a clear stores no new time, so a
+fault that healed or was cleared long after its last FAILED report can lose its recordings at the
+first pass after the change. A recording goes when its age in whole seconds is above the limit of
+the fault's current status, resolved with the fault's current severity. Each ``max_age_sec`` key
+resolves on its own across the four levels, and an explicit ``0`` at a more specific level wins for
+that key: ``fault_codes.<CODE>.max_age_sec.active: 0`` keeps that code's recordings while
+``defaults.max_age_sec.active`` is set. The age removes the link of the fault concerned, in any
+status and regardless of ``keep_first``: a recording shared by a burst loses only that link, and the
+directory goes with its last link. A link whose fault the storage no longer holds is not aged.
+
+The age sweep runs on the retention worker every ``sweep_interval_sec``, only while a level sets a
+``max_age_sec`` key above ``0``; without one there is no timer. The policy line at startup ends
+with ``sweep: off`` or ``sweep: every <n> s``. Each pass reads the rosbag rows and the faults once,
+removes every expired link in one transaction, then removes the directories no row names any more
+and logs ``Recording removed: <recording_id> (max_age_sec.active)`` (``.healed``, ``.cleared``) for
+each. Each pass logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG, ``now`` being the
+wall-clock time the pass decided with. A storage failure logs one WARN
+and the next pass tries again. A removal whose commit outcome is unknown logs one WARN and leaves
+the directories; a committed removal then leaves a directory with no row. A FAILED report that
+arrives while a pass runs, between its read and its delete, can lose the old recording the report
+would have kept; the next confirmation records again. A recording stored after its fault's age
+expired is removed by the next pass. While the configuration is invalid there is no age deletion.
+
+The age uses the system clock and is not paused after a start or a clock jump. On a robot without a
+battery-backed clock the fault manager must start after time synchronisation (with systemd:
+``After=time-sync.target`` together with ``chrony-wait.service`` or
+``systemd-time-wait-sync.service``), or recordings made before it can be deleted after it. A last
+FAILED time in the future (a negative age) never deletes.
 
 With ``audit_log.fail_closed: true``, a failed audit append stops the status actions that follow it:
 a heal stops before its ``on_healed``, a startup reclassification before its ``on_cleared``, and a
@@ -964,7 +1010,7 @@ it in its post-fault window is dropped when it is stored.
 new recordings: a recording that does not fit after the per-fault cap is dropped, and nothing is
 evicted for the quota. The open-time check runs for every fault. The per-fault cap and the removal of
 a cleared fault's recording (``auto_cleanup``) work as without rules, with ``max_bags_per_fault`` for
-every fault code. A heal keeps the recordings (``on_healed`` is ``keep``).
+every fault code. A heal keeps the recordings (``on_healed`` is ``keep``). Nothing is deleted by age.
 
 A failed attempt to open a recording keeps the ring buffer, so the next fault within ``duration_sec``
 still gets its history.
@@ -998,13 +1044,18 @@ A file the fault manager cannot read is reported with a warning and skipped.
 - a value of the wrong type (``priority: 5.0`` is a double, not an integer, ``max_bags: "3"`` is a
   string, ``keep_first: "yes"`` is a string, not a boolean), ``priority`` outside 0-1000, ``max_bags``
   below 0, ``over_quota`` other than ``keep`` or ``drop``, ``on_healed`` or ``on_cleared`` other than
-  ``keep`` or ``delete`` (``on_cleared: 1`` is an integer);
+  ``keep`` or ``delete`` (``on_cleared: 1`` is an integer), a ``max_age_sec`` value below 0 or not an
+  integer, ``sweep_interval_sec`` outside 1-86400 or not an integer;
+- ``max_age_sec`` with a value instead of its keys (``max_age_sec: 5``), or with a key other than
+  ``active``, ``healed`` and ``cleared``;
 - an unknown severity name, an unknown field or an unknown key under the prefix;
 - ``match`` outside ``patterns``, a pattern without ``match``, a ``match`` that is not a valid regular expression;
 - a pattern missing from ``pattern_order``, a label in ``pattern_order`` that names no pattern, or twice.
 
 A key with more segments than the grammar allows (``fault_codes.A.B.priority``), from a parameters
-file or from ``-p``, stops the fault manager with exit code 1 too, also with rosbag capture off. An
+file or from ``-p``, stops the fault manager with exit code 1 too, also with rosbag capture off. Only
+``max_age_sec`` takes one more segment, for its status: ``fault_codes.A.B.max_age_sec.active`` (a
+dotted code) and ``fault_codes.A.B.max_age_sec`` are such keys. An
 empty list (``pattern_order: []``, leave the key out) fails while the node is built: the fault manager
 logs "Fault manager did not start" and exits with code 1. An empty key segment (``fault_codes..priority``
 through ``-p``, or an empty YAML key) aborts inside ROS initialisation, before the fault manager runs.

@@ -88,6 +88,9 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_heal_deletes(self):
         self.check_heal_deletes()
 
+    def test_active_ages_out(self):
+        self.check_active_ages_out()
+
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:
             bag = self.record(fm, 'PG_A', 1)
