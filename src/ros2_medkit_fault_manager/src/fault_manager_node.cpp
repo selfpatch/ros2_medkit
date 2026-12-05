@@ -249,6 +249,10 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   retention_limits.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
   rosbag_retention_ =
       std::make_shared<core::RosbagRetention>(*storage_, retention_limits, log_sink_, config_.logger_name);
+  rosbag_retention_->set_policy(retention_degraded_            ? core::RetentionMode::kDegraded
+                                : retention_policy_ != nullptr ? core::RetentionMode::kConfigured
+                                                               : core::RetentionMode::kUnconfigured,
+                                retention_policy_);
 
   // Runs after the override files are loaded, so a code with its own healing_enabled: true keeps
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
