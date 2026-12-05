@@ -107,6 +107,7 @@ VIRTUAL_STATE='{"publish": {"system": false, "e_stop": false}}'
 # did not complete.
 FM_LOG=/tmp/fault_manager.log
 FM_PID=
+TEE_PID=
 GW_PID=
 UGV_PID=
 MON_PID=
@@ -142,7 +143,7 @@ child_name() { # <pid>
 }
 stop_all() { # <exit status to report>
   trap - TERM INT
-  local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before failed_seen snapshot final last incomplete=0
+  local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before failed_seen snapshot final last tee_deadline incomplete=0
   # The failures so far come from one read taken before the gateway is stopped. A report sent just
   # before the stop can still start a recording, so what is open is read again once the gateway has
   # exited: the gateway sends no report after that. The fault manager can still start and finish a
@@ -177,13 +178,14 @@ stop_all() { # <exit status to report>
   fi
   failed_seen=$(failed_in "$final")
   for pid in $(jobs -p); do
-    [ "$pid" = "$FM_PID" ] || kill "$pid" 2>/dev/null || true
+    [ "$pid" = "$FM_PID" ] || [ "$pid" = "$TEE_PID" ] || kill "$pid" 2>/dev/null || true
   done
   kill "$FM_PID" 2>/dev/null || true
   wait "$FM_PID" 2>/dev/null || fm_status=$?
+  # The tee ends at the fault manager's EOF, after it has written the last line to the log.
+  tee_deadline=$((deadline > SECONDS + 5 ? deadline : SECONDS + 5))
+  while kill -0 "$TEE_PID" 2>/dev/null && [ "$SECONDS" -lt "$tee_deadline" ]; do sleep 0.1; done
   wait 2>/dev/null || true
-  # The log's tee drains the fault manager's last lines.
-  sleep 0.3
   last=$(log_text)
   if [ "$(failed_in "$last")" -gt "$failed_seen" ]; then
     echo "the recording of $(fault_in "$last") was not kept: storing it failed as the fault manager stopped" >&2
@@ -233,7 +235,13 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
     -p snapshots.recapture_cooldown_sec:="$(ros_double "${HUSARION_SIM_BAG_COOLDOWN:-10}")"
   )
 fi
-"$(node_bin ros2_medkit_fault_manager fault_manager_node)" --ros-args "${FM_ARGS[@]}" > >(tee "$FM_LOG") 2>&1 &
+# The fault manager writes to a FIFO and tee copies it to the log and to stdout, so that PID 1 can
+# wait for the tee to reach EOF before it reads the log.
+FM_FIFO=$(mktemp -u /tmp/fault_manager.XXXXXX.fifo)
+mkfifo "$FM_FIFO"
+tee "$FM_LOG" <"$FM_FIFO" &
+TEE_PID=$!
+"$(node_bin ros2_medkit_fault_manager fault_manager_node)" --ros-args "${FM_ARGS[@]}" >"$FM_FIFO" 2>&1 &
 FM_PID=$!
 "$(node_bin ros2_medkit_gateway gateway_node)" --ros-args --params-file /tmp/gateway_params.yaml &
 GW_PID=$!
