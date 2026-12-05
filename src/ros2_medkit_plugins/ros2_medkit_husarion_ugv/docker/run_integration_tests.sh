@@ -331,7 +331,7 @@ ugv_start() {
 ugv_patch() {
   local label="$1" json="$2"
   docker exec -i "$C" bash -c 'd=/tmp/ctl_'"$label"'; t=$d/.tmp$$; cat > $t; mv $t $d/$(date +%s%N).json' <<<"$json"
-  wait_for "patch consumed by '$label'" 10 "[ \"\$(docker exec $C sh -c 'ls /tmp/ctl_$label/*.json 2>/dev/null | wc -l')\" = 0 ]"
+  wait_for "patch consumed by '$label'" 10 "[ \"\$(docker exec $C sh -c 'ls /tmp/ctl_$label/*.json /tmp/ctl_$label/*.claimed 2>/dev/null | wc -l')\" = 0 ]"
 }
 
 # ---------------------------------------------------------------------------
