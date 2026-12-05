@@ -32,6 +32,7 @@ include(ROS2MedkitWarnings)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_yaml_param_parser REQUIRED)
 find_package(ros2_medkit_fault_detection REQUIRED)
 find_package(ros2_medkit_msgs REQUIRED)
 find_package(ros2_medkit_serialization REQUIRED)
@@ -142,6 +143,7 @@ target_include_directories(fault_manager_lib PUBLIC
 
 medkit_target_dependencies(fault_manager_lib PUBLIC
   rclcpp
+  rcl_yaml_param_parser
   ros2_medkit_msgs
   ros2_medkit_serialization
   rosbag2_cpp
@@ -226,6 +228,11 @@ endif()
   target_link_libraries(test_rosbag_retention fault_manager_lib)
   medkit_test_needs_no_domain(test_rosbag_retention)
 
+  # Retention rule parsing and resolution. Plain C++ core, no ROS node.
+  medkit_add_gtest(test_retention_policy test/test_retention_policy.cpp)
+  target_link_libraries(test_retention_policy fault_manager_core)
+  medkit_test_needs_no_domain(test_retention_policy)
+
   # Fault audit log tests (hash chain, verify, rotation, reopen)
   medkit_add_gtest(test_fault_audit_log test/test_fault_audit_log.cpp)
   target_link_libraries(test_fault_audit_log fault_manager_lib)
@@ -291,6 +298,11 @@ endif()
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")
+
+    # An invalid retention configuration is reported, and a stored report cleared, once a server that
+    # was unreachable at start answers.
+    medkit_add_launch_test(test_retention_config_pg test/integration/test_retention_config_pg.test.py TIMEOUT 300
+      LABELS "integration")
   endif()
 
   # Launches without snapshots.rosbag.format, so the parameter default (mcap)
@@ -341,6 +353,11 @@ endif()
   # Drives the DEFAULT "entity" topic mode, where a boundary recording carries a
   # filter, over two full post-fault windows plus discovery.
   medkit_add_launch_test(test_rosbag_boundary_scope test/integration/test_rosbag_boundary_scope.test.py TIMEOUT 180
+    LABELS "integration")
+
+  # Retention configuration against a real fault_manager_node: a shifted key, every error class,
+  # the fault the node reports about itself, and the read-only parameters.
+  medkit_add_launch_test(test_retention_config test/integration/test_retention_config.test.py TIMEOUT 600
     LABELS "integration")
 
   # Core orchestration under parallel callers. Plain C++ core, no ROS node.

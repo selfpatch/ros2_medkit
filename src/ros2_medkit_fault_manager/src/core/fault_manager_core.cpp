@@ -208,6 +208,9 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
   if (confirmed.empty()) {
     return;
   }
+  for (const auto & fault_code : confirmed) {
+    hooks_.on_confirmed(fault_code);
+  }
   // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
   for (const auto & fault_code : confirmed) {
     std::optional<fd::FaultRecord> fault;
@@ -354,6 +357,9 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     fault_after = storage_->get_fault(report.fault_code);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
+    if (failed && status_before != fd::fault_status::kConfirmed) {
+      hooks_.on_confirm_candidate(report.fault_code);
+    }
     return outcome;
   }
 
@@ -440,6 +446,7 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     }
 
     if (just_confirmed) {
+      hooks_.on_confirmed(report.fault_code);
       capture_on_confirm(report.fault_code);
     }
 
@@ -503,6 +510,7 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
 
   outcome.success = cleared;
   if (!cleared) {
+    outcome.not_found = true;
     outcome.message = "Fault not found: " + code;
     logf(log_, LogLevel::kWarn, logger, "Attempted to clear non-existent fault: %s", code.c_str());
     return outcome;
@@ -669,6 +677,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
     return unavailable(e);
   }
   if (!fault) {
+    detail.not_found = true;
     detail.error_message = "Fault not found: " + code;
     return detail;
   }

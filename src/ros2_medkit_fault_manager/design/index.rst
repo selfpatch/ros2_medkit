@@ -570,6 +570,31 @@ Rosbag retention
   ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
   so this cleanup runs then too.
 
+``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
+``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
+prefix, and resolves the rule of a fault code and severity field by field: fault code, the first
+matching pattern of ``pattern_order``, severity, defaults, built-in. ``parse`` reports every error
+and every shifted key (a key with more segments than the grammar allows).
+
+At the start of the constructor the node reads each parameters file rcl lists for the process and the node
+twice: with ``rcl_parse_yaml_file``, the loader it used, and with ``core::read_params_file`` (yaml-cpp, no
+ROS types), which produces the parameter names of each node section the way a correct loader does. The
+sections that apply come from ``rclcpp::parameter_map_from`` with the node's full name, each section offered
+alone. ``core::find_differences`` compares, per applying section, the loader's names with the file's as
+sets, and counts a name the loader produced twice as moved. Any difference, or a shifted retention key, makes the constructor throw, so the process exits
+with code 1, also with rosbag capture off.
+
+The node declares each retention override as a read-only parameter with its own value. An invalid
+retention configuration degrades the node: the policy stays unset and the node reports
+``ROSBAG_RETENTION_CONFIG_INVALID`` through ``FaultManagerCore::report``. The core calls
+``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report after its re-read, or the tick), not
+gated by muting or the capture cooldown: the node records the request and arms a wall timer, which
+re-reports. When the re-read of a FAILED report fails the core calls ``on_confirm_candidate`` instead and the timer
+reads that fault's status first. A successful clear of the own fault, or of a root cause that auto-clears it,
+drops both. The timer is created cancelled and runs on the
+executor thread only while something is pending: the flag, or the startup report or clear that the core
+has not accepted yet. Nothing reads the policy yet.
+
 Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path, the core
 mutex on the clear path), then the retention mutex, then the storage's own lock. Under the
 retention mutex only storage calls and logging run. No other lock is taken and no file system

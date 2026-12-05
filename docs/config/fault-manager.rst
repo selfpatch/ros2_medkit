@@ -777,6 +777,125 @@ messages before everything stopped. Note the condition: a single captured topic 
 goes quiet while others keep publishing is pruned like anything else, because each
 arrival prunes the whole buffer by age.
 
+Rosbag Retention Rules
+~~~~~~~~~~~~~~~~~~~~~~
+
+The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``priority`` and an
+``over_quota`` choice. They are read at startup, validated and logged. They are read only while
+rosbag capture is on (``snapshots.rosbag.enabled: true``); with it off, the fault manager warns once
+and ignores them. Without any ``snapshots.rosbag.retention.*`` parameter the fault manager behaves as
+before. An example file is ``config/rosbag_retention.example.yaml``.
+
+.. code-block:: yaml
+
+   fault_manager:
+     ros__parameters:
+       snapshots:
+         rosbag:
+           retention:
+             defaults:
+               priority: 10
+             severity:
+               ERROR:
+                 priority: 50
+             fault_codes:
+               MOTOR-STALL:
+                 priority: 900
+             patterns:
+               gnss_fix:
+                 match: 'GNSS\.FIX_LOST'
+                 priority: 300
+             pattern_order: [gnss_fix]
+
+Grammar, relative to ``snapshots.rosbag.retention.``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Key
+     - Meaning
+   * - ``defaults.<field>``
+     - Rule of every fault the other levels do not set.
+   * - ``severity.<INFO|WARN|ERROR|CRITICAL>.<field>``
+     - Rule of the faults with that severity.
+   * - ``fault_codes.<CODE>.<field>``
+     - Rule of one fault code. ``<CODE>`` has no ``.``; hyphens are allowed.
+   * - ``patterns.<LABEL>.match``
+     - ECMAScript regular expression that must cover the whole fault code.
+   * - ``patterns.<LABEL>.<field>``
+     - Rule of the faults the pattern matches.
+   * - ``pattern_order``
+     - List of every pattern label, in the order they are tried. With no patterns, leave the key out.
+
+Fields:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 20 60
+
+   * - Field
+     - Values
+     - Meaning
+   * - ``priority``
+     - integer 0-1000, default ``0``
+     - Rank of the fault's recordings.
+   * - ``over_quota``
+     - ``keep`` (default) or ``drop``
+     - What happens to a new recording that cannot fit the storage quota.
+
+These two fields are parsed and checked in this release. The rules do not change which recordings
+are removed yet.
+
+**Resolution.** Each field of a fault's rule comes from the first level that sets it: its
+``fault_codes.<CODE>`` entry, then the first label of ``pattern_order`` whose ``match`` covers the
+whole fault code (only that pattern is used, even when a later one matches too), then
+``severity.<SEVERITY>`` of the fault's current severity, then ``defaults``, then the built-in value. An
+explicit value at a higher level wins also when it equals the built-in value: ``priority: 0`` on a
+fault code beats ``priority: 50`` on its severity.
+
+**Dotted fault codes.** A fault code with a ``.`` is configured through a pattern whose ``match``
+escapes the dot (``GNSS\.FIX_LOST``), not as a ``fault_codes`` key.
+
+**Keys the loader moves.** The ROS YAML loader mishandles some files: after an empty mapping or after
+a dotted mapping key it moves the keys that follow, so ``defaults`` becomes ``fault_codes.defaults`` or
+``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
+manager reads each parameters file that ROS applied to the process or to the node a second time with
+its own YAML reader, which names the parameters of every node section the way a correct loader does
+(nested node keys joined with ``/``, a key that holds ``ros__parameters`` and child node keys giving
+both sections, nested keys below ``ros__parameters`` joined with ``.``, a dotted key as a namespace, an
+empty mapping as nothing). The sections that apply to the node are the ones ``rclcpp`` applies to its
+full name. In each of them the fault manager compares the names the loader produced with the names the file
+says, as sets. The loader merges every genuine repeat (a name in two documents, a name under two
+spellings), so a name it produced twice was moved onto an existing name and counts as a difference too. Any difference stops the fault manager with exit code 1; the message
+names the file, the differing parameters and the key as written that probably caused it, with its line.
+A file the fault manager cannot read is reported with a warning and skipped.
+
+**Errors.** The fault manager reports every error it finds:
+
+- a value of the wrong type (``priority: 5.0`` is a double, not an integer), ``priority`` outside 0-1000,
+  ``over_quota`` other than ``keep`` or ``drop``;
+- an unknown severity name, an unknown field or an unknown key under the prefix;
+- ``match`` outside ``patterns``, a pattern without ``match``, a ``match`` that is not a valid regular expression;
+- a pattern missing from ``pattern_order``, a label in ``pattern_order`` that names no pattern, or twice.
+
+A key with more segments than the grammar allows (``fault_codes.A.B.priority``), from a parameters
+file or from ``-p``, stops the fault manager with exit code 1 too, also with rosbag capture off. An
+empty list (``pattern_order: []``, leave the key out) fails while the node is built: the fault manager
+logs "Fault manager did not start" and exits with code 1. An empty key segment (``fault_codes..priority``
+through ``-p``, or an empty YAML key) aborts inside ROS initialisation, before the fault manager runs.
+
+Any other error does not stop the fault manager. It keeps running, records as before, does not use
+the rules and reports the fault ``ROSBAG_RETENTION_CONFIG_INVALID`` (severity ``CRITICAL``, source the
+fault manager node, description the errors). That fault starts no capture. Clearing it does not fix
+the configuration: the next fault that confirms reports it again. A start with a valid configuration
+(or none) clears it. If the fault storage is unreachable at start, the report or the clear is retried
+every second until the storage accepts it.
+
+The retention parameters are read only: a ``SetParameters`` request for one is refused. At startup the
+fault manager also warns once, listing every parameter override that no declaration consumed, so a
+misspelled key does not pass unnoticed.
+
 .. seealso::
 
    :doc:`/tutorials/snapshots` for detailed snapshot configuration examples.
