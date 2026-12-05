@@ -17,7 +17,9 @@
 # gateway can write to its log.
 echo $$ >/tmp/fm.pid
 # latefail has no recording until the stop: the stand-in gateway starts and fails one.
-[ "${FAKE_FM_MODE:-never}" = latefail ] || echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
+first_fault=FAKE_FAULT
+[ "${FAKE_FM_MODE:-never}" != swap ] || first_fault=FAULT_A
+[ "${FAKE_FM_MODE:-never}" = latefail ] || echo "[fault_manager]: RosbagCapture: fault '$first_fault' confirmed, flushing buffer to bag"
 if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
   echo "[fault_manager]: Failed to open bag file '/fake': no space left"

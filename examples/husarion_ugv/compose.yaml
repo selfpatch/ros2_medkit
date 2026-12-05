@@ -36,6 +36,7 @@
 # HUSARION_SIM_BAG_AFTER         seconds after the fault, 0 to 60 (refused at start otherwise), default 10
 # HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
 # HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
+# HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
 
 name: husarion-sim
 
@@ -84,6 +85,7 @@ services:
       HUSARION_SIM_BAG_AFTER: ${HUSARION_SIM_BAG_AFTER:-10}
       HUSARION_SIM_BAG_MAX_PER_FAULT: ${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}
       HUSARION_SIM_BAG_COOLDOWN: ${HUSARION_SIM_BAG_COOLDOWN:-10}
+      HUSARION_SIM_GATEWAY_STOP_S: ${HUSARION_SIM_GATEWAY_STOP_S:-10}
     # The gateway listens on all interfaces of its container without authentication
     # (server.allow_unauthenticated_remote in entry.sh) so that the agent container can reach
     # it. The port is published on the host's 127.0.0.1 only.

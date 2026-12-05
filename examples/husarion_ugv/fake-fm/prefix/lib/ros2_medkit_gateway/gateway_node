@@ -16,15 +16,25 @@
 # Stand-in gateway, see ../../../../ros2.sh. FAKE_GW_EXIT_AFTER makes it exit with status
 # FAKE_GW_EXIT_STATUS (default 5) after that many seconds. With FAKE_FM_MODE=failstore it logs a
 # store failure in the fault manager's log when it gets the stop, with latefail a recording that
-# starts and fails then. It logs before it exits.
+# starts and fails then. It logs before it exits. With FAKE_GW_IGNORE_TERM=1 it does not exit on
+# the stop and logs that it is still running until it is killed.
 fm_log() {
   local pid
   read -r pid </tmp/fm.pid
   echo "[fault_manager]: $1" >"/proc/$pid/fd/1"
 }
+stopping=0
 on_stop() {
+  if [ "${FAKE_GW_IGNORE_TERM:-}" = 1 ]; then
+    stopping=1
+    return
+  fi
   case "${FAKE_FM_MODE:-}" in
     latefail) fm_log "RosbagCapture: fault 'LATE_FAULT' confirmed, flushing buffer to bag" ;;
+    swap)
+      fm_log "Bag file completed: /fake"
+      fm_log "RosbagCapture: fault 'FAULT_B' confirmed, flushing buffer to bag"
+      ;;
   esac
   case "${FAKE_FM_MODE:-}" in
     failstore | latefail) fm_log "Failed to store recording: no space left" ;;
@@ -39,4 +49,5 @@ fi
 while :; do
   sleep 0.2 &
   wait $!
+  [ "$stopping" = 0 ] || fm_log "stand-in gateway still running"
 done
