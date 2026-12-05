@@ -234,7 +234,7 @@ Main Components
 
 7. **ROS adapter** - what stays in ``FaultManagerNode`` and ``ros2/``
 
-   - The eight services and the ``FaultEvent`` publisher
+   - The nine services and the ``FaultEvent`` publisher
    - Wall timers that call ``tick`` with the wall clock
    - ``CaptureThreadPool``, ``SnapshotCapture`` and ``RosbagCapture``, reached from the core through
      ``ros2::RosCaptureHooks``
@@ -621,8 +621,14 @@ except ``capture_priorities``:
   dropped at the store. What the cap frees is computed with the triggering fault code's ``max_bags``
   and ``keep_first``: the codes that join the recording later are not known when it opens.
 - ``recording_priority``: the priority of a stored recording.
-- ``recording_priorities``: the priority of each of several recordings, for ``ListRosbags``. One
-  read of the rosbag rows and one read per distinct fault code, however many recordings.
+- ``recording_priorities``: the priority of each of several recordings. One read of the rosbag rows
+  and one read per distinct fault code, however many recordings.
+- ``recording_list_facts``: for ``ListRosbags``, the priority and ``deletable`` of each of several
+  recordings, from the same reads: one read of the rosbag rows, one read per distinct fault code.
+  ``deletable`` is the status rule of ``decide_delete``: every linked fault stored and CLEARED or
+  HEALED. It leaves out the scope and the protection.
+- ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(rows)``: the two halves
+  of ``DeleteRosbag``, see below.
 - ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a
   fault, in one hold of the mutex, and the only decision of it. Each decides with the private
   ``clear_deletes`` (the ``on_cleared`` of the fault's rule in ``kConfigured`` when the rule sets it,
@@ -801,8 +807,37 @@ bytes, its WARN names those bytes instead of saying the new recording alone exce
 the rows it counts; ``decide_quota`` and ``space_candidates`` take it for the eviction order from
 ``first_paths``, which skips them too), the status
 actions (``on_status_change``: heal, clear, startup reclassification; the delete generation still
-advances) and ``forget_recording``. A decision skips their rows and, while a set is held, logs
+advances) and ``forget_recording``. ``decide_delete`` refuses a protected recording with
+``kStorageUnavailable``: its directory is on a disk that is not mounted and would stay with no row.
+A decision skips their rows and, while a set is held, logs
 ``<decision>: skipped <n> protected rosbag row(s)`` once at DEBUG.
+
+**A client delete.** ``FaultManagerNode::handle_delete_rosbag`` (``~/delete_rosbag``,
+``DeleteRosbag.srv``) runs three steps on the executor:
+
+1. ``decide_delete`` under the retention mutex reads the recording's rows and each linked fault once:
+   ``kNotFound`` when no row has the id or none of ``scope_fault_codes`` is still linked (a clear or
+   a sweep may have removed the only link the gateway's scope rests on), ``kStorageUnavailable`` when
+   a read fails, a linked fault is not stored (no path deletes a fault record, so only a failed read
+   gets there) or the recording is protected, ``kFaultActive`` with those codes when a linked
+   fault is neither CLEARED nor HEALED, else ``kDelete`` with the rows and the linked codes.
+2. ``FaultManagerCore::record_rosbag_deleted`` under the core mutex reads each linked fault and
+   appends one ``rosbag_deleted`` event per code with ``FaultAuditLog::append_all``, in one
+   transaction. The event is written before the rows go: it records the decision. A failed fault
+   read, or with ``audit_log.fail_closed`` a failed append, answers ``storage_unavailable`` and
+   nothing is deleted. Without ``fail_closed`` a failed append is logged and counted as a dropped
+   write, and the delete goes on.
+3. ``delete_recording`` under the retention mutex removes, in one change set, the decided rows still
+   stored (``kNotFound`` when none is left), and the node posts the freed directory to the retention
+   worker with ``RemovalReason::kClientDelete``, logged ``Recording removed: <recording_id>
+   (DELETE)``. ``RosbagCommitInDoubt`` answers ``storage_unavailable`` and posts nothing, so the
+   directory stays, as on every other removal path.
+
+The audit cannot run inside a hold of the retention mutex: the lock order is core mutex, retention
+mutex, storage. No linked fault changes status between steps 1 and 3, because every status change
+runs on the same single-threaded executor. The retention worker may remove rows meanwhile, which
+step 3 handles. The callback does not wait for the directory: the removal runs on the worker after
+the answer. ``ListRosbags`` fills ``deletable`` per row from ``recording_list_facts``.
 
 The node publishes the mode and the policy once, with ``RosbagRetention::set_policy``, after it builds
 the retention and before capture starts. Each decision loads that snapshot once with ``std::atomic_load``
@@ -841,8 +876,8 @@ depends on the path:
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
   thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
   victim's directory can stay with no row when the commit was applied.
-- Clear, heal, startup reclassification and stale rows (the executor; stale rows also in the startup
-  storage check): the rows go inside the service call or the constructor. The node's
+- Clear, heal, startup reclassification, stale rows and a client delete (the executor; stale rows
+  also in the startup storage check): the rows go inside the service call or the constructor. The node's
   ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear and
   report services return before a large bag is removed.
 - Age sweep (the retention worker): the periodic job calls ``sweep_expired`` with the system clock,
@@ -904,6 +939,7 @@ removal after it succeeded. No line announces a removal that has not happened ye
   ``(max_age_sec.healed)`` or ``(max_age_sec.cleared)``;
 - a recording the free-space floor deleted: ``Recording removed: <recording_id> (min_free_disk_mb)``;
   the new recording of a post-store pass gets the drop line instead;
+- a recording a client deleted (``DeleteRosbag``): ``Recording removed: <recording_id> (DELETE)``;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;
 - a removal that failed: a WARN with the path, the reason and the error.

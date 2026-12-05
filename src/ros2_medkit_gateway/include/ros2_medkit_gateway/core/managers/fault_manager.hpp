@@ -19,6 +19,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 #include "ros2_medkit_gateway/core/transports/fault_service_transport.hpp"
@@ -93,6 +94,11 @@ class FaultManager {
   /// Get all rosbag files for an entity (batch operation). With @p all_recordings, every
   /// stored recording; @p entity_fqn is then ignored.
   FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings);
+
+  /// Delete one recording (forwards to transport). @p scope_fault_codes are the linked codes that put the
+  /// recording in the caller's scope.
+  RosbagDeleteResult delete_rosbag(const std::string & recording_id,
+                                   const std::vector<std::string> & scope_fault_codes);
 
   /// FQN of the fault manager node (forwards to transport).
   std::string fault_manager_fqn() const;

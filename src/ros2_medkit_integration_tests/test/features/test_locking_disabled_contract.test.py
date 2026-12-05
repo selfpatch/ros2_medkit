@@ -212,6 +212,14 @@ class TestLockingDisabledContract(unittest.TestCase):
             f'{len(offenders)} operations declare a lock conflict: '
             f'{offenders[:20]}')
 
+    def test_bulk_data_delete_keeps_its_fault_conflict(self):
+        """Declare the 409 of a rosbag delete with an active fault, a 409 that needs no lock."""
+        by_id = {op.get('operationId'): op for _, _, op in self.operations()}
+        for operation_id in ('deleteAppBulkData', 'deleteComponentBulkData'):
+            with self.subTest(operation_id):
+                self.assertIn(operation_id, by_id)
+                self.assertIn('409', by_id[operation_id].get('responses', {}))
+
     def test_the_lock_crud_is_still_documented_and_still_served(self):
         """Anti-vacuous, and the boundary of the change.
 

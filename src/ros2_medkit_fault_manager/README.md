@@ -43,7 +43,8 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 | `~/list_faults`   | `ros2_medkit_msgs/srv/ListFaults`   | Query faults with filtering     |
 | `~/clear_fault`   | `ros2_medkit_msgs/srv/ClearFault`   | Clear/acknowledge a fault       |
 | `~/get_snapshots` | `ros2_medkit_msgs/srv/GetSnapshots` | Get topic snapshots for a fault |
-| `~/list_rosbags`  | `ros2_medkit_msgs/srv/ListRosbags`  | Rosbag rows of the faults an entity reported (`entity_fqn`), or every row with `all_recordings`; each row with its recording's retention priority (`priorities`) |
+| `~/list_rosbags`  | `ros2_medkit_msgs/srv/ListRosbags`  | Rosbag rows of the faults an entity reported (`entity_fqn`), or every row with `all_recordings`; each row with its recording's retention priority (`priorities`) and whether every fault linked to the recording is CLEARED or HEALED (`deletable`) |
+| `~/delete_rosbag` | `ros2_medkit_msgs/srv/DeleteRosbag` | Delete one recording once every linked fault is CLEARED or HEALED; see [Deleting a recording](#deleting-a-recording) |
 
 ## Features
 
@@ -288,9 +289,37 @@ API (`FaultStorage::get_near_misses`). A database written by an earlier build ga
 first open. **There is no service or REST surface for it yet** - reading it means going through the
 storage API or the database file.
 
+## Deleting a recording
+
+`~/delete_rosbag` deletes one recording: every row that links a fault to it and, once those are
+gone, its directory with every storage file. The gateway calls it for
+`DELETE /api/v1/{apps|components}/{id}/bulk-data/rosbags/{recording_id}`. The request names the
+recording and `scope_fault_codes`, the linked codes that put the recording in the caller's scope; the
+answer is `not_found` when none of them is still linked, so a clear or a sweep that removed the only
+link the caller could see does not let it delete the recording. The other answers:
+
+- success: every linked fault was CLEARED or HEALED. The rows are gone, and the directory is queued to
+  the retention worker, logged `Recording removed: <recording_id> (DELETE)` once removed. The call does
+  not wait for it: it runs on the node's only executor.
+- `fault_active`: a linked fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
+  other stored status. `active_fault_codes` names them; nothing is deleted.
+- `storage_unavailable`: the store could not be read, a linked fault is not stored, the recording is on
+  a storage path the startup check found unavailable, the audit append failed with
+  `audit_log.fail_closed`, or the removal failed. With a PostgreSQL commit of unknown outcome the rows
+  may be gone; the directory stays, as on every other removal path.
+
+Over HTTP a recording on an unavailable storage path answers 404, not 503: `~/list_rosbags` leaves it
+out and `~/get_rosbag` declines it, so the gateway does not find it and does not call
+`~/delete_rosbag`. Nothing is deleted either way.
+
+With the audit log on, the delete appends one `rosbag_deleted` event per linked fault, in one
+transaction and in every audit mode, before it removes the rows: the event records the decision. When
+the removal then fails, the event stays, and a later delete writes a new one. The delete does not
+depend on the retention configuration.
+
 ## Advanced: Tamper-Evident Audit Log
 
-An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a fault reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row with source `auto_heal`, so the fault's END is in the timeline and is not confused with a manual `cleared`. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack); there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop. It is **off by default** because it adds a write and storage cost per transition.
+An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a fault reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row with source `auto_heal`, so the fault's END is in the timeline and is not confused with a manual `cleared`. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack); there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop, and a client delete of a recording as one `rosbag_deleted` row per linked fault, with the fault's status at the delete, source `delete_rosbag` and description `rosbag <recording_id> deleted`. It is **off by default** because it adds a write and storage cost per transition.
 
 Each transition appends one immutable row holding `record_hash = sha256(prev_hash + canonical(event))` (OpenSSL EVP SHA-256), the `prev_hash` it links to, and a monotonic `seq`. The hash is computed once at insert and never recomputed. A persisted chain head lets the chain resume across restarts. The log is stored in its own SQLite database (separate from the fault store) and is treated as append-only: the manager only ever inserts rows, and `BEFORE UPDATE` / `BEFORE DELETE` triggers reject out-of-band edits (the guarded rotation prune excepted).
 
@@ -305,7 +334,7 @@ Each transition appends one immutable row holding `record_hash = sha256(prev_has
 | Parameter                         | Type   | Default | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | --------------------------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `audit_log.enabled`               | bool   | `false` | Enable the tamper-evident audit log                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `audit_log.transitions`           | string | `"all"` | Which transitions to record: `"all"` (occurred/confirmed/healed/cleared) or `"confirmed_only"`. Lifecycle markers are always recorded.                                                                                                                                                                                                                                                                                                                                                   |
+| `audit_log.transitions`           | string | `"all"` | Which transitions to record: `"all"` (occurred/confirmed/healed/cleared) or `"confirmed_only"`. Lifecycle markers and `rosbag_deleted` are always recorded.                                                                                                                                                                                                                                                                                                                              |
 | `audit_log.database_path`         | string | `""`    | SQLite path. Empty => sibling `fault_audit.db` next to the fault DB (or `:memory:` for in-memory fault stores)                                                                                                                                                                                                                                                                                                                                                                           |
 | `audit_log.retention_max_records` | int    | `0`     | Seal + prune the oldest segment beyond this many retained records (0 = unlimited)                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `audit_log.fail_closed`           | bool   | `false` | When `true`, an audit append failure is re-raised as a fail-FAST error signalling the audit chain is broken and needs operator action. It does **not** roll back the already-committed fault-state change (the fault store is a separate DB - no cross-DB atomicity). When `false`, the failure is logged and counted and fault processing continues. Either way the gap is recorded via the in-process dropped-writes / audit-healthy signals (not operator-observable at runtime yet). |

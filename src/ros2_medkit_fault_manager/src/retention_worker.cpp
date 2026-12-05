@@ -43,6 +43,8 @@ const char * removal_reason_name(core::RemovalReason reason) {
       return "max_age_sec.cleared";
     case core::RemovalReason::kFreeSpace:
       return "min_free_disk_mb";
+    case core::RemovalReason::kClientDelete:
+      return "DELETE";
   }
   return "unknown";
 }
@@ -210,6 +212,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording) {
     case core::RemovalReason::kAgeHealed:
     case core::RemovalReason::kAgeCleared:
     case core::RemovalReason::kFreeSpace:
+    case core::RemovalReason::kClientDelete:
       core::logf(log_sink_, core::LogLevel::kInfo, logger_name_, "Recording removed: %s (%s)",
                  recording.recording_id.c_str(), removal_reason_name(recording.reason));
       break;

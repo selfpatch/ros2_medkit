@@ -63,9 +63,12 @@ enum class RecordingScope {
 /// Whether a recording attached to @p fault_codes downloads under an entity whose fault sources are
 /// @p scope. In scope when the scope holds the fault manager's FQN, or when an attached fault passes the
 /// list's rule (fault_reported_by_any()) or the fault route's rule (fault_in_source_scope()): every URL
-/// the list or a fault route shows downloads, and nothing else. Every rosbag download route uses it.
+/// the list or a fault route shows downloads, and nothing else. Every rosbag route uses it.
+/// With @p in_scope_codes, every code is checked and each one that puts the recording in scope is appended
+/// there: every code when the scope holds the fault manager's FQN.
 RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
-                               const std::set<std::string> & scope);
+                               const std::set<std::string> & scope,
+                               std::vector<std::string> * in_scope_codes = nullptr);
 
 /// The rosbag rows of an entity whose fault sources are @p source_filters, as `{"rosbags": [...]}`.
 /// One list call with all_recordings when the filters hold the fault manager's FQN, else one call per
@@ -87,6 +90,8 @@ struct RecordingLookup {
   RecordingLookupStatus status{RecordingLookupStatus::kUnavailable};
   /// Recording directory. Set when status is kFound.
   std::string path;
+  /// With kFound and all_scope_codes: the attached fault codes that put the recording in the entity's scope.
+  std::vector<std::string> scope_fault_codes;
 };
 
 /// Resolve @p recording_id for an entity whose fault sources are @p source_filters.
@@ -94,9 +99,10 @@ struct RecordingLookup {
 /// The id names a recording only, never a fault code. kNotFound is returned only on
 /// positive evidence: the fault manager resolved the id to no recording, or it
 /// declined the id and a complete listing of the entity's recordings does not carry
-/// it. Anything short of that is kUnavailable.
+/// it. Anything short of that is kUnavailable. With @p all_scope_codes, a found recording carries every
+/// attached code that puts it in scope (recording_scope() with in_scope_codes).
 RecordingLookup find_recording(FaultManager & fault_manager, const std::string & recording_id,
-                               const std::vector<std::string> & source_filters);
+                               const std::vector<std::string> & source_filters, bool all_scope_codes = false);
 
 }  // namespace faults
 }  // namespace ros2_medkit_gateway

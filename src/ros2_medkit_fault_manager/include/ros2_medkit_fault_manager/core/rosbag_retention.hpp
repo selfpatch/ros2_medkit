@@ -54,15 +54,16 @@ struct RetentionPolicyState {
 
 /// Why a recording's directory is no longer named by any row.
 enum class RemovalReason {
-  kCap,         ///< The per-fault cap (max_bags)
-  kQuota,       ///< The quota (max_total_storage_mb)
-  kCleared,     ///< The fault was cleared: its on_cleared, else auto_cleanup with a max_bags of 1
-  kHealed,      ///< The fault healed and its on_healed is delete
-  kStale,       ///< The directory was already missing
-  kAgeActive,   ///< max_age_sec.active: the fault is active and its last FAILED is too old
-  kAgeHealed,   ///< max_age_sec.healed
-  kAgeCleared,  ///< max_age_sec.cleared
-  kFreeSpace,   ///< min_free_disk_mb: the free space under the storage path is below the floor
+  kCap,           ///< The per-fault cap (max_bags)
+  kQuota,         ///< The quota (max_total_storage_mb)
+  kCleared,       ///< The fault was cleared: its on_cleared, else auto_cleanup with a max_bags of 1
+  kHealed,        ///< The fault healed and its on_healed is delete
+  kStale,         ///< The directory was already missing
+  kAgeActive,     ///< max_age_sec.active: the fault is active and its last FAILED is too old
+  kAgeHealed,     ///< max_age_sec.healed
+  kAgeCleared,    ///< max_age_sec.cleared
+  kFreeSpace,     ///< min_free_disk_mb: the free space under the storage path is below the floor
+  kClientDelete,  ///< A client deleted the recording (DeleteRosbag)
 };
 
 /// Whether the age at @p now_ns of a fault whose last FAILED report was at @p last_failed_ns is
@@ -116,6 +117,37 @@ struct RemovalOutcome {
   size_t removed_rows{0};
   std::vector<FreedRecording> unlink_paths;  ///< Directories no row names any more, each path once
   bool deletes{false};                       ///< A status change decided to delete the fault's recordings
+};
+
+/// What a delete of one recording does, decided before anything is removed (RosbagRetention::decide_delete).
+struct DeleteDecision {
+  enum class Result {
+    kDelete,              ///< Every linked fault is CLEARED or HEALED
+    kNotFound,            ///< No row has the id, or none of the scope codes is linked to it
+    kFaultActive,         ///< A linked fault is stored with a status other than CLEARED or HEALED
+    kStorageUnavailable,  ///< A read failed, a linked fault is not stored, or the recording is protected
+  } result{Result::kNotFound};
+  std::vector<RosbagFileInfo> rows;             ///< With kDelete: every row of the recording
+  std::vector<std::string> fault_codes;         ///< With kDelete and kFaultActive: the linked codes, each once
+  std::vector<std::string> active_fault_codes;  ///< With kFaultActive: the linked codes neither CLEARED nor HEALED
+};
+
+/// The removal of a decided delete (RosbagRetention::delete_recording).
+struct DeleteOutcome {
+  enum class Result {
+    kDeleted,             ///< The rows still stored were removed
+    kNotFound,            ///< No row of the decision is stored any more
+    kStorageUnavailable,  ///< The read or the removal failed: no row changed
+    kInDoubt,             ///< RosbagCommitInDoubt: the rows may be gone, the directory stays
+  } result{Result::kNotFound};
+  /// With kDeleted: the directory when no row names it any more, with RemovalReason::kClientDelete.
+  std::vector<FreedRecording> unlink_paths;
+};
+
+/// Retention priority and delete eligibility of a listed recording.
+struct RecordingListFacts {
+  int64_t priority{0};    ///< As RosbagRetention::recording_priority()
+  bool deletable{false};  ///< Every linked fault is stored and CLEARED or HEALED
 };
 
 /// One removal step of the free-space floor.
@@ -191,6 +223,24 @@ class RosbagRetention {
   /// one read per distinct fault code, however many recordings.
   /// @throws a storage failure
   std::unordered_map<std::string, int64_t> recording_priorities(const std::vector<std::string> & recording_ids);
+
+  /// The priority and the delete eligibility of each of @p recording_ids, keyed by id: the status rule of
+  /// decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
+  /// distinct fault code, however many recordings. An id with no row is not deletable.
+  /// @throws a storage failure
+  std::unordered_map<std::string, RecordingListFacts>
+  recording_list_facts(const std::vector<std::string> & recording_ids);
+
+  /// The first step of a delete of @p recording_id: in one hold of the mutex, read its rows and each linked
+  /// fault. kNotFound when no row has the id or none of @p scope_fault_codes is linked to it; kStorageUnavailable
+  /// when a read fails, a linked fault is not stored, or the recording is protected (protect_recordings()); then
+  /// kFaultActive when a linked fault is neither CLEARED nor HEALED. Logs a WARN for each kStorageUnavailable.
+  /// Removes nothing. Never throws.
+  DeleteDecision decide_delete(const std::string & recording_id, const std::vector<std::string> & scope_fault_codes);
+
+  /// The last step of a delete: in one hold of the mutex, remove the rows of @p rows (a kDelete decision) that
+  /// are still stored, in one change set. Logs a WARN for kStorageUnavailable and kInDoubt. Never throws.
+  DeleteOutcome delete_recording(const std::vector<RosbagFileInfo> & rows);
 
   /// Whether a new recording for @p fault_code may start. Checked only in kDegraded and for a
   /// fault whose rule says over_quota: drop. Refused when the storage, less what the cap and the

@@ -2079,6 +2079,7 @@ List all bulk-data items in a category for the entity.
            "duration_sec": 6.0,
            "format": "mcap",
            "priority": 900,
+           "deletable": false,
            "recording_id": "fault_MOTOR_OVERHEAT_1738664999000",
            "storage_files": 1
          }
@@ -2101,6 +2102,12 @@ Retention Rules in :doc:`/config/fault-manager`). It is ``0`` when the fault
 manager runs without a valid retention configuration. A client that fetches the
 most important recordings first sorts by ``priority``, then by
 ``creation_date``.
+
+``x-medkit.deletable`` is ``true`` when every fault linked to the recording,
+also the faults this entity's list leaves out, is CLEARED or HEALED at the time
+of the listing: the status the :ref:`rosbag delete <rest-rosbag-delete>` needs.
+It says nothing else: a delete can still answer ``503`` when the fault manager's
+store or audit log cannot answer.
 
 **Which entity lists a recording.** An entity lists a recording when one of its
 fault sources is exactly a reporting source of one of the recording's faults. A
@@ -2278,8 +2285,8 @@ Upload Bulk Data
 ``POST /api/v1/{entity-path}/bulk-data/{category}``
 
 Upload a new bulk-data file to the specified category. Files are sent as
-``multipart/form-data``. The ``rosbags`` category is read-only and cannot be
-used for uploads.
+``multipart/form-data``. The ``rosbags`` category does not accept uploads: its
+recordings are made by the fault manager.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2343,8 +2350,8 @@ Delete Bulk Data
 
 ``DELETE /api/v1/{entity-path}/bulk-data/{category}/{id}``
 
-Delete a specific bulk-data item. The ``rosbags`` category is managed by the
-fault manager and cannot be deleted via this endpoint.
+Delete a specific bulk-data item. In the ``rosbags`` category it deletes one
+recording, see :ref:`rest-rosbag-delete`.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2357,9 +2364,67 @@ fault manager and cannot be deleted via this endpoint.
 **Response Codes:**
 
 - **204 No Content**: Item deleted successfully
-- **400 Bad Request**: ``rosbags`` category (managed by fault manager)
 - **404 Not Found**: Entity, category, or bulk-data ID not found
 - **405 Method Not Allowed**: Delete attempted on areas or functions
+- **409 Conflict**: Another client holds the entity's ``bulk-data`` lock
+  (``lock-broken``), or a fault linked to a rosbag recording is neither CLEARED
+  nor HEALED
+- **503 Service Unavailable**: The fault manager did not answer a rosbag delete
+
+.. _rest-rosbag-delete:
+
+Delete a Rosbag Recording
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``DELETE /api/v1/{apps|components}/{id}/bulk-data/rosbags/{recording_id}``
+
+Deletes one recording: every storage file of it (a split recording goes whole),
+its directory, and every row that links a fault to it, also the faults of other
+entities. A client that keeps copies downloads them first, then deletes the
+recording once its faults are CLEARED or HEALED. The delete does not depend on
+the retention configuration. It needs the OPERATOR role, and a lock another
+client holds on the entity's ``bulk-data`` refuses it with ``409``
+``lock-broken``.
+
+.. code-block:: bash
+
+   curl -X DELETE http://localhost:8080/api/v1/apps/motor_controller/bulk-data/rosbags/fault_MOTOR_OVERHEAT_1738664999000
+
+- **204 No Content**: every fault linked to the recording is CLEARED or HEALED.
+  The rows are gone, so the recording is no longer listed or downloadable, and
+  the fault manager removes the directory right after, on its retention worker,
+  as for every other removal. A directory that cannot be removed is logged by
+  the fault manager.
+- **404 Not Found**: the id is not a recording, or the recording is outside
+  the entity's scope (the rule of the download route), or it was deleted
+  already. Only an id the fault manager holds no recording for, or a recording
+  it does not find on an unavailable storage path (below), carries
+  ``vendor_code`` ``x-medkit-recording-not-found``. A fault code is not a
+  recording id here. While the fault manager's storage path is unavailable (see
+  ``ROSBAG_STORAGE_UNAVAILABLE`` in :doc:`/config/fault-manager`), a recording
+  whose directory it does not find is not listed and not downloadable, and its
+  delete answers ``404`` with ``x-medkit-recording-not-found``, although its rows
+  are kept. Nothing is deleted. Once a listing or a download finds a recorded
+  directory again, the delete answers as described here.
+- **409 Conflict** with ``error_code`` ``precondition-not-fulfilled``: a linked
+  fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
+  other stored status. ``parameters.fault_codes`` names those faults. Nothing is
+  deleted. Clear them, or wait until they heal.
+- **503 Service Unavailable**: the fault manager, its store or its audit log
+  could not answer, or the outcome of removing the rows is unknown (a
+  PostgreSQL connection lost at the commit). The directory then stays. A
+  ``503`` after the gateway's call to the fault manager timed out
+  (``fault_manager.service_timeout_sec``) leaves the outcome unknown: the fault
+  manager can still finish the delete. List the recordings again to see whether
+  the recording is gone.
+
+With the audit log on, the fault manager writes one ``rosbag_deleted`` event per
+linked fault before it removes the rows, in every audit mode. The event records
+the decision: when the removal then fails (``503``), the event stays and so does
+the recording (after a commit of unknown outcome, at least its directory), and a
+later delete writes a new event. With
+``audit_log.fail_closed: true`` an event that cannot be written stops the
+delete: ``503``, nothing deleted.
 
 .. _rest-rosbag-recording-files:
 

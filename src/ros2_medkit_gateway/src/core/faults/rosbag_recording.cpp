@@ -60,20 +60,32 @@ bool scope_holds_fault_manager(const FaultManager & fault_manager, const std::se
 }
 
 RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
-                               const std::set<std::string> & scope) {
+                               const std::set<std::string> & scope, std::vector<std::string> * in_scope_codes) {
   if (scope_holds_fault_manager(fault_manager, scope)) {
+    if (in_scope_codes != nullptr) {
+      in_scope_codes->insert(in_scope_codes->end(), fault_codes.begin(), fault_codes.end());
+    }
     return RecordingScope::kInScope;
   }
   bool unanswered = false;
+  bool in_scope = false;
   for (const auto & code : fault_codes) {
     const auto fault = fault_manager.get_fault(code, "");
     // The list's rule, or the rule by which GET {entity}/faults/{code} advertises the download.
     if (fault.success && (fault_reported_by_any(fault.data, scope) || fault_in_source_scope(fault.data, scope))) {
-      return RecordingScope::kInScope;
+      if (in_scope_codes == nullptr) {
+        return RecordingScope::kInScope;
+      }
+      in_scope_codes->push_back(code);
+      in_scope = true;
+      continue;
     }
     if (!fault.success && fault.failure == FaultFailure::Unavailable) {
       unanswered = true;  // a later fault can still put the recording in scope
     }
+  }
+  if (in_scope) {
+    return RecordingScope::kInScope;
   }
   return unanswered ? RecordingScope::kUnavailable : RecordingScope::kNotInScope;
 }
@@ -166,7 +178,7 @@ std::optional<std::string> recording_file_path(const std::string & recording_pat
 }
 
 RecordingLookup find_recording(FaultManager & fault_manager, const std::string & recording_id,
-                               const std::vector<std::string> & source_filters) {
+                               const std::vector<std::string> & source_filters, bool all_scope_codes) {
   RecordingLookup lookup;
 
   const auto rosbag = fault_manager.get_rosbag(recording_id);
@@ -196,7 +208,7 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
         }
       }
     }
-    switch (recording_scope(fault_manager, codes, scope)) {
+    switch (recording_scope(fault_manager, codes, scope, all_scope_codes ? &lookup.scope_fault_codes : nullptr)) {
       case RecordingScope::kInScope:
         break;
       case RecordingScope::kNotInScope:

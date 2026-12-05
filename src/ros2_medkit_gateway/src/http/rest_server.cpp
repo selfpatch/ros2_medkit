@@ -1489,9 +1489,16 @@ void RESTServer::setup_routes() {
           .tag("Bulk Data")
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Delete bulk-data file for ") + et.singular)
-          .description(std::string("Deletes a bulk-data file for this ") + et.singular + ".")
+          .description(std::string("Deletes a bulk-data file for this ") + et.singular +
+                       ". In the `rosbags` category it deletes one recording, every file of it, once every "
+                       "fault linked to it is CLEARED or HEALED: 409 `precondition-not-fulfilled` with the "
+                       "active codes in `parameters.fault_codes` otherwise, 503 when the fault manager cannot "
+                       "answer.")
           // BulkDataHandlers::remove -> validate_lock_access("bulk-data").
           .lock_guarded()
+          // 409: a linked fault is not CLEARED or HEALED; declared here too, since the registry drops the
+          // lock 409 when locking is off. 503: the fault manager or its store did not answer a rosbag delete.
+          .errors({409, 503})
           .operation_id(std::string("delete") + capitalize(et.singular) + "BulkData");
     } else {
       // 405 stub routes for entity types that cannot host uploaded bulk-data

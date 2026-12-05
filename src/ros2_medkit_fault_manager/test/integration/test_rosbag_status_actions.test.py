@@ -35,7 +35,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
     bag_dirs, EVENT_TIMEOUT_SEC, HEAL_CLEANUP, HEALED_REMOVAL, HEALING, MESSAGE_SIZE, poll,
-    RetentionCase, rules, SEVERITY_WARN,
+    RetentionCase, rules, SEVERITY_WARN, sqlite_exec,
 )
 from std_msgs.msg import UInt8MultiArray  # noqa: E402
 import yaml  # noqa: E402
@@ -469,3 +469,32 @@ class TestRosbagStatusActions(RetentionCase):
                         fm.wait_line(CLEAR_CLEANUP.format('DEGRADED'), since=mark),
                         fm.output()[-3000:])
                     self.assertFalse(os.path.exists(path), f'{path} is still on disk')
+
+    def test_delete_needs_cleared_or_healed(self):
+        """A linked fault stored with a status other than CLEARED or HEALED blocks DeleteRosbag."""
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            path = self.record(fm, 'ODD', 0.25)
+            recording_id = os.path.basename(path)
+            self.assertTrue(self.client.clear('ODD').success)
+            self.assertEqual(self.row_paths('ODD'), [path])
+            # A status the fault manager never writes.
+            sqlite_exec(self.db, 'UPDATE faults SET status = ? WHERE fault_code = ?',
+                        'SUSPENDED', 'ODD')
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertEqual(list(listing.recording_ids), [recording_id])
+            self.assertEqual(list(listing.deletable), [False])
+            refused = self.client.delete_rosbag(recording_id, ['ODD'])
+            self.assertFalse(refused.success)
+            self.assertEqual(refused.error_code, 'fault_active', refused.error_message)
+            self.assertEqual(list(refused.active_fault_codes), ['ODD'])
+            self.assertEqual(self.row_paths('ODD'), [path])
+            self.assertTrue(os.path.isdir(path), f'{path} is gone')
+
+            sqlite_exec(self.db, 'UPDATE faults SET status = ? WHERE fault_code = ?',
+                        'CLEARED', 'ODD')
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertEqual(list(listing.deletable), [True])
+            deleted = self.client.delete_rosbag(recording_id, ['ODD'])
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertEqual(self.row_paths('ODD'), [])
