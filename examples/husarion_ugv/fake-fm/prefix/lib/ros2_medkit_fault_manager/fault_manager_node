@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stand-in fault manager, see ../../../../ros2.sh. Its PID is in /tmp/fm.pid so that the stand-in
+# gateway can write to its log.
+echo $$ >/tmp/fm.pid
+# latefail has no recording until the stop: the stand-in gateway starts and fails one.
+first_fault=FAKE_FAULT
+[ "${FAKE_FM_MODE:-never}" != swap ] || first_fault=FAULT_A
+case "${FAKE_FM_MODE:-never}" in
+  latefail | termfail | termopen) ;;
+  *) echo "[fault_manager]: RosbagCapture: fault '$first_fault' confirmed, flushing buffer to bag" ;;
+esac
+if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
+  # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
+  echo "[fault_manager]: Failed to open bag file '/fake': no space left"
+  echo "[fault_manager]: Failed to create bag file for fault 'FAKE_FAULT'"
+  echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
+fi
+echo "[fault_manager]: stand-in fault manager ready"
+# The stop begins by ending the gateway: a line logged once the stand-in gateway is gone comes after it.
+after_stop() { # <line to log>
+  until pgrep -f 'lib/ros2_medkit_gateway/gateway_node' >/dev/null; do sleep 0.1; done
+  while pgrep -f 'lib/ros2_medkit_gateway/gateway_node' >/dev/null; do sleep 0.1; done
+  echo "[fault_manager]: $1"
+}
+case "${FAKE_FM_MODE:-never}" in
+  complete) { sleep 2; echo "[fault_manager]: Bag file completed: /fake"; } & ;;
+  discard) { sleep 2; echo "[fault_manager]: Bag file discarded (all its faults cleared before it was stored): /fake"; } & ;;
+  die) after_stop "Bag file completed: /fake" & ;;
+esac
+# termfail and termopen start a recording when the fault manager gets the stop: it fails to store, or
+# it never ends.
+on_term() {
+  case "${FAKE_FM_MODE:-never}" in
+    die) exit 3 ;;
+    termfail)
+      echo "[fault_manager]: RosbagCapture: fault 'TERM_FAULT' confirmed, flushing buffer to bag"
+      echo "[fault_manager]: Failed to store recording: no space left"
+      ;;
+    termopen) echo "[fault_manager]: RosbagCapture: fault 'TERM_FAULT' confirmed, flushing buffer to bag" ;;
+  esac
+  exit 0
+}
+trap on_term TERM
+while :; do sleep 0.2; done

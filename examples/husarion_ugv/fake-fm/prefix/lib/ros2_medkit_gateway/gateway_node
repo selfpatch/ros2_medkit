@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stand-in gateway, see ../../../../ros2.sh. FAKE_GW_EXIT_AFTER makes it exit with status
+# FAKE_GW_EXIT_STATUS (default 5) after that many seconds. With FAKE_FM_MODE=failstore it logs a
+# store failure in the fault manager's log when it gets the stop, with latefail a recording that
+# starts and fails then. It logs before it exits. With FAKE_GW_IGNORE_TERM=1 it does not exit on
+# the stop and logs that it is still running until it is killed.
+fm_log() {
+  local pid
+  read -r pid </tmp/fm.pid
+  echo "[fault_manager]: $1" >"/proc/$pid/fd/1"
+}
+stopping=0
+on_stop() {
+  if [ "${FAKE_GW_IGNORE_TERM:-}" = 1 ]; then
+    stopping=1
+    return
+  fi
+  case "${FAKE_FM_MODE:-}" in
+    latefail) fm_log "RosbagCapture: fault 'LATE_FAULT' confirmed, flushing buffer to bag" ;;
+    swap)
+      fm_log "Bag file completed: /fake"
+      fm_log "RosbagCapture: fault 'FAULT_B' confirmed, flushing buffer to bag"
+      ;;
+  esac
+  case "${FAKE_FM_MODE:-}" in
+    failstore | latefail) fm_log "Failed to store recording: no space left" ;;
+  esac
+  exit 0
+}
+trap on_stop TERM
+if [ -n "${FAKE_GW_EXIT_AFTER:-}" ]; then
+  sleep "$FAKE_GW_EXIT_AFTER"
+  exit "${FAKE_GW_EXIT_STATUS:-5}"
+fi
+while :; do
+  sleep 0.2 &
+  wait $!
+  [ "$stopping" = 0 ] || fm_log "stand-in gateway still running"
+done
