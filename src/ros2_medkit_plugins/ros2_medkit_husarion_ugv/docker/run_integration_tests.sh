@@ -245,6 +245,7 @@ FM_ARGS_V="-p healing_enabled:=true -p healing_threshold:=0"
 NO_FM_V=0
 GO_NOW=1
 RELAY_V=0
+RELAY_DELAY_V=0
 
 box_start() {
   local name="$1" f
@@ -267,7 +268,7 @@ box_start() {
     fi
   } >"$f"
   docker create --name "$C" -e ROS_DISTRO_NAME="$DISTRO" -e ROS_DOMAIN_ID="$(domain_of "$RUN_TAG" "$BOX_SEQ")" \
-    -e ROS_LOCALHOST_ONLY=1 -e FM_ARGS="$FM_ARGS_V" -e NO_FM="$NO_FM_V" -e RELAY="$RELAY_V" "$IMAGE" /opt/husarion/entry.sh >/dev/null
+    -e ROS_LOCALHOST_ONLY=1 -e FM_ARGS="$FM_ARGS_V" -e NO_FM="$NO_FM_V" -e RELAY="$RELAY_V" -e RELAY_DELAY_S="$RELAY_DELAY_V" "$IMAGE" /opt/husarion/entry.sh >/dev/null
   chmod a+r "$f"
   docker cp "$f" "$C:/tmp/gateway_params.yaml" >/dev/null
   rm -f "$f"
@@ -282,6 +283,7 @@ box_reset() {
   NO_FM_V=0
   GO_NOW=1
   RELAY_V=0
+  RELAY_DELAY_V=0
 }
 box_stop() { [ -z "$C" ] || docker rm -f "$C" >/dev/null 2>&1 || true; }
 
@@ -398,30 +400,39 @@ all_codes_called_twice() {
 }
 # One ordered read: the relay first, then the plugin's counts. A code called at most twice at the later
 # read was called at most twice at the earlier one, so a slow read cannot show a request of such a code.
-# True when at least one code was called once or twice and no such code has reached the service.
+# True when at least one code was called once or twice and no such code has reached the service, and every
+# code with a delivered PASSED has been called at least three times.
 early_passed_held_back() {
   local relay counts
   relay=$(relay_json) || return 1
   counts=$(data_value "$PLAT" fault_report_counts) || return 1
   jq -en --argjson r "$relay" --argjson p "$counts" '
     [$p | to_entries[] | select(.value.passed >= 1 and .value.passed <= 2) | .key] as $early
-    | ($early | length) > 0 and all($early[]; ($r.codes[.].passed // 0) == 0)'
+    | [$r.codes | to_entries[] | select((.value.passed // 0) > 0) | .key] as $delivered
+    | ($early | length) > 0 and all($early[]; ($r.codes[.].passed // 0) == 0)
+      and all($delivered[]; ($p[.].passed // 0) >= 3)'
 }
 # Delivered requests of the seven battery health codes.
 battery_health_delivered() {
   relay_json | jq -r '[.codes | to_entries[] | select(.key | startswith("BATTERY_") and . != "BATTERY_STATE_STALE") | .value | (.failed // 0) + (.passed // 0)] | add // 0'
 }
-# Reads the delivered count of a code, its fault status and the count again. Succeeds, and sets S to
-# "<count> <status>", only when the count did not move across the status read, is at least <n> and,
-# when a status is given, the fault has it.
+# "<received> <answered>": requests of a code that arrived at the relay, and requests the fault manager
+# has answered.
+relay_received_answered() { # <failed|passed> <code>
+  relay_json | jq -r --arg k "$1" --arg c "$2" '"\(.codes[$c][$k] // 0) \(.answered.codes[$c][$k] // 0)"'
+}
+# Reads the requests of a code the fault manager has answered, its fault status and the requests again.
+# Succeeds, and sets S to "<answered> <status>", only when no request was in flight at either read, the
+# count did not move across the status read, is at least <n> and, when a status is given, the fault has it.
 delivered_at_least() { # <failed|passed> <code> <component> <n> [status]
   local c1 st c2
-  c1=$(relay_count "$1" "$2") || return 1
+  S=""
+  c1=$(relay_received_answered "$1" "$2") || return 1
   st=$(fault_status "$3" "$2") || return 1
-  c2=$(relay_count "$1" "$2") || return 1
-  [ "$c1" = "$c2" ] && [ "$c1" -ge "$4" ] || return 1
+  c2=$(relay_received_answered "$1" "$2") || return 1
+  [ "$c1" = "$c2" ] && [ "${c1%% *}" = "${c1##* }" ] && [ "${c1##* }" -ge "$4" ] || return 1
   [ -z "${5:-}" ] || [ "$st" = "$5" ] || return 1
-  S="$c1 $st"
+  S="${c1##* } $st"
 }
 # The plugin's count of report() calls over all codes.
 plugin_total() { # <failed|passed>
@@ -1128,6 +1139,7 @@ stage_12_service_load() { # [idle]: only the idle robot
   PLUGIN_CFG=$CFG_BASE$'\nreport_interval_ms: 3000'
   FM_ARGS_V="-p healing_enabled:=true -p healing_threshold:=3"
   RELAY_V=1
+  RELAY_DELAY_V=0.5
   box_start heal4
   ids husarion_ugv
   ugv_start main --model panther --rate 20
