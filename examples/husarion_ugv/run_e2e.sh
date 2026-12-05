@@ -209,7 +209,7 @@ fake_stop() { # <never|complete|die|failstore|discard|failopen> [seconds after w
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
     -e HUSARION_SIM_BAG_AFTER=1 -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
-    ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
+    ros2-medkit-husarion-ugv-example:local -c 'export PATH=/tmp/fake/bin:$PATH; source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
   docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
   docker start "$name" >/dev/null
   wait_for "the stand-in fault manager is recording ($1)" 60 "docker logs $name 2>&1 | grep -q 'flushing buffer'"

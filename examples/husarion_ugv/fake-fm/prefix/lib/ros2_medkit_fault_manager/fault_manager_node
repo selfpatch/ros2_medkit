@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Stand-in fault manager, see ../../../../ros2.sh. Its PID is in /tmp/fake/fm.pid so that the stand-in
+# Stand-in fault manager, see ../../../../ros2.sh. Its PID is in /tmp/fm.pid so that the stand-in
 # gateway can write to its log.
-echo $$ >/tmp/fake/fm.pid
+echo $$ >/tmp/fm.pid
 echo "[fault_manager]: RosbagCapture: fault 'FAKE_FAULT' confirmed, flushing buffer to bag"
 if [ "${FAKE_FM_MODE:-never}" = failopen ]; then
   # An attempt whose bag could not be opened logs two failure lines, then a new attempt starts.
