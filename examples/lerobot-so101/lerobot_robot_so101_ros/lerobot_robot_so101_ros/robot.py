@@ -64,9 +64,26 @@ def _key(stamp):
     return (stamp.sec, stamp.nanosec)
 
 
+class _ShutdownFlag:
+    """Set by a shutdown signal.
+
+    Holds no lock: the handler runs on the main thread between bytecodes, and
+    that thread may hold any lock it took when the signal came.
+    """
+
+    def __init__(self):
+        self._set = False
+
+    def trigger(self):
+        self._set = True
+
+    def is_set(self):
+        return self._set
+
+
 @contextlib.contextmanager
-def _set_on_shutdown_signal(event):
-    """Set `event` on a shutdown signal inside the block; the handler in place still runs."""
+def _set_on_shutdown_signal(flag):
+    """Set `flag` on a shutdown signal inside the block; the handler in place still runs."""
     previous = {}
     try:
         for name in SHUTDOWN_SIGNALS:
@@ -76,7 +93,7 @@ def _set_on_shutdown_signal(event):
                 continue  # the default action, or ignored: nothing to chain
 
             def chained(signum, frame, handler=handler):
-                event.set()
+                flag.trigger()
                 handler(signum, frame)
 
             # Noted before the swap: a signal from here on still finds it restored.
@@ -167,7 +184,7 @@ class SO101ROS(Robot):
 
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
-        stop = threading.Event()  # set by a shutdown signal while connect() runs
+        stop = _ShutdownFlag()  # set by a shutdown signal while connect() runs
         with _set_on_shutdown_signal(stop):
             self._connect(stop)
 
@@ -253,7 +270,7 @@ class SO101ROS(Robot):
                 )
                 return
             # Discovery and matching run on DDS threads: this polls their result.
-            stop.wait(0.02)
+            time.sleep(0.02)
 
     @property
     def camera_sources(self):
