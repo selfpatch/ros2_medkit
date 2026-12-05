@@ -54,7 +54,7 @@ def main():
     res['t0'] = time.monotonic()
     os.replace(tmp, os.path.join(a.ctl_dir, f'{time.time_ns()}.json'))
     end = res['t0'] + a.deadline_s
-    while any(n.endswith('.json') for n in os.listdir(a.ctl_dir)):
+    while any(n.endswith(('.json', '.claimed')) for n in os.listdir(a.ctl_dir)):
         if time.monotonic() > end:
             break
         time.sleep(0.002)
