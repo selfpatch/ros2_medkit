@@ -194,6 +194,14 @@ CyclicSubscriptionHandlers::post_subscription(const http::TypedRequest & req,
     }
   }
 
+  // A resource this gateway does not serve has no sampler. 501 rather than the
+  // 400 below: the request is valid, this gateway cannot watch it (issue #797).
+  if (!ctx_.resource_switches().on(parsed->collection)) {
+    return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                     "Resource '" + parsed->collection + "' is not supported on this gateway",
+                                     json{{"parameter", "resource"}, {"collection", parsed->collection}}));
+  }
+
   // Check sampler is registered
   if (!sampler_registry_.has_sampler(parsed->collection)) {
     return tl::unexpected(make_error(400, ERR_X_MEDKIT_COLLECTION_NOT_AVAILABLE,

@@ -61,6 +61,17 @@ namespace ros2_medkit_gateway {
 
 namespace {
 
+/// The `<resource>.enabled` parameters (issue #797), read once at start.
+ResourceSwitches read_resource_switches(const rclcpp::Node & node) {
+  ResourceSwitches switches;
+  for (const auto & resource_switch : ResourceSwitches::kSwitches) {
+    if (!node.get_parameter(std::string(resource_switch.param) + ".enabled").as_bool()) {
+      switches.turn_off(resource_switch.name);
+    }
+  }
+  return switches;
+}
+
 // Parameter overrides by name, read without declaring the parameter. The map
 // merges the params file, `-p` arguments and programmatic overrides.
 using ParameterOverrides = std::map<std::string, rclcpp::ParameterValue>;
@@ -289,6 +300,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   // OpenAPI documentation endpoints
   declare_parameter("docs.enabled", true);
+  // One switch per resource (issue #797). Defaults: what the gateway serves today.
+  for (const auto & resource_switch : ResourceSwitches::kSwitches) {
+    declare_parameter(std::string(resource_switch.param) + ".enabled", true);
+  }
 
   // Rate limiting parameters
   declare_parameter("rate_limiting.enabled", false);
@@ -1206,10 +1221,11 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   default_script_provider_ = std::move(script_host.default_provider);
   script_mgr_ = std::move(script_host.manager);
 
-  // What this gateway does not serve: each feature that is not
-  // running. One set, read by the routes, the capabilities and both documents.
+  // What this gateway does not serve (issue #797): the `<resource>.enabled`
+  // switches, and each feature that is not running. One set, read by the
+  // routes, the capabilities, both documents, the samplers and the triggers.
   // The features with a manager are added once every manager exists, below.
-  ResourceSwitches resources;
+  ResourceSwitches resources = read_resource_switches(*this);
   // The engine itself starts later (init_fault_trigger_engine, once the
   // executor exists), but whether it will run is known now: the rule
   // make_fault_trigger_host applies is the parameter and a loaded plugin.
@@ -1231,6 +1247,11 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     trigger_config.max_triggers = get_parameter("triggers.max_triggers").as_int();
     trigger_config.on_restart_behavior = get_parameter("triggers.on_restart_behavior").as_string();
     trigger_config.storage_path = get_parameter("triggers.storage.path").as_string();
+    // Built before the trigger manager, which is why this one set is a copy:
+    // the manager's own absence is not a collection a trigger watches.
+    ResourceSwitches watched = resources;
+    turn_off_features_not_running(watched, *this);
+    trigger_config.off_collections = watched.off();
 
     // Subscribe to data topics for data triggers. The adapter is created
     // before the trigger manager because the manager takes the transport
@@ -1410,7 +1431,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   }
 
   // Register built-in resource samplers
-  register_builtin_samplers(*this);
+  register_builtin_samplers(*this, resources);
 
   RCLCPP_INFO(get_logger(), "Registered built-in resource samplers: data, faults, configurations, logs%s",
               update_mgr_ ? ", updates" : "");

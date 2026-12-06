@@ -158,33 +158,43 @@ Sampled sample_updates(GatewayServices & services, const std::string & resource_
 
 }  // namespace
 
-void register_builtin_samplers(GatewayServices & services) {
+void register_builtin_samplers(GatewayServices & services, const ResourceSwitches & switches) {
   auto & registry = *services.sampler_registry();
-  registry.register_sampler(
-      "data",
-      [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & resource_path) {
-        return sample_data(services, entity_type, entity_id, resource_path);
-      },
-      /*is_builtin=*/true, /*honours_resource_path=*/true);
-  registry.register_sampler(
-      "faults",
-      [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
-        return sample_faults(services, entity_type, entity_id);
-      },
-      /*is_builtin=*/true);
-  registry.register_sampler(
-      "configurations",
-      [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
-        return sample_configurations(services, entity_type, entity_id);
-      },
-      /*is_builtin=*/true);
-  registry.register_sampler(
-      "logs",
-      [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
-        return sample_logs(services, entity_type, entity_id);
-      },
-      /*is_builtin=*/true);
-  if (services.update_manager() != nullptr) {
+  // A resource this gateway does not serve gets no sampler; the subscription
+  // handler refuses it first, with 501.
+  if (switches.on("data")) {
+    registry.register_sampler(
+        "data",
+        [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & resource_path) {
+          return sample_data(services, entity_type, entity_id, resource_path);
+        },
+        /*is_builtin=*/true, /*honours_resource_path=*/true);
+  }
+  if (switches.on("faults")) {
+    registry.register_sampler(
+        "faults",
+        [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
+          return sample_faults(services, entity_type, entity_id);
+        },
+        /*is_builtin=*/true);
+  }
+  if (switches.on("configurations")) {
+    registry.register_sampler(
+        "configurations",
+        [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
+          return sample_configurations(services, entity_type, entity_id);
+        },
+        /*is_builtin=*/true);
+  }
+  if (switches.on("logs")) {
+    registry.register_sampler(
+        "logs",
+        [&services](SovdEntityType entity_type, const std::string & entity_id, const std::string & /*resource_path*/) {
+          return sample_logs(services, entity_type, entity_id);
+        },
+        /*is_builtin=*/true);
+  }
+  if (switches.on("updates") && services.update_manager() != nullptr) {
     registry.register_sampler(
         "updates",
         [&services](SovdEntityType /*entity_type*/, const std::string & /*entity_id*/,

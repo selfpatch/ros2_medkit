@@ -2648,6 +2648,7 @@ collection.
    - **400** ``x-medkit-collection-not-supported`` - Entity doesn't support the collection
    - **400** ``x-medkit-collection-not-available`` - No data provider registered for collection
    - **400** ``x-medkit-unsupported-protocol`` - Requested protocol not available
+   - **501** ``not-implemented`` - The gateway does not serve the resource subscribed to
    - **503** ``service-unavailable`` - Max subscription capacity reached
 
    **Response 201 Created:**
@@ -4132,8 +4133,8 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
      - The ``resource`` URI names a collection this entity does not serve
    * - ``x-medkit-resource-not-supported``
      - 404
-     - The gateway does not serve this resource at all: the feature behind
-       it is not running.
+     - The gateway does not serve this resource at all: it is turned off
+       (``<resource>.enabled``) or the feature behind it is not running.
        ``parameters.resource`` names it. See :ref:`Resources
        <config-resources>`
    * - ``x-medkit-unsupported-protocol``
@@ -4468,8 +4469,9 @@ only (``/api/v1/updates``), never mounted under an entity.
      - not in SOVD
 
 Every row can be absent on a given gateway. A resource the gateway does not
-serve - a feature that is not running (no lock manager, no scripts backend,
-no fault-trigger engine, no trigger manager) - is not supported: its routes answer ``404``
+serve - turned off with ``<resource>.enabled``, or a feature that is not running
+(no lock manager, no scripts backend, no fault-trigger engine, no trigger
+manager) - is not supported: its routes answer ``404``
 ``x-medkit-resource-not-supported``, and the ``capabilities`` entry, the URI
 field and the ``/docs`` sub-document all leave it out. The three surfaces are
 built from one list, so they agree. See :ref:`Resources <config-resources>`.

@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +73,10 @@ struct TriggerCreateRequest {
 struct TriggerConfig {
   int max_triggers = 1000;
   std::string on_restart_behavior = "reset";  ///< "reset" or "restore"
+  /// Collections this gateway does not serve (see ResourceSwitches). A stored
+  /// trigger on one is not restored, and is left in the store as it is, so it
+  /// comes back once the resource is served again.
+  std::set<std::string, std::less<>> off_collections;
 };
 
 /// Central coordinator for triggers.

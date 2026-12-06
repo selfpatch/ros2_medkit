@@ -299,7 +299,7 @@ json FaultHandlers::merge_entity_freeze_frames(json env_data, const std::vector<
 // handler post-processes the intermediate snapshot shape (freeze_frame parse,
 // rosbag bulk_data_uri) using the entity_path it has at request time.
 dto::FaultDetail FaultHandlers::build_sovd_fault_response(const json & fault_json, const json & env_data_json,
-                                                          const std::string & entity_path) {
+                                                          const std::string & entity_path, bool rosbag_links) {
   const std::string fault_code = fault_json.value("fault_code", "");
   const std::string status = fault_json.value("status", "");
   const uint8_t severity = fault_json.value("severity", static_cast<uint8_t>(0));
@@ -369,6 +369,12 @@ dto::FaultDetail FaultHandlers::build_sovd_fault_response(const json & fault_jso
           snap["x-medkit"]["source_timestamp"] = s["source_timestamp"];
         }
       } else if (snapshot_type == "rosbag") {
+        // The recording is reached only through bulk-data. When this gateway
+        // does not serve it, the link would answer 404, and the same rule as
+        // below applies: a pointer that points nowhere is dropped.
+        if (!rosbag_links) {
+          continue;
+        }
         // Build the absolute URI from the RECORDING id the transport supplied. It
         // must match list_descriptors, which uses the same value as the descriptor
         // id, and the download handler, which resolves it back to a recording.
@@ -820,7 +826,8 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
               if (auto * capture = ctx_.services().freeze_frames()) {
                 env_data_json = merge_entity_freeze_frames(std::move(env_data_json), capture->frames_for(fault_code));
               }
-              auto detail = build_sovd_fault_response(owned_fault_json, env_data_json, entity_path_info->entity_path);
+              auto detail = build_sovd_fault_response(owned_fault_json, env_data_json, entity_path_info->entity_path,
+                                                      ctx_.resource_switches().on("bulk-data"));
               return wrap_detail_result(dto::JsonWriter<dto::FaultDetail>::write(detail));
             }
           }
@@ -874,7 +881,8 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
     if (auto * capture = ctx_.services().freeze_frames()) {
       env_data_json = merge_entity_freeze_frames(std::move(env_data_json), capture->frames_for(fault_code));
     }
-    auto detail = build_sovd_fault_response(fault_json, env_data_json, entity_path_info->entity_path);
+    auto detail = build_sovd_fault_response(fault_json, env_data_json, entity_path_info->entity_path,
+                                            ctx_.resource_switches().on("bulk-data"));
 
     return wrap_detail_result(dto::JsonWriter<dto::FaultDetail>::write(detail));
   } catch (const std::exception & e) {
