@@ -12,37 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A launch test must not share a directory with a plain pytest file.
+"""A launch test must not sit in the directory of a plain pytest file or above it.
 
-``launch_testing``'s collection hook runs for every file pytest considers, and
-for a ``*.test.py`` it imports the file to find the launch entry point. The
-module name it derives keeps the dot - ``foo.test.py`` becomes ``foo.test`` -
-so the import asks for a package named ``foo`` that does not exist, and pytest
-reports ``ModuleNotFoundError: No module named 'foo'``. The error is raised
-against the DIRECTORY, so it takes down the collection of every plain pytest
-file beside it, whichever one was actually asked for.
+``launch_testing``'s collection hook imports every ``*.test.py`` that pytest
+considers. The module name keeps the dot (``foo.test``), so the import fails
+with ``ModuleNotFoundError: No module named 'foo'``. pytest reports it against
+the directory, and every plain pytest file collected through that directory
+fails with it. launch_testing on Humble and in the RoboStack Jazzy build lets
+this error through.
 
-Nothing about that is specific to the file being imported: any ``*.test.py`` in
-the directory is enough, which is why the shape has to be guarded rather than
-the file. It has bitten this repository twice. It first appeared when a plain
-pytest file joined a directory of launch tests, and it came back after a move
-that took seven launch tests out of that directory and left the eighth, so the
-same failure returned naming the file that stayed.
+pytest 8 and later collect each directory from the rootdir down to the file.
+The rootdir is the common ancestor of the working directory and the file. Under
+colcon the working directory is ``build/<package>``, so the rootdir is the
+workspace root, and a launch test in any directory on the path breaks the file.
 
-The check reads the layout rather than any ``CMakeLists.txt``. That is a
-deliberate trade, and it is worth being exact about which way it errs.
-
-It is STRICTER than "what is registered today": a directory holding both kinds
-of file fails even if nothing currently points pytest at it. That is the point.
-Registration moves, and the shape is what breaks when it does.
-
-It is also INCOMPLETE, and reading CMake would not close the gap either.
-``ament_add_pytest_test`` accepts a directory, and this repository uses that
-form, so a launch test can be collected next to a file this check does not
-recognise as a plain test - one that does not start with ``test_``, or a
-``python_files`` setting that widens what pytest collects. Those are not
-guarded here. What is guarded is the one shape that has actually broken the
-build, twice.
+The check reads the layout, not ``CMakeLists.txt``: a bad shape fails even when
+nothing points pytest at it yet. It knows a plain test only by its ``test_``
+prefix. It does not follow ``python_files`` or a directory given to
+``ament_add_pytest_test``.
 """
 
 import pathlib
@@ -84,24 +71,29 @@ def collect_by_directory(source_root):
     return launch_tests, plain_tests
 
 
-def test_no_launch_test_shares_a_directory_with_a_plain_pytest_file():
+def test_no_launch_test_is_on_the_collection_path_of_a_plain_pytest_file():
     """The layout that breaks pytest collection does not exist in the tree."""
     source_root, _ = find_source_root()
     launch_tests, plain_tests = collect_by_directory(source_root)
 
-    collisions = sorted(set(launch_tests) & set(plain_tests))
-    described = [
-        f'{directory.relative_to(source_root)}: '
-        f'launch={sorted(launch_tests[directory])} '
-        f'plain={sorted(plain_tests[directory])}'
-        for directory in collisions
-    ]
+    described = []
+    for directory in sorted(plain_tests):
+        for above in (directory, *directory.parents):
+            if above in launch_tests:
+                described.append(
+                    f'{above.relative_to(source_root)}: '
+                    f'launch={sorted(launch_tests[above])} '
+                    f'plain in {directory.relative_to(source_root)}='
+                    f'{sorted(plain_tests[directory])}'
+                )
+            if above == source_root:
+                break
 
     assert described == [], (
-        'a launch test shares a directory with a plain pytest file, so pytest '
-        'cannot collect that directory and every plain test in it fails with '
+        'a launch test sits in the directory of a plain pytest file or above it, '
+        'so pytest cannot collect the path to that file and it fails with '
         'ModuleNotFoundError before any of its assertions run. Move the '
-        'launch test into an integration/ subdirectory beside it. Offending '
+        'launch test into an integration/ subdirectory. Offending '
         f'directories: {described}'
     )
 
