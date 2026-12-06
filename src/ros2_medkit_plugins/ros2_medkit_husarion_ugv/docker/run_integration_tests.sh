@@ -1430,10 +1430,13 @@ stage_15_catalogue_lynx() { catalogue_stage lynx "default"; }
 
 # A flag rise reaches the fault manager without a retry: many flags raised in one
 # message are all CONFIRMED within one ack timeout (0.5 s) of the patch, on CLOCK_MONOTONIC.
+# The stage measures the path from the plugin to the fault manager. The fault manager keeps
+# its faults in memory, so no disk write sets the timing.
 stage_16_burst() {
   log "Stage burst: many flags raised in one message reach the fault manager at once"
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 5000'
+  FM_ARGS_V="-p storage_type:=memory -p healing_enabled:=true -p healing_threshold:=0"
   box_start burst
   ids husarion_ugv
   ugv_start main --model panther --rate 20

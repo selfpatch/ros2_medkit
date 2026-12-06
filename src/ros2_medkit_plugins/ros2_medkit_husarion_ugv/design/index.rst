@@ -150,6 +150,9 @@ A flag that changes is reported at once, at most once per flag and report
 interval, and the plugin writes at most one INFO line for it per interval. A
 flag that changes faster than that is reported with its latest state at the next
 interval, so a flip back inside the interval is reported then if it still holds.
+A flag that rises reaches the fault manager without a resend while the fault manager's
+storage keeps up: with SQLite storage it writes each FAILED report to disk before it
+answers, so a slow disk delays the reports, and the reporter's resends add more writes.
 Cached flags of a source that is stale are not reported (see `Staleness`_).
 
 Report load
