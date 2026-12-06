@@ -27,6 +27,7 @@ between a request and a null dereference.
 """
 
 import json
+import re
 import threading
 import time
 import unittest
@@ -43,7 +44,6 @@ from ros2_medkit_test_utils.constants import (
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
 
-HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch', 'head', 'options'}
 
 PORT_TRIGGERS_OFF = get_test_port(1)
 
@@ -697,33 +697,36 @@ class TestTriggersData(GatewayTestCase):
 class TestTriggersDisabled(GatewayTestCase):
     """Trigger routes on a gateway launched with ``triggers.enabled: false``.
 
-    With the trigger manager absent the handlers are never constructed, so the
-    registration gate is the only thing between a request and a null
-    dereference. Every assertion here therefore does double duty: it checks the
-    501 wire shape and it proves the gate actually fires.
+    With the trigger manager absent triggers are not supported (issue #797):
+    every trigger route answers 404 ``x-medkit-resource-not-supported`` before
+    any handler runs, and nothing describes them. The handlers are never
+    constructed, so every assertion also proves the route never reaches one.
     """
 
     BASE_URL = f'http://127.0.0.1:{PORT_TRIGGERS_OFF}{API_BASE_PATH}'
-    MIN_EXPECTED_APPS = 0
+    # The entity is read in test_08, so wait until this gateway has found it.
+    MIN_EXPECTED_APPS = 1
+    REQUIRED_APPS = {'temp_sensor'}
 
     APP = 'temp_sensor'
 
-    def assert_not_available(self, resp):
-        """Every gated trigger route answers the same SOVD GenericError."""
-        self.assertEqual(resp.status_code, 501, resp.text)
+    def assert_not_supported(self, resp):
+        """Every trigger route answers the same not-supported error."""
+        self.assertEqual(resp.status_code, 404, resp.text)
         body = resp.json()
-        self.assertEqual(body['error_code'], 'not-implemented')
-        self.assertEqual(body['message'], 'Triggers not available')
+        self.assertEqual(body['error_code'], 'vendor-error', body)
+        self.assertEqual(body['vendor_code'], 'x-medkit-resource-not-supported', body)
+        self.assertEqual(body['parameters']['resource'], 'triggers', body)
 
-    def test_01_list_triggers_returns_501(self):
-        """GET /apps/{id}/triggers is gated off."""
-        self.assert_not_available(
+    def test_01_list_triggers_not_supported(self):
+        """GET /apps/{id}/triggers answers 404."""
+        self.assert_not_supported(
             requests.get(f'{self.BASE_URL}/apps/{self.APP}/triggers', timeout=5)
         )
 
-    def test_02_create_trigger_returns_501(self):
-        """POST /apps/{id}/triggers is gated off."""
-        self.assert_not_available(
+    def test_02_create_trigger_not_supported(self):
+        """POST /apps/{id}/triggers answers 404."""
+        self.assert_not_supported(
             requests.post(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers',
                 json={
@@ -735,21 +738,17 @@ class TestTriggersDisabled(GatewayTestCase):
             )
         )
 
-    def test_03_get_trigger_returns_501(self):
-        """GET /apps/{id}/triggers/{trigger_id} is gated off."""
-        self.assert_not_available(
+    def test_03_get_trigger_not_supported(self):
+        """GET /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.get(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost', timeout=5
             )
         )
 
-    def test_04_update_trigger_returns_501(self):
-        """PUT /apps/{id}/triggers/{trigger_id} is gated off.
-
-        The body has to be valid, because the gate runs after body parsing -
-        an invalid one would be answered with 400 before the gate is reached.
-        """
-        self.assert_not_available(
+    def test_04_update_trigger_not_supported(self):
+        """PUT /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.put(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost',
                 json={'lifetime': 60},
@@ -757,58 +756,51 @@ class TestTriggersDisabled(GatewayTestCase):
             )
         )
 
-    def test_05_delete_trigger_returns_501(self):
-        """DELETE /apps/{id}/triggers/{trigger_id} is gated off."""
-        self.assert_not_available(
+    def test_05_delete_trigger_not_supported(self):
+        """DELETE /apps/{id}/triggers/{trigger_id} answers 404."""
+        self.assert_not_supported(
             requests.delete(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost', timeout=5
             )
         )
 
-    def test_06_trigger_events_stream_returns_501(self):
-        """GET /apps/{id}/triggers/{trigger_id}/events (SSE) is gated off.
+    def test_06_trigger_events_stream_not_supported(self):
+        """GET /apps/{id}/triggers/{trigger_id}/events (SSE) answers 404.
 
-        The SSE escape hatch has its own wrapper, so the gate has to be wired
-        there separately from the typed CRUD wrappers.
+        The SSE escape hatch has its own wrapper; turning the route off
+        replaces the handler, so it is covered the same way.
         """
-        self.assert_not_available(
+        self.assert_not_supported(
             requests.get(
                 f'{self.BASE_URL}/apps/{self.APP}/triggers/ghost/events',
                 timeout=5,
             )
         )
 
-    def test_07_malformed_json_returns_400_not_501(self):
-        """A malformed body outranks the feature gate.
-
-        The gate runs inside the typed wrapper, after body parsing. Trigger
-        POST goes through a different wrapper than the update routes
-        (``wrap_with_body`` rather than ``wrap_with_body_attachments``), so
-        the ordering is worth proving on both.
-        """
+    def test_07_malformed_json_still_not_supported(self):
+        """The body of a request for a resource the gateway lacks is not read."""
         resp = requests.post(
             f'{self.BASE_URL}/apps/{self.APP}/triggers',
             data='not{valid json',
             headers={'Content-Type': 'application/json'},
             timeout=5,
         )
-        self.assertEqual(resp.status_code, 400, resp.text)
-        self.assertEqual(resp.json()['error_code'], 'invalid-request')
+        self.assert_not_supported(resp)
 
     # @verifies REQ_INTEROP_002
-    def test_08_spec_declares_the_gated_status(self):
-        """Every documented trigger operation declares the 501 the gate returns."""
+    def test_08_triggers_not_described(self):
+        """No trigger path in the document or the root list; no link or flag."""
+        def is_trigger_path(path):
+            return re.search(r'/triggers(/|$)', path) is not None
+
         spec = self.get_json('/docs')
-        checked = 0
-        for path, item in spec['paths'].items():
-            if '/triggers' not in path:
-                continue
-            for method, op in item.items():
-                if method not in HTTP_METHODS:
-                    continue
-                checked += 1
-                self.assertIn('501', op['responses'], f'{method.upper()} {path}')
-        self.assertGreater(checked, 0, 'No trigger operations in the document')
+        self.assertEqual([p for p in spec['paths'] if is_trigger_path(p)], [])
+        root = self.get_json('/')
+        self.assertEqual([e for e in root['endpoints'] if is_trigger_path(e)], [])
+        self.assertFalse(root['capabilities']['triggers'])
+        detail = self.get_json(f'/apps/{self.APP}')
+        self.assertNotIn('triggers', [c['name'] for c in detail['capabilities']])
+        self.assertNotIn('triggers', detail)
 
 
 @launch_testing.post_shutdown_test()

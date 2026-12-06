@@ -470,6 +470,42 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
   refuse_forwarded_answer(res, "Discovery response from peer '" + peer + "' " + what + " and is not served");
 }
 
+/// Remove from a forwarded entity detail what this gateway does not serve: a
+/// `capabilities` entry and a link field for each resource that is off here.
+/// The peer may serve it, but the request for it reaches this gateway first,
+/// and this gateway answers it 404 (issue #797). True when anything was removed.
+bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & switches) {
+  if (!switches.any_off() || !body.is_object()) {
+    return false;
+  }
+  bool dropped = false;
+  for (const auto & name : switches.off()) {
+    dropped = body.erase(name) > 0 || dropped;
+  }
+  for (const char * part_of_data : {"data-categories", "data-groups"}) {
+    if (!switches.on(part_of_data)) {
+      dropped = body.erase(part_of_data) > 0 || dropped;
+    }
+  }
+  const auto caps = body.find("capabilities");
+  if (caps != body.end() && caps->is_array()) {
+    const auto before = caps->size();
+    nlohmann::json kept = nlohmann::json::array();
+    for (auto & cap : *caps) {
+      const auto name = cap.is_object() ? cap.find("name") : cap.end();
+      if (name != cap.end() && name->is_string() && !switches.on(name->get<std::string>())) {
+        continue;
+      }
+      kept.push_back(std::move(cap));
+    }
+    if (kept.size() != before) {
+      *caps = std::move(kept);
+      dropped = true;
+    }
+  }
+  return dropped;
+}
+
 /// A discovery response `peer` answered for a forwarded GET, with every entity
 /// it names named by the id this gateway serves it under, and attributed as
 /// this gateway attributes it (its x-medkit source and contributors, not the
@@ -500,7 +536,8 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
 /// route's, and its `id` and `name` are rewritten as that type's. The id and
 /// type the peer said go into the message through quote_peer_text.
 void rewrite_forwarded_discovery(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
-                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+                                 httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids,
+                                 const ResourceSwitches & switches) {
   if (const auto shape = judge_peer_json(res.body); shape != PeerJsonShape::kAcceptable) {
     refuse_forwarded_discovery(res, peer, describe_peer_json_shape(shape));
     return;
@@ -537,11 +574,15 @@ void rewrite_forwarded_discovery(const std::string & peer_path, const std::strin
     }
     detail_type = segment->type;
   }
+  const bool dropped = detail_type && drop_unserved_resources(body, switches);
   // The items of a relationship collection are of the type the relationship
   // lists when they name none the walk recognizes.
   switch (rewrite_to_served_ids(body, peer, peer_url, peer_ids, detail_type, relationship_items(peer_path))) {
     case ServedIdRewrite::kUnchanged:
-      return;
+      if (!dropped) {
+        return;
+      }
+      break;
     case ServedIdRewrite::kTooDeep:
       refuse_forwarded_discovery(res, peer, describe_peer_json_shape(PeerJsonShape::kTooDeep));
       return;
@@ -654,9 +695,9 @@ void rewrite_forwarded_resource(const std::string & peer_path, const std::string
 /// absolute URI is the peer's entity URI only on its scheme, host and port.
 void serve_forwarded_answer(const httplib::Request & req, const std::string & peer_path, const std::string & peer,
                             const std::string & peer_url, httplib::Response & res,
-                            const std::shared_ptr<const PeerIdIndex> & peer_ids) {
+                            const std::shared_ptr<const PeerIdIndex> & peer_ids, const ResourceSwitches & switches) {
   if (req.method == "GET" && res.status == 200 && is_discovery_route(req.path)) {
-    rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids);
+    rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches);
   } else {
     rewrite_forwarded_resource(peer_path, peer, peer_url, res, peer_ids);
   }
@@ -792,7 +833,7 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
         aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
       }
       serve_forwarded_answer(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
-                             entity_info.peer_ids);
+                             entity_info.peer_ids, resource_switches_);
     }
     return tl::unexpected(ErrorVariant{http::Forwarded{}});
   }
@@ -889,7 +930,7 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
     const std::string peer_path = api_path("/" + collection + "/" + member_on_peer + "/" + member_resource_path);
     aggregation_mgr_->forward_request(*peer, raw_req, *tl_forward_response, peer_path);
     serve_forwarded_answer(raw_req, peer_path, *peer, aggregation_mgr_->get_peer_url(*peer), *tl_forward_response,
-                           peer_ids);
+                           peer_ids, resource_switches_);
   }
   return MemberDispatch::kForwarded;
 }
@@ -913,7 +954,7 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_peer_route(const http::
     const std::string peer_path = api_path("/" + route.collection + "/" + route.member_id + "/" + member_resource_path);
     aggregation_mgr_->forward_request(route.peer, raw_req, *tl_forward_response, peer_path);
     serve_forwarded_answer(raw_req, peer_path, route.peer, aggregation_mgr_->get_peer_url(route.peer),
-                           *tl_forward_response, services_.entity_cache().get_peer_id_index());
+                           *tl_forward_response, services_.entity_cache().get_peer_id_index(), resource_switches_);
   }
   return MemberDispatch::kForwarded;
 }

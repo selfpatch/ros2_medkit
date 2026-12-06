@@ -106,6 +106,8 @@ class CapabilityGenerator {
   nlohmann::json generate_root() const;
   nlohmann::json generate_entity_collection(const ResolvedPath & resolved) const;
   nlohmann::json generate_specific_entity(const ResolvedPath & resolved) const;
+  /// Does the entity list `resolved.resource_collection` among its capabilities?
+  bool lists_collection(const ResolvedPath & resolved) const;
   nlohmann::json generate_resource_collection(const ResolvedPath & resolved) const;
   nlohmann::json generate_specific_resource(const ResolvedPath & resolved) const;
 

@@ -104,15 +104,15 @@ struct AreaDetail {
   std::string subareas;
   std::string components;
   std::string contains;
-  std::string data;
-  std::string data_categories;  // wire key: "data-categories"
-  std::string data_groups;      // wire key: "data-groups"
-  std::string operations;
-  std::string configurations;
-  std::string faults;
-  std::string logs;
-  std::string bulk_data;  // wire key: "bulk-data"
-  std::string triggers;
+  std::optional<std::string> data;
+  std::optional<std::string> data_categories;  // wire key: "data-categories"
+  std::optional<std::string> data_groups;      // wire key: "data-groups"
+  std::optional<std::string> operations;
+  std::optional<std::string> configurations;
+  std::optional<std::string> faults;
+  std::optional<std::string> logs;
+  std::optional<std::string> bulk_data;  // wire key: "bulk-data"
+  std::optional<std::string> triggers;
   // Free-form fields
   std::optional<std::vector<EntityCapability>> capabilities;
   std::optional<nlohmann::json> links;  // wire key: "_links" - see kLinksDescription
@@ -187,20 +187,20 @@ struct ComponentDetail {
   std::string type;  // entity type discriminator (area|component|app|function)
   std::optional<std::string> description;
   std::optional<std::vector<std::string>> tags;
-  // Always-present resource collection URIs
-  std::string status;
-  std::string data;
-  std::string data_categories;  // wire key: "data-categories"
-  std::string data_groups;      // wire key: "data-groups"
-  std::string operations;
-  std::string configurations;
-  std::string faults;
+  // Resource collection URIs: absent when the resource is not served
+  std::optional<std::string> status;
+  std::optional<std::string> data;
+  std::optional<std::string> data_categories;  // wire key: "data-categories"
+  std::optional<std::string> data_groups;      // wire key: "data-groups"
+  std::optional<std::string> operations;
+  std::optional<std::string> configurations;
+  std::optional<std::string> faults;
   std::string subcomponents;
   std::string hosts;
-  std::string logs;
-  std::string bulk_data;             // wire key: "bulk-data"
-  std::string cyclic_subscriptions;  // wire key: "cyclic-subscriptions"
-  std::string triggers;
+  std::optional<std::string> logs;
+  std::optional<std::string> bulk_data;             // wire key: "bulk-data"
+  std::optional<std::string> cyclic_subscriptions;  // wire key: "cyclic-subscriptions"
+  std::optional<std::string> triggers;
   // Conditional URI fields
   std::optional<std::string> scripts;     // present only with script backend
   std::optional<std::string> locks;       // present only when locking is enabled
@@ -283,19 +283,19 @@ struct AppDetail {
   std::optional<std::string> description;
   std::optional<std::string> translation_id;
   std::optional<std::vector<std::string>> tags;
-  // Always-present resource collection URIs
-  std::string status;
-  std::string data;
-  std::string data_categories;  // wire key: "data-categories"
-  std::string data_groups;      // wire key: "data-groups"
-  std::string operations;
-  std::string configurations;
-  std::string fault_triggers;  // wire key: "fault-triggers" (apps only)
-  std::string faults;
-  std::string logs;
-  std::string bulk_data;             // wire key: "bulk-data"
-  std::string cyclic_subscriptions;  // wire key: "cyclic-subscriptions"
-  std::string triggers;
+  // Resource collection URIs: absent when the resource is not served
+  std::optional<std::string> status;
+  std::optional<std::string> data;
+  std::optional<std::string> data_categories;  // wire key: "data-categories"
+  std::optional<std::string> data_groups;      // wire key: "data-groups"
+  std::optional<std::string> operations;
+  std::optional<std::string> configurations;
+  std::optional<std::string> fault_triggers;  // wire key: "fault-triggers" (apps only)
+  std::optional<std::string> faults;
+  std::optional<std::string> logs;
+  std::optional<std::string> bulk_data;             // wire key: "bulk-data"
+  std::optional<std::string> cyclic_subscriptions;  // wire key: "cyclic-subscriptions"
+  std::optional<std::string> triggers;
   // Conditional URI fields
   std::optional<std::string> scripts;        // present only with script backend
   std::optional<std::string> locks;          // present only when locking is enabled
@@ -375,24 +375,24 @@ struct FunctionDetail {
   std::optional<std::string> description;
   std::optional<std::string> translation_id;
   std::optional<std::vector<std::string>> tags;
-  // Always-present resource collection URIs
+  // Resource collection URIs: absent when the resource is not served
   std::string hosts;
-  std::string data;
-  std::string data_categories;  // wire key: "data-categories"
-  std::string data_groups;      // wire key: "data-groups"
-  std::string operations;
-  std::string configurations;
-  std::string faults;
-  std::string logs;
-  std::string bulk_data;  // wire key: "bulk-data"
+  std::optional<std::string> data;
+  std::optional<std::string> data_categories;  // wire key: "data-categories"
+  std::optional<std::string> data_groups;      // wire key: "data-groups"
+  std::optional<std::string> operations;
+  std::optional<std::string> configurations;
+  std::optional<std::string> faults;
+  std::optional<std::string> logs;
+  std::optional<std::string> bulk_data;  // wire key: "bulk-data"
   // Optional, unlike the collections above it: `x-medkit-graph` is served by
   // the graph-provider plugin, not by the gateway, so on a gateway without
   // that plugin loaded there is no route behind the URI. Emitted only when
   // the entity's capability list says a plugin serves it - a link to a 404 is
   // worse than no link.
-  std::optional<std::string> x_medkit_graph;  // wire key: "x-medkit-graph"
-  std::string cyclic_subscriptions;           // wire key: "cyclic-subscriptions"
-  std::string triggers;
+  std::optional<std::string> x_medkit_graph;        // wire key: "x-medkit-graph"
+  std::optional<std::string> cyclic_subscriptions;  // wire key: "cyclic-subscriptions"
+  std::optional<std::string> triggers;
   // Free-form fields
   std::optional<std::vector<EntityCapability>> capabilities;
   std::optional<nlohmann::json> links;      // wire key: "_links" - see kLinksDescription

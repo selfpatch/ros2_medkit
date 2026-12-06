@@ -16,11 +16,12 @@
 """Integration tests for SOVD Scripts endpoints.
 
 Validates script upload/list/get/delete lifecycle, execution with status polling,
-execution termination, and 501 responses when scripts backend is not configured.
+execution termination, and 404 not-supported responses when no scripts backend
+is configured.
 
 Two gateway instances are launched:
   - gateway_with_scripts: scripts.scripts_dir set to a temp directory
-  - gateway_no_scripts: no scripts_dir configured (returns 501)
+  - gateway_no_scripts: no scripts_dir configured (scripts not supported)
 
 A demo node (temp_sensor) is launched alongside so that entities exist in
 discovery for validate_entity_for_route to pass.
@@ -89,88 +90,110 @@ def generate_test_description():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 1: Scripts backend not configured (501)
+# Scenario 1: Scripts backend not configured (not supported, issue #797)
 # ---------------------------------------------------------------------------
 
 class TestScriptsNotConfigured(GatewayTestCase):
-    """When scripts_dir is not set, all script endpoints return 501."""
+    """When scripts_dir is not set, scripts are not supported.
+
+    Every script route answers 404 ``x-medkit-resource-not-supported`` and is
+    left out of the app's capabilities, the document and the root list.
+    """
 
     BASE_URL = f'http://127.0.0.1:{PORT_NO_SCRIPTS}{API_BASE_PATH}'
     MIN_EXPECTED_APPS = 1
     REQUIRED_APPS = {'temp_sensor'}
 
+    def assert_not_supported(self, r):
+        """Check the 404 a resource the gateway does not serve answers."""
+        self.assertEqual(r.status_code, 404, r.text)
+        body = r.json()
+        self.assertEqual(body['error_code'], 'vendor-error', body)
+        self.assertEqual(body['vendor_code'], 'x-medkit-resource-not-supported', body)
+        self.assertEqual(body['parameters']['resource'], 'scripts', body)
+
     # @verifies REQ_INTEROP_041
-    def test_01_list_scripts_returns_501(self):
-        """GET /apps/{app}/scripts returns 501 without backend."""
+    def test_01_list_scripts_not_supported(self):
+        """GET /apps/{app}/scripts answers 404 without a backend."""
         r = requests.get(
             f'{self.BASE_URL}/apps/temp_sensor/scripts', timeout=5
         )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_040
-    def test_02_upload_script_returns_501(self):
-        """POST /apps/{app}/scripts returns 501 without backend."""
+    def test_02_upload_script_not_supported(self):
+        """POST /apps/{app}/scripts answers 404 without a backend."""
         files = {'file': ('test.py', PYTHON_SCRIPT, 'application/octet-stream')}
         r = requests.post(
             f'{self.BASE_URL}/apps/temp_sensor/scripts',
             files=files,
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_042
-    def test_03_get_script_returns_501(self):
-        """GET /apps/{app}/scripts/{id} returns 501 without backend."""
+    def test_03_get_script_not_supported(self):
+        """GET /apps/{app}/scripts/{id} answers 404 without a backend."""
         r = requests.get(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/some_id', timeout=5
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_043
-    def test_04_delete_script_returns_501(self):
-        """DELETE /apps/{app}/scripts/{id} returns 501 without backend."""
+    def test_04_delete_script_not_supported(self):
+        """DELETE /apps/{app}/scripts/{id} answers 404 without a backend."""
         r = requests.delete(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/some_id', timeout=5
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_044
-    def test_05_start_execution_returns_501(self):
-        """POST /apps/{app}/scripts/{id}/executions returns 501."""
+    def test_05_start_execution_not_supported(self):
+        """POST /apps/{app}/scripts/{id}/executions answers 404 without a backend."""
         r = requests.post(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/some_id/executions',
             json={'execution_type': 'now'},
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_046
-    def test_06_get_execution_returns_501(self):
-        """GET /apps/{app}/scripts/{id}/executions/{eid} returns 501."""
+    def test_06_get_execution_not_supported(self):
+        """GET /apps/{app}/scripts/{id}/executions/{eid} answers 404 without a backend."""
         r = requests.get(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/s/executions/e',
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_047
-    def test_07_control_execution_returns_501(self):
-        """PUT /apps/{app}/scripts/{id}/executions/{eid} returns 501."""
+    def test_07_control_execution_not_supported(self):
+        """PUT /apps/{app}/scripts/{id}/executions/{eid} answers 404 without a backend."""
         r = requests.put(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/s/executions/e',
             json={'action': 'stop'},
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
 
-    def test_08_delete_execution_returns_501(self):
-        """DELETE /apps/{app}/scripts/{id}/executions/{eid} returns 501."""
+    def test_08_delete_execution_not_supported(self):
+        """DELETE /apps/{app}/scripts/{id}/executions/{eid} answers 404 without a backend."""
         r = requests.delete(
             f'{self.BASE_URL}/apps/temp_sensor/scripts/s/executions/e',
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
+        self.assert_not_supported(r)
+
+    def test_09_scripts_not_described(self):
+        """No scripts link, capability, document path or root entry."""
+        detail = requests.get(f'{self.BASE_URL}/apps/temp_sensor', timeout=5).json()
+        self.assertNotIn('scripts', [c['name'] for c in detail['capabilities']])
+        self.assertNotIn('scripts', detail)
+        spec = requests.get(f'{self.BASE_URL}/docs', timeout=5).json()
+        self.assertEqual([p for p in spec['paths'] if '/scripts' in p], [])
+        root = requests.get(f'{self.BASE_URL}/', timeout=5).json()
+        self.assertEqual([e for e in root['endpoints'] if '/scripts' in e], [])
+        self.assertFalse(root['capabilities']['scripts'])
 
 
 # ---------------------------------------------------------------------------

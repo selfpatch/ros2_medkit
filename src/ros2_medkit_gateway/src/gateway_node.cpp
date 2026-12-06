@@ -45,6 +45,7 @@
 #include "ros2_medkit_gateway/core/faults/sqlite_entity_freeze_frame_store.hpp"
 #include "ros2_medkit_gateway/core/net/bind_address.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_entities.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 #include "ros2_medkit_gateway/param_utils.hpp"
@@ -1206,6 +1207,17 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   default_script_provider_ = std::move(script_host.default_provider);
   script_mgr_ = std::move(script_host.manager);
 
+  // What this gateway does not serve (issue #797): each feature that is not
+  // running. One set, read by the routes, the capabilities and both documents.
+  // The features with a manager are added once every manager exists, below.
+  ResourceSwitches resources;
+  // The engine itself starts later (init_fault_trigger_engine, once the
+  // executor exists), but whether it will run is known now: the rule
+  // make_fault_trigger_host applies is the parameter and a loaded plugin.
+  if (!get_parameter("fault_triggers.enabled").as_bool() || !plugin_mgr_ || !plugin_mgr_->has_plugins()) {
+    resources.turn_off("fault-triggers");
+  }
+
   // --- Trigger infrastructure ---
   resource_change_notifier_ = std::make_unique<ResourceChangeNotifier>([this](const std::string & msg) {
     RCLCPP_WARN(get_logger(), "ResourceChangeNotifier: %s", msg.c_str());
@@ -1508,6 +1520,11 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_config.sse_keepalive_interval_sec = get_parameter("sse.keepalive_interval_sec").as_int();
   rest_config.sse_max_duration_sec = get_parameter("sse.max_duration_sec").as_int();
   rest_config.docs_enabled = get_parameter("docs.enabled").as_bool();
+  turn_off_features_not_running(resources, *this);
+  for (const auto & name : resources.off()) {
+    RCLCPP_INFO(get_logger(), "Resource '%s' is not supported: its routes answer 404", name.c_str());
+  }
+  rest_config.resources = resources;
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();

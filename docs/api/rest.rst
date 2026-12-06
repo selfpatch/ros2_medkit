@@ -2425,7 +2425,9 @@ Software Updates
 Manage software update packages with an async prepare/execute lifecycle.
 The updates feature requires a plugin implementing ``UpdateProvider`` to be loaded
 via the plugin framework (see :doc:`/config/server`).
-Without such a plugin, all endpoints return ``501 Not Implemented``.
+Without such a plugin updates are not supported: every endpoint answers ``404``
+``x-medkit-resource-not-supported`` and none is documented (see
+:ref:`Resources <config-resources>` in :doc:`/config/server`).
 
 ``GET /api/v1/updates``
    List all registered update packages.
@@ -2737,9 +2739,9 @@ The feature must be enabled by setting ``scripts.scripts_dir`` in the gateway co
 Script Error Statuses
 ~~~~~~~~~~~~~~~~~~~~~
 
-Beyond the usual 400 / 404 / 500, and 501 on every script endpoint when no
-scripts backend is configured, each endpoint answers only what its own backend
-call can produce. With the built-in backend:
+Beyond the usual 400 / 404 / 500, and 404 ``x-medkit-resource-not-supported``
+on every script endpoint when no scripts backend is configured, each endpoint
+answers only what its own backend call can produce. With the built-in backend:
 
 .. list-table::
    :header-rows: 1
@@ -3255,7 +3257,7 @@ Configure triggers in ``gateway_params.yaml``:
      ros__parameters:
        triggers:
          # Enable/disable the trigger subsystem (default: true)
-         # When false, trigger endpoints return 501
+         # When false, trigger endpoints answer 404 x-medkit-resource-not-supported
          enabled: true
 
          # Maximum concurrent triggers across all entities (default: 1000)
@@ -3324,10 +3326,10 @@ The routes are part of the generated OpenAPI spec (``/api/v1/docs``, tag
 way as every other endpoint.
 
 The engine runs only when ``fault_triggers.enabled`` is true *and* at least one
-plugin is loaded. Without it the routes stay mounted and answer ``501``
-(``not-implemented``) - the same shape the ``/updates`` and ``/triggers`` gates
-use, so a client can tell "this build has no threshold engine" apart from "no
-such app or rule".
+plugin is loaded. Without it ``fault-triggers`` is not supported: the routes
+answer ``404`` ``x-medkit-resource-not-supported``, which a client tells apart
+from "no such app or rule" (``entity-not-found``, ``resource-not-found``), and
+are left out of the document and the app's capabilities.
 
 ``GET /api/v1/apps/{app_id}/fault-triggers``
    List the app's rules. The owning app is the one in the path; it is not
@@ -4018,7 +4020,8 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
        over-large body before the handler ran
    * - ``not-implemented``
      - 501
-     - The feature is not enabled, or no backend is configured for it
+     - No backend is configured for the feature, or a cyclic subscription or
+       trigger names a resource this gateway does not serve
    * - ``service-unavailable``
      - 503
      - A backing service (fault store, subscription manager) refused
@@ -4128,6 +4131,12 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``x-medkit-collection-not-available``
      - 400
      - The ``resource`` URI names a collection this entity does not serve
+   * - ``x-medkit-resource-not-supported``
+     - 404
+     - The gateway does not serve this resource at all: the feature behind
+       it is not running.
+       ``parameters.resource`` names it. See :ref:`Resources
+       <config-resources>`
    * - ``x-medkit-unsupported-protocol``
      - 400
      - The requested subscription ``protocol`` has no registered transport
@@ -4212,8 +4221,9 @@ this is every refusal the lock routes can produce:
        handler rather than from ``LockManager``
 
 Three refusals the manager can construct are shadowed by an earlier handler
-check and so do not reach a client in that form: ``lock-disabled`` (the lock
-routes answer ``501`` ``not-implemented`` before ``LockManager`` is consulted),
+check and so do not reach a client in that form: ``lock-disabled`` (with
+locking off the lock routes answer ``404`` ``x-medkit-resource-not-supported``
+before ``LockManager`` is consulted),
 unknown scope, and non-positive expiration (``LockHandlers`` validates both
 against the same vocabulary first and emits its own ``400``
 ``invalid-parameter``, with ``parameters.invalid_scope`` naming the offending
@@ -4458,22 +4468,12 @@ only (``/api/v1/updates``), never mounted under an entity.
      - \-
      - not in SOVD
 
-Three rows depend on configuration, and the two advertising surfaces answer
-differently, which is worth stating rather than leaving to be discovered:
-
-- ``locks``: the routes are always registered for components and apps and answer
-  ``501`` when there is no lock manager (``locking.enabled`` off). The
-  ``capabilities`` entry and the ``locks`` URI field follow the lock manager; the
-  ``/docs`` sub-document lists ``/locks`` unconditionally, because registration
-  is unconditional and the sub-document reports registrations.
-- ``scripts``: the same shape. ``ScriptManager`` is constructed unconditionally,
-  so all eight script routes are always registered for components and apps, and
-  they answer ``501`` until a backend exists - either a plugin
-  ``ScriptProvider`` or a non-empty ``scripts.scripts_dir``. The
-  ``capabilities`` entry follows the backend; the sub-document lists
-  ``/scripts`` unconditionally.
-- ``fault-triggers``: always registered and always advertised, for apps only;
-  with no fault-trigger engine running the routes answer ``501``.
+Every row can be absent on a given gateway. A resource the gateway does not
+serve - a feature that is not running (no lock manager, no scripts backend,
+no fault-trigger engine, no trigger manager) - is not supported: its routes answer ``404``
+``x-medkit-resource-not-supported``, and the ``capabilities`` entry, the URI
+field and the ``/docs`` sub-document all leave it out. The three surfaces are
+built from one list, so they agree. See :ref:`Resources <config-resources>`.
 
 Other extensions beyond SOVD:
 

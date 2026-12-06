@@ -33,8 +33,6 @@ from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 PORT_NO_PLUGIN = get_test_port(0)
 PORT_WITH_PLUGIN = get_test_port(1)
 
-HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch', 'head', 'options'}
-
 # x-medkit.phase values while an operation runs on a package, or a DELETE is in
 # flight. prepare, execute and automated start in status pending with phase
 # preparing or executing, and leave both phases when they finish.
@@ -58,7 +56,7 @@ def _get_test_plugin_path():
 
 
 def generate_test_description():
-    """Launch two gateways: one without plugin (501 mode), one with demo plugin."""
+    """Launch two gateways: one without plugin (updates not supported), one with demo plugin."""
     plugin_path = _get_test_plugin_path()
 
     gateway_no_plugin = create_gateway_node(
@@ -134,28 +132,36 @@ class _UpdatesTestMixin:
 
 
 class TestUpdatesNoPlugin(GatewayTestCase):
-    """Scenario 1: Without plugin, all /updates endpoints return 501."""
+    """Scenario 1: without a plugin, updates are not supported (issue #797).
+
+    Every /updates route answers 404 ``x-medkit-resource-not-supported`` and
+    is left out of the document, the root endpoint list and the root flags.
+    """
 
     BASE_URL = f'http://127.0.0.1:{PORT_NO_PLUGIN}{API_BASE_PATH}'
     MIN_EXPECTED_APPS = 0
 
+    def assert_not_supported(self, r):
+        """Check the 404 a resource the gateway does not serve answers."""
+        self.assertEqual(r.status_code, 404, r.text)
+        body = r.json()
+        self.assertEqual(body['error_code'], 'vendor-error', body)
+        self.assertEqual(body['vendor_code'], 'x-medkit-resource-not-supported', body)
+        self.assertEqual(body['parameters']['resource'], 'updates', body)
+
     # @verifies REQ_INTEROP_082
-    def test_01_list_updates_returns_501(self):
-        """GET /updates returns 501 when no plugin loaded."""
-        r = requests.get(f'{self.BASE_URL}/updates', timeout=5)
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_01_list_updates_not_supported(self):
+        """GET /updates answers 404 when no plugin is loaded."""
+        self.assert_not_supported(requests.get(f'{self.BASE_URL}/updates', timeout=5))
 
     # @verifies REQ_INTEROP_085
-    def test_02_get_update_returns_501(self):
-        """GET /updates/{id} returns 501 when no plugin loaded."""
-        r = requests.get(f'{self.BASE_URL}/updates/some-pkg', timeout=5)
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_02_get_update_not_supported(self):
+        """GET /updates/{id} answers 404 when no plugin is loaded."""
+        self.assert_not_supported(requests.get(f'{self.BASE_URL}/updates/some-pkg', timeout=5))
 
     # @verifies REQ_INTEROP_083
-    def test_03_register_update_returns_501(self):
-        """POST /updates returns 501 when no plugin loaded."""
+    def test_03_register_update_not_supported(self):
+        """POST /updates answers 404 when no plugin is loaded."""
         r = requests.post(
             f'{self.BASE_URL}/updates',
             json={
@@ -166,59 +172,43 @@ class TestUpdatesNoPlugin(GatewayTestCase):
             },
             timeout=5,
         )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_091
-    def test_04_prepare_returns_501(self):
-        """PUT /updates/{id}/prepare returns 501 when no plugin loaded."""
-        r = requests.put(
-            f'{self.BASE_URL}/updates/some-pkg/prepare', timeout=5
-        )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_04_prepare_not_supported(self):
+        """PUT /updates/{id}/prepare answers 404 when no plugin is loaded."""
+        self.assert_not_supported(
+            requests.put(f'{self.BASE_URL}/updates/some-pkg/prepare', timeout=5))
 
     # @verifies REQ_INTEROP_092
-    def test_05_execute_returns_501(self):
-        """PUT /updates/{id}/execute returns 501 when no plugin loaded."""
-        r = requests.put(
-            f'{self.BASE_URL}/updates/some-pkg/execute', timeout=5
-        )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_05_execute_not_supported(self):
+        """PUT /updates/{id}/execute answers 404 when no plugin is loaded."""
+        self.assert_not_supported(
+            requests.put(f'{self.BASE_URL}/updates/some-pkg/execute', timeout=5))
 
     # @verifies REQ_INTEROP_093
-    def test_06_automated_returns_501(self):
-        """PUT /updates/{id}/automated returns 501 when no plugin loaded."""
-        r = requests.put(
-            f'{self.BASE_URL}/updates/some-pkg/automated', timeout=5
-        )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_06_automated_not_supported(self):
+        """PUT /updates/{id}/automated answers 404 when no plugin is loaded."""
+        self.assert_not_supported(
+            requests.put(f'{self.BASE_URL}/updates/some-pkg/automated', timeout=5))
 
     # @verifies REQ_INTEROP_094
-    def test_07_status_returns_501(self):
-        """GET /updates/{id}/status returns 501 when no plugin loaded."""
-        r = requests.get(
-            f'{self.BASE_URL}/updates/some-pkg/status', timeout=5
-        )
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_07_status_not_supported(self):
+        """GET /updates/{id}/status answers 404 when no plugin is loaded."""
+        self.assert_not_supported(
+            requests.get(f'{self.BASE_URL}/updates/some-pkg/status', timeout=5))
 
     # @verifies REQ_INTEROP_084
-    def test_08_delete_returns_501(self):
-        """DELETE /updates/{id} returns 501 when no plugin loaded."""
-        r = requests.delete(f'{self.BASE_URL}/updates/some-pkg', timeout=5)
-        self.assertEqual(r.status_code, 501)
-        self.assertEqual(r.json()['error_code'], 'not-implemented')
+    def test_08_delete_not_supported(self):
+        """DELETE /updates/{id} answers 404 when no plugin is loaded."""
+        self.assert_not_supported(requests.delete(f'{self.BASE_URL}/updates/some-pkg', timeout=5))
 
     # @verifies REQ_INTEROP_083
-    def test_09_malformed_json_returns_400_not_501(self):
-        """A malformed body outranks the feature gate.
+    def test_09_malformed_json_still_not_supported(self):
+        """The body of a request for a resource the gateway lacks is not read.
 
-        The gate runs inside the typed wrapper, after body parsing, so a broken
-        payload is still reported as the client's own error. Moving the guard
-        ahead of the parse would answer 501 here and hide the real problem.
+        The route is answered before the body is parsed, as an unknown path
+        would be: there is nothing a corrected body could reach.
         """
         r = requests.post(
             f'{self.BASE_URL}/updates',
@@ -226,26 +216,16 @@ class TestUpdatesNoPlugin(GatewayTestCase):
             headers={'Content-Type': 'application/json'},
             timeout=5,
         )
-        self.assertEqual(r.status_code, 400, r.text)
-        self.assertEqual(r.json()['error_code'], 'invalid-request')
+        self.assert_not_supported(r)
 
     # @verifies REQ_INTEROP_002
-    def test_disabled_feature_returns_501_and_declares_it(self):
-        """Every /updates operation documents the 501 the gate returns.
-
-        The eight tests above prove the gateway answers 501 with the feature
-        off. This one proves the generated document says so, which is what a
-        generated client needs to handle the response instead of treating it
-        as an undeclared surprise.
-        """
+    def test_not_supported_feature_is_not_described(self):
+        """No /updates path in the document, the root list or the root flags."""
         spec = self.get_json('/docs')
-        for path, item in spec['paths'].items():
-            if not path.startswith('/updates'):
-                continue
-            for method, op in item.items():
-                if method not in HTTP_METHODS:
-                    continue
-                self.assertIn('501', op['responses'], f'{method.upper()} {path}')
+        self.assertEqual([p for p in spec['paths'] if p.startswith('/updates')], [])
+        root = self.get_json('/')
+        self.assertEqual([e for e in root['endpoints'] if '/updates' in e], [])
+        self.assertFalse(root['capabilities']['updates'])
 
 
 class TestUpdatesCRUD(_UpdatesTestMixin, GatewayTestCase):

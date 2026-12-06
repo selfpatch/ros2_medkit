@@ -62,11 +62,11 @@ BASE_URL = f'http://127.0.0.1:{LOCK_PORT}{API_BASE_PATH}'
 
 HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch'}
 
-# The lock CRUD itself. These routes are served whatever `locking.enabled`
-# says - they answer 501 when it is off, which they already declare - and they
-# declare an `X-Client-Id` of their own that has nothing to do with
-# `lock_guarded()`. Matched on the path, not on the marker, precisely because
-# the marker is what this file expects to be absent.
+# The lock CRUD itself. With locking off these routes answer 404
+# `x-medkit-resource-not-supported` and are left out of the document (#797);
+# with it on they declare an `X-Client-Id` of their own that has nothing to do
+# with `lock_guarded()`. Matched on the path, not on the marker, precisely
+# because the marker is what this file expects to be absent.
 LOCK_COLLECTION_SUFFIXES = ('/locks', '/locks/{lock_id}')
 
 _SCRIPTS_DIR = tempfile.mkdtemp(prefix='medkit-nolock-')
@@ -141,8 +141,9 @@ class TestLockingDisabledContract(unittest.TestCase):
         passes for free on the wrong gateway. This is what makes the rest mean
         anything: the root reports the same `get_lock_manager() != nullptr`
         the registry now reads, and a lock acquired against a *real* entity
-        comes back 501 rather than 404 - which is the handler's
-        `check_locking_enabled` speaking, not a missing route.
+        comes back 404 `x-medkit-resource-not-supported` - the gateway saying
+        it does not serve locks, not the router's generic 404 for a path it
+        does not know (issue #797).
         """
         self.assertFalse(self.root['capabilities']['locking'])
 
@@ -158,9 +159,15 @@ class TestLockingDisabledContract(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(
-            response.status_code, 501,
+            response.status_code, 404,
             f'POST /apps/{entity_id}/locks answered {response.status_code}, so '
             f'this gateway is not the locking-off gateway: {response.text[:200]}')
+        body = response.json()
+        self.assertEqual(body.get('error_code'), 'vendor-error', body)
+        self.assertEqual(body.get('vendor_code'),
+                         'x-medkit-resource-not-supported', body)
+        self.assertEqual(body.get('parameters', {}).get('resource'), 'locks',
+                         body)
 
     def test_no_operation_carries_the_lock_guarded_marker(self):
         """The marker says a 409 can arrive. None can."""
@@ -174,8 +181,8 @@ class TestLockingDisabledContract(unittest.TestCase):
     def test_no_operation_outside_the_lock_crud_reads_a_client_id(self):
         """`X-Client-Id` is only declared where it is still read.
 
-        The lock CRUD keeps its own - those routes are served and answer 501,
-        and their parameter was never `lock_guarded()`'s. Everywhere else the
+        The lock CRUD's own is not in question - with locking off those
+        routes are not documented at all (see below). Everywhere else the
         header is now ignored, and a parameter description promising that a
         competing client is answered 409 would be the most directly misleading
         piece of the three.
@@ -212,25 +219,25 @@ class TestLockingDisabledContract(unittest.TestCase):
             f'{len(offenders)} operations declare a lock conflict: '
             f'{offenders[:20]}')
 
-    def test_the_lock_crud_is_still_documented_and_still_served(self):
-        """Anti-vacuous, and the boundary of the change.
+    def test_the_lock_crud_is_neither_documented_nor_listed(self):
+        """A resource the gateway does not serve is not described (#797).
 
-        Turning locking off removes the *claims other routes made about it*,
-        not the lock endpoints. If this fixture had simply dropped every lock
-        route, all three assertions above would pass having checked nothing.
+        The lock routes stay mounted only to answer 404; the document, the
+        root endpoint list and each entity's capabilities leave them out.
         """
         lock_paths = sorted({p for p, _, _ in self.operations()
                              if _is_lock_collection(p)})
-        self.assertTrue(
-            lock_paths, 'the lock CRUD is absent from the document')
-        # Their own X-Client-Id survived the filter that removed the marker's.
-        acquire = [op for p, m, op in self.operations()
-                   if _is_lock_collection(p) and m == 'post']
-        self.assertTrue(acquire, 'no lock acquire operation documented')
-        self.assertTrue(
-            any(q.get('name') == 'X-Client-Id'
-                for op in acquire for q in op.get('parameters', [])),
-            'the lock CRUD lost the X-Client-Id it declares itself')
+        self.assertEqual(lock_paths, [],
+                         'the lock CRUD is still in the document')
+        listed = [e for e in self.root.get('endpoints', [])
+                  if e.endswith(LOCK_COLLECTION_SUFFIXES)]
+        self.assertEqual(listed, [], 'the root still lists the lock CRUD')
+        apps = self.session.get(f'{BASE_URL}/apps', timeout=15).json()
+        entity_id = apps['items'][0]['id']
+        detail = self.session.get(f'{BASE_URL}/apps/{entity_id}',
+                                  timeout=15).json()
+        self.assertNotIn('locks', [c['name'] for c in detail['capabilities']])
+        self.assertNotIn('locks', detail)
         # And the surface really is the full one, so the loops above ran over
         # the gated routes rather than the handful of always-on endpoints.
         self.assertGreater(len(list(self.operations())), 200)

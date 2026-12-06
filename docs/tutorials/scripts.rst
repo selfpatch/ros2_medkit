@@ -27,8 +27,9 @@ Typical use cases:
 - Trigger a cleanup or recovery procedure on a misbehaving node
 
 The feature is **disabled by default**. Set ``scripts.scripts_dir`` to a
-directory path to enable it. When disabled, all script endpoints return
-HTTP 501.
+directory path to enable it. When disabled, scripts are not supported: all
+script endpoints answer HTTP 404 ``x-medkit-resource-not-supported`` and are
+left out of the API document.
 
 Quick Example
 -------------

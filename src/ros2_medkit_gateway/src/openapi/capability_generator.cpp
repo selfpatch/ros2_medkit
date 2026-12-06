@@ -36,6 +36,7 @@
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 namespace ros2_medkit_gateway {
 namespace openapi {
@@ -268,13 +269,13 @@ std::optional<nlohmann::json> CapabilityGenerator::build_document(const std::str
       return generate_specific_entity(resolved);
 
     case PathCategory::kResourceCollection:
-      if (!validate_entity_hierarchy(resolved)) {
+      if (!validate_entity_hierarchy(resolved) || !lists_collection(resolved)) {
         return std::nullopt;
       }
       return generate_resource_collection(resolved);
 
     case PathCategory::kSpecificResource:
-      if (!validate_entity_hierarchy(resolved)) {
+      if (!validate_entity_hierarchy(resolved) || !lists_collection(resolved)) {
         return std::nullopt;
       }
       return generate_specific_resource(resolved);
@@ -590,10 +591,38 @@ nlohmann::json CapabilityGenerator::generate_entity_collection(const ResolvedPat
 // Specific entity spec (e.g., /apps/my_app)
 // -----------------------------------------------------------------------------
 
+namespace {
+
+/// The paths of `paths` an entity serves: the entity itself, its `/docs`, and
+/// every path under a capability the entity lists. The entity's `/docs` is then
+/// the same set of resources as its `capabilities`.
+nlohmann::json keep_served(const nlohmann::json & paths, const std::string & entity_path,
+                           const std::vector<dto::EntityCapability> & capabilities) {
+  nlohmann::json kept = nlohmann::json::object();
+  for (const auto & [path, item] : paths.items()) {
+    if (path.size() > entity_path.size() && path.compare(0, entity_path.size(), entity_path) == 0 &&
+        path[entity_path.size()] == '/') {
+      const size_t begin = entity_path.size() + 1;
+      const size_t end = path.find('/', begin);
+      const std::string segment = path.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+      if (segment != "docs" && !handlers::has_capability(capabilities, segment)) {
+        continue;
+      }
+    }
+    kept[path] = item;
+  }
+  return kept;
+}
+
+}  // namespace
+
 nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved) const {
   const auto [prefix, bindings] = entity_template(resolved, true);
   const nlohmann::json served = served_paths();
-  return build_subtree_document(resolved.entity_id, project(served, prefix, bindings));
+  const auto capabilities =
+      handlers::served_capabilities(entity_type_from_keyword(resolved.entity_type), resolved.entity_id, ctx_);
+  return build_subtree_document(resolved.entity_id, keep_served(project(served, prefix, bindings),
+                                                                concrete_path(prefix, bindings), capabilities));
 }
 
 // -----------------------------------------------------------------------------
@@ -994,6 +1023,12 @@ nlohmann::json CapabilityGenerator::generate_plugin_docs(const std::string & pat
 // -----------------------------------------------------------------------------
 // Entity hierarchy validation
 // -----------------------------------------------------------------------------
+
+bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved) const {
+  const auto capabilities =
+      handlers::served_capabilities(entity_type_from_keyword(resolved.entity_type), resolved.entity_id, ctx_);
+  return handlers::has_capability(capabilities, resolved.resource_collection);
+}
 
 bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved) const {
   const auto & cache = ctx_.services().entity_cache();
