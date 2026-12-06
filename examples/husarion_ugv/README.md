@@ -176,7 +176,7 @@ The fault manager writes an MCAP bag of the window around a confirmed fault. Not
 fault gets its own bag: a fault that returns within the cooldown is not recorded again, a fault
 code keeps at most `HUSARION_SIM_BAG_MAX_PER_FAULT` bags, and a fault that confirms while a
 recording is open shares its bag (at most 32 faults attach to one recording). The faulting
-components are plugin components, not ROS nodes, so the bag holds every topic on the graph
+components are plugin components with no ROS node, so the bag holds every topic on the graph
 except the sensor topics: the topics the plugin reads and the robot's motion (`odometry/*`,
 `cmd_vel`, `joint_states`, `imu/data`). `io_state` and `e_stop` are published on change, so a
 bag holds them only when they changed inside its window. The bags are served under the
