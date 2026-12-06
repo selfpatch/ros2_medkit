@@ -682,10 +682,10 @@ if ! skipped inject; then
 if [ "$MODEL" = panther ]; then OTHER=default; else OTHER=front; fi
 check "a patch for the driver '$OTHER', which the $MODEL does not have, is refused" \
   "inject_refused '{\"drivers\": {\"$OTHER\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
-check "a driver name with a space is refused, not split into two names" \
+check "a driver name with a space is refused as a whole" \
   "inject_refused '{\"drivers\": {\"front rear\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
 check "an empty driver name is refused" "inject_refused '{\"drivers\": {\"\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
-check "a driver name with a newline is refused, not split into two names" \
+check "a driver name with a newline is refused as a whole" \
   "inject_refused '{\"drivers\": {\"front\\nrear\": {\"fault_flag\": {\"overheat\": true}}}}' 'has no driver'"
 check "a wait of 0.5 s is refused as a wrong use" "INJECT_WAIT_S=0.5 inject_fails 2 '{}' 'whole seconds'"
 check "a negative wait is refused as a wrong use" "INJECT_WAIT_S=-1 inject_fails 2 '{}' 'whole seconds'"
@@ -694,7 +694,7 @@ check "a wait of 0 is refused" "INJECT_WAIT_S=0 inject_fails 2 '{}' 'whole secon
 check "a wait of 3601 is refused" "INJECT_WAIT_S=3601 inject_fails 2 '{}' 'whole seconds'"
 check "a wait of 1 s is accepted" "INJECT_WAIT_S=1 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 check "a wait of 3600 s is accepted" "INJECT_WAIT_S=3600 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
-check "a wait of 08 s is a number, not an octal error" "INJECT_WAIT_S=08 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
+check "a wait of 08 s is accepted as a decimal number" "INJECT_WAIT_S=08 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
 holds "the refused patches changed nothing: no message with an unknown driver arrives" 40 \
   "[ \"\$(data_value $RID unknown_driver_messages)\" = 0 ]"
 
@@ -709,7 +709,7 @@ wait_for "the plugin receives driver states after the simulation runs again" 60 
 holds "the withdrawn patch does not apply when the simulation runs again" 40 "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
 
 # The publisher claims a patch and is held past the wait of inject.sh: inject.sh reports the patch
-# applied once the publisher is released, and the patch applied. A patch is applied or withdrawn, never both.
+# applied once the publisher is released, and the patch applied. A patch is either applied or withdrawn.
 "${SIM[@]}" exec -T medkit touch /tmp/ugv_ctl/hold || die "the hold file was not created"
 HELD_OUT=$(mktemp)
 (
