@@ -55,7 +55,7 @@ RUN bash -c 'set -eo pipefail; \
     colcon build --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
       --packages-up-to ros2_medkit_gateway ros2_medkit_fault_manager ros2_medkit_fault_reporter'
 
-# MUTATE=per_message sends a flag on every message, not once per flag and report interval, to
+# MUTATE=per_message sends a flag on every message, to
 # show which tests turn red on such a build.
 COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/ ${COLCON_WS}/src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/
 RUN if [ "$MUTATE" = per_message ]; then \

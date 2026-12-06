@@ -188,7 +188,7 @@ The fault manager configuration decides the rest:
 - ``healing_enabled: true``: delivered PASSED events heal a fault. The number is
   ``healing_threshold`` minus the counter the fault confirmed at
   (``docs/config/fault-manager.rst``): with ``confirmation_threshold``
-  -1 and ``healing_threshold`` 3 it is four delivered PASSED, not three, and the
+  -1 and ``healing_threshold`` 3 it is four delivered PASSED, and the
   reporter's local filter holds back the first two calls of a code that was not
   reporting. With the default (``healing_enabled: false``) the fault stays
   ``CONFIRMED`` after the flag falls, until an operator acknowledges it.
