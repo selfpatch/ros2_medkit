@@ -534,7 +534,7 @@ IntrospectionResult HusarionPlugin::introspect(const IntrospectionInput & /*inpu
     if (child) {
       c.parent_component_id = robot_id_;
     }
-    // A device, not a ROS node: its faults are listed under its own id.
+    // A device has no ROS node: its faults are listed under its own id.
     c.external = true;
     result.new_entities.components.push_back(std::move(c));
   };

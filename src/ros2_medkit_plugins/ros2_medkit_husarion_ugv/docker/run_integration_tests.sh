@@ -574,7 +574,7 @@ PY
   wait_messages 100
   check "held over 100 messages: one occurrence in the fault manager" \
     "[ \"\$(fault_field $REAR REAR_DRIVER_CH2_MOTOR_STALL occurrence_count)\" = 1 ]"
-  check "held over 100 messages: the plugin reported it once per interval, not once per message" \
+  check "held over 100 messages: the plugin reported it once per interval" \
     "[ \"\$(report_count FAILED REAR_DRIVER_CH2_MOTOR_STALL)\" -lt 40 ]"
 
   # --- flapping: rise, fall, rise
@@ -1679,7 +1679,7 @@ stage_18_edge_rate() {
   check "the flapping flag was reported at all" "[ $plugin -ge 1 ]"
   box_stop
 
-  # A single real edge is reported at once, not at the next tick of a long interval.
+  # A single real edge is reported at once, before the next tick of a long interval.
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 5000\nreport_interval_ms: 3000'
   box_start edge_single
