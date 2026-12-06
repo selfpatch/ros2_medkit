@@ -803,6 +803,15 @@ size_t TriggerManager::load_persistent_triggers() {
         continue;
       }
 
+      if (config_.off_collections.count(info.collection) > 0) {
+        // The resource is not served. The row stays ACTIVE in the store, unlike
+        // an expired one, so the trigger comes back once it is served again.
+        warnings.push_back("persistent trigger restore: trigger '" + info.id + "' on entity '" + info.entity_id +
+                           "' watches '" + info.collection +
+                           "', which is not supported on this gateway; it is not restored and stays in the store.");
+        continue;
+      }
+
       if (info.expires_at.has_value() && std::chrono::system_clock::now() >= info.expires_at.value()) {
         // The operator created this one and it is not coming back. Say so once
         // - the write-back below makes it TERMINATED, so the next restart

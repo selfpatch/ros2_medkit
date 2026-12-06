@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
+
 namespace ros2_medkit_gateway {
 
 class GatewayServices;
@@ -24,8 +26,10 @@ class GatewayServices;
 /// resource the route serves can be subscribed to, whoever provides it. A collection the host has
 /// no manager for answers with the error text of its GET route.
 ///
+/// A resource `switches` marks as not served gets no sampler.
+///
 /// `services` must outlive every sampler: the samplers keep a reference and read the manager
 /// getters on each call. Call it once, before the first subscription is created.
-void register_builtin_samplers(GatewayServices & services);
+void register_builtin_samplers(GatewayServices & services, const ResourceSwitches & switches = {});
 
 }  // namespace ros2_medkit_gateway

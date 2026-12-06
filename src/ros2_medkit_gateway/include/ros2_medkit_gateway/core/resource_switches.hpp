@@ -26,25 +26,34 @@ class GatewayServices;
 
 /// The resources this gateway does not serve, decided once at start.
 ///
-/// A resource is not served when the feature behind it is not running (no lock
-/// manager, no trigger manager, no update or script backend, no fault-trigger
-/// engine). It is then "not supported": its routes answer 404
-/// `x-medkit-resource-not-supported`, and it is left out of every entity's
-/// `capabilities` and links, the root flags, the root endpoint list and both
-/// `/docs` documents.
+/// A resource is not served when its `<param>.enabled` is false, or when the
+/// feature behind it is not running (no lock manager, no trigger manager, no
+/// update or script backend, no fault-trigger engine). Either way it is "not
+/// supported": its routes answer 404 `x-medkit-resource-not-supported`, and it
+/// is left out of every entity's `capabilities` and links, the root flags, the
+/// root endpoint list and both `/docs` documents. Creating a cyclic
+/// subscription or a trigger on it answers 501.
 class ResourceSwitches {
  public:
-  /// The resources of an entity, named as in capabilities.
-  static constexpr std::array<std::string_view, 9> kResources{{
-      "data",
-      "operations",
-      "configurations",
-      "faults",
-      "logs",
-      "bulk-data",
-      "cyclic-subscriptions",
-      "scripts",
-      "status",
+  /// One `<param>.enabled` switch and the resource name it turns off.
+  struct Switch {
+    std::string_view param;
+    std::string_view name;
+  };
+
+  /// The `<param>.enabled` switches this class adds. triggers, fault_triggers,
+  /// locking and updates have their own `.enabled` already; GatewayNode turns
+  /// their resources off from whether the feature is running.
+  static constexpr std::array<Switch, 9> kSwitches{{
+      {"data", "data"},
+      {"operations", "operations"},
+      {"configurations", "configurations"},
+      {"faults", "faults"},
+      {"logs", "logs"},
+      {"bulk_data", "bulk-data"},
+      {"cyclic_subscriptions", "cyclic-subscriptions"},
+      {"scripts", "scripts"},
+      {"status", "status"},
   }};
 
   /// Resources with a feature switch of their own, named as in capabilities.
@@ -76,9 +85,9 @@ class ResourceSwitches {
     if (segment == "data-categories" || segment == "data-groups") {
       return std::string("data");
     }
-    for (const auto & name : kResources) {
-      if (name == segment) {
-        return std::string(name);
+    for (const auto & s : kSwitches) {
+      if (s.name == segment) {
+        return std::string(s.name);
       }
     }
     for (const auto & name : kFeatures) {

@@ -171,6 +171,15 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
                    json{{"parameter", "resource"}, {"collection", parsed->collection}}));
   }
 
+  // A trigger reads its resource on its own path, not through the routes, so a
+  // resource this gateway does not serve is refused here too: 501, since the
+  // request is valid and only this gateway cannot watch it (issue #797).
+  if (!ctx_.resource_switches().on(parsed->collection)) {
+    return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                     "Resource '" + parsed->collection + "' is not supported on this gateway",
+                                     json{{"parameter", "resource"}, {"collection", parsed->collection}}));
+  }
+
   // Validate path (JSON Pointer).
   std::string path = body.path.value_or(std::string{});
   if (!path.empty()) {

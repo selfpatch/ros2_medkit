@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct TriggerHostConfig {
   std::string on_restart_behavior{"reset"};  ///< `triggers.on_restart_behavior`
   std::string storage_path;                  ///< `triggers.storage.path`; empty keeps triggers in memory
   int64_t data_poll_interval_ms{1000};       ///< `triggers.data_poll_interval_ms`; clamped to [100, 60000]
+  std::set<std::string, std::less<>> off_collections;  ///< resources not served; see TriggerConfig
 };
 
 /// What the host supplies around the trigger manager.

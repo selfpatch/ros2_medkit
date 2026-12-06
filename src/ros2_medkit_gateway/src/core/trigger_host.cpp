@@ -147,6 +147,7 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
     trigger_config.max_triggers = static_cast<int>(config.max_triggers);
   }
   trigger_config.on_restart_behavior = config.on_restart_behavior;
+  trigger_config.off_collections = config.off_collections;
   host.max_triggers = trigger_config.max_triggers;
 
   host.data_poll_interval_ms = std::clamp(config.data_poll_interval_ms, kMinPollIntervalMs, kMaxPollIntervalMs);

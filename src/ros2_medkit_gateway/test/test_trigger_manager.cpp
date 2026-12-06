@@ -926,6 +926,37 @@ TEST(LoadPersistentTriggers, RestoreBehaviorLoadsActiveTrigger) {
 }
 
 // @verifies REQ_INTEROP_029
+TEST(LoadPersistentTriggers, TriggerOnResourceNotSupportedIsSkippedAndKept) {
+  ResourceChangeNotifier notifier;
+  ConditionRegistry registry;
+  registry.register_condition("OnChange", std::make_shared<OnChangeEvaluator>());
+
+  SqliteTriggerStore store(":memory:");
+  ASSERT_TRUE(store.save(make_persistent_trigger("trig_on_data")).has_value());
+
+  TriggerConfig config;
+  config.max_triggers = 100;
+  config.on_restart_behavior = "restore";
+  config.off_collections = {"data"};
+  TriggerManager manager(notifier, registry, store, config);
+
+  manager.load_persistent_triggers();
+
+  // Not restored while 'data' is not supported...
+  EXPECT_FALSE(manager.get("trig_on_data").has_value());
+  EXPECT_FALSE(manager.is_active("trig_on_data"));
+  // ...but the row stays ACTIVE in the store, so it comes back once 'data' is served again.
+  auto rows = store.load_all();
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_EQ(rows->size(), 1u);
+  EXPECT_EQ(rows->front().id, "trig_on_data");
+  EXPECT_EQ(rows->front().status, TriggerStatus::ACTIVE);
+
+  manager.shutdown();
+  notifier.shutdown();
+}
+
+// @verifies REQ_INTEROP_029
 TEST(LoadPersistentTriggers, ResetBehaviorDoesNotRestoreTriggers) {
   ResourceChangeNotifier notifier;
   ConditionRegistry registry;

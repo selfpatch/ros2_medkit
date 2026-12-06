@@ -248,6 +248,34 @@ TEST_F(FaultHandlersTest, BuildSovdFaultResponseWithRosbag) {
 }
 
 // @verifies REQ_INTEROP_013
+TEST_F(FaultHandlersTest, BuildSovdFaultResponseDropsRosbagWhenBulkDataIsNotSupported) {
+  ros2_medkit_msgs::msg::Fault fault;
+  fault.fault_code = "ROSBAG_FAULT";
+
+  ros2_medkit_msgs::msg::EnvironmentData env_data;
+  ros2_medkit_msgs::msg::Snapshot freeze_frame;
+  freeze_frame.type = "freeze_frame";
+  freeze_frame.name = "motor_temp";
+  freeze_frame.data = R"({"data": 42.0})";
+  freeze_frame.message_type = "std_msgs/msg/Float64";
+  env_data.snapshots.push_back(freeze_frame);
+  ros2_medkit_msgs::msg::Snapshot rosbag;
+  rosbag.type = "rosbag";
+  rosbag.bulk_data_id = "ROSBAG_FAULT";
+  env_data.snapshots.push_back(rosbag);
+
+  // The recording is reached only through bulk-data; with bulk-data off its
+  // link would answer 404, so it is left out. Other snapshots stay.
+  auto response = to_json(FaultHandlers::build_sovd_fault_response(fault_json(fault), env_json(env_data),
+                                                                   "/apps/motor_controller", false));
+
+  auto & snaps = response["environment_data"]["snapshots"];
+  ASSERT_EQ(snaps.size(), 1u);
+  EXPECT_EQ(snaps[0]["type"], "freeze_frame");
+  EXPECT_EQ(response.dump().find("bulk-data"), std::string::npos);
+}
+
+// @verifies REQ_INTEROP_013
 TEST_F(FaultHandlersTest, BuildSovdFaultResponseNestedEntityPath) {
   ros2_medkit_msgs::msg::Fault fault;
   fault.fault_code = "NESTED_FAULT";

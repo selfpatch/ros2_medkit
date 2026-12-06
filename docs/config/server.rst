@@ -1594,7 +1594,8 @@ See :doc:`manifest-schema` and :doc:`/api/locking`.
 Resources
 ---------
 
-A gateway that does not serve a resource treats it as not supported:
+Each resource the gateway serves can be turned off. A gateway that does not
+serve a resource treats it as not supported:
 
 - every route of the resource answers ``404`` with ``error_code``
   ``vendor-error``, ``vendor_code`` ``x-medkit-resource-not-supported`` and
@@ -1603,16 +1604,59 @@ A gateway that does not serve a resource treats it as not supported:
   ``/docs`` answers ``404``;
 - the root ``/docs`` document and the root ``endpoints`` list leave it out;
 - where the root ``capabilities`` object has a flag for it, the flag is
-  ``false``: ``locking`` for ``locks``, ``triggers``, ``updates`` and
-  ``scripts``. ``fault-triggers`` has no root flag.
+  ``false``: ``data_access`` for ``data``, ``operations`` and
+  ``async_actions`` for ``operations``, ``configurations``, ``faults``,
+  ``logs``, ``bulk_data`` for ``bulk-data``, ``cyclic_subscriptions`` for
+  ``cyclic-subscriptions``, ``locking`` for ``locks``, ``triggers``,
+  ``updates`` and ``scripts``. ``status``, ``fault-triggers``,
+  ``data-categories`` and ``data-groups`` have no root flag;
+- creating a cyclic subscription or a trigger on it answers ``501``
+  ``not-implemented``. A persistent trigger on it is not restored on start and
+  stays in its store, so it comes back once the resource is served again.
 
-A feature is not supported this way when it does not run: ``triggers``
-(``triggers.enabled``), ``fault-triggers`` (``fault_triggers.enabled`` and a
-loaded plugin), ``locks`` (``locking.enabled``), ``updates``
-(``updates.enabled`` and an ``UpdateProvider`` plugin) and ``scripts`` (a
-``scripts.scripts_dir`` or a ``ScriptProvider`` plugin).
+.. list-table::
+   :header-rows: 1
+   :widths: 32 30 38
 
-This is decided once at start. On an aggregator it also applies to the
+   * - Parameter (default ``true``)
+     - Resource
+     - Also covers
+   * - ``data.enabled``
+     - ``data``
+     - ``data-categories``, ``data-groups``
+   * - ``operations.enabled``
+     - ``operations``
+     -
+   * - ``configurations.enabled``
+     - ``configurations``
+     -
+   * - ``faults.enabled``
+     - ``faults``
+     - ``GET /faults``, ``DELETE /faults``, ``/faults/stream``
+   * - ``logs.enabled``
+     - ``logs``
+     -
+   * - ``bulk_data.enabled``
+     - ``bulk-data``
+     - the rosbag links in fault details
+   * - ``cyclic_subscriptions.enabled``
+     - ``cyclic-subscriptions``
+     -
+   * - ``scripts.enabled``
+     - ``scripts``
+     -
+   * - ``status.enabled``
+     - ``status``
+     -
+
+The features with a switch of their own are not supported the same way when
+they do not run: ``triggers`` (``triggers.enabled``), ``fault-triggers``
+(``fault_triggers.enabled`` and a loaded plugin), ``locks``
+(``locking.enabled``), ``updates`` (``updates.enabled`` and an
+``UpdateProvider`` plugin) and ``scripts`` (a ``scripts.scripts_dir`` or a
+``ScriptProvider`` plugin).
+
+The switches are read once at start. On an aggregator they also apply to the
 entities of its peers: the request reaches the aggregator first, so a resource
 it does not serve is refused there and left out of the peer's entity details
 it forwards.
@@ -1620,6 +1664,21 @@ The ``/docs`` of a peer's entity lists what both gateways serve: the
 aggregator asks the peer for the entity's capabilities on every such request.
 When the peer does not answer (it is down, or refuses the aggregator's
 credentials), the aggregator's own list is used and a debug line is logged.
+
+Example - a gateway without operations, configurations and faults. Clients
+can still write through the resources that stay on (``PUT`` on data and
+``logs/configuration``, bulk-data uploads, lifecycle ``status`` actions):
+
+.. code-block:: yaml
+
+   ros2_medkit_gateway:
+     ros__parameters:
+       operations:
+         enabled: false
+       configurations:
+         enabled: false
+       faults:
+         enabled: false
 
 See Also
 --------

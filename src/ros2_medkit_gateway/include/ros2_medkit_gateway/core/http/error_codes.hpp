@@ -146,9 +146,9 @@ constexpr const char * ERR_X_MEDKIT_COLLECTION_NOT_SUPPORTED = "x-medkit-collect
 /// Vendor-specific: no data provider registered for collection
 constexpr const char * ERR_X_MEDKIT_COLLECTION_NOT_AVAILABLE = "x-medkit-collection-not-available";
 
-/// Vendor-specific (404): this gateway does not serve the resource at all: the
-/// feature behind it is not running (no lock manager, no update backend, ...).
-/// See ResourceSwitches.
+/// Vendor-specific (404): this gateway does not serve the resource at all: it
+/// is turned off (`<resource>.enabled`), or the feature behind it is not
+/// running (no lock manager, no update backend, ...). See ResourceSwitches.
 constexpr const char * ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED = "x-medkit-resource-not-supported";
 
 /// Vendor-specific: resource URI entity doesn't match route entity

@@ -145,11 +145,14 @@ class FaultHandlers {
    * @param fault_json Per-fault JSON (as produced by the transport adapter).
    * @param env_data_json Environment-data JSON (as produced by the transport).
    * @param entity_path Entity path used to construct rosbag bulk_data_uri.
+   * @param rosbag_links False when this gateway does not serve bulk-data: a
+   *        rosbag snapshot is then left out, as its bulk_data_uri would answer
+   *        404 (issue #797).
    * @return SOVD-compliant FaultDetail DTO
    */
   static dto::FaultDetail build_sovd_fault_response(const nlohmann::json & fault_json,
                                                     const nlohmann::json & env_data_json,
-                                                    const std::string & entity_path);
+                                                    const std::string & entity_path, bool rosbag_links = true);
 
   /**
    * @brief Scope check used by per-entity fault routes.

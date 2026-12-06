@@ -15,18 +15,24 @@
 
 """An aggregator's resource switches apply to its peers' entities.
 
-The aggregator runs with ``locking.enabled: false``; its first peer serves
-locks. A request for a peer entity reaches the aggregator first, so:
+The aggregator runs with ``locking.enabled: false`` (a feature that does not
+run) and ``data.enabled: false`` (a resource turned off); its first peer serves
+both. A request for a peer entity reaches the aggregator first, so:
 
-- the peer entity's detail, as the aggregator returns it, has no ``locks``
-  capability and no ``locks`` link, although the peer's own answer has both;
-- a peer Component's detail loses ``locks`` from ``x-medkit.capabilities``
-  too, the copy of the list a Component detail carries;
-- ``/locks`` of the peer entity answers 404 ``x-medkit-resource-not-supported``
-  at the aggregator, while the peer itself still serves it.
+- the peer entity's detail, as the aggregator returns it, has no ``locks`` and
+  no ``data`` (with ``data-categories`` and ``data-groups``) capability or
+  link, although the peer's own answer has them;
+- a peer Component's detail loses them from ``x-medkit.capabilities`` too, the
+  copy of the list a Component detail carries;
+- ``/locks`` and ``/data`` of the peer entity answer 404
+  ``x-medkit-resource-not-supported`` at the aggregator, while the peer itself
+  still serves them;
+- a cyclic subscription or a trigger on the peer entity's data answers 501 at
+  the aggregator instead of being forwarded to the peer.
 
-A second peer runs with ``locking.enabled: false`` and ``triggers.enabled:
-false``. Its App lists nothing the aggregator turns off, so nothing is dropped
+A second peer runs with ``locking.enabled: false``, ``data.enabled: false``
+and ``triggers.enabled: false``. Its App lists nothing the aggregator turns
+off, so nothing is dropped
 from its detail, and the capability list must come through whole. The
 aggregator serves triggers, so the other direction holds there: the App's
 ``/docs`` at the aggregator lists only what both gateways serve (no
@@ -67,7 +73,8 @@ PEER_DOMAIN_ID = get_test_domain_id(1)
 PEER2_DOMAIN_ID = get_test_domain_id(2)
 PEER_APP = 'pressure_sensor'
 PEER2_APP = 'temp_sensor'
-OFF_PARTS = ('locks',)
+OFF_PARTS = ('locks', 'data', 'data-categories', 'data-groups')
+OFF_ROUTES = ('locks', 'data')
 
 
 def generate_test_description():
@@ -77,6 +84,7 @@ def generate_test_description():
         port=PRIMARY_PORT,
         extra_params={
             'locking.enabled': False,
+            'data.enabled': False,
             'aggregation.enabled': True,
             'aggregation.timeout_ms': 5000,
             'aggregation.announce': False,
@@ -98,6 +106,7 @@ def generate_test_description():
         port=PEER2_PORT,
         extra_params={
             'locking.enabled': False,
+            'data.enabled': False,
             'triggers.enabled': False,
         },
         extra_env=peer2_domain_env,
@@ -149,7 +158,7 @@ def _get(url):
 
 
 class TestAggregatorResourceSwitches(unittest.TestCase):
-    """Locking is off on the aggregator and on at its first peer."""
+    """Locking and data are off on the aggregator and on at its first peer."""
 
     @classmethod
     def setUpClass(cls):
@@ -160,16 +169,17 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
         _wait_for_app(PRIMARY_URL, PEER_APP, deadline)
         _wait_for_app(PRIMARY_URL, PEER2_APP, deadline)
 
-    def test_01_peer_itself_serves_locks(self):
-        """The peer lists and serves locks, so anything missing is dropped."""
+    def test_01_peer_itself_serves_them(self):
+        """The peer lists and serves both, so anything missing is dropped."""
         detail = _get(f'{PEER_URL}/apps/{PEER_APP}')
-        self.assertIn('locks', _capability_names(detail['capabilities']))
-        self.assertIn('locks', detail)
-        response = requests.get(f'{PEER_URL}/apps/{PEER_APP}/locks', timeout=10)
-        self.assertEqual(response.status_code, 200, response.text)
+        for name in OFF_ROUTES:
+            self.assertIn(name, _capability_names(detail['capabilities']))
+            self.assertIn(name, detail)
+            response = requests.get(f'{PEER_URL}/apps/{PEER_APP}/{name}', timeout=10)
+            self.assertEqual(response.status_code, 200, response.text)
 
-    def test_02_aggregator_drops_locks_from_the_peer_detail(self):
-        """No locks capability or link in the detail the aggregator returns."""
+    def test_02_aggregator_drops_them_from_the_peer_detail(self):
+        """No capability or link for them in the detail it returns."""
         detail = _get(f'{PRIMARY_URL}/apps/{PEER_APP}')
         for part in OFF_PARTS:
             self.assertNotIn(part, _capability_names(detail['capabilities']), detail)
@@ -181,17 +191,19 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
         )
         self.assertIn('faults', detail, detail)
 
-    def test_03_aggregator_refuses_locks_of_the_peer_entity(self):
+    def test_03_aggregator_refuses_them_for_the_peer_entity(self):
         """The aggregator answers 404 not-supported instead of forwarding."""
-        response = requests.get(f'{PRIMARY_URL}/apps/{PEER_APP}/locks', timeout=10)
-        self.assertEqual(response.status_code, 404, response.text)
-        body = response.json()
-        self.assertEqual(body['error_code'], 'vendor-error', body)
-        self.assertEqual(
-            body['vendor_code'], 'x-medkit-resource-not-supported', body)
+        for name in OFF_ROUTES:
+            response = requests.get(
+                f'{PRIMARY_URL}/apps/{PEER_APP}/{name}', timeout=10)
+            self.assertEqual(response.status_code, 404, response.text)
+            body = response.json()
+            self.assertEqual(body['error_code'], 'vendor-error', body)
+            self.assertEqual(
+                body['vendor_code'], 'x-medkit-resource-not-supported', body)
 
-    def test_04_component_drops_locks_from_both_lists(self):
-        """A peer Component loses locks from x-medkit.capabilities as well."""
+    def test_04_component_drops_them_from_both_lists(self):
+        """A peer Component loses them from x-medkit.capabilities as well."""
         peer_ids = {item['id'] for item in _get(f'{PEER_URL}/components')['items']}
         with_locks = []
         for component_id in sorted(peer_ids):
@@ -202,17 +214,18 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
         self.assertTrue(with_locks, 'no peer Component lists locks in x-medkit')
         for component_id in with_locks:
             detail = _get(f'{PRIMARY_URL}/components/{component_id}')
-            self.assertNotIn('locks', _capability_names(detail['capabilities']), detail)
             x_caps = detail.get('x-medkit', {}).get('capabilities', [])
             self.assertTrue(x_caps, detail)
-            self.assertNotIn('locks', _capability_names(x_caps), detail)
             self.assertNotIn(None, x_caps, detail)
+            for part in OFF_PARTS:
+                self.assertNotIn(part, _capability_names(detail['capabilities']), detail)
+                self.assertNotIn(part, _capability_names(x_caps), detail)
 
     def test_05_nothing_dropped_keeps_the_capability_list(self):
         """Nothing is off for the second peer's App: the list is unchanged."""
         peer_detail = _get(f'{PEER2_URL}/apps/{PEER2_APP}')
         self.assertFalse(
-            {'locks', 'scripts', 'fault-triggers'} & _capability_names(
+            set(OFF_PARTS + ('scripts', 'fault-triggers')) & _capability_names(
                 peer_detail['capabilities']),
             'the second peer must list nothing the aggregator turns off')
         detail = _get(f'{PRIMARY_URL}/apps/{PEER2_APP}')
@@ -230,7 +243,7 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
             return [p for p in paths if re.search(rf'/{collection}(/|$)', p)]
 
         paths = _get(f'{PRIMARY_URL}/apps/{PEER2_APP}/docs')['paths']
-        self.assertTrue(under(paths, 'data'), paths)
+        self.assertTrue(under(paths, 'faults'), paths)
         self.assertEqual(under(paths, 'triggers'), [], 'the peer does not serve triggers')
         response = requests.get(
             f'{PRIMARY_URL}/apps/{PEER2_APP}/triggers/docs', timeout=10)
@@ -238,6 +251,34 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
         # The first peer serves triggers: they stay in its App's /docs.
         paths = _get(f'{PRIMARY_URL}/apps/{PEER_APP}/docs')['paths']
         self.assertTrue(under(paths, 'triggers'), paths)
+
+    def assert_not_implemented(self, response):
+        self.assertEqual(response.status_code, 501, response.text)
+        body = response.json()
+        self.assertEqual(body['error_code'], 'not-implemented', body)
+        self.assertEqual(body['parameters']['collection'], 'data', body)
+
+    def test_07_watchers_on_off_resource_are_refused_not_forwarded(self):
+        """A subscription or trigger on the peer App's data answers 501 here."""
+        resource = f'{API_BASE_PATH}/apps/{PEER_APP}/data/pressure'
+        response = requests.post(
+            f'{PRIMARY_URL}/apps/{PEER_APP}/cyclic-subscriptions',
+            json={'resource': resource, 'interval': 'normal', 'duration': 10},
+            timeout=10)
+        self.assert_not_implemented(response)
+        response = requests.post(
+            f'{PRIMARY_URL}/apps/{PEER_APP}/triggers',
+            json={'resource': resource,
+                  'trigger_condition': {'condition_type': 'OnChange'}},
+            timeout=10)
+        self.assert_not_implemented(response)
+        # Anti-vacuous: on a resource served here too, they are forwarded.
+        response = requests.post(
+            f'{PRIMARY_URL}/apps/{PEER_APP}/triggers',
+            json={'resource': f'{API_BASE_PATH}/apps/{PEER_APP}/faults',
+                  'trigger_condition': {'condition_type': 'OnChange'}},
+            timeout=10)
+        self.assertEqual(response.status_code, 201, response.text)
 
 
 @launch_testing.post_shutdown_test()
