@@ -934,6 +934,31 @@ bool RouteRegistry::entity_scoped(const std::string & openapi_path) {
 // register_all - register all routes with cpp-httplib server
 // -----------------------------------------------------------------------------
 
+void RouteRegistry::turn_off_resources(const ResourceSwitches & switches) {
+  if (!switches.any_off()) {
+    return;
+  }
+  for (auto & route : routes_) {
+    const auto resource = ResourceSwitches::resource_of_path(route.path_);
+    if (!resource || switches.on(*resource)) {
+      continue;
+    }
+    ErrorInfo err;
+    err.code = ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED;
+    err.message = "Resource '" + *resource + "' is not supported on this gateway";
+    err.http_status = 404;
+    err.params = nlohmann::json{{"resource", *resource}};
+    // Replaces the handler: nothing behind it runs, so a request is refused
+    // before any peer forwarding, plugin dispatch or body parsing.
+    route.handler_ = [err, renderer = route.error_renderer_](const httplib::Request & /*req*/,
+                                                             httplib::Response & res) {
+      write_typed_error(res, err, renderer);
+    };
+    route.hidden();
+    route.not_supported_ = true;
+  }
+}
+
 void RouteRegistry::register_all(httplib::Server & server, const std::string & api_prefix) const {
   for (const auto & route : routes_) {
     std::string full_path = api_prefix + route.regex_path_;
@@ -1692,6 +1717,10 @@ std::vector<std::string> RouteRegistry::to_endpoint_list(const std::string & api
   std::vector<std::string> endpoints;
   endpoints.reserve(routes_.size());
   for (const auto & route : routes_) {
+    // Mounted, but only to say the resource is not supported: not advertised.
+    if (route.not_supported_) {
+      continue;
+    }
     // Uppercase the method
     std::string method = route.method_;
     std::transform(method.begin(), method.end(), method.begin(), [](unsigned char c) {

@@ -40,6 +40,7 @@
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 namespace ros2_medkit_gateway {
@@ -170,6 +171,7 @@ class HandlerContext {
     , tls_config_(tls_config)
     , auth_manager_(auth_manager)
     , bulk_data_store_(bulk_data_store) {
+    turn_off_features_not_running(resource_switches_, services_);
   }
 
   /// Get the gateway services
@@ -185,6 +187,18 @@ class HandlerContext {
   /// Get authentication configuration
   const AuthConfig & auth_config() const {
     return auth_config_;
+  }
+
+  /// The resources this gateway does not serve: the host's set, plus every
+  /// feature whose manager `services` does not hold, so nothing is served
+  /// without one (issue #797).
+  const ResourceSwitches & resource_switches() const {
+    return resource_switches_;
+  }
+
+  void set_resource_switches(ResourceSwitches switches) {
+    turn_off_features_not_running(switches, services_);
+    resource_switches_ = std::move(switches);
   }
 
   /// Get TLS configuration
@@ -488,6 +502,7 @@ class HandlerContext {
   GatewayServices & services_;
   CorsConfig cors_config_;
   AuthConfig auth_config_;
+  ResourceSwitches resource_switches_;
   TlsConfig tls_config_;
   AuthManager * auth_manager_;
   BulkDataStore * bulk_data_store_;

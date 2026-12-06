@@ -309,6 +309,9 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
     // and it is the only endpoint `docs.enabled` now hides from this list. The
     // `/docs` routes stay listed when the capability is off, because they stay
     // mounted and answer 501: this list says what is mounted, not what is on.
+    // A resource the gateway does not serve at all is the exception (issue
+    // #797): its routes are mounted only to answer 404, and
+    // `to_endpoint_list` leaves them out.
     if (docs_enabled_) {
       endpoints.push_back("GET " + std::string(API_BASE_PATH) + "/swagger-ui");
     }
@@ -319,27 +322,29 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
 
     dto::RootCapabilities capabilities;
     capabilities.discovery = true;
-    capabilities.data_access = true;
-    capabilities.operations = true;
-    capabilities.async_actions = true;
-    capabilities.configurations = true;
-    capabilities.faults = true;
-    capabilities.logs = true;
+    // The same set the routes, entity capabilities and documents read
+    // (issue #797), so a flag is true exactly when the resource is served.
+    const auto & switches = ctx_.resource_switches();
+    capabilities.data_access = switches.on("data");
+    capabilities.operations = switches.on("operations");
+    capabilities.async_actions = switches.on("operations");
+    capabilities.configurations = switches.on("configurations");
+    capabilities.faults = switches.on("faults");
+    capabilities.logs = switches.on("logs");
     const auto * fault_mgr = ctx_.services().fault_manager();
     const auto * transports = ctx_.services().transport_registry();
     const auto * samplers = ctx_.services().sampler_registry();
-    capabilities.bulk_data =
-        ctx_.services().bulk_data_store() != nullptr || (fault_mgr != nullptr && fault_mgr->serves_rosbags());
-    capabilities.cyclic_subscriptions = ctx_.services().subscription_manager() != nullptr && transports != nullptr &&
-                                        !transports->empty() && samplers != nullptr &&
-                                        !samplers->collection_names().empty();
-    capabilities.locking = ctx_.services().lock_manager() != nullptr;
-    capabilities.triggers = ctx_.services().trigger_manager() != nullptr;
-    capabilities.updates = ctx_.services().update_manager() != nullptr;
+    capabilities.bulk_data = switches.on("bulk-data") && (ctx_.services().bulk_data_store() != nullptr ||
+                                                          (fault_mgr != nullptr && fault_mgr->serves_rosbags()));
+    capabilities.cyclic_subscriptions =
+        switches.on("cyclic-subscriptions") && ctx_.services().subscription_manager() != nullptr &&
+        transports != nullptr && !transports->empty() && samplers != nullptr && !samplers->collection_names().empty();
+    capabilities.locking = switches.on("locks");
+    capabilities.triggers = switches.on("triggers");
+    capabilities.updates = switches.on("updates");
     capabilities.authentication = auth_config.enabled;
     capabilities.tls = tls_config.enabled;
-    capabilities.scripts =
-        ctx_.services().script_manager() != nullptr && ctx_.services().script_manager()->has_backend();
+    capabilities.scripts = switches.on("scripts");
     capabilities.aggregation = ctx_.aggregation_manager() != nullptr;
     capabilities.vendor_extensions =
         ctx_.services().plugin_manager() && ctx_.services().plugin_manager()->has_plugins();

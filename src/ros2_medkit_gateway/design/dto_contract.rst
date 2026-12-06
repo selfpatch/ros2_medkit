@@ -670,10 +670,11 @@ Further ``RouteEntry`` knobs shape the published operation:
   payload sent to a gated-off route therefore still answers 400, not the gate's
   status.
 
-  Feature gates the registration cannot see - a handler that answers 501
-  because its own backend is unconfigured, e.g. ``LockHandlers`` without a lock
-  manager - are declared with plain ``errors({501})`` until a handler-level
-  seam exists.
+  A feature whose absence is known at start - no lock manager, trigger
+  manager, update or script backend, fault-trigger engine - is not gated: it
+  is not supported, and ``RouteRegistry::turn_off_resources`` answers its
+  routes with 404 ``x-medkit-resource-not-supported`` and leaves them out of
+  the document (issue #797).
 - ``lock_guarded()`` - this route takes part in entity locking. One call
   publishes all three halves of that contract: the ``X-Client-Id`` request
   header the handler reads, the 409 it answers when the entity's collection is

@@ -294,6 +294,7 @@ if(BUILD_TESTING)
   # four where two are used takes two away from whatever the runner could
   # otherwise have started alongside it.
   set(_TWO_GATEWAY_TESTS
+    test_aggregator_resource_switches
     test_aggregated_function_hosts
     test_peer_cycle_one_worker
     test_fan_out_unhealthy_peer

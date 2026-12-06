@@ -244,7 +244,8 @@ All three appear only on a gateway that has a lock manager. With
 write can be refused for a lock - so the marker, the parameter and the ``409``
 are all absent from that gateway's document, which then matches the
 ``capabilities.locking: false`` its own root reports. The ``/locks`` endpoints
-stay in the document either way and answer ``501``. Pinned by
+are then not supported: they answer ``404`` ``x-medkit-resource-not-supported``
+and are left out of the document too (see :ref:`config-resources`). Pinned by
 ``test_locking_disabled_contract.test.py``.
 
 The marker is applied per route at registration time, not inferred from the
@@ -302,6 +303,6 @@ Error Responses
    * - 409
      - ``lock-broken``
      - Mutating operation blocked by another client's lock
-   * - 501
-     - ``not-implemented``
+   * - 404
+     - ``vendor-error`` / ``x-medkit-resource-not-supported``
      - Locking is disabled on this gateway

@@ -213,13 +213,13 @@ class TestFaultTriggersApi(GatewayTestCase):
             f"/{rule['id']}", timeout=10)
         self.assertEqual(resp.status_code, 204)
 
-    def test_08_engine_absent_answers_501_on_every_verb(self):
-        """No engine is a missing backend, not a missing rule.
+    def test_08_engine_absent_is_not_supported_on_every_verb(self):
+        """No engine means the gateway does not serve fault-triggers (#797).
 
-        The gateway used to answer 404/``resource-not-found`` here, which is the
-        same answer an unknown rule id gets - it told a client to go hunting for
-        an id when what it had to do was turn the feature on. It now answers the
-        gate shape ``/updates`` and ``/triggers`` use.
+        A missing rule is ``resource-not-found``; a missing engine is the
+        resource itself not being served, which every resource the gateway
+        does not serve answers the same way: 404
+        ``x-medkit-resource-not-supported``, naming the resource.
         """
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
@@ -241,8 +241,11 @@ class TestFaultTriggersApi(GatewayTestCase):
             requests.delete(f'{base}/ftr_1', timeout=10),
         ]
         for resp in responses:
-            self.assertEqual(resp.status_code, 501, resp.text)
-            self.assertEqual(resp.json()['error_code'], 'not-implemented')
+            self.assertEqual(resp.status_code, 404, resp.text)
+            body = resp.json()
+            self.assertEqual(body['error_code'], 'vendor-error', body)
+            self.assertEqual(body['vendor_code'], 'x-medkit-resource-not-supported', body)
+            self.assertEqual(body['parameters']['resource'], 'fault-triggers', body)
 
     def test_09_create_error_codes_name_the_failure(self):
         """400, 404 and 409 each carry their own error code.

@@ -186,6 +186,7 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // Create handler context and domain-specific handlers
   handler_ctx_ = std::make_unique<handlers::HandlerContext>(services_, cors_config_, auth_config_, tls_config_,
                                                             auth_manager_.get(), services_.bulk_data_store());
+  handler_ctx_->set_resource_switches(rest_config.resources);
 
   // Create route registry before handlers that need it (HealthHandlers, DocsHandlers).
   // Routes are populated later in setup_routes(), but both handlers only access
@@ -616,13 +617,19 @@ void RESTServer::setup_routes() {
     };
 
     // The engine only exists when the feature is on and at least one plugin is
-    // loaded. That is the same "route mounted, backend absent" shape as the
-    // `/updates` and `/triggers` gates, so it answers the same way they do:
-    // 501 not-implemented. The 404 it used to answer said the *rule collection*
-    // did not exist, which is indistinguishable from an unknown app and told a
-    // client to go looking for an id instead of enabling a feature.
-    auto ft_engine_absent = [ft_json_error](httplib::Response & res) {
-      ft_json_error(res, 501, "fault-trigger engine is not enabled", ERR_NOT_IMPLEMENTED);
+    // loaded. Without it the resource is not supported (issue #797): GatewayNode
+    // marks `fault-triggers` off by the same rule, so
+    // `RouteRegistry::turn_off_resources` answers these routes before they run.
+    // This guard only keeps a null engine from being read should the two rules
+    // ever disagree, and answers what the turned-off route would.
+    auto ft_engine_absent = [](httplib::Response & res) {
+      nlohmann::json err;
+      err["error_code"] = ERR_VENDOR_ERROR;
+      err["vendor_code"] = ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED;
+      err["message"] = "Resource 'fault-triggers' is not supported on this gateway";
+      err["parameters"] = nlohmann::json{{"resource", "fault-triggers"}};
+      res.status = 404;
+      res.set_content(err.dump(2), "application/json");
     };
 
     route_registry_
@@ -649,8 +656,6 @@ void RESTServer::setup_routes() {
             "and auto-clears on recovery.")
         .operation_id("listFaultTriggers")
         .path_param("app_id", "App (entity) the rules are scoped to")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
         // `array of object` said nothing about a rule. The schema now comes
         // from the same descriptor the engine's rule_to_json() field names are
         // documented against.
@@ -715,8 +720,6 @@ void RESTServer::setup_routes() {
         .operation_id("createFaultTrigger")
         .path_param("app_id", "App (entity) to scope the rule to")
         .request_body<dto::FaultTriggerRuleCreateRequest>("Fault-trigger rule definition")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
         .response<dto::FaultTriggerRule>(201, "Created rule")
         .response_header(
             201, openapi::ResponseHeader{"Location",
@@ -752,8 +755,6 @@ void RESTServer::setup_routes() {
         .operation_id("deleteFaultTrigger")
         .path_param("app_id", "App (entity) the rule is scoped to")
         .path_param("trigger_id", "Rule id as returned on create")
-        // 501 when the engine is not running (feature off, or no plugin loaded).
-        .errors({501})
         .response(204, "Deleted");
   }
 
@@ -1539,19 +1540,10 @@ void RESTServer::setup_routes() {
     // attachments variant to emit 201 without re-introducing httplib::Response.
     // The SSE event-stream uses the `reg.sse<>` escape hatch.
     //
-    // Triggers can be optional: if the manager is absent, `.gated_on(...)`
-    // short-circuits the route with the "Triggers not available" SOVD
-    // GenericError. Expressing the gate on the registration instead of inside
-    // each lambda is what puts the 501 into the generated document.
+    // Without a trigger manager the resource is not supported:
+    // `RouteRegistry::turn_off_resources` answers these routes with 404 and
+    // leaves them out of the documents, so no handler here runs without one.
     {
-      auto triggers_available = [this] {
-        return trigger_handlers_ != nullptr;
-      };
-      ErrorInfo triggers_unavailable;
-      triggers_unavailable.code = ERR_NOT_IMPLEMENTED;
-      triggers_unavailable.message = "Triggers not available";
-      triggers_unavailable.http_status = 501;
-
       // SSE events stream - registered before CRUD routes so the more specific
       // path takes precedence in cpp-httplib's first-match routing.
       reg.sse(entity_path + "/triggers/{trigger_id}/events",
@@ -1567,7 +1559,6 @@ void RESTServer::setup_routes() {
           // The frame TriggerManager builds - {timestamp, payload}, no error
           // branch, unlike the subscription stream beside it.
           .success_schema<dto::TriggerEventFrame>()
-          .gated_on(triggers_available, triggers_unavailable)
           // TriggerHandlers::sse_trigger_events answers 503 once the SSE
           // client limit is reached. The recorder cannot reach it: the fixture
           // never opens enough concurrent streams.
@@ -1592,7 +1583,6 @@ void RESTServer::setup_routes() {
               {"multishot", true},
               {"lifetime", 3600}})
           .success_description("Trigger created")
-          .gated_on(triggers_available, triggers_unavailable)
           // TriggerHandlers::post_trigger answers 503 when the trigger engine
           // refuses the rule or the resource subscription fails. The recorder
           // cannot reach it: the fixture's engine accepts every rule.
@@ -1608,7 +1598,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::VIEWER)
           .summary(std::string("List triggers for ") + et.singular)
           .description(std::string("Lists all triggers configured for this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("list") + capitalize(et.singular) + "Triggers");
 
       reg.get<dto::Trigger>(entity_path + "/triggers/{trigger_id}",
@@ -1619,7 +1608,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get trigger for ") + et.singular)
           .description(std::string("Returns details of a specific trigger on this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("get") + capitalize(et.singular) + "Trigger");
 
       reg.put<dto::TriggerUpdateRequest, dto::Trigger>(
@@ -1631,7 +1619,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Update trigger for ") + et.singular)
           .description(std::string("Updates a trigger configuration on this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("update") + capitalize(et.singular) + "Trigger");
 
       reg.del<http::NoContent>(entity_path + "/triggers/{trigger_id}",
@@ -1642,7 +1629,6 @@ void RESTServer::setup_routes() {
           .requires_role(UserRole::OPERATOR)
           .summary(std::string("Delete trigger for ") + et.singular)
           .description(std::string("Deletes a trigger from this ") + et.singular + ".")
-          .gated_on(triggers_available, triggers_unavailable)
           .operation_id(std::string("delete") + capitalize(et.singular) + "Trigger");
     }
 
@@ -1773,7 +1759,7 @@ void RESTServer::setup_routes() {
           // `break_lock` was not requested, `lock-not-breakable` when it was
           // but the existing lock forbids it. Acquire is the only lock verb
           // that can 409 - extend and release answer 400/403/404.
-          .errors({409, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({409})
           .operation_id(std::string("acquire") + capitalize(et.singular) + "Lock");
 
       reg.get<dto::Collection<dto::Lock>>(entity_path + "/locks",
@@ -1787,7 +1773,6 @@ void RESTServer::setup_routes() {
                        ", and a lock on its id held on an entity of another type that has left discovery.")
           .header_param("X-Client-Id", "When provided, the 'owned' field indicates whether this client owns the lock",
                         false, client_id_schema)
-          .errors({501})  // Locking disabled: LockHandlers::check_locking_enabled
           .operation_id(std::string("list") + capitalize(et.singular) + "Locks");
 
       reg.get<dto::Lock>(entity_path + "/locks/{lock_id}",
@@ -1800,7 +1785,6 @@ void RESTServer::setup_routes() {
           .description(std::string("Returns details of a specific lock on this ") + et.singular + ".")
           .header_param("X-Client-Id", "When provided, the 'owned' field indicates whether this client owns the lock",
                         false, client_id_schema)
-          .errors({501})  // Locking disabled: LockHandlers::check_locking_enabled
           .operation_id(std::string("get") + capitalize(et.singular) + "Lock");
 
       reg.put<dto::ExtendLockRequest, http::NoContent>(
@@ -1819,7 +1803,7 @@ void RESTServer::setup_routes() {
           // whether or not authentication is on. 400 and 404 (invalid
           // expiration, no such lock) are in the blanket set already, and 409
           // is deliberately absent - acquire is the only verb that conflicts.
-          .errors({403, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({403})
           .operation_id(std::string("extend") + capitalize(et.singular) + "Lock");
 
       reg.del<http::NoContent>(entity_path + "/locks/{lock_id}",
@@ -1837,7 +1821,7 @@ void RESTServer::setup_routes() {
           // whether or not authentication is on. 400 and 404 (invalid
           // expiration, no such lock) are in the blanket set already, and 409
           // is deliberately absent - acquire is the only verb that conflicts.
-          .errors({403, 501})  // 501: locking disabled, LockHandlers::check_locking_enabled
+          .errors({403})
           .operation_id(std::string("release") + capitalize(et.singular) + "Lock");
     }
 
@@ -1907,7 +1891,7 @@ void RESTServer::setup_routes() {
                                                   false, "application/json"}})
           .success_description("Script uploaded")
           // DefaultScriptProvider::upload_script -> FileTooLarge
-          .errors({413, 501})
+          .errors({413})
           .operation_id(std::string("upload") + capitalize(et.singular) + "Script");
 
       reg.get<dto::ScriptList>(entity_path + "/scripts",
@@ -1919,7 +1903,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("List scripts for ") + et.singular)
           .description(std::string("Lists all diagnostic scripts for this ") + et.singular + ".")
           // DefaultScriptProvider::list_scripts returns no backend error
-          .errors({501})
           .operation_id(std::string("list") + capitalize(et.singular) + "Scripts");
 
       reg.get<dto::ScriptMetadata>(entity_path + "/scripts/{script_id}",
@@ -1931,7 +1914,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("Get script metadata for ") + et.singular)
           .description(std::string("Returns metadata of a specific script for this ") + et.singular + ".")
           // DefaultScriptProvider::get_script -> NotFound / Internal only
-          .errors({501})
           .operation_id(std::string("get") + capitalize(et.singular) + "Script");
 
       reg.del<http::NoContent>(entity_path + "/scripts/{script_id}",
@@ -1943,7 +1925,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Delete script for ") + et.singular)
           .description(std::string("Deletes a diagnostic script from this ") + et.singular + ".")
           // DefaultScriptProvider::delete_script -> ManagedScript / AlreadyRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("delete") + capitalize(et.singular) + "Script");
 
       reg.post<http::Accepted<dto::ScriptExecution>>(
@@ -1969,7 +1951,7 @@ void RESTServer::setup_routes() {
           .body_example(nlohmann::json{{"execution_type", "now"}, {"parameters", nlohmann::json{{"iterations", 3}}}})
           .success_description("Execution started")
           // DefaultScriptProvider::start_execution -> ConcurrencyLimit
-          .errors({429, 501})
+          .errors({429})
           .operation_id(std::string("start") + capitalize(et.singular) + "ScriptExecution");
 
       reg.get<dto::ScriptExecution>(entity_path + "/scripts/{script_id}/executions/{execution_id}",
@@ -1981,7 +1963,6 @@ void RESTServer::setup_routes() {
           .summary(std::string("Get execution status for ") + et.singular)
           .description("Returns the current status of a script execution.")
           // DefaultScriptProvider::get_script -> NotFound / Internal only
-          .errors({501})
           .operation_id(std::string("get") + capitalize(et.singular) + "ScriptExecution");
 
       reg.put<dto::ScriptControlRequest, dto::ScriptExecution>(
@@ -1995,7 +1976,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Terminate script execution for ") + et.singular)
           .description("Sends a control command (e.g., terminate) to a running script execution.")
           // DefaultScriptProvider::control_execution -> NotRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("control") + capitalize(et.singular) + "ScriptExecution");
 
       reg.del<http::NoContent>(entity_path + "/scripts/{script_id}/executions/{execution_id}",
@@ -2007,7 +1988,7 @@ void RESTServer::setup_routes() {
           .summary(std::string("Remove completed execution for ") + et.singular)
           .description("Removes a completed script execution record.")
           // DefaultScriptProvider::delete_execution -> AlreadyRunning
-          .errors({409, 501})
+          .errors({409})
           .operation_id(std::string("remove") + capitalize(et.singular) + "ScriptExecution");
     }
 
@@ -2392,9 +2373,9 @@ void RESTServer::setup_routes() {
   // === Software Updates ===
   //
   // PR-403 commit 22: 8 update routes migrated to typed RouteRegistry API.
-  // The handler instance may be null when no backend plugin is loaded;
-  // `.gated_on(...)` short-circuits every route with a 501 in that case, so the
-  // routes stay in the OpenAPI spec AND the spec declares the 501.
+  // Without updates.enabled and an UpdateProvider plugin the resource is not
+  // supported: `RouteRegistry::turn_off_resources` answers these routes with
+  // 404 and leaves them out of the documents (issue #797).
   //
   // - GET    /updates                          -> Result<UpdateList>
   // - POST   /updates                          -> attachments (201 + Location)
@@ -2404,16 +2385,6 @@ void RESTServer::setup_routes() {
   // - PUT    /updates/{update_id}/execute      -> attachments (202 + Location)
   // - PUT    /updates/{update_id}/automated    -> attachments (202 + Location)
   // - GET    /updates/{update_id}/status       -> Result<UpdateStatus>
-  static const ErrorInfo kUpdate501 = [] {
-    ErrorInfo err;
-    err.code = ERR_NOT_IMPLEMENTED;
-    err.message = "Software updates not available";
-    err.http_status = 501;
-    return err;
-  }();
-  auto updates_available = [this] {
-    return update_handlers_ != nullptr;
-  };
 
   reg.get<dto::UpdateList>("/updates",
                            [this](http::TypedRequest req) -> http::Result<dto::UpdateList> {
@@ -2423,7 +2394,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("List software updates")
       .description("Lists all registered software updates.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("listUpdates")
       .query<dto::UpdateListQuery>();
 
@@ -2438,7 +2408,6 @@ void RESTServer::setup_routes() {
       .summary("Register a software update")
       .description("Registers a new software update descriptor.")
       .success_description("Update registered")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("registerUpdate");
 
   reg.get<dto::UpdateStatus>("/updates/{update_id}/status",
@@ -2449,7 +2418,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Get update status")
       .description("Returns the current status and progress of an update.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("getUpdateStatus");
 
   reg.put<http::Accepted<http::NoContent>>(
@@ -2463,7 +2431,6 @@ void RESTServer::setup_routes() {
       .summary("Prepare update for execution")
       .description("Prepares an update for execution (downloads, validates).")
       .success_description("Update preparation started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2482,7 +2449,6 @@ void RESTServer::setup_routes() {
       .summary("Execute update")
       .description("Starts executing a prepared update.")
       .success_description("Update execution started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2501,7 +2467,6 @@ void RESTServer::setup_routes() {
       .summary("Run automated update")
       .description("Runs a fully automated update (prepare + execute).")
       .success_description("Automated update started")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2517,7 +2482,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::VIEWER)
       .summary("Get update details")
       .description("Returns details of a specific update.")
-      .gated_on(updates_available, kUpdate501)
       .operation_id("getUpdate");
 
   reg.del<http::NoContent>("/updates/{update_id}",
@@ -2528,7 +2492,6 @@ void RESTServer::setup_routes() {
       .requires_role(UserRole::CONFIGURATOR)
       .summary("Delete update")
       .description("Removes an update registration.")
-      .gated_on(updates_available, kUpdate501)
       // 409 when another update is already in progress or this one is being
       // deleted (update_handlers.cpp maps UpdateErrorCode::InProgress and
       // ::Deleting). The recorder cannot reach it: no fixture drives two
@@ -2704,6 +2667,7 @@ void RESTServer::setup_routes() {
   }
 
   // Register all routes with cpp-httplib
+  route_registry_->turn_off_resources(handler_ctx_->resource_switches());
   route_registry_->register_all(*srv, API_BASE_PATH);
 
   // The RBAC table, derived from the registrations just made rather than

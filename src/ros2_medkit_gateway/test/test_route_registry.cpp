@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../src/openapi/route_registry.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
@@ -336,6 +337,97 @@ TEST_F(RouteRegistryTest, RoutesMatchWithAndWithoutTrailingSlash) {
 
   server.stop();
   t.join();
+}
+
+// =============================================================================
+// turn_off_resources - a resource the gateway does not serve (issue #797)
+// =============================================================================
+
+// @verifies REQ_INTEROP_002
+TEST_F(RouteRegistryTest, NotSupportedResourceAnswers404AndIsNotDescribed) {
+  RouteRegistry reg;
+  seed_get(reg, "/apps/{app_id}/data").tag("Data");
+  seed_get(reg, "/apps/{app_id}/data-categories").tag("Data");
+  seed_get(reg, "/apps/{app_id}/operations").tag("Operations");
+  seed_get(reg, "/updates").tag("Updates");
+  seed_get(reg, "/health").tag("Server");
+
+  ros2_medkit_gateway::ResourceSwitches switches;
+  switches.turn_off("data");
+  switches.turn_off("updates");
+  reg.turn_off_resources(switches);
+
+  // Out of the document and of the root endpoint list; the rest untouched.
+  const auto paths = reg.to_openapi_paths();
+  EXPECT_FALSE(paths.contains("/apps/{app_id}/data"));
+  EXPECT_FALSE(paths.contains("/apps/{app_id}/data-categories"));
+  EXPECT_FALSE(paths.contains("/updates"));
+  EXPECT_TRUE(paths.contains("/apps/{app_id}/operations"));
+  EXPECT_TRUE(paths.contains("/health"));
+  const auto endpoints = reg.to_endpoint_list("/api/v1");
+  EXPECT_EQ(endpoints, (std::vector<std::string>{"GET /api/v1/apps/{app_id}/operations", "GET /api/v1/health"}));
+
+  httplib::Server server;
+  reg.register_all(server, "/api/v1");
+  int port = server.bind_to_any_port("127.0.0.1");
+  std::thread t([&server]() {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+  httplib::Client cli("127.0.0.1", port);
+
+  // Still mounted, so the gateway itself answers, naming the resource.
+  for (const auto & [path, resource] :
+       std::vector<std::pair<std::string, std::string>>{{"/api/v1/apps/a1/data", "data"},
+                                                        {"/api/v1/apps/a1/data-categories", "data"},
+                                                        {"/api/v1/updates", "updates"}}) {
+    auto res = cli.Get(path);
+    ASSERT_TRUE(res) << path;
+    EXPECT_EQ(res->status, 404) << path;
+    const auto body = json::parse(res->body);
+    EXPECT_EQ(body["error_code"], "vendor-error") << path;
+    EXPECT_EQ(body["vendor_code"], "x-medkit-resource-not-supported") << path;
+    EXPECT_EQ(body["parameters"]["resource"], resource) << path;
+  }
+  auto served = cli.Get("/api/v1/apps/a1/operations");
+  ASSERT_TRUE(served);
+  EXPECT_EQ(served->status, 200);
+
+  server.stop();
+  t.join();
+}
+
+TEST(ResourceSwitchesTest, ResourceOfPathCoversEntityCollectionsAndServerResources) {
+  using ros2_medkit_gateway::ResourceSwitches;
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/data/{data_id}"), "data");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/components/{component_id}/data-groups"), "data");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/areas/{area_id}/bulk-data/{category_id}"), "bulk-data");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/functions/{function_id}/cyclic-subscriptions"),
+            "cyclic-subscriptions");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/fault-triggers/{trigger_id}"), "fault-triggers");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/locks/{lock_id}"), "locks");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/faults/stream"), "faults");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/updates/{update_id}/status"), "updates");
+  // Not a resource: the entity itself, its relations and documents, other roots.
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/docs"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/is-located-on"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/{entity_path}/docs"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/health"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/"), std::nullopt);
+}
+
+TEST(ResourceSwitchesTest, OnFollowsTheResourceASegmentBelongsTo) {
+  ros2_medkit_gateway::ResourceSwitches switches;
+  EXPECT_FALSE(switches.any_off());
+  switches.turn_off("data");
+  EXPECT_FALSE(switches.on("data"));
+  EXPECT_FALSE(switches.on("data-categories"));
+  EXPECT_FALSE(switches.on("data-groups"));
+  EXPECT_TRUE(switches.on("operations"));
+  // A name no resource covers is never off (relations, plugin x- names).
+  EXPECT_TRUE(switches.on("is-located-on"));
+  EXPECT_TRUE(switches.on("x-medkit-graph"));
 }
 
 // =============================================================================

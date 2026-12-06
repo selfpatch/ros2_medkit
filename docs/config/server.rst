@@ -921,8 +921,8 @@ Configure condition-based push notifications for resource changes.
    * - ``triggers.enabled``
      - bool
      - ``true``
-     - Enable/disable the trigger subsystem. When disabled, trigger endpoints
-       return HTTP 501.
+     - Enable/disable the trigger subsystem. When disabled, triggers are not
+       supported: see :ref:`config-resources`.
    * - ``triggers.max_triggers``
      - int
      - ``1000``
@@ -980,7 +980,8 @@ plugin is loaded; with no plugins these parameters do nothing.
    * - ``fault_triggers.enabled``
      - bool
      - ``true``
-     - Master switch for the rule engine.
+     - Master switch for the rule engine. With it off, or with no plugin
+       loaded, ``fault-triggers`` is not supported: see :ref:`config-resources`.
    * - ``fault_triggers.poll_interval_ms``
      - int
      - ``1000``
@@ -1371,10 +1372,9 @@ the backend functionality (see `Plugin Framework`_ above).
    * - ``updates.enabled``
      - bool
      - ``false``
-     - Enable/disable the software updates backend. The ``/updates`` routes are
-       always registered and always documented; when this is ``false`` - or when
-       no ``UpdateProvider`` plugin is loaded - every one of them answers
-       ``501``.
+     - Enable/disable the software updates backend. When this is ``false`` -
+       or when no ``UpdateProvider`` plugin is loaded - updates are not
+       supported: see :ref:`config-resources`.
 
 Example:
 
@@ -1492,8 +1492,9 @@ Scripts
 -------
 
 Diagnostic scripts: upload, manage, and execute scripts on entities. Set
-``scripts.scripts_dir`` to a directory path to enable the feature. When left
-empty, all script endpoints return HTTP 501.
+``scripts.scripts_dir`` to a directory path (or load a ``ScriptProvider``
+plugin) to enable the feature. Without either, scripts are not supported: see
+`Resources`_.
 
 .. list-table::
    :header-rows: 1
@@ -1558,7 +1559,8 @@ components and apps to prevent concurrent modification.
    * - ``locking.enabled``
      - bool
      - ``true``
-     - Enable the LockManager and lock endpoints
+     - Enable the LockManager and lock endpoints. When ``false``, locks are not
+       supported: see :ref:`config-resources`.
    * - ``locking.default_max_expiration``
      - int
      - ``3600``
@@ -1586,6 +1588,32 @@ components and apps to prevent concurrent modification.
 
 Per-entity overrides are configured in the manifest ``lock:`` section.
 See :doc:`manifest-schema` and :doc:`/api/locking`.
+
+.. _config-resources:
+
+Resources
+---------
+
+A gateway that does not serve a resource treats it as not supported:
+
+- every route of the resource answers ``404`` with ``error_code``
+  ``vendor-error``, ``vendor_code`` ``x-medkit-resource-not-supported`` and
+  the resource's name in ``parameters.resource``;
+- no entity lists it in ``capabilities`` or links to it, and its scoped
+  ``/docs`` answers ``404``;
+- the root ``/docs`` document and the root ``endpoints`` list leave it out,
+  and its root ``capabilities`` flag is ``false``.
+
+A feature is not supported this way when it does not run: ``triggers``
+(``triggers.enabled``), ``fault-triggers`` (``fault_triggers.enabled`` and a
+loaded plugin), ``locks`` (``locking.enabled``), ``updates``
+(``updates.enabled`` and an ``UpdateProvider`` plugin) and ``scripts`` (a
+``scripts.scripts_dir`` or a ``ScriptProvider`` plugin).
+
+This is decided once at start. On an aggregator it also applies to the
+entities of its peers: the request reaches the aggregator first, so a resource
+it does not serve is refused there and left out of the peer's entity details
+it forwards.
 
 See Also
 --------

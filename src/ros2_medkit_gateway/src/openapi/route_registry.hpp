@@ -32,6 +32,7 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
@@ -363,8 +364,9 @@ class RouteEntry {
   /// lock-less gateway still describes lock behaviour.
   ///
   /// The lock CRUD's own `X-Client-Id` is declared with plain `header_param()`
-  /// and stays: those routes are served either way and answer 501, and their
-  /// header is the lock API's own input rather than a claim about how locks
+  /// and stays: with locking on those routes are served and documented, and
+  /// with it off they are not supported and out of the document altogether
+  /// (issue #797). Their header is the lock API's own input rather than a claim about how locks
   /// affect some other route.
   RouteEntry & lock_client_header(const std::string & desc);
 
@@ -454,6 +456,9 @@ class RouteEntry {
   HandlerFn handler_;
   bool deprecated_{false};
   bool hidden_{false};
+  /// Set by `RouteRegistry::turn_off_resources`: the resource is not served,
+  /// so the route is also left out of the root endpoint list.
+  bool not_supported_{false};
   /// Set by mark_alternates(); emitted as `x-medkit-alternates: true`.
   bool alternates_{false};
   /// Set by mark_partial_content(); emitted as `x-medkit-partial-content: true`.
@@ -797,6 +802,14 @@ class RouteRegistry {
   // ---------------------------------------------------------------------------
   // Registry-level operations.
   // ---------------------------------------------------------------------------
+
+  /// Answer 404 `x-medkit-resource-not-supported` on every route of a
+  /// resource this gateway does not serve, and leave those routes out of the
+  /// root document and the root endpoint list. They stay mounted, so the
+  /// request is answered by the gateway rather than falling through to the
+  /// router's generic 404, and the RBAC table still covers them. Call before
+  /// `register_all`.
+  void turn_off_resources(const ResourceSwitches & switches);
 
   /// Register all routes with cpp-httplib server.
   void register_all(httplib::Server & server, const std::string & api_prefix) const;
