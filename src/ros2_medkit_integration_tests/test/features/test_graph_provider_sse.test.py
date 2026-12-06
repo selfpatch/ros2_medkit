@@ -34,8 +34,8 @@ that a float metric value changed between two SSE frames (greenwave's ~1 Hz
 cadence and the document's per-request ``timestamp`` field would make that
 assertion pass or fail for the wrong reason). Instead it asserts the
 ``metrics_status`` field's ``pending`` -> ``active`` transition, which is a
-one-way, stable liveness proof: the edge starts ``pending`` (greenwave has
-not started yet - see ``GREENWAVE_DELAY_SEC``) and is only ever able to
+one-way, stable liveness proof: the edge starts ``pending`` (greenwave
+monitors nothing until the test adds the topic) and is only ever able to
 become ``active`` once real ``/diagnostics`` data has arrived.
 """
 
@@ -54,6 +54,7 @@ import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
+from ros2_medkit_test_utils.greenwave import add_greenwave_topic
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
     create_gateway_node,
@@ -82,12 +83,6 @@ FUNCTION_ID_OVERRIDE_KEY = (
 EXPECTED_FREQUENCY_HZ = 2.0
 
 DEMO_DELAY_SEC = 2.0
-# greenwave_monitor resolves its monitored topics ONCE at startup - see
-# create_greenwave_node's docstring - so it must start strictly after the
-# demo pair is already publishing. Because this suite's whole point is to
-# observe the pending -> active transition, it deliberately opens the SSE
-# subscription BEFORE this timer fires.
-GREENWAVE_DELAY_SEC = 10.0
 
 
 def _get_graph_plugin_path():
@@ -156,13 +151,8 @@ def generate_test_description():
     demo_pair = create_demo_nodes(['temp_sensor', 'temp_monitor'])
     demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_pair)
 
-    greenwave_timer = TimerAction(
-        period=GREENWAVE_DELAY_SEC,
-        actions=[create_greenwave_node(
-            monitored_topics=[PRIMARY_TOPIC],
-            name=GREENWAVE_NODE_NAME,
-        )],
-    )
+    # The topic is added in test_01, after the stream showed the edge pending.
+    greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
 
     gateway_node = create_gateway_node(
         extra_params={
@@ -178,7 +168,7 @@ def generate_test_description():
     launch_description = LaunchDescription([
         gateway_node,
         demo_timer,
-        greenwave_timer,
+        greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -232,10 +222,9 @@ class TestGraphProviderSse(GatewayTestCase):
     def test_01_sse_stream_carries_graph_document_and_pending_becomes_active(self):
         """Create a cyclic subscription and observe the edge go pending -> active.
 
-        The subscription is opened immediately (well before
-        ``GREENWAVE_DELAY_SEC`` elapses), so the very first frames carrying
-        this edge must show it ``pending``; only once greenwave_monitor has
-        started and warmed up should later frames show it ``active``. Both
+        greenwave_monitor monitors nothing until the test adds the topic, so
+        the frames show the edge ``pending`` first; the topic is added only
+        then, and later frames must show it ``active``. Both
         observations coming from the SAME SSE stream is the point of this
         test - it proves the sampler serves live, not frozen, data.
 
@@ -301,17 +290,16 @@ class TestGraphProviderSse(GatewayTestCase):
         thread = threading.Thread(target=collect_events, daemon=True)
         thread.start()
 
-        # Must clear GREENWAVE_DELAY_SEC (10s) plus warmup for the first
-        # useful greenwave sample, so budget generously past that.
+        self.assertTrue(
+            seen_pending.wait(timeout=30.0),
+            f'Never observed the primary edge as pending; stream error(s): {errors}',
+        )
+        add_greenwave_topic(PRIMARY_TOPIC, name=GREENWAVE_NODE_NAME)
+        # Warmup for the first useful greenwave sample after the add.
         transitioned = stop_event.wait(timeout=45.0)
         thread.join(timeout=5)
 
         self.assertEqual(errors, [], f'SSE stream error(s): {errors}')
-        self.assertTrue(
-            seen_pending.is_set(),
-            'Never observed the primary edge as pending - expected before '
-            'greenwave_monitor starts',
-        )
         self.assertTrue(
             seen_active.is_set(),
             'Never observed the primary edge become active - greenwave_monitor '
@@ -338,6 +326,7 @@ class TestGraphProviderSse(GatewayTestCase):
         )
 
         connected = threading.Event()
+        first_frame = threading.Event()
         stream_ended = threading.Event()
         errors = []
 
@@ -345,8 +334,10 @@ class TestGraphProviderSse(GatewayTestCase):
             try:
                 with requests.get(events_url, stream=True, timeout=20) as resp:
                     connected.set()
-                    for _line in resp.iter_lines(decode_unicode=True):
-                        pass  # Drain until the server closes the connection.
+                    # Drain until the server closes the connection.
+                    for line in resp.iter_lines(decode_unicode=True):
+                        if line and line.startswith('data: '):
+                            first_frame.set()
             except requests.exceptions.RequestException as exc:
                 errors.append(str(exc))
             finally:
@@ -357,9 +348,11 @@ class TestGraphProviderSse(GatewayTestCase):
         thread.start()
         self.assertTrue(connected.wait(timeout=10), 'SSE stream never connected')
 
-        # Give the stream a brief moment to have emitted at least one frame
-        # before we delete out from under it.
-        stream_ended.wait(timeout=1.0)
+        # The delete must cut a stream that is carrying frames.
+        self.assertTrue(
+            first_frame.wait(timeout=10),
+            f'SSE stream carried no frame; stream error(s): {errors}',
+        )
 
         del_response = requests.delete(
             f'{self.BASE_URL}/functions/{FUNCTION_ID}'
