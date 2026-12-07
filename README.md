@@ -186,7 +186,7 @@ ros2_medkit builds on them. It reads `/diagnostics` too, so keep your `diagnosti
 
 - [Documentation](https://selfpatch.github.io/ros2_medkit/) and the [step-by-step tutorial](https://selfpatch.github.io/ros2_medkit/getting_started.html)
 - [REST API reference](https://selfpatch.github.io/ros2_medkit/api/rest.html), and the live OpenAPI docs at `localhost:8080/api/v1/docs`
-- [Examples](examples/README.md) - complete setups that run as they are, starting with a Husarion Panther or Lynx in Gazebo
+- [Examples](examples/README.md) - complete setups that run as they are: a Husarion Panther or Lynx in Gazebo, and a simulated SO-101 arm with a LeRobot policy
 
 ## Contributing
 
