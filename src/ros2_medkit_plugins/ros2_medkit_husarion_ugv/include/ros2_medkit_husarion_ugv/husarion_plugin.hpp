@@ -100,6 +100,7 @@ class HusarionPlugin : public ros2_medkit_gateway::GatewayPlugin,
   void on_charging(const husarion_ugv_msgs::msg::ChargingStatus & msg);
   void on_system(const husarion_ugv_msgs::msg::SystemStatus & msg);
   void on_tick();
+  void update_missing_drivers(std::chrono::steady_clock::time_point now);
   void on_report_tick();
 
   /// Sets an item value and its receive time. Caller holds state_mutex_.
