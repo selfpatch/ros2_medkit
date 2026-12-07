@@ -276,6 +276,28 @@ TEST_F(LogBridgeTest, GenerateFaultCode_LongMessageStopsAtAWholeWordWithin64) {
   EXPECT_GT(9 + next_end + 9, 64u) << words;
 }
 
+TEST_F(LogBridgeTest, GenerateFaultCode_WordsFillExactly64) {
+  // LOG_CTRL_ (9) + 46 characters of words + _<HASH> (9) = 64: the last word
+  // fits exactly and must be kept.
+  auto node = std::make_shared<LogBridgeNode>();
+  const std::string msg = "Failed to make progress because costmap is bad";
+  const auto code = node->generate_fault_code("/ctrl", msg);
+  EXPECT_EQ(code, "LOG_CTRL_FAILED_TO_MAKE_PROGRESS_BECAUSE_COSTMAP_IS_BAD_" +
+                      LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(msg)));
+  EXPECT_EQ(code.size(), 64u);
+  // One more letter and BAD no longer fits.
+  const auto longer = node->generate_fault_code("/ctrl", msg + "x");
+  EXPECT_EQ(longer.rfind("LOG_CTRL_FAILED_TO_MAKE_PROGRESS_BECAUSE_COSTMAP_IS_", 0), 0u) << longer;
+  EXPECT_EQ(longer.size(), 60u) << longer;
+  // With no node part (a source that upper-snakes to nothing) the words have
+  // 64 - LOG_ - _<HASH> = 51 characters, and 51 exactly fit.
+  const std::string msg51 = msg + " okay";
+  const auto bare = node->generate_fault_code("/", msg51);
+  EXPECT_EQ(bare, "LOG_FAILED_TO_MAKE_PROGRESS_BECAUSE_COSTMAP_IS_BAD_OKAY_" +
+                      LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(msg51)));
+  EXPECT_EQ(bare.size(), 64u);
+}
+
 TEST_F(LogBridgeTest, GenerateFaultCode_NonAsciiWordsAreSkippedNotMangled) {
   auto node = std::make_shared<LogBridgeNode>();
   // "température" has a non-ASCII letter: it is left out, not cut to TEMP_RATURE.
@@ -314,13 +336,39 @@ TEST_F(LogBridgeTest, GenerateFaultCode_ContractionKeepsItsMeaning) {
   EXPECT_EQ(plain.substr(plain.size() - 8), code.substr(code.size() - 8));
 }
 
-TEST_F(LogBridgeTest, JoinContractions_OnlyBetweenTwoLetters) {
+TEST_F(LogBridgeTest, JoinContractions_OnlyAfterTwoLettersAndBeforeOne) {
   EXPECT_EQ(LogBridgeNode::join_contractions("can't"), "cant");
   EXPECT_EQ(LogBridgeNode::join_contractions("isn\u2019t"), "isnt");
   EXPECT_EQ(LogBridgeNode::join_contractions("'quoted' text"), "'quoted' text");
   EXPECT_EQ(LogBridgeNode::join_contractions("robots' state"), "robots' state");
   EXPECT_EQ(LogBridgeNode::join_contractions("value '5'"), "value '5'");
   EXPECT_EQ(LogBridgeNode::join_contractions("\u2019x"), "\u2019x");
+  // A lone letter before the apostrophe is not joined: it varies per occurrence.
+  EXPECT_EQ(LogBridgeNode::join_contractions("Host A's link"), "Host A's link");
+  EXPECT_EQ(LogBridgeNode::join_contractions("Host B\u2019s link"), "Host B\u2019s link");
+  EXPECT_EQ(LogBridgeNode::join_contractions("I'm"), "I'm");
+  EXPECT_EQ(LogBridgeNode::join_contractions("it's"), "its");
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_LoneLetterPossessiveKeepsOneCode) {
+  // From /net_monitor: the host letter varies, the message format does not.
+  auto node = std::make_shared<LogBridgeNode>();
+  const auto a = node->generate_fault_code("/net_monitor", "Host A's link is down");
+  const auto b = node->generate_fault_code("/net_monitor", "Host B's link is down");
+  const auto c = node->generate_fault_code("/net_monitor", "Host C\u2019s link is down");
+  EXPECT_EQ(a, b);
+  EXPECT_EQ(a, "LOG_NET_MONITOR_HOST_LINK_IS_DOWN_" + LogBridgeNode::fnv1a_hex("host link is down"));
+  // Main's code for these lines ends in the same hash.
+  auto old = make_node_with({rclcpp::Parameter("readable_codes", false)});
+  EXPECT_EQ(old->generate_fault_code("/net_monitor", "Host A's link is down"),
+            "LOG_NET_MONITOR_" + LogBridgeNode::fnv1a_hex("host link is down"));
+  // The typographic apostrophe is not joined either, so no host letter is
+  // spelled into the words. Its hash is main's: the template keeps U+2019 as a
+  // non-ASCII byte, so "c\u2019s" is a word there and main already gives one
+  // hash per host for this spelling. This change does not alter that.
+  EXPECT_EQ(c.rfind("LOG_NET_MONITOR_HOST_LINK_IS_DOWN_", 0), 0u) << c;
+  const auto old_c = old->generate_fault_code("/net_monitor", "Host C\u2019s link is down");
+  EXPECT_EQ(c.substr(c.size() - 8), old_c.substr(old_c.size() - 8));
 }
 
 TEST_F(LogBridgeTest, CodeWords_WholeWordsWithinTheBudget) {

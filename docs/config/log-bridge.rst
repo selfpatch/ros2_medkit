@@ -77,10 +77,24 @@ Parameters
        character is left out, so a message in another script gets no words.
        The words fill what the node name leaves of the 64 characters, so a long
        node name gets fewer words or none. The words are normalized like the
-       message the hash is made from, except that an apostrophe between two
-       letters joins them (``can't`` becomes ``CANT``, not ``CAN``), so
-       ``can't`` and ``can`` no longer share a code. ``false`` gives the ``<PREFIX>_<NODE>_<HASH>``
-       codes of earlier releases.
+       message the hash is made from: numbers and lone letters are dropped,
+       and letters are kept wherever they come from, so the words of a path
+       (``Failed to open /home/robot/maps/warehouse.yaml`` gives
+       ``FAILED_TO_OPEN_HOME_ROBOT_MAPS``) and the letters of a hex value can
+       be in the code. The one difference is an apostrophe with at least two
+       letters before it and a letter after it, which joins them (``can't``
+       becomes ``CANT``, not ``CAN``), so messages that differ only in a
+       contraction ending in one letter (``can't`` and ``can``) no longer share
+       a code. ``Host A's link is down`` is not joined, so it keeps one code for
+       every host.
+
+       Because the code now holds words of the message, a fault manager
+       pattern with ``*`` on both sides can match a log fault by its message:
+       ``*_COMM_*`` matches ``LOG_SERIAL_DRIVER_LOST_COMM_WITH_MOTOR_CONTROLLER_<HASH>``
+       (``/serial_driver`` logging ``Lost comm with motor controller``), so a
+       hierarchical rule with ``mute_symptoms`` mutes it. Check such patterns,
+       or anchor them (``MOTOR_COMM_*``). ``false`` gives the
+       ``<PREFIX>_<NODE>_<HASH>`` codes of earlier releases.
    * - ``exclude_nodes``
      - ``[]``
      - Node names whose logs are ignored.

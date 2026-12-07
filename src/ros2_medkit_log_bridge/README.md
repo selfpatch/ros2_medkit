@@ -33,7 +33,8 @@ above a severity floor to the FaultManager:
 - `fault_code` is auto-generated as `<PREFIX>_<NODE>_<WORDS>_<HASH>`, for
   example `LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_e9897eb8`. `<HASH>` is a fixed
   FNV-1a 32-bit digest (8 lowercase hex) of a normalized message template
-  (numbers / hex / paths stripped, isolated single ASCII letters dropped) so the
+  (numbers and punctuation, slashes included, become separators; isolated single
+  ASCII letters dropped; the letters of path words and hex values are kept) so the
   same logical message maps to the same code across occurrences. Every character
   outside ASCII is kept as part of a word: letters (Japanese, Arabic, accented
   Latin...), so messages in any language get their own codes, and symbols too
@@ -44,17 +45,22 @@ above a severity floor to the FaultManager:
   without opening the fault. They are whole words only, and only words made of
   ASCII letters: a word with any other character is skipped, so a message in
   another script has no `<WORDS>` and keeps `<PREFIX>_<NODE>_<HASH>`. One
-  difference from the template: an apostrophe between two letters (`'` or `’`)
-  joins them, so `Can't accept new action goals` gives `CANT_ACCEPT_...`. The
+  difference from the template: an apostrophe (`'` or `’`) with at least two
+  letters before it and a letter after it joins them, so `Can't accept new action goals` gives `CANT_ACCEPT_...`. The
   template splits it into `can t` and drops the lone `t`, which would read
-  `CAN_ACCEPT`, the opposite. So occurrences of one message keep one code, as
-  before, and the only messages that shared a code and no longer do are a
-  contraction and the same text without it (`can't` and `can`). The 8-hex hash is never truncated. Within
+  `CAN_ACCEPT`, the opposite. A lone letter before it is not joined: `Host A's
+  link is down` and `Host B's link is down` keep one code. So occurrences of one
+  message keep one code, as before, and the only messages that shared a code and
+  no longer do differ in a contraction ending in one letter (`can't` and `can`).
+  The 8-hex hash is never truncated. Within
   the 64-char cap the node part comes first (trimmed only when it alone does not
   fit), and the words fill what is left, stopping before the first word that
   does not fit; a long node name therefore gets fewer words or none.
-  `readable_codes: false` drops `<WORDS>` and gives the codes of earlier
-  releases.
+  With words in the code, a fault manager pattern with `*` on both sides can
+  match a log fault by its message: `*_COMM_*` matches
+  `LOG_SERIAL_DRIVER_LOST_COMM_WITH_MOTOR_CONTROLLER_<HASH>`, so a hierarchical
+  rule with `mute_symptoms` mutes it. `readable_codes: false` drops `<WORDS>` and
+  gives the codes of earlier releases.
 
 ### Namespaced nodes
 

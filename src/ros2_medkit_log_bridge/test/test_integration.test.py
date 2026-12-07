@@ -105,12 +105,30 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
+    # A bridge with readable_codes off: the way back for a fault manager config
+    # written for the old codes. Scoped to one node so it adds no faults to the
+    # other tests; the default bridge also reports that node, with words.
+    legacy_codes_bridge_node = launch_ros.actions.Node(
+        package='ros2_medkit_log_bridge',
+        executable='log_bridge_node',
+        name='log_bridge_legacy_codes',
+        output='screen',
+        parameters=[{
+            'report_cooldown_sec': 0.0,
+            'readable_codes': False,
+            'include_only_nodes': ['/legacy_driver'],
+        }],
+        sigterm_timeout='30',
+        sigkill_timeout='15',
+    )
+
     return (
         LaunchDescription([
             fault_manager_node,
             log_bridge_node,
             bad_params_bridge_node,
             resolving_bridge_node,
+            legacy_codes_bridge_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {
@@ -165,11 +183,11 @@ class TestLogBridgeIntegration(unittest.TestCase):
         # discovered us yet, the first log we publish is dropped before the
         # subscription exists and its fault never appears (the later tests still
         # pass because discovery has completed by then). Poll the matched
-        # subscription count instead: all three bridges subscribe to /rosout.
+        # subscription count instead: all four bridges subscribe to /rosout.
         deadline = time.time() + 15.0
-        while cls.rosout_pub.get_subscription_count() < 3 and time.time() < deadline:
+        while cls.rosout_pub.get_subscription_count() < 4 and time.time() < deadline:
             rclpy.spin_once(cls.node, timeout_sec=0.1)
-        assert cls.rosout_pub.get_subscription_count() >= 3, \
+        assert cls.rosout_pub.get_subscription_count() >= 4, \
             'the log bridges did not subscribe to /rosout within the timeout'
 
     @classmethod
@@ -276,6 +294,25 @@ class TestLogBridgeIntegration(unittest.TestCase):
         self.assertIsNotNone(
             fault, 'expected a LOG_CELL_7_LINE_B_STATION_03_QA_EDGE_* fault')
         self.assertIn(fqn, list(fault.reporting_sources))
+
+    def test_05_readable_codes_off_gives_the_old_code(self):
+        """readable_codes: false reports the exact LOG_<NODE>_<HASH> code."""
+        # FNV-1a 32 of the template 'serial link timed out' (the 42 drops).
+        legacy = 'LOG_LEGACY_DRIVER_3641aeac'
+        readable = 'LOG_LEGACY_DRIVER_SERIAL_LINK_TIMED_OUT_3641aeac'
+        deadline = time.time() + 25.0
+        codes = set()
+        while time.time() < deadline and not {legacy, readable} <= codes:
+            self.publish_log('legacy_driver', LOG_ERROR,
+                             'serial link timed out (42)')
+            codes = {f.fault_code for f in self.list_faults()}
+            time.sleep(0.4)
+        self.assertIn(legacy, codes)
+        # The default bridge saw the same line: same hash, with words.
+        self.assertIn(readable, codes)
+        self.assertEqual(
+            sorted(c for c in codes if c.startswith('LOG_LEGACY_DRIVER_')),
+            sorted([legacy, readable]))
 
 
 @launch_testing.post_shutdown_test()
