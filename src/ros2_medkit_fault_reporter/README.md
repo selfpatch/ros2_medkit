@@ -148,7 +148,7 @@ is NaN, infinite or not positive becomes 1.0. These last two are not logged.
 
 ## Delivery
 
-`report()` and `report_passed()` return at once. The reporter keeps each request until the
+`report()`, `report_passed()` and `report_passed_unfiltered()` return at once. The reporter keeps each request until the
 FaultManager answers it, and sends it again when no response comes within `ack_timeout_sec`. After
 `max_attempts` requests it logs a warning that names the fault code and drops the report. A client
 can see the service as ready before the server has matched it, and a request sent then is lost. This

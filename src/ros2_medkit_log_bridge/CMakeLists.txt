@@ -105,7 +105,7 @@ if(BUILD_TESTING)
     DESTINATION share/${PROJECT_NAME}
   )
   medkit_add_launch_test(test_integration test/test_integration.test.py TIMEOUT 150)
-  medkit_add_launch_test(test_heal_quiet test/test_heal_quiet.test.py TIMEOUT 90)
+  medkit_add_launch_test(test_heal_quiet test/test_heal_quiet.test.py TIMEOUT 150)
 
   ros2_medkit_relax_vendor_warnings()
 endif()

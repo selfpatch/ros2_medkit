@@ -116,8 +116,10 @@ class LogBridgeNode : public rclcpp::Node {
 
   /// Fetch (or lazily create) the per-source FaultReporter for an originating
   /// node, so the fault's source_id is the node that logged, not the bridge.
-  /// Bounded by max_tracked_nodes_ with LRU eviction. Exposed for unit testing.
-  ros2_medkit_fault_reporter::FaultReporter * reporter_for(const std::string & source_id);
+  /// Bounded by max_tracked_nodes_ with LRU eviction. With `touch` false a
+  /// tracked reporter keeps its place in the LRU order (the heal timer looks up
+  /// reporters without a new line from their node). Exposed for unit testing.
+  ros2_medkit_fault_reporter::FaultReporter * reporter_for(const std::string & source_id, bool touch = true);
 
   /// Number of currently tracked per-node reporters. Exposed for unit testing.
   size_t tracked_reporter_count();
@@ -179,6 +181,9 @@ class LogBridgeNode : public rclcpp::Node {
     rclcpp::Time last_seen;
   };
   std::unordered_map<std::string, SeenCode> seen_;
+  /// Whether a code last seen at `last_seen` is quiet at `now`: the one window
+  /// check of quiet_codes and heal_quiet_codes.
+  bool is_quiet(const rclcpp::Time & last_seen, const rclcpp::Time & now) const;
   std::mutex seen_mutex_;
   rclcpp::TimerBase::SharedPtr heal_timer_;
 

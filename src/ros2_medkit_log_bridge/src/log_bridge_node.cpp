@@ -327,15 +327,15 @@ void LogBridgeNode::note_seen(const std::string & fault_code, const std::string 
   seen_[fault_code] = SeenCode{source_id, now};
 }
 
+bool LogBridgeNode::is_quiet(const rclcpp::Time & last_seen, const rclcpp::Time & now) const {
+  return heal_after_sec_ > 0.0 && (now - last_seen) >= rclcpp::Duration::from_seconds(heal_after_sec_);
+}
+
 std::vector<std::pair<std::string, std::string>> LogBridgeNode::quiet_codes(const rclcpp::Time & now) {
   std::vector<std::pair<std::string, std::string>> quiet;
-  if (heal_after_sec_ <= 0.0) {
-    return quiet;
-  }
-  const auto window = rclcpp::Duration::from_seconds(heal_after_sec_);
   std::lock_guard<std::mutex> lock(seen_mutex_);
   for (const auto & [fault_code, seen] : seen_) {
-    if ((now - seen.last_seen) >= window) {
+    if (is_quiet(seen.last_seen, now)) {
       quiet.emplace_back(fault_code, seen.source_id);
     }
   }
@@ -343,21 +343,17 @@ std::vector<std::pair<std::string, std::string>> LogBridgeNode::quiet_codes(cons
 }
 
 size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
-  if (heal_after_sec_ <= 0.0) {
-    return 0;
-  }
-  const auto window = rclcpp::Duration::from_seconds(heal_after_sec_);
   size_t sent = 0;
   // Held for the whole pass: a line logged meanwhile waits in note_seen, so a
   // code is never healed after an occurrence that has already been counted.
   std::lock_guard<std::mutex> lock(seen_mutex_);
   for (auto it = seen_.begin(); it != seen_.end();) {
     const std::string & fault_code = it->first;
-    if ((now - it->second.last_seen) < window) {
+    if (!is_quiet(it->second.last_seen, now)) {
       ++it;
       continue;
     }
-    auto * reporter = reporter_for(it->second.source_id);
+    auto * reporter = reporter_for(it->second.source_id, /*touch=*/false);
     // The reporter drops a report while it does not see the fault manager
     // service (it is starting or restarting). Keep the code; the next pass
     // sends its PASSED.
@@ -391,10 +387,13 @@ size_t LogBridgeNode::tracked_seen_count() {
   return seen_.size();
 }
 
-ros2_medkit_fault_reporter::FaultReporter * LogBridgeNode::reporter_for(const std::string & source_id) {
+ros2_medkit_fault_reporter::FaultReporter * LogBridgeNode::reporter_for(const std::string & source_id, bool touch) {
   std::lock_guard<std::mutex> lock(reporters_mutex_);
   auto it = reporters_.find(source_id);
   if (it != reporters_.end()) {
+    if (!touch) {
+      return it->second->reporter.get();
+    }
     // Touch: move to the back (most-recently-used).
     reporters_lru_.splice(reporters_lru_.end(), reporters_lru_, it->second);
     return it->second->reporter.get();
