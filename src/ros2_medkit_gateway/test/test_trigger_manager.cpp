@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -953,6 +954,66 @@ TEST(LoadPersistentTriggers, TriggerOnResourceNotSupportedIsSkippedAndKept) {
   EXPECT_EQ(rows->front().status, TriggerStatus::ACTIVE);
 
   manager.shutdown();
+  notifier.shutdown();
+}
+
+// @verifies REQ_INTEROP_029
+TEST(LoadPersistentTriggers, SkippedTriggerIdIsNotGivenOutAgain) {
+  // Run 1 stored trig_1 on data. Run 2 does not serve data: trig_1 is skipped,
+  // and the next trigger created must not be trig_1, or SqliteTriggerStore::save
+  // (INSERT OR REPLACE) overwrites the kept row and run 3 has lost it. The same
+  // holds for a TERMINATED row, which the store keeps as a record.
+  ResourceChangeNotifier notifier;
+  ConditionRegistry registry;
+  registry.register_condition("OnChange", std::make_shared<OnChangeEvaluator>());
+
+  SqliteTriggerStore store(":memory:");
+  ASSERT_TRUE(store.save(make_persistent_trigger("trig_1")).has_value());
+  ASSERT_TRUE(store.save(make_persistent_trigger("trig_7", "sensor", TriggerStatus::TERMINATED)).has_value());
+
+  TriggerConfig config;
+  config.max_triggers = 100;
+  config.on_restart_behavior = "restore";
+  config.off_collections = {"data"};
+  {
+    TriggerManager manager(notifier, registry, store, config);
+    manager.load_persistent_triggers();
+    ASSERT_FALSE(manager.get("trig_1").has_value());
+
+    TriggerCreateRequest req;
+    req.entity_id = "sensor";
+    req.entity_type = "apps";
+    req.resource_uri = "/api/v1/apps/sensor/faults";
+    req.collection = "faults";
+    req.resource_path = "";
+    req.path = "";
+    req.condition_type = "OnChange";
+    req.condition_params = json::object();
+    req.protocol = "sse";
+    req.multishot = true;
+    req.persistent = true;
+    auto created = manager.create(req);
+    ASSERT_TRUE(created.has_value()) << created.error().message;
+    EXPECT_EQ(created->id, "trig_8");
+    manager.shutdown();
+  }
+
+  // Both rows are still there: the data trigger is restored once data is served.
+  auto rows = store.load_all();
+  ASSERT_TRUE(rows.has_value());
+  std::set<std::string> ids;
+  for (const auto & row : *rows) {
+    ids.insert(row.id);
+  }
+  EXPECT_EQ(ids, (std::set<std::string>{"trig_1", "trig_7", "trig_8"}));
+  config.off_collections.clear();
+  TriggerManager next_run(notifier, registry, store, config);
+  next_run.load_persistent_triggers();
+  auto restored = next_run.get("trig_1");
+  ASSERT_TRUE(restored.has_value());
+  EXPECT_EQ(restored->collection, "data");
+
+  next_run.shutdown();
   notifier.shutdown();
 }
 

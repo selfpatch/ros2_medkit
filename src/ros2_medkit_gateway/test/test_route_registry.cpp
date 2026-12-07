@@ -408,6 +408,13 @@ TEST(ResourceSwitchesTest, ResourceOfPathCoversEntityCollectionsAndServerResourc
   EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/locks/{lock_id}"), "locks");
   EXPECT_EQ(ResourceSwitches::resource_of_path("/faults/stream"), "faults");
   EXPECT_EQ(ResourceSwitches::resource_of_path("/updates/{update_id}/status"), "updates");
+  // A nested entity's collection is classified by its own segment.
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/areas/{area_id}/subareas/{subarea_id}/bulk-data"), "bulk-data");
+  EXPECT_EQ(ResourceSwitches::resource_of_path(
+                "/components/{component_id}/subcomponents/{subcomponent_id}/bulk-data/{category_id}/{file_id}"),
+            "bulk-data");
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/areas/{area_id}/subareas/{subarea_id}"), std::nullopt);
+  EXPECT_EQ(ResourceSwitches::resource_of_path("/areas/{area_id}/subareas"), std::nullopt);
   // Not a resource: the entity itself, its relations and documents, other roots.
   EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}"), std::nullopt);
   EXPECT_EQ(ResourceSwitches::resource_of_path("/apps/{app_id}/docs"), std::nullopt);

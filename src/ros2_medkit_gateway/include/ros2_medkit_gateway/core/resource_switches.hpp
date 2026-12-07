@@ -99,10 +99,12 @@ class ResourceSwitches {
   }
 
   /// The resource a route template belongs to: `/{type}/{id}/<segment>/...` for
-  /// the four entity types, `/faults...` and `/updates...` at the root.
-  /// nullopt otherwise.
+  /// the four entity types, `<segment>` of a nested entity
+  /// (`/areas/{id}/subareas/{sub_id}/<segment>/...`,
+  /// `/components/{id}/subcomponents/{sub_id}/<segment>/...`), and `/faults...`
+  /// and `/updates...` at the root. nullopt otherwise.
   static std::optional<std::string> resource_of_path(std::string_view path) {
-    std::array<std::string_view, 3> segs{};
+    std::array<std::string_view, 5> segs{};
     size_t n = 0;
     size_t pos = 0;
     while (n < segs.size() && pos < path.size()) {
@@ -118,7 +120,13 @@ class ResourceSwitches {
       return std::nullopt;
     }
     if (segs[0] == "areas" || segs[0] == "components" || segs[0] == "apps" || segs[0] == "functions") {
-      return n >= 3 ? resource_of_segment(segs[2]) : std::nullopt;
+      if (n < 3) {
+        return std::nullopt;
+      }
+      if ((segs[2] == "subareas" || segs[2] == "subcomponents") && n >= 5) {
+        return resource_of_segment(segs[4]);
+      }
+      return resource_of_segment(segs[2]);
     }
     if (segs[0] == "faults" || segs[0] == "updates") {
       return std::string(segs[0]);
