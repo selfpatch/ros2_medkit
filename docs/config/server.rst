@@ -935,7 +935,8 @@ Configure condition-based push notifications for resource changes.
      - ``"reset"``
      - Behavior on gateway restart for persistent triggers. ``"reset"`` clears
        all triggers on restart. ``"restore"`` reloads persistent triggers from
-       the storage database.
+       the storage database, oldest first, up to ``triggers.max_triggers``; the
+       rest are not restored, stay in the database and are named in a warning.
    * - ``triggers.storage.path``
      - string
      - ``""``
