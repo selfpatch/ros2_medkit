@@ -42,7 +42,7 @@ struct RestConfig : ServerIdentity {
   int64_t sse_keepalive_interval_sec{30};
   int64_t sse_max_duration_sec{3600};
   bool docs_enabled{true};
-  /// `<resource>.enabled`: the resources this gateway serves.
+  /// The resources this gateway does not serve (see ResourceSwitches).
   ResourceSwitches resources;
   std::string server_host{"localhost"};
   int64_t server_port{8080};

@@ -101,8 +101,14 @@ def generate_test_description():
 
 
 def entity_resource_path(path, segment):
-    """Report whether a route template is `segment` under one of the 4 entity types."""
+    """
+    Report whether a route template is `segment` under an entity.
+
+    The entity is one of the 4 entity types, or a nested one
+    (`/areas/{id}/subareas/{id}/...`, `/components/{id}/subcomponents/{id}/...`).
+    """
     pattern = (r'^(/api/v1)?/(areas|components|apps|functions)/\{[a-z_]+\}/'
+               r'((subareas|subcomponents)/\{[a-z_]+\}/)?'
                + re.escape(segment) + r'(/|$)')
     return re.match(pattern, path) is not None
 

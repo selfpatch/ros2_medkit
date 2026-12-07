@@ -706,6 +706,42 @@ void rewrite_forwarded_resource(const std::string & peer_path, const std::string
   }
 }
 
+/// A forwarded fault detail without the snapshots this gateway cannot serve:
+/// with bulk-data off here, a rosbag snapshot's `bulk_data_uri` answers 404 at
+/// this gateway, so the snapshot is dropped, as for a local fault (issue #797).
+/// Only a JSON object with `environment_data.snapshots` is read.
+void drop_unserved_snapshots(httplib::Response & res, const ResourceSwitches & switches) {
+  if (switches.on("bulk-data") || res.status >= 400 || !is_json_media_type(res.get_header_value("Content-Type")) ||
+      judge_peer_json(res.body) != PeerJsonShape::kAcceptable) {
+    return;
+  }
+  auto body = nlohmann::json::parse(res.body, nullptr, false);
+  if (!body.is_object()) {
+    return;
+  }
+  const auto env = body.find("environment_data");
+  if (env == body.end() || !env->is_object()) {
+    return;
+  }
+  const auto snapshots = env->find("snapshots");
+  if (snapshots == env->end() || !snapshots->is_array()) {
+    return;
+  }
+  nlohmann::json kept = nlohmann::json::array();
+  for (const auto & snapshot : *snapshots) {
+    if (snapshot.is_object() && snapshot.contains("bulk_data_uri")) {
+      continue;
+    }
+    kept.push_back(snapshot);
+  }
+  if (kept.size() == snapshots->size()) {
+    return;
+  }
+  *snapshots = std::move(kept);
+  res.set_content(body.dump(), res.get_header_value("Content-Type"));
+  res.headers.erase("ETag");
+}
+
 /// The answer `peer` gave to the forward of `req`, sent to `peer_path` there,
 /// made this gateway's: a discovery response (a GET of a discovery route
 /// answered 200) through rewrite_forwarded_discovery, any other answer through
@@ -719,6 +755,9 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
     rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches);
   } else {
     rewrite_forwarded_resource(peer_path, peer, peer_url, res, peer_ids);
+    if (req.method == "GET") {
+      drop_unserved_snapshots(res, switches);
+    }
   }
   translate_forwarded_location(res, peer, peer_url, peer_ids);
 }

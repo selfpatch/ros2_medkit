@@ -3061,6 +3061,7 @@ Create Trigger
    - **400** ``x-medkit-invalid-resource-uri`` - Malformed resource URI or path traversal
    - **400** ``x-medkit-entity-mismatch`` - Resource URI references a different entity than
      the route
+   - **501** ``not-implemented`` - The gateway does not serve the resource the trigger watches
    - **503** ``service-unavailable`` - Maximum trigger capacity reached
      (configurable via ``triggers.max_triggers``)
 
@@ -4021,7 +4022,8 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
        over-large body before the handler ran
    * - ``not-implemented``
      - 501
-     - No backend is configured for the feature
+     - No backend is configured for the feature, or a cyclic subscription or
+       trigger names a resource this gateway does not serve
    * - ``service-unavailable``
      - 503
      - A backing service (fault store, subscription manager) refused

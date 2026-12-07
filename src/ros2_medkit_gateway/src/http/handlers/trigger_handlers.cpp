@@ -121,6 +121,20 @@ TriggerHandlers::post_trigger(const http::TypedRequest & req, dto::TriggerCreate
   }
   const std::string entity_id = *id_result;
 
+  // For a peer's entity validate_entity_for_route forwards the request, so the
+  // check further down is not reached there. This gateway does not serve the
+  // resource whatever the peer does, so refuse it before it is forwarded
+  // (issue #797). A local entity keeps the order below (404 for an unknown
+  // entity first).
+  if (ctx_.get_entity_info(entity_id, extract_entity_type_from_path(req.path())).is_remote) {
+    if (auto early = parse_resource_uri(body.resource);
+        early && !early->collection.empty() && !ctx_.resource_switches().on(early->collection)) {
+      return tl::unexpected(make_error(501, ERR_NOT_IMPLEMENTED,
+                                       "Resource '" + early->collection + "' is not supported on this gateway",
+                                       json{{"parameter", "resource"}, {"collection", early->collection}}));
+    }
+  }
+
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
     return tl::unexpected(flatten_validator_error(entity_result.error()));

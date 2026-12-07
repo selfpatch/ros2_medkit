@@ -797,6 +797,21 @@ size_t TriggerManager::load_persistent_triggers() {
   {
     std::lock_guard<std::mutex> lock(triggers_mutex_);
     for (auto & info : load_result.value()) {
+      // Every row in the store holds its id, restored or not: one skipped below
+      // (not supported here, terminated, expired) is still in the store, and
+      // SqliteTriggerStore::save replaces a row with the same id. So next_id_
+      // goes past each loaded id before any row is skipped. IDs are "trig_N".
+      if (const auto underscore_pos = info.id.find('_'); underscore_pos != std::string::npos) {
+        try {
+          const auto loaded_id = std::stoull(info.id.substr(underscore_pos + 1));
+          uint64_t current = next_id_.load();
+          while (current <= loaded_id && !next_id_.compare_exchange_weak(current, loaded_id + 1)) {
+          }
+        } catch (...) {
+          // Non-numeric suffix - skip ID adjustment
+        }
+      }
+
       // A TERMINATED row is a trigger that already ran its course; the store
       // keeps it as a record, and not restoring it is what TERMINATED means.
       if (info.status != TriggerStatus::ACTIVE) {
@@ -841,20 +856,6 @@ size_t TriggerManager::load_persistent_triggers() {
       if (state_result.has_value() && state_result.value().has_value()) {
         state->previous_value = state_result.value().value();
         state->has_previous_value = true;
-      }
-
-      // Update next_id_ to avoid collisions
-      // IDs are "trig_N" - extract N and ensure next_id_ is beyond it
-      auto underscore_pos = state->info.id.find('_');
-      if (underscore_pos != std::string::npos) {
-        try {
-          auto loaded_id = std::stoull(state->info.id.substr(underscore_pos + 1));
-          uint64_t current = next_id_.load();
-          while (current <= loaded_id && !next_id_.compare_exchange_weak(current, loaded_id + 1)) {
-          }
-        } catch (...) {
-          // Non-numeric suffix - skip ID adjustment
-        }
       }
 
       add_to_dispatch_index(state->info.id, state->info.collection, state->info.entity_id);
