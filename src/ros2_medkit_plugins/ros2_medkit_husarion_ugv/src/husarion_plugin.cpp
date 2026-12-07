@@ -748,6 +748,7 @@ void HusarionPlugin::on_driver_state(const husarion_ugv_msgs::msg::RobotDriverSt
   const auto now = std::chrono::steady_clock::now();
   stamp_ = iso_now();
   last_driver_state_ = now;
+  const bool was_stale = driver_stale_;
   driver_stale_ = false;
   ++driver_state_messages_;
   if (driver_state_messages_ == 1) {
@@ -831,6 +832,11 @@ void HusarionPlugin::on_driver_state(const husarion_ugv_msgs::msg::RobotDriverSt
   if (unknown_in_message) {
     ++unknown_driver_messages_;
     set_item(robot_id_, "unknown_driver_messages", unknown_driver_messages_);
+  }
+  if (was_stale) {
+    // The first message after a stale period decides which drivers are missing before a report tick can
+    // send the state a driver had before the outage.
+    update_missing_drivers(now);
   }
 }
 
@@ -952,8 +958,13 @@ void HusarionPlugin::on_tick() {
     observe(entity_id_of(Kind::kComputer), "COMPUTER_STATUS_STALE", system_stale,
             catalogue_.severity("computer.status_stale"), "No system_status message for " + ms + " ms");
   }
-  // A driver that is not in the messages while messages arrive. When the topic itself is stale the stale fault
-  // speaks for all drivers and the state of each driver stays as it was.
+  update_missing_drivers(now);
+}
+
+// A driver that is not in the messages while messages arrive. When the topic itself is stale the stale fault
+// speaks for all drivers and the state of each driver stays as it was.
+void HusarionPlugin::update_missing_drivers(std::chrono::steady_clock::time_point now) {
+  const std::string ms = std::to_string(stale_timeout_.count());
   for (const auto & d : drivers_) {
     bool missing = missing_drivers_.count(d) > 0;
     if (!driver_stale_ && driver_state_messages_ > 0) {

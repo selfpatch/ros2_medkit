@@ -51,6 +51,7 @@
 #  18  edges are reported at most once per flag and report interval
 #  19  a gateway restart while a source is down or a driver is missing heals nothing
 #  20  battery health UNKNOWN is no reading: the health flags keep their state and are not reported
+#  21  the first message after a stale period decides which drivers are missing
 #
 # HUSARION_IT_DISTRO=jazzy|humble picks the ROS distribution. HUSARION_IT_MUTATE=per_message
 # builds a plugin that reports every message and is expected to turn the
@@ -78,7 +79,7 @@ RUN_ID="${HUSARION_IT_RUN_ID-$$}"
 RUN_TAG=$(printf '%s' "$RUN_ID" | tr -cd 'a-zA-Z0-9_.-')
 [ -n "$RUN_TAG" ] || { echo "HUSARION_IT_RUN_ID has no usable character" >&2; exit 2; }
 IMAGE="husarion-it:$RUN_TAG-$DISTRO-$MUTATE"
-STAGES="${HUSARION_IT_STAGES:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20}"
+STAGES="${HUSARION_IT_STAGES:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21}"
 # ROS domain of box number $2 in a run tagged $1: always 1-100, clear of the
 # kernel's ephemeral port range and below Fast DDS's limit of 232.
 domain_of() { echo $(( 1 + ($(printf '%s' "$1" | cksum | cut -d' ' -f1) + $2) % 100 )); }
@@ -1839,6 +1840,45 @@ stage_20_battery_unknown() {
   box_stop
 }
 
+# The driver topic stops while both drivers are present and comes back without the rear driver. A report
+# tick between the first message and the plugin's next check must send nothing for the rear driver: no
+# PASSED for its missing code and no flag from before the outage. A tick lands in that window with a
+# chance of about 90 % at a 100 ms report interval and a 500 ms check period, so the cycle repeats.
+stage_21_stale_resume() {
+  log "Stage 21: the first message after a stale period decides which drivers are missing"
+  local cycle base p0 f0 m0
+  box_reset
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 2000\nreport_interval_ms: 100'
+  box_start resume_missing
+  ids husarion_ugv
+  ugv_start main --model panther --rate 20
+  wait_for "gateway healthy" 60 gateway_up
+  wait_for "the tree exists" 30 "has_component $REAR"
+  for cycle in 1 2 3 4 5; do
+    ugv_patch main '{"drivers": {"rear": {"voltage": 40.5, "fault_flag": {"overheat": true}}}}'
+    base=$(report_count PASSED REAR_DRIVER_STATE_MISSING)
+    f0=$(report_count FAILED REAR_DRIVER_OVERHEAT)
+    wait_for "cycle $cycle: both drivers present, the rear driver's flag is reported" 40 \
+      "[ \"\$(report_count FAILED REAR_DRIVER_OVERHEAT)\" -gt $f0 ] && [ \"\$(report_count PASSED REAR_DRIVER_STATE_MISSING)\" -gt $base ]"
+    ugv_patch main '{"publish": {"driver_state": false}}'
+    base=$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)
+    wait_for "cycle $cycle: the driver topic is stale and two report ticks ran" 40 \
+      "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -ge $((base + 2)) ]"
+    p0=$(report_count PASSED REAR_DRIVER_STATE_MISSING)
+    f0=$(report_count FAILED REAR_DRIVER_OVERHEAT)
+    m0=$(report_count FAILED REAR_DRIVER_STATE_MISSING)
+    ugv_patch main '{"drivers": {"rear": null}, "publish": {"driver_state": true}}'
+    wait_for "cycle $cycle: the topic is back without the rear driver: its missing code is reported FAILED" 40 \
+      "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" -gt $m0 ]"
+    check "cycle $cycle: no PASSED for the rear driver's missing code after the outage" \
+      "[ \"\$(report_count PASSED REAR_DRIVER_STATE_MISSING)\" = $p0 ]"
+    check "cycle $cycle: the rear driver's flag from before the outage was not reported again" \
+      "[ \"\$(report_count FAILED REAR_DRIVER_OVERHEAT)\" = $f0 ]"
+  done
+  wait_for "REAR_DRIVER_STATE_MISSING is CONFIRMED" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
+  box_stop
+}
+
 # ---------------------------------------------------------------------------
 build_image
 for s in $STAGES; do
@@ -1865,6 +1905,7 @@ for s in $STAGES; do
     18) stage_18_edge_rate ;;
     19) stage_19_restart_sources ;;
     20) stage_20_battery_unknown ;;
+    21) stage_21_stale_resume ;;
     *) die "unknown stage $s" ;;
   esac
 done
