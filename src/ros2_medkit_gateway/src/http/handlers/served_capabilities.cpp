@@ -28,46 +28,6 @@ namespace {
 
 using Cap = CapabilityBuilder::Capability;
 
-/// The collections and relations each type has, before anything is removed.
-/// The order is the order the entity lists them in.
-std::vector<Cap> type_capabilities(SovdEntityType type) {
-  if (type == SovdEntityType::AREA) {
-    return {Cap::SUBAREAS,   Cap::CONTAINS,       Cap::COMPONENTS, Cap::DATA, Cap::DATA_CATEGORIES, Cap::DATA_GROUPS,
-            Cap::OPERATIONS, Cap::CONFIGURATIONS, Cap::FAULTS,     Cap::LOGS, Cap::BULK_DATA,       Cap::TRIGGERS};
-  }
-  if (type == SovdEntityType::COMPONENT) {
-    return {Cap::STATUS,        Cap::DATA,           Cap::DATA_CATEGORIES, Cap::DATA_GROUPS,
-            Cap::OPERATIONS,    Cap::CONFIGURATIONS, Cap::FAULTS,          Cap::LOGS,
-            Cap::SUBCOMPONENTS, Cap::HOSTS,          Cap::BULK_DATA,       Cap::CYCLIC_SUBSCRIPTIONS,
-            Cap::TRIGGERS,      Cap::SCRIPTS,        Cap::LOCKS,           Cap::DEPENDS_ON};
-  }
-  if (type == SovdEntityType::APP) {
-    return {Cap::STATUS,
-            Cap::DATA,
-            Cap::DATA_CATEGORIES,
-            Cap::DATA_GROUPS,
-            Cap::OPERATIONS,
-            Cap::CONFIGURATIONS,
-            Cap::FAULTS,
-            Cap::FAULT_TRIGGERS,
-            Cap::LOGS,
-            Cap::BULK_DATA,
-            Cap::CYCLIC_SUBSCRIPTIONS,
-            Cap::TRIGGERS,
-            Cap::IS_LOCATED_ON,
-            Cap::BELONGS_TO,
-            Cap::DEPENDS_ON,
-            Cap::SCRIPTS,
-            Cap::LOCKS};
-  }
-  if (type == SovdEntityType::FUNCTION) {
-    return {
-        Cap::HOSTS,  Cap::DATA, Cap::DATA_CATEGORIES, Cap::DATA_GROUPS,          Cap::OPERATIONS, Cap::CONFIGURATIONS,
-        Cap::FAULTS, Cap::LOGS, Cap::BULK_DATA,       Cap::CYCLIC_SUBSCRIPTIONS, Cap::TRIGGERS};
-  }
-  return {};
-}
-
 const char * route_segment(SovdEntityType type) {
   if (type == SovdEntityType::AREA) {
     return "areas";
@@ -197,7 +157,7 @@ std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, cons
     return {};
   }
   std::vector<Cap> caps;
-  for (const auto cap : type_capabilities(type)) {
+  for (const auto cap : CapabilityBuilder::type_capabilities(type)) {
     if (served(cap, type, entity_id, *facts, ctx)) {
       caps.push_back(cap);
     }
