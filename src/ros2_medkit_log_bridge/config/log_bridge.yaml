@@ -6,8 +6,12 @@ log_bridge:
     # 10=DEBUG 20=INFO 30=WARN 40=ERROR 50=FATAL. Default WARN.
     # Raise to 40 (ERROR) on chatty / resource-constrained targets.
     severity_floor: 30
-    # Prefix for auto-generated fault codes (<PREFIX>_<NODE>_<HASH>).
+    # Prefix for auto-generated fault codes (<PREFIX>_<NODE>_<WORDS>_<HASH>).
     code_prefix: "LOG"
+    # Put the leading words of the message in the fault code, e.g.
+    # LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_<HASH>. Set false for the
+    # <PREFIX>_<NODE>_<HASH> codes of earlier releases.
+    readable_codes: true
     # Originating-node FQN substrings to skip (e.g. noisy debug nodes).
     # Defaults to empty; uncomment with a non-empty list to enable, e.g.:
     # exclude_nodes: ["/debug_node"]
