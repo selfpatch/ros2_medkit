@@ -1916,8 +1916,10 @@ stage_20_battery_unknown() {
 # The probe reads the relay 30 ms after the first message. The report tick that follows the
 # message is 100 ms after the one before it, so it comes after the read, and the probe records the
 # count of a code reported at every tick (steady code) at the tick, and at the read, which must be
-# equal. A driver code is silenced while the driver topic is stale, so the case that resumes from a
-# stale topic uses a battery code. Nothing for the rear driver may reach the fault manager's service after the read.
+# equal. The report tick sends its codes in the order of their names, so the steady code is the
+# last one of the tick: its request arrives after the requests of the rear driver. A driver code is
+# silenced while the driver topic is stale, and the rear driver sends nothing then, so the case
+# that resumes from a stale topic uses a battery code. Nothing for the rear driver may reach the fault manager's service after the read.
 RESUME='{"drivers": {"rear": null}, "publish": {"driver_state": true}}'
 REAR_BACK='{"publish": {"battery": true, "driver_state": true}, "drivers": {"rear": {"voltage": 40.5, "fault_flag": {"overheat": true}}}}'
 # The rear driver is back, its flag and its present state reach the service, and the battery is not stale.
@@ -1963,7 +1965,7 @@ absence_cycle() { # <label>
   rear_present "$label"
   fm=$(relay_count failed REAR_DRIVER_STATE_MISSING)
   fo=$(relay_count failed REAR_DRIVER_OVERHEAT)
-  run_probe "$label" "" "$(jq -nc --arg out '{"drivers": {"rear": null}}' --arg back "$REAR_BACK" '[[0, $out], [1.0, $back]]')" FRONT_DRIVER_HEARTBEAT_TIMEOUT
+  run_probe "$label" "" "$(jq -nc --arg out '{"drivers": {"rear": null}}' --arg back "$REAR_BACK" '[[0, $out], [1.0, $back]]')" REAR_DRIVER_UNDERVOLTAGE
   res=$PROBE_RESULT
   check "$label: the rear driver was left out for about half the stale timeout" \
     "jq -e '(.steps[1] - .steps[0]) > 0.9 and (.steps[1] - .steps[0]) < 1.5' <<<'$res'"
@@ -1990,7 +1992,7 @@ stage_21_stale_resume() {
     resume_cycle "gap ends before the next check tick, cycle $cycle" BATTERY_STATE_STALE \
       '{"publish": {"battery": false}}' \
       "$(jq -nc --arg off '{"publish": {"driver_state": false}}' --arg res "$RESUME" '[[0.1, $off], [2.14, $res, true]]')" \
-      '.gap > 2.03 and .message < 2.32' FRONT_DRIVER_HEARTBEAT_TIMEOUT
+      '.gap > 2.03 and .message < 2.32' REAR_DRIVER_UNDERVOLTAGE
     resume_cycle "gap ends after a check tick saw the stale topic, cycle $cycle" PLATFORM_DRIVER_STATE_STALE \
       '{"publish": {"driver_state": false}}' \
       "$(jq -nc --arg res "$RESUME" '[[0.15, $res, true]]')" \
