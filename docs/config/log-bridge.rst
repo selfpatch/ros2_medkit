@@ -39,6 +39,7 @@ Parameters
        include_only_nodes: []
        max_tracked_nodes: 512
        report_cooldown_sec: 5.0
+       heal_after_sec: 0.0
        exclude_medkit_stack: true
        resolve_namespaced_nodes: true
 
@@ -115,6 +116,18 @@ Parameters
        disables the cooldown. Must be finite and not negative; anything else is
        refused with a warning and ``5.0`` is used, because a non-finite value
        would otherwise reach the duration the window is built from.
+   * - ``heal_after_sec``
+     - ``0.0``
+     - Report PASSED for a fault code once its line has not been logged for this
+       many seconds, so a log fault can heal. Every occurrence counts, also one
+       the cooldown or the reporter's local filter holds back, so choose a value
+       longer than the gap between two repeats of a problem that is still
+       present. The bridge sends ``default_threshold`` PASSED events at once,
+       because PASSED passes the same local filter as FAILED, and drops the
+       code's cooldown so a line that returns is forwarded at once. The fault
+       manager decides whether PASSED heals: see `Healing`_. ``0`` (off) never
+       sends PASSED. Must be finite and not negative; anything else is refused
+       with a warning and healing stays off.
    * - ``exclude_medkit_stack``
      - ``true``
      - Ignore logs from medkit's own nodes, so the diagnostics stack does not
@@ -128,6 +141,19 @@ Parameters
        falls back to the first segment when none is. The node list is reloaded
        after a graph change or a miss, at most once per second. ``false`` keeps
        the first-segment rule and the fault codes namespaced nodes had before.
+
+Healing
+-------
+
+A log line has no "back to normal" message, so a log fault receives no PASSED
+event unless ``heal_after_sec`` is set, and stays ``CONFIRMED`` until it is
+cleared. With ``heal_after_sec`` set, the bridge is a one-event reporter in both
+directions: one FAILED when the line appears, one PASSED when it has stayed away.
+The fault manager heals on that one PASSED only with ``healing_enabled: true``
+and a ``healing_threshold`` one PASSED reaches, ``0`` with the default
+``confirmation_threshold: -1``. The bringup preset sets exactly that; see
+:doc:`fault-manager` (Debounce Settings). With the fault manager defaults the
+PASSED events change nothing.
 
 See Also
 --------

@@ -105,6 +105,38 @@ is a separate, gateway-side decision driven by the FaultManager's
 LocalFilter. For visible-but-quiet WARNs, launch the FaultManager with a low
 `confirmation_threshold` (or an entity threshold for `LOG_*` codes).
 
+## Healing a fault whose line stopped (`heal_after_sec`)
+
+A log line has no "back to normal" message, so by default a log fault never
+receives a PASSED event and stays `CONFIRMED` until someone clears it, also
+after the problem is gone. With `heal_after_sec` above `0`, the bridge reports
+PASSED for a fault code once its line has not been logged for that many
+seconds:
+
+- Every occurrence counts as "still there", also one the bridge cooldown or the
+  reporter's LocalFilter holds back. Pick a window longer than the longest gap
+  between two repeats of a problem that is still present (Nav2 repeats
+  `Failed to make progress` every 10 s, so 30 s, not 5 s), else the fault heals
+  between repeats and flaps.
+- PASSED goes through the same reporter LocalFilter as FAILED, so the bridge
+  sends `default_threshold` PASSED events at once (one when filtering is off) so
+  that at least one reaches the FaultManager.
+- The code's cooldown entry is dropped when it heals, so a line that comes back
+  is forwarded at once and can confirm the fault again.
+- The bridge tracks a code from its first occurrence until it heals, so the
+  state holds only codes seen within the last `heal_after_sec` (plus at most
+  one check period).
+- Whether PASSED heals the fault is the FaultManager's decision: it needs
+  `healing_enabled: true`, and `healing_threshold` must be reachable with one
+  PASSED (`0` with the default `confirmation_threshold: -1`), as in the bringup
+  preset. With the FaultManager defaults (`healing_enabled: false`) the PASSED
+  events change nothing.
+- The quiet time is measured on the node clock (`use_sim_time` is honoured),
+  as the cooldown is. A wall timer checks every half window, at least once a
+  second and at most ten times a second.
+
+`0` (default) keeps the old behaviour: no PASSED is ever sent.
+
 ## Hard limitations (by construction)
 
 - Only sees logs that reach `/rosout` via rclcpp from a still-alive node.
@@ -133,6 +165,7 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
 | `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables |
+| `heal_after_sec` | `0.0` | report PASSED for a fault code once its line has not been logged for this long, so a log fault can heal; `0.0` (off) never sends PASSED; see [Healing](#healing-a-fault-whose-line-stopped-heal_after_sec) |
 | `resolve_namespaced_nodes` | `true` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; `false` keeps the first-segment rule; see [Namespaced nodes](#namespaced-nodes) |
 | `exclude_medkit_stack` | `true` | skip medkit's own infrastructure nodes (`fault_manager`, gateway, the other bridges) so their logs do not feed back as faults; set `false` to debug medkit's own logs |
 

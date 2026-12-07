@@ -61,6 +61,17 @@ LogBridgeNode::LogBridgeNode(const rclcpp::NodeOptions & options) : Node("log_br
         log_callback(msg);
       });
 
+  if (heal_after_sec_ > 0.0) {
+    // Check a few times per heal window so a quiet code heals at most this late,
+    // but at least once a second and no faster than ten times a second.
+    const double period = std::clamp(heal_after_sec_ / 2.0, 0.1, 1.0);
+    // A wall timer, like the other medkit timers; the quiet time itself is
+    // measured on the node clock in heal_quiet_codes, as the cooldown is.
+    heal_timer_ = create_wall_timer(std::chrono::duration<double>(period), [this]() {
+      heal_quiet_codes(now());
+    });
+  }
+
   RCLCPP_INFO(get_logger(), "LogBridge started (topic=%s, severity_floor=%u, prefix=%s)", rosout_topic_.c_str(),
               static_cast<unsigned>(severity_floor_), code_prefix_.c_str());
 }
@@ -112,6 +123,15 @@ void LogBridgeNode::load_parameters() {
   exclude_medkit_stack_ = declare_parameter<bool>("exclude_medkit_stack", true);
   readable_codes_ = declare_parameter<bool>("readable_codes", true);
 
+  // Same validation as report_cooldown_sec, for the same NaN reason. 0 is off.
+  const double heal_after_raw = declare_parameter<double>("heal_after_sec", 0.0);
+  if (std::isfinite(heal_after_raw) && heal_after_raw >= 0.0) {
+    heal_after_sec_ = heal_after_raw;
+  } else {
+    RCLCPP_WARN(get_logger(), "heal_after_sec %.2f must be finite and >= 0. Healing stays off.", heal_after_raw);
+    heal_after_sec_ = 0.0;
+  }
+
   if (declare_parameter<bool>("resolve_namespaced_nodes", true)) {
     // A graph change, or a miss, reloads the node list at most once a second, so
     // a logger that never matches (its node already left the graph) cannot turn
@@ -158,6 +178,11 @@ void LogBridgeNode::log_callback(const rcl_interfaces::msg::Log::ConstSharedPtr 
   }
 
   const std::string fault_code = generate_fault_code(source_id, msg->msg);
+
+  // Every occurrence counts as "still present", also one the cooldown below or
+  // the reporter's local filter holds back, so a code repeating faster than the
+  // heal window never heals.
+  note_seen(fault_code, source_id, now());
 
   // ERROR/FATAL bypass each node's LocalFilter and forward immediately, so bound
   // a same-code flood here. WARN is left to the LocalFilter (cooling it would
@@ -247,6 +272,65 @@ bool LogBridgeNode::cooldown_allows(const std::string & fault_code, uint8_t seve
   }
   last_forward_[key] = now;
   return true;
+}
+
+void LogBridgeNode::note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now) {
+  if (heal_after_sec_ <= 0.0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(seen_mutex_);
+  seen_[fault_code] = SeenCode{source_id, now};
+}
+
+std::vector<std::pair<std::string, std::string>> LogBridgeNode::take_quiet_codes(const rclcpp::Time & now) {
+  std::vector<std::pair<std::string, std::string>> quiet;
+  if (heal_after_sec_ <= 0.0) {
+    return quiet;
+  }
+  const auto window = rclcpp::Duration::from_seconds(heal_after_sec_);
+  std::lock_guard<std::mutex> lock(seen_mutex_);
+  for (auto it = seen_.begin(); it != seen_.end();) {
+    if ((now - it->second.last_seen) >= window) {
+      quiet.emplace_back(it->first, it->second.source_id);
+      it = seen_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return quiet;
+}
+
+size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
+  const auto quiet = take_quiet_codes(now);
+  for (const auto & [fault_code, source_id] : quiet) {
+    // A code that comes back after healing must reach the fault manager at once
+    // to confirm it again, so forget when it was last forwarded.
+    {
+      std::lock_guard<std::mutex> lock(cooldown_mutex_);
+      for (auto e = last_forward_.begin(); e != last_forward_.end();) {
+        e = (e->first.rfind(fault_code + ":", 0) == 0) ? last_forward_.erase(e) : std::next(e);
+      }
+    }
+    auto * reporter = reporter_for(source_id);
+    if (reporter == nullptr) {
+      continue;
+    }
+    // PASSED goes through the reporter's local filter like FAILED: with
+    // filtering on, it is forwarded only once default_threshold of them fall in
+    // the window. Send that many so one reaches the fault manager.
+    const auto filter = reporter->filter().config();
+    const int passes = filter.enabled ? std::max(1, filter.default_threshold) : 1;
+    for (int i = 0; i < passes; ++i) {
+      reporter->report_passed(fault_code);
+    }
+    RCLCPP_DEBUG(get_logger(), "Fault %s quiet for %.1f s -> PASSED", fault_code.c_str(), heal_after_sec_);
+  }
+  return quiet.size();
+}
+
+size_t LogBridgeNode::tracked_seen_count() {
+  std::lock_guard<std::mutex> lock(seen_mutex_);
+  return seen_.size();
 }
 
 ros2_medkit_fault_reporter::FaultReporter * LogBridgeNode::reporter_for(const std::string & source_id) {

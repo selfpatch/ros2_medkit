@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -416,6 +417,90 @@ TEST_F(LogBridgeTest, GenerateFaultCode_NeverTruncatesHash_LongNode) {
   ExpectWellFormed(code);
   // The full 8-hex hash survives intact at the tail.
   EXPECT_EQ(code.substr(code.size() - 8), LogBridgeNode::fnv1a_hex("boom"));
+}
+
+// --- Healing: a code that stays out of /rosout is reported PASSED ---
+
+TEST_F(LogBridgeTest, Heal_OffByDefaultTracksNothing) {
+  auto node = std::make_shared<LogBridgeNode>();
+  const rclcpp::Time t0(0, 0, RCL_ROS_TIME);
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(1000.0)), 0u);
+}
+
+TEST_F(LogBridgeTest, Heal_QuietCodeIsTakenAfterTheWindowNotBefore) {
+  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 10.0)});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  EXPECT_TRUE(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(9.9)).empty());
+  const auto quiet = node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(10.0));
+  ASSERT_EQ(quiet.size(), 1u);
+  EXPECT_EQ(quiet[0].first, "LOG_X_aaaa1111");
+  EXPECT_EQ(quiet[0].second, "/x");
+  // Taken once: it is forgotten until it is logged again.
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  EXPECT_TRUE(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(60.0)).empty());
+}
+
+TEST_F(LogBridgeTest, Heal_ARepeatInsideTheWindowKeepsTheCodeOpen) {
+  // Nav2 repeats "Failed to make progress" every 10 s while robots stay stuck:
+  // with a 15 s window the code must never heal between two repeats.
+  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 15.0)});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  for (int i = 0; i <= 6; ++i) {
+    const auto t = t0 + rclcpp::Duration::from_seconds(10.0 * i);
+    EXPECT_TRUE(node->take_quiet_codes(t).empty()) << "healed between repeats at +" << 10 * i << " s";
+    node->note_seen("LOG_X_aaaa1111", "/x", t);
+  }
+  EXPECT_EQ(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(75.0)).size(), 1u);
+}
+
+TEST_F(LogBridgeTest, Heal_CodesHealOnTheirOwnClock) {
+  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 5.0)});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  node->note_seen("LOG_A_aaaa1111", "/a", t0);
+  node->note_seen("LOG_B_bbbb2222", "/b", t0 + rclcpp::Duration::from_seconds(3.0));
+  const auto quiet = node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(6.0));
+  ASSERT_EQ(quiet.size(), 1u);
+  EXPECT_EQ(quiet[0].first, "LOG_A_aaaa1111");
+  EXPECT_EQ(node->tracked_seen_count(), 1u);
+}
+
+TEST_F(LogBridgeTest, Heal_ForgetsTheCooldownSoAReturnReportsAtOnce) {
+  // Cooldown 30 s, heal 2 s: without the reset, the line coming back 3 s after
+  // it was first forwarded would be suppressed and the fault would stay HEALED
+  // while the problem is back.
+  auto node =
+      make_node_with({rclcpp::Parameter("heal_after_sec", 2.0), rclcpp::Parameter("report_cooldown_sec", 30.0)});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  const std::string code = "LOG_X_aaaa1111";
+  EXPECT_TRUE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0));
+  node->note_seen(code, "/x", t0);
+  EXPECT_FALSE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(1.0)));
+  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(2.5)), 1u);
+  EXPECT_TRUE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(3.0)));
+}
+
+TEST_F(LogBridgeTest, Heal_ResetKeepsOtherCodesCooling) {
+  auto node =
+      make_node_with({rclcpp::Parameter("heal_after_sec", 2.0), rclcpp::Parameter("report_cooldown_sec", 30.0)});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  // A code that starts with the healed one must not lose its cooldown.
+  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111", Fault::SEVERITY_ERROR, t0));
+  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111_LONGER", Fault::SEVERITY_ERROR, t0));
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(2.5)), 1u);
+  EXPECT_FALSE(
+      node->cooldown_allows("LOG_X_aaaa1111_LONGER", Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(3.0)));
+}
+
+TEST_F(LogBridgeTest, Heal_NonFiniteOrNegativeStaysOff) {
+  for (const double bad : {-1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    auto node = make_node_with({rclcpp::Parameter("heal_after_sec", bad)});
+    node->note_seen("LOG_X_aaaa1111", "/x", rclcpp::Time(0, 0, RCL_ROS_TIME));
+    EXPECT_EQ(node->tracked_seen_count(), 0u) << bad;
+  }
 }
 
 // --- Node eligibility (include/exclude) ---
