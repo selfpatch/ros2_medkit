@@ -748,7 +748,6 @@ void HusarionPlugin::on_driver_state(const husarion_ugv_msgs::msg::RobotDriverSt
   const auto now = std::chrono::steady_clock::now();
   stamp_ = iso_now();
   last_driver_state_ = now;
-  const bool was_stale = driver_stale_;
   driver_stale_ = false;
   ++driver_state_messages_;
   if (driver_state_messages_ == 1) {
@@ -833,11 +832,9 @@ void HusarionPlugin::on_driver_state(const husarion_ugv_msgs::msg::RobotDriverSt
     ++unknown_driver_messages_;
     set_item(robot_id_, "unknown_driver_messages", unknown_driver_messages_);
   }
-  if (was_stale) {
-    // The first message after a stale period decides which drivers are missing before a report tick can
-    // send the state a driver had before the outage.
-    update_missing_drivers(now);
-  }
+  // Every message decides which drivers are missing, from the gap since each was last seen, before a report
+  // tick can send the state a driver had before an outage that ended before the next check.
+  update_missing_drivers(now);
 }
 
 void HusarionPlugin::on_io_state(const husarion_ugv_msgs::msg::IOState & msg) {
