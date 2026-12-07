@@ -160,11 +160,11 @@ jobs:
           rc=0
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_cmake \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           colcon test --return-code-on-test-failure \
             --packages-skip ros2_medkit_opcua ros2_medkit_graph_watchdog ros2_medkit_cmake \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           exit "$rc"
 
@@ -188,6 +188,17 @@ jobs:
           path: |
             log/
             build/*/test_results/
+
+      # The test ledger reads these: each test's result and duration.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-build-and-test-${{ matrix.ros_distro }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
 
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
@@ -314,7 +325,7 @@ jobs:
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_graph_watchdog \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+
 
       - name: Check the run completed, and record the environment
@@ -337,6 +348,17 @@ jobs:
           path: |
             log/
             build/*/test_results/
+
+      # The test ledger reads these: each test's result and duration.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-graph-watchdog-${{ matrix.ros_distro }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
 
   # The fault manager's PostgreSQL backend (-DPOSTGRES_SUPPORT=ON) on every distro. Every other job
   # builds with the option OFF, its default. 14 is the oldest supported server.
@@ -448,7 +470,7 @@ jobs:
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_fault_manager \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+
 
       - name: Check the run completed, and record the environment
@@ -471,6 +493,17 @@ jobs:
           path: |
             log/
             build/*/test_results/
+
+      # The test ledger reads these: each test's result and duration.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-postgres-${{ matrix.ros_distro }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
 
   # Builds AND tests Jazzy. These were two jobs (jazzy-build -> jazzy-test)
   # passing a tarred build/ + install/ tree between them. That split dates from
@@ -578,11 +611,11 @@ jobs:
           rc=0
           colcon test --return-code-on-test-failure \
             --packages-select ros2_medkit_cmake \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           colcon test --return-code-on-test-failure \
             --packages-skip ros2_medkit_opcua ros2_medkit_graph_watchdog ros2_medkit_cmake \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+ || rc=$?
           exit "$rc"
 
@@ -606,6 +639,17 @@ jobs:
           path: |
             log/
             build/*/test_results/
+
+      # The test ledger reads these: each test's result and duration.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-jazzy-test
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
 
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
@@ -819,7 +863,7 @@ jobs:
           # without being one.
           colcon test --return-code-on-test-failure \
             ${{ matrix.select }} \
-            --ctest-args -LE linter \
+            --ctest-args -LE linter --output-junit test_results/ctest.junit \
             --event-handlers console_direct+
 
           # colcon WARNS and exits 0 on a --packages-select name that does not
@@ -884,6 +928,17 @@ jobs:
       # every shard's tracefile is legitimately partial. The gate runs on the
       # merged report in coverage-merge below, which is the first place the
       # question "did every package reach the report" can be asked.
+      # The test ledger reads these: each test's result and duration.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-coverage-${{ matrix.shard }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
+
       - name: Upload this shard's tracefile
         uses: actions/upload-artifact@v4
         with:

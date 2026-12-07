@@ -102,6 +102,8 @@ Reported on pushes to `main`, not run on pull requests:
 
 - **Coverage:** Debug build with coverage instrumentation. Reports are archived as artifacts and uploaded to [Codecov](https://codecov.io/gh/selfpatch/ros2_medkit)
 
+Every test job above, coverage included, keeps each test's result and duration (`ctest --output-junit`) for 14 days. A weekly workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) reads them and reports which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
+
 Merging additionally requires one approving review. Branch rules enforce the
 review requirement, a linear history, and two required status checks: `ci-ok`
 and `quality-ok`. They fail when a Build & Test, Quality or Sanitizers job

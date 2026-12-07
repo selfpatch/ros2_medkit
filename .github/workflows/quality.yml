@@ -108,6 +108,9 @@ jobs:
       - name: Stale result sweep removes everything colcon would count
         run: ./scripts/test_drop_stale_results.sh
 
+      - name: Test ledger reads ctest's JUnit and finds flakes by tree
+        run: python3 scripts/test_ci_test_ledger.py
+
       - name: Show results
         if: always()
         run: colcon test-result --verbose
@@ -278,6 +281,9 @@ jobs:
         shard: ["1/2", "2/2"]
     container:
       image: ros:jazzy-ros-base
+      # See ci.yml's build-and-test for the size. Fast DDS runs here, so its
+      # shared memory segments and port files land in this /dev/shm.
+      options: --shm-size=1g
       # Bind-mount the runner's large temp disk. The ASan+UBSan build tree
       # measured ~27 GB before the sanitizer module started passing -g1; the
       # post -g1 size has not been measured on a real run yet, so treat that
@@ -425,7 +431,8 @@ jobs:
             [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
             for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
             if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure
+            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+              --output-junit test_results/ctest.junit
           }
           max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))
           [ "$max_pkgs" -ge 1 ] || max_pkgs=1
@@ -477,6 +484,18 @@ jobs:
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
+      # The test ledger reads these: each test's result and duration. The
+      # shard ("1/2") cannot go into an artifact name, so the job index does.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-sanitizer-asan-${{ strategy.job-index }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
+
       # Both shards build the same objects, so one saves.
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && matrix.shard == '1/2'
@@ -500,7 +519,7 @@ jobs:
       # fit the container overlay on small GitHub runners, so build on /mnt.
       volumes:
         - "/mnt:/mnt"
-      options: --privileged
+      options: --privileged --shm-size=1g
     # Successful runs reach 69 min, and a timeout here reads as "TSan found
     # something" rather than "the job ran out of clock". Keep the headroom:
     # the test step alone may take 60 min on top of a slow build.
@@ -615,7 +634,8 @@ jobs:
             [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
             for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
             if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure
+            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+              --output-junit test_results/ctest.junit
           }
           max_pkgs=$(( $(nproc) / CTEST_PARALLEL_LEVEL ))
           [ "$max_pkgs" -ge 1 ] || max_pkgs=1
@@ -667,6 +687,18 @@ jobs:
             colcon test-result --test-result-base "$pkg_dir" --verbose 2>/dev/null || true
           done
 
+      # The test ledger reads these: each test's result and duration. The
+      # shard ("1/2") cannot go into an artifact name, so the job index does.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-sanitizer-tsan-${{ strategy.job-index }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
+
       # The shards build the same objects, so the first saves.
       - name: Save ccache
         if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && matrix.shard == '1/3'
@@ -709,7 +741,7 @@ jobs:
       # container overlay on small GitHub runners, so build on /mnt.
       volumes:
         - "/mnt:/mnt"
-      options: ${{ matrix.sanitizer == 'tsan' && '--privileged' || '' }}
+      options: ${{ matrix.sanitizer == 'tsan' && '--privileged --shm-size=1g' || '--shm-size=1g' }}
     # A cold cache builds the chain from scratch, which is the ~20 min the TSan
     # workspace job measures, before the 45-minute test budget starts.
     timeout-minutes: 90
@@ -830,7 +862,8 @@ jobs:
             [ -n "$total" ] || { echo "::error::ctest -N printed no test count"; return 1; }
             for ((i = shard_index; i <= total; i += shard_count)); do list+=",$i"; done
             if [ -z "$list" ]; then echo "No test of this shard in this package."; return 0; fi
-            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure
+            exec ctest -LE "linter" -I "0,0,0$list" --output-on-failure \
+              --output-junit test_results/ctest.junit
           }
           cd build/ros2_medkit_graph_watchdog
           run_shard
@@ -840,6 +873,18 @@ jobs:
         run: |
           colcon test-result --test-result-base build/ros2_medkit_graph_watchdog \
             --verbose 2>/dev/null || true
+
+      # The test ledger reads these: each test's result and duration. The
+      # shard ("1/2") cannot go into an artifact name, so the job index does.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-junit-sanitizer-graph-watchdog-${{ matrix.sanitizer }}-${{ strategy.job-index }}
+          # 14 days, so a weekly ledger run that is late or fails once
+          # still finds every run.
+          retention-days: 14
+          path: build/*/test_results/ctest.junit
 
   # The one check branch rules require from this workflow. A matrix job skipped by
   # its `if` does not report its per-entry checks, so the rules cannot require them.
