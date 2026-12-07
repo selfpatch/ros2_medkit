@@ -3396,7 +3396,7 @@ TEST_F(RosbagCaptureIntegrationTest, ConcurrentCapturesInOneProcessSurviveEachOt
 // every try. In the broad modes the discovery timer retries unsubscribed topics
 // every 500 ms for the whole run, and each try logged a WARN: about 11 MB/min of
 // fault_manager log with four Nav2 robots. One WARN per topic and type, then no
-// retry until the type changes or the capture restarts.
+// retry until the type changes or start() runs again (a fault manager restart).
 TEST_F(RosbagCaptureTest, UnloadableTypeWarnsOnceAndIsNotRetried) {
   auto rosbag_config = create_rosbag_config();
   RosbagCapture::StorageProbeFn all_usable = [](const std::string &) -> std::optional<std::string> {
