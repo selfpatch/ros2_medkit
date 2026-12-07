@@ -638,6 +638,52 @@ def holds_until_stdin_closes(marker):
     return f'import os, pathlib, sys; {publish_domain(marker)}sys.stdin.read()'
 
 
+def test_ament_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp_path):
+    # The child writes a line without flushing, then dies the way ctest ends a test
+    # at its TIMEOUT. Buffered, the line is lost with the process; the runner makes
+    # every Python child unbuffered, so the line reaches the test's output.
+    child = (
+        'import os, signal, sys; '
+        # Joined at run time: ament echoes the command, and the joined text must
+        # come from the child's output, not from that echo.
+        "sys.stdout.write('line-before-' + 'sigkill\\n'); "
+        'os.kill(os.getpid(), signal.SIGKILL)'
+    )
+    env = dict(os.environ)
+    env.pop('PYTHONUNBUFFERED', None)
+    completed = subprocess.run(
+        runner_command(tmp_path / 'result.xml', [sys.executable, '-c', child]),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode != 0, 'the child was killed, so the runner must report a failure'
+    assert 'line-before-sigkill' in completed.stdout + completed.stderr, (
+        completed.stdout + completed.stderr)
+
+
+def test_ament_runner_keeps_a_pythonunbuffered_the_caller_set(tmp_path):
+    output = tmp_path / 'seen.txt'
+    child = (
+        'import os, pathlib; '
+        f'pathlib.Path({str(output)!r}).write_text(os.environ.get("PYTHONUNBUFFERED", "<unset>"))'
+    )
+    env = dict(os.environ)
+    env['PYTHONUNBUFFERED'] = 'x'
+    completed = subprocess.run(
+        runner_command(tmp_path / 'result.xml', [sys.executable, '-c', child]),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert output.read_text() == 'x'
+
+
 def runner_command(result_file, command):
     return [
         sys.executable, '-u', RUNNER, str(result_file),
