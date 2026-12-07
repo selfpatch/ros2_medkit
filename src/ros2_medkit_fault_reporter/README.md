@@ -101,6 +101,20 @@ Report that a fault condition has cleared. PASSED events are filtered by the sam
 reporter_->report_passed("MOTOR_OVERHEAT");
 ```
 
+### `report_passed_unfiltered(fault_code)` (Advanced)
+
+Send one PASSED event now, past the local filter, and clear the filter's FAILED and PASSED
+counts for that code, so its next occurrence is counted from zero. For a caller that decides
+itself when a condition has cleared and wants exactly one PASSED for it, such as the log
+bridge healing a log line that stopped. Like every report, it is dropped while the
+FaultManager service is not ready, so check `is_service_ready()` first.
+
+```cpp
+if (reporter_->is_service_ready()) {
+  reporter_->report_passed_unfiltered("LOG_CONTROLLER_SERVER_a1b2c3d4");
+}
+```
+
 ## Local Filtering
 
 The reporter includes optional local filtering to reduce noise from repeated fault occurrences.
