@@ -24,13 +24,21 @@ The counts are written to --out as JSON after every request and every answer:
 "answered" counts the requests the real fault manager has answered. --forward-delay-s
 holds each request back that long before it is forwarded (a test of the ordering of the
 counts against the fault manager's state).
+With --plugin-counts-url the relay reads the plugin's report counts over that URL when the
+first PASSED request of a code arrives, and writes the plugin's PASSED call count of the code
+at that moment to "first_passed_calls": {code: n}. The gateway answers after the plugin's
+report tick ended, so n is the number of the delivered call or later.
 """
 
 import argparse
 import collections
 import json
+import json as _json
 import os
+import queue
+import threading
 import time
+import urllib.request
 
 import rclpy
 from rclpy.node import Node
@@ -46,10 +54,12 @@ QUEUE_DEPTH = 1000
 
 class Relay(Node):
 
-    def __init__(self, out, forward_delay_s):
+    def __init__(self, out, forward_delay_s, counts_url):
         super().__init__('report_relay')
         self.out = out
         self.forward_delay_s = forward_delay_s
+        self.counts_url = counts_url
+        self.reads = queue.Queue()
         self.pending = collections.deque()
         self.counts = {
             'total': {'failed': 0, 'passed': 0}, 'codes': {},
@@ -60,6 +70,7 @@ class Relay(Node):
         self.create_service(
             ReportFault, '/fault_manager/report_fault', self.on_request, qos_profile=qos)
         self.create_timer(0.01, self.forward_due)
+        self.create_timer(0.01, self.collect_reads)
         self.write()
 
     def write(self):
@@ -73,11 +84,37 @@ class Relay(Node):
         self.counts['total'][key] += 1
         if key == 'failed':
             self.get_logger().info('relay failed %s' % request.fault_code)
-        self.counts['codes'].setdefault(request.fault_code, {'failed': 0, 'passed': 0})[key] += 1
+        entry = self.counts['codes'].setdefault(request.fault_code, {'failed': 0, 'passed': 0})
+        entry[key] += 1
+        if key == 'passed' and entry[key] == 1 and self.counts_url:
+            threading.Thread(
+                target=self.read_plugin_count, args=(request.fault_code,), daemon=True).start()
         self.write()
         self.pending.append((time.monotonic() + self.forward_delay_s, request, key))
         response.accepted = True
         return response
+
+    def read_plugin_count(self, code):
+        """Read the plugin's count in a thread: the read blocks until its report tick ended."""
+        calls = None
+        try:
+            with urllib.request.urlopen(self.counts_url, timeout=30) as r:
+                calls = _json.loads(r.read())['data'][code]['passed']
+        except (OSError, ValueError, KeyError):
+            pass
+        self.reads.put((code, calls))
+
+    def collect_reads(self):
+        changed = False
+        while True:
+            try:
+                code, calls = self.reads.get_nowait()
+            except queue.Empty:
+                break
+            self.counts.setdefault('first_passed_calls', {})[code] = calls
+            changed = True
+        if changed:
+            self.write()
 
     def forward_due(self):
         while self.pending and self.pending[0][0] <= time.monotonic():
@@ -96,9 +133,10 @@ def main():
     parser = argparse.ArgumentParser(description='Counting relay for the report_fault service')
     parser.add_argument('--out', default='/tmp/relay.json')
     parser.add_argument('--forward-delay-s', type=float, default=0.0)
+    parser.add_argument('--plugin-counts-url', default='')
     args = parser.parse_args()
     rclpy.init()
-    node = Relay(args.out, args.forward_delay_s)
+    node = Relay(args.out, args.forward_delay_s, args.plugin_counts_url)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
