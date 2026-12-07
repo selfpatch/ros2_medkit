@@ -471,9 +471,9 @@ def full_feature_gateway_params(scripts_dir):
     """Gateway parameters that turn on every optional feature gate.
 
     The OpenAPI contract test asserts over the maximal route surface, so
-    scripts, updates, triggers, locking and the graph provider plugin must all
-    be live. Without this the gated routes are absent and assertions about them
-    pass vacuously.
+    scripts, updates (with the test update backend), triggers, locking and the
+    graph provider plugin must all be live. Without this the gated routes are
+    absent and assertions about them pass vacuously.
 
     Authentication is deliberately NOT enabled here. The document a gateway
     serves describes that gateway, so the per-operation ``security`` a plugin
@@ -493,12 +493,22 @@ def full_feature_gateway_params(scripts_dir):
         Parameter overrides for ``create_test_launch(gateway_params=...)``.
 
     """
+    # Updates are served only with an UpdateProvider plugin: without one the
+    # update routes are not supported and are left out of the document
+    # (issue #797), so the test update backend is loaded beside the graph
+    # provider.
+    graph = graph_provider_params()
+    update_backend = os.path.join(
+        get_package_prefix('ros2_medkit_gateway'), 'lib',
+        'ros2_medkit_gateway', 'libtest_update_backend.so')
     return {
         'updates.enabled': True,
         'scripts.scripts_dir': scripts_dir,
         'triggers.enabled': True,
         'locking.enabled': True,
-        **graph_provider_params(),
+        **graph,
+        'plugins': graph['plugins'] + ['test_update_backend'],
+        'plugins.test_update_backend.path': update_backend,
     }
 
 
