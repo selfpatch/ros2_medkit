@@ -19,7 +19,7 @@ The aggregator runs with ``bulk_data.enabled: false``. A stand-in peer answers
 a fault detail of its App ``cam`` with two snapshots: a freeze frame and a
 rosbag whose ``bulk_data_uri`` points under ``bulk-data``. That link would
 answer 404 at the aggregator, so the forwarded detail keeps the freeze frame
-and drops the rosbag snapshot, as a local fault detail does (issue #797).
+and drops the rosbag snapshot, as a local fault detail does.
 """
 
 import http.server

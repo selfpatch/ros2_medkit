@@ -1586,8 +1586,7 @@ void RESTServer::setup_routes() {
           // TriggerHandlers::post_trigger answers 503 when the trigger engine
           // refuses the rule or the resource subscription fails. The recorder
           // cannot reach it: the fixture's engine accepts every rule.
-          // 501: the resource the trigger watches is not supported here
-          // (issue #797).
+          // 501: the resource the trigger watches is not supported here.
           .errors({501, 503})
           .operation_id(std::string("create") + capitalize(et.singular) + "Trigger");
 
@@ -1679,7 +1678,7 @@ void RESTServer::setup_routes() {
           // CyclicSubscriptionHandlers::post_subscription answers 503 when the
           // subscription manager or the event source refuses. The recorder
           // cannot reach it: both accept in the fixture.
-          // 501: the resource subscribed to is not supported here (issue #797).
+          // 501: the resource subscribed to is not supported here.
           .errors({501, 503})
           .operation_id(std::string("create") + capitalize(et.singular) + "Subscription");
 

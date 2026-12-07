@@ -279,6 +279,9 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
                   'trigger_condition': {'condition_type': 'OnChange'}},
             timeout=10)
         self.assertEqual(response.status_code, 201, response.text)
+        trigger_url = f"{PRIMARY_URL}/apps/{PEER_APP}/triggers/{response.json()['id']}"
+        response = requests.delete(trigger_url, timeout=10)
+        self.assertEqual(response.status_code, 204, response.text)
 
 
 @launch_testing.post_shutdown_test()

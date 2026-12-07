@@ -674,8 +674,7 @@ Further ``RouteEntry`` knobs shape the published operation:
   manager, update or script backend, fault-trigger engine, or a resource
   turned off with ``<resource>.enabled`` - is not gated: it is not supported,
   and ``RouteRegistry::turn_off_resources`` answers its routes with 404
-  ``x-medkit-resource-not-supported`` and leaves them out of the document
-  (issue #797).
+  ``x-medkit-resource-not-supported`` and leaves them out of the document.
 - ``lock_guarded()`` - this route takes part in entity locking. One call
   publishes all three halves of that contract: the ``X-Client-Id`` request
   header the handler reads, the 409 it answers when the entity's collection is

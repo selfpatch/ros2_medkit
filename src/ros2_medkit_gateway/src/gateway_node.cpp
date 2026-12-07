@@ -61,7 +61,7 @@ namespace ros2_medkit_gateway {
 
 namespace {
 
-/// The `<resource>.enabled` parameters (issue #797), read once at start.
+/// The `<resource>.enabled` parameters, read once at start.
 ResourceSwitches read_resource_switches(const rclcpp::Node & node) {
   ResourceSwitches switches;
   for (const auto & resource_switch : ResourceSwitches::kSwitches) {
@@ -300,7 +300,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   // OpenAPI documentation endpoints
   declare_parameter("docs.enabled", true);
-  // One switch per resource (issue #797). Defaults: what the gateway serves today.
+  // One switch per resource. Defaults: what the gateway serves today.
   for (const auto & resource_switch : ResourceSwitches::kSwitches) {
     declare_parameter(std::string(resource_switch.param) + ".enabled", true);
   }
@@ -1221,7 +1221,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   default_script_provider_ = std::move(script_host.default_provider);
   script_mgr_ = std::move(script_host.manager);
 
-  // What this gateway does not serve (issue #797): the `<resource>.enabled`
+  // What this gateway does not serve: the `<resource>.enabled`
   // switches, and each feature that is not running. One set, read by the
   // routes, the capabilities, both documents, the samplers and the triggers.
   // The features with a manager are added once every manager exists, below.
