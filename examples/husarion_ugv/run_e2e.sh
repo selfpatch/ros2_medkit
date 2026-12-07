@@ -91,10 +91,11 @@ check() {
 cleanup() {
   [ -z "${SEEDED_ENV:-}" ] || rm -f "$SEEDED_ENV"
   [ -z "${LYNX_ENV:-}" ] || rm -f "$LYNX_ENV"
+  [ -z "${CLOCK_OVERRIDE:-}" ] || rm -f "$CLOCK_OVERRIDE"
   [ "${KEEP:-0}" = 1 ] && return
   "${SIM[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   docker rm -f "$PROJECT-fake-never" "$PROJECT-fake-die" "$PROJECT-fake-failstore" "$PROJECT-fake-latefail" "$PROJECT-fake-swap" "$PROJECT-fake-termfail" "$PROJECT-fake-termopen" "$PROJECT-fake-failopen" "$PROJECT-fake-complete" "$PROJECT-fake-discard" \
-    "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" >/dev/null 2>&1 || true
+    "$PROJECT-fake-never-gw" "$PROJECT-fake-complete-gw" "$PROJECT-fake-complete-gw-s0" "$PROJECT-clockwait" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -386,27 +387,44 @@ check "the stand-in fault manager got its stop and the recording was not cut" "f
 fake_stop complete 3 0
 check "a gateway that ends with status 0 still takes the container down with status 1" "[ \"\$FAKE_RC\" = 1 ]"
 
-# No /clock within the setting: the container exits 1 and says so. A private ROS domain has no Gazebo.
-clock_wait_run() { # <seconds>
-  local name="$PROJECT-clockwait" started finished
-  docker rm -f "$name" >/dev/null 2>&1 || true
-  docker create --name "$name" -e ROS_DOMAIN_ID=78 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp -e HUSARION_SIM_USE_SIM_TIME=1 \
-    -e HUSARION_SIM_CLOCK_WAIT_S="$1" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
-    ros2-medkit-husarion-ugv-example:local >/dev/null
-  docker start "$name" >/dev/null
-  wait_for "the container ends by itself when no /clock comes (setting $1 s)" "$(($1 + 40))" \
-    "[ \"\$(docker inspect -f '{{.State.Status}}' $name)\" = exited ]"
-  CLOCK_RC=$(docker inspect -f '{{.State.ExitCode}}' "$name")
-  CLOCK_LOG=$(docker logs "$name" 2>&1)
-  started=$(docker inspect -f '{{.State.StartedAt}}' "$name")
-  finished=$(docker inspect -f '{{.State.FinishedAt}}' "$name")
-  CLOCK_SECS=$(($(date -d "$finished" +%s) - $(date -d "$started" +%s)))
-  docker rm -f "$name" >/dev/null
+# No /clock within the setting: the container exits 1 and says so. Medkit starts through compose with the
+# setting in the caller's environment, without Gazebo (--no-deps) and without a network, so no /clock
+# can reach it.
+CLOCK_NAME="$PROJECT-clockwait"
+CLOCK_OVERRIDE=$(mktemp)
+printf 'services:\n  medkit:\n    network_mode: none\n    ports: !reset []\n' >"$CLOCK_OVERRIDE"
+clock_wait_start() { # <seconds>
+  docker rm -f "$CLOCK_NAME" >/dev/null 2>&1 || true
+  HUSARION_SIM_CLOCK_WAIT_S="$1" "${SIM[@]}" -f "$CLOCK_OVERRIDE" run -d --no-deps --name "$CLOCK_NAME" medkit >/dev/null 2>&1 \
+    || die "Medkit did not start without Gazebo with a clock wait of $1 s"
 }
-clock_wait_run 5
-check "a start with no /clock exits 1" "[ \"\$CLOCK_RC\" = 1 ]"
-check "and says how long it waited" "grep -q 'Gazebo published no /clock within 5 s; see docker compose logs gazebo' <<<\"\$CLOCK_LOG\""
-check "and ends within 15 s of the 5 s it was given ($CLOCK_SECS s)" "[ \"\$CLOCK_SECS\" -le 20 ]"
+clock_wait_run() { # <seconds>: sets CLOCK_RC, CLOCK_LOG and CLOCK_MS, the run time in milliseconds
+  local started finished
+  clock_wait_start "$1"
+  wait_for "the container ends by itself when no /clock comes (setting $1 s)" "$(($1 + 40))" \
+    "[ \"\$(docker inspect -f '{{.State.Status}}' $CLOCK_NAME)\" = exited ]"
+  CLOCK_RC=$(docker inspect -f '{{.State.ExitCode}}' "$CLOCK_NAME")
+  CLOCK_LOG=$(docker logs "$CLOCK_NAME" 2>&1)
+  started=$(docker inspect -f '{{.State.StartedAt}}' "$CLOCK_NAME")
+  finished=$(docker inspect -f '{{.State.FinishedAt}}' "$CLOCK_NAME")
+  CLOCK_MS=$((($(date -d "$finished" +%s%N) - $(date -d "$started" +%s%N)) / 1000000))
+  docker rm -f "$CLOCK_NAME" >/dev/null
+}
+for n in 5 1; do
+  clock_wait_run "$n"
+  check "a start with no /clock and a wait of $n s exits 1" "[ \"\$CLOCK_RC\" = 1 ]"
+  check "and says how long it waited" "grep -q 'Gazebo published no /clock within $n s; see docker compose logs gazebo' <<<\"\$CLOCK_LOG\""
+  check "and ends no earlier than $n s ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -ge $((n * 1000)) ]"
+  check "and within 10 s of it ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -le $((n * 1000 + 10000)) ]"
+done
+# The upper end of the range starts waiting; the test stops it.
+clock_wait_start 3600
+wait_for "a wait of 3600 s starts waiting for /clock" 60 "docker logs $CLOCK_NAME 2>&1 | grep -q \"waiting for Gazebo's /clock\""
+check "and is still running" "[ \"\$(docker inspect -f '{{.State.Status}}' $CLOCK_NAME)\" = running ]"
+docker stop -t 20 "$CLOCK_NAME" >/dev/null
+check "and a stop ends it with status 0 and no missing-clock message" \
+  "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $CLOCK_NAME)\" = 0 ] && ! docker logs $CLOCK_NAME 2>&1 | grep -q 'published no /clock'"
+docker rm -f "$CLOCK_NAME" >/dev/null
 
 # Gazebo's clock arrives late: Medkit is up first. The gateway starts after the first /clock,
 # so Medkit waits for it and raises no stale fault.
