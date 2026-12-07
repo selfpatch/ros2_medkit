@@ -83,6 +83,10 @@ FUNCTION_ID_OVERRIDE_KEY = (
 EXPECTED_FREQUENCY_HZ = 2.0
 
 DEMO_DELAY_SEC = 2.0
+# test_01's waits, in order: the edge pending, greenwave taking the topic, the edge active.
+PENDING_WAIT_SEC = 30.0
+ADD_TOPIC_TIMEOUT_SEC = 60.0
+ACTIVE_WAIT_SEC = 45.0
 
 
 def _get_graph_plugin_path():
@@ -230,7 +234,11 @@ class TestGraphProviderSse(GatewayTestCase):
 
         @verifies REQ_INTEROP_003
         """
-        r = self._create_subscription(interval='normal', duration=90)
+        # The subscription outlives every wait below.
+        r = self._create_subscription(
+            interval='normal',
+            duration=int(PENDING_WAIT_SEC + ADD_TOPIC_TIMEOUT_SEC + ACTIVE_WAIT_SEC),
+        )
         self.assertEqual(r.status_code, 201, f'Create failed: {r.text}')
 
         data = r.json()
@@ -291,12 +299,13 @@ class TestGraphProviderSse(GatewayTestCase):
         thread.start()
 
         self.assertTrue(
-            seen_pending.wait(timeout=30.0),
+            seen_pending.wait(timeout=PENDING_WAIT_SEC),
             f'Never observed the primary edge as pending; stream error(s): {errors}',
         )
-        add_greenwave_topic(PRIMARY_TOPIC, name=GREENWAVE_NODE_NAME)
+        add_greenwave_topic(
+            PRIMARY_TOPIC, name=GREENWAVE_NODE_NAME, timeout=ADD_TOPIC_TIMEOUT_SEC)
         # Warmup for the first useful greenwave sample after the add.
-        transitioned = stop_event.wait(timeout=45.0)
+        transitioned = stop_event.wait(timeout=ACTIVE_WAIT_SEC)
         thread.join(timeout=5)
 
         self.assertEqual(errors, [], f'SSE stream error(s): {errors}')
