@@ -4020,8 +4020,7 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
        over-large body before the handler ran
    * - ``not-implemented``
      - 501
-     - No backend is configured for the feature, or a cyclic subscription or
-       trigger names a resource this gateway does not serve
+     - No backend is configured for the feature
    * - ``service-unavailable``
      - 503
      - A backing service (fault store, subscription manager) refused

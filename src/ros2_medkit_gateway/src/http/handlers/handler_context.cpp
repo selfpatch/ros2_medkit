@@ -470,8 +470,31 @@ void refuse_forwarded_discovery(httplib::Response & res, const std::string & pee
   refuse_forwarded_answer(res, "Discovery response from peer '" + peer + "' " + what + " and is not served");
 }
 
+/// Remove from a capability array the entries of resources that are off here.
+/// True when anything was removed; the array is left as it was otherwise.
+bool drop_unserved_capabilities(nlohmann::json & caps, const ResourceSwitches & switches) {
+  if (!caps.is_array()) {
+    return false;
+  }
+  nlohmann::json kept = nlohmann::json::array();
+  for (const auto & cap : caps) {
+    const auto name = cap.is_object() ? cap.find("name") : cap.end();
+    if (name != cap.end() && name->is_string() && !switches.on(name->get<std::string>())) {
+      continue;
+    }
+    // A copy: `caps` is kept as it is when nothing is dropped.
+    kept.push_back(cap);
+  }
+  if (kept.size() == caps.size()) {
+    return false;
+  }
+  caps = std::move(kept);
+  return true;
+}
+
 /// Remove from a forwarded entity detail what this gateway does not serve: a
-/// `capabilities` entry and a link field for each resource that is off here.
+/// `capabilities` entry and a link field for each resource that is off here,
+/// also in `x-medkit.capabilities`, the copy a Component detail carries.
 /// The peer may serve it, but the request for it reaches this gateway first,
 /// and this gateway answers it 404 (issue #797). True when anything was removed.
 bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & switches) {
@@ -487,20 +510,12 @@ bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & swi
       dropped = body.erase(part_of_data) > 0 || dropped;
     }
   }
-  const auto caps = body.find("capabilities");
-  if (caps != body.end() && caps->is_array()) {
-    const auto before = caps->size();
-    nlohmann::json kept = nlohmann::json::array();
-    for (auto & cap : *caps) {
-      const auto name = cap.is_object() ? cap.find("name") : cap.end();
-      if (name != cap.end() && name->is_string() && !switches.on(name->get<std::string>())) {
-        continue;
-      }
-      kept.push_back(std::move(cap));
-    }
-    if (kept.size() != before) {
-      *caps = std::move(kept);
-      dropped = true;
+  if (const auto caps = body.find("capabilities"); caps != body.end()) {
+    dropped = drop_unserved_capabilities(*caps, switches) || dropped;
+  }
+  if (const auto x_medkit = body.find("x-medkit"); x_medkit != body.end() && x_medkit->is_object()) {
+    if (const auto caps = x_medkit->find("capabilities"); caps != x_medkit->end()) {
+      dropped = drop_unserved_capabilities(*caps, switches) || dropped;
     }
   }
   return dropped;
@@ -1133,6 +1148,48 @@ std::vector<std::string> HandlerContext::resolve_app_host_fqns(const ThreadSafeE
     }
   }
   return fqns;
+}
+
+std::optional<std::vector<std::string>> HandlerContext::peer_capability_names(const EntityInfo & entity,
+                                                                              const std::string & auth_header) const {
+  if (aggregation_mgr_ == nullptr || !entity.is_remote || !entity.available) {
+    return std::nullopt;
+  }
+  const char * collection = nullptr;
+  switch (entity.sovd_type()) {
+    case SovdEntityType::AREA:
+      collection = "areas";
+      break;
+    case SovdEntityType::COMPONENT:
+      collection = "components";
+      break;
+    case SovdEntityType::APP:
+      collection = "apps";
+      break;
+    case SovdEntityType::FUNCTION:
+      collection = "functions";
+      break;
+    case SovdEntityType::SERVER:
+    case SovdEntityType::UNKNOWN:
+      return std::nullopt;
+  }
+  const std::string peer_path = path_on_peer(std::string("/api/v1/") + collection + "/" + entity.id, entity);
+  const auto detail = aggregation_mgr_->get_json_from_peer(entity.peer_name, peer_path, auth_header);
+  if (!detail.has_value() || !detail->is_object()) {
+    return std::nullopt;
+  }
+  const auto caps = detail->find("capabilities");
+  if (caps == detail->end() || !caps->is_array()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> names;
+  for (const auto & cap : *caps) {
+    const auto name = cap.is_object() ? cap.find("name") : cap.end();
+    if (name != cap.end() && name->is_string()) {
+      names.push_back(name->get<std::string>());
+    }
+  }
+  return names;
 }
 
 }  // namespace handlers

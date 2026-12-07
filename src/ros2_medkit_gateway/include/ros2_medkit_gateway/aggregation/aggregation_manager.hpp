@@ -461,6 +461,19 @@ class AggregationManager {
                            const httplib::Headers & extra_headers = {});
 
   /**
+   * @brief GET `path` from one peer and parse its JSON answer.
+   *
+   * Sent with `X-Medkit-No-Fan-Out`, so the peer answers from itself. For a
+   * question this gateway asks a peer about one of its entities (what its
+   * detail lists), not for relaying a client's request.
+   * @param peer_name The peer to ask.
+   * @param path The path on the peer, with the ids it knows the entities by.
+   * @param auth_header Authorization value to present (empty to omit).
+   */
+  tl::expected<nlohmann::json, PeerError> get_json_from_peer(const std::string & peer_name, const std::string & path,
+                                                             const std::string & auth_header) const;
+
+  /**
    * @brief Get peer status for /health endpoint
    * @return JSON array of peer objects with name, url, status
    */

@@ -26,6 +26,7 @@
 #include "openapi_spec_builder.hpp"
 #include "path_builder.hpp"
 
+#include "ros2_medkit_gateway/core/http/handlers/capability_builder.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
 #include "ros2_medkit_gateway/core/http/operation_item_id.hpp"
@@ -129,6 +130,11 @@ void for_each_operation(nlohmann::json & document, Visitor && visit) {
   }
 }
 
+/// Set by generate_serialized for the document being built on this thread.
+thread_local const std::string * tl_peer_auth_header = nullptr;
+/// Whether building it asked a peer, so its answer must not be cached.
+thread_local bool tl_asked_a_peer = false;
+
 }  // namespace
 
 CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginManager * plugin_mgr,
@@ -146,16 +152,34 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
 
 // TODO(#272): Fix TOCTOU race - use compare-and-swap when storing cached specs
 // TODO(#273): Use cache.snapshot() for consistent reads across multiple queries
-std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path) const {
+std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
+                                                                    const std::string & auth_header) const {
   auto cache_key = get_cache_key(base_path);
   auto cached = lookup_cache(cache_key);
   if (cached.has_value()) {
     return cached;
   }
 
+  // Read by entity_capabilities, on this thread, while this document is built.
+  struct PeerQueryScope {
+    explicit PeerQueryScope(const std::string & auth) {
+      tl_peer_auth_header = &auth;
+      tl_asked_a_peer = false;
+    }
+    ~PeerQueryScope() {
+      tl_peer_auth_header = nullptr;
+    }
+    PeerQueryScope(const PeerQueryScope &) = delete;
+    PeerQueryScope & operator=(const PeerQueryScope &) = delete;
+  } scope(auth_header);
+
   auto result = generate_impl(base_path);
   if (!result.has_value()) {
     return std::nullopt;
+  }
+  if (tl_asked_a_peer) {
+    // Built from a peer's answer, which the cache generation does not track.
+    return result->dump(2);
   }
 
   // `dump(2)` is exactly what `http::detail::write_json_body` applies to a
@@ -598,11 +622,16 @@ nlohmann::json CapabilityGenerator::generate_entity_collection(const ResolvedPat
 
 namespace {
 
-/// The paths of `paths` an entity serves: the entity itself, its `/docs`, and
-/// every path under a capability the entity lists. The entity's `/docs` is then
-/// the same set of resources as its `capabilities`.
+/// The paths of `paths` an entity serves. A path under a collection that is a
+/// capability of the entity's type (core or registered by a plugin with
+/// register_capability()) is kept only when the entity lists it, so for those
+/// the entity's `/docs` is the same set of resources as its `capabilities`.
+/// Every other path is kept: the entity itself, its `/docs`, and a plugin route
+/// the plugin describes without registering a capability, which answers
+/// whatever the capability list says.
 nlohmann::json keep_served(const nlohmann::json & paths, const std::string & entity_path,
-                           const std::vector<dto::EntityCapability> & capabilities) {
+                           const std::vector<dto::EntityCapability> & capabilities,
+                           const std::vector<std::string> & governed) {
   nlohmann::json kept = nlohmann::json::object();
   for (const auto & [path, item] : paths.items()) {
     if (path.size() > entity_path.size() && path.compare(0, entity_path.size(), entity_path) == 0 &&
@@ -610,7 +639,8 @@ nlohmann::json keep_served(const nlohmann::json & paths, const std::string & ent
       const size_t begin = entity_path.size() + 1;
       const size_t end = path.find('/', begin);
       const std::string segment = path.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-      if (segment != "docs" && !handlers::has_capability(capabilities, segment)) {
+      const bool is_capability = std::find(governed.begin(), governed.end(), segment) != governed.end();
+      if (is_capability && !handlers::has_capability(capabilities, segment)) {
         continue;
       }
     }
@@ -624,10 +654,12 @@ nlohmann::json keep_served(const nlohmann::json & paths, const std::string & ent
 nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved) const {
   const auto [prefix, bindings] = entity_template(resolved, true);
   const nlohmann::json served = served_paths();
-  const auto capabilities =
-      handlers::served_capabilities(entity_type_from_keyword(resolved.entity_type), resolved.entity_id, ctx_);
-  return build_subtree_document(resolved.entity_id, keep_served(project(served, prefix, bindings),
-                                                                concrete_path(prefix, bindings), capabilities));
+  const auto type = entity_type_from_keyword(resolved.entity_type);
+  const auto capabilities = entity_capabilities(type, resolved.entity_id);
+  const auto governed = capability_collections(type);
+  return build_subtree_document(
+      resolved.entity_id,
+      keep_served(project(served, prefix, bindings), concrete_path(prefix, bindings), capabilities, governed));
 }
 
 // -----------------------------------------------------------------------------
@@ -1030,9 +1062,57 @@ nlohmann::json CapabilityGenerator::generate_plugin_docs(const std::string & pat
 // -----------------------------------------------------------------------------
 
 bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved) const {
-  const auto capabilities =
-      handlers::served_capabilities(entity_type_from_keyword(resolved.entity_type), resolved.entity_id, ctx_);
+  const auto type = entity_type_from_keyword(resolved.entity_type);
+  const auto governed = capability_collections(type);
+  if (std::find(governed.begin(), governed.end(), resolved.resource_collection) == governed.end()) {
+    return true;
+  }
+  const auto capabilities = entity_capabilities(type, resolved.entity_id);
   return handlers::has_capability(capabilities, resolved.resource_collection);
+}
+
+std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(SovdEntityType type,
+                                                                            const std::string & id) const {
+  auto capabilities = handlers::served_capabilities(type, id, ctx_);
+  const auto entity = ctx_.get_entity_info(id, type);
+  if (!entity.is_remote) {
+    return capabilities;
+  }
+  tl_asked_a_peer = true;
+  // A request for one of its resources is forwarded to the peer, so a resource
+  // is served only when both gateways serve it. When the peer does not answer,
+  // this gateway's own list is kept.
+  const auto on_peer =
+      ctx_.peer_capability_names(entity, tl_peer_auth_header != nullptr ? *tl_peer_auth_header : std::string{});
+  if (on_peer.has_value()) {
+    capabilities.erase(std::remove_if(capabilities.begin(), capabilities.end(),
+                                      [&on_peer](const dto::EntityCapability & cap) {
+                                        return std::find(on_peer->begin(), on_peer->end(), cap.name) == on_peer->end();
+                                      }),
+                       capabilities.end());
+  }
+  return capabilities;
+}
+
+std::vector<std::string> CapabilityGenerator::capability_collections(SovdEntityType type) const {
+  // Every core capability of every type: a core route under an entity is
+  // governed by the capability list even where the type has no such capability.
+  std::vector<std::string> names;
+  for (const auto any_type :
+       {SovdEntityType::AREA, SovdEntityType::COMPONENT, SovdEntityType::APP, SovdEntityType::FUNCTION}) {
+    for (const auto cap : handlers::CapabilityBuilder::type_capabilities(any_type)) {
+      auto name = handlers::CapabilityBuilder::capability_to_name(cap);
+      if (std::find(names.begin(), names.end(), name) == names.end()) {
+        names.push_back(std::move(name));
+      }
+    }
+  }
+  if (auto * plugin_ctx = plugin_mgr_ ? plugin_mgr_->get_context() : nullptr) {
+    for (const auto & name : plugin_ctx->get_type_capabilities(type)) {
+      names.push_back(name);
+    }
+  }
+  return names;
 }
 
 bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved) const {

@@ -28,6 +28,7 @@
 
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
+#include "ros2_medkit_gateway/dto/entity_capability.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -87,7 +88,11 @@ class CapabilityGenerator {
   ///
   /// This is the form the cache holds and the form the `/docs` routes serve,
   /// so a served document is never a copy of a parsed DOM.
-  std::optional<std::string> generate_serialized(const std::string & base_path) const;
+  /// `auth_header` is presented to a peer asked what one of its entities serves
+  /// (the scoped /docs of an entity this gateway serves from a peer). Such a
+  /// document depends on the peer's answer, so it is never cached.
+  std::optional<std::string> generate_serialized(const std::string & base_path,
+                                                 const std::string & auth_header = "") const;
 
   /// The same document parsed.
   ///
@@ -106,8 +111,16 @@ class CapabilityGenerator {
   nlohmann::json generate_root() const;
   nlohmann::json generate_entity_collection(const ResolvedPath & resolved) const;
   nlohmann::json generate_specific_entity(const ResolvedPath & resolved) const;
-  /// Does the entity list `resolved.resource_collection` among its capabilities?
+  /// Is `resolved.resource_collection` served for the entity? A collection that
+  /// is a capability (capability_collections) must be listed by the entity; any
+  /// other one is a plugin route described without a capability, and is.
   bool lists_collection(const ResolvedPath & resolved) const;
+  /// The collection names that are capabilities, for an entity of `type`: every
+  /// core capability, and those a plugin registered for the type.
+  std::vector<std::string> capability_collections(SovdEntityType type) const;
+  /// The capabilities this gateway serves for the entity: served_capabilities,
+  /// and for an entity served from a peer only those the peer lists as well.
+  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const std::string & id) const;
   nlohmann::json generate_resource_collection(const ResolvedPath & resolved) const;
   nlohmann::json generate_specific_resource(const ResolvedPath & resolved) const;
 

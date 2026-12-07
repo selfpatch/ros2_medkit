@@ -88,7 +88,7 @@ void DocsHandlers::handle_docs_any_path(const httplib::Request & req, httplib::R
   }
 
   auto base_path = req.matches[1].str();
-  auto spec = generator_->generate_serialized(base_path);
+  auto spec = generator_->generate_serialized(base_path, req.get_header_value("Authorization"));
   if (!spec) {
     DocsHandlers::write_error(res, 404, ERR_RESOURCE_NOT_FOUND,
                               "No capability description available for the requested path");

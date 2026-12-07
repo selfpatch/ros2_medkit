@@ -1386,6 +1386,21 @@ PeerClient * AggregationManager::find_peer(const std::string & name) const {
   return nullptr;
 }
 
+tl::expected<nlohmann::json, PeerError> AggregationManager::get_json_from_peer(const std::string & peer_name,
+                                                                               const std::string & path,
+                                                                               const std::string & auth_header) const {
+  std::shared_ptr<PeerClient> peer;
+  {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    peer = find_peer_shared(peer_name);
+  }
+  if (!peer) {
+    return tl::unexpected(
+        PeerError{PeerFailureKind::kUnreachable, "Peer '" + peer_name + "' is not known to this gateway"});
+  }
+  return peer->forward_and_get_json("GET", path, auth_header, httplib::Headers{{"X-Medkit-No-Fan-Out", "1"}});
+}
+
 std::shared_ptr<PeerClient> AggregationManager::find_peer_shared(const std::string & name) const {
   for (const auto & peer : peers_) {
     if (peer->name() == name) {
