@@ -515,12 +515,14 @@ ros2_medkit_gateway:
     # Software Updates
     # Enables /updates endpoints for SOVD-compliant software update management.
     # When enabled, a plugin implementing UpdateProvider is required to provide
-    # the backend functionality. Without such a plugin, endpoints return 501.
+    # the backend functionality. Without such a plugin updates are not
+    # supported: the endpoints answer 404 x-medkit-resource-not-supported.
     updates:
       # Enable/disable the /updates backend.
-      # The routes are always registered and always appear in the OpenAPI
-      # document; when this is false (or no UpdateProvider plugin is loaded)
-      # every one of them answers 501 not-implemented.
+      # When this is false (or no UpdateProvider plugin is loaded) updates are
+      # not supported: every /updates route answers 404
+      # x-medkit-resource-not-supported, and they are left out of the root
+      # capabilities (updates: false) and the OpenAPI document.
       # Default: false
       enabled: false
 
@@ -528,7 +530,9 @@ ros2_medkit_gateway:
     # Scripts Configuration
     # ---------------------------------------------------------------------------
     # Diagnostic scripts: upload, manage, and execute scripts on entities.
-    # Set scripts_dir to enable. Leave empty to disable (all script endpoints return 501).
+    # Set scripts_dir (or load a ScriptProvider plugin) to enable. With neither,
+    # scripts are not supported: every script endpoint answers 404
+    # x-medkit-resource-not-supported and is left out of the capabilities and /docs.
     scripts:
       # Directory for storing uploaded scripts. Empty = feature disabled.
       scripts_dir: ""
@@ -551,7 +555,8 @@ ros2_medkit_gateway:
     # when conditions are met (OnChange, OnChangeTo, EnterRange, LeaveRange).
     triggers:
       # Enable/disable the trigger subsystem
-      # When false, trigger endpoints return 501
+      # When false, triggers are not supported: trigger endpoints answer 404
+      # x-medkit-resource-not-supported and are left out of the capabilities and /docs
       # Default: true
       enabled: true
 

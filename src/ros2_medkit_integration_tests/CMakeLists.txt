@@ -285,7 +285,8 @@ if(BUILD_TESTING)
     test_mutual_peer_faults
     test_same_ros_path_on_two_members
     test_discovered_peer_expiry
-    test_silent_area_member_on_live_peer)
+    test_silent_area_member_on_live_peer
+    test_aggregator_resource_switches)
   set(_MULTI_GATEWAY_DOMAINS 4)
 
   # Two-gateway tests that need the second gateway isolated from the first and
@@ -294,7 +295,6 @@ if(BUILD_TESTING)
   # four where two are used takes two away from whatever the runner could
   # otherwise have started alongside it.
   set(_TWO_GATEWAY_TESTS
-    test_aggregator_resource_switches
     test_aggregated_function_hosts
     test_peer_cycle_one_worker
     test_fan_out_unhealthy_peer

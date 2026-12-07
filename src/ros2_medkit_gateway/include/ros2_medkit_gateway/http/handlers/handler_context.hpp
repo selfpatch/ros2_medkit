@@ -256,6 +256,19 @@ class HandlerContext {
                              SovdEntityType expected_type = SovdEntityType::UNKNOWN) const;
 
   /**
+   * @brief The capability names a peer's entity detail lists, asked of its peer.
+   *
+   * For an entity this gateway serves from a peer: the request for one of its
+   * resources is forwarded there, so it is served only when the peer lists it
+   * too. nullopt for a local entity, without aggregation, for an entity its peer
+   * no longer answers for, and when the peer does not answer with a detail.
+   * @param entity Entity information (from get_entity_info)
+   * @param auth_header Authorization value presented to the peer (empty to omit)
+   */
+  std::optional<std::vector<std::string>> peer_capability_names(const EntityInfo & entity,
+                                                                const std::string & auth_header) const;
+
+  /**
    * @brief Validate that entity supports a resource collection (typed variant).
    *
    * Returns a populated ErrorInfo (HTTP 400, ERR_COLLECTION_NOT_SUPPORTED) when

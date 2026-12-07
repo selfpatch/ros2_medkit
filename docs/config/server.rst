@@ -1601,8 +1601,10 @@ A gateway that does not serve a resource treats it as not supported:
   the resource's name in ``parameters.resource``;
 - no entity lists it in ``capabilities`` or links to it, and its scoped
   ``/docs`` answers ``404``;
-- the root ``/docs`` document and the root ``endpoints`` list leave it out,
-  and its root ``capabilities`` flag is ``false``.
+- the root ``/docs`` document and the root ``endpoints`` list leave it out;
+- where the root ``capabilities`` object has a flag for it, the flag is
+  ``false``: ``locking`` for ``locks``, ``triggers``, ``updates`` and
+  ``scripts``. ``fault-triggers`` has no root flag.
 
 A feature is not supported this way when it does not run: ``triggers``
 (``triggers.enabled``), ``fault-triggers`` (``fault_triggers.enabled`` and a
