@@ -623,6 +623,35 @@ TEST_F(LogBridgeTest, Heal_EachHealSendsExactlyOnePassed) {
   EXPECT_EQ(fm.passed(code), 2u);
 }
 
+TEST_F(LogBridgeTest, Heal_TheTimerPathHealsAtTheWindowNotBefore) {
+  // heal_quiet_codes itself, not quiet_codes: nothing at 9.9 s, the PASSED at 10.0 s.
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 10.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  FakeFaultManager fm;
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
+  exec.add_node(fm.node);
+  const rclcpp::Time t0 = node->now();
+  // Quiet long ago, from the same source: once it heals, the reporter sees the service.
+  node->note_seen("LOG_READY_bbbb2222", "/x", t0 - rclcpp::Duration::from_seconds(100.0));
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  size_t sent = 0;
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return (sent += node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(9.9))) > 0;
+      },
+      std::chrono::seconds(10)));
+  EXPECT_EQ(sent, 1u) << "only the code quiet for 100 s heals at 9.9 s";
+  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(10.0)), 1u);
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return fm.passed("LOG_X_aaaa1111") >= 1u;
+      },
+      std::chrono::seconds(5)));
+}
+
 TEST_F(LogBridgeTest, Heal_ForgetsTheCooldownSoAReturnReportsAtOnce) {
   // Cooldown 300 s, heal 100 s: without the reset, the line coming back after
   // the heal would be suppressed and the fault would stay HEALED while the
