@@ -1,0 +1,43 @@
+name: Test ledger
+
+# Which tests flake, which are slow, and how long each CI job takes, from the
+# ctest-junit-* artifacts of the CI and Quality runs (scripts/ci_test_ledger.py).
+# Those artifacts are kept 14 days, so this runs weekly over the last 8 days: one
+# day of overlap, and a missed week can still be filled by a manual run with
+# days: 14. The report is in the run's summary; the CSVs stay 90 days, and
+# `ci_test_ledger.py --from-csv` puts several weeks together.
+
+on:
+  schedule:
+    - cron: '0 5 * * 1'  # Mondays 05:00 UTC
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Runs created in the last N days (artifacts live 14)'
+        default: '8'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the ledger
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || '8' }}
+        run: |
+          python3 scripts/ci_test_ledger.py --days "$DAYS" --out ledger > /dev/null
+          cat ledger/ledger.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the ledger
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-ledger-${{ github.run_id }}
+          retention-days: 90
+          path: ledger/
