@@ -242,6 +242,33 @@ class TestLockingDisabledContract(unittest.TestCase):
         # the gated routes rather than the handful of always-on endpoints.
         self.assertGreater(len(list(self.operations())), 200)
 
+    def test_no_schema_is_left_without_a_route(self):
+        """The lock types leave the document with the lock routes (#797).
+
+        Every named schema is reachable through ``$ref`` from a path, else
+        a generated client ships a type no operation can return.
+        """
+        schemas = self.spec['components']['schemas']
+        components = self.spec['components']
+        reached = set()
+        frontier = [self.spec['paths']]
+        while frontier:
+            node = frontier.pop()
+            if isinstance(node, dict):
+                ref = node.get('$ref')
+                if isinstance(ref, str) and ref.startswith('#/components/'):
+                    section, _, name = ref[len('#/components/'):].partition('/')
+                    if (section, name) not in reached:
+                        reached.add((section, name))
+                        frontier.append(components.get(section, {}).get(name))
+                frontier.extend(node.values())
+            elif isinstance(node, list):
+                frontier.extend(node)
+        unreached = sorted(set(schemas) - {n for s, n in reached
+                                           if s == 'schemas'})
+        self.assertEqual(unreached, [], 'schemas no path reaches')
+        self.assertNotIn('AcquireLockRequest', schemas)
+
 
 @launch_testing.post_shutdown_test()
 class TestLockingDisabledShutdown(unittest.TestCase):

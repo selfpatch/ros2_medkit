@@ -397,8 +397,13 @@ nlohmann::json CapabilityGenerator::generate_root() const {
 
   // Register named schemas in components/schemas for $ref usage.
   // Generated clients use these as named types (e.g., FaultDetail, Lock, Trigger).
-  nlohmann::json named_schemas;
-  for (const auto & [name, schema] : SchemaBuilder::component_schemas()) {
+  // Only the ones the documented paths reach: a resource this gateway does not
+  // serve has no paths here (issue #797), and its types would be schemas no
+  // operation can return. With every resource served this is all of
+  // `dto::AllDtos`.
+  nlohmann::json named_schemas = nlohmann::json::object();
+  const nlohmann::json documented_paths = {{"registry", registry_paths}, {"extensions", extension_paths}};
+  for (const auto & [name, schema] : referenced_schemas(documented_paths, SchemaBuilder::component_schemas())) {
     named_schemas[name] = schema;
   }
   builder.add_schemas(named_schemas);
