@@ -160,6 +160,8 @@ wait_for() {
   eval "$cmd" || true
   die "$desc (timed out after ${timeout}s)"
 }
+# True when the command exists and fails: a check of a negative needs the command to run and say no.
+fails() { type "$1" >/dev/null 2>&1 && ! "$@"; }
 check() {
   if eval "$2" >/dev/null 2>&1; then
     ok "$1"
@@ -305,7 +307,8 @@ gateway_up() { api health >/dev/null; }
 # shellcheck disable=SC2016
 SRC_ROS='source /opt/ros/"$ROS_DISTRO_NAME"/setup.bash; source /home/medkit/ws/install/setup.bash'
 proc_stop() { docker exec "$C" pkill "-$1" -f "$2" || true; }
-proc_gone() { ! docker exec "$C" pgrep -f "$1" >/dev/null; }
+# True when the box runs and no process matches.
+proc_gone() { [ "$(docker inspect -f '{{.State.Running}}' "$C")" = true ] && ! docker exec "$C" pgrep -f "$1" >/dev/null; }
 gateway_stop() {
   proc_stop INT gateway_node
   wait_for "the gateway stopped" 30 "proc_gone gateway_node"
@@ -330,11 +333,35 @@ ugv_start() {
     exec python3 /opt/husarion/virtual_ugv.py --ctl-dir /tmp/ctl_'"$label"' "$@" > /tmp/ugv_'"$label"'.log 2>&1' _ "$@"
   wait_for "virtual UGV '$label' is up" 30 "docker exec $C test -d /tmp/ctl_$label"
 }
-# Apply a JSON merge patch and wait until the publisher consumed it.
-ugv_patch() {
+# Hands a JSON merge patch to the publisher and waits until it consumed it. PATCH_NAME is the patch's file name.
+ugv_send() {
   local label="$1" json="$2"
-  docker exec -i "$C" bash -c 'd=/tmp/ctl_'"$label"'; t=$d/.tmp$$; cat > $t; mv $t $d/$(date +%s%N).json' <<<"$json"
+  PATCH_NAME=$(date +%s%N)
+  docker exec -i "$C" bash -c 'd=/tmp/ctl_'"$label"'; t=$d/.tmp$$; cat > $t; mv $t $d/'"$PATCH_NAME"'.json' <<<"$json"
   wait_for "patch consumed by '$label'" 10 "[ \"\$(docker exec $C sh -c 'ls /tmp/ctl_$label/*.json /tmp/ctl_$label/*.claimed 2>/dev/null | wc -l')\" = 0 ]"
+}
+# Prints the reason the publisher gave for the last patch, or REJECTION_NONE when it applied it.
+REJECTION_NONE=__applied__
+patch_outcome() { # <label>
+  docker exec "$C" sh -c "cat /tmp/ctl_$1/$PATCH_NAME.rejected 2>/dev/null || echo $REJECTION_NONE"
+}
+# Apply a JSON merge patch. The step fails when the publisher refuses the patch.
+ugv_patch() {
+  local label="$1" outcome
+  ugv_send "$@"
+  outcome=$(patch_outcome "$label") || { die "reading the outcome of the patch for '$label' failed"; return 0; }
+  [ "$outcome" = "$REJECTION_NONE" ] || die "the virtual UGV '$label' refused the patch $2: $outcome"
+}
+# Send a patch the publisher must refuse.
+ugv_patch_refused() {
+  local label="$1" outcome
+  ugv_send "$@"
+  outcome=$(patch_outcome "$label") || { die "reading the outcome of the patch for '$label' failed"; return 0; }
+  if [ "$outcome" = "$REJECTION_NONE" ]; then
+    die "the virtual UGV '$label' applied the patch $2"
+  else
+    ok "the virtual UGV '$label' refused the patch $2: $outcome"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -349,6 +376,8 @@ has_component() { [ "$(code_of "components/$1")" = 200 ]; }
 no_component() { [ "$(code_of "components/$1")" = 404 ]; }
 # True when no component of the plugin is listed, under any robot id: the platform component is named "Husarion <model>".
 no_plugin_entity() { api components | jq -e '[.items[] | select(.name | startswith("Husarion"))] | length == 0'; }
+# True when the components request succeeded and a component of the plugin is listed.
+plugin_entity_listed() { api components | jq -e '[.items[] | select(.name | startswith("Husarion"))] | length > 0'; }
 # Prints the fault, or nothing when the list has no such fault. Fails unless the answer is a 200 with an items array.
 fault_item() {
   local body
@@ -363,6 +392,19 @@ fault_status() {
   jq -r '.status' <<<"$item"
 }
 fault_is() { [ "$(fault_status "$1" "$2")" = "$3" ]; }
+# True when the faults request succeeded and the fault does not have the status (an absent fault does not).
+fault_not() { # <component> <code> <status>
+  local status
+  status=$(fault_status "$1" "$2") || return 1
+  [ "$status" != "$3" ]
+}
+# True when the faults request succeeded and the fault's field is set and differs from the given value.
+fault_field_differs() { # <component> <code> <field> <value>
+  local item value
+  item=$(fault_item "$1" "$2") || return 1
+  value=$(jq -r ".$3" <<<"$item") || return 1
+  [ -n "$value" ] && [ "$value" != "null" ] && [ "$value" != "$4" ]
+}
 fault_absent() {
   local item
   item=$(fault_item "$1" "$2") || return 1
@@ -442,7 +484,11 @@ plugin_total() { # <failed|passed>
 # True when no fault of the battery component is CONFIRMED.
 battery_confirmed_none() { api "components/$BAT/faults?status=all" | jq -e '[.items[] | select(.status == "CONFIRMED")] | length == 0'; }
 # Reports of a fault code the plugin logged when its state changed, by kind.
-reports_logged() { gw_log | grep -c "report $1 $2\$" || true; }
+reports_logged() {
+  local log
+  log=$(gw_log) || return 1
+  grep -c "report $1 $2\$" <<<"$log" || true
+}
 
 # ===========================================================================
 stage_1_panther() {
@@ -676,7 +722,12 @@ stage_3_stale_range() {
   # A check that something is absent fails when the gateway does not answer.
   gateway_stop
   check "a check for an absent fault fails while the gateway is down" "! fault_absent $PLAT PLATFORM_DRIVER_STATE_STALE"
+  check "a check for a fault without a status fails while the gateway is down" "fails fault_not $PLAT PLATFORM_DRIVER_STATE_STALE CONFIRMED"
+  check "a check for a changed fault field fails while the gateway is down" "fails fault_field_differs $PLAT PLATFORM_DRIVER_STATE_STALE first_occurred x"
+  check "a check for a listed plugin entity fails while the gateway is down" "fails plugin_entity_listed"
   box_stop
+  check "a check for a stopped process fails when the box is gone" "fails proc_gone gateway_node"
+  check "a count of log lines fails when the box is gone" "fails reports_logged FAILED PLATFORM_DRIVER_STATE_STALE"
 
   for v in 99 3600001 0 -5; do
     refused_config "stale_timeout_ms" "stale_timeout_ms: $v" "stale_timeout_ms=$v"
@@ -822,7 +873,7 @@ stage_8_namespace() {
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree uses the custom robot id: $FRONT" 30 "has_component $FRONT"
   check "the default robot id is absent" "no_component husarion_ugv"
-  check "the check for a plugin entity sees the accepted plugin" "! no_plugin_entity"
+  check "the check for a plugin entity sees the accepted plugin" "plugin_entity_listed"
   wait_for "the namespaced front voltage is read" 30 "data_is $FRONT voltage 11.5"
   check "the namespaced battery voltage is read" "data_is $BAT voltage 12.5"
   check "the namespaced latched e-stop is read" "data_is $PLAT e_stop true"
@@ -893,7 +944,7 @@ stage_10_reporter_model() {
   fm_stop TERM
   fm_start "$FM_ARGS_V"
   wait_for "the restarted fault manager holds the held fault again, as a new record" 40 \
-    "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED && [ \"\$(fault_field $FRONT FRONT_DRIVER_OVERHEAT first_occurred)\" != \"$t_before\" ]"
+    "fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED && fault_field_differs $FRONT FRONT_DRIVER_OVERHEAT first_occurred \"$t_before\""
   box_stop
 
   # Fault manager killed, a flag rises during the outage, sqlite storage.
@@ -1191,11 +1242,11 @@ stage_13_simulator() {
   check "the refused initial patch is reported in the simulator log" "docker exec $C grep -qi refused /tmp/ugv_main.log"
   ugv_patch main '{"e_stop": true}'
   wait_for "a valid patch still applies" 30 "data_is $PLAT e_stop true"
-  ugv_patch main '{"e_stop": null}'
+  ugv_patch_refused main '{"e_stop": null}'
   wait_messages 20
   check "the simulator is alive after a null for e_stop" "docker exec $C pgrep -f virtual_ugv.py"
   check "the null patch was refused: e_stop keeps its value" "data_is $PLAT e_stop true"
-  ugv_patch main '{"drivers": null}'
+  ugv_patch_refused main '{"drivers": null}'
   wait_messages 20
   check "a null for drivers is refused too and driver state still flows" "docker exec $C pgrep -f virtual_ugv.py"
   box_stop
@@ -1510,7 +1561,7 @@ stage_17_sources() {
   api_delete "components/$REAR/faults/REAR_DRIVER_OVERHEAT" >/dev/null || die "acknowledging the fault failed"
   base=$(report_count PASSED FRONT_DRIVER_OVERHEAT)
   wait_for "four report intervals passed after the acknowledge" 30 "[ \"\$(report_count PASSED FRONT_DRIVER_OVERHEAT)\" -ge $((base + 4)) ]"
-  check "the cached rear flag did not come back" "! fault_is $REAR REAR_DRIVER_OVERHEAT CONFIRMED"
+  check "the cached rear flag did not come back" "fault_not $REAR REAR_DRIVER_OVERHEAT CONFIRMED"
   ugv_patch main '{"drivers": {"rear": {"voltage": 40.5}}}'
   wait_for "the rear driver is back: REAR_DRIVER_STATE_MISSING heals" 30 "fault_is $REAR REAR_DRIVER_STATE_MISSING HEALED"
   box_stop
@@ -1531,7 +1582,7 @@ stage_17_sources() {
   missing_before=$(report_count FAILED REAR_DRIVER_STATE_MISSING)
   api_delete "components/$REAR/faults/REAR_DRIVER_STATE_MISSING" >/dev/null || die "acknowledging the fault failed"
   wait_for "two report ticks ran with the driver topic stale" 30 "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -ge $((base + 2)) ]"
-  check "the acknowledged missing fault does not come back while the whole topic is stale" "! fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
+  check "the acknowledged missing fault does not come back while the whole topic is stale" "fault_not $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
   check "the missing flag was not reported while the whole topic is stale" "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" = $missing_before ]"
   ugv_patch main '{"publish": {"driver_state": true}}'
   wait_for "the topic is back with the rear driver absent: REAR_DRIVER_STATE_MISSING is CONFIRMED again" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
@@ -1634,7 +1685,7 @@ stage_17_sources() {
   api_delete "components/$FRONT/faults/FRONT_DRIVER_OVERHEAT" >/dev/null || die "acknowledging the fault failed"
   base=$(report_count PASSED BATTERY_COLD)
   wait_for "four report intervals passed with the driver topic stale" 30 "[ \"\$(report_count PASSED BATTERY_COLD)\" -ge $((base + 4)) ]"
-  check "the cached flag is not reported again after the acknowledge" "! fault_is $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
+  check "the cached flag is not reported again after the acknowledge" "fault_not $FRONT FRONT_DRIVER_OVERHEAT CONFIRMED"
   t2=$(api "components/$FRONT/data/voltage" | jq -r '.["x-medkit"].received_at')
   check "the receive time stopped moving with the source" "[ '$t1' = '$t2' ]"
   ugv_patch main '{"publish": {"driver_state": true}}'
