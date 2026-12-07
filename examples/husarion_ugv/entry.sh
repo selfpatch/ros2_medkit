@@ -112,6 +112,12 @@ VIRTUAL_STATE='{"publish": {"system": false, "e_stop": false}}'
 # finish (its post-fault window) while the publishers keep running, then stops the rest and the
 # fault manager and waits. The exit status is the one given, or 1 when a recording that was open
 # did not complete.
+# Every wait below is bounded by this clock: /proc/uptime is monotonic, in seconds with 2 decimals.
+now_ms() {
+  local up
+  read -r up _ </proc/uptime
+  echo $((10#${up%.*} * 1000 + 10#${up#*.} * 10))
+}
 FM_LOG=/tmp/fault_manager.log
 FM_PID=
 TEE_PID=
@@ -158,11 +164,11 @@ stop_all() { # <exit status to report>
   snapshot=$(log_text)
   failed_before=$(failed_in "$snapshot")
   if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
-  deadline=$(awk -v s="$SECONDS" -v a="$BAG_AFTER" 'BEGIN { printf "%d", s + a + 11 }')
+  deadline=$(awk -v n="$(now_ms)" -v a="$BAG_AFTER" 'BEGIN { printf "%d", n + a * 1000 + 11000 }')
   if [ -n "$GW_PID" ]; then
     kill "$GW_PID" 2>/dev/null || true
-    gw_deadline=$((SECONDS + GATEWAY_STOP_S))
-    while kill -0 "$GW_PID" 2>/dev/null && [ "$SECONDS" -lt "$gw_deadline" ]; do sleep 0.1; done
+    gw_deadline=$(($(now_ms) + GATEWAY_STOP_S * 1000))
+    while kill -0 "$GW_PID" 2>/dev/null && [ "$(now_ms)" -lt "$gw_deadline" ]; do sleep 0.1; done
     if kill -0 "$GW_PID" 2>/dev/null; then
       echo "the gateway did not exit within $GATEWAY_STOP_S s of the stop: it was killed" >&2
       kill -KILL "$GW_PID" 2>/dev/null || true
@@ -171,7 +177,7 @@ stop_all() { # <exit status to report>
   fi
   final=$(log_text)
   if open_in "$final"; then open=$(fault_in "$final"); fi
-  while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
+  while kill -0 "$FM_PID" 2>/dev/null && open_in "$(log_text)" && [ "$(now_ms)" -lt "$deadline" ]; do sleep 0.5; done
   final=$(log_text)
   if [ -n "$open" ] && open_in "$final"; then
     incomplete=1
@@ -190,8 +196,9 @@ stop_all() { # <exit status to report>
   kill "$FM_PID" 2>/dev/null || true
   wait "$FM_PID" 2>/dev/null || fm_status=$?
   # The tee ends at the fault manager's EOF, after it has written the last line to the log.
-  tee_deadline=$((deadline > SECONDS + 5 ? deadline : SECONDS + 5))
-  while kill -0 "$TEE_PID" 2>/dev/null && [ "$SECONDS" -lt "$tee_deadline" ]; do sleep 0.1; done
+  tee_deadline=$(($(now_ms) + 5000))
+  [ "$tee_deadline" -ge "$deadline" ] || tee_deadline=$deadline
+  while kill -0 "$TEE_PID" 2>/dev/null && [ "$(now_ms)" -lt "$tee_deadline" ]; do sleep 0.1; done
   wait 2>/dev/null || true
   last=$(log_text)
   if [ "$(failed_in "$last")" -gt "$failed_seen" ]; then
@@ -222,8 +229,6 @@ node_bin() { # <package> <executable>
 # raises no stale fault.
 if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
   echo "waiting for Gazebo's /clock" >&2
-  # SECONDS counts wall-clock second boundaries, so the deadline is kept in milliseconds.
-  now_ms() { local t=${EPOCHREALTIME/./}; echo $((t / 1000)); }
   clock_deadline=$(($(now_ms) + CLOCK_WAIT_S * 1000))
   while :; do
     clock_left=$((clock_deadline - $(now_ms)))

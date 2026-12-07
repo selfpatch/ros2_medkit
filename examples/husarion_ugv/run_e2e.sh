@@ -222,7 +222,7 @@ fake_stop() { # <never|complete|die|failstore|latefail|swap|termfail|termopen|di
     docker stop -t 60 "$name" >/dev/null
   fi
   FAKE_RC=$(docker inspect -f '{{.State.ExitCode}}' "$name")
-  FAKE_LOG=$(docker logs "$name" 2>&1)
+  FAKE_LOG=$(docker logs ${FAKE_TS:+--timestamps} "$name" 2>&1)
   docker rm -f "$name" >/dev/null
 }
 inject() { COMPOSE_PROJECT_NAME=$PROJECT "$SIM_DIR/inject.sh" "$1"; }
@@ -368,6 +368,16 @@ check "and names the recording that failed as the fault manager stopped" "grep -
 fake_stop termopen
 check "a stop in which a recording starts as the fault manager stops and never ends exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log names that recording" "grep -q 'the recording of TERM_FAULT did not complete before the fault manager exited' <<<\"\$FAKE_LOG\""
+# The kill comes no earlier than the setting after the stop began: the stand-in gateway logs at once
+# when it gets the stop and keeps logging until it is killed. Three runs, at three phases of the clock.
+for n in 1 2 3; do
+  GW_STOP_S=2 FAKE_GW_IGNORE_TERM=1 FAKE_TS=1 fake_stop complete
+  begun=$(grep -m1 'stand-in gateway still running' <<<"$FAKE_LOG" | cut -d' ' -f1)
+  killed=$(grep -m1 'it was killed' <<<"$FAKE_LOG" | cut -d' ' -f1)
+  KILL_MS=$((($(date -d "$killed" +%s%N) - $(date -d "$begun" +%s%N)) / 1000000))
+  check "the kill of a gateway that ignores the stop came no earlier than 2 s after the stop began (run $n, $KILL_MS ms)" "[ $KILL_MS -ge 1900 ]"
+  check "and within 3 s of it" "[ $KILL_MS -le 5000 ]"
+done
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
@@ -398,24 +408,24 @@ clock_wait_start() { # <seconds>
   HUSARION_SIM_CLOCK_WAIT_S="$1" "${SIM[@]}" -f "$CLOCK_OVERRIDE" run -d --no-deps --name "$CLOCK_NAME" medkit >/dev/null 2>&1 \
     || die "Medkit did not start without Gazebo with a clock wait of $1 s"
 }
-clock_wait_run() { # <seconds>: sets CLOCK_RC, CLOCK_LOG and CLOCK_MS, the run time in milliseconds
-  local started finished
+clock_wait_run() { # <seconds>: sets CLOCK_RC, CLOCK_LOG and CLOCK_MS, the time from the wait line to the end in milliseconds
+  local waiting finished
   clock_wait_start "$1"
   wait_for "the container ends by itself when no /clock comes (setting $1 s)" "$(($1 + 40))" \
     "[ \"\$(docker inspect -f '{{.State.Status}}' $CLOCK_NAME)\" = exited ]"
   CLOCK_RC=$(docker inspect -f '{{.State.ExitCode}}' "$CLOCK_NAME")
   CLOCK_LOG=$(docker logs "$CLOCK_NAME" 2>&1)
-  started=$(docker inspect -f '{{.State.StartedAt}}' "$CLOCK_NAME")
+  waiting=$(docker logs --timestamps "$CLOCK_NAME" 2>&1 | grep -m1 "waiting for Gazebo's /clock" | cut -d' ' -f1)
   finished=$(docker inspect -f '{{.State.FinishedAt}}' "$CLOCK_NAME")
-  CLOCK_MS=$((($(date -d "$finished" +%s%N) - $(date -d "$started" +%s%N)) / 1000000))
+  CLOCK_MS=$((($(date -d "$finished" +%s%N) - $(date -d "$waiting" +%s%N)) / 1000000))
   docker rm -f "$CLOCK_NAME" >/dev/null
 }
 for n in 5 1; do
   clock_wait_run "$n"
   check "a start with no /clock and a wait of $n s exits 1" "[ \"\$CLOCK_RC\" = 1 ]"
   check "and says how long it waited" "grep -q 'Gazebo published no /clock within $n s; see docker compose logs gazebo' <<<\"\$CLOCK_LOG\""
-  check "and ends no earlier than $n s ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -ge $((n * 1000)) ]"
-  check "and within 10 s of it ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -le $((n * 1000 + 10000)) ]"
+  check "and ends no earlier than $n s after the wait line ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -ge $((n * 1000)) ]"
+  check "and within 5 s of it ($CLOCK_MS ms)" "[ \"\$CLOCK_MS\" -le $((n * 1000 + 5000)) ]"
 done
 # The upper end of the range starts waiting; the test stops it.
 clock_wait_start 3600
