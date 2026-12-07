@@ -61,7 +61,7 @@ def main():
     p.add_argument('--ctl-dir', required=True)
     p.add_argument('--component', required=True, help='the platform component')
     p.add_argument('--event-code', default='',
-                   help='the code whose first FAILED call is the tick; empty counts from the start')
+                   help='the code whose first FAILED call is the tick; empty: from the start')
     p.add_argument('--steady-code', required=True,
                    help='a code reported at every report tick')
     p.add_argument('--steps', required=True,
