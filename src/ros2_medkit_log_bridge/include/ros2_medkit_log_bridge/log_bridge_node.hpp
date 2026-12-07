@@ -93,8 +93,8 @@ class LogBridgeNode : public rclcpp::Node {
   /// Exposed for unit testing.
   std::string source_id_for(const std::string & log_name);
 
-  /// Remove an apostrophe (' or U+2019) between two ASCII letters, so a
-  /// contraction stays one word in the code ("can't" -> "cant"). Used for the
+  /// Remove an apostrophe (' or U+2019) that has an ASCII letter after it and at
+  /// least two before it, so a contraction stays one word in the code ("can't" -> "cant"). Used for the
   /// code's words only, never for the hash. Exposed for unit testing.
   static std::string join_contractions(const std::string & message);
 
