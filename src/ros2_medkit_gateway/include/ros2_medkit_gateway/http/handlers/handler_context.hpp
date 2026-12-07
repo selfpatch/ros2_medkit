@@ -191,7 +191,7 @@ class HandlerContext {
 
   /// The resources this gateway does not serve: the host's set, plus every
   /// feature whose manager `services` does not hold, so nothing is served
-  /// without one (issue #797).
+  /// without one.
   const ResourceSwitches & resource_switches() const {
     return resource_switches_;
   }

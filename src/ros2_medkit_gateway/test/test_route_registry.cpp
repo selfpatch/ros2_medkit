@@ -340,7 +340,7 @@ TEST_F(RouteRegistryTest, RoutesMatchWithAndWithoutTrailingSlash) {
 }
 
 // =============================================================================
-// turn_off_resources - a resource the gateway does not serve (issue #797)
+// turn_off_resources - a resource the gateway does not serve
 // =============================================================================
 
 // @verifies REQ_INTEROP_002

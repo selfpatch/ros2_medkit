@@ -494,9 +494,8 @@ def full_feature_gateway_params(scripts_dir):
 
     """
     # Updates are served only with an UpdateProvider plugin: without one the
-    # update routes are not supported and are left out of the document
-    # (issue #797), so the test update backend is loaded beside the graph
-    # provider.
+    # update routes are not supported and are left out of the document, so
+    # the test update backend is loaded beside the graph provider.
     graph = graph_provider_params()
     update_backend = os.path.join(
         get_package_prefix('ros2_medkit_gateway'), 'lib',

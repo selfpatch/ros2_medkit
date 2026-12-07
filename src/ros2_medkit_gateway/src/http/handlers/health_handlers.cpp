@@ -309,9 +309,9 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
     // and it is the only endpoint `docs.enabled` now hides from this list. The
     // `/docs` routes stay listed when the capability is off, because they stay
     // mounted and answer 501: this list says what is mounted, not what is on.
-    // A resource the gateway does not serve at all is the exception (issue
-    // #797): its routes are mounted only to answer 404, and
-    // `to_endpoint_list` leaves them out.
+    // A resource the gateway does not serve at all is the exception:
+    // its routes are mounted only to answer 404, and `to_endpoint_list`
+    // leaves them out.
     if (docs_enabled_) {
       endpoints.push_back("GET " + std::string(API_BASE_PATH) + "/swagger-ui");
     }
@@ -322,8 +322,8 @@ http::Result<dto::RootOverview> HealthHandlers::get_root(const http::TypedReques
 
     dto::RootCapabilities capabilities;
     capabilities.discovery = true;
-    // The same set the routes, entity capabilities and documents read
-    // (issue #797), so a flag is true exactly when the resource is served.
+    // The same set the routes, entity capabilities and documents read, so a flag is true exactly when the resource is
+    // served.
     const auto & switches = ctx_.resource_switches();
     capabilities.data_access = switches.on("data");
     capabilities.operations = switches.on("operations");

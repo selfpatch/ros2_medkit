@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""An aggregator's resource switches apply to its peers' entities (issue #797).
+"""An aggregator's resource switches apply to its peers' entities.
 
 The aggregator runs with ``locking.enabled: false``; its first peer serves
 locks. A request for a peer entity reaches the aggregator first, so:
@@ -122,8 +122,7 @@ def generate_test_description():
     )
 
 
-def _wait_for_app(base_url, app, timeout):
-    deadline = time.monotonic() + timeout
+def _wait_for_app(base_url, app, deadline):
     while time.monotonic() < deadline:
         try:
             response = requests.get(f'{base_url}/apps', timeout=5)
@@ -135,7 +134,7 @@ def _wait_for_app(base_url, app, timeout):
         except requests.exceptions.RequestException:
             pass
         time.sleep(0.5)
-    raise AssertionError(f'{app} not listed by {base_url} in {timeout}s')
+    raise AssertionError(f'{app} not listed by {base_url} in time')
 
 
 def _capability_names(caps):
@@ -154,11 +153,12 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        timeout = GATEWAY_STARTUP_TIMEOUT + DISCOVERY_TIMEOUT
-        _wait_for_app(PEER_URL, PEER_APP, timeout)
-        _wait_for_app(PEER2_URL, PEER2_APP, timeout)
-        _wait_for_app(PRIMARY_URL, PEER_APP, timeout)
-        _wait_for_app(PRIMARY_URL, PEER2_APP, timeout)
+        # One deadline for all four, so the wait stays inside the CTest timeout.
+        deadline = time.monotonic() + GATEWAY_STARTUP_TIMEOUT + DISCOVERY_TIMEOUT
+        _wait_for_app(PEER_URL, PEER_APP, deadline)
+        _wait_for_app(PEER2_URL, PEER2_APP, deadline)
+        _wait_for_app(PRIMARY_URL, PEER_APP, deadline)
+        _wait_for_app(PRIMARY_URL, PEER2_APP, deadline)
 
     def test_01_peer_itself_serves_locks(self):
         """The peer lists and serves locks, so anything missing is dropped."""

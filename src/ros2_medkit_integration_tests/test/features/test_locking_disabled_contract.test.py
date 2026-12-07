@@ -63,7 +63,7 @@ BASE_URL = f'http://127.0.0.1:{LOCK_PORT}{API_BASE_PATH}'
 HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch'}
 
 # The lock CRUD itself. With locking off these routes answer 404
-# `x-medkit-resource-not-supported` and are left out of the document (#797);
+# `x-medkit-resource-not-supported` and are left out of the document;
 # with it on they declare an `X-Client-Id` of their own that has nothing to do
 # with `lock_guarded()`. Matched on the path, not on the marker, precisely
 # because the marker is what this file expects to be absent.
@@ -143,7 +143,7 @@ class TestLockingDisabledContract(unittest.TestCase):
         the registry now reads, and a lock acquired against a *real* entity
         comes back 404 `x-medkit-resource-not-supported` - the gateway saying
         it does not serve locks, not the router's generic 404 for a path it
-        does not know (issue #797).
+        does not know.
         """
         self.assertFalse(self.root['capabilities']['locking'])
 
@@ -220,7 +220,7 @@ class TestLockingDisabledContract(unittest.TestCase):
             f'{offenders[:20]}')
 
     def test_the_lock_crud_is_neither_documented_nor_listed(self):
-        """A resource the gateway does not serve is not described (#797).
+        """A resource the gateway does not serve is not described.
 
         The lock routes stay mounted only to answer 404; the document, the
         root endpoint list and each entity's capabilities leave them out.
@@ -243,7 +243,7 @@ class TestLockingDisabledContract(unittest.TestCase):
         self.assertGreater(len(list(self.operations())), 200)
 
     def test_no_schema_is_left_without_a_route(self):
-        """The lock types leave the document with the lock routes (#797).
+        """The lock types leave the document with the lock routes.
 
         Every named schema is reachable through ``$ref`` from a path, else
         a generated client ships a type no operation can return.

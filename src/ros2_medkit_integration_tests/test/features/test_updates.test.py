@@ -132,7 +132,7 @@ class _UpdatesTestMixin:
 
 
 class TestUpdatesNoPlugin(GatewayTestCase):
-    """Scenario 1: without a plugin, updates are not supported (issue #797).
+    """Scenario 1: without a plugin, updates are not supported.
 
     Every /updates route answers 404 ``x-medkit-resource-not-supported`` and
     is left out of the document, the root endpoint list and the root flags.

@@ -93,7 +93,7 @@ std::optional<dto::XMedkitArea> area_item_x_medkit(const Area & area) {
 }
 
 /// Drop a detail URI whose capability the entity does not list, so a link
-/// exists exactly when the entity serves the collection (issue #797).
+/// exists exactly when the entity serves the collection.
 void keep_if_served(const std::vector<dto::EntityCapability> & capabilities, std::optional<std::string> & uri,
                     const char * name) {
   if (!has_capability(capabilities, name)) {

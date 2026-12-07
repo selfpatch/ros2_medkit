@@ -85,6 +85,9 @@ class CorePluginContext : public RosPluginContext {
   void register_capability(SovdEntityType entity_type, const std::string & capability_name) override;
   void register_entity_capability(const std::string & entity_id, const std::string & capability_name) override;
   std::vector<std::string> get_type_capabilities(SovdEntityType entity_type) const override;
+  /// Every name registered for one entity of `entity_type`, and every name registered by id alone. A collection of
+  /// one of these names is served only by the entities that list it.
+  std::vector<std::string> entity_capability_names(SovdEntityType entity_type) const;
   std::vector<std::string> get_entity_capabilities(const std::string & entity_id) const override;
   LockAccessResult check_lock(const std::string & entity_id, const std::string & client_id,
                               const std::string & collection) const override;

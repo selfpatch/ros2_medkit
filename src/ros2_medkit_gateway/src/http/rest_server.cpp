@@ -617,7 +617,7 @@ void RESTServer::setup_routes() {
     };
 
     // The engine only exists when the feature is on and at least one plugin is
-    // loaded. Without it the resource is not supported (issue #797): GatewayNode
+    // loaded. Without it the resource is not supported: GatewayNode
     // marks `fault-triggers` off by the same rule, so
     // `RouteRegistry::turn_off_resources` answers these routes before they run.
     // This guard only keeps a null engine from being read should the two rules
@@ -2375,7 +2375,7 @@ void RESTServer::setup_routes() {
   // PR-403 commit 22: 8 update routes migrated to typed RouteRegistry API.
   // Without updates.enabled and an UpdateProvider plugin the resource is not
   // supported: `RouteRegistry::turn_off_resources` answers these routes with
-  // 404 and leaves them out of the documents (issue #797).
+  // 404 and leaves them out of the documents.
   //
   // - GET    /updates                          -> Result<UpdateList>
   // - POST   /updates                          -> attachments (201 + Location)

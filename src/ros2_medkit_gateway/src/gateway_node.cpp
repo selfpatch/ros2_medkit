@@ -1207,7 +1207,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   default_script_provider_ = std::move(script_host.default_provider);
   script_mgr_ = std::move(script_host.manager);
 
-  // What this gateway does not serve (issue #797): each feature that is not
+  // What this gateway does not serve: each feature that is not
   // running. One set, read by the routes, the capabilities and both documents.
   // The features with a manager are added once every manager exists, below.
   ResourceSwitches resources;

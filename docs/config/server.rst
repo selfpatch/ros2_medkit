@@ -1616,6 +1616,10 @@ This is decided once at start. On an aggregator it also applies to the
 entities of its peers: the request reaches the aggregator first, so a resource
 it does not serve is refused there and left out of the peer's entity details
 it forwards.
+The ``/docs`` of a peer's entity lists what both gateways serve: the
+aggregator asks the peer for the entity's capabilities on every such request.
+When the peer does not answer (it is down, or refuses the aggregator's
+credentials), the aggregator's own list is used and a debug line is logged.
 
 See Also
 --------

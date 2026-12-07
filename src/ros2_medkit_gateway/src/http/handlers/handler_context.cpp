@@ -496,7 +496,7 @@ bool drop_unserved_capabilities(nlohmann::json & caps, const ResourceSwitches & 
 /// `capabilities` entry and a link field for each resource that is off here,
 /// also in `x-medkit.capabilities`, the copy a Component detail carries.
 /// The peer may serve it, but the request for it reaches this gateway first,
-/// and this gateway answers it 404 (issue #797). True when anything was removed.
+/// and this gateway answers it 404. True when anything was removed.
 bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & switches) {
   if (!switches.any_off() || !body.is_object()) {
     return false;

@@ -34,6 +34,7 @@
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/openapi/document_checks.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
@@ -422,7 +423,7 @@ nlohmann::json CapabilityGenerator::generate_root() const {
   // Register named schemas in components/schemas for $ref usage.
   // Generated clients use these as named types (e.g., FaultDetail, Lock, Trigger).
   // Only the ones the documented paths reach: a resource this gateway does not
-  // serve has no paths here (issue #797), and its types would be schemas no
+  // serve has no paths here, and its types would be schemas no
   // operation can return. With every resource served this is all of
   // `dto::AllDtos`.
   nlohmann::json named_schemas = nlohmann::json::object();
@@ -1090,6 +1091,10 @@ std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(Sovd
                                         return std::find(on_peer->begin(), on_peer->end(), cap.name) == on_peer->end();
                                       }),
                        capabilities.end());
+  } else {
+    MEDKIT_LOG_DEBUG(handlers::HandlerContext::logger(),
+                     "/docs of '%s': its peer did not list its capabilities, so this gateway's own list is used",
+                     id.c_str());
   }
   return capabilities;
 }
@@ -1110,6 +1115,14 @@ std::vector<std::string> CapabilityGenerator::capability_collections(SovdEntityT
   if (auto * plugin_ctx = plugin_mgr_ ? plugin_mgr_->get_context() : nullptr) {
     for (const auto & name : plugin_ctx->get_type_capabilities(type)) {
       names.push_back(name);
+    }
+    // A collection a plugin registered for some entities only is served by those.
+    if (const auto * core_ctx = dynamic_cast<const CorePluginContext *>(plugin_ctx)) {
+      for (auto & name : core_ctx->entity_capability_names(type)) {
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+          names.push_back(std::move(name));
+        }
+      }
     }
   }
   return names;

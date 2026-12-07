@@ -214,7 +214,7 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 204)
 
     def test_08_engine_absent_is_not_supported_on_every_verb(self):
-        """No engine means the gateway does not serve fault-triggers (#797).
+        """No engine means the gateway does not serve fault-triggers.
 
         A missing rule is ``resource-not-found``; a missing engine is the
         resource itself not being served, which every resource the gateway

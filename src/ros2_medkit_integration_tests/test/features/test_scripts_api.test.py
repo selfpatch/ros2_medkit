@@ -90,7 +90,7 @@ def generate_test_description():
 
 
 # ---------------------------------------------------------------------------
-# Scenario 1: Scripts backend not configured (not supported, issue #797)
+# Scenario 1: Scripts backend not configured (not supported)
 # ---------------------------------------------------------------------------
 
 class TestScriptsNotConfigured(GatewayTestCase):
