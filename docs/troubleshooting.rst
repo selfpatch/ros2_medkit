@@ -194,6 +194,23 @@ Restart the gateway after building a new message package, or after rebuilding
 one it has already used: it takes its paths once, at start, and keeps a type it
 has loaded.
 
+**Rosbag capture leaves out a topic: "Failed to create subscription"**
+
+.. code-block:: text
+
+   [fault_manager]: Failed to create subscription for '/robot1/follow_path/_action/feedback':
+   package 'nav2_msgs' not found, ... Not recording it, and not retrying while its type stays
+   nav2_msgs/action/FollowPath_FeedbackMessage
+
+The fault manager records a topic only if it can load the topic's message type,
+from the environment it was started in, the same as the gateway above. A
+container image or workspace without the robot's message packages (``nav2_msgs``
+here) cannot record those topics. The fault manager logs this once per topic and
+type and stops trying that topic; the other topics are recorded as usual. It
+tries again when the topic's type changes or the capture restarts. To record the
+topic, start the fault manager in an environment that has the package, the same
+way as for the gateway above.
+
 **CORS errors in browser**
 
 .. code-block:: text
