@@ -222,14 +222,17 @@ node_bin() { # <package> <executable>
 # raises no stale fault.
 if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
   echo "waiting for Gazebo's /clock" >&2
-  clock_deadline=$((SECONDS + CLOCK_WAIT_S))
+  # SECONDS counts wall-clock second boundaries, so the deadline is kept in milliseconds.
+  now_ms() { local t=${EPOCHREALTIME/./}; echo $((t / 1000)); }
+  clock_deadline=$(($(now_ms) + CLOCK_WAIT_S * 1000))
   while :; do
-    clock_left=$((clock_deadline - SECONDS))
+    clock_left=$((clock_deadline - $(now_ms)))
     if [ "$clock_left" -le 0 ]; then
       echo "Gazebo published no /clock within $CLOCK_WAIT_S s; see docker compose logs gazebo" >&2
       exit 1
     fi
-    ! timeout -k 2 "$((clock_left < 10 ? clock_left : 10))" ros2 topic echo --once /clock >/dev/null 2>&1 || break
+    [ "$clock_left" -le 10000 ] || clock_left=10000
+    ! timeout -k 2 "$((clock_left / 1000)).$(printf '%03d' $((clock_left % 1000)))" ros2 topic echo --once /clock >/dev/null 2>&1 || break
   done
 fi
 
