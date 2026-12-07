@@ -281,7 +281,7 @@ DEFAULT_COOLDOWN=$HUSARION_SIM_BAG_COOLDOWN
 DEFAULT_MAX=$HUSARION_SIM_BAG_MAX_PER_FAULT
 settings_up() { # <post-fault window s> <cooldown s> [recordings kept per fault, default as the run's]
   export HUSARION_SIM_BAG_AFTER=$1 HUSARION_SIM_BAG_COOLDOWN=$2 HUSARION_SIM_BAG_MAX_PER_FAULT=${3:-$DEFAULT_MAX}
-  "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with a window of $1 s and a cooldown of $2 s"
+  "${SIM[@]}" up -d --force-recreate --no-deps medkit >/dev/null 2>&1 || die "medkit did not start with a window of $1 s and a cooldown of $2 s"
   medkit_back
 }
 raise() { inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"; }
@@ -386,9 +386,31 @@ check "the stand-in fault manager got its stop and the recording was not cut" "f
 fake_stop complete 3 0
 check "a gateway that ends with status 0 still takes the container down with status 1" "[ \"\$FAKE_RC\" = 1 ]"
 
+# No /clock within the setting: the container exits 1 and says so. A private ROS domain has no Gazebo.
+clock_wait_run() { # <seconds>
+  local name="$PROJECT-clockwait" started finished
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker create --name "$name" -e ROS_DOMAIN_ID=78 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp -e HUSARION_SIM_USE_SIM_TIME=1 \
+    -e HUSARION_SIM_CLOCK_WAIT_S="$1" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
+    ros2-medkit-husarion-ugv-example:local >/dev/null
+  docker start "$name" >/dev/null
+  wait_for "the container ends by itself when no /clock comes (setting $1 s)" "$(($1 + 40))" \
+    "[ \"\$(docker inspect -f '{{.State.Status}}' $name)\" = exited ]"
+  CLOCK_RC=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+  CLOCK_LOG=$(docker logs "$name" 2>&1)
+  started=$(docker inspect -f '{{.State.StartedAt}}' "$name")
+  finished=$(docker inspect -f '{{.State.FinishedAt}}' "$name")
+  CLOCK_SECS=$(($(date -d "$finished" +%s) - $(date -d "$started" +%s)))
+  docker rm -f "$name" >/dev/null
+}
+clock_wait_run 5
+check "a start with no /clock exits 1" "[ \"\$CLOCK_RC\" = 1 ]"
+check "and says how long it waited" "grep -q 'Gazebo published no /clock within 5 s; see docker compose logs gazebo' <<<\"\$CLOCK_LOG\""
+check "and ends within 15 s of the 5 s it was given ($CLOCK_SECS s)" "[ \"\$CLOCK_SECS\" -le 20 ]"
+
 # Gazebo's clock arrives late: Medkit is up first. The gateway starts after the first /clock,
 # so Medkit waits for it and raises no stale fault.
-"${SIM[@]}" up -d --build medkit >/dev/null 2>&1 || die "the Medkit container did not start"
+"${SIM[@]}" up -d --build --no-deps medkit >/dev/null 2>&1 || die "the Medkit container did not start"
 wait_for "Medkit ran 12 s without Gazebo's clock" 60 "[ \"\$(medkit_uptime)\" -ge 12 ]"
 "${SIM[@]}" up -d gazebo >/dev/null 2>&1 || die "the Gazebo container did not start"
 ok "the simulation started"
@@ -581,7 +603,7 @@ check "after stop and up the second bag is still served as MCAP" "bag_served $DR
 stop_in_window() { # <post-fault window in seconds>
   local after=$1 bag
   export HUSARION_SIM_BAG_AFTER=$after
-  "${SIM[@]}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start with a window of $after s"
+  "${SIM[@]}" up -d --force-recreate --no-deps medkit >/dev/null 2>&1 || die "medkit did not start with a window of $after s"
   medkit_back
   KNOWN=$(bag_ids "$DRV_ID")
   inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}"
@@ -751,7 +773,7 @@ if [ "$MODEL" = panther ]; then
   [ ! -f "$SIM_DIR/.env" ] || ENV_ARGS=(--env-file "$SIM_DIR/.env")
   LYNX_ENV=$(mktemp)
   printf 'ROBOT_MODEL_NAME=lynx\n' >"$LYNX_ENV"
-  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE docker compose ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} --env-file "$LYNX_ENV" "${SIM[@]:2}" up -d --force-recreate medkit >/dev/null 2>&1 || die "medkit did not start as a Lynx"
+  env -u ROBOT_MODEL_NAME -u ROBOT_NAMESPACE docker compose ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} --env-file "$LYNX_ENV" "${SIM[@]:2}" up -d --force-recreate --no-deps medkit >/dev/null 2>&1 || die "medkit did not start as a Lynx"
   rm -f "$LYNX_ENV"
   check "the container keeps the settings of the .env: its ROS_DOMAIN_ID is the one of the Gazebo container" \
     "[ \"\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(\"\${SIM[@]}\" ps -q medkit) | grep '^ROS_DOMAIN_ID=')\" = \"\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(\"\${SIM[@]}\" ps -q gazebo) | grep '^ROS_DOMAIN_ID=')\" ]"
@@ -956,6 +978,10 @@ check "a window that is not a number is refused at start" "refused HUSARION_SIM_
 check "a pre-fault window of 0 is refused at start" "refused HUSARION_SIM_BAG_BEFORE 0"
 check "a window with 7 decimals is refused at start" "refused HUSARION_SIM_BAG_AFTER 1.1234567"
 check "a negative cooldown is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN -1"
+check "a clock wait of 0 is refused at start" "refused HUSARION_SIM_CLOCK_WAIT_S 0"
+check "a clock wait of 3601 is refused at start" "refused HUSARION_SIM_CLOCK_WAIT_S 3601"
+check "a clock wait that is not a number is refused at start" "refused HUSARION_SIM_CLOCK_WAIT_S abc"
+check "a clock wait of 20 digits is refused at start" "refused HUSARION_SIM_CLOCK_WAIT_S 18446744073709551617"
 check "a cooldown past the upper bound is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN 3601"
 check "a pre-fault window past the upper bound is refused at start" "refused HUSARION_SIM_BAG_BEFORE 99999999999999999999"
 export HUSARION_SIM_BAG_BEFORE=$DEFAULT_BEFORE
@@ -998,6 +1024,25 @@ check "the agent subcommands reach the agent: status of an unpaired device exits
 check "and says it is not paired" "grep -q 'not paired' <<<\"\$out\""
 check "the idle agent still has no connection and no agent process" \
   "[ \"\$(agent_connections)\" = 0 ] && [ \"\$(agent_processes)\" = 0 ]"
+
+# A stop of the whole stack stops Medkit before Gazebo, so a recording that is open keeps Gazebo's /clock
+# to the end of its window.
+settings_up 20 "$DEFAULT_COOLDOWN"
+KNOWN=$(bag_ids "$DRV_ID")
+raise
+confirmed "stop of the whole stack"
+MEDKIT_CID=$("${SIM[@]}" ps -q medkit)
+GAZEBO_CID=$("${SIM[@]}" ps -q gazebo)
+"${SIM[@]}" stop >/dev/null 2>&1 || die "the stack did not stop"
+finished_at() { date -d "$(docker inspect -f '{{.State.FinishedAt}}' "$1")" +%s%N; }
+check "Medkit stopped before Gazebo" "[ \"\$(finished_at $MEDKIT_CID)\" -le \"\$(finished_at $GAZEBO_CID)\" ]"
+"${SIM[@]}" up -d >/dev/null 2>&1 || die "the stack did not start again"
+medkit_back
+wait_for "the recording cut by the stop of the stack is listed" "$(bag_wait)" "[ -n \"\$(new_bag)\" ]"
+bag=$(new_bag)
+check "it holds driver states to the end of the 20 s window after the confirmation" \
+  "jq -ne --argjson l \"\$(bag_last_epoch $bag $TOPIC/hardware/robot_driver_state)\" --argjson c \"\${bag##*_}\" '\$l >= \$c / 1000 + 20 - 1'"
+heal
 
 export HUSARION_SIM_AGENT=0
 "${SIM[@]}" up -d >/dev/null 2>&1 || die "up with HUSARION_SIM_AGENT=0 failed"

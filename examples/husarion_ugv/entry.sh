@@ -33,6 +33,7 @@
 #   HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
 #   HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
 #   HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
+#   HUSARION_SIM_CLOCK_WAIT_S      whole seconds, 1 to 3600, the start waits for Gazebo's /clock, default 180
 #   HUSARION_SIM_BAG_DIR           where the bags are written, default /var/lib/husarion-sim/bags
 # shellcheck disable=SC1091
 set -e
@@ -51,6 +52,12 @@ if ! [[ $GATEWAY_STOP_S =~ ^[0-9]{1,2}$ ]] || [ "$((10#$GATEWAY_STOP_S))" -lt 1 
   exit 2
 fi
 GATEWAY_STOP_S=$((10#$GATEWAY_STOP_S))
+CLOCK_WAIT_S="${HUSARION_SIM_CLOCK_WAIT_S:-180}"
+if ! [[ $CLOCK_WAIT_S =~ ^[0-9]{1,4}$ ]] || [ "$((10#$CLOCK_WAIT_S))" -lt 1 ] || [ "$((10#$CLOCK_WAIT_S))" -gt 3600 ]; then
+  echo "HUSARION_SIM_CLOCK_WAIT_S must be whole seconds from 1 to 3600, got '$CLOCK_WAIT_S'" >&2
+  exit 2
+fi
+CLOCK_WAIT_S=$((10#$CLOCK_WAIT_S))
 # The fault manager takes a pre-fault window above 0, a post-fault window of 0 or more, and a
 # cooldown of 0 or more; a value outside that it replaces silently. The sim bounds the post-fault
 # window by 60 and the other two by 3600, so a value is always finite. A number has up to 6 decimals.
@@ -215,7 +222,15 @@ node_bin() { # <package> <executable>
 # raises no stale fault.
 if [ "${HUSARION_SIM_USE_SIM_TIME:-0}" = 1 ]; then
   echo "waiting for Gazebo's /clock" >&2
-  until timeout -k 2 10 ros2 topic echo --once /clock >/dev/null 2>&1; do :; done
+  clock_deadline=$((SECONDS + CLOCK_WAIT_S))
+  while :; do
+    clock_left=$((clock_deadline - SECONDS))
+    if [ "$clock_left" -le 0 ]; then
+      echo "Gazebo published no /clock within $CLOCK_WAIT_S s; see docker compose logs gazebo" >&2
+      exit 1
+    fi
+    ! timeout -k 2 "$((clock_left < 10 ? clock_left : 10))" ros2 topic echo --once /clock >/dev/null 2>&1 || break
+  done
 fi
 
 # Faults and the recording index are in sqlite next to the bags, in the volume that
