@@ -18,6 +18,8 @@
 #include <cassert>
 #include <cstdint>
 #include <exception>
+#include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -59,11 +61,112 @@ bool is_empty(const RosbagChangeSet & changes) {
   return changes.insert.empty() && changes.remove.empty() && changes.remove_recordings.empty();
 }
 
+constexpr int kStatusCleared = 0;
+constexpr int kStatusHealed = 1;
+constexpr int kStatusActive = 2;
+
+int status_rank(const std::optional<fd::FaultRecord> & fault) {
+  if (!fault.has_value()) {
+    return kStatusCleared;
+  }
+  const std::string & status = fault->status;
+  if (status == fd::fault_status::kPrefailed || status == fd::fault_status::kPrepassed ||
+      status == fd::fault_status::kConfirmed) {
+    return kStatusActive;
+  }
+  return status == fd::fault_status::kHealed ? kStatusHealed : kStatusCleared;
+}
+
+/// The stored rows as they are after @p changes, ordered as the backends order them.
+std::vector<RosbagFileInfo> rows_after(std::vector<RosbagFileInfo> rows, const RosbagChangeSet & changes) {
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&changes](const RosbagFileInfo & row) {
+                              const bool by_link = std::any_of(
+                                  changes.remove.begin(), changes.remove.end(), [&row](const RosbagLink & link) {
+                                    return link.fault_code == row.fault_code && link.file_path == row.file_path;
+                                  });
+                              const bool by_recording =
+                                  std::find(changes.remove_recordings.begin(), changes.remove_recordings.end(),
+                                            row.recording_id) != changes.remove_recordings.end();
+                              return by_link || by_recording;
+                            }),
+             rows.end());
+  for (const auto & in : changes.insert) {
+    auto same_link = std::find_if(rows.begin(), rows.end(), [&in](const RosbagFileInfo & row) {
+      return row.fault_code == in.fault_code && row.file_path == in.file_path;
+    });
+    if (same_link != rows.end()) {
+      *same_link = in;
+    } else {
+      rows.push_back(in);
+    }
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const RosbagFileInfo & a, const RosbagFileInfo & b) {
+    return a.created_at_ns < b.created_at_ns;
+  });
+  return rows;
+}
+
+/// The storage's own rule: the largest row of a path counts, once.
+std::map<std::string, size_t> bytes_by_path(const std::vector<RosbagFileInfo> & rows) {
+  std::map<std::string, size_t> bytes;
+  for (const auto & row : rows) {
+    auto & largest = bytes[row.file_path];
+    largest = std::max(largest, row.size_bytes);
+  }
+  return bytes;
+}
+
+size_t total_bytes(const std::vector<RosbagFileInfo> & rows) {
+  size_t total = 0;
+  for (const auto & entry : bytes_by_path(rows)) {
+    total += entry.second;
+  }
+  return total;
+}
+
 }  // namespace
+
+struct RosbagRetention::FaultFacts {
+  int64_t priority{0};
+  OverQuota over_quota{OverQuota::kKeep};
+  int status{kStatusCleared};
+};
+
+struct RosbagRetention::RecordingRank {
+  int64_t priority{0};
+  OverQuota over_quota{OverQuota::kKeep};
+  int status{kStatusCleared};
+};
+
+struct RosbagRetention::QuotaDecision {
+  bool drop{false};
+  StoreOutcome::DropReason reason{StoreOutcome::DropReason::kNone};
+  size_t recording_bytes{0};
+  bool keep_over_limit{false};  ///< The recording stays over the quota after every allowed eviction
+  int64_t priority{0};
+  struct Victim {
+    std::string recording_id;
+    std::string path;
+  };
+  std::vector<Victim> evict;  ///< In eviction order
+};
 
 RosbagRetention::RosbagRetention(FaultStorage & storage, RosbagRetentionLimits limits, LogSink & log_sink,
                                  std::string logger_name)
-  : storage_(storage), limits_(limits), log_sink_(log_sink), logger_name_(std::move(logger_name)) {
+  : storage_(storage)
+  , limits_(limits)
+  , log_sink_(log_sink)
+  , logger_name_(std::move(logger_name))
+  , state_(std::make_shared<const RetentionPolicyState>()) {
+}
+
+void RosbagRetention::set_policy(RetentionMode mode, std::shared_ptr<const RetentionPolicy> policy) {
+  auto state = std::make_shared<RetentionPolicyState>();
+  state->mode = mode;
+  state->policy = mode == RetentionMode::kConfigured ? std::move(policy) : nullptr;
+  std::shared_ptr<const RetentionPolicyState> published = std::move(state);
+  std::atomic_store(&state_, std::move(published));
 }
 
 StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
@@ -84,14 +187,19 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
     return outcome;
   }
 
+  const auto state = std::atomic_load(&state_);
+  if (state->mode == RetentionMode::kUnconfigured) {
+    return store_oldest_first(rows);
+  }
+  return store_ranked(rows, *state);
+}
+
+StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInfo> & rows) {
+  StoreOutcome outcome;
   RosbagChangeSet changes;
   std::unordered_map<std::string, std::string> recording_ids;
   try {
     changes = cap_changes(rows, recording_ids);
-    if (!is_empty(changes)) {
-      outcome.unlink_paths =
-          freed(storage_.apply_rosbag_changes(changes).orphaned_paths, recording_ids, RemovalReason::kCap);
-    }
   } catch (const std::exception & e) {
     outcome.result = StoreResult::kStoreFailed;
     outcome.error = e.what();
@@ -101,16 +209,8 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
     outcome.error = "unknown exception";
     return outcome;
   }
-
-  // A path the cap left without any new row has no row at all: nothing else names a new recording.
-  std::set<std::string> inserted_paths;
-  for (const auto & row : changes.insert) {
-    inserted_paths.insert(row.file_path);
-  }
-  for (const auto & row : rows) {
-    if (inserted_paths.count(row.file_path) == 0) {
-      append_unique(outcome.unlink_paths, freed({row.file_path}, recording_ids, RemovalReason::kCap));
-    }
+  if (!apply_store(rows, changes, recording_ids, outcome)) {
+    return outcome;
   }
 
   const std::string & bag_path = rows.front().file_path;
@@ -143,6 +243,345 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
          "Failed to enforce the rosbag storage limit after storing '%s': unknown exception", bag_path.c_str());
   }
   return outcome;
+}
+
+bool RosbagRetention::apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
+                                  const std::unordered_map<std::string, std::string> & recording_ids,
+                                  StoreOutcome & outcome) {
+  try {
+    if (!is_empty(changes)) {
+      outcome.unlink_paths =
+          freed(storage_.apply_rosbag_changes(changes).orphaned_paths, recording_ids, RemovalReason::kCap);
+    }
+  } catch (const std::exception & e) {
+    outcome.result = StoreResult::kStoreFailed;
+    outcome.error = e.what();
+    return false;
+  } catch (...) {
+    outcome.result = StoreResult::kStoreFailed;
+    outcome.error = "unknown exception";
+    return false;
+  }
+
+  // A path the cap left without any new row has no row at all: nothing else names a new recording.
+  std::set<std::string> inserted_paths;
+  for (const auto & row : changes.insert) {
+    inserted_paths.insert(row.file_path);
+  }
+  for (const auto & row : rows) {
+    if (inserted_paths.count(row.file_path) == 0) {
+      append_unique(outcome.unlink_paths, freed({row.file_path}, recording_ids, RemovalReason::kCap));
+    }
+  }
+  return true;
+}
+
+StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & rows,
+                                           const RetentionPolicyState & state) {
+  StoreOutcome outcome;
+  RosbagChangeSet changes;
+  std::unordered_map<std::string, std::string> recording_ids;
+  try {
+    changes = cap_changes(rows, recording_ids);
+  } catch (const std::exception & e) {
+    outcome.result = StoreResult::kStoreFailed;
+    outcome.error = e.what();
+    return outcome;
+  } catch (...) {
+    outcome.result = StoreResult::kStoreFailed;
+    outcome.error = "unknown exception";
+    return outcome;
+  }
+
+  const std::string & bag_path = rows.front().file_path;
+  // Decided before anything is applied. A failed read falls back to the insert and the cap alone,
+  // and is reported once those are applied.
+  QuotaDecision decision;
+  std::string read_error;
+  try {
+    decision = decide_quota(rows, changes, state);
+  } catch (const std::exception & e) {
+    decision = QuotaDecision{};
+    read_error = e.what();
+  } catch (...) {
+    decision = QuotaDecision{};
+    read_error = "unknown exception";
+  }
+
+  if (decision.drop) {
+    outcome.result = StoreResult::kDroppedOverQuota;
+    outcome.drop_reason = decision.reason;
+    outcome.recording_bytes = decision.recording_bytes;
+    outcome.limit_bytes = limits_.max_total_bytes;
+    return outcome;
+  }
+
+  if (!apply_store(rows, changes, recording_ids, outcome)) {
+    return outcome;
+  }
+  if (!read_error.empty()) {
+    outcome.quota_failed = true;
+    outcome.error = read_error;
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Failed to enforce the rosbag storage limit after storing '%s': %s",
+         bag_path.c_str(), read_error.c_str());
+  }
+
+  try {
+    for (const auto & victim : decision.evict) {
+      RosbagChangeSet eviction;
+      eviction.remove_recordings.push_back(victim.recording_id);
+      const std::unordered_map<std::string, std::string> ids{{victim.path, victim.recording_id}};
+      append_unique(outcome.unlink_paths,
+                    freed(storage_.apply_rosbag_changes(eviction).orphaned_paths, ids, RemovalReason::kQuota));
+    }
+  } catch (const std::exception & e) {
+    outcome.quota_failed = true;
+    outcome.error = e.what();
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Failed to enforce the rosbag storage limit after storing '%s': %s",
+         bag_path.c_str(), e.what());
+    return outcome;
+  } catch (...) {
+    outcome.quota_failed = true;
+    outcome.error = "unknown exception";
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Failed to enforce the rosbag storage limit after storing '%s': unknown exception", bag_path.c_str());
+    return outcome;
+  }
+  if (decision.keep_over_limit) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Recording '%s' (priority %lld) still exceeds snapshots.rosbag.max_total_storage_mb (%zu MB) after every "
+         "recording it may evict was removed; it is kept (over_quota: keep), and the storage stays over the limit",
+         rows.front().recording_id.c_str(), static_cast<long long>(decision.priority),
+         limits_.max_total_bytes / (1024 * 1024));
+  }
+  return outcome;
+}
+
+RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<RosbagFileInfo> & rows,
+                                                             const RosbagChangeSet & changes,
+                                                             const RetentionPolicyState & state) {
+  QuotaDecision decision;
+  const size_t limit = limits_.max_total_bytes;
+  const std::string & bag_path = rows.front().file_path;
+
+  // The total after the store never exceeds the total now plus the new recording.
+  size_t new_bytes = 0;
+  for (const auto & row : rows) {
+    new_bytes = std::max(new_bytes, row.size_bytes);
+  }
+  if (storage_.get_total_rosbag_storage_bytes() + new_bytes <= limit) {
+    return decision;
+  }
+
+  const auto stored = storage_.get_all_rosbag_files();
+  const auto after = rows_after(stored, changes);
+  const auto sizes = bytes_by_path(after);
+  size_t predicted = 0;
+  for (const auto & entry : sizes) {
+    predicted += entry.second;
+  }
+  if (predicted <= limit) {
+    return decision;
+  }
+  const bool kept_by_cap = sizes.count(bag_path) != 0;
+  if (!kept_by_cap) {
+    return decision;  // the cap removed every new row: nothing is stored to make room for
+  }
+  // A path the storage already holds is an upserted link: dropping it would orphan a stored row.
+  const bool upserted = std::any_of(stored.begin(), stored.end(), [&bag_path](const RosbagFileInfo & row) {
+    return row.file_path == bag_path;
+  });
+  decision.recording_bytes = sizes.at(bag_path);
+
+  if (state.mode == RetentionMode::kDegraded) {
+    if (!upserted) {
+      decision.drop = true;
+      decision.reason = StoreOutcome::DropReason::kDegradedQuota;
+    }
+    return decision;
+  }
+
+  struct Candidate {
+    std::string path;
+    std::string recording_id;
+    size_t bytes{0};
+    size_t age{0};
+    RecordingRank rank;
+  };
+  std::vector<Candidate> candidates;
+  std::map<std::string, size_t> index_by_path;
+  std::map<std::string, std::vector<std::string>> codes_by_path;
+  for (const auto & row : after) {
+    if (index_by_path.emplace(row.file_path, candidates.size()).second) {
+      candidates.push_back({row.file_path, row.recording_id, sizes.at(row.file_path), candidates.size(), {}});
+    }
+    codes_by_path[row.file_path].push_back(row.fault_code);
+  }
+
+  FactsCache cache;
+  const RecordingRank fresh = rank_of(state, codes_by_path.at(bag_path), cache);
+  decision.priority = fresh.priority;
+  std::vector<Candidate> allowed;
+  for (auto & candidate : candidates) {
+    if (candidate.path == bag_path) {
+      continue;
+    }
+    candidate.rank = rank_of(state, codes_by_path.at(candidate.path), cache);
+    if (candidate.rank.priority <= fresh.priority) {
+      allowed.push_back(candidate);
+    }
+  }
+  std::sort(allowed.begin(), allowed.end(), [](const Candidate & a, const Candidate & b) {
+    return std::tie(a.rank.priority, a.rank.status, a.age) < std::tie(b.rank.priority, b.rank.status, b.age);
+  });
+
+  size_t remaining = predicted;
+  size_t chosen = 0;
+  while (chosen < allowed.size() && remaining > limit) {
+    remaining -= std::min(remaining, allowed[chosen].bytes);
+    ++chosen;
+  }
+  const bool fits = remaining <= limit;
+  if (!fits) {
+    chosen = allowed.size();
+    if (!upserted && fresh.over_quota == OverQuota::kDrop) {
+      decision.drop = true;
+      decision.reason = StoreOutcome::DropReason::kOverQuotaDrop;
+      return decision;
+    }
+    decision.keep_over_limit = true;
+  }
+  for (size_t i = 0; i < chosen; ++i) {
+    decision.evict.push_back({allowed[i].recording_id, allowed[i].path});
+  }
+  return decision;
+}
+
+RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicyState & state,
+                                                         const std::string & fault_code, FactsCache & cache) {
+  const auto known = cache.find(fault_code);
+  if (known != cache.end()) {
+    return known->second;
+  }
+  const auto fault = storage_.get_fault(fault_code);
+  FaultFacts facts;
+  const ResolvedRule rule = state.policy->resolve(fault_code, fault.has_value() ? fault->severity : uint8_t{0});
+  facts.priority = rule.priority;
+  facts.over_quota = rule.over_quota;
+  facts.status = status_rank(fault);
+  cache.emplace(fault_code, facts);
+  return facts;
+}
+
+RosbagRetention::RecordingRank RosbagRetention::rank_of(const RetentionPolicyState & state,
+                                                        const std::vector<std::string> & fault_codes,
+                                                        FactsCache & cache) {
+  RecordingRank rank;
+  bool first = true;
+  for (const auto & code : fault_codes) {
+    const FaultFacts facts = fault_facts(state, code, cache);
+    rank.status = std::max(rank.status, facts.status);
+    if (first || facts.priority > rank.priority) {
+      rank.priority = facts.priority;
+      rank.over_quota = facts.over_quota;
+      first = false;
+    } else if (facts.priority == rank.priority && facts.over_quota == OverQuota::kKeep) {
+      rank.over_quota = OverQuota::kKeep;  // on a tie keeping data is the safer side
+    }
+  }
+  return rank;
+}
+
+int64_t RosbagRetention::recording_priority(const std::string & recording_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  if (state->mode != RetentionMode::kConfigured) {
+    return 0;
+  }
+  std::vector<std::string> codes;
+  for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
+    codes.push_back(row.fault_code);
+  }
+  FactsCache cache;
+  return rank_of(*state, codes, cache).priority;
+}
+
+bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_t reserve_bytes,
+                                           const std::vector<std::pair<std::string, size_t>> & pending) {
+  const auto state = std::atomic_load(&state_);
+  if (state->mode == RetentionMode::kUnconfigured) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  try {
+    FactsCache cache;
+    int64_t priority = 0;
+    if (state->mode == RetentionMode::kConfigured) {
+      const FaultFacts own = fault_facts(*state, fault_code, cache);
+      if (own.over_quota == OverQuota::kKeep) {
+        return true;
+      }
+      priority = own.priority;
+    }
+
+    // One more recording of this fault: the cap removes the same links as for a real store.
+    RosbagFileInfo probe;
+    probe.fault_code = fault_code;
+    probe.file_path = "<new recording>";
+    probe.recording_id = probe.file_path;
+    probe.created_at_ns = std::numeric_limits<int64_t>::max();
+    std::unordered_map<std::string, std::string> recording_ids;
+    RosbagChangeSet cap = cap_changes({probe}, recording_ids);
+    cap.insert.clear();
+    const auto stored = storage_.get_all_rosbag_files();
+    const auto after = rows_after(stored, cap);
+    const size_t stored_bytes = total_bytes(stored);
+    const size_t after_cap = total_bytes(after);
+
+    size_t evictable = 0;
+    if (state->mode == RetentionMode::kConfigured) {
+      const auto sizes = bytes_by_path(after);
+      std::map<std::string, std::vector<std::string>> codes_by_path;
+      for (const auto & row : after) {
+        codes_by_path[row.file_path].push_back(row.fault_code);
+      }
+      for (const auto & entry : codes_by_path) {
+        if (rank_of(*state, entry.second, cache).priority <= priority) {
+          evictable += sizes.at(entry.first);
+        }
+      }
+    }
+
+    const size_t limit = limits_.max_total_bytes;
+    const size_t kept = after_cap - evictable;
+    std::set<std::string> stored_paths;
+    for (const auto & row : stored) {
+      stored_paths.insert(row.file_path);
+    }
+    size_t needed = reserve_bytes;
+    for (const auto & entry : pending) {
+      if (stored_paths.count(entry.first) == 0) {
+        needed += entry.second;
+      }
+    }
+    if (kept + needed <= limit) {
+      return true;
+    }
+    logf(log_sink_, LogLevel::kInfo, logger_name_,
+         "Not recording fault '%s': it needs up to %zu bytes (buffered history and post-fault window) and "
+         "only %zu of snapshots.rosbag.max_total_storage_mb (%zu MB) can be had (stored %zu bytes, freed by the cap "
+         "%zu, evictable %zu); the buffered history stays for the next fault",
+         fault_code.c_str(), needed, limit > kept ? limit - kept : size_t{0}, limit / (1024 * 1024), stored_bytes,
+         stored_bytes - after_cap, evictable);
+    return false;
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not check the rosbag quota before recording '%s': %s",
+         fault_code.c_str(), e.what());
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Could not check the rosbag quota before recording '%s': unknown exception", fault_code.c_str());
+  }
+  return true;
 }
 
 std::vector<std::string> RosbagRetention::evict_over_quota(size_t max_bytes, const std::string & keep_recording_id) {

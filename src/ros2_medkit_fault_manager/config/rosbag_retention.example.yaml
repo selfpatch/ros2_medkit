@@ -4,8 +4,12 @@
 #   fault_codes.<CODE>, then the first label of pattern_order whose match covers the whole
 #   fault code, then severity.<SEVERITY> of the fault, then defaults, then the built-in value.
 # Fields: priority (integer 0-1000, built-in 0) and over_quota (keep or drop, built-in keep).
-# Any other key under retention is an error: the fault manager keeps running, records as before
-# and reports the fault ROSBAG_RETENTION_CONFIG_INVALID. Retention values are read-only at runtime.
+# A new recording evicts only recordings of equal or lower priority: lowest priority first, then
+# cleared, healed, active, then oldest. If it still does not fit, keep stores it over the quota and
+# drop discards it alone. With drop, a recording predicted not to fit is not started.
+# Any other key under retention is an error: the fault manager keeps running without the rules, the
+# quota becomes a hard stop for new recordings (nothing is evicted for it) and it reports the fault
+# ROSBAG_RETENTION_CONFIG_INVALID. Retention values are read-only at runtime.
 #
 # Use with: ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args --params-file <this file>
 # The rules are read only when snapshots.rosbag.enabled is true.

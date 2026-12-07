@@ -725,7 +725,10 @@ Capture continuous rosbag recordings around fault events.
        whole burst's bag at a time (oldest first). The recording that was just
        stored is never evicted by its own sweep. If it alone is larger than the
        limit it is kept, a warning is logged, and the storage stays over the
-       limit until a newer recording replaces it.
+       limit until a newer recording replaces it. This describes the behaviour
+       without retention rules. With rules, or while their configuration is
+       invalid, the order of eviction and the fate of a new recording that does
+       not fit differ: see :ref:`rosbag-retention-rules`.
    * - ``rosbag.max_bags_per_fault``
      - ``1``
      - How many recordings one fault code keeps. Past the cap the oldest is
@@ -745,8 +748,9 @@ Capture continuous rosbag recordings around fault events.
 
    ``max_bags_per_fault`` is a **fairness** knob, not a depth knob.
    ``max_total_storage_mb`` is the real disk bound and eviction across it is
-   global and oldest-first, so a fault that flaps often enough will consume the
-   budget and push out every other fault's black box. Raise the per-fault cap
+   global and oldest-first (without :ref:`retention rules <rosbag-retention-rules>`),
+   so a fault that flaps often enough will consume the budget and push out every
+   other fault's black box. Raise the per-fault cap
    when you need the history of a specific intermittent fault; raise the total
    budget with it if other faults still need theirs.
 
@@ -856,6 +860,8 @@ messages before everything stopped. Note the condition: a single captured topic 
 goes quiet while others keep publishing is pruned like anything else, because each
 arrival prunes the whole buffer by age.
 
+.. _rosbag-retention-rules:
+
 Rosbag Retention Rules
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -923,8 +929,41 @@ Fields:
      - ``keep`` (default) or ``drop``
      - What happens to a new recording that cannot fit the storage quota.
 
-These two fields are parsed and checked in this release. The rules do not change which recordings
-are removed yet.
+**What the rules do.** A new recording evicts only recordings whose priority is less than or equal to
+its own, and evicts them in this order: lowest ``priority`` first, then the recordings whose faults are
+all cleared, then healed, then active (any fault PREFAILED, PREPASSED or CONFIRMED), then the oldest. A
+recording shared by several faults (a burst) ranks by its highest-priority fault, with each fault's
+severity as it is stored now, so a fault that was reported again at a higher severity moves its
+recordings up. The ranking reads the links as they are after the new recording and the per-fault cap
+are applied. The quota is enforced when a new recording is stored: if the per-fault cap removes every
+new row (possible only when the new recording is older than the stored ones, after a backward clock
+step), nothing is evicted in that store.
+
+A new recording that does not fit after every allowed eviction follows ``over_quota`` of its
+highest-priority fault (``keep`` when faults of equal priority disagree). ``keep`` stores it over the
+quota and logs a warning; ``keep`` also deletes the recordings it was allowed to evict. ``drop`` drops
+the new recording alone and deletes nothing. The log line of a drop names the path, the size, the
+quota and the reason.
+
+**Open-time check.** When a fault whose rule says ``over_quota: drop`` confirms, and the recording
+is predicted not to fit, the recording is not started. The prediction is the stored bytes, less what the
+per-fault cap frees for that fault and what the fault's priority allows to evict, plus the bytes of
+recordings that are closed but not stored yet, plus the buffered bytes the recording writes times
+``1 + duration_after_sec / duration_sec``. With ``topics: entity`` and a resolved scope those are the
+bytes of the faulting node's topics only, so a busy topic of another node does not refuse the fault.
+The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
+are not included), counted only while no stored row names them; the store still decides with the
+measured size. A refused fault logs one INFO line and leaves
+the ring buffer in place for the next fault. The prediction is an estimate: a recording that grows past
+it in its post-fault window is dropped when it is stored.
+
+**Invalid configuration.** While the retention configuration is invalid, the quota is a hard stop for
+new recordings: a recording that does not fit after the per-fault cap is dropped, and nothing is
+evicted for the quota. The open-time check runs for every fault. The per-fault cap and the removal of
+a cleared fault's recording (``auto_cleanup``) work as without rules.
+
+A failed attempt to open a recording keeps the ring buffer, so the next fault within ``duration_sec``
+still gets its history.
 
 **Resolution.** Each field of a fault's rule comes from the first level that sets it: its
 ``fault_codes.<CODE>`` entry, then the first label of ``pattern_order`` whose ``match`` covers the
@@ -964,8 +1003,8 @@ empty list (``pattern_order: []``, leave the key out) fails while the node is bu
 logs "Fault manager did not start" and exits with code 1. An empty key segment (``fault_codes..priority``
 through ``-p``, or an empty YAML key) aborts inside ROS initialisation, before the fault manager runs.
 
-Any other error does not stop the fault manager. It keeps running, records as before, does not use
-the rules and reports the fault ``ROSBAG_RETENTION_CONFIG_INVALID`` (severity ``CRITICAL``, source the
+Any other error does not stop the fault manager. It keeps running, does not use the rules (the quota
+is then a hard stop for new recordings, see above) and reports the fault ``ROSBAG_RETENTION_CONFIG_INVALID`` (severity ``CRITICAL``, source the
 fault manager node, description the errors). That fault starts no capture. Clearing it does not fix
 the configuration: the next fault that confirms after the clear reports it again. A confirmation
 committed before the clear does not, also when it is announced after it, and also when the clear
