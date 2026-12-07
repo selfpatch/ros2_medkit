@@ -704,7 +704,7 @@ void rewrite_forwarded_resource(const std::string & peer_path, const std::string
 
 /// A forwarded fault detail without the snapshots this gateway cannot serve:
 /// with bulk-data off here, a rosbag snapshot's `bulk_data_uri` answers 404 at
-/// this gateway, so the snapshot is dropped, as for a local fault (issue #797).
+/// this gateway, so the snapshot is dropped, as for a local fault.
 /// Only a JSON object with `environment_data.snapshots` is read.
 void drop_unserved_snapshots(httplib::Response & res, const ResourceSwitches & switches) {
   if (switches.on("bulk-data") || res.status >= 400 || !is_json_media_type(res.get_header_value("Content-Type")) ||
@@ -751,7 +751,8 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
     rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches);
   } else {
     rewrite_forwarded_resource(peer_path, peer, peer_url, res, peer_ids);
-    if (req.method == "GET") {
+    // Only a fault detail carries rosbag snapshots; every other answer is passed on unchanged.
+    if (req.method == "GET" && req.path.find("/faults/") != std::string::npos) {
       drop_unserved_snapshots(res, switches);
     }
   }

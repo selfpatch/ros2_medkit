@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A resource the gateway does not serve is not supported (issue #797).
+"""A resource the gateway does not serve is not supported.
 
 Each ``<resource>.enabled`` switch turns one resource off. Off means:
 
