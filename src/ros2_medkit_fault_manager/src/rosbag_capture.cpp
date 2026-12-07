@@ -693,6 +693,7 @@ void RosbagCapture::init_subscriptions() {
 
   subscriptions_.clear();
   subscribed_topics_.clear();
+  unloadable_types_.clear();
 
   // Track topics that couldn't be subscribed yet (type not discoverable)
   std::vector<std::string> pending_topics;
@@ -720,6 +721,21 @@ bool RosbagCapture::try_subscribe_topic(const std::string & topic) {
     RCLCPP_DEBUG(node_->get_logger(), "Cannot determine type for topic '%s', will retry", topic.c_str());
     return false;
   }
+  return subscribe_with_type(topic, msg_type);
+}
+
+bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::string & msg_type) {
+  // A type this process cannot load (its message package is not installed here)
+  // fails the same way on every try. The discovery timer retries unsubscribed
+  // topics every 500 ms for the whole run in the broad modes, so retrying it
+  // would log the same WARN twice a second per topic, forever. Retry only when
+  // the topic's type changes, or after a restart of the capture.
+  const auto known = unloadable_types_.find(topic);
+  if (known != unloadable_types_.end() && known->second == msg_type) {
+    RCLCPP_DEBUG(node_->get_logger(), "Not retrying '%s': its type %s could not be subscribed", topic.c_str(),
+                 msg_type.c_str());
+    return false;
+  }
 
   // Cache the topic type
   {
@@ -743,12 +759,17 @@ bool RosbagCapture::try_subscribe_topic(const std::string & topic) {
     }
     subscriptions_.push_back(subscription);
     subscribed_topics_.insert(topic);
+    unloadable_types_.erase(topic);
 
     RCLCPP_INFO(node_->get_logger(), "Subscribed to '%s' (%s) for rosbag capture", topic.c_str(), msg_type.c_str());
     return true;
 
   } catch (const std::exception & e) {
-    RCLCPP_WARN(node_->get_logger(), "Failed to create subscription for '%s': %s", topic.c_str(), e.what());
+    unloadable_types_[topic] = msg_type;
+    RCLCPP_WARN(node_->get_logger(),
+                "Failed to create subscription for '%s': %s. Not recording it, and not retrying while its type "
+                "stays %s",
+                topic.c_str(), e.what(), msg_type.c_str());
     return false;
   }
 }

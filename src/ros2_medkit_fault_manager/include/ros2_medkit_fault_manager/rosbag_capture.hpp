@@ -92,6 +92,12 @@ class RosbagCapture {
   RosbagCapture(RosbagCapture &&) = delete;
   RosbagCapture & operator=(RosbagCapture &&) = delete;
 
+  /// Subscribe a topic for capture with a known message type. A type that failed
+  /// for this topic before is not tried again (and not logged again) until the
+  /// topic's type changes or the capture restarts. Returns whether the topic is
+  /// subscribed now. Used by the discovery path; exposed for unit testing.
+  bool subscribe_with_type(const std::string & topic, const std::string & msg_type);
+
   /// Start the ring buffer recording
   /// If lazy_start is false, this is called automatically on construction
   void start();
@@ -539,6 +545,10 @@ class RosbagCapture {
   /// Topics already subscribed (guards against duplicate subscriptions when the
   /// broad-mode discovery timer re-resolves the topic set).
   std::set<std::string> subscribed_topics_;
+
+  /// Topic -> the type whose subscription failed (its package cannot be loaded
+  /// here). Not retried while the topic keeps that type; cleared on start().
+  std::map<std::string, std::string> unloadable_types_;
 
   /// Store worker. Owned by the capture and joined in the destructor. The queue is
   /// FIFO, so the quota sweeps run in the order the recordings closed. It takes no

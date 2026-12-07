@@ -3390,3 +3390,63 @@ TEST_F(RosbagCaptureIntegrationTest, ConcurrentCapturesInOneProcessSurviveEachOt
 
   capture.stop();
 }
+
+// A topic whose message package is not installed where the fault manager runs
+// (nav2_msgs in a medkit image without Nav2) fails to subscribe the same way on
+// every try. In the broad modes the discovery timer retries unsubscribed topics
+// every 500 ms for the whole run, and each try logged a WARN: about 11 MB/min of
+// fault_manager log with four Nav2 robots. One WARN per topic and type, then no
+// retry until the type changes or the capture restarts.
+TEST_F(RosbagCaptureTest, UnloadableTypeWarnsOnceAndIsNotRetried) {
+  auto rosbag_config = create_rosbag_config();
+  RosbagCapture::StorageProbeFn all_usable = [](const std::string &) -> std::optional<std::string> {
+    return std::nullopt;
+  };
+  RosbagCapture rb(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), all_usable);
+
+  const std::string topic = "/robot1/follow_path/_action/feedback";
+  const std::string missing = "medkit_test_missing_pkg/msg/Feedback";
+  const std::string warn = "Failed to create subscription for '" + topic + "'";
+
+  LogCapture capture;
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_FALSE(rb.subscribe_with_type(topic, missing)) << "try " << i;
+  }
+  EXPECT_EQ(capture.count(warn), 1);
+  EXPECT_EQ(capture.count("medkit_test_missing_pkg"), 1) << "the WARN names the package once";
+
+  // Another topic with the same missing type is its own case.
+  EXPECT_FALSE(rb.subscribe_with_type("/robot2/follow_path/_action/feedback", missing));
+  EXPECT_FALSE(rb.subscribe_with_type("/robot2/follow_path/_action/feedback", missing));
+  EXPECT_EQ(capture.count("Failed to create subscription for '/robot2/follow_path/_action/feedback'"), 1);
+
+  // The topic's type changes: tried again, and the result is logged again.
+  EXPECT_FALSE(rb.subscribe_with_type(topic, "medkit_test_missing_pkg/msg/Other"));
+  EXPECT_EQ(capture.count(warn), 2);
+
+  // A type this process can load subscribes the topic.
+  EXPECT_TRUE(rb.subscribe_with_type(topic, "std_msgs/msg/String"));
+  EXPECT_EQ(capture.count(warn), 2);
+}
+
+TEST_F(RosbagCaptureTest, UnloadableTypeIsTriedAgainAfterARestart) {
+  auto rosbag_config = create_rosbag_config();
+  RosbagCapture::StorageProbeFn all_usable = [](const std::string &) -> std::optional<std::string> {
+    return std::nullopt;
+  };
+  RosbagCapture rb(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), all_usable);
+
+  const std::string topic = "/robot1/bond";
+  const std::string missing = "medkit_test_missing_pkg/msg/Status";
+  const std::string warn = "Failed to create subscription for '" + topic + "'";
+
+  LogCapture capture;
+  EXPECT_FALSE(rb.subscribe_with_type(topic, missing));
+  EXPECT_FALSE(rb.subscribe_with_type(topic, missing));
+  EXPECT_EQ(capture.count(warn), 1);
+
+  rb.stop();
+  rb.start();
+  EXPECT_FALSE(rb.subscribe_with_type(topic, missing));
+  EXPECT_EQ(capture.count(warn), 2);
+}
