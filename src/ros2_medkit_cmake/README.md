@@ -184,6 +184,12 @@ which binds a TCP socket on `32768 + domain`. Because it is an OS-level lock rat
 CTest property, it reaches across the separate `ctest` runs colcon starts per package, which
 is what a `RESOURCE_LOCK` never could.
 
+The runner also sets `PYTHONUNBUFFERED=1` for the test, unless the caller set it already.
+ctest ends a test that overruns its `TIMEOUT` with SIGKILL, and a Python process loses
+the output still in its buffer when it is killed. With the variable set, the log of a timed-out
+launch test shows its lines up to the kill. It covers every test registered through these
+macros. A test added with plain `ament_add_pytest_test` does not run through the runner.
+
 The lock reaches one network namespace only, so it keeps the tests apart from each other but
 not from other ROS processes on the network: a stack in another container on the same Docker
 bridge, or on the same LAN, that uses the domain would see the test's nodes and answer its
