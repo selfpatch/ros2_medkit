@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
@@ -121,6 +122,22 @@ class LogBridgeNode : public rclcpp::Node {
   /// Number of currently tracked per-node reporters. Exposed for unit testing.
   size_t tracked_reporter_count();
 
+  /// Record that a fault code occurred now, from this source. No-op while
+  /// heal_after_sec is 0. Exposed for unit testing.
+  void note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now);
+
+  /// Remove and return the (fault_code, source_id) pairs not seen for
+  /// heal_after_sec. Exposed for unit testing.
+  std::vector<std::pair<std::string, std::string>> take_quiet_codes(const rclcpp::Time & now);
+
+  /// Send PASSED for every code not seen for heal_after_sec, through its
+  /// source's reporter, and forget it. Returns how many codes were healed.
+  /// Called by the heal timer; exposed for unit testing.
+  size_t heal_quiet_codes(const rclcpp::Time & now);
+
+  /// Number of codes waiting to heal. Exposed for unit testing.
+  size_t tracked_seen_count();
+
  private:
   void log_callback(const rcl_interfaces::msg::Log::ConstSharedPtr & msg);
 
@@ -144,6 +161,17 @@ class LogBridgeNode : public rclcpp::Node {
   std::unordered_map<std::string, rclcpp::Time> last_forward_;
   std::mutex cooldown_mutex_;
 
+  // Codes seen while heal_after_sec > 0: when each was last logged and by whom.
+  // An entry leaves when its code heals, so the map holds only codes seen in
+  // the last heal_after_sec.
+  struct SeenCode {
+    std::string source_id;
+    rclcpp::Time last_seen;
+  };
+  std::unordered_map<std::string, SeenCode> seen_;
+  std::mutex seen_mutex_;
+  rclcpp::TimerBase::SharedPtr heal_timer_;
+
   // Configuration
   std::string rosout_topic_;
   uint8_t severity_floor_;
@@ -152,6 +180,9 @@ class LogBridgeNode : public rclcpp::Node {
   std::vector<std::string> include_only_nodes_;
   int max_tracked_nodes_;
   double report_cooldown_sec_;
+  // Seconds a code must stay out of /rosout before the bridge reports it
+  // PASSED; 0 (default) never reports PASSED.
+  double heal_after_sec_;
   std::string own_node_name_;
   // When true (default), never promote logs from the medkit stack's own
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
