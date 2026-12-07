@@ -301,9 +301,9 @@ A driver the model expects that is not in the driver state messages for
 component: a Lynx with ``model`` left at ``panther`` (front and rear are missing), or a
 Panther whose rear driver drops out. Its cached flags are not reported while it is
 missing. When the whole topic is stale, ``PLATFORM_DRIVER_STATE_STALE`` speaks for all drivers.
-The first message after a stale period decides which drivers are missing before any report tick:
-a driver that is absent from it and was last seen longer than ``stale_timeout_ms`` ago is missing,
-and nothing it had before the outage is reported.
+Every driver state message decides which drivers are missing before any report tick: a driver that
+is absent from it and was last seen longer than ``stale_timeout_ms`` ago is missing, and nothing it
+had before the gap is reported.
 
 Data
 ====
