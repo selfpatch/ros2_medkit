@@ -1018,6 +1018,78 @@ TEST(LoadPersistentTriggers, SkippedTriggerIdIsNotGivenOutAgain) {
 }
 
 // @verifies REQ_INTEROP_029
+TEST(LoadPersistentTriggers, RestoreStopsAtMaxTriggersAndKeepsTheRest) {
+  // Run 1 stored a persistent trigger on data. Run 2 does not serve data, so it
+  // is skipped and does not count; a persistent trigger on faults fills the
+  // limit of 1. Run 3 serves data again: restore must stop at the limit, keep
+  // the other row ACTIVE in the store, and say so.
+  ResourceChangeNotifier notifier;
+  ConditionRegistry registry;
+  registry.register_condition("OnChange", std::make_shared<OnChangeEvaluator>());
+
+  SqliteTriggerStore store(":memory:");
+  auto run1 = make_persistent_trigger("trig_1");
+  run1.created_at = std::chrono::system_clock::now() - std::chrono::hours(1);
+  ASSERT_TRUE(store.save(run1).has_value());
+
+  TriggerConfig config;
+  config.max_triggers = 1;
+  config.on_restart_behavior = "restore";
+  config.off_collections = {"data"};
+  {
+    TriggerManager run2(notifier, registry, store, config);
+    EXPECT_EQ(run2.load_persistent_triggers(), 0u);
+
+    TriggerCreateRequest req;
+    req.entity_id = "sensor";
+    req.entity_type = "apps";
+    req.resource_uri = "/api/v1/apps/sensor/faults";
+    req.collection = "faults";
+    req.resource_path = "";
+    req.path = "";
+    req.condition_type = "OnChange";
+    req.condition_params = json::object();
+    req.protocol = "sse";
+    req.multishot = true;
+    req.persistent = true;
+    auto created = run2.create(req);
+    ASSERT_TRUE(created.has_value()) << created.error().message;
+    EXPECT_EQ(created->id, "trig_2");
+    run2.shutdown();
+  }
+
+  config.off_collections.clear();
+  TriggerManager run3(notifier, registry, store, config);
+  std::vector<std::string> warnings;
+  run3.set_warn_log_fn([&warnings](const std::string & msg) {
+    warnings.push_back(msg);
+  });
+  EXPECT_EQ(run3.load_persistent_triggers(), 1u);
+  EXPECT_EQ(run3.list("apps", "sensor").size(), 1u);
+
+  // The oldest one is restored; the other is not, and stays ACTIVE in the store.
+  EXPECT_TRUE(run3.get("trig_1").has_value());
+  EXPECT_FALSE(run3.get("trig_2").has_value());
+  auto rows = store.load_all();
+  ASSERT_TRUE(rows.has_value());
+  ASSERT_EQ(rows->size(), 2u);
+  for (const auto & row : *rows) {
+    EXPECT_EQ(row.status, TriggerStatus::ACTIVE) << row.id;
+  }
+
+  bool warned = false;
+  for (const auto & w : warnings) {
+    if (w.find("max_triggers") != std::string::npos && w.find("'trig_2'") != std::string::npos) {
+      warned = true;
+    }
+  }
+  EXPECT_TRUE(warned) << "no warning names trig_2 and max_triggers";
+
+  run3.shutdown();
+  notifier.shutdown();
+}
+
+// @verifies REQ_INTEROP_029
 TEST(LoadPersistentTriggers, ResetBehaviorDoesNotRestoreTriggers) {
   ResourceChangeNotifier notifier;
   ConditionRegistry registry;

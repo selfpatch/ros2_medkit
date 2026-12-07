@@ -793,10 +793,19 @@ size_t TriggerManager::load_persistent_triggers() {
     return 0;
   }
 
+  // Oldest first, so that when the rows outnumber max_triggers the triggers
+  // restored are the ones created first. The store returns rows in no set order.
+  auto & rows = load_result.value();
+  std::stable_sort(rows.begin(), rows.end(), [](const TriggerInfo & a, const TriggerInfo & b) {
+    return a.created_at < b.created_at;
+  });
+
   size_t restored = 0;
+  size_t over_limit = 0;
+  std::string over_limit_ids;
   {
     std::lock_guard<std::mutex> lock(triggers_mutex_);
-    for (auto & info : load_result.value()) {
+    for (auto & info : rows) {
       // Every row in the store holds its id, restored or not: one skipped below
       // (not supported here, terminated, expired) is still in the store, and
       // SqliteTriggerStore::save replaces a row with the same id. So next_id_
@@ -841,6 +850,19 @@ size_t TriggerManager::load_persistent_triggers() {
                              "' TERMINATED in the store failed (" + update_result.error() +
                              "). It stays ACTIVE on disk and is re-examined on every restart.");
         }
+        continue;
+      }
+
+      // create() refuses a trigger past max_triggers; restore keeps the same
+      // limit. A row can be over it when it was skipped above on an earlier
+      // run (resource not served) while new triggers filled the limit. The row
+      // stays ACTIVE in the store, like one on a resource not served, so it is
+      // restored on a later start once there is room.
+      if (triggers_.size() >= static_cast<size_t>(config_.max_triggers)) {
+        if (over_limit < 10) {
+          over_limit_ids += (over_limit == 0 ? "'" : ", '") + info.id + "'";
+        }
+        ++over_limit;
         continue;
       }
 
@@ -923,6 +945,14 @@ size_t TriggerManager::load_persistent_triggers() {
       triggers_[state->info.id] = std::move(state);
       ++restored;
     }
+  }
+
+  if (over_limit > 0) {
+    warnings.push_back("persistent trigger restore: " + std::to_string(over_limit) +
+                       " trigger(s) not restored because triggers.max_triggers (" +
+                       std::to_string(config_.max_triggers) + ") is reached: " + over_limit_ids +
+                       (over_limit > 10 ? " and more" : "") +
+                       ". They stay in the store and are restored on a later start if there is room.");
   }
 
   if (warn_fn) {
