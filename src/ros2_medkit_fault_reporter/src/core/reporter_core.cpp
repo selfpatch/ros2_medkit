@@ -61,6 +61,19 @@ bool ReporterCore::report_passed(const std::string & fault_code) {
   return true;
 }
 
+bool ReporterCore::report_passed_unfiltered(const std::string & fault_code) {
+  if (fault_code.empty()) {
+    return false;
+  }
+  filter_.reset(fault_code);
+  fd::FaultReport report;
+  report.fault_code = fault_code;
+  report.kind = fd::ReportKind::kPassed;
+  report.source_id = source_id_;
+  sink_(report);
+  return true;
+}
+
 FilterConfig validate_filter_params(bool enabled, int64_t threshold, double window_sec, int64_t bypass_severity,
                                     std::vector<std::string> * warnings) {
   FilterConfig defaults;

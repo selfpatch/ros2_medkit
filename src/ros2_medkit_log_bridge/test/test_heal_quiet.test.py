@@ -67,6 +67,8 @@ def generate_test_description():
             # between two forwards.
             'report_cooldown_sec': HEAL_AFTER_SEC + 1.0,
             'heal_after_sec': HEAL_AFTER_SEC,
+            # Only lines that repeat while the problem lasts may heal.
+            'heal_codes': ['LOG_HEAL_CTRL_*', 'LOG_HEAL_NAV_*'],
             'include_only_nodes': ['/heal_'],
         }],
         sigterm_timeout='30',
@@ -178,11 +180,12 @@ class TestLogBridgeHealQuiet(unittest.TestCase):
         end = time.time() + 2.5 * HEAL_AFTER_SEC
         while time.time() < end:
             self.publish_log('heal_ctrl', line)
+            # Taken right after the publish: the bridge counts from here.
+            last_line = time.time()
             time.sleep(0.4)
             fault = self.find_fault(prefix)
             self.assertEqual(fault.status, Fault.STATUS_CONFIRMED,
                              'healed while the line was still repeating')
-        last_line = time.time()
 
         # Silence: it heals, and not before the window has passed.
         fault = self.wait_for_status(prefix, Fault.STATUS_HEALED, timeout=15.0)
@@ -197,18 +200,37 @@ class TestLogBridgeHealQuiet(unittest.TestCase):
         self.assertEqual(fault.status, Fault.STATUS_CONFIRMED,
                          'a returning line should confirm the fault again')
 
-    def test_02_default_bridge_never_heals(self):
-        prefix = 'LOG_NOHEAL_CTRL_'
-        fault = self.publish_until_status(
-            'noheal_ctrl', prefix, Fault.STATUS_CONFIRMED,
-            message='failed to make progress')
-        self.assertIsNotNone(fault, 'expected a LOG_NOHEAL_CTRL_* fault')
-        # Watched for well past the healing bridge's window: it stays open.
-        end = time.time() + 3 * HEAL_AFTER_SEC
-        while time.time() < end:
-            self.assertEqual(self.find_fault(prefix).status, Fault.STATUS_CONFIRMED,
-                             'a fault from a bridge without heal_after_sec healed')
-            time.sleep(0.2)
+    def test_02_only_listed_codes_heal(self):
+        """
+        An unlisted code, and a bridge without heal_after_sec, never heal.
+
+        All three lines stop together, the listed one last. Once the listed
+        one has healed, the other two would have healed too if they could.
+        """
+        listed = ('heal_nav', 'LOG_HEAL_NAV_')
+        unlisted = ('heal_driver', 'LOG_HEAL_DRIVER_')
+        default = ('noheal_ctrl', 'LOG_NOHEAL_CTRL_')
+        line = 'failed to make progress'
+        deadline = time.time() + 25.0
+        confirmed = set()
+        while time.time() < deadline and len(confirmed) < 3:
+            for name, _ in (unlisted, default, listed):
+                self.publish_log(name, line)
+            time.sleep(0.4)
+            faults = {f.fault_code: f for f in self.list_faults()}
+            confirmed = {
+                prefix for _, prefix in (listed, unlisted, default)
+                if any(c.startswith(prefix) and f.status == Fault.STATUS_CONFIRMED
+                       for c, f in faults.items())}
+        self.assertEqual(len(confirmed), 3, f'confirmed only {confirmed}')
+
+        fault = self.wait_for_status(listed[1], Fault.STATUS_HEALED, timeout=15.0)
+        self.assertEqual(fault.status, Fault.STATUS_HEALED,
+                         'the listed code should heal once quiet')
+        self.assertEqual(self.find_fault(unlisted[1]).status, Fault.STATUS_CONFIRMED,
+                         'a code not in heal_codes healed')
+        self.assertEqual(self.find_fault(default[1]).status, Fault.STATUS_CONFIRMED,
+                         'a fault from a bridge without heal_after_sec healed')
 
 
 @launch_testing.post_shutdown_test()

@@ -25,11 +25,16 @@ log_bridge:
     # forwarded immediately; the same code within the window is suppressed.
     # 0.0 disables. Tames ERROR/FATAL floods, which bypass the per-node filter.
     report_cooldown_sec: 5.0
-    # Report PASSED for a fault code once its line has not been logged for this
-    # many seconds, so a log fault can heal (needs fault_manager healing_enabled
-    # and a healing_threshold one PASSED reaches). Longer than the gap between
-    # two repeats of a problem that is still there. 0.0 (default) is off.
+    # Report one PASSED for a code in heal_codes once its line has not been
+    # logged for this many seconds, so a log fault can heal (needs fault_manager
+    # healing_enabled, confirmation_threshold -1 and healing_threshold 0).
+    # Longer than the gap between two repeats of a problem that is still there.
+    # 0.0 (default) is off.
     heal_after_sec: 0.0
+    # Codes, or '*' patterns, that may heal. Only lines that repeat while their
+    # problem lasts: an ERROR logged once, or a crashed node, also goes quiet.
+    # Defaults to empty (nothing heals); uncomment with a non-empty list, e.g.:
+    # heal_codes: ["LOG_CONTROLLER_SERVER_*"]
     # Skip the medkit stack's own infrastructure nodes (fault_manager, gateway,
     # the other bridges). Their /rosout lines would otherwise feed back as
     # faults about medkit itself. Set false only to debug medkit's own logs.

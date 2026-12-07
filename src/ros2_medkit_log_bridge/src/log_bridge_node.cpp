@@ -61,7 +61,7 @@ LogBridgeNode::LogBridgeNode(const rclcpp::NodeOptions & options) : Node("log_br
         log_callback(msg);
       });
 
-  if (heal_after_sec_ > 0.0) {
+  if (heal_after_sec_ > 0.0 && !heal_codes_.empty()) {
     // Check a few times per heal window so a quiet code heals at most this late,
     // but at least once a second and no faster than ten times a second.
     const double period = std::clamp(heal_after_sec_ / 2.0, 0.1, 1.0);
@@ -131,6 +131,15 @@ void LogBridgeNode::load_parameters() {
     RCLCPP_WARN(get_logger(), "heal_after_sec %.2f must be finite and >= 0. Healing stays off.", heal_after_raw);
     heal_after_sec_ = 0.0;
   }
+  // Only listed codes heal: a line that goes quiet is not always a problem that
+  // is gone (an ERROR logged once, a node that crashed and stopped logging).
+  heal_codes_ = declare_parameter<std::vector<std::string>>("heal_codes", std::vector<std::string>{});
+  heal_codes_.erase(std::remove(heal_codes_.begin(), heal_codes_.end(), std::string{}), heal_codes_.end());
+  if (heal_after_sec_ > 0.0 && heal_codes_.empty()) {
+    RCLCPP_WARN(get_logger(), "heal_after_sec is %.2f but heal_codes is empty: no fault code heals.", heal_after_sec_);
+  } else if (heal_after_sec_ <= 0.0 && !heal_codes_.empty()) {
+    RCLCPP_WARN(get_logger(), "heal_codes is set but heal_after_sec is 0: no fault code heals.");
+  }
 
   if (declare_parameter<bool>("resolve_namespaced_nodes", true)) {
     // A graph change, or a miss, reloads the node list at most once a second, so
@@ -179,9 +188,9 @@ void LogBridgeNode::log_callback(const rcl_interfaces::msg::Log::ConstSharedPtr 
 
   const std::string fault_code = generate_fault_code(source_id, msg->msg);
 
-  // Every occurrence counts as "still present", also one the cooldown below or
-  // the reporter's local filter holds back, so a code repeating faster than the
-  // heal window never heals.
+  // Every occurrence of a code that heals counts as "still present", also one
+  // the cooldown below or the reporter's local filter holds back, so a code
+  // repeating faster than the heal window never heals.
   note_seen(fault_code, source_id, now());
 
   // ERROR/FATAL bypass each node's LocalFilter and forward immediately, so bound
@@ -274,58 +283,107 @@ bool LogBridgeNode::cooldown_allows(const std::string & fault_code, uint8_t seve
   return true;
 }
 
-void LogBridgeNode::note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now) {
+bool LogBridgeNode::code_matches(const std::string & pattern, const std::string & fault_code) {
+  // Glob with '*' only, iterative: on a mismatch, let the last '*' take one
+  // more character. Linear in practice, no recursion.
+  size_t p = 0;
+  size_t c = 0;
+  size_t star = std::string::npos;
+  size_t star_c = 0;
+  while (c < fault_code.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star = p++;
+      star_c = c;
+    } else if (p < pattern.size() && pattern[p] == fault_code[c]) {
+      ++p;
+      ++c;
+    } else if (star != std::string::npos) {
+      p = star + 1;
+      c = ++star_c;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') {
+    ++p;
+  }
+  return p == pattern.size();
+}
+
+bool LogBridgeNode::heals(const std::string & fault_code) const {
   if (heal_after_sec_ <= 0.0) {
+    return false;
+  }
+  return std::any_of(heal_codes_.begin(), heal_codes_.end(), [&fault_code](const std::string & pattern) {
+    return code_matches(pattern, fault_code);
+  });
+}
+
+void LogBridgeNode::note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now) {
+  if (!heals(fault_code)) {
     return;
   }
   std::lock_guard<std::mutex> lock(seen_mutex_);
   seen_[fault_code] = SeenCode{source_id, now};
 }
 
-std::vector<std::pair<std::string, std::string>> LogBridgeNode::take_quiet_codes(const rclcpp::Time & now) {
+std::vector<std::pair<std::string, std::string>> LogBridgeNode::quiet_codes(const rclcpp::Time & now) {
   std::vector<std::pair<std::string, std::string>> quiet;
   if (heal_after_sec_ <= 0.0) {
     return quiet;
   }
   const auto window = rclcpp::Duration::from_seconds(heal_after_sec_);
   std::lock_guard<std::mutex> lock(seen_mutex_);
-  for (auto it = seen_.begin(); it != seen_.end();) {
-    if ((now - it->second.last_seen) >= window) {
-      quiet.emplace_back(it->first, it->second.source_id);
-      it = seen_.erase(it);
-    } else {
-      ++it;
+  for (const auto & [fault_code, seen] : seen_) {
+    if ((now - seen.last_seen) >= window) {
+      quiet.emplace_back(fault_code, seen.source_id);
     }
   }
   return quiet;
 }
 
 size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
-  const auto quiet = take_quiet_codes(now);
-  for (const auto & [fault_code, source_id] : quiet) {
+  if (heal_after_sec_ <= 0.0) {
+    return 0;
+  }
+  const auto window = rclcpp::Duration::from_seconds(heal_after_sec_);
+  size_t sent = 0;
+  // Held for the whole pass: a line logged meanwhile waits in note_seen, so a
+  // code is never healed after an occurrence that has already been counted.
+  std::lock_guard<std::mutex> lock(seen_mutex_);
+  for (auto it = seen_.begin(); it != seen_.end();) {
+    const std::string & fault_code = it->first;
+    if ((now - it->second.last_seen) < window) {
+      ++it;
+      continue;
+    }
+    auto * reporter = reporter_for(it->second.source_id);
+    // The reporter drops a report while it does not see the fault manager
+    // service (it is starting or restarting). Keep the code; the next pass
+    // sends its PASSED.
+    if (!reporter->is_service_ready()) {
+      ++it;
+      continue;
+    }
     // A code that comes back after healing must reach the fault manager at once
     // to confirm it again, so forget when it was last forwarded.
     {
-      std::lock_guard<std::mutex> lock(cooldown_mutex_);
+      std::lock_guard<std::mutex> cooldown_lock(cooldown_mutex_);
       for (auto e = last_forward_.begin(); e != last_forward_.end();) {
         e = (e->first.rfind(fault_code + ":", 0) == 0) ? last_forward_.erase(e) : std::next(e);
       }
     }
-    auto * reporter = reporter_for(source_id);
-    if (reporter == nullptr) {
-      continue;
-    }
-    // PASSED goes through the reporter's local filter like FAILED: with
-    // filtering on, it is forwarded only once default_threshold of them fall in
-    // the window. Send that many so one reaches the fault manager.
-    const auto filter = reporter->filter().config();
-    const int passes = filter.enabled ? std::max(1, filter.default_threshold) : 1;
-    for (int i = 0; i < passes; ++i) {
-      reporter->report_passed(fault_code);
-    }
+    // Exactly one PASSED per heal, past the reporter's local filter: the
+    // filtered path forwards only every default_threshold-th call, and after
+    // its first forward within the window it forwards every call. This also
+    // clears the filter's counts for the code, so a WARN line that comes back
+    // is counted from zero again.
+    reporter->report_passed_unfiltered(fault_code);
     RCLCPP_DEBUG(get_logger(), "Fault %s quiet for %.1f s -> PASSED", fault_code.c_str(), heal_after_sec_);
+    ++sent;
+    it = seen_.erase(it);
   }
-  return quiet.size();
+  return sent;
 }
 
 size_t LogBridgeNode::tracked_seen_count() {
