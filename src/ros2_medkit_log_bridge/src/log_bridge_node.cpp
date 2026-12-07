@@ -399,6 +399,30 @@ std::string LogBridgeNode::to_upper_snake(const std::string & in, size_t max_len
   return result;
 }
 
+std::string LogBridgeNode::join_contractions(const std::string & message) {
+  // Drop an apostrophe, ASCII ' or typographic U+2019 (UTF-8 E2 80 99), that
+  // sits between two ASCII letters, so "can't", "isn't" and "won’t" stay one
+  // word. Any other apostrophe is kept, and normalize_message treats it as it
+  // always did.
+  const auto letter = [&message](size_t i) {
+    return i < message.size() && std::isalpha(static_cast<unsigned char>(message[i])) != 0;
+  };
+  std::string out;
+  out.reserve(message.size());
+  for (size_t i = 0; i < message.size(); ++i) {
+    const bool after_letter = i > 0 && letter(i - 1);
+    if (message[i] == '\'' && after_letter && letter(i + 1)) {
+      continue;
+    }
+    if (message.compare(i, 3, "\xE2\x80\x99") == 0 && after_letter && letter(i + 3)) {
+      i += 2;
+      continue;
+    }
+    out += message[i];
+  }
+  return out;
+}
+
 std::string LogBridgeNode::code_words(const std::string & templ, size_t max_len) {
   // Whole words of the template, in order, joined with '_'. Only words made of
   // ASCII letters alone can be spelled in a code; a word with any other
@@ -444,7 +468,6 @@ std::string LogBridgeNode::generate_fault_code(const std::string & source_id, co
   // all-digit / empty message normalizes to "" -> substitute a sentinel so such
   // entries do not all collapse onto one hash-of-"" code.
   std::string templ = normalize_message(message);
-  const std::string words_from = templ;
   if (templ.empty()) {
     templ = "_NOMSG";
   }
@@ -470,13 +493,17 @@ std::string LogBridgeNode::generate_fault_code(const std::string & source_id, co
   // Words of the message go between the node and the hash, in what the node
   // left of the 64 characters (less one '_' before them). The node keeps the
   // room it had before, so a long node name gets fewer or no words. The words
-  // are read from the same template the hash is made from, so they add no new
-  // way for two messages to share or split a code.
+  // are normalized like the hash template (numbers, paths and lone letters
+  // dropped), so occurrences of one message keep one code. The one difference
+  // is a contraction: "can't" and "can" share a template, but not their words.
   std::string words;
   if (readable_codes_) {
     const size_t used = fixed + (node_part.empty() ? 0 : node_part.size() + 1);
     if (used + 1 < 64) {
-      words = code_words(words_from, 64 - used - 1);
+      // Words come from the message with its contractions joined ("can't" ->
+      // "cant"). The hash template splits them ("can t") and drops the lone
+      // "t", so its words would read "CAN" for "can't": the opposite.
+      words = code_words(normalize_message(join_contractions(message)), 64 - used - 1);
     }
   }
 

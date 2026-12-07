@@ -294,6 +294,35 @@ TEST_F(LogBridgeTest, GenerateFaultCode_NoWordsForEmptyMessage) {
   EXPECT_EQ(node->generate_fault_code("/ctrl", "!!! 42"), "LOG_CTRL_" + LogBridgeNode::fnv1a_hex("_NOMSG"));
 }
 
+TEST_F(LogBridgeTest, GenerateFaultCode_ContractionKeepsItsMeaning) {
+  // ros2_control's line when the arm controller is inactive. The template drops
+  // the lone "t" of "can't", so words from it would read CAN_ACCEPT: the opposite.
+  auto node = std::make_shared<LogBridgeNode>();
+  const std::string msg = "Can't accept new action goals. Controller is not running.";
+  const auto code = node->generate_fault_code("/panda_arm_controller", msg);
+  EXPECT_EQ(code, "LOG_PANDA_ARM_CONTROLLER_CANT_ACCEPT_NEW_ACTION_GOALS_" +
+                      LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(msg)));
+  // The hash is the template's, unchanged: the code main gave this line ends the same.
+  EXPECT_EQ(code.substr(code.size() - 8),
+            LogBridgeNode::fnv1a_hex("can accept new action goals controller is not running"));
+  // The typographic apostrophe joins the same way; the hash differs (the template keeps U+2019).
+  const auto curly = node->generate_fault_code("/panda_arm_controller", "Can\u2019t accept new action goals");
+  EXPECT_EQ(curly.rfind("LOG_PANDA_ARM_CONTROLLER_CANT_ACCEPT_NEW_ACTION_GOALS_", 0), 0u) << curly;
+  // "can" without the contraction is a different code, though the hash is shared.
+  const auto plain = node->generate_fault_code("/panda_arm_controller", msg.substr(0, 3) + msg.substr(5));
+  EXPECT_NE(plain, code);
+  EXPECT_EQ(plain.substr(plain.size() - 8), code.substr(code.size() - 8));
+}
+
+TEST_F(LogBridgeTest, JoinContractions_OnlyBetweenTwoLetters) {
+  EXPECT_EQ(LogBridgeNode::join_contractions("can't"), "cant");
+  EXPECT_EQ(LogBridgeNode::join_contractions("isn\u2019t"), "isnt");
+  EXPECT_EQ(LogBridgeNode::join_contractions("'quoted' text"), "'quoted' text");
+  EXPECT_EQ(LogBridgeNode::join_contractions("robots' state"), "robots' state");
+  EXPECT_EQ(LogBridgeNode::join_contractions("value '5'"), "value '5'");
+  EXPECT_EQ(LogBridgeNode::join_contractions("\u2019x"), "\u2019x");
+}
+
 TEST_F(LogBridgeTest, CodeWords_WholeWordsWithinTheBudget) {
   EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 64), "FAILED_TO_MAKE_PROGRESS");
   EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 23), "FAILED_TO_MAKE_PROGRESS");
