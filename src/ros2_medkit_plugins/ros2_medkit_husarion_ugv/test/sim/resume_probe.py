@@ -46,12 +46,14 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--ctl-dir', required=True)
     p.add_argument('--component', required=True, help='the platform component')
-    p.add_argument('--event-code', required=True, help='the code whose first FAILED call is the tick')
+    p.add_argument('--event-code', required=True,
+                   help='the code whose first FAILED call is the tick')
     p.add_argument('--steps', required=True, help='JSON list of [offset in s, patch text]')
     p.add_argument('--relay', default='/tmp/relay.json')
-    p.add_argument('--codes', required=True, help='JSON list of the codes to read at the first message')
+    p.add_argument('--codes', required=True,
+                   help='JSON list of the codes to read after the first message')
     p.add_argument('--settle-s', type=float, default=0.06,
-                   help='the relay is read this long after the message, when requests sent before it have arrived')
+                   help='the relay is read this long after the message')
     p.add_argument('--deadline-s', type=float, default=60)
     p.add_argument('--poll-s', type=float, default=0.005)
     p.add_argument('--out', required=True)
@@ -105,7 +107,8 @@ def main():
     res['snapshot'] = time.monotonic() - t_event
     with open(a.relay) as f:
         relay = json.load(f)
-    res['relay'] = {c: relay['codes'].get(c, {'failed': 0, 'passed': 0}) for c in json.loads(a.codes)}
+    none = {'failed': 0, 'passed': 0}
+    res['relay'] = {c: relay['codes'].get(c, none) for c in json.loads(a.codes)}
     with open(a.out + '.tmp', 'w') as f:
         json.dump(res, f)
     os.replace(a.out + '.tmp', a.out)
