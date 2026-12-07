@@ -34,6 +34,7 @@ Parameters
        rosout_topic: "/rosout"
        severity_floor: 30          # WARN
        code_prefix: "LOG"
+       readable_codes: true
        exclude_nodes: []
        include_only_nodes: []
        max_tracked_nodes: 512
@@ -66,6 +67,19 @@ Parameters
        truncated to 32 characters, so it cannot produce a code outside the
        ``[A-Z0-9_]`` charset medkit requires. An empty result falls back to
        ``LOG``.
+   * - ``readable_codes``
+     - ``true``
+     - Put the leading words of the message in the fault code, between the node
+       and the hash: ``Failed to make progress`` from
+       ``/robot3/controller_server`` becomes
+       ``LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_<HASH>``. Whole
+       words only, and only words of ASCII letters; a word with any other
+       character is left out, so a message in another script gets no words.
+       The words fill what the node name leaves of the 64 characters, so a long
+       node name gets fewer words or none. The words come from the same
+       normalized message the hash is made from, so they do not change which
+       messages share a code. ``false`` gives the ``<PREFIX>_<NODE>_<HASH>``
+       codes of earlier releases.
    * - ``exclude_nodes``
      - ``[]``
      - Node names whose logs are ignored.

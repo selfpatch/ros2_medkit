@@ -30,7 +30,8 @@ above a severity floor to the FaultManager:
   the form that lets a fault (and its snapshots / rosbag) associate with the
   entity in the SOVD tree. Each node gets its own per-node `FaultReporter` and
   therefore its own client-side debounce.
-- `fault_code` is auto-generated as `<PREFIX>_<NODE>_<HASH>`. `<HASH>` is a fixed
+- `fault_code` is auto-generated as `<PREFIX>_<NODE>_<WORDS>_<HASH>`, for
+  example `LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_e9897eb8`. `<HASH>` is a fixed
   FNV-1a 32-bit digest (8 lowercase hex) of a normalized message template
   (numbers / hex / paths stripped, isolated single ASCII letters dropped) so the
   same logical message maps to the same code across occurrences. Every character
@@ -38,8 +39,18 @@ above a severity floor to the FaultManager:
   Latin...), so messages in any language get their own codes, and symbols too
   (`°`, `µ`, `±`, `→`): `Motor temperature 85°C exceeds limit` has the template
   `motor temperature °c exceeds limit`. Only ASCII letters are lowercased. `<NODE>` is the
-  upper-snake of `source_id`. The 8-hex hash is never truncated; if the 64-char
-  cap is hit the node part is trimmed instead.
+  upper-snake of `source_id`. `<WORDS>` are the leading words of the same
+  template in upper case, so a reader sees what went wrong without opening the
+  fault. They are whole words only, and only words made of ASCII letters: a
+  word with any other character is skipped, so a message in another script
+  has no `<WORDS>` and keeps `<PREFIX>_<NODE>_<HASH>`. Because the words come
+  from the template the hash is made from, they never make two messages share a
+  code or one message split into two. The 8-hex hash is never truncated. Within
+  the 64-char cap the node part comes first (trimmed only when it alone does not
+  fit), and the words fill what is left, stopping before the first word that
+  does not fit; a long node name therefore gets fewer words or none.
+  `readable_codes: false` drops `<WORDS>` and gives the codes of earlier
+  releases.
 
 ### Namespaced nodes
 
@@ -107,6 +118,7 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `rosout_topic` | `/rosout` | log topic to subscribe |
 | `severity_floor` | `30` (WARN) | minimum level promoted; raise to `40` on chatty / constrained targets. Clamped to `[0, 50]` at load (a value out of range is corrected with a warning) |
 | `code_prefix` | `LOG` | prefix for generated fault codes; normalized to `[A-Z0-9_]` at load |
+| `readable_codes` | `true` | put the leading words of the message in the fault code (`LOG_<NODE>_<WORDS>_<HASH>`); `false` keeps the `LOG_<NODE>_<HASH>` codes of earlier releases |
 | `exclude_nodes` | `[]` | node-FQN substrings to skip |
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |

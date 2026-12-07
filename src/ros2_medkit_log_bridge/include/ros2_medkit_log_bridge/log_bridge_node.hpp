@@ -52,7 +52,9 @@ class LogBridgeNode : public rclcpp::Node {
   /// Auto-generate a stable fault code from the originating node's FQN and the
   /// log message. Numbers/hex/paths in the message are normalized away so the
   /// same logical message maps to the same code across occurrences.
-  /// Format: <PREFIX>_<NODE>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
+  /// Format: <PREFIX>_<NODE>_<WORDS>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
+  /// <WORDS> are the leading ASCII words of the template in what room the node
+  /// leaves (none with readable_codes false, or when none fit).
   std::string generate_fault_code(const std::string & source_id, const std::string & message) const;
 
   /// Normalize a log message into a stable template (ASCII lowercased, digit/hex/path
@@ -89,6 +91,11 @@ class LogBridgeNode : public rclcpp::Node {
   /// "/robot1/planner_server"); otherwise, and on no match, node_source_id().
   /// Exposed for unit testing.
   std::string source_id_for(const std::string & log_name);
+
+  /// Upper-snake the leading words of a normalized template into at most
+  /// max_len characters: whole words only, in order; words that are not all
+  /// ASCII letters are skipped. Exposed for unit testing.
+  static std::string code_words(const std::string & templ, size_t max_len);
 
   /// FNV-1a 32-bit hash, fixed spec, emitted as 8 lowercase hex chars. Exposed
   /// for unit testing so a known input asserts a known constant.
@@ -144,6 +151,8 @@ class LogBridgeNode : public rclcpp::Node {
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
   // their /rosout lines feed back into faults about medkit itself.
   bool exclude_medkit_stack_;
+  // When true (default), put the leading words of the message in the fault code.
+  bool readable_codes_;
   // Set only when resolve_namespaced_nodes is true (default); null keeps the
   // old first-segment rule for every log line.
   std::unique_ptr<NodeNameResolver> resolver_;

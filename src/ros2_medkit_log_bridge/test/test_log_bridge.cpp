@@ -225,7 +225,82 @@ TEST_F(LogBridgeTest, GenerateFaultCode_KnownConstant) {
   // Pin the full code for a fixed input: hash of normalize_message("oops 42") =
   // hash of "oops" since the digits drop. fnv1a_hex("oops") asserted below.
   const std::string expected_hash = LogBridgeNode::fnv1a_hex("oops");
-  EXPECT_EQ(node->generate_fault_code("/ctrl", "oops 42"), "LOG_CTRL_" + expected_hash);
+  EXPECT_EQ(node->generate_fault_code("/ctrl", "oops 42"), "LOG_CTRL_OOPS_" + expected_hash);
+}
+
+// --- Readable codes: words of the message between the node and the hash ---
+
+TEST_F(LogBridgeTest, GenerateFaultCode_ReadableNav2Message) {
+  auto node = std::make_shared<LogBridgeNode>();
+  // The Nav2 controller line from a 4-robot jam: the code says what is wrong.
+  EXPECT_EQ(node->generate_fault_code("/robot3/controller_server", "Failed to make progress"),
+            "LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_" +
+                LogBridgeNode::fnv1a_hex("failed to make progress"));
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_ReadableKeepsTheHashOfMain) {
+  // The hash is made from the same template as before, so the words add no new
+  // collisions or splits: same template -> same code, other template -> other code.
+  auto node = std::make_shared<LogBridgeNode>();
+  const auto c1 = node->generate_fault_code("/planner_server", "failed to create plan to (100.0, 100.0)");
+  const auto c2 = node->generate_fault_code("/planner_server", "failed to create plan to (5.0, 5.0)");
+  EXPECT_EQ(c1, c2);
+  EXPECT_EQ(c1, "LOG_PLANNER_SERVER_FAILED_TO_CREATE_PLAN_TO_" + LogBridgeNode::fnv1a_hex("failed to create plan to"));
+  ExpectWellFormed(c1);
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_ReadableOffGivesTheOldCode) {
+  auto node = make_node_with({rclcpp::Parameter("readable_codes", false)});
+  EXPECT_EQ(node->generate_fault_code("/ctrl", "oops 42"), "LOG_CTRL_" + LogBridgeNode::fnv1a_hex("oops"));
+  EXPECT_EQ(node->generate_fault_code("/robot3/controller_server", "Failed to make progress"),
+            "LOG_ROBOT3_CONTROLLER_SERVER_" + LogBridgeNode::fnv1a_hex("failed to make progress"));
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_LongMessageStopsAtAWholeWordWithin64) {
+  auto node = std::make_shared<LogBridgeNode>();
+  const std::string msg =
+      "controller failed because the costmap around the robot is fully occupied by inflated obstacles";
+  const auto code = node->generate_fault_code("/ctrl", msg);
+  EXPECT_LE(code.size(), 64u);
+  ExpectWellFormed(code);
+  EXPECT_EQ(code.substr(code.size() - 8), LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(msg)));
+  // Words are whole: the part between LOG_CTRL_ and the hash is a prefix of the
+  // full word list that ends on a word boundary.
+  const std::string words = code.substr(9, code.size() - 9 - 9);
+  const std::string all =
+      "CONTROLLER_FAILED_BECAUSE_THE_COSTMAP_AROUND_THE_ROBOT_IS_FULLY_OCCUPIED_BY_INFLATED_OBSTACLES";
+  EXPECT_EQ(all.rfind(words, 0), 0u) << words;
+  EXPECT_EQ(all[words.size()], '_') << words;
+  // And as many words as fit: the next one would pass 64.
+  const size_t next_end = all.find('_', words.size() + 1);
+  EXPECT_GT(9 + next_end + 9, 64u) << words;
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_NonAsciiWordsAreSkippedNotMangled) {
+  auto node = std::make_shared<LogBridgeNode>();
+  // "température" has a non-ASCII letter: it is left out, not cut to TEMP_RATURE.
+  const std::string msg = "Moteur température trop haute";
+  EXPECT_EQ(node->generate_fault_code("/drive", msg),
+            "LOG_DRIVE_MOTEUR_TROP_HAUTE_" + LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(msg)));
+  // A message with no ASCII word keeps the <PREFIX>_<NODE>_<HASH> form.
+  const std::string jp = "グリッパーの空気圧が低下しました";
+  EXPECT_EQ(node->generate_fault_code("/cell", jp),
+            "LOG_CELL_" + LogBridgeNode::fnv1a_hex(LogBridgeNode::normalize_message(jp)));
+}
+
+TEST_F(LogBridgeTest, GenerateFaultCode_NoWordsForEmptyMessage) {
+  auto node = std::make_shared<LogBridgeNode>();
+  // The _NOMSG sentinel is only hashed, never spelled into the code.
+  EXPECT_EQ(node->generate_fault_code("/ctrl", "!!! 42"), "LOG_CTRL_" + LogBridgeNode::fnv1a_hex("_NOMSG"));
+}
+
+TEST_F(LogBridgeTest, CodeWords_WholeWordsWithinTheBudget) {
+  EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 64), "FAILED_TO_MAKE_PROGRESS");
+  EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 23), "FAILED_TO_MAKE_PROGRESS");
+  EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 22), "FAILED_TO_MAKE");
+  EXPECT_EQ(LogBridgeNode::code_words("failed to make progress", 5), "");
+  EXPECT_EQ(LogBridgeNode::code_words("", 64), "");
+  EXPECT_EQ(LogBridgeNode::code_words("°c motor", 64), "MOTOR");
 }
 
 TEST_F(LogBridgeTest, GenerateFaultCode_DifferentMessagesDiffer) {

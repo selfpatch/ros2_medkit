@@ -236,6 +236,9 @@ class TestLogBridgeIntegration(unittest.TestCase):
             'planner_server', LOG_ERROR, 'LOG_PLANNER_SERVER_',
             message='failed to compute path')
         self.assertIsNotNone(fault, 'expected a LOG_PLANNER_SERVER_* fault')
+        # The code says what went wrong: words of the message, then the hash.
+        self.assertRegex(fault.fault_code,
+                         r'^LOG_PLANNER_SERVER_FAILED_TO_COMPUTE_PATH_[0-9a-f]{8}$')
         self.assertEqual(fault.severity, Fault.SEVERITY_ERROR)
         # The fault must associate with the node FQN, not the raw logger name.
         self.assertIn('/planner_server', list(fault.reporting_sources))

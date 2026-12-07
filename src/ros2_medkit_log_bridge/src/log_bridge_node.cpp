@@ -110,6 +110,7 @@ void LogBridgeNode::load_parameters() {
     report_cooldown_sec_ = 5.0;
   }
   exclude_medkit_stack_ = declare_parameter<bool>("exclude_medkit_stack", true);
+  readable_codes_ = declare_parameter<bool>("readable_codes", true);
 
   if (declare_parameter<bool>("resolve_namespaced_nodes", true)) {
     // A graph change, or a miss, reloads the node list at most once a second, so
@@ -398,6 +399,41 @@ std::string LogBridgeNode::to_upper_snake(const std::string & in, size_t max_len
   return result;
 }
 
+std::string LogBridgeNode::code_words(const std::string & templ, size_t max_len) {
+  // Whole words of the template, in order, joined with '_'. Only words made of
+  // ASCII letters alone can be spelled in a code; a word with any other
+  // character (non-Latin script, accented letter, symbol) is skipped rather
+  // than mangled, so a message with no such word contributes no words.
+  std::string out;
+  size_t i = 0;
+  while (i < templ.size()) {
+    size_t j = templ.find(' ', i);
+    if (j == std::string::npos) {
+      j = templ.size();
+    }
+    const std::string word = templ.substr(i, j - i);
+    i = j + 1;
+    const bool ascii_letters = !word.empty() && std::all_of(word.begin(), word.end(), [](char c) {
+      const auto uc = static_cast<unsigned char>(c);
+      return uc < 0x80 && std::isalpha(uc);
+    });
+    if (!ascii_letters) {
+      continue;
+    }
+    const size_t needed = word.size() + (out.empty() ? 0 : 1);
+    if (out.size() + needed > max_len) {
+      break;  // whole words only: stop at the first word that does not fit
+    }
+    if (!out.empty()) {
+      out += '_';
+    }
+    for (char c : word) {
+      out += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+  }
+  return out;
+}
+
 std::string LogBridgeNode::generate_fault_code(const std::string & source_id, const std::string & message) const {
   // Node part: fold the namespace into one token so /robot1/planner_server and
   // /robot2/planner_server do not collide. Leading '/' is dropped by
@@ -408,6 +444,7 @@ std::string LogBridgeNode::generate_fault_code(const std::string & source_id, co
   // all-digit / empty message normalizes to "" -> substitute a sentinel so such
   // entries do not all collapse onto one hash-of-"" code.
   std::string templ = normalize_message(message);
+  const std::string words_from = templ;
   if (templ.empty()) {
     templ = "_NOMSG";
   }
@@ -430,9 +467,26 @@ std::string LogBridgeNode::generate_fault_code(const std::string & source_id, co
     }
   }
 
+  // Words of the message go between the node and the hash, in what the node
+  // left of the 64 characters (less one '_' before them). The node keeps the
+  // room it had before, so a long node name gets fewer or no words. The words
+  // are read from the same template the hash is made from, so they add no new
+  // way for two messages to share or split a code.
+  std::string words;
+  if (readable_codes_) {
+    const size_t used = fixed + (node_part.empty() ? 0 : node_part.size() + 1);
+    if (used + 1 < 64) {
+      words = code_words(words_from, 64 - used - 1);
+    }
+  }
+
   if (!node_part.empty()) {
     code += '_';
     code += node_part;
+  }
+  if (!words.empty()) {
+    code += '_';
+    code += words;
   }
   code += '_';
   code += hashpart;
