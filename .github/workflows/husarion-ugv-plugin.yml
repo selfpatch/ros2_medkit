@@ -6,8 +6,9 @@ permissions:
 # Runs the Docker integration suite of ros2_medkit_husarion_ugv: the gateway, the
 # fault manager and the plugin are built from this tree, then run against a
 # virtual UGV. Triggers only when the plugin, the gateway plugin and provider
-# API, the fault manager, the fault reporter or ros2_medkit_msgs change. A daily run
-# covers the gateway files the path filters do not name.
+# API, the fault manager, the fault reporter, ros2_medkit_msgs, ros2_medkit_serialization,
+# ros2_medkit_fault_detection or ros2_medkit_cmake change. A daily run covers the gateway
+# files the path filters do not name.
 
 on:
   pull_request:
@@ -26,6 +27,9 @@ on:
       - 'src/ros2_medkit_fault_manager/**'
       - 'src/ros2_medkit_fault_reporter/**'
       - 'src/ros2_medkit_msgs/**'
+      - 'src/ros2_medkit_serialization/**'
+      - 'src/ros2_medkit_fault_detection/**'
+      - 'src/ros2_medkit_cmake/**'
       - '.github/workflows/husarion-ugv-plugin.yml'
   push:
     branches: [main]
@@ -43,6 +47,9 @@ on:
       - 'src/ros2_medkit_fault_manager/**'
       - 'src/ros2_medkit_fault_reporter/**'
       - 'src/ros2_medkit_msgs/**'
+      - 'src/ros2_medkit_serialization/**'
+      - 'src/ros2_medkit_fault_detection/**'
+      - 'src/ros2_medkit_cmake/**'
       - '.github/workflows/husarion-ugv-plugin.yml'
   schedule:
     # Daily at 03:40 UTC - safety net against gateway changes the path filters do not name.
