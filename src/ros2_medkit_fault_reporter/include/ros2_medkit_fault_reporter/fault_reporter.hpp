@@ -156,6 +156,16 @@ class FaultReporter {
   /// @param fault_code Global fault identifier (must match a previously reported fault)
   void report_passed(const std::string & fault_code);
 
+  /// Report one PASSED event now, past the local filter, and clear the filter's FAILED and
+  /// PASSED counts for this code, so its next occurrence is counted from zero.
+  ///
+  /// For a caller that decides itself when a condition has cleared and sends one PASSED for it
+  /// (the log bridge heals a log line that stopped). Like every report, it is dropped when the
+  /// FaultManager service is not ready: check is_service_ready() first.
+  ///
+  /// @param fault_code Global fault identifier (must match a previously reported fault)
+  void report_passed_unfiltered(const std::string & fault_code);
+
   /// Check if the FaultManager service is available
   bool is_service_ready() const;
 

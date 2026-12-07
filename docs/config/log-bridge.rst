@@ -40,6 +40,7 @@ Parameters
        max_tracked_nodes: 512
        report_cooldown_sec: 5.0
        heal_after_sec: 0.0
+       heal_codes: []
        exclude_medkit_stack: true
        resolve_namespaced_nodes: true
 
@@ -118,16 +119,20 @@ Parameters
        would otherwise reach the duration the window is built from.
    * - ``heal_after_sec``
      - ``0.0``
-     - Report PASSED for a fault code once its line has not been logged for this
-       many seconds, so a log fault can heal. Every occurrence counts, also one
-       the cooldown or the reporter's local filter holds back, so choose a value
-       longer than the gap between two repeats of a problem that is still
-       present. The bridge sends ``default_threshold`` PASSED events at once,
-       because PASSED passes the same local filter as FAILED, and drops the
-       code's cooldown so a line that returns is forwarded at once. The fault
-       manager decides whether PASSED heals: see `Healing`_. ``0`` (off) never
-       sends PASSED. Must be finite and not negative; anything else is refused
-       with a warning and healing stays off.
+     - Report one PASSED for a fault code listed in ``heal_codes`` once its line
+       has not been logged for this many seconds, so a log fault can heal.
+       Every occurrence counts, also one the cooldown or the reporter's local
+       filter holds back, so choose a value longer than the gap between two
+       repeats of a problem that is still present. ``0`` (off) never sends
+       PASSED. Must be finite and not negative; anything else is refused with a
+       warning and healing stays off. See `Healing`_.
+   * - ``heal_codes``
+     - ``[]``
+     - The fault codes that may heal: exact codes, or patterns where ``*``
+       stands for any run of characters (``LOG_LIDAR_DRIVER_*``). List only
+       lines that repeat while their problem lasts: a line that goes quiet is
+       not always a problem that is gone. Empty: no code heals, also with
+       ``heal_after_sec`` set (the bridge warns at startup).
    * - ``exclude_medkit_stack``
      - ``true``
      - Ignore logs from medkit's own nodes, so the diagnostics stack does not
@@ -146,14 +151,36 @@ Healing
 -------
 
 A log line has no "back to normal" message, so a log fault receives no PASSED
-event unless ``heal_after_sec`` is set, and stays ``CONFIRMED`` until it is
-cleared. With ``heal_after_sec`` set, the bridge is a one-event reporter in both
-directions: one FAILED when the line appears, one PASSED when it has stayed away.
-The fault manager heals on that one PASSED only with ``healing_enabled: true``
-and a ``healing_threshold`` one PASSED reaches, ``0`` with the default
-``confirmation_threshold: -1``. The bringup preset sets exactly that; see
-:doc:`fault-manager` (Debounce Settings). With the fault manager defaults the
-PASSED events change nothing.
+event unless ``heal_after_sec`` is set and its code is in ``heal_codes``, and
+stays ``CONFIRMED`` until it is cleared.
+
+Only list lines that repeat while their problem lasts (Nav2's ``Failed to make
+progress``, a driver's periodic timeout). A line that goes quiet is not always a
+problem that is gone: an ERROR logged once (``Lost connection to lidar``, any
+``RCLCPP_ERROR_ONCE``) stops while the lidar is still gone, and a node that
+crashes stops logging altogether. Such codes would heal and leave the default
+fault list while the problem is still there.
+
+For a listed code the bridge sends exactly one PASSED per heal, past the
+reporter's local filter, and clears the filter's counts for the code. It drops
+the code's cooldown, so an ERROR or FATAL line that comes back is forwarded at
+once and confirms the fault again. A WARN line that comes back goes through the
+local filter again and is held until ``default_threshold`` of them come within
+the window.
+
+The fault manager heals on that one PASSED only with ``healing_enabled: true``,
+``confirmation_threshold: -1`` and ``healing_threshold: 0``, as in the bringup
+preset; see :doc:`fault-manager` (Debounce Settings). A repeating line can send
+several FAILED (an ERROR once per cooldown, a WARN on every occurrence past the
+threshold), and each moves the counter down to ``confirmation_threshold``. With
+``-3`` it sits at ``-3``, and one PASSED brings it only to ``-2``, so the fault
+never heals. With the fault manager defaults the PASSED events change nothing.
+
+While the reporter does not see the fault manager service (it is starting or
+restarting), the bridge keeps the code and sends its PASSED at the next check.
+The bridge keeps the codes it waits on in memory only: if the bridge itself
+restarts, a fault whose line stopped before the restart gets no PASSED and stays
+``CONFIRMED`` until it is cleared or its line comes back and goes quiet again.
 
 See Also
 --------

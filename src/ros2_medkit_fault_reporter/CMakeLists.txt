@@ -103,6 +103,10 @@ if(BUILD_TESTING)
   target_link_libraries(test_validate_filter_params fault_reporter_core)
   medkit_test_needs_no_domain(test_validate_filter_params)
 
+  medkit_add_gtest(test_reporter_core test/test_reporter_core.cpp)
+  target_link_libraries(test_reporter_core fault_reporter_core)
+  medkit_test_needs_no_domain(test_reporter_core)
+
   # Test node of the delivery tests.
   add_executable(delivery_probe_node test/delivery_probe_node.cpp)
   target_link_libraries(delivery_probe_node fault_reporter_lib)

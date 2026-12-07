@@ -477,6 +477,14 @@ void FaultReporter::report_passed(const std::string & fault_code) {
   }
 }
 
+void FaultReporter::report_passed_unfiltered(const std::string & fault_code) {
+  if (fault_code.empty()) {
+    RCLCPP_WARN(logger_, "Attempted to report PASSED with empty fault_code, ignoring");
+    return;
+  }
+  core_.report_passed_unfiltered(fault_code);
+}
+
 bool FaultReporter::is_service_ready() const {
   return client_->service_is_ready();
 }

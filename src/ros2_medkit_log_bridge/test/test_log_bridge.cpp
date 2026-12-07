@@ -20,9 +20,12 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "ros2_medkit_log_bridge/log_bridge_node.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
+#include "ros2_medkit_msgs/srv/report_fault.hpp"
 
 using Fault = ros2_medkit_msgs::msg::Fault;
 using ros2_medkit_log_bridge::LogBridgeNode;
@@ -419,7 +422,61 @@ TEST_F(LogBridgeTest, GenerateFaultCode_NeverTruncatesHash_LongNode) {
   EXPECT_EQ(code.substr(code.size() - 8), LogBridgeNode::fnv1a_hex("boom"));
 }
 
-// --- Healing: a code that stays out of /rosout is reported PASSED ---
+// --- Healing: a listed code that stays out of /rosout is reported PASSED ---
+
+namespace {
+
+using ros2_medkit_msgs::srv::ReportFault;
+
+// Stands in for the fault manager's ReportFault service and records what reaches it.
+struct FakeFaultManager {
+  rclcpp::Node::SharedPtr node;
+  rclcpp::Service<ReportFault>::SharedPtr service;
+  std::vector<std::pair<std::string, uint8_t>> events;  // (fault_code, event_type)
+
+  FakeFaultManager() : node(std::make_shared<rclcpp::Node>("fake_fault_manager")) {
+    service = node->create_service<ReportFault>(
+        "/fault_manager/report_fault",
+        [this](const ReportFault::Request::SharedPtr req, ReportFault::Response::SharedPtr res) {
+          events.emplace_back(req->fault_code, req->event_type);
+          res->accepted = true;
+        });
+  }
+
+  size_t passed(const std::string & code) const {
+    return static_cast<size_t>(
+        std::count(events.begin(), events.end(), std::make_pair(code, ReportFault::Request::EVENT_PASSED)));
+  }
+};
+
+// Spin both nodes from this thread until pred holds or the deadline passes.
+template <typename Pred>
+bool pump_until(rclcpp::executors::SingleThreadedExecutor & exec, Pred pred, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    exec.spin_some(std::chrono::milliseconds(20));
+    if (pred()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return pred();
+}
+
+}  // namespace
+
+TEST_F(LogBridgeTest, CodeMatches_ExactAndStar) {
+  EXPECT_TRUE(LogBridgeNode::code_matches("LOG_X_aaaa1111", "LOG_X_aaaa1111"));
+  EXPECT_FALSE(LogBridgeNode::code_matches("LOG_X_aaaa1111", "LOG_X_aaaa11112"));
+  EXPECT_TRUE(LogBridgeNode::code_matches("LOG_LIDAR_*", "LOG_LIDAR_aaaa1111"));
+  EXPECT_FALSE(LogBridgeNode::code_matches("LOG_LIDAR_*", "LOG_LIDAR"));
+  EXPECT_TRUE(LogBridgeNode::code_matches("*", "LOG_X_aaaa1111"));
+  EXPECT_TRUE(LogBridgeNode::code_matches("*_SCAN_*", "LOG_LIDAR_SCAN_aaaa1111"));
+  EXPECT_FALSE(LogBridgeNode::code_matches("*_SCAN_*", "LOG_LIDAR_SCANNER_aaaa1111"));
+  EXPECT_TRUE(LogBridgeNode::code_matches("LOG_*_*_aaaa1111", "LOG_A_B_C_aaaa1111"));
+  EXPECT_TRUE(LogBridgeNode::code_matches("LOG_**X", "LOG_X"));
+  EXPECT_FALSE(LogBridgeNode::code_matches("", "LOG_X"));
+}
 
 TEST_F(LogBridgeTest, Heal_OffByDefaultTracksNothing) {
   auto node = std::make_shared<LogBridgeNode>();
@@ -429,75 +486,179 @@ TEST_F(LogBridgeTest, Heal_OffByDefaultTracksNothing) {
   EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(1000.0)), 0u);
 }
 
-TEST_F(LogBridgeTest, Heal_QuietCodeIsTakenAfterTheWindowNotBefore) {
+TEST_F(LogBridgeTest, Heal_OnlyListedCodesAreTracked) {
+  // An ERROR logged once, or a node that crashed, also goes quiet: only codes
+  // the user lists as "repeats while the problem lasts" may heal.
+  auto node =
+      make_node_with({rclcpp::Parameter("heal_after_sec", 10.0),
+                      rclcpp::Parameter("heal_codes", std::vector<std::string>{"LOG_LIDAR_*", "LOG_X_aaaa1111"})});
+  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  node->note_seen("LOG_LIDAR_bbbb2222", "/lidar", t0);
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  node->note_seen("LOG_ARM_cccc3333", "/arm", t0);
+  EXPECT_EQ(node->tracked_seen_count(), 2u);
+  EXPECT_TRUE(node->heals("LOG_LIDAR_bbbb2222"));
+  EXPECT_FALSE(node->heals("LOG_ARM_cccc3333"));
+}
+
+TEST_F(LogBridgeTest, Heal_EmptyHealCodesHealsNothing) {
   auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 10.0)});
+  node->note_seen("LOG_X_aaaa1111", "/x", rclcpp::Time(0, 0, RCL_ROS_TIME));
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  // heal_codes without heal_after_sec: off as well.
+  auto node2 = make_node_with({rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  node2->note_seen("LOG_X_aaaa1111", "/x", rclcpp::Time(0, 0, RCL_ROS_TIME));
+  EXPECT_EQ(node2->tracked_seen_count(), 0u);
+}
+
+TEST_F(LogBridgeTest, Heal_QuietCodeIsQuietAfterTheWindowNotBefore) {
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 10.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
   const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
   node->note_seen("LOG_X_aaaa1111", "/x", t0);
-  EXPECT_TRUE(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(9.9)).empty());
-  const auto quiet = node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(10.0));
+  EXPECT_TRUE(node->quiet_codes(t0 + rclcpp::Duration::from_seconds(9.9)).empty());
+  const auto quiet = node->quiet_codes(t0 + rclcpp::Duration::from_seconds(10.0));
   ASSERT_EQ(quiet.size(), 1u);
   EXPECT_EQ(quiet[0].first, "LOG_X_aaaa1111");
   EXPECT_EQ(quiet[0].second, "/x");
-  // Taken once: it is forgotten until it is logged again.
-  EXPECT_EQ(node->tracked_seen_count(), 0u);
-  EXPECT_TRUE(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(60.0)).empty());
 }
 
 TEST_F(LogBridgeTest, Heal_ARepeatInsideTheWindowKeepsTheCodeOpen) {
   // Nav2 repeats "Failed to make progress" every 10 s while robots stay stuck:
-  // with a 15 s window the code must never heal between two repeats.
-  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 15.0)});
+  // with a 15 s window the code must never be quiet between two repeats.
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 15.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
   const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
   for (int i = 0; i <= 6; ++i) {
     const auto t = t0 + rclcpp::Duration::from_seconds(10.0 * i);
-    EXPECT_TRUE(node->take_quiet_codes(t).empty()) << "healed between repeats at +" << 10 * i << " s";
+    EXPECT_TRUE(node->quiet_codes(t).empty()) << "quiet between repeats at +" << 10 * i << " s";
     node->note_seen("LOG_X_aaaa1111", "/x", t);
   }
-  EXPECT_EQ(node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(75.0)).size(), 1u);
+  EXPECT_EQ(node->quiet_codes(t0 + rclcpp::Duration::from_seconds(75.0)).size(), 1u);
 }
 
-TEST_F(LogBridgeTest, Heal_CodesHealOnTheirOwnClock) {
-  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 5.0)});
+TEST_F(LogBridgeTest, Heal_CodesAreQuietOnTheirOwnClock) {
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 5.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
   const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
   node->note_seen("LOG_A_aaaa1111", "/a", t0);
   node->note_seen("LOG_B_bbbb2222", "/b", t0 + rclcpp::Duration::from_seconds(3.0));
-  const auto quiet = node->take_quiet_codes(t0 + rclcpp::Duration::from_seconds(6.0));
+  const auto quiet = node->quiet_codes(t0 + rclcpp::Duration::from_seconds(6.0));
   ASSERT_EQ(quiet.size(), 1u);
   EXPECT_EQ(quiet[0].first, "LOG_A_aaaa1111");
+}
+
+TEST_F(LogBridgeTest, Heal_KeptWhileTheFaultManagerIsAway) {
+  // No ReportFault service: the reporter would drop the PASSED, so the code
+  // stays tracked and is sent once the service is there.
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 100.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  const rclcpp::Time t0 = node->now();
+  const auto later = t0 + rclcpp::Duration::from_seconds(101.0);
+  node->note_seen("LOG_X_aaaa1111", "/x", t0);
+  EXPECT_EQ(node->heal_quiet_codes(later), 0u);
   EXPECT_EQ(node->tracked_seen_count(), 1u);
+
+  // The fault manager (re)starts: the next pass delivers the one PASSED.
+  FakeFaultManager fm;
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
+  exec.add_node(fm.node);
+  size_t sent = 0;
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return (sent += node->heal_quiet_codes(later)) > 0;
+      },
+      std::chrono::seconds(10)));
+  EXPECT_EQ(sent, 1u);
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return fm.passed("LOG_X_aaaa1111") >= 1;
+      },
+      std::chrono::seconds(5)));
+  EXPECT_EQ(fm.passed("LOG_X_aaaa1111"), 1u);
+}
+
+TEST_F(LogBridgeTest, Heal_EachHealSendsExactlyOnePassed) {
+  // Two heals of one code inside the reporter's filter window (10 s): with
+  // healing_threshold above 0 a second batch of default_threshold PASSED would
+  // heal a fault that one PASSED leaves open.
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 100.0), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  FakeFaultManager fm;
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
+  exec.add_node(fm.node);
+  const std::string code = "LOG_X_aaaa1111";
+  const rclcpp::Time t0 = node->now();
+  for (int round = 1; round <= 2; ++round) {
+    const auto seen_at = t0 + rclcpp::Duration::from_seconds(200.0 * (round - 1));
+    node->note_seen(code, "/x", seen_at);
+    const auto later = seen_at + rclcpp::Duration::from_seconds(101.0);
+    size_t sent = 0;
+    ASSERT_TRUE(pump_until(
+        exec,
+        [&]() {
+          return (sent += node->heal_quiet_codes(later)) > 0;
+        },
+        std::chrono::seconds(10)));
+    EXPECT_EQ(sent, 1u);
+    ASSERT_TRUE(pump_until(
+        exec,
+        [&]() {
+          return fm.passed(code) >= static_cast<size_t>(round);
+        },
+        std::chrono::seconds(5)));
+  }
+  // Let any extra report arrive, then count what the service got.
+  pump_until(
+      exec,
+      []() {
+        return false;
+      },
+      std::chrono::milliseconds(700));
+  EXPECT_EQ(fm.passed(code), 2u);
 }
 
 TEST_F(LogBridgeTest, Heal_ForgetsTheCooldownSoAReturnReportsAtOnce) {
-  // Cooldown 30 s, heal 2 s: without the reset, the line coming back 3 s after
-  // it was first forwarded would be suppressed and the fault would stay HEALED
-  // while the problem is back.
-  auto node =
-      make_node_with({rclcpp::Parameter("heal_after_sec", 2.0), rclcpp::Parameter("report_cooldown_sec", 30.0)});
-  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
+  // Cooldown 300 s, heal 100 s: without the reset, the line coming back after
+  // the heal would be suppressed and the fault would stay HEALED while the
+  // problem is back.
+  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 100.0),
+                              rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"}),
+                              rclcpp::Parameter("report_cooldown_sec", 300.0)});
+  FakeFaultManager fm;
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
+  exec.add_node(fm.node);
+  const rclcpp::Time t0 = node->now();
   const std::string code = "LOG_X_aaaa1111";
+  // A code that starts with the healed one must not lose its cooldown.
+  const std::string other = "LOG_X_aaaa1111_LONGER";
   EXPECT_TRUE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0));
+  EXPECT_TRUE(node->cooldown_allows(other, Fault::SEVERITY_ERROR, t0));
   node->note_seen(code, "/x", t0);
   EXPECT_FALSE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(1.0)));
-  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(2.5)), 1u);
-  EXPECT_TRUE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(3.0)));
-}
-
-TEST_F(LogBridgeTest, Heal_ResetKeepsOtherCodesCooling) {
-  auto node =
-      make_node_with({rclcpp::Parameter("heal_after_sec", 2.0), rclcpp::Parameter("report_cooldown_sec", 30.0)});
-  const rclcpp::Time t0(100, 0, RCL_ROS_TIME);
-  // A code that starts with the healed one must not lose its cooldown.
-  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111", Fault::SEVERITY_ERROR, t0));
-  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111_LONGER", Fault::SEVERITY_ERROR, t0));
-  node->note_seen("LOG_X_aaaa1111", "/x", t0);
-  EXPECT_EQ(node->heal_quiet_codes(t0 + rclcpp::Duration::from_seconds(2.5)), 1u);
-  EXPECT_FALSE(
-      node->cooldown_allows("LOG_X_aaaa1111_LONGER", Fault::SEVERITY_ERROR, t0 + rclcpp::Duration::from_seconds(3.0)));
+  const auto later = t0 + rclcpp::Duration::from_seconds(101.0);
+  size_t sent = 0;
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return (sent += node->heal_quiet_codes(later)) > 0;
+      },
+      std::chrono::seconds(10)));
+  const auto back = t0 + rclcpp::Duration::from_seconds(102.0);
+  EXPECT_TRUE(node->cooldown_allows(code, Fault::SEVERITY_ERROR, back));
+  EXPECT_FALSE(node->cooldown_allows(other, Fault::SEVERITY_ERROR, back));
 }
 
 TEST_F(LogBridgeTest, Heal_NonFiniteOrNegativeStaysOff) {
   for (const double bad : {-1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
-    auto node = make_node_with({rclcpp::Parameter("heal_after_sec", bad)});
+    auto node = make_node_with(
+        {rclcpp::Parameter("heal_after_sec", bad), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
     node->note_seen("LOG_X_aaaa1111", "/x", rclcpp::Time(0, 0, RCL_ROS_TIME));
     EXPECT_EQ(node->tracked_seen_count(), 0u) << bad;
   }

@@ -122,17 +122,27 @@ class LogBridgeNode : public rclcpp::Node {
   /// Number of currently tracked per-node reporters. Exposed for unit testing.
   size_t tracked_reporter_count();
 
-  /// Record that a fault code occurred now, from this source. No-op while
-  /// heal_after_sec is 0. Exposed for unit testing.
+  /// Whether a fault code matches a heal_codes entry: an exact code, or a
+  /// pattern where each '*' stands for any run of characters (none included).
+  static bool code_matches(const std::string & pattern, const std::string & fault_code);
+
+  /// Whether this bridge heals the code: heal_after_sec above 0 and the code
+  /// matches an entry of heal_codes.
+  bool heals(const std::string & fault_code) const;
+
+  /// Record that a fault code occurred now, from this source. No-op for a code
+  /// this bridge does not heal. Exposed for unit testing.
   void note_seen(const std::string & fault_code, const std::string & source_id, const rclcpp::Time & now);
 
-  /// Remove and return the (fault_code, source_id) pairs not seen for
-  /// heal_after_sec. Exposed for unit testing.
-  std::vector<std::pair<std::string, std::string>> take_quiet_codes(const rclcpp::Time & now);
+  /// The (fault_code, source_id) pairs not seen for heal_after_sec, left in
+  /// place. Exposed for unit testing.
+  std::vector<std::pair<std::string, std::string>> quiet_codes(const rclcpp::Time & now);
 
-  /// Send PASSED for every code not seen for heal_after_sec, through its
-  /// source's reporter, and forget it. Returns how many codes were healed.
-  /// Called by the heal timer; exposed for unit testing.
+  /// Send one PASSED for every code not seen for heal_after_sec, through its
+  /// source's reporter, and forget the code. A code whose reporter does not
+  /// see the fault manager service yet is kept, so the next call sends it.
+  /// Returns how many PASSED were sent. Called by the heal timer; exposed for
+  /// unit testing.
   size_t heal_quiet_codes(const rclcpp::Time & now);
 
   /// Number of codes waiting to heal. Exposed for unit testing.
@@ -161,9 +171,9 @@ class LogBridgeNode : public rclcpp::Node {
   std::unordered_map<std::string, rclcpp::Time> last_forward_;
   std::mutex cooldown_mutex_;
 
-  // Codes seen while heal_after_sec > 0: when each was last logged and by whom.
-  // An entry leaves when its code heals, so the map holds only codes seen in
-  // the last heal_after_sec.
+  // Codes this bridge heals: when each was last logged and by whom. An entry
+  // leaves when its PASSED is sent, so the map holds only codes seen in the
+  // last heal_after_sec, and codes waiting for the fault manager service.
   struct SeenCode {
     std::string source_id;
     rclcpp::Time last_seen;
@@ -183,6 +193,8 @@ class LogBridgeNode : public rclcpp::Node {
   // Seconds a code must stay out of /rosout before the bridge reports it
   // PASSED; 0 (default) never reports PASSED.
   double heal_after_sec_;
+  // Codes (or '*' patterns) that may heal; empty means none does.
+  std::vector<std::string> heal_codes_;
   std::string own_node_name_;
   // When true (default), never promote logs from the medkit stack's own
   // infrastructure nodes (fault_manager, gateway, the other bridges) - else
