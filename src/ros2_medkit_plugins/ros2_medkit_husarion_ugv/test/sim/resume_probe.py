@@ -20,12 +20,14 @@ source that stopped. With --event-code the probe waits for the first FAILED call
 after it started, which the plugin makes at a check tick, and counts time from there. Without
 it the probe counts from its start. A step [offset in s, patch text, true] waits for the
 offset and then for the next report tick, seen as a new PASSED request of --steady-code at the
-relay, and puts the patch in right after it. The probe waits for the first driver state message
-after the last patch and reads the counting relay --settle-s later: requests sent before the
-message have arrived, and the next report tick (100 ms after the one before the patch) has not
-come yet, which the probe records as the steady code's counts at the tick and at the read.
+relay, then (with --tail-code) for the PASSED request of the last code of that tick, and puts
+the patch in right after it. The probe waits for the first driver state message after the last
+patch and reads the counting relay --settle-s later: requests sent before the message have
+arrived, and the next report tick has not come yet, which the probe records as the steady
+code's counts at the tick and at the read.
 Writes to --out: the offsets of the patches, of the first message and of the read, the gap
-between that message and the one before it, the steady counts and the relay's counts of --codes.
+between that message and the one before it, the steady counts, the relay's counts of --codes
+and of every code that starts with --prefix at each patch and at the read.
 """
 import argparse
 import json
@@ -63,13 +65,16 @@ def main():
     p.add_argument('--event-code', default='',
                    help='the code whose first FAILED call is the tick; empty: from the start')
     p.add_argument('--steady-code', required=True,
-                   help='a code reported at every report tick')
+                   help='a code reported at every report tick that the patches do not silence')
+    p.add_argument('--tail-code', default='',
+                   help='the last code a report tick sends; empty: none')
     p.add_argument('--steps', required=True,
                    help='JSON list of [offset in s, patch text] or [offset, patch text, true]')
     p.add_argument('--relay', default='/tmp/relay.json')
     p.add_argument('--codes', required=True,
-                   help='JSON list of the codes to read after the first message')
-    p.add_argument('--settle-s', type=float, default=0.03,
+                   help='JSON list of the codes to read at the patches and after the message')
+    p.add_argument('--prefix', default='', help='every code with this prefix is read too')
+    p.add_argument('--settle-s', type=float, default=0.02,
                    help='the relay is read this long after the message')
     p.add_argument('--deadline-s', type=float, default=60)
     p.add_argument('--poll-s', type=float, default=0.002)
@@ -77,7 +82,9 @@ def main():
     a = p.parse_args()
     base = f'http://localhost:8080/api/v1/components/{a.component}/data/'
     steps = json.loads(a.steps)
+    wanted = json.loads(a.codes)
     end = time.monotonic() + a.deadline_s
+    none = {'failed': 0, 'passed': 0}
 
     def failed():
         return get(base + 'fault_report_counts').get(a.event_code, {}).get('failed', 0)
@@ -85,8 +92,20 @@ def main():
     def messages():
         return get(base + 'driver_state_messages')
 
-    def steady():
-        return read_relay(a.relay).get(a.steady_code, {}).get('passed', 0)
+    def passed(code):
+        return read_relay(a.relay).get(code, none)['passed']
+
+    def snapshot():
+        codes = read_relay(a.relay)
+        return {c: codes.get(c, none) for c in sorted(set(wanted) | {
+            c for c in codes if a.prefix and c.startswith(a.prefix)})}
+
+    def wait_new(code):
+        n0 = passed(code)
+        while passed(code) == n0:
+            if time.monotonic() > end:
+                raise SystemExit(f'no report tick seen for {code}')
+            time.sleep(a.poll_s)
 
     seen = messages()
     last_change = time.monotonic()
@@ -97,7 +116,7 @@ def main():
                 raise SystemExit('no tick seen')
             time.sleep(a.poll_s)
     t_event = time.monotonic()
-    res = {'steps': []}
+    res = {'steps': [], 'at_steps': []}
     last_step = len(steps) - 1
     for i, step in enumerate(steps):
         offset, text = step[0], step[1]
@@ -110,12 +129,12 @@ def main():
                 last_change = now
             time.sleep(a.poll_s)
         if len(step) > 2 and step[2]:
-            n0 = steady()
-            while steady() == n0:
-                if time.monotonic() > end:
-                    raise SystemExit('no report tick seen')
-                time.sleep(a.poll_s)
-            res['steady_at_tick'] = steady()
+            wait_new(a.steady_code)
+            res['steady_at_tick'] = passed(a.steady_code)
+            res['tick'] = time.monotonic() - t_event
+            if a.tail_code:
+                wait_new(a.tail_code)
+        res['at_steps'].append(snapshot())
         put(a.ctl_dir, text)
         res['steps'].append(time.monotonic() - t_event)
         if i == last_step:
@@ -134,10 +153,8 @@ def main():
     while time.monotonic() < t_message + a.settle_s:
         time.sleep(a.poll_s)
     res['snapshot'] = time.monotonic() - t_event
-    codes = read_relay(a.relay)
-    none = {'failed': 0, 'passed': 0}
-    res['steady_at_read'] = codes.get(a.steady_code, none)['passed']
-    res['relay'] = {c: codes.get(c, none) for c in json.loads(a.codes)}
+    res['steady_at_read'] = passed(a.steady_code)
+    res['relay'] = snapshot()
     with open(a.out + '.tmp', 'w') as f:
         json.dump(res, f)
     os.replace(a.out + '.tmp', a.out)
