@@ -27,7 +27,8 @@ counts against the fault manager's state).
 With --plugin-counts-url the relay reads the plugin's report counts over that URL when the
 first PASSED request of a code arrives, and writes the plugin's PASSED call count of the code
 at that moment to "first_passed_calls": {code: n}. The gateway answers after the plugin's
-report tick ended, so n is the number of the delivered call or later.
+report tick ended, so n is the number of the delivered call or later. A read that fails after
+a few attempts stores null there and the error in "first_passed_read_errors".
 """
 
 import argparse
@@ -50,6 +51,12 @@ from ros2_medkit_msgs.srv import ReportFault
 # KEEP_LAST 10 request queue drops requests under the plugin's report tick, and
 # the relay must count every request the plugin sends.
 QUEUE_DEPTH = 1000
+
+# The read of the plugin's count: a few attempts that end well inside the longest report interval
+# (3 s), so a read that still fails is recorded at once.
+READ_ATTEMPTS = 3
+READ_TIMEOUT_S = 0.6
+READ_PAUSE_S = 0.1
 
 
 class Relay(Node):
@@ -97,21 +104,28 @@ class Relay(Node):
     def read_plugin_count(self, code):
         """Read the plugin's count in a thread: the read blocks until its report tick ended."""
         calls = None
-        try:
-            with urllib.request.urlopen(self.counts_url, timeout=30) as r:
-                calls = _json.loads(r.read())['data'][code]['passed']
-        except (OSError, ValueError, KeyError):
-            pass
-        self.reads.put((code, calls))
+        error = None
+        for _ in range(READ_ATTEMPTS):
+            try:
+                with urllib.request.urlopen(self.counts_url, timeout=READ_TIMEOUT_S) as r:
+                    calls = _json.loads(r.read())['data'][code]['passed']
+                error = None
+                break
+            except (OSError, ValueError, KeyError) as e:
+                error = repr(e)
+                time.sleep(READ_PAUSE_S)
+        self.reads.put((code, calls, error))
 
     def collect_reads(self):
         changed = False
         while True:
             try:
-                code, calls = self.reads.get_nowait()
+                code, calls, error = self.reads.get_nowait()
             except queue.Empty:
                 break
             self.counts.setdefault('first_passed_calls', {})[code] = calls
+            if error is not None:
+                self.counts.setdefault('first_passed_read_errors', {})[code] = error
             changed = True
         if changed:
             self.write()
