@@ -53,8 +53,9 @@ class LogBridgeNode : public rclcpp::Node {
   /// log message. Numbers/hex/paths in the message are normalized away so the
   /// same logical message maps to the same code across occurrences.
   /// Format: <PREFIX>_<NODE>_<WORDS>_<HASH>, clamped to medkit's [A-Z0-9_] / 64-char rule.
-  /// <WORDS> are the leading ASCII words of the template in what room the node
-  /// leaves (none with readable_codes false, or when none fit).
+  /// <WORDS> are the leading ASCII words of the message, normalized like the
+  /// template but with contractions joined, in what room the node leaves (none
+  /// with readable_codes false, or when none fit). The hash is of the template.
   std::string generate_fault_code(const std::string & source_id, const std::string & message) const;
 
   /// Normalize a log message into a stable template (ASCII lowercased, digit/hex/path
@@ -91,6 +92,11 @@ class LogBridgeNode : public rclcpp::Node {
   /// "/robot1/planner_server"); otherwise, and on no match, node_source_id().
   /// Exposed for unit testing.
   std::string source_id_for(const std::string & log_name);
+
+  /// Remove an apostrophe (' or U+2019) between two ASCII letters, so a
+  /// contraction stays one word in the code ("can't" -> "cant"). Used for the
+  /// code's words only, never for the hash. Exposed for unit testing.
+  static std::string join_contractions(const std::string & message);
 
   /// Upper-snake the leading words of a normalized template into at most
   /// max_len characters: whole words only, in order; words that are not all

@@ -76,9 +76,10 @@ Parameters
        words only, and only words of ASCII letters; a word with any other
        character is left out, so a message in another script gets no words.
        The words fill what the node name leaves of the 64 characters, so a long
-       node name gets fewer words or none. The words come from the same
-       normalized message the hash is made from, so they do not change which
-       messages share a code. ``false`` gives the ``<PREFIX>_<NODE>_<HASH>``
+       node name gets fewer words or none. The words are normalized like the
+       message the hash is made from, except that an apostrophe between two
+       letters joins them (``can't`` becomes ``CANT``, not ``CAN``), so
+       ``can't`` and ``can`` no longer share a code. ``false`` gives the ``<PREFIX>_<NODE>_<HASH>``
        codes of earlier releases.
    * - ``exclude_nodes``
      - ``[]``

@@ -39,13 +39,17 @@ above a severity floor to the FaultManager:
   Latin...), so messages in any language get their own codes, and symbols too
   (`°`, `µ`, `±`, `→`): `Motor temperature 85°C exceeds limit` has the template
   `motor temperature °c exceeds limit`. Only ASCII letters are lowercased. `<NODE>` is the
-  upper-snake of `source_id`. `<WORDS>` are the leading words of the same
-  template in upper case, so a reader sees what went wrong without opening the
-  fault. They are whole words only, and only words made of ASCII letters: a
-  word with any other character is skipped, so a message in another script
-  has no `<WORDS>` and keeps `<PREFIX>_<NODE>_<HASH>`. Because the words come
-  from the template the hash is made from, they never make two messages share a
-  code or one message split into two. The 8-hex hash is never truncated. Within
+  upper-snake of `source_id`. `<WORDS>` are the leading words of the message,
+  normalized the same way, in upper case, so a reader sees what went wrong
+  without opening the fault. They are whole words only, and only words made of
+  ASCII letters: a word with any other character is skipped, so a message in
+  another script has no `<WORDS>` and keeps `<PREFIX>_<NODE>_<HASH>`. One
+  difference from the template: an apostrophe between two letters (`'` or `’`)
+  joins them, so `Can't accept new action goals` gives `CANT_ACCEPT_...`. The
+  template splits it into `can t` and drops the lone `t`, which would read
+  `CAN_ACCEPT`, the opposite. So occurrences of one message keep one code, as
+  before, and the only messages that shared a code and no longer do are a
+  contraction and the same text without it (`can't` and `can`). The 8-hex hash is never truncated. Within
   the 64-char cap the node part comes first (trimmed only when it alone does not
   fit), and the words fill what is left, stopping before the first word that
   does not fit; a long node name therefore gets fewer words or none.
