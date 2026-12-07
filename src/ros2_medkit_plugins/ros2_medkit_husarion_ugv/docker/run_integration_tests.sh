@@ -1907,19 +1907,22 @@ stage_20_battery_unknown() {
 # state the rear driver had before it. The plugin's check tick (every 500 ms at a stale timeout of
 # 2000 ms) is the only observer of a stopped source, so resume_probe.py counts time from a check
 # tick that shows as the first FAILED call of a stale code, and puts the end of the gap in right
-# after a report tick (every 100 ms; the virtual UGV publishes at 200 Hz):
+# after a report tick (every 150 ms; the virtual UGV publishes at 200 Hz):
 #  - the gap ends before the next check tick, which has not seen the stale topic yet (the
-#    battery topic stops first, and its stale code marks the tick; the driver topic stops 0.1 s
-#    later and comes back after the report tick that follows 2.14 s);
+#    battery topic stops first, and its stale code marks the tick; the driver topic stops 0.05 s
+#    later and comes back after the report tick that follows 2.07 s);
 #  - the check tick has seen the stale topic (its own stale code marks the tick; the topic comes
-#    back after the report tick that follows 0.15 s).
-# The probe reads the relay 30 ms after the first message. The report tick that follows the
-# message is 100 ms after the one before it, so it comes after the read, and the probe records the
-# count of a code reported at every tick (steady code) at the tick, and at the read, which must be
-# equal. The report tick sends its codes in the order of their names, so the steady code is the
-# last one of the tick: its request arrives after the requests of the rear driver. A driver code is
-# silenced while the driver topic is stale, and the rear driver sends nothing then, so the case
-# that resumes from a stale topic uses a battery code. Nothing for the rear driver may reach the fault manager's service after the read.
+#    back after the report tick that follows 0.05 s).
+# The report tick is marked by COMPUTER_STATUS_STALE, a code of another source that the resumed
+# message does not silence. The report tick sends its codes in the order of their names, so the
+# request of REAR_DRIVER_UNDERVOLTAGE is the last of the tick: the probe puts the patch in after
+# it, in the case with a rear driver to report. It reads the relay 20 ms after the first message,
+# 150 ms before the next report tick would send, and records the count of the marker at the tick
+# and at the read, which must be equal. After the read nothing for the rear driver, except the
+# FAILED of its missing code, may reach the fault manager's service. The check period is 500 ms,
+# so the report interval must stay below it for a report tick to fit between the message and the
+# next check tick.
+STEADY_CODE=COMPUTER_STATUS_STALE
 RESUME='{"drivers": {"rear": null}, "publish": {"driver_state": true}}'
 REAR_BACK='{"publish": {"battery": true, "driver_state": true}, "drivers": {"rear": {"voltage": 40.5, "fault_flag": {"overheat": true}}}}'
 # The rear driver is back, its flag and its present state reach the service, and the battery is not stale.
@@ -1933,16 +1936,26 @@ rear_present() { # <label>
     "[ \"\$(relay_count passed REAR_DRIVER_STATE_MISSING)\" -gt $pm ] && [ \"\$(relay_count failed REAR_DRIVER_OVERHEAT)\" -gt $fo ] && [ \"\$(report_count PASSED BATTERY_STATE_STALE)\" -gt $bp ]"
 }
 # Runs the probe and leaves its result in PROBE_RESULT.
-run_probe() { # <label> <event code or empty> <steps> <steady code>
+run_probe() { # <label> <event code or empty> <steps> <tail code or empty>
   docker exec "$C" rm -f /tmp/resume_probe.json
   docker exec -d "$C" python3 /opt/husarion/resume_probe.py --ctl-dir /tmp/ctl_main --component "$PLAT" \
-    --event-code "$2" --steady-code "$4" --steps "$3" \
-    --codes '["REAR_DRIVER_STATE_MISSING", "REAR_DRIVER_OVERHEAT"]' --out /tmp/resume_probe.json
+    --event-code "$2" --steady-code "$STEADY_CODE" --tail-code "$4" --steps "$3" \
+    --codes '["REAR_DRIVER_STATE_MISSING", "REAR_DRIVER_OVERHEAT"]' --prefix REAR_DRIVER_ \
+    --out /tmp/resume_probe.json
   wait_for "$1: the probe ended" 60 "docker exec $C test -e /tmp/resume_probe.json"
   PROBE_RESULT=$(docker exec "$C" cat /tmp/resume_probe.json)
   log "$1: $PROBE_RESULT"
 }
-resume_cycle() { # <label> <tick code> <setup patch> <steps> <jq condition on the probe result> <steady code>
+# True when no request, FAILED or PASSED, for a rear driver code other than the missing code arrived
+# since the probe's read (argument: the probe's relay counts as JSON).
+no_other_rear_request() {
+  relay_json | jq -e --argjson s "$1" '
+    def total: (.failed // 0) + (.passed // 0);
+    def other: with_entries(select(.key | startswith("REAR_DRIVER_") and . != "REAR_DRIVER_STATE_MISSING"));
+    ([.codes | other | to_entries[] | {(.key): (.value | total)}] | add // {})
+      == ([$s | other | to_entries[] | {(.key): (.value | total)}] | add // {})' >/dev/null
+}
+resume_cycle() { # <label> <tick code> <setup patch> <steps> <jq condition on the probe result> <tail code or empty>
   local label="$1" res
   rear_present "$label"
   ugv_patch main "$3"
@@ -1951,37 +1964,37 @@ resume_cycle() { # <label> <tick code> <setup patch> <steps> <jq condition on th
   check "$label: the gap ended in the window the cycle is about" "jq -e '$5' <<<'$res'"
   check "$label: no report tick fell between the first message and the read of the relay" \
     "jq -e '.steady_at_read == .steady_at_tick' <<<'$res'"
+  log "$label: the relay was read $(jq -r '((.snapshot - .tick) * 1000 | floor)' <<<"$res") ms after the report tick, 150 ms before the next one"
   wait_for "$label: the rear driver's missing code reaches the service as FAILED" 40 \
     "[ \"\$(relay_count failed REAR_DRIVER_STATE_MISSING)\" -gt $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.failed' <<<"$res") ]"
   check "$label: no PASSED for the rear driver's missing code reached the service after the first message" \
     "[ \"\$(relay_count passed REAR_DRIVER_STATE_MISSING)\" = $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.passed' <<<"$res") ]"
-  check "$label: the rear driver's flag from before the gap did not reach the service again" \
-    "[ \"\$(relay_count failed REAR_DRIVER_OVERHEAT)\" = $(jq -r '.relay.REAR_DRIVER_OVERHEAT.failed' <<<"$res") ]"
+  check "$label: no request for any other rear driver code reached the service after the first message" \
+    "no_other_rear_request '$(jq -c '.relay' <<<"$res")'"
 }
-# Messages keep coming and the rear driver is left out for 1 s, half the stale timeout: it is not missing,
-# and its flag keeps being reported.
+# Messages keep coming and the rear driver is left out for 1 s, a half of the stale timeout: it is not
+# missing, and its flag keeps being reported at every report tick of the absence.
 absence_cycle() { # <label>
-  local label="$1" res fm fo st
+  local label="$1" res fm st
   rear_present "$label"
   fm=$(relay_count failed REAR_DRIVER_STATE_MISSING)
-  fo=$(relay_count failed REAR_DRIVER_OVERHEAT)
-  run_probe "$label" "" "$(jq -nc --arg out '{"drivers": {"rear": null}}' --arg back "$REAR_BACK" '[[0, $out], [1.0, $back]]')" REAR_DRIVER_UNDERVOLTAGE
+  run_probe "$label" "" "$(jq -nc --arg out '{"drivers": {"rear": null}}' --arg back "$REAR_BACK" '[[0, $out], [1.0, $back]]')" ""
   res=$PROBE_RESULT
   check "$label: the rear driver was left out for about half the stale timeout" \
     "jq -e '(.steps[1] - .steps[0]) > 0.9 and (.steps[1] - .steps[0]) < 1.5' <<<'$res'"
-  st=$(relay_count passed FRONT_DRIVER_HEARTBEAT_TIMEOUT)
+  st=$(relay_count passed "$STEADY_CODE")
   wait_for "$label: three report ticks ran after the rear driver came back" 20 \
-    "[ \"\$(relay_count passed FRONT_DRIVER_HEARTBEAT_TIMEOUT)\" -ge $((st + 3)) ]"
+    "[ \"\$(relay_count passed $STEADY_CODE)\" -ge $((st + 3)) ]"
   check "$label: no FAILED for the rear driver's missing code reached the service" \
     "[ \"\$(relay_count failed REAR_DRIVER_STATE_MISSING)\" = $fm ]"
-  check "$label: the rear driver's flag was reported while it was left out" \
-    "[ \"\$(relay_count failed REAR_DRIVER_OVERHEAT)\" -ge $((fo + 8)) ]"
+  check "$label: the flag was reported at every report tick inside the absence, minus one" \
+    "jq -e '(.at_steps[1].REAR_DRIVER_OVERHEAT.failed - .at_steps[0].REAR_DRIVER_OVERHEAT.failed) >= (((.steps[1] - .steps[0]) / 0.15 | floor) - 1)' <<<'$res'"
 }
 stage_21_stale_resume() {
   log "Stage 21: every driver state message decides which drivers are missing"
   local cycle
   box_reset
-  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 2000\nreport_interval_ms: 100'
+  PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 2000\nreport_interval_ms: 150'
   RELAY_V=1
   box_start resume_missing
   ids husarion_ugv
@@ -1991,12 +2004,12 @@ stage_21_stale_resume() {
   for cycle in 1 2 3; do
     resume_cycle "gap ends before the next check tick, cycle $cycle" BATTERY_STATE_STALE \
       '{"publish": {"battery": false}}' \
-      "$(jq -nc --arg off '{"publish": {"driver_state": false}}' --arg res "$RESUME" '[[0.1, $off], [2.14, $res, true]]')" \
-      '.gap > 2.03 and .message < 2.32' REAR_DRIVER_UNDERVOLTAGE
+      "$(jq -nc --arg off '{"publish": {"driver_state": false}}' --arg res "$RESUME" '[[0.05, $off], [2.07, $res, true]]')" \
+      '.gap > 2.01 and .message < 2.34' REAR_DRIVER_UNDERVOLTAGE
     resume_cycle "gap ends after a check tick saw the stale topic, cycle $cycle" PLATFORM_DRIVER_STATE_STALE \
       '{"publish": {"driver_state": false}}' \
-      "$(jq -nc --arg res "$RESUME" '[[0.15, $res, true]]')" \
-      '.message < 0.32' BATTERY_COLD
+      "$(jq -nc --arg res "$RESUME" '[[0.05, $res, true]]')" \
+      '.message < 0.33' ""
     absence_cycle "rear driver left out for half the timeout, cycle $cycle"
   done
   box_stop
