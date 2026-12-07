@@ -1,0 +1,46 @@
+# Example rosbag retention rules for the fault manager.
+#
+# A field of a fault's rule comes from the first level that sets it:
+#   fault_codes.<CODE>, then the first label of pattern_order whose match covers the whole
+#   fault code, then severity.<SEVERITY> of the fault, then defaults, then the built-in value.
+# Fields: priority (integer 0-1000, built-in 0) and over_quota (keep or drop, built-in keep).
+# Any other key under retention is an error: the fault manager keeps running, records as before
+# and reports the fault ROSBAG_RETENTION_CONFIG_INVALID. Retention values are read-only at runtime.
+#
+# Use with: ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args --params-file <this file>
+# The rules are read only when snapshots.rosbag.enabled is true.
+fault_manager:
+  ros__parameters:
+    snapshots:
+      rosbag:
+        retention:
+          defaults:
+            priority: 10
+            over_quota: keep
+          severity:
+            # Severity names: INFO, WARN, ERROR, CRITICAL.
+            ERROR:
+              priority: 50
+            CRITICAL:
+              priority: 100
+              over_quota: keep
+          fault_codes:
+            # A fault code has no dot here. Hyphens are allowed.
+            MOTOR-STALL:
+              priority: 900
+            DEBUG_NOISE:
+              priority: 0
+              over_quota: drop
+          patterns:
+            # A dotted fault code goes through a pattern whose match escapes the dot.
+            # The match covers the whole fault code (ECMAScript regular expression).
+            gnss_fix:
+              match: 'GNSS\.FIX_LOST'
+              priority: 300
+            lidar:
+              match: 'LIDAR_.*'
+              priority: 200
+              over_quota: drop
+          # The first label whose match covers the code wins. Every pattern is listed here.
+          # With no patterns, leave this key out: an empty list (`[]`) stops the node.
+          pattern_order: [gnss_fix, lidar]

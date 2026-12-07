@@ -228,7 +228,9 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     return;
   }
   // Committed: each one is announced in this run, or in a later one when its read fails.
+  const auto committed_at = std::chrono::steady_clock::now();
   for (auto & fault_code : confirmed) {
+    hooks_.on_confirmed(fault_code, committed_at);
     unannounced_confirmations_.emplace_back(std::move(fault_code), wall_now_ns);
   }
   size_t announced = 0;
@@ -384,6 +386,9 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     logf(log_, LogLevel::kWarn, logger,
          "ReportFault of '%s' may be stored, the commit outcome is unknown; a later read decides: %s",
          report.fault_code.c_str(), e.what());
+    if (failed && !(fault_before && fault_before->status == fd::fault_status::kConfirmed)) {
+      hooks_.on_confirm_candidate(report.fault_code);
+    }
     // A stored FAILED is a new occurrence exactly when no fault, or a CLEARED one, was there before.
     const bool new_if_stored = failed && (!fault_before || fault_before->status == fd::fault_status::kCleared);
     queued_writes_.emplace_back(CommittedReport{report, resolved_config, std::move(fault_before), new_if_stored,
@@ -409,6 +414,7 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
          report.source_id.c_str());
   }
 
+  const bool confirm_candidate = failed && !(fault_before && fault_before->status == fd::fault_status::kConfirmed);
   // Committed: announced from the read below, or from a later read when this one fails.
   CommittedReport committed{
       report, resolved_config, std::move(fault_before), is_new, event_time_ns, committed_at_steady, true};
@@ -418,6 +424,9 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
   } catch (const std::exception & e) {
     logf(log_, LogLevel::kWarn, logger, "ReportFault of '%s' is stored, its read failed; a later read announces it: %s",
          report.fault_code.c_str(), e.what());
+    if (confirm_candidate) {
+      hooks_.on_confirm_candidate(report.fault_code);
+    }
     queued_writes_.emplace_back(std::move(committed));
     return outcome;
   }
@@ -522,6 +531,7 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
     }
 
     if (just_confirmed) {
+      hooks_.on_confirmed(report.fault_code, committed.committed_at_steady);
       capture_on_confirm(report.fault_code);
     }
 
@@ -587,6 +597,7 @@ void FaultManagerCore::announce_queued_writes_locked() {
       symptom_codes = correlation_->process_clear(clear.code).auto_cleared_codes;
     }
     ClearOutcome outcome;
+    outcome.success = true;
     if (const auto failure =
             announce_clear(clear.code, clear.before, symptom_codes, clear.cleared_at_ns, true, outcome)) {
       try {
@@ -595,6 +606,8 @@ void FaultManagerCore::announce_queued_writes_locked() {
         logf(log_, LogLevel::kError, logger, "Auto-clear of the symptoms of '%s' failed: %s", clear.code.c_str(),
              e.what());
       }
+    } else if (outcome.success) {
+      hooks_.on_cleared_late(clear.code, outcome.auto_cleared_codes, clear.cleared_at_steady);
     }
   }
   if (queue_waiting_) {
@@ -707,6 +720,7 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
 
   outcome.success = cleared;
   if (!cleared) {
+    outcome.not_found = true;
     outcome.message = "Fault not found: " + code;
     logf(log_, LogLevel::kWarn, logger, "Attempted to clear non-existent fault: %s", code.c_str());
     return outcome;
@@ -895,6 +909,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
     return unavailable(e);
   }
   if (!fault) {
+    detail.not_found = true;
     detail.error_message = "Fault not found: " + code;
     return detail;
   }
