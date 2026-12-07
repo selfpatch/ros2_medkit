@@ -271,7 +271,8 @@ box_start() {
     fi
   } >"$f"
   docker create --name "$C" -e ROS_DISTRO_NAME="$DISTRO" -e ROS_DOMAIN_ID="$(domain_of "$RUN_TAG" "$BOX_SEQ")" \
-    -e ROS_LOCALHOST_ONLY=1 -e FM_ARGS="$FM_ARGS_V" -e NO_FM="$NO_FM_V" -e RELAY="$RELAY_V" -e RELAY_DELAY_S="$RELAY_DELAY_V" "$IMAGE" /opt/husarion/entry.sh >/dev/null
+    -e ROS_LOCALHOST_ONLY=1 -e FM_ARGS="$FM_ARGS_V" -e NO_FM="$NO_FM_V" -e RELAY="$RELAY_V" -e RELAY_DELAY_S="$RELAY_DELAY_V" \
+    -e RELAY_COUNTS_URL="http://localhost:8080/api/v1/components/$RID/data/fault_report_counts" "$IMAGE" /opt/husarion/entry.sh >/dev/null
   chmod a+r "$f"
   docker cp "$f" "$C:/tmp/gateway_params.yaml" >/dev/null
   rm -f "$f"
@@ -436,24 +437,28 @@ relay_total() { # <failed|passed>
 relay_count() { # <failed|passed> <code>
   relay_json | jq -r --arg k "$1" --arg c "$2" '.codes[$c][$k] // 0'
 }
-# The reporter's filter holds back the first two PASSED calls of a code. True when every code has made
-# exactly two calls.
-all_codes_called_twice() {
-  data_value "$PLAT" fault_report_counts | jq -e '[.[] | .passed // 0] | length > 0 and min == 2 and max == 2' >/dev/null
-}
-# One ordered read: the relay first, then the plugin's counts. A code called at most twice at the later
-# read was called at most twice at the earlier one, so a slow read cannot show a request of such a code.
-# True when at least one code was called once or twice and no such code has reached the service, and every
-# code with a delivered PASSED has been called at least three times.
-early_passed_held_back() {
+# The reporter's filter holds back the first two PASSED calls of a code. The relay reads the plugin's
+# call count of a code when the first PASSED request of it arrives (first_passed_calls); the plugin
+# counts a call before its report tick ends and the read waits for the tick, so the value is the
+# number of the call that was delivered or later. True when every code the plugin has called three
+# times has had a PASSED delivered.
+codes_called_thrice_delivered() {
   local relay counts
   relay=$(relay_json) || return 1
   counts=$(data_value "$PLAT" fault_report_counts) || return 1
   jq -en --argjson r "$relay" --argjson p "$counts" '
-    [$p | to_entries[] | select(.value.passed >= 1 and .value.passed <= 2) | .key] as $early
-    | [$r.codes | to_entries[] | select((.value.passed // 0) > 0) | .key] as $delivered
-    | ($early | length) > 0 and all($early[]; ($r.codes[.].passed // 0) == 0)
-      and all($delivered[]; ($p[.].passed // 0) >= 3)'
+    [$p | to_entries[] | select(.value.passed >= 3) | .key] as $late
+    | ($late | length) > 0 and all($late[]; ($r.first_passed_calls // {})[.] != null)'
+}
+# True when the relay has a read for every code it delivered a PASSED for, and every first delivery
+# came at the plugin's call 3 or later.
+first_deliveries_after_filter() {
+  local relay
+  relay=$(relay_json) || return 1
+  jq -en --argjson r "$relay" '
+    ($r.first_passed_calls // {}) as $f
+    | ($f | length) > 0 and all($f[]; . != null and . >= 3)
+      and all($r.codes | to_entries[] | select((.value.passed // 0) > 0) | .key; $f[.] != null)'
 }
 # Delivered requests of the seven battery health codes.
 battery_health_delivered() {
@@ -1090,21 +1095,21 @@ relay_exact_case() {
 }
 # What reaches the fault manager service, measured by a counting relay, against
 # what the plugin hands to the reporter.
-stage_12_service_load() { # [idle]: only the idle robot
+stage_12_service_load() { # [early|idle]: only the first box, or only the idle robot
   log "Stage 12: requests at the report_fault service"
   local r0 p0 r1 p1 r2 p2 rc0 base d
 
-  # The first two PASSED calls of each code never reach the service. A 3 s interval keeps a code at
-  # one or two calls for 6 s, long enough for a slow read to see it.
+  # The first two PASSED calls of each code never reach the service.
   box_reset
   PLUGIN_CFG=$CFG_BASE$'\nreport_interval_ms: 3000'
   RELAY_V=1
   box_start load_early
   ids husarion_ugv
   ugv_start main --model panther --rate 20
-  wait_for "every code has made two calls" 60 all_codes_called_twice
-  check "the first PASSED calls of the codes did not reach the service" early_passed_held_back
+  wait_for "every code the plugin called three times has had a PASSED delivered" 90 codes_called_thrice_delivered
+  check "every first PASSED delivery came at the plugin's call 3 or later" first_deliveries_after_filter
   box_stop
+  [ "${1:-}" != early ] || return 0
 
   # All flags false at 20 Hz: the reporter's local filter holds PASSED back for
   # the first reports of each code.
@@ -1946,6 +1951,7 @@ for s in $STAGES; do
     10) stage_10_reporter_model ;;
     11) stage_11_report_interval ;;
     12) stage_12_service_load ;;
+    12e) stage_12_service_load early ;;
     12i) stage_12_service_load idle ;;
     12r) relay_exact_case ;;
     13) stage_13_simulator ;;
