@@ -37,6 +37,7 @@
 # HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
 # HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
 # HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
+# HUSARION_SIM_CLOCK_WAIT_S      whole seconds, 1 to 3600, the start waits for Gazebo's /clock, default 180
 
 name: husarion-sim
 
@@ -74,6 +75,9 @@ services:
       additional_contexts:
         base: service:medkit-base
     image: ros2-medkit-husarion-ugv-example:local
+    # Compose stops medkit before gazebo: a stop waits for an open recording, and the recording
+    # needs Gazebo's /clock until it ends.
+    depends_on: [gazebo]
     # A stop waits for an open recording: the longest window (HUSARION_SIM_BAG_AFTER, 60 s),
     # the handler's 10 s margin and the bag write.
     stop_grace_period: 90s
@@ -86,6 +90,7 @@ services:
       HUSARION_SIM_BAG_MAX_PER_FAULT: ${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}
       HUSARION_SIM_BAG_COOLDOWN: ${HUSARION_SIM_BAG_COOLDOWN:-10}
       HUSARION_SIM_GATEWAY_STOP_S: ${HUSARION_SIM_GATEWAY_STOP_S:-10}
+      HUSARION_SIM_CLOCK_WAIT_S: ${HUSARION_SIM_CLOCK_WAIT_S:-180}
     # The gateway listens on all interfaces of its container without authentication
     # (server.allow_unauthenticated_remote in entry.sh) so that the agent container can reach
     # it. The port is published on the host's 127.0.0.1 only.
