@@ -123,8 +123,12 @@ Then query the gateway and the black-box:
      "{fault_code: 'DEMO_FAULT'}"
 
 With ``healing_enabled`` on, a recovery signal (e.g. an action transitioning to
-SUCCEEDED) clears the fault automatically. Log faults have no recovery signal, so
-``LOG_*`` faults do not auto-clear.
+SUCCEEDED) clears the fault automatically. A log line has no recovery signal, so
+a ``LOG_*`` fault does not auto-clear by default. To heal one, set the log
+bridge's ``heal_after_sec`` and list its code in ``heal_codes``: the bridge
+reports one PASSED once the line has not been logged for that long, and this
+preset's fault manager settings heal the fault on it. List only lines that
+repeat while their problem lasts; see :doc:`../config/log-bridge` (Healing).
 
 Bridge runtime cost and tuning
 ------------------------------

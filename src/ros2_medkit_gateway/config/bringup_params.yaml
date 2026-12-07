@@ -15,7 +15,9 @@ fault_manager:
     confirmation_threshold: -1
 
     # Heal on recovery so an action SUCCEEDED clears its fault (CONFIRMED -> HEALED).
-    # Note: log faults have no recovery signal, so LOG_* faults do not auto-clear.
+    # Log faults have no recovery signal, so a LOG_* fault does not auto-clear
+    # unless the log bridge sets heal_after_sec and lists its code in heal_codes;
+    # the bridge then sends one PASSED once the line stops, and these settings heal it.
     #
     # 0, not the parameter default of 3: healing costs healing_threshold minus the
     # counter the fault confirmed at, and the action bridge sends exactly one PASSED
