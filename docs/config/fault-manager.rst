@@ -954,6 +954,10 @@ quota and logs a warning; ``keep`` also deletes the recordings it was allowed to
 the new recording alone and deletes nothing. The log line of a drop names the path, the size, the
 quota and the reason.
 
+**The priority in the list.** ``~/list_rosbags`` and the gateway's ``GET .../bulk-data/rosbags``
+show each recording's priority (``priorities``, ``x-medkit.priority``): the rank above, read when the
+list is served. It is ``0`` without rules and while the configuration is invalid.
+
 **Open-time check.** When a fault whose rule says ``over_quota: drop`` confirms, and the recording
 is predicted not to fit, the recording is not started. The prediction is the stored bytes, less what the
 per-fault cap frees for that fault and what the fault's priority allows to evict, plus the bytes of

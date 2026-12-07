@@ -167,6 +167,10 @@ bool Ros2FaultServiceTransport::is_available() const {
          list_faults_client_->service_is_ready() && clear_fault_client_->service_is_ready();
 }
 
+std::string Ros2FaultServiceTransport::fault_manager_fqn() const {
+  return fault_manager_base_path_;
+}
+
 FaultResult Ros2FaultServiceTransport::report_fault(const std::string & fault_code, uint8_t severity,
                                                     const std::string & description, const std::string & source_id) {
   FaultResult result;
@@ -447,11 +451,12 @@ FaultResult Ros2FaultServiceTransport::get_rosbag(const std::string & fault_code
   return result;
 }
 
-FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_fqn) {
+FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_fqn, bool all_recordings) {
   FaultResult result;
 
   auto request = std::make_shared<ros2_medkit_msgs::srv::ListRosbags::Request>();
   request->entity_fqn = entity_fqn;
+  request->all_recordings = all_recordings;
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::ListRosbags>(
       list_rosbags_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
@@ -471,7 +476,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
     // match fault_codes is reported as a mismatch rather than silently truncated.
     const size_t n = response->fault_codes.size();
     if (response->recording_ids.size() != n || response->file_paths.size() != n || response->formats.size() != n ||
-        response->durations_sec.size() != n || response->sizes_bytes.size() != n ||
+        response->durations_sec.size() != n || response->sizes_bytes.size() != n || response->priorities.size() != n ||
         response->created_at_ns.size() != n) {
       result.success = false;
       result.error_message = "ListRosbags response has mismatched array sizes (fault_codes=" + std::to_string(n) +
@@ -480,6 +485,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
                              ", formats=" + std::to_string(response->formats.size()) +
                              ", durations_sec=" + std::to_string(response->durations_sec.size()) +
                              ", sizes_bytes=" + std::to_string(response->sizes_bytes.size()) +
+                             ", priorities=" + std::to_string(response->priorities.size()) +
                              ", created_at_ns=" + std::to_string(response->created_at_ns.size()) + ")";
       return result;
     }
@@ -491,6 +497,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
                          {"format", response->formats[i]},
                          {"duration_sec", response->durations_sec[i]},
                          {"size_bytes", response->sizes_bytes[i]},
+                         {"priority", response->priorities[i]},
                          {"created_at_ns", response->created_at_ns[i]}});
     }
     result.data = {{"rosbags", rosbags}};

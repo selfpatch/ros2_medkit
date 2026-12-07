@@ -183,8 +183,11 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
   ros2_medkit_gateway::FaultResult get_rosbag(const std::string & /*fault_code*/) override {
     return {false, json::object(), "not implemented"};
   }
-  ros2_medkit_gateway::FaultResult list_rosbags(const std::string & /*entity_fqn*/) override {
+  ros2_medkit_gateway::FaultResult list_rosbags(const std::string & /*entity_fqn*/, bool /*all_recordings*/) override {
     return {false, json::object(), "not implemented"};
+  }
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
   }
   bool wait_for_services(std::chrono::duration<double> /*timeout*/) override {
     return true;

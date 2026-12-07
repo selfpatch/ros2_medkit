@@ -176,6 +176,18 @@ bool fault_in_source_scope(const nlohmann::json & fault, const std::set<std::str
   return true;
 }
 
+bool fault_reported_by_any(const nlohmann::json & fault, const std::set<std::string> & source_fqns) {
+  if (!fault.contains("reporting_sources") || !fault["reporting_sources"].is_array()) {
+    return false;
+  }
+  for (const auto & src : fault["reporting_sources"]) {
+    if (src.is_string() && source_fqns.count(src.get<std::string>()) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 nlohmann::json filter_faults_by_sources(const nlohmann::json & faults_array,
                                         const std::set<std::string> & source_fqns) {
   nlohmann::json filtered = nlohmann::json::array();

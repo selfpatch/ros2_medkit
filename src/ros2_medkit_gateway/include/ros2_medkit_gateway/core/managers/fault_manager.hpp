@@ -90,8 +90,12 @@ class FaultManager {
   /// Get rosbag file info for a fault.
   FaultResult get_rosbag(const std::string & fault_code);
 
-  /// Get all rosbag files for an entity (batch operation).
-  FaultResult list_rosbags(const std::string & entity_fqn);
+  /// Get all rosbag files for an entity (batch operation). With @p all_recordings, every
+  /// stored recording; @p entity_fqn is then ignored.
+  FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings);
+
+  /// FQN of the fault manager node (forwards to transport).
+  std::string fault_manager_fqn() const;
 
   /// Check if fault manager services are available.
   bool is_available() const;

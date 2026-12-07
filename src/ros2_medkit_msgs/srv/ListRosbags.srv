@@ -20,12 +20,17 @@
 # Request fields
 
 # Entity FQN (fully qualified name) to filter rosbags by.
-# Matches against fault reporting_sources using prefix matching.
+# A row is returned when one of its fault's reporting_sources equals it exactly.
 string entity_fqn
+
+# True: every stored recording, whatever reported its faults. entity_fqn is then
+# ignored and may be empty.
+bool all_recordings
 ---
 # Response fields
 
-# True if the request was processed successfully.
+# True if the request was processed successfully. The arrays below are meaningful
+# only when it is true: a failed request may leave them partly filled.
 bool success
 
 # Fault codes for each rosbag (parallel array with other fields).
@@ -47,6 +52,12 @@ float64[] durations_sec
 
 # Per recording, the same figure as GetRosbag size_bytes.
 uint64[] sizes_bytes
+
+# Retention priority of each recording, parallel to fault_codes. Rows of one
+# recording repeat the same value. The highest priority of every fault linked to
+# the recording, also faults this entity did not report, from each fault's current
+# severity. 0 unless the retention configuration is valid.
+int64[] priorities
 
 # When each recording was made, nanoseconds since the epoch.
 # One fault keeps several recordings, so this is what separates one occurrence from

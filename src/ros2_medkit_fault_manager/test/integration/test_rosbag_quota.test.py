@@ -1154,6 +1154,10 @@ class TestRosbagQuota(RetentionCase):
             with self.fm_run(**base, **{'snapshots.rosbag.auto_cleanup': False}) as fm:
                 self.assertIsNotNone(fm.wait_line(r'Invalid rosbag retention configuration'))
                 stored = {code: self.record(fm, code, 2) for code in ('DEG_A', 'DEG_B', 'DEG_C')}
+                listed = self.client.list_rosbags('', all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertEqual(sorted(listed.fault_codes), ['DEG_A', 'DEG_B', 'DEG_C'])
+                self.assertEqual(list(listed.priorities), [0] * len(listed.fault_codes))
                 path, kept = self.record_growing(fm, 'DEG_NEW', 2)
                 self.assertFalse(kept)
                 self.assertFalse(os.path.exists(path))
