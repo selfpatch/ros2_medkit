@@ -83,6 +83,7 @@ COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/test/sim/report_relay.py /
 COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/test/sim/stale_probe.py /opt/husarion/stale_probe.py
 COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/test/sim/burst_probe.py /opt/husarion/burst_probe.py
 COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/test/sim/edge_probe.py /opt/husarion/edge_probe.py
+COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/test/sim/resume_probe.py /opt/husarion/resume_probe.py
 COPY src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/docker/integration/entry.sh /opt/husarion/entry.sh
 RUN useradd --create-home --uid 1500 medkit \
  && mkdir -p /home/medkit/.ros /var/lib/ros2_medkit && chown medkit:medkit /home/medkit /home/medkit/.ros /var/lib/ros2_medkit \

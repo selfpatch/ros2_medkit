@@ -448,7 +448,12 @@ codes_called_thrice_delivered() {
   counts=$(data_value "$PLAT" fault_report_counts) || return 1
   jq -en --argjson r "$relay" --argjson p "$counts" '
     [$p | to_entries[] | select(.value.passed >= 3) | .key] as $late
-    | ($late | length) > 0 and all($late[]; ($r.first_passed_calls // {})[.] != null)'
+    | ($r.first_passed_calls // {}) as $f
+    | ($late | length) > 0 and all($late[]; . as $c | $f | has($c))'
+}
+# True when no read of the plugin count for a first delivery failed.
+first_delivery_reads_ok() {
+  relay_json | jq -e '(.first_passed_read_errors // {}) | length == 0' >/dev/null
 }
 # True when the relay has a read for every code it delivered a PASSED for, and every first delivery
 # came at the plugin's call 3 or later.
@@ -1107,6 +1112,7 @@ stage_12_service_load() { # [early|idle]: only the first box, or only the idle r
   ids husarion_ugv
   ugv_start main --model panther --rate 20
   wait_for "every code the plugin called three times has had a PASSED delivered" 90 codes_called_thrice_delivered
+  check "every read of the plugin count at a first delivery succeeded" first_delivery_reads_ok
   check "every first PASSED delivery came at the plugin's call 3 or later" first_deliveries_after_filter
   box_stop
   [ "${1:-}" != early ] || return 0
@@ -1896,42 +1902,64 @@ stage_20_battery_unknown() {
   box_stop
 }
 
-# The driver topic stops while both drivers are present and comes back without the rear driver. A report
-# tick between the first message and the plugin's next check must send nothing for the rear driver: no
-# PASSED for its missing code and no flag from before the outage. A tick lands in that window with a
-# chance of about 90 % at a 100 ms report interval and a 500 ms check period, so the cycle repeats.
+# The driver topic stops while both drivers are present and comes back without the rear driver. The
+# message that ends the gap decides which drivers are missing, before a report tick can send the
+# state the rear driver had before it. The plugin's check tick (every 500 ms at a stale timeout of
+# 2000 ms) is the only observer of a stopped source, so resume_probe.py counts time from a check
+# tick that shows as the first FAILED call of a stale code and ends the gap at a chosen offset:
+#  - the gap ends before the next check tick, which has not seen the stale topic yet (the
+#    battery topic stops first, and its stale code marks the tick; the driver topic stops 0.1 s
+#    later and comes back 2.15 s after the tick);
+#  - the check tick has seen the stale topic (its own stale code marks the tick; the topic comes
+#    back 0.2 s after it).
+# Report ticks run every 100 ms, so one falls between the message and the next check tick. The
+# probe reads the relay 0.06 s after the message: nothing for the rear driver may reach the fault
+# manager's service after that.
+resume_cycle() { # <label> <tick code> <setup patch> <steps> <jq condition on the probe result>
+  local label="$1" code="$2" setup="$3" steps="$4" cond="$5" res pm fo bp
+  ugv_patch main '{"publish": {"battery": true, "driver_state": true}, "drivers": {"rear": {"voltage": 40.5, "fault_flag": {"overheat": true}}}}'
+  pm=$(relay_count passed REAR_DRIVER_STATE_MISSING)
+  fo=$(relay_count failed REAR_DRIVER_OVERHEAT)
+  bp=$(report_count PASSED BATTERY_STATE_STALE)
+  wait_for "$label: both drivers are present and the rear driver's state reaches the service" 40 \
+    "[ \"\$(relay_count passed REAR_DRIVER_STATE_MISSING)\" -gt $pm ] && [ \"\$(relay_count failed REAR_DRIVER_OVERHEAT)\" -gt $fo ] && [ \"\$(report_count PASSED BATTERY_STATE_STALE)\" -gt $bp ]"
+  docker exec "$C" rm -f /tmp/resume_probe.json
+  ugv_patch main "$setup"
+  docker exec -d "$C" python3 /opt/husarion/resume_probe.py --ctl-dir /tmp/ctl_main --component "$PLAT" \
+    --event-code "$code" --steps "$steps" --codes '["REAR_DRIVER_STATE_MISSING", "REAR_DRIVER_OVERHEAT"]' \
+    --out /tmp/resume_probe.json
+  wait_for "$label: the probe ended the gap" 60 "docker exec $C test -e /tmp/resume_probe.json"
+  res=$(docker exec "$C" cat /tmp/resume_probe.json)
+  log "$label: $res"
+  check "$label: the gap ended in the window the cycle is about" "jq -e '$cond' <<<'$res'"
+  wait_for "$label: the rear driver's missing code reaches the service as FAILED" 40 \
+    "[ \"\$(relay_count failed REAR_DRIVER_STATE_MISSING)\" -gt $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.failed' <<<"$res") ]"
+  check "$label: no PASSED for the rear driver's missing code reached the service after the first message" \
+    "[ \"\$(relay_count passed REAR_DRIVER_STATE_MISSING)\" = $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.passed' <<<"$res") ]"
+  check "$label: the rear driver's flag from before the gap did not reach the service again" \
+    "[ \"\$(relay_count failed REAR_DRIVER_OVERHEAT)\" = $(jq -r '.relay.REAR_DRIVER_OVERHEAT.failed' <<<"$res") ]"
+}
 stage_21_stale_resume() {
-  log "Stage 21: the first message after a stale period decides which drivers are missing"
-  local cycle base p0 f0 m0
+  log "Stage 21: every driver state message decides which drivers are missing"
+  local cycle
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 2000\nreport_interval_ms: 100'
+  RELAY_V=1
   box_start resume_missing
   ids husarion_ugv
   ugv_start main --model panther --rate 20
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree exists" 30 "has_component $REAR"
-  for cycle in 1 2 3 4 5; do
-    ugv_patch main '{"drivers": {"rear": {"voltage": 40.5, "fault_flag": {"overheat": true}}}}'
-    base=$(report_count PASSED REAR_DRIVER_STATE_MISSING)
-    f0=$(report_count FAILED REAR_DRIVER_OVERHEAT)
-    wait_for "cycle $cycle: both drivers present, the rear driver's flag is reported" 40 \
-      "[ \"\$(report_count FAILED REAR_DRIVER_OVERHEAT)\" -gt $f0 ] && [ \"\$(report_count PASSED REAR_DRIVER_STATE_MISSING)\" -gt $base ]"
-    ugv_patch main '{"publish": {"driver_state": false}}'
-    base=$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)
-    wait_for "cycle $cycle: the driver topic is stale and two report ticks ran" 40 \
-      "[ \"\$(report_count FAILED PLATFORM_DRIVER_STATE_STALE)\" -ge $((base + 2)) ]"
-    p0=$(report_count PASSED REAR_DRIVER_STATE_MISSING)
-    f0=$(report_count FAILED REAR_DRIVER_OVERHEAT)
-    m0=$(report_count FAILED REAR_DRIVER_STATE_MISSING)
-    ugv_patch main '{"drivers": {"rear": null}, "publish": {"driver_state": true}}'
-    wait_for "cycle $cycle: the topic is back without the rear driver: its missing code is reported FAILED" 40 \
-      "[ \"\$(report_count FAILED REAR_DRIVER_STATE_MISSING)\" -gt $m0 ]"
-    check "cycle $cycle: no PASSED for the rear driver's missing code after the outage" \
-      "[ \"\$(report_count PASSED REAR_DRIVER_STATE_MISSING)\" = $p0 ]"
-    check "cycle $cycle: the rear driver's flag from before the outage was not reported again" \
-      "[ \"\$(report_count FAILED REAR_DRIVER_OVERHEAT)\" = $f0 ]"
+  for cycle in 1 2 3; do
+    resume_cycle "gap ends before the next check tick, cycle $cycle" BATTERY_STATE_STALE \
+      '{"publish": {"battery": false}}' \
+      '[[0.1, "{\"publish\": {\"driver_state\": false}}"], [2.15, "{\"drivers\": {\"rear\": null}, \"publish\": {\"driver_state\": true}}"]]' \
+      '.gap > 2.03 and .message < 2.26'
+    resume_cycle "gap ends after a check tick saw the stale topic, cycle $cycle" PLATFORM_DRIVER_STATE_STALE \
+      '{"publish": {"driver_state": false}}' \
+      '[[0.2, "{\"drivers\": {\"rear\": null}, \"publish\": {\"driver_state\": true}}"]]' \
+      '.message < 0.30'
   done
-  wait_for "REAR_DRIVER_STATE_MISSING is CONFIRMED" 40 "fault_is $REAR REAR_DRIVER_STATE_MISSING CONFIRMED"
   box_stop
 }
 
