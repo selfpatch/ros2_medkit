@@ -94,8 +94,9 @@ class RosbagCapture {
 
   /// Subscribe a topic for capture with a known message type. A type that failed
   /// for this topic before is not tried again (and not logged again) until the
-  /// topic's type changes or the capture restarts. Returns whether the topic is
-  /// subscribed now. Used by the discovery path; exposed for unit testing.
+  /// topic's type changes or start() runs again (in the fault manager node that is
+  /// a restart of the node). Returns whether the topic is subscribed now. Used by the discovery path; exposed for unit
+  /// testing.
   bool subscribe_with_type(const std::string & topic, const std::string & msg_type);
 
   /// Start the ring buffer recording

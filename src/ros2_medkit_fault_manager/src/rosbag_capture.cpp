@@ -729,7 +729,8 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
   // fails the same way on every try. The discovery timer retries unsubscribed
   // topics every 500 ms for the whole run in the broad modes, so retrying it
   // would log the same WARN twice a second per topic, forever. Retry only when
-  // the topic's type changes, or after a restart of the capture.
+  // the topic's type changes, or when start() runs again (a fault manager restart).
+  // In the fixed modes the bounded retry gives up on the topic after 10 s anyway.
   const auto known = unloadable_types_.find(topic);
   if (known != unloadable_types_.end() && known->second == msg_type) {
     RCLCPP_DEBUG(node_->get_logger(), "Not retrying '%s': its type %s could not be subscribed", topic.c_str(),

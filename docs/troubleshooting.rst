@@ -206,10 +206,13 @@ The fault manager records a topic only if it can load the topic's message type,
 from the environment it was started in, the same as the gateway above. A
 container image or workspace without the robot's message packages (``nav2_msgs``
 here) cannot record those topics. The fault manager logs this once per topic and
-type and stops trying that topic; the other topics are recorded as usual. It
-tries again when the topic's type changes or the capture restarts. To record the
-topic, start the fault manager in an environment that has the package, the same
-way as for the gateway above.
+type and stops trying that topic; the other topics are recorded as usual. In the
+``all``, ``auto`` and ``entity`` modes it tries again when the topic's type
+changes. In the ``config`` and ``explicit`` modes and with a topic list it gives
+up on the topic after 10 s and logs one more warning that lists the topics it
+gave up on. A restart of the fault manager tries every topic
+again. To record the topic, start the fault manager in an environment that has
+the package, the same way as for the gateway above.
 
 **CORS errors in browser**
 
