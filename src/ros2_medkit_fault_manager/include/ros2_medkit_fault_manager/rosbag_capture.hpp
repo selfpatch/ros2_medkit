@@ -335,7 +335,8 @@ class RosbagCapture {
   /// Both finalisation paths end here, so a bag that cannot be looked up never
   /// survives on disk: retrieval is keyed by fault code and the quota enumerates
   /// rows, so a directory with no row is unreachable, uncounted, and can never be
-  /// evicted to make room.
+  /// evicted to make room. Except a store in doubt: it returns no paths, the new
+  /// directory stays, and a cap victim's directory can stay when the commit was applied.
   ///
   /// The decisions are core::RosbagRetention::store(). The bag is discarded here when
   /// every fault of it is cleared or the store failed, and nothing else. A failed quota
@@ -349,9 +350,10 @@ class RosbagCapture {
   /// into a log with the bag already orphaned.
   ///
   /// A recording the quota refused (core::StoreResult::kDroppedOverQuota) is removed here too,
-  /// and logged once the directory is gone.
+  /// and logged once the directory is gone. A store in doubt (core::StoreResult::kInDoubt) keeps
+  /// the bag and logs one warning: its rows may be committed.
   ///
-  /// @return True when the rows are durable.
+  /// @return True when the rows are known to be durable.
   bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path);
 
   /// Whether the operator asked this fault code to keep a recording history.

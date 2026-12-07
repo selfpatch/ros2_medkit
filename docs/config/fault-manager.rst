@@ -54,7 +54,7 @@ A request that the storage refuses fails alone, and the node keeps running. Exam
 process holds the SQLite database longer than the 5 s busy timeout, a read fails, or PostgreSQL
 rejects a statement. Every write is one transaction: a refused write changes nothing. The one
 exception is a PostgreSQL commit whose outcome is unknown, described below for ``ReportFault``
-and ``ClearFault``.
+and ``ClearFault``, and in `PostgreSQL Storage`_ for the metadata of a recording.
 
 - A service that has an error field answers ``success=false`` and ``Fault storage unavailable:``
   with the reason. A read that fails is answered this way too, never as "not found" or as an
@@ -195,6 +195,13 @@ While there is no storage, a service that has an error field answers ``Fault sto
 reclassification of HEALED faults run only at startup, so they are skipped when the server cannot
 be reached then. Snapshot capture starts with the first answer of the server. The bags of a fault
 cleared while the server cannot be reached are not deleted then.
+
+A connection lost during the commit of a recording's metadata keeps the recording, because its row
+may be stored. If the row was not stored, the directory stays on disk, not listed and not counted
+against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. When the connection
+is lost while ``GetRosbag`` or ``ListRosbags`` removes the rows of a recording whose directory is
+gone, the node keeps running: ``GetRosbag`` answers that the file is missing, ``ListRosbags``
+answers without that recording, and the next request removes what is left.
 
 Report Queue
 ~~~~~~~~~~~~
@@ -817,7 +824,9 @@ written (unwritable ``storage_path``, missing storage backend), no recording is
 opened and no metadata entry is stored.
 
 A capture never leaves a row pointing at a bag that is not there, and never leaves a
-bag that no row points at. If the metadata cannot be stored, the recording is
+bag that no row points at, except after a connection lost during the commit with PostgreSQL
+(see `PostgreSQL Storage`_) and when the removal of a discarded bag fails (logged with the
+path). If the metadata cannot be stored, the recording is
 discarded with it: nothing could reach that bag anyway, since retrieval is keyed by
 fault code and the quota is computed from rows, so it would sit on disk unreachable
 and uncounted. If the quota sweep that follows fails instead, the bag and its rows

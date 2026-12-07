@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -213,6 +214,15 @@ struct RosbagApplyResult {
   /// Each path whose last link the call removed, once, in ascending order. A path another link
   /// still references is not listed. The caller decides what to do with the directory.
   std::vector<std::string> orphaned_paths;
+};
+
+/// Thrown by FaultStorage::apply_rosbag_changes() when a commit was sent and the storage cannot tell
+/// whether it was applied: the rows may or may not have changed.
+class RosbagCommitInDoubt : public std::runtime_error {
+ public:
+  explicit RosbagCommitInDoubt(const std::string & detail)
+    : std::runtime_error("the commit outcome is unknown: " + detail) {
+  }
 };
 
 /// Check the precondition of FaultStorage::apply_rosbag_changes() the same way in every backend.
@@ -426,7 +436,8 @@ class FaultStorage {
   /// Apply a set of rosbag row changes in one transaction. The only write of the rosbag rows;
   /// core::RosbagRetention makes every retention decision on top of it.
   ///
-  /// - All or nothing: when anything throws, no row has changed.
+  /// - All or nothing: when anything throws, no row has changed. Except RosbagCommitInDoubt: the rows
+  ///   may then be either way.
   /// - Applies no per-fault cap.
   /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
   /// - Precondition: the set never inserts and removes the same link, directly or through

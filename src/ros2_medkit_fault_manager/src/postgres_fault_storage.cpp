@@ -299,6 +299,9 @@ auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
       if (!db_conn_ || !db_conn_->is_open()) {
         fail_round(error);
       }
+      if (in_doubt == InDoubt::kRosbag) {
+        throw RosbagCommitInDoubt(std::string(what) + ": " + error);
+      }
       throw FaultStorage::CommitInDoubtException(std::string(what) + ": the commit outcome is unknown: " + error);
     } catch (const std::exception & e) {
       throw_transaction_failure(what, redact(e.what()));
@@ -1158,7 +1161,7 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
   std::lock_guard<std::mutex> lock(mutex_);
 
   RosbagApplyResult result;
-  result.orphaned_paths = run_in_transaction("apply_rosbag_changes", [&](pqxx::work & tx) {
+  const auto apply = [&](pqxx::work & tx) {
     std::set<std::string> candidates;
     for (const auto & link : changes.remove) {
       auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 RETURNING file_path",
@@ -1196,7 +1199,8 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       }
     }
     return orphaned;
-  });
+  };
+  result.orphaned_paths = run_in_transaction("apply_rosbag_changes", apply, InDoubt::kRosbag);
   return result;
 }
 

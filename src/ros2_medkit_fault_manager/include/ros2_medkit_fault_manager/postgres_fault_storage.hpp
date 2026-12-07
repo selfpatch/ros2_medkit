@@ -131,6 +131,7 @@ class PgFaultStorage : public FaultStorage {
   enum class InDoubt {
     kAsFailure,  ///< Like any other failure
     kReport,     ///< As FaultStorage::CommitInDoubtException, without a retry
+    kRosbag,     ///< As RosbagCommitInDoubt, without a retry
   };
 
   /// Run @p fn in one transaction and commit. On a broken connection, reconnect and run it again. Caller holds mutex_.
