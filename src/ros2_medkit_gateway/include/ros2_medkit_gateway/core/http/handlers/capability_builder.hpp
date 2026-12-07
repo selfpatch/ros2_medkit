@@ -19,6 +19,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/dto/entity_capability.hpp"
 
 namespace ros2_medkit_gateway {
@@ -103,6 +104,15 @@ class CapabilityBuilder {
   static std::vector<dto::EntityCapability> build_capabilities(const std::string & entity_type,
                                                                const std::string & entity_id,
                                                                const std::vector<Capability> & capabilities);
+
+  /**
+   * @brief The collections and relations an entity type has, before anything
+   *        it does not serve is removed, in the order the entity lists them.
+   *
+   * Defined here, away from the HTTP headers: glibc's <arpa/nameser_compat.h>,
+   * which httplib pulls in through <resolv.h>, defines `STATUS` as a macro.
+   */
+  static std::vector<Capability> type_capabilities(SovdEntityType type);
 
   /**
    * @brief Convert capability enum to string name.
