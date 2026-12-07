@@ -365,9 +365,8 @@ class RouteEntry {
   ///
   /// The lock CRUD's own `X-Client-Id` is declared with plain `header_param()`
   /// and stays: with locking on those routes are served and documented, and
-  /// with it off they are not supported and out of the document altogether
-  /// (issue #797). Their header is the lock API's own input rather than a claim about how locks
-  /// affect some other route.
+  /// with it off they are not supported and out of the document altogether. Their header is the lock API's own input
+  /// rather than a claim about how locks affect some other route.
   RouteEntry & lock_client_header(const std::string & desc);
 
   /// Declare the `X-Medkit-No-Fan-Out` request header this route reads.

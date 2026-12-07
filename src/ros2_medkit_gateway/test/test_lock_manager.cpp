@@ -962,3 +962,28 @@ TEST(PluginContextIdOnlyLock, RefusedOnAnIdTwoTypesHoldInEverySnapshot) {
     EXPECT_GE(refreshes.load(), kRefreshes) << "the attempts crossed only " << refreshes.load() << " cache refreshes";
   }
 }
+
+// A plugin collection registered for some entities only: entity_capability_names
+// lists it for their type, so /docs of the other entities of that type leaves it out.
+TEST(PluginContextEntityCapabilityNames, ListsTypedNamesOfTheTypeAndEveryIdOnlyName) {
+  ThreadSafeEntityCache cache;
+  CacheAndLockServices services(cache, nullptr);
+  auto ctx = make_core_plugin_context(services);
+
+  ctx->register_entity_capability(SovdEntityType::APP, "a", "x-typed");
+  ctx->register_entity_capability(SovdEntityType::APP, "b", "x-typed");
+  ctx->register_entity_capability(SovdEntityType::COMPONENT, "c", "x-component-only");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  ctx->register_entity_capability("a", "x-by-id");
+#pragma GCC diagnostic pop
+  ctx->register_capability(SovdEntityType::APP, "x-whole-type");
+
+  const auto names = ctx->entity_capability_names(SovdEntityType::APP);
+  EXPECT_EQ(std::set<std::string>(names.begin(), names.end()), (std::set<std::string>{"x-typed", "x-by-id"}));
+  EXPECT_EQ(names.size(), 2u) << "a name registered for two entities is listed once";
+
+  const auto component_names = ctx->entity_capability_names(SovdEntityType::COMPONENT);
+  EXPECT_EQ(std::set<std::string>(component_names.begin(), component_names.end()),
+            (std::set<std::string>{"x-component-only", "x-by-id"}));
+}

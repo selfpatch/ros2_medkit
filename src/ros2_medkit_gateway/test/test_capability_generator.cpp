@@ -381,6 +381,42 @@ TEST_F(CapabilityGeneratorTest, EntityDocumentOffersNoCollectionWithoutARoute) {
   }
 }
 
+// A collection a plugin registered for some entities only is offered in the
+// /docs of those entities and left out of the others'. A plugin collection no
+// entity registered is kept, as any plugin route.
+TEST_F(CapabilityGeneratorTest, EntityDocumentOffersAPerEntityPluginCollectionOnlyWhereRegistered) {
+  const std::string component_id = first_component_id(*node_);
+  ASSERT_FALSE(component_id.empty()) << "no component discovered - the assertions below would prove nothing";
+  const std::string entity_path = "/components/" + component_id;
+  const std::string vendor_path = entity_path + "/x-vendor-diag";
+  seed_get_no_summary(*route_registry_, "/components/{component_id}/x-vendor-diag", "Vendor");
+  auto * plugin_ctx = node_->get_plugin_manager()->get_context();
+  ASSERT_NE(plugin_ctx, nullptr);
+  // A registration does not change the entity cache generation the document
+  // cache is keyed on (a plugin registers while discovery runs), so each step
+  // asks a new generator.
+  const auto fresh_document = [this, &entity_path]() {
+    CapabilityGenerator generator(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                  node_->get_parameter("server.host").as_string(),
+                                  node_->get_parameter("server.port").as_int());
+    return generator.generate(entity_path);
+  };
+
+  auto unregistered = fresh_document();
+  ASSERT_TRUE(unregistered.has_value());
+  EXPECT_TRUE(unregistered->at("paths").contains(vendor_path)) << "a plugin route no entity registered is kept";
+
+  plugin_ctx->register_entity_capability(SovdEntityType::COMPONENT, component_id + "_other", "x-vendor-diag");
+  auto elsewhere = fresh_document();
+  ASSERT_TRUE(elsewhere.has_value());
+  EXPECT_FALSE(elsewhere->at("paths").contains(vendor_path)) << "registered for another component only";
+
+  plugin_ctx->register_entity_capability(SovdEntityType::COMPONENT, component_id, "x-vendor-diag");
+  auto own = fresh_document();
+  ASSERT_TRUE(own.has_value());
+  EXPECT_TRUE(own->at("paths").contains(vendor_path)) << "registered for this component too";
+}
+
 // data-categories and data-groups are registered with `.only_status(501, ...)`,
 // so the sub-document must not offer a success a client can never observe. It
 // used to fall through to a generic listing that declared a 200.

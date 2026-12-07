@@ -367,6 +367,24 @@ std::vector<std::string> CorePluginContext::get_type_capabilities(SovdEntityType
   return {};
 }
 
+std::vector<std::string> CorePluginContext::entity_capability_names(SovdEntityType entity_type) const {
+  std::vector<std::string> names;
+  std::lock_guard<std::mutex> lock(capabilities_mutex_);
+  for (const auto & [ref, caps] : entity_capabilities_) {
+    if (ref.type == entity_type) {
+      for (const auto & name : caps) {
+        add_unique(names, name);
+      }
+    }
+  }
+  for (const auto & [id, caps] : untyped_entity_capabilities_) {
+    for (const auto & name : caps) {
+      add_unique(names, name);
+    }
+  }
+  return names;
+}
+
 std::vector<std::string> CorePluginContext::get_entity_capabilities(const std::string & entity_id) const {
   std::vector<SovdEntityType> holders;
   auto type = resolve_bare_id(entity_id, "get_entity_capabilities", holders);

@@ -697,7 +697,7 @@ class TestTriggersData(GatewayTestCase):
 class TestTriggersDisabled(GatewayTestCase):
     """Trigger routes on a gateway launched with ``triggers.enabled: false``.
 
-    With the trigger manager absent triggers are not supported (issue #797):
+    With the trigger manager absent triggers are not supported:
     every trigger route answers 404 ``x-medkit-resource-not-supported`` before
     any handler runs, and nothing describes them. The handlers are never
     constructed, so every assertion also proves the route never reaches one.
