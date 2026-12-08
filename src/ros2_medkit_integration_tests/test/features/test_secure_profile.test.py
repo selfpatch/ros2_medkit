@@ -30,9 +30,8 @@ import base64
 import http.client
 import json
 import os
-import select
+import re
 import shutil
-import signal
 import ssl
 import subprocess
 import tempfile
@@ -43,6 +42,7 @@ from ament_index_python.packages import get_package_share_directory
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_test_port
@@ -145,63 +145,32 @@ def generate_test_description():
     return launch.LaunchDescription([resident, launch_testing.actions.ReadyToTest()]), {}
 
 
-class _Gateway:
+class _Gateway(ManagedProcess):
     """A gateway_node started from the secure file; `rc` is its exit code if it ended early."""
 
     def __init__(self, env=None, extra_args=(), certs=True, timeout=90):
         self.port = _port()
         # Overrides: the port is the test's, the certificate paths are the generated pair
         # (the file's /etc/ros2_medkit/certs does not exist on a test host).
-        self.command = ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
-                        '--params-file', SECURE_FILE, '-p', f'server.port:={self.port}']
+        command = ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
+                   '--params-file', SECURE_FILE, '-p', f'server.port:={self.port}']
         if certs:
-            self.command += ['-p', f'server.tls.cert_file:="{SRV_CRT}"',
-                             '-p', f'server.tls.key_file:="{SRV_KEY}"']
-        self.command += list(extra_args)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self.env.update({'MEDKIT_JWT_SECRET': JWT_SECRET, 'MEDKIT_CLIENTS': CLIENTS}
-                        if env is None else env)
+            command += ['-p', f'server.tls.cert_file:="{SRV_CRT}"',
+                        '-p', f'server.tls.key_file:="{SRV_KEY}"']
+        command += list(extra_args)
+        child_env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        child_env.update({'MEDKIT_JWT_SECRET': JWT_SECRET, 'MEDKIT_CLIENTS': CLIENTS}
+                         if env is None else env)
+        super().__init__(command, env=child_env, name='gateway_node', stop_timeout=20)
         self.timeout = timeout
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
-
-    @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
 
     def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                self._process.wait(timeout=15)
-                self.rc = self._process.returncode
-                break
-            self._chunks.append(chunk)
-            if READY_LINE.encode() in b''.join(self._chunks[-2:]):
-                self.ready = True
-                break
+        super().__enter__()
+        seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
+        self.ready = seen is not None
         return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._process.poll() is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
-        return False
 
 
 def _context(max_version=None, cert=None):

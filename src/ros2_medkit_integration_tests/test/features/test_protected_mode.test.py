@@ -27,7 +27,7 @@ bind exits instead of announcing itself.
 
 import errno
 import os
-import select
+import re
 import shutil
 import signal
 import socket
@@ -39,6 +39,7 @@ import unittest
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 import requests
 
@@ -426,86 +427,52 @@ sys.stdin.read()
         return False
 
 
-class _Process:
+class _Process(ManagedProcess):
     """A subprocess whose output is read until the ready line, or until it exits.
 
     `rc` is the exit code when the process ended before the ready line, else
-    None. Leaving the block kills the process group.
+    None. Leaving the block ends the process group.
     """
 
     def __init__(self, testcase, command, env_extra=None, timeout=60, port=None, until=READY_LINE):
         self.testcase = testcase
-        self.command = command
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self.env.update(env_extra or {})
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        env.update(env_extra or {})
+        super().__init__(command, env=env, name=os.path.basename(command[0]), stop_timeout=20)
         self.timeout = timeout
         self.until = until
-        self.wait_seen_at = None
-        self.exit_at = None
         self.port = port if port is not None else PORT
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
 
     @property
-    def pid(self):
-        return self._process.pid
+    def wait_seen_at(self):
+        """Return when the bind-wait line was read, or None."""
+        seen = self.wait_for_line(re.escape(WAIT_LINE), 0)
+        return None if seen is None else seen.at
 
     @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
-
-    def _read_until(self, marker):
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                if self.exit_at is None:
-                    self.exit_at = time.monotonic()
-                return 'exit'
-            self._chunks.append(chunk)
-            if self.wait_seen_at is None and WAIT_LINE.encode() in b''.join(self._chunks[-2:]):
-                self.wait_seen_at = time.monotonic()
-            if marker.encode() in b''.join(self._chunks[-2:]):
-                return 'marker'
-        return 'deadline'
+    def exit_at(self):
+        """Return when the output ended, or None."""
+        return self.eof_at
 
     def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True)
-        outcome = self._read_until(self.until)
+        super().__enter__()
+        _, self.rc = self.wait_for_line_or_exit(re.escape(self.until), self.timeout)
         self.ready = READY_LINE in self.output
-        if outcome == 'exit':
-            self._process.wait(timeout=15)
-            self.rc = self._process.returncode
         return self
 
     def wait_exit(self, timeout=90):
         """Read until the process ends; return its exit code."""
         if self.rc is not None:
             return self.rc
-        outcome = self._read_until('\0never')
-        self.testcase.assertEqual(outcome, 'exit', f'still running: {self.output[-400:]}')
-        self._process.wait(timeout=timeout)
-        self.rc = self._process.returncode
+        rc = super().wait_exit(self.timeout + timeout)
+        self.testcase.assertIsNotNone(rc, f'still running: {self.output[-400:]}')
+        self.testcase.assertIsNotNone(
+            self.eof_at,
+            f'exited, but a process left behind holds its output: {self.output[-400:]}')
+        self.rc = rc
         return self.rc
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.rc is None and self._process.poll() is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
-        return False
 
     def assert_refused(self, host, reason=REFUSAL_OFF):
         t = self.testcase

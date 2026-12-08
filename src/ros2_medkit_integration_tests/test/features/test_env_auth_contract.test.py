@@ -32,17 +32,15 @@ import base64
 import hashlib
 import hmac
 import os
-import select
+import re
 import shutil
-import signal
-import subprocess
 import tempfile
-import time
 import unittest
 
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 import requests
 
@@ -256,49 +254,29 @@ def _assert_no_secret(testcase, output):
         testcase.assertNotIn(secret, output, f'a secret reached the output: {secret[:8]}...')
 
 
-class _Gateway:
+class _Gateway(ManagedProcess):
     """A `gateway_node` subprocess on the sweep port, started with this environment.
 
     ``rc`` is None when the gateway announced itself ready (or was still running
-    at the timeout), else its exit code. Leaving the block kills its process
-    group: `ros2 run` execs the node as a child, so killing the wrapper alone
+    at the timeout), else its exit code. Leaving the block ends its process
+    group: `ros2 run` execs the node as a child, so ending the wrapper alone
     would leave a gateway holding the port.
     """
 
     def __init__(self, testcase, env_extra=None, extra_args=(), params_file=None, timeout=45):
         self.testcase = testcase
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self.env.update(env_extra or {})
-        self.command = [
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        env.update(env_extra or {})
+        command = [
             'ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
             '-p', f'server.port:={SWEEP_PORT}', '-p', 'server.host:=127.0.0.1',
             *(['--params-file', params_file] if params_file else []),
             *extra_args,
         ]
+        super().__init__(command, env=env, name='gateway_node', stop_timeout=15)
         self.timeout = timeout
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
-
-    @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
-
-    def _read_until(self, marker):
-        """Return 'marker', 'exit' (output closed) or 'deadline'."""
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select([self._process.stdout], [], [], 0.5)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                return 'exit'
-            self._chunks.append(chunk)
-            if marker.encode() in b''.join(self._chunks[-2:]):
-                return 'marker'
-        return 'deadline'
 
     def assert_up(self):
         """Assert the gateway printed its ready line and answers HTTP."""
@@ -310,27 +288,13 @@ class _Gateway:
         self.testcase.assertIn(resp.status_code, (200, 401, 403))
 
     def __enter__(self):
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=self.env, start_new_session=True,
-        )
-        outcome = self._read_until(READY_LINE)
-        self.ready = outcome == 'marker'
-        if outcome == 'exit':
-            self._process.wait(timeout=15)
-            self.rc = self._process.returncode
+        super().__enter__()
+        seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
+        self.ready = seen is not None
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if self.rc is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
+        super().__exit__(exc_type, exc, tb)
         if exc_type is None:
             _assert_no_secret(self.testcase, self.output)
         return False
