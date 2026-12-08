@@ -19,6 +19,7 @@ import os
 import random
 import signal
 import subprocess
+import threading
 import unittest
 
 from ament_index_python.packages import get_package_prefix
@@ -27,6 +28,14 @@ import launch_testing.actions
 
 RUNS = 40
 STARTUP_RUNS = 80
+STARTUP_TIMEOUT = 10 * float(os.environ.get('MEDKIT_TEST_TIME_SCALE', '1'))
+
+
+def _read_output(proc, lines, started):
+    for line in proc.stdout:
+        lines.append(line)
+        if 'ActionStatusBridge started' in line:
+            started.set()
 
 
 def generate_test_description():
@@ -52,18 +61,34 @@ class TestSigintExit(unittest.TestCase):
                 [exe, '--ros-args', '-p', 'rescan_period_sec:=0.001',
                  '-p', 'retry_period_sec:=0.001'],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            try:
-                proc.wait(timeout=0.6 + rng.random() * 0.4)
-            except subprocess.TimeoutExpired:
-                pass
+            lines = []
+            started = threading.Event()
+            reader = threading.Thread(
+                target=_read_output, args=(proc, lines, started), daemon=True)
+            reader.start()
+            # The node logs 'started' from its constructor, while main() still holds
+            # SIGINT, so a signal sent from here on cannot end the process before
+            # the bridge's own handling runs. A fixed delay from spawn raced a slow
+            # sanitizer start: the signal arrived before main() and the run exited -2.
+            started.wait(timeout=STARTUP_TIMEOUT)
+            if started.is_set():
+                try:
+                    proc.wait(timeout=0.6 + rng.random() * 0.4)
+                except subprocess.TimeoutExpired:
+                    pass
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
             try:
-                out, _ = proc.communicate(timeout=30)
+                proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                out, _ = proc.communicate()
-            if proc.returncode != 0:
+                proc.wait()
+            reader.join()
+            out = ''.join(lines)
+            if not started.is_set():
+                failures.append((run, 'not started'))
+                print(f'--- run {run} did not start in {STARTUP_TIMEOUT} s ---\n{out}')
+            elif proc.returncode != 0:
                 failures.append((run, proc.returncode))
                 print(f'--- run {run} exited {proc.returncode} ---\n{out}')
         self.assertEqual(
