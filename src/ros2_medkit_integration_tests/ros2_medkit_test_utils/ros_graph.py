@@ -26,6 +26,8 @@ from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 
+from ros2_medkit_test_utils.constants import get_time_scale
+
 
 @contextlib.contextmanager
 def spinning_node(name):
@@ -50,15 +52,86 @@ def spinning_node(name):
         spinner.join(timeout=5)
 
 
-def wait_until(condition, *, timeout=30.0, interval=0.1):
-    """Poll until ``condition()`` is truthy; return its value, or None at the deadline."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def wait_until(condition, *, timeout=30.0, interval=0.1, message=None):
+    """Poll until ``condition()`` is truthy and return its value.
+
+    ``timeout`` is the budget at normal speed. It is multiplied by
+    ``get_time_scale()`` here, so callers pass plain seconds and never scale by
+    hand. ``condition`` runs at least once, and once more at the deadline.
+
+    At the deadline this returns None. With ``message`` it raises
+    AssertionError instead, naming the message, the budget and the last value
+    ``condition`` returned, so a failure says what it was still seeing.
+    """
+    budget = timeout * get_time_scale()
+    deadline = time.monotonic() + budget
+    while True:
         value = condition()
         if value:
             return value
+        if time.monotonic() >= deadline:
+            break
         time.sleep(interval)
-    return None
+    if message is None:
+        return None
+    raise AssertionError(f'{message}: last value {value!r} after {budget:.1f} s')
+
+
+def _wait_for_count(counter, what, count, timeout):
+    seen = [0]
+
+    def enough():
+        seen[0] = counter()
+        return seen[0] >= count
+
+    if not wait_until(enough, timeout=timeout):
+        raise AssertionError(
+            f'wanted {count} {what}, saw {seen[0]} after {timeout * get_time_scale():.1f} s')
+
+
+def wait_for_publishers(node, topic, count=1, *, timeout=30.0):
+    """Wait until ``node`` sees at least ``count`` publishers on ``topic``; raise if not."""
+    _wait_for_count(lambda: node.count_publishers(topic), f'publisher(s) on {topic}',
+                    count, timeout)
+
+
+def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=None):
+    """Send ``request`` until a response arrives and return the response.
+
+    A service that is listed can still drop the first request, before the
+    client and the server have matched. So the request is sent again after
+    ``attempt_timeout`` without an answer. Use it only for a request that is
+    safe to send twice.
+
+    ``accept(response)`` decides whether a response ends the wait. A rejected
+    response is sent again too, for a server that answers "not ready yet".
+    The client's node must be spun by another thread, for example by
+    ``spinning_node``. Both budgets are scaled like ``wait_until``'s.
+    """
+    attempt_budget = attempt_timeout * get_time_scale()
+    last = []
+
+    def attempt():
+        if not client.wait_for_service(timeout_sec=attempt_budget):
+            return None
+        answered = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _: answered.set())
+        if not answered.wait(attempt_budget):
+            future.cancel()
+            return None
+        response = future.result()
+        last[:] = [response]
+        if accept is None or accept(response):
+            return response
+        return None
+
+    response = wait_until(attempt, timeout=timeout, interval=0.2)
+    if response is None:
+        seen = repr(last[0]) if last else 'no response'
+        raise AssertionError(
+            f'service {client.srv_name}: {seen} after {timeout * get_time_scale():.1f} s')
+    return response
 
 
 def join_fqn(namespace, name):
