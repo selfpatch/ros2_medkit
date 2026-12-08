@@ -16,6 +16,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <tl/expected.hpp>
@@ -158,8 +159,9 @@ Sampled sample_updates(GatewayServices & services, const std::string & resource_
 
 }  // namespace
 
-void register_builtin_samplers(GatewayServices & services, const ResourceSwitches & switches) {
+std::vector<std::string> register_builtin_samplers(GatewayServices & services, const ResourceSwitches & switches) {
   auto & registry = *services.sampler_registry();
+  std::vector<std::string> registered;
   // A resource this gateway does not serve gets no sampler; the subscription
   // handler refuses it first, with 501.
   if (switches.on("data")) {
@@ -169,6 +171,7 @@ void register_builtin_samplers(GatewayServices & services, const ResourceSwitche
           return sample_data(services, entity_type, entity_id, resource_path);
         },
         /*is_builtin=*/true, /*honours_resource_path=*/true);
+    registered.emplace_back("data");
   }
   if (switches.on("faults")) {
     registry.register_sampler(
@@ -177,6 +180,7 @@ void register_builtin_samplers(GatewayServices & services, const ResourceSwitche
           return sample_faults(services, entity_type, entity_id);
         },
         /*is_builtin=*/true);
+    registered.emplace_back("faults");
   }
   if (switches.on("configurations")) {
     registry.register_sampler(
@@ -185,6 +189,7 @@ void register_builtin_samplers(GatewayServices & services, const ResourceSwitche
           return sample_configurations(services, entity_type, entity_id);
         },
         /*is_builtin=*/true);
+    registered.emplace_back("configurations");
   }
   if (switches.on("logs")) {
     registry.register_sampler(
@@ -193,8 +198,9 @@ void register_builtin_samplers(GatewayServices & services, const ResourceSwitche
           return sample_logs(services, entity_type, entity_id);
         },
         /*is_builtin=*/true);
+    registered.emplace_back("logs");
   }
-  if (switches.on("updates") && services.update_manager() != nullptr) {
+  if (switches.on("updates") && services.update_manager() != nullptr && services.update_manager()->has_backend()) {
     registry.register_sampler(
         "updates",
         [&services](SovdEntityType /*entity_type*/, const std::string & /*entity_id*/,
@@ -202,7 +208,9 @@ void register_builtin_samplers(GatewayServices & services, const ResourceSwitche
           return sample_updates(services, resource_path);
         },
         /*is_builtin=*/true, /*honours_resource_path=*/true);
+    registered.emplace_back("updates");
   }
+  return registered;
 }
 
 }  // namespace ros2_medkit_gateway

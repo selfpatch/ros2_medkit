@@ -266,8 +266,8 @@ TEST_F(FaultHandlersTest, BuildSovdFaultResponseDropsRosbagWhenBulkDataIsNotSupp
 
   // The recording is reached only through bulk-data; with bulk-data off its
   // link would answer 404, so it is left out. Other snapshots stay.
-  auto response = to_json(FaultHandlers::build_sovd_fault_response(fault_json(fault), env_json(env_data),
-                                                                   "/apps/motor_controller", false));
+  auto response = to_json(
+      FaultHandlers::build_sovd_fault_response(fault_json(fault), env_json(env_data), "/apps/motor_controller", false));
 
   auto & snaps = response["environment_data"]["snapshots"];
   ASSERT_EQ(snaps.size(), 1u);

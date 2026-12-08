@@ -2149,6 +2149,61 @@ TEST(AggregationManager, fan_out_get_partial_results_one_peer_fails) {
   EXPECT_EQ(result.failed_peers[0], "peer_bad");
 }
 
+TEST(AggregationManager, fan_out_get_counts_a_peer_that_does_not_serve_the_resource_as_an_answer) {
+  // One peer has faults.enabled: false and answers 404
+  // x-medkit-resource-not-supported. It holds no faults: the result is
+  // complete, not partial with that peer failed. Another 404 (no vendor code)
+  // still fails, so the rule is the vendor code and not the status.
+  auto make_peer = [](MockPeerServer & mock, int status, const std::string & body) {
+    mock.server().Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+      res.set_content(R"({"status":"healthy"})", "application/json");
+    });
+    mock.server().Get("/api/v1/faults", [status, body](const httplib::Request &, httplib::Response & res) {
+      res.status = status;
+      res.set_content(body, "application/json");
+    });
+  };
+  MockPeerServer mock_ok;
+  make_peer(mock_ok, 200, R"({"items":[{"code":"F1"}]})");
+  MockPeerServer mock_off;
+  make_peer(mock_off, 404,
+            R"({"error_code":"vendor-error","vendor_code":"x-medkit-resource-not-supported",)"
+            R"("message":"Resource 'faults' is not supported on this gateway","parameters":{"resource":"faults"}})");
+  MockPeerServer mock_404;
+  make_peer(mock_404, 404, R"({"error_code":"vendor-error","vendor_code":"x-medkit-other","message":"no"})");
+  const int port_ok = mock_ok.start();
+  const int port_off = mock_off.start();
+  const int port_404 = mock_404.start();
+  auto config_for = [](const std::string & second, int second_port, int first_port) {
+    AggregationConfig config;
+    config.enabled = true;
+    config.timeout_ms = 5000;
+    for (const auto & [name, port] : {std::pair<std::string, int>{"peer_ok", first_port}, {second, second_port}}) {
+      AggregationConfig::PeerConfig peer;
+      peer.name = name;
+      peer.url = "http://127.0.0.1:" + std::to_string(port);
+      config.peers.push_back(peer);
+    }
+    return config;
+  };
+
+  AggregationManager manager(config_for("peer_off", port_off, port_ok));
+  manager.check_all_health();
+  ASSERT_EQ(manager.healthy_peer_count(), 2u);
+  auto result = manager.fan_out_get("/api/v1/faults", "");
+  ASSERT_EQ(result.merged_items.size(), 1u);
+  EXPECT_FALSE(result.is_partial);
+  EXPECT_TRUE(result.failed_peers.empty());
+
+  AggregationManager other(config_for("peer_404", port_404, port_ok));
+  other.check_all_health();
+  ASSERT_EQ(other.healthy_peer_count(), 2u);
+  auto failed = other.fan_out_get("/api/v1/faults", "");
+  EXPECT_TRUE(failed.is_partial);
+  ASSERT_EQ(failed.failed_peers.size(), 1u);
+  EXPECT_EQ(failed.failed_peers[0], "peer_404");
+}
+
 TEST(AggregationManager, instance_id_is_random_per_manager) {
   AggregationConfig config;
   config.enabled = true;

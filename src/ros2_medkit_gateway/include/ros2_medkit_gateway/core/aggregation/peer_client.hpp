@@ -71,14 +71,16 @@ struct PeerEntities {
  * the same request in five seconds is being told something false.
  */
 enum class PeerFailureKind : uint8_t {
-  kNone,             ///< No failure.
-  kTimeout,          ///< A connect, read or write budget ran out. The peer may still be working.
-  kUnreachable,      ///< Nothing answered: refused, no route, DNS or TLS failure.
-  kCanceled,         ///< This gateway stopped the call, which happens during its own shutdown.
-  kErrorStatus,      ///< The peer answered, with a status outside 2xx.
-  kTooLarge,         ///< The body passed the peer-response size limit.
-  kInvalidResponse,  ///< The peer answered with something that is not the JSON the route promises.
-  kEntityNotFound,   ///< The peer answered 404 `entity-not-found`: it holds nothing by the id asked about.
+  kNone,                  ///< No failure.
+  kTimeout,               ///< A connect, read or write budget ran out. The peer may still be working.
+  kUnreachable,           ///< Nothing answered: refused, no route, DNS or TLS failure.
+  kCanceled,              ///< This gateway stopped the call, which happens during its own shutdown.
+  kErrorStatus,           ///< The peer answered, with a status outside 2xx.
+  kTooLarge,              ///< The body passed the peer-response size limit.
+  kInvalidResponse,       ///< The peer answered with something that is not the JSON the route promises.
+  kEntityNotFound,        ///< The peer answered 404 `entity-not-found`: it holds nothing by the id asked about.
+  kResourceNotSupported,  ///< The peer answered 404 `x-medkit-resource-not-supported`: it does not serve the
+                          ///< resource (its `<resource>.enabled` is off), so it holds none of it.
 };
 
 /// A peer call that failed, and why. Kept together because every caller that
