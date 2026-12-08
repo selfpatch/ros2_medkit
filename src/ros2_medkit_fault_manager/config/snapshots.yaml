@@ -15,10 +15,11 @@
 # EMPTY topic list is an explicit per-fault opt-out: nothing is captured and
 # the entity-default fallback is skipped for that code.
 #
-# A topic does not have to be publishing when the fault confirms. Captures
-# subscribe with the QoS the topic's publishers offer, so a latched
-# (transient-local) topic published once - a map, a mode, /tf_static - is
-# captured from the sample its publisher retains.
+# A topic does not have to be publishing when the fault confirms. A capture
+# subscribes to a latched (reliable, transient-local) topic with the QoS its
+# publishers offer, so a topic published once - a map, a mode, /tf_static -
+# is captured from the sample its publisher retains. With several latched
+# publishers on one topic, that is the sample of one of them.
 #
 # Usage:
 #   ros2 run ros2_medkit_fault_manager fault_manager_node \

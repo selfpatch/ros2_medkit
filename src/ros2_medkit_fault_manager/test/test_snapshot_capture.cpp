@@ -402,6 +402,89 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureKeepsTheNewestSampleALatchedPublisher
   EXPECT_DOUBLE_EQ(parsed["/plc/recipe_step"]["data"].get<double>(), 3.0);
 }
 
+// A topic can be latched and published all the time as well. It never goes quiet, so the end of
+// the replay cannot be seen, and the capture must still end soon after its first sample: the
+// fault's recording is flushed only once the captures are done.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, OnDemandCaptureOfABusyLatchedTopicEndsLongBeforeTheTimeout) {
+  auto pub =
+      node_->create_publisher<std_msgs::msg::Float64>("/plc/heartbeat", rclcpp::QoS(1).reliable().transient_local());
+  ScopedPublisherThread pub_thread([&pub](std::atomic<bool> & stop) {
+    std_msgs::msg::Float64 msg;
+    while (!stop.load()) {
+      msg.data += 1.0;
+      pub->publish(msg);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 6.0;
+  config.fault_specific["PLC_HEARTBEAT_LOST"] = {"/plc/heartbeat"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  auto start = std::chrono::steady_clock::now();
+  while (node_->count_publishers("/plc/heartbeat") == 0 &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+
+  const auto capture_start = std::chrono::steady_clock::now();
+  capture.capture("PLC_HEARTBEAT_LOST");
+  const auto capture_took = std::chrono::steady_clock::now() - capture_start;
+
+  auto frame = storage_->get_freeze_frame("PLC_HEARTBEAT_LOST");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/plc/heartbeat"));
+  EXPECT_GE(parsed["/plc/heartbeat"]["data"].get<double>(), 1.0);
+  EXPECT_LT(capture_took, std::chrono::seconds(3));
+}
+
+// An on-demand subscription lives for one capture, so it asks for what the topic's publishers
+// offer at that moment. Where every publisher is reliable that is reliable delivery, as before
+// latched topics were captured: a capture has one try at a sample, and a best-effort
+// subscription takes one that was lost on the way as lost.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, OnDemandCaptureAsksForReliableDeliveryWhenEveryPublisherOffersIt) {
+  const std::string topic = "/drive/torque";
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>(topic, rclcpp::QoS(10).reliable());
+  await_topic_type(node_, topic);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 5.0;
+  config.fault_specific["DRIVE_TORQUE_FAULT"] = {topic};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  // The capture waits for as long as nothing is published. This thread reads the capture's
+  // subscription off the graph first, and only then publishes the sample that ends the capture.
+  std::vector<rclcpp::TopicEndpointInfo> subscriptions;
+  {
+    ScopedPublisherThread pub_thread([this, &pub, &topic, &subscriptions](std::atomic<bool> & stop) {
+      std_msgs::msg::Float64 msg;
+      msg.data = 7.0;
+      while (!stop.load()) {
+        if (subscriptions.empty()) {
+          subscriptions = node_->get_subscriptions_info_by_topic(topic);
+        } else {
+          pub->publish(msg);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    });
+    capture.capture("DRIVE_TORQUE_FAULT");
+  }
+
+  ASSERT_EQ(subscriptions.size(), 1u);
+  const auto & requested = subscriptions.front().qos_profile();
+  EXPECT_TRUE(requested.reliability() == rclcpp::ReliabilityPolicy::Reliable) << "the capture subscribed best-effort";
+  EXPECT_TRUE(requested.durability() == rclcpp::DurabilityPolicy::Volatile) << "the capture asked for a replay";
+}
+
 // Regression for the empty-recapture overwrite: a re-confirm while the source
 // publishers are down must not clobber a previously retained non-empty frame.
 // @verifies REQ_INTEROP_088
@@ -546,6 +629,88 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesALatchedTopicPublishedBeforeS
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/mode"));
   EXPECT_DOUBLE_EQ(parsed["/plc/mode"]["data"].get<double>(), 3.0);
+}
+
+// A background subscription lives as long as the fault manager, and the publishers of its topic
+// come and go. A topic that is not latched has to stay on a best-effort subscription, the one
+// kind that hears them all: asking for reliable delivery because the first publisher offers it
+// would leave a best-effort publisher that joins later unheard.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsABestEffortPublisherThatJoinsAReliableTopic) {
+  auto reliable_pub = node_->create_publisher<std_msgs::msg::Float64>("/drive/speed", rclcpp::QoS(10).reliable());
+  await_topic_type(node_, "/drive/speed");
+  ASSERT_GT(node_->count_publishers("/drive/speed"), 0u);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = true;
+  config.fault_specific["DRIVE_SPEED_FAULT"] = {"/drive/speed"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  auto best_effort_pub = node_->create_publisher<std_msgs::msg::Float64>("/drive/speed", rclcpp::SensorDataQoS());
+  std_msgs::msg::Float64 msg;
+  msg.data = 0.75;
+
+  bool got_frame = false;
+  auto start = std::chrono::steady_clock::now();
+  while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
+    best_effort_pub->publish(msg);
+    spin_some_once(node_);
+    capture.capture("DRIVE_SPEED_FAULT");
+    auto frame = storage_->get_freeze_frame("DRIVE_SPEED_FAULT");
+    got_frame = frame.has_value() && frame->data != "{}";
+    if (!got_frame) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(got_frame);
+
+  auto frame = storage_->get_freeze_frame("DRIVE_SPEED_FAULT");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/drive/speed"));
+  EXPECT_DOUBLE_EQ(parsed["/drive/speed"]["data"].get<double>(), 0.75);
+}
+
+// The same holds for durability. Transient-local alone does not make a topic latched, its
+// publishers have to be reliable as well, so this topic stays on the volatile subscription and a
+// volatile publisher that joins it later is heard.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsAVolatilePublisherThatJoinsATransientLocalTopic) {
+  auto transient_local_pub =
+      node_->create_publisher<std_msgs::msg::Float64>("/tank/level", rclcpp::QoS(1).best_effort().transient_local());
+  await_topic_type(node_, "/tank/level");
+  ASSERT_GT(node_->count_publishers("/tank/level"), 0u);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = true;
+  config.fault_specific["TANK_LEVEL_FAULT"] = {"/tank/level"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  auto volatile_pub = node_->create_publisher<std_msgs::msg::Float64>("/tank/level", rclcpp::SensorDataQoS());
+  std_msgs::msg::Float64 msg;
+  msg.data = 42.0;
+
+  bool got_frame = false;
+  auto start = std::chrono::steady_clock::now();
+  while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
+    volatile_pub->publish(msg);
+    spin_some_once(node_);
+    capture.capture("TANK_LEVEL_FAULT");
+    auto frame = storage_->get_freeze_frame("TANK_LEVEL_FAULT");
+    got_frame = frame.has_value() && frame->data != "{}";
+    if (!got_frame) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(got_frame);
+
+  auto frame = storage_->get_freeze_frame("TANK_LEVEL_FAULT");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/tank/level"));
+  EXPECT_DOUBLE_EQ(parsed["/tank/level"]["data"].get<double>(), 42.0);
 }
 
 // A fault manager that starts with the robot routinely comes up before the
