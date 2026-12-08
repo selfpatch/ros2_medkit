@@ -151,11 +151,10 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
   , identity_(std::move(identity)) {
 }
 
-// TODO(#272): Fix TOCTOU race - use compare-and-swap when storing cached specs
 // TODO(#273): Use cache.snapshot() for consistent reads across multiple queries
 std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
                                                                     const std::string & auth_header) const {
-  auto cache_key = get_cache_key(base_path);
+  const auto [cache_key, generation] = get_cache_key(base_path);
   auto cached = lookup_cache(cache_key);
   if (cached.has_value()) {
     return cached;
@@ -187,7 +186,7 @@ std::optional<std::string> CapabilityGenerator::generate_serialized(const std::s
   // document, so serializing here rather than at the writer leaves the bytes
   // on the wire unchanged - and lets the cache hold them instead of a DOM.
   auto document = result->dump(2);
-  store_cache(cache_key, document);
+  store_cache(cache_key, generation, document);
   return document;
 }
 
@@ -1319,17 +1318,17 @@ size_t CapabilityGenerator::cache_byte_size() const {
   return cache_bytes_;
 }
 
-std::string CapabilityGenerator::get_cache_key(const std::string & path) const {
-  auto & cache = ctx_.services().entity_cache();
-  auto generation = cache.generation();
-  {
-    std::unique_lock lock(cache_mutex_);
-    if (generation != cached_generation_) {
-      clear_cache_locked();
-      cached_generation_ = generation;
-    }
+std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::string & path) const {
+  const auto & cache = ctx_.services().entity_cache();
+  std::unique_lock lock(cache_mutex_);
+  // Read under the document cache lock so a delayed request cannot reset the
+  // cache to a generation older than another request has already observed.
+  const auto generation = cache.generation();
+  if (generation != cached_generation_) {
+    clear_cache_locked();
+    cached_generation_ = generation;
   }
-  return std::to_string(generation) + ":" + path;
+  return {std::to_string(generation) + ":" + path, generation};
 }
 
 std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string & key) const {
@@ -1341,7 +1340,8 @@ std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string &
   return std::nullopt;
 }
 
-void CapabilityGenerator::store_cache(const std::string & key, const std::string & document) const {
+void CapabilityGenerator::store_cache(const std::string & key, uint64_t generation,
+                                      const std::string & document) const {
   const size_t entry_bytes = key.size() + document.size();
   // A document that cannot fit the budget by itself is served but not cached;
   // storing it would put the cache over its bound for as long as it is held.
@@ -1349,10 +1349,17 @@ void CapabilityGenerator::store_cache(const std::string & key, const std::string
     return;
   }
 
+  const auto & cache = ctx_.services().entity_cache();
   std::unique_lock lock(cache_mutex_);
+  // Generation can change while the document is being built, even without
+  // another /docs request. Do not insert obsolete documents or let them evict
+  // entries that a newer request has already cached.
+  if (generation != cached_generation_ || generation != cache.generation()) {
+    return;
+  }
 
   // Replacing an existing key: swap the accounting rather than adding to it.
-  // Two threads can miss on the same key concurrently (TODO(#272)), so this
+  // Two threads can miss on the same generation and key concurrently, so this
   // path is reachable and double-counting here would leak budget until the
   // next generation change.
   auto it = spec_cache_.find(key);

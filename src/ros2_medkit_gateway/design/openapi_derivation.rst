@@ -478,9 +478,14 @@ The cache is bounded twice, and both bounds are needed:
 
 Eviction is clear-all, the key carries the entity cache generation so a graph
 change invalidates everything, and a document larger than the whole byte budget
-is served but not cached. None of this is observable from a response: both
-``/docs`` routes answer ``application/json`` with the same body whether it came
-from the cache or was just generated.
+is served but not cached. A document built across a generation change is also
+served uncached: before insertion, its generation must still match both the
+document cache and the current entity cache. This keeps a late request from
+evicting documents generated for the newer graph. It does not make the reads
+during document generation an atomic snapshot. The cache does not change the
+response format: both ``/docs`` routes answer ``application/json`` with the
+same serialization whether the document came from the cache or was just
+generated.
 
 What is deliberately not derived
 --------------------------------
