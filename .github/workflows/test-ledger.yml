@@ -1,19 +1,23 @@
 name: Test ledger
 
-# Which tests flake, which are slow, and how long each CI job takes, from the
-# ctest-junit-* artifacts of the CI and Quality runs (scripts/ci_test_ledger.py).
-# Those artifacts are kept 14 days, so this runs weekly over the last 8 days: one
-# day of overlap, and a missed week can still be filled by a manual run with
-# days: 14. The report is in the run's summary; the CSVs stay 90 days, and
-# `ci_test_ledger.py --from-csv` puts several weeks together.
+# Which tests flake, which are slow, and how long each CI job takes
+# (scripts/ci_test_ledger.py). Every CI and Quality run writes its own rows in a
+# test-ledger-rows artifact (kept 7 days). Once a day this merges the rows of
+# the last 26 hours into a test-ledger-day artifact (kept 90 days) and reports
+# over the day artifacts of the last 8 days. About 80 runs a day cost about 90
+# REST calls; the report ends with the count. A missed day is filled by a
+# manual run with hours up to 168.
 
 on:
   schedule:
-    - cron: '0 5 * * 1'  # Mondays 05:00 UTC
+    - cron: '0 5 * * *'  # daily 05:00 UTC
   workflow_dispatch:
     inputs:
+      hours:
+        description: 'Rows of runs from the last N hours (rows live 7 days)'
+        default: '26'
       days:
-        description: 'Runs created in the last N days (artifacts live 14)'
+        description: 'Report over the day artifacts of the last N days'
         default: '8'
 
 permissions:
@@ -23,21 +27,33 @@ permissions:
 jobs:
   ledger:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_test_ledger.py
+          sparse-checkout-cone-mode: false
 
       - name: Build the ledger
         env:
           GH_TOKEN: ${{ github.token }}
+          HOURS: ${{ inputs.hours || '26' }}
           DAYS: ${{ inputs.days || '8' }}
         run: |
-          python3 scripts/ci_test_ledger.py --days "$DAYS" --out ledger > /dev/null
+          python3 scripts/ci_test_ledger.py daily --hours "$HOURS" --days "$DAYS" \
+            --day-out day --out ledger > /dev/null
           cat ledger/ledger.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the ledger
+      - name: Upload the day's rows
         uses: actions/upload-artifact@v4
         with:
-          name: test-ledger-${{ github.run_id }}
+          name: test-ledger-day
           retention-days: 90
+          path: day/
+
+      - name: Upload the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-ledger-report
+          retention-days: 30
           path: ledger/

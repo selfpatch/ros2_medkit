@@ -184,7 +184,8 @@ which binds a TCP socket on `32768 + domain`. Because it is an OS-level lock rat
 CTest property, it reaches across the separate `ctest` runs colcon starts per package, which
 is what a `RESOURCE_LOCK` never could.
 
-The runner also sets `PYTHONUNBUFFERED=1` for the test, unless the caller set it already.
+Both runners (this one and `medkit_run_with_domain.py`) also set `PYTHONUNBUFFERED=1` for the
+test, unless the caller set it already.
 ctest ends a test that overruns its `TIMEOUT` with SIGKILL, and a Python process loses
 the output still in its buffer when it is killed. With the variable set, the log of a timed-out
 launch test shows its lines up to the kill. It covers every test registered through these

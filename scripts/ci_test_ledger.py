@@ -14,25 +14,34 @@
 # limitations under the License.
 """Test ledger: which tests flake, which are slow, and how long each CI job takes.
 
-Every test job uploads a ``ctest-junit-<job>`` artifact: one ``ctest.junit`` per
-package, written by ``ctest --output-junit``, with each test's result and duration.
-This script reads those artifacts and the job timings of the CI and Quality runs
-in a window, and writes:
+Three steps, so the GitHub API is called a few times per run, not once per artifact:
 
-- ``tests.csv``: one row per test result (run, job, package, test, status, seconds)
-- ``jobs.csv``: one row per job (run, job, conclusion, minutes)
-- ``ledger.md``: the report
+1. ``rows``, as the last job of every CI and Quality run (``needs`` every job,
+   skipped when the run is cancelled). It reads the ``ctest-junit-<job>-a<attempt>``
+   artifacts of its own run attempt, which ``actions/download-artifact`` fetches
+   without a REST call, plus two REST calls for the attempt and its jobs. It writes
+   ``tests.csv`` (one row per test result) and ``jobs.csv`` (one row per job) into a
+   ``test-ledger-rows`` artifact. A cancelled job costs one more call, to tell
+   a timeout (kept) from a cancel (left out).
+2. ``daily``, from ``test-ledger.yml`` once a day: lists the ``test-ledger-rows``
+   artifacts of the last ``--hours`` (one REST call per 100) and downloads each (one
+   call each), merges them into a ``test-ledger-day`` artifact kept 90 days, then
+   downloads the day artifacts of the last ``--days`` and writes ``ledger.md``.
+   About 80 runs a day give about 90 calls, under a tenth of GITHUB_TOKEN's 1000
+   an hour; the report ends with the count.
+3. ``report --from-csv``: the same report from saved CSVs, for example several
+   day artifacts put together by hand.
 
 A failure is counted as a flake when the same test in the same job passed on the
 same git tree (the tree, not the commit: a rebase with no change in content keeps
 it). A failure with no pass on its tree may be a real bug and is listed apart.
 A pull request run tests the PR merged into main, so two runs of one PR tree can
 test different code when main moved in between; a re-run of the same run tests
-the same code.
-
-Artifacts are kept 14 days, so the ledger has to run at least that often; the
-workflow runs it weekly. ``--from-csv`` builds the report again from saved CSVs,
-for example several weeks put together.
+the same code. A re-run attempt is its own set of rows: only the jobs that ran
+again in it, so a job carried over from the earlier attempt is not counted twice.
+Cancelled jobs are left out: they say nothing about the test or its time. A job
+past its timeout-minutes, which GitHub also calls cancelled, is kept as
+'timed_out': that is the slowest job there is.
 
 Needs ``gh`` with a token that can read Actions (GH_TOKEN in a workflow).
 """
@@ -50,10 +59,38 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 ARTIFACT_PREFIX = 'ctest-junit-'
-TEST_FIELDS = ['created', 'workflow', 'run_id', 'event', 'tree', 'job', 'package', 'test',
-               'status', 'seconds']
-JOB_FIELDS = ['created', 'workflow', 'run_id', 'event', 'tree', 'job', 'conclusion', 'minutes']
-DEFAULT_WORKFLOWS = ['ci.yml', 'quality.yml']
+ROWS_ARTIFACT = 'test-ledger-rows'
+DAY_ARTIFACT = 'test-ledger-day'
+TEST_FIELDS = ['created', 'workflow', 'run_id', 'run_attempt', 'event', 'tree', 'job', 'package',
+               'test', 'status', 'seconds']
+JOB_FIELDS = ['created', 'workflow', 'run_id', 'run_attempt', 'event', 'tree', 'job', 'job_id',
+              'started_at', 'conclusion', 'minutes']
+# What makes a row the same row when files overlap. A test result is one test of
+# one package in one job of one run attempt (an artifact holds exactly that set).
+# A job is one start of one job name in one run: GitHub gives a job carried over
+# into a re-run attempt a new id but keeps its start time.
+TEST_KEY = ('workflow', 'run_id', 'run_attempt', 'job', 'package', 'test')
+JOB_KEY = ('workflow', 'run_id', 'job', 'started_at')
+TIME_FORMAT = '%Y-%m-%dT%H:%M:%SZ'
+
+
+class Api:
+    """gh api, counting the calls, so the report can say what the ledger cost."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.calls = 0
+
+    def json(self, path):
+        self.calls += 1
+        out = subprocess.run(['gh', 'api', f'repos/{self.repo}/{path}'], check=True,
+                             capture_output=True, text=True).stdout
+        return json.loads(out)
+
+    def blob(self, path):
+        self.calls += 1
+        return subprocess.run(['gh', 'api', f'repos/{self.repo}/{path}'], check=True,
+                              capture_output=True).stdout
 
 
 def parse_junit(data):
@@ -81,21 +118,36 @@ def parse_junit(data):
     return results
 
 
-def rows_from_artifact_zip(blob, meta, job):
-    """Rows for every ctest.junit in one artifact zip.
+def job_from_artifact(name, attempt):
+    """'ctest-junit-build-and-test-humble-a2' -> 'build-and-test-humble' for attempt 2."""
+    suffix = f'-a{attempt}'
+    if not name.startswith(ARTIFACT_PREFIX) or not name.endswith(suffix):
+        return None
+    return name[len(ARTIFACT_PREFIX):-len(suffix)]
 
-    The artifact keeps the path under build/, so each file is <package>/test_results/ctest.junit.
+
+def rows_from_junit_dir(directory, meta):
+    """Test rows from the ctest-junit-* artifacts of one attempt, downloaded into directory.
+
+    download-artifact puts each artifact in a folder of its name, and each artifact
+    keeps the path under build/: <artifact>/<package>/test_results/ctest.junit.
+    Artifacts of another attempt are skipped.
     """
     rows = []
-    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-        for name in archive.namelist():
-            if not name.endswith('test_results/ctest.junit'):
+    for artifact in sorted(os.listdir(directory)):
+        job = job_from_artifact(artifact, meta['run_attempt'])
+        if job is None:
+            continue
+        root = os.path.join(directory, artifact)
+        for package in sorted(os.listdir(root)):
+            path = os.path.join(root, package, 'test_results', 'ctest.junit')
+            if not os.path.isfile(path):
                 continue
-            package = name.split('/')[0]
             try:
-                cases = parse_junit(archive.read(name))
+                with open(path, 'rb') as handle:
+                    cases = parse_junit(handle.read())
             except ET.ParseError as error:
-                print(f'warning: {job}: {name} is not valid JUnit ({error})', file=sys.stderr)
+                print(f'warning: {job}: {path} is not valid JUnit ({error})', file=sys.stderr)
                 continue
             for test, status, seconds in cases:
                 rows.append(dict(meta, job=job, package=package, test=test, status=status,
@@ -103,58 +155,114 @@ def rows_from_artifact_zip(blob, meta, job):
     return rows
 
 
-def _minutes(start, end):
-    if not start or not end:
-        return ''
-    fmt = '%Y-%m-%dT%H:%M:%SZ'
+def _time(text):
     try:
-        delta = datetime.datetime.strptime(end, fmt) - datetime.datetime.strptime(start, fmt)
+        return datetime.datetime.strptime(text or '', TIME_FORMAT)
     except ValueError:
+        return None
+
+
+def _minutes(start, end):
+    start, end = _time(start), _time(end)
+    if start is None or end is None:
         return ''
-    return round(delta.total_seconds() / 60, 1)
+    return round((end - start).total_seconds() / 60, 1)
 
 
-def gh_json(path):
-    out = subprocess.run(['gh', 'api', '--paginate', '--slurp', path], check=True,
-                         capture_output=True, text=True).stdout
-    return json.loads(out)
+TIMEOUT_ANNOTATION = 'exceeded the maximum execution time'
 
 
-def gh_bytes(path):
-    return subprocess.run(['gh', 'api', path], check=True, capture_output=True).stdout
+def job_rows_of_attempt(jobs, meta, attempt_started, timed_out=lambda job: False):
+    """One row per job that ran and finished in this attempt.
+
+    Left out: jobs still running (the rows job itself), skipped jobs, the copies
+    of jobs carried over from an earlier attempt (they start before this attempt
+    did), and cancelled jobs, such as a matrix sibling stopped by fail-fast.
+    GitHub also reports a job past its timeout-minutes as cancelled; timed_out(job)
+    tells those apart, and they are kept with the conclusion 'timed_out'.
+    """
+    started = _time(attempt_started)
+    rows = []
+    for job in jobs:
+        conclusion = job.get('conclusion')
+        if conclusion in (None, 'skipped'):
+            continue
+        job_start = _time(job.get('started_at'))
+        if started and job_start and job_start < started:
+            continue
+        if conclusion == 'cancelled':
+            if not timed_out(job):
+                continue
+            conclusion = 'timed_out'
+        rows.append(dict(meta, job=job['name'], job_id=job['id'],
+                         started_at=job.get('started_at', ''), conclusion=conclusion,
+                         minutes=_minutes(job.get('started_at'), job.get('completed_at'))))
+    return rows
 
 
-def collect(repo, workflows, since):
-    """Fetch the test and job rows of every completed run created on or after since."""
-    test_rows, job_rows = [], []
-    for workflow in workflows:
-        pages = gh_json(f'repos/{repo}/actions/workflows/{workflow}/runs'
-                        f'?status=completed&created=>={since}&per_page=100')
-        runs = [run for page in pages for run in page.get('workflow_runs', [])]
-        print(f'{workflow}: {len(runs)} runs since {since}', file=sys.stderr)
-        for run in runs:
-            meta = {
-                'created': run['created_at'][:10],
-                'workflow': workflow,
-                'run_id': run['id'],
-                'event': run['event'],
-                'tree': (run.get('head_commit') or {}).get('tree_id', run['head_sha']),
-            }
-            jobs = gh_json(f'repos/{repo}/actions/runs/{run["id"]}/jobs?filter=all&per_page=100')
-            for job in (j for page in jobs for j in page.get('jobs', [])):
-                if job.get('conclusion') in (None, 'skipped'):
-                    continue
-                job_rows.append(dict(meta, job=job['name'], conclusion=job['conclusion'],
-                                     minutes=_minutes(job.get('started_at'),
-                                                      job.get('completed_at'))))
-            artifacts = gh_json(f'repos/{repo}/actions/runs/{run["id"]}/artifacts?per_page=100')
-            for art in (a for page in artifacts for a in page.get('artifacts', [])):
-                if not art['name'].startswith(ARTIFACT_PREFIX) or art.get('expired'):
-                    continue
-                blob = gh_bytes(f'repos/{repo}/actions/artifacts/{art["id"]}/zip')
-                test_rows.extend(rows_from_artifact_zip(
-                    blob, meta, art['name'][len(ARTIFACT_PREFIX):]))
+def collect_rows(api, run_id, attempt, workflow, junit_dir):
+    """Rows of one run attempt: two REST calls and one per cancelled job.
+
+    The JUnit files are already on disk.
+    """
+    run = api.json(f'actions/runs/{run_id}/attempts/{attempt}')
+    meta = {
+        'created': run['created_at'][:10],
+        'workflow': workflow,
+        'run_id': run_id,
+        'run_attempt': attempt,
+        'event': run['event'],
+        'tree': (run.get('head_commit') or {}).get('tree_id', run['head_sha']),
+    }
+    jobs = api.json(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100')
+    if jobs.get('total_count', 0) > len(jobs.get('jobs', [])):
+        print('warning: more than 100 jobs, the rest are not in the ledger', file=sys.stderr)
+
+    def timed_out(job):  # one call, for a cancelled job only
+        notes = api.json(f'check-runs/{job["id"]}/annotations')
+        return any(TIMEOUT_ANNOTATION in note.get('message', '') for note in notes)
+
+    job_rows = job_rows_of_attempt(jobs.get('jobs', []), meta, run.get('run_started_at'),
+                                   timed_out)
+    test_rows = rows_from_junit_dir(junit_dir, meta) if os.path.isdir(junit_dir) else []
     return test_rows, job_rows
+
+
+def artifacts_since(api, name, since):
+    """Unexpired artifacts called name, created at or after since."""
+    found, page = [], 1
+    while True:
+        listing = api.json(f'actions/artifacts?name={name}&per_page=100&page={page}')
+        batch = listing.get('artifacts', [])
+        for art in batch:
+            if art['created_at'] >= since and not art.get('expired'):
+                found.append(art)
+        # Newest first, but only roughly (artifacts of one run interleave), so
+        # stop at a page that is older than the window as a whole.
+        if len(batch) < 100 or all(art['created_at'] < since for art in batch):
+            return found
+        page += 1
+
+
+def rows_from_csv_zip(blob):
+    """(test rows, job rows) from an artifact zip holding tests.csv and jobs.csv."""
+    tests, jobs = [], []
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        names = archive.namelist()
+        for name, target in (('tests.csv', tests), ('jobs.csv', jobs)):
+            if name in names:
+                text = archive.read(name).decode()
+                target.extend(csv.DictReader(io.StringIO(text)))
+    return tests, jobs
+
+
+def download_rows(api, name, since):
+    tests, jobs = [], []
+    for art in artifacts_since(api, name, since):
+        more_tests, more_jobs = rows_from_csv_zip(api.blob(f'actions/artifacts/{art["id"]}/zip'))
+        tests += more_tests
+        jobs += more_jobs
+    return tests, jobs
 
 
 def _p(values, q):
@@ -243,51 +351,100 @@ def report(test_rows, job_rows, *, top=25):
 
 def write_csv(path, fields, rows):
     with open(path, 'w', newline='') as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
         writer.writerows(rows)
 
 
-def read_csv(paths):
-    rows, seen = [], set()
+def dedup(rows, key):
+    """Keep the first row of each key: overlapping windows list a run twice."""
+    out, seen = [], set()
+    for row in rows:
+        k = tuple(str(row.get(field, '')) for field in key)
+        if k not in seen:
+            seen.add(k)
+            out.append(row)
+    return out
+
+
+def read_csv(paths, key):
+    rows = []
     for path in paths:
         with open(path, newline='') as handle:
-            for row in csv.DictReader(handle):
-                key = tuple(row.values())
-                if key not in seen:  # overlapping windows list a run twice
-                    seen.add(key)
-                    rows.append(row)
-    return rows
+            rows.extend(csv.DictReader(handle))
+    return dedup(rows, key)
+
+
+def write_all(out, test_rows, job_rows, text=None):
+    os.makedirs(out, exist_ok=True)
+    write_csv(os.path.join(out, 'tests.csv'), TEST_FIELDS, test_rows)
+    write_csv(os.path.join(out, 'jobs.csv'), JOB_FIELDS, job_rows)
+    if text is not None:
+        with open(os.path.join(out, 'ledger.md'), 'w') as handle:
+            handle.write(text)
+
+
+def _since(**delta):
+    moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(**delta)
+    return moment.strftime(TIME_FORMAT)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--repo',
                         default=os.environ.get('GITHUB_REPOSITORY', 'selfpatch/ros2_medkit'))
-    parser.add_argument('--days', type=int, default=8,
-                        help='window: runs created in the last DAYS days (default 8)')
-    parser.add_argument('--workflow', action='append',
-                        help='workflow file to read; repeat for several '
-                             '(default: ci.yml, quality.yml)')
-    parser.add_argument('--out', default='.', help='directory for ledger.md, tests.csv, jobs.csv')
-    parser.add_argument('--from-csv', nargs=2, action='append', metavar=('TESTS', 'JOBS'),
-                        help='report from saved CSVs instead of fetching; repeat to merge')
-    parser.add_argument('--top', type=int, default=25, help='rows per test table (default 25)')
+    commands = parser.add_subparsers(dest='command', required=True)
+
+    rows = commands.add_parser('rows', help='rows of this run attempt (step 1)')
+    rows.add_argument('--workflow', required=True, help='workflow file, e.g. ci.yml')
+    rows.add_argument('--junit-dir', required=True,
+                      help='where download-artifact put the ctest-junit-* artifacts')
+    rows.add_argument('--run-id', default=os.environ.get('GITHUB_RUN_ID'))
+    rows.add_argument('--run-attempt', default=os.environ.get('GITHUB_RUN_ATTEMPT', '1'))
+    rows.add_argument('--out', default='rows')
+
+    daily = commands.add_parser('daily', help='merge the day, report the window (step 2)')
+    daily.add_argument('--hours', type=int, default=26,
+                       help='rows artifacts of the last HOURS hours (default 26: a day and '
+                            'some overlap; the overlap is removed)')
+    daily.add_argument('--days', type=int, default=8,
+                       help='report over the day artifacts of the last DAYS days (default 8)')
+    daily.add_argument('--day-out', default='day')
+    daily.add_argument('--out', default='ledger')
+    daily.add_argument('--top', type=int, default=25)
+
+    rep = commands.add_parser('report', help='report from saved CSVs (step 3)')
+    rep.add_argument('--from-csv', nargs=2, action='append', metavar=('TESTS', 'JOBS'),
+                     required=True, help='repeat to merge')
+    rep.add_argument('--out', default='ledger')
+    rep.add_argument('--top', type=int, default=25)
     args = parser.parse_args(argv)
 
-    if args.from_csv:
-        test_rows = read_csv([t for t, _ in args.from_csv])
-        job_rows = read_csv([j for _, j in args.from_csv])
-    else:
-        since = (datetime.date.today() - datetime.timedelta(days=args.days)).isoformat()
-        test_rows, job_rows = collect(args.repo, args.workflow or DEFAULT_WORKFLOWS, since)
+    if args.command == 'rows':
+        api = Api(args.repo)
+        test_rows, job_rows = collect_rows(api, args.run_id, args.run_attempt, args.workflow,
+                                           args.junit_dir)
+        write_all(args.out, test_rows, job_rows)
+        print(f'{len(test_rows)} test rows, {len(job_rows)} job rows, '
+              f'{api.calls} REST calls', file=sys.stderr)
+        return 0
 
-    os.makedirs(args.out, exist_ok=True)
-    write_csv(os.path.join(args.out, 'tests.csv'), TEST_FIELDS, test_rows)
-    write_csv(os.path.join(args.out, 'jobs.csv'), JOB_FIELDS, job_rows)
-    text = report(test_rows, job_rows, top=args.top)
-    with open(os.path.join(args.out, 'ledger.md'), 'w') as handle:
-        handle.write(text)
+    if args.command == 'daily':
+        api = Api(args.repo)
+        day_tests, day_jobs = download_rows(api, ROWS_ARTIFACT, _since(hours=args.hours))
+        day_tests, day_jobs = dedup(day_tests, TEST_KEY), dedup(day_jobs, JOB_KEY)
+        write_all(args.day_out, day_tests, day_jobs)
+        # Today's day artifact is not uploaded yet, so it is added by hand.
+        old_tests, old_jobs = download_rows(api, DAY_ARTIFACT, _since(days=args.days - 1))
+        test_rows = dedup(day_tests + old_tests, TEST_KEY)
+        job_rows = dedup(day_jobs + old_jobs, JOB_KEY)
+        text = report(test_rows, job_rows, top=args.top)
+        text += f'\nThis report cost {api.calls} REST calls.\n'
+    else:
+        test_rows = read_csv([t for t, _ in args.from_csv], TEST_KEY)
+        job_rows = read_csv([j for _, j in args.from_csv], JOB_KEY)
+        text = report(test_rows, job_rows, top=args.top)
+    write_all(args.out, test_rows, job_rows, text)
     print(text)
     return 0
 

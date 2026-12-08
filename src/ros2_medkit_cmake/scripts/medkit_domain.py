@@ -895,6 +895,8 @@ def apply_to_environ(domains, env=None):
     ROS_AUTOMATIC_DISCOVERY_RANGE and warn about the older variable. An
     inherited ROS_STATIC_PEERS is removed. A remote host that lists this host in
     its own ROS_STATIC_PEERS can still reach the tests.
+
+    Sets PYTHONUNBUFFERED=1 too, unless the caller set it, so both runners do.
     """
     if env is None:
         env = os.environ
@@ -915,6 +917,12 @@ def apply_to_environ(domains, env=None):
         env[SECONDARY_ENV] = ','.join(str(domain) for domain in domains[1:])
     else:
         env.pop(SECONDARY_ENV, None)
+    # Python buffers stdout to a pipe. ctest ends a test that overruns its
+    # TIMEOUT with SIGKILL, which loses whatever the buffer held, so the log of
+    # a timed-out launch test stopped before its last lines. Every Python
+    # process the test starts inherits this. An explicit setting from the
+    # caller is kept.
+    env.setdefault('PYTHONUNBUFFERED', '1')
     # The count is an instruction to this wrapper, not to anything it starts.
     # Left in place, a test that runs a wrapped command of its own would inherit
     # its parent's request and ask for that many domains again.

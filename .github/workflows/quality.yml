@@ -490,10 +490,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-sanitizer-asan-${{ strategy.job-index }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-sanitizer-asan-${{ strategy.job-index }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
       # Both shards build the same objects, so one saves.
@@ -693,10 +693,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-sanitizer-tsan-${{ strategy.job-index }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-sanitizer-tsan-${{ strategy.job-index }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
       # The shards build the same objects, so the first saves.
@@ -880,10 +880,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-sanitizer-graph-watchdog-${{ matrix.sanitizer }}-${{ strategy.job-index }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-sanitizer-graph-watchdog-${{ matrix.sanitizer }}-${{ strategy.job-index }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
   # The one check branch rules require from this workflow. A matrix job skipped by
@@ -910,3 +910,48 @@ jobs:
             echo "::error::required jobs did not pass: ${bad//$'\n'/ }"
             exit 1
           fi
+
+  # The test ledger's rows of this run attempt: each test's result and duration
+  # from the ctest-junit-* artifacts above, and each job's minutes. Two REST
+  # calls; the daily test-ledger.yml reads the one artifact this writes, so the
+  # ledger costs about one call per run instead of one per artifact. Skipped
+  # when the run is cancelled; a cancelled job is left out of the rows.
+  test-ledger-rows:
+    if: ${{ !cancelled() }}
+    # Every other job, so all their minutes are final.
+    needs:
+      - changes
+      - format-lint
+      - clang-tidy
+      - sanitizer-asan
+      - sanitizer-tsan
+      - sanitizer-graph-watchdog
+      - quality-ok
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_test_ledger.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download this attempt's ctest results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ctest-junit-*-a${{ github.run_attempt }}
+          path: junit
+
+      - name: Ledger rows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_test_ledger.py rows --workflow quality.yml --junit-dir junit --out rows
+
+      - name: Upload the ledger rows
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-ledger-rows
+          retention-days: 7
+          path: rows/
