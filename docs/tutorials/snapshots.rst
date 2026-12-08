@@ -152,6 +152,35 @@ Configure snapshot capture via fault manager parameters:
      - ``reject_newest``
      - Policy when the queue is full: ``reject_newest`` or ``drop_oldest``.
 
+.. _snapshot-subscription-qos:
+
+Latched Topics and Subscription QoS
+-----------------------------------
+
+A capture subscribes with the QoS the topic's publishers offer: reliable when
+every publisher is reliable, transient-local when every publisher is
+transient-local, best-effort and volatile otherwise.
+``snapshots.rosbag.qos_match`` applies the same rule to recordings, so a
+fault's freeze frame and its recording see the same topics.
+
+The transient-local part is what captures a latched topic. A map, a mode, a
+setpoint or ``/tf_static`` is published once and then stays silent; its
+publisher retains that sample and hands it only to a subscription that asks
+for transient-local durability. When a latched publisher retains several
+samples (history depth above one), the freeze frame holds the newest of them:
+on-demand capture keeps listening until no sample has arrived for 100 ms, so
+each latched topic adds about that long to a capture. The retained sample
+still has to arrive within ``snapshots.timeout_sec``, like any other message;
+with ``snapshots.background_capture`` it is cached as soon as it arrives,
+ahead of the fault.
+
+The QoS is resolved when the subscription is created: at every capture in
+on-demand mode, once per topic with ``snapshots.background_capture``. A
+background subscription created while the topic has no publisher (the graph
+knows the topic from its subscribers only) is best-effort and volatile. It
+receives what a publisher sends once the two have discovered each other, but
+not a sample that publisher sent before then.
+
 Advanced Configuration
 ----------------------
 
@@ -476,7 +505,9 @@ Troubleshooting
 **No snapshots captured**
 
 - Verify ``snapshots.enabled`` is ``true``
-- Check that configured topics exist and are publishing
+- Check that configured topics exist and are publishing. A latched topic does
+  not have to be: the sample its publisher retains is captured (see
+  :ref:`snapshot-subscription-qos`)
 - Increase ``snapshots.timeout_sec`` for slow-publishing topics
 - Check fault manager logs for capture errors
 

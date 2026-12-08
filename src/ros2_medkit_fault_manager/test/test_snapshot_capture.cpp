@@ -332,6 +332,76 @@ TEST_F(SnapshotCaptureTest, CaptureWritesFreezeFrameFromConfiguredTopic) {
   EXPECT_DOUBLE_EQ(parsed["/plc/pressure"]["data"].get<double>(), 42.5);
 }
 
+// A latched topic (a setpoint, a mode, a map) is published once and then stays silent, so the
+// only sample there will ever be is the one the publisher retains. The capture subscribes after
+// that sample was sent and receives it only if it asks for transient-local durability.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, OnDemandCaptureReadsALatchedTopicPublishedOnce) {
+  auto pub =
+      node_->create_publisher<std_msgs::msg::Float64>("/plc/setpoint", rclcpp::QoS(1).reliable().transient_local());
+  std_msgs::msg::Float64 msg;
+  msg.data = 18.5;
+  pub->publish(msg);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 5.0;
+  config.fault_specific["PLC_SETPOINT_REJECTED"] = {"/plc/setpoint"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  auto start = std::chrono::steady_clock::now();
+  while (node_->count_publishers("/plc/setpoint") == 0 &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(node_->count_publishers("/plc/setpoint"), 0u);
+
+  capture.capture("PLC_SETPOINT_REJECTED");
+
+  auto frame = storage_->get_freeze_frame("PLC_SETPOINT_REJECTED");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/plc/setpoint"));
+  EXPECT_DOUBLE_EQ(parsed["/plc/setpoint"]["data"].get<double>(), 18.5);
+}
+
+// A latched publisher with a history depth above one retains several samples and replays them
+// oldest first to a subscription that joins late. The freeze frame is the state at the fault,
+// so it has to hold the newest of them, not the first to arrive.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, OnDemandCaptureKeepsTheNewestSampleALatchedPublisherRetains) {
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>(
+      "/plc/recipe_step", rclcpp::QoS(rclcpp::KeepLast(5)).reliable().transient_local());
+  for (const double step : {1.0, 2.0, 3.0}) {
+    std_msgs::msg::Float64 msg;
+    msg.data = step;
+    pub->publish(msg);
+  }
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 5.0;
+  config.fault_specific["PLC_RECIPE_ABORTED"] = {"/plc/recipe_step"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  auto start = std::chrono::steady_clock::now();
+  while (node_->count_publishers("/plc/recipe_step") == 0 &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(node_->count_publishers("/plc/recipe_step"), 0u);
+
+  capture.capture("PLC_RECIPE_ABORTED");
+
+  auto frame = storage_->get_freeze_frame("PLC_RECIPE_ABORTED");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/plc/recipe_step"));
+  EXPECT_DOUBLE_EQ(parsed["/plc/recipe_step"]["data"].get<double>(), 3.0);
+}
+
 // Regression for the empty-recapture overwrite: a re-confirm while the source
 // publishers are down must not clobber a previously retained non-empty frame.
 // @verifies REQ_INTEROP_088
@@ -438,6 +508,44 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesFreezeFrame) {
   ASSERT_FALSE(snapshots.empty());
   EXPECT_EQ(snapshots.back().topic, "/plc/temperature");
   EXPECT_EQ(snapshots.back().message_type, "std_msgs/msg/Float64");
+}
+
+// The background cache has to hold a latched topic's value too: the publisher sent its only
+// sample before the fault manager subscribed, which is the normal order when the fault manager
+// starts after the node it watches, or restarts while the robot keeps running.
+// @verifies REQ_INTEROP_088
+TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesALatchedTopicPublishedBeforeStartup) {
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>("/plc/mode", rclcpp::QoS(1).reliable().transient_local());
+  std_msgs::msg::Float64 msg;
+  msg.data = 3.0;
+  pub->publish(msg);
+
+  await_topic_type(node_, "/plc/mode");
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = true;
+  config.fault_specific["PLC_MODE_FAULT"] = {"/plc/mode"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  bool got_frame = false;
+  auto start = std::chrono::steady_clock::now();
+  while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
+    spin_some_once(node_);
+    capture.capture("PLC_MODE_FAULT");
+    auto frame = storage_->get_freeze_frame("PLC_MODE_FAULT");
+    got_frame = frame.has_value() && frame->data != "{}";
+    if (!got_frame) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  ASSERT_TRUE(got_frame);
+
+  auto frame = storage_->get_freeze_frame("PLC_MODE_FAULT");
+  ASSERT_TRUE(frame.has_value());
+  auto parsed = nlohmann::json::parse(frame->data);
+  ASSERT_TRUE(parsed.contains("/plc/mode"));
+  EXPECT_DOUBLE_EQ(parsed["/plc/mode"]["data"].get<double>(), 3.0);
 }
 
 // A fault manager that starts with the robot routinely comes up before the

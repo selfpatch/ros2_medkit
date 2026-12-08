@@ -14,6 +14,7 @@
 
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include <atomic>
+#include <chrono>
 
 #include <rclcpp/generic_subscription.hpp>
 #include <rclcpp/serialization.hpp>
@@ -73,6 +74,57 @@ struct LockedSubscriptionGuard {
   LockedSubscriptionGuard(LockedSubscriptionGuard &&) = delete;
   LockedSubscriptionGuard & operator=(LockedSubscriptionGuard &&) = delete;
 };
+
+/// How long an on-demand capture of a latched topic goes on listening after a sample before it
+/// takes that sample as the last one the publishers retain.
+constexpr std::chrono::milliseconds kReplayQuietPeriod{100};
+
+/// QoS for a capture subscription, taken from what the topic's publishers offer.
+///
+/// A latched topic is published once and then stays silent: the only sample there is to capture
+/// is the one its publisher retains, and a publisher hands that sample only to a subscription
+/// that asks for transient-local durability. Asking for more than a publisher offers leaves the
+/// two incompatible, so each policy is requested only where every publisher offers it: reliable
+/// only if all are reliable, transient-local only if all are transient-local. This is the rule
+/// RosbagCapture::resolve_topic_qos applies, so a fault's freeze frame and its recording see the
+/// same topics.
+///
+/// Resolved once, when the subscription is created. With no publisher known the subscription
+/// stays best-effort and volatile, which matches whatever publisher arrives later and receives
+/// what that publisher sends from then on.
+rclcpp::QoS qos_offered_by_publishers(rclcpp::Node * node, const std::string & topic) {
+  rclcpp::QoS qos = rclcpp::SensorDataQoS();
+
+  std::vector<rclcpp::TopicEndpointInfo> publishers;
+  try {
+    publishers = node->get_publishers_info_by_topic(topic);
+  } catch (const std::exception &) {
+    // The rcl context was invalidated mid-call (shutdown); see get_topic_type().
+    return qos;
+  }
+  if (publishers.empty()) {
+    return qos;
+  }
+
+  bool all_reliable = true;
+  bool all_transient_local = true;
+  for (const auto & publisher : publishers) {
+    const auto & offered = publisher.qos_profile();
+    if (offered.reliability() != rclcpp::ReliabilityPolicy::Reliable) {
+      all_reliable = false;
+    }
+    if (offered.durability() != rclcpp::DurabilityPolicy::TransientLocal) {
+      all_transient_local = false;
+    }
+  }
+  if (all_reliable) {
+    qos.reliable();
+  }
+  if (all_transient_local) {
+    qos.transient_local();
+  }
+  return qos;
+}
 
 }  // namespace
 
@@ -379,19 +431,11 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
   }
 
   // Create one-shot subscription
-  std::atomic<bool> received{false};
+  std::atomic<size_t> received{0};
   rclcpp::SerializedMessage captured_msg;
   std::mutex msg_mutex;
 
-  rclcpp::QoS qos = rclcpp::SensorDataQoS();  // Best effort for sensor data
-
-  // Try to match publisher QoS
-  auto pub_info = node_->get_publishers_info_by_topic(topic);
-  if (!pub_info.empty()) {
-    if (pub_info[0].qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable) {
-      qos = rclcpp::QoS(10);  // Reliable
-    }
-  }
+  const rclcpp::QoS qos = qos_offered_by_publishers(node_, topic);
 
   // Create a local callback group for this capture operation (ensures clean executor lifecycle).
   // Pass false to prevent automatic association with the node's main executor -
@@ -413,11 +457,10 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
     try {
       // NOLINTNEXTLINE(performance-unnecessary-value-param)
       auto callback = [&received, &captured_msg, &msg_mutex](std::shared_ptr<const rclcpp::SerializedMessage> msg) {
-        bool expected = false;
-        if (received.compare_exchange_strong(expected, true)) {
-          std::lock_guard<std::mutex> msg_lock(msg_mutex);
-          captured_msg = *msg;
-        }
+        // The latest sample wins; the wait below decides when it is the last one.
+        std::lock_guard<std::mutex> msg_lock(msg_mutex);
+        captured_msg = *msg;
+        ++received;
       };
 
       // Use local callback group to avoid reentrancy with service callbacks
@@ -437,13 +480,31 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_callback_group(guard.callback_group, node_->get_node_base_interface());
 
-  // Wait for message with timeout
+  // Wait for message with timeout.
+  //
+  // A volatile subscription only sees what is published after it joined, so its first sample is
+  // the newest there is. A transient-local one is first handed everything the publishers
+  // retain, oldest first, and nothing marks the end of that replay: the wait goes on until no
+  // sample has arrived for kReplayQuietPeriod, so the frame holds the newest retained sample
+  // and not the first one delivered.
+  const bool expects_replay = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
   const auto timeout = std::chrono::duration<double>(config_.timeout_sec);
   const auto start_time = std::chrono::steady_clock::now();
 
-  while (!received.load()) {
-    auto elapsed = std::chrono::steady_clock::now() - start_time;
-    if (elapsed >= timeout) {
+  size_t samples_seen = 0;
+  auto last_arrival = start_time;
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool timed_out = now - start_time >= timeout;
+    if (const size_t samples = received.load(); samples != samples_seen) {
+      samples_seen = samples;
+      last_arrival = now;
+    }
+    if (samples_seen > 0) {
+      if (!expects_replay || timed_out || now - last_arrival >= kReplayQuietPeriod) {
+        break;
+      }
+    } else if (timed_out) {
       RCLCPP_DEBUG(node_->get_logger(), "Timeout waiting for message on '%s'", topic.c_str());
       // Subscription and callback group destroyed on return, executor cleanup is automatic
       return false;
@@ -573,7 +634,7 @@ void SnapshotCapture::init_background_subscriptions() {
 
 void SnapshotCapture::subscribe_background(const std::string & topic, const std::string & msg_type) {
   try {
-    rclcpp::QoS qos = rclcpp::SensorDataQoS();
+    const rclcpp::QoS qos = qos_offered_by_publishers(node_, topic);
 
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
     auto callback = [this, topic, msg_type](std::shared_ptr<const rclcpp::SerializedMessage> msg) {

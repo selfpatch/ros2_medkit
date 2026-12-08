@@ -98,6 +98,11 @@ That single-writer property also shapes what each fault of a burst gets. Nothing
 | `snapshots.capture_queue_depth`       | int      | `16`            | Max pending captures before the full-queue policy applies (>= 1).                                                          |
 | `snapshots.capture_queue_full_policy` | string   | `reject_newest` | Policy when the queue is full: `reject_newest` or `drop_oldest`.                                                           |
 
+A capture subscribes with the QoS the topic's publishers offer: reliable when every publisher is
+reliable, transient-local when every publisher is transient-local. A latched topic that was
+published once (a map, a mode, `/tf_static`) is therefore captured from the sample its publisher
+retains, and when the publisher retains several, the newest one is kept.
+
 **Topic Resolution Priority:**
 
 1. `fault_specific` - Exact match for fault code (configured via YAML config file)
