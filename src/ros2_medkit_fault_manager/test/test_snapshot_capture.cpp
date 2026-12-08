@@ -485,6 +485,72 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureSubscribesToATopicThatAppearsAfterS
   EXPECT_EQ(node_->count_subscribers(topic), 1u);
 }
 
+class ConfiguredTopicNameTest : public SnapshotCaptureTest {
+ protected:
+  nlohmann::json capture_on_demand(const std::string & fault_code, const std::string & configured,
+                                   const std::string & published) {
+    auto pub = node_->create_publisher<std_msgs::msg::Float64>(published, rclcpp::QoS(10));
+    ScopedPublisherThread pub_thread([&pub](std::atomic<bool> & stop) {
+      while (!stop.load()) {
+        std_msgs::msg::Float64 msg;
+        msg.data = 42.5;
+        pub->publish(msg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    });
+    await_topic_type(node_, published);
+
+    SnapshotConfig config;
+    config.enabled = true;
+    config.background_capture = false;
+    config.timeout_sec = 5.0;
+    config.fault_specific[fault_code] = {configured};
+    SnapshotCapture capture(node_.get(), storage_.get(), config);
+    capture.capture(fault_code);
+
+    auto frame = storage_->get_freeze_frame(fault_code);
+    return frame.has_value() ? nlohmann::json::parse(frame->data) : nlohmann::json::object();
+  }
+};
+
+// @verifies REQ_INTEROP_088
+TEST_F(ConfiguredTopicNameTest, OnDemandCaptureResolvesARelativeName) {
+  node_ = std::make_shared<rclcpp::Node>("test_snapshot_capture_node", "/robot");
+
+  auto frame = capture_on_demand("RELATIVE_FAULT", "plc/pressure", "/robot/plc/pressure");
+
+  ASSERT_TRUE(frame.contains("plc/pressure")) << "no freeze-frame for a relative topic name: " << frame.dump();
+  EXPECT_DOUBLE_EQ(frame["plc/pressure"]["data"].get<double>(), 42.5);
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(ConfiguredTopicNameTest, OnDemandCaptureFollowsARemap) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_snapshot_capture_node",
+      rclcpp::NodeOptions().arguments({"--ros-args", "-r", "pressure:=/plc/remapped_pressure"}));
+
+  auto frame = capture_on_demand("REMAPPED_FAULT", "pressure", "/plc/remapped_pressure");
+
+  ASSERT_TRUE(frame.contains("pressure")) << "no freeze-frame for a remapped topic: " << frame.dump();
+  EXPECT_DOUBLE_EQ(frame["pressure"]["data"].get<double>(), 42.5);
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(ConfiguredTopicNameTest, BackgroundCaptureResolvesARelativeName) {
+  node_ = std::make_shared<rclcpp::Node>("test_snapshot_capture_node", "/robot");
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>("/robot/plc/background", rclcpp::QoS(10));
+  await_topic_type(node_, "/robot/plc/background");
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = true;
+  config.fault_specific["RELATIVE_BG_FAULT"] = {"plc/background"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+
+  EXPECT_EQ(node_->count_subscribers("/robot/plc/background"), 1u)
+      << "no background subscription for a relative topic name that is on the graph";
+}
+
 // @verifies REQ_INTEROP_088
 TEST_F(SnapshotCaptureTest, UnconfiguredFaultWritesNoFreezeFrame) {
   SnapshotConfig config;

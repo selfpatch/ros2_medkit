@@ -2384,6 +2384,27 @@ TEST_F(RosbagCaptureIntegrationTest, PostFaultOnlyBagContainsThePostFaultWindow)
   capture.stop();
 }
 
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, SubscribesToARelativeTopicName) {
+  node_ = std::make_shared<rclcpp::Node>("test_rosbag_capture_node", "/robot");
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/robot/relative_probe", 10);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {"relative_probe"};
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (node_->count_subscribers("/robot/relative_probe") == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(100));
+  }
+  EXPECT_EQ(node_->count_subscribers("/robot/relative_probe"), 1u)
+      << "the rosbag capture never subscribed to a relative topic name that is on the graph";
+
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureIntegrationTest, EntityScopedPostFaultOnlyBagCarriesOnlyTheFaultingNodesTopics) {
   // "entity" is the DEFAULT topic mode, and every other test of the boundary path
   // runs in a manual mode, so the scoping half of it was never driven. A

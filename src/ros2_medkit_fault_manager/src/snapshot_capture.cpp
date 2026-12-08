@@ -365,15 +365,16 @@ std::vector<std::string> SnapshotCapture::resolve_entity_topics(const std::strin
 
 bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, const std::string & topic,
                                               nlohmann::json & freeze_frame, std::vector<SnapshotData> & rows) {
-  // Get topic type
-  std::string msg_type = get_topic_type(topic);
+  // count_publishers and get_publishers_info_by_topic do not apply remap rules.
+  const std::string resolved = resolve_topic_name(*node_, topic);
+  std::string msg_type = get_topic_type(resolved);
   if (msg_type.empty()) {
     RCLCPP_WARN(node_->get_logger(), "Topic '%s' not found, skipping snapshot", topic.c_str());
     return false;
   }
 
   // Check if topic has publishers
-  if (node_->count_publishers(topic) == 0) {
+  if (node_->count_publishers(resolved) == 0) {
     RCLCPP_DEBUG(node_->get_logger(), "Topic '%s' has no publishers, skipping snapshot", topic.c_str());
     return false;
   }
@@ -386,7 +387,7 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
   rclcpp::QoS qos = rclcpp::SensorDataQoS();  // Best effort for sensor data
 
   // Try to match publisher QoS
-  auto pub_info = node_->get_publishers_info_by_topic(topic);
+  auto pub_info = node_->get_publishers_info_by_topic(resolved);
   if (!pub_info.empty()) {
     if (pub_info[0].qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable) {
       qos = rclcpp::QoS(10);  // Reliable
@@ -540,7 +541,7 @@ void SnapshotCapture::init_background_subscriptions() {
 
   std::vector<std::string> pending;
   for (const auto & topic : topics) {
-    const std::string msg_type = get_topic_type(topic);
+    const std::string msg_type = get_topic_type(resolve_topic_name(*node_, topic));
     if (msg_type.empty()) {
       RCLCPP_WARN(node_->get_logger(),
                   "Cannot determine type for topic '%s' yet; its background subscription is created once the topic "

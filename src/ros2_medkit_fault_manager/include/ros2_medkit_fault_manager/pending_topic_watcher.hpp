@@ -24,6 +24,9 @@
 
 namespace ros2_medkit_fault_manager {
 
+/// @p topic as the graph names it (namespace and remaps applied), or unchanged if invalid.
+std::string resolve_topic_name(rclcpp::Node & node, const std::string & topic);
+
 /// Waits for topics the graph has no type for yet and hands each one over,
 /// once, as soon as it has one.
 ///

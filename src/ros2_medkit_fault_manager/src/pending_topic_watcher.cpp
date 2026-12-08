@@ -20,6 +20,14 @@
 
 namespace ros2_medkit_fault_manager {
 
+std::string resolve_topic_name(rclcpp::Node & node, const std::string & topic) {
+  try {
+    return node.get_node_topics_interface()->resolve_topic_name(topic);
+  } catch (const std::exception &) {
+    return topic;
+  }
+}
+
 PendingTopicWatcher::PendingTopicWatcher(rclcpp::Node * node, std::mutex & node_ops_mutex,
                                          std::vector<std::string> topics, std::chrono::milliseconds period,
                                          OnTypeKnown on_type_known)
@@ -59,7 +67,7 @@ void PendingTopicWatcher::check() {
   std::vector<std::pair<std::string, std::string>> known;
   std::vector<std::string> still_pending;
   for (auto & topic : pending_) {
-    const auto it = names_and_types.find(topic);
+    const auto it = names_and_types.find(resolve_topic_name(*node_, topic));
     if (it != names_and_types.end() && !it->second.empty()) {
       known.emplace_back(std::move(topic), it->second.front());
     } else {

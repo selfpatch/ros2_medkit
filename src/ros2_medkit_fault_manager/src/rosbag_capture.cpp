@@ -994,12 +994,17 @@ std::vector<std::string> RosbagCapture::resolve_topics() const {
     topics_set.insert(topic);
   }
 
-  // Remove exclude_topics
-  for (const auto & topic : config_.exclude_topics) {
-    topics_set.erase(topic);
+  std::set<std::string> resolved;
+  for (const auto & topic : topics_set) {
+    resolved.insert(resolve_topic_name(*node_, topic));
   }
 
-  return {topics_set.begin(), topics_set.end()};
+  // Remove exclude_topics
+  for (const auto & topic : config_.exclude_topics) {
+    resolved.erase(resolve_topic_name(*node_, topic));
+  }
+
+  return {resolved.begin(), resolved.end()};
 }
 
 rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
