@@ -397,8 +397,12 @@ jobs:
           # a budget is raised for good reasons, and the failure it produces is
           # the worst kind: ctest kills the process and the test's own output
           # dies with it, so the run reports a timeout and no test name.
+          # The test watchdog's MEDKIT_TEST_DEADLINE gets the same factor: it is
+          # the declared TIMEOUT, and left unscaled it would stop the test at its
+          # native budget, long before ctest's scaled one.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           # Print what the tests will actually run with, so a sanitizer job that
           # is killed on time can be read against its real budgets. `cat` first
           # so grep sees one stream: its exit status then means "the rewrite had
@@ -612,7 +616,8 @@ jobs:
           # Same generic x3 rewrite as the ASan job - see the comment there for
           # why it is not a list of literal values.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           find build/ -name "CTestTestfile.cmake" -exec cat {} + \
             | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
 
@@ -847,7 +852,8 @@ jobs:
           # The same generic x3 rewrite the workspace sanitizer jobs apply - see
           # the comment in sanitizer-asan for why it is not a list of literals.
           find build/ -name "CTestTestfile.cmake" -exec \
-            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge' {} +
+            perl -pi -e 's/\bTIMEOUT "(\d+)"/sprintf(q{TIMEOUT "%d"}, $1 * 3)/ge;
+              s/\bMEDKIT_TEST_DEADLINE=(\d+)/sprintf(q{MEDKIT_TEST_DEADLINE=%d}, $1 * 3)/ge' {} +
           find build/ -name "CTestTestfile.cmake" -exec cat {} + \
             | grep -oE 'TIMEOUT "[0-9]+"' | sort -t'"' -k2 -n | uniq -c
 
