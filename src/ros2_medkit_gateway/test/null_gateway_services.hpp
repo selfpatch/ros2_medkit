@@ -24,7 +24,8 @@
 namespace ros2_medkit_gateway::test_support {
 
 /// GatewayServices with no service configured and an empty entity cache.
-class NullGatewayServices final : public GatewayServices {
+/// Tests can override individual services without implementing the whole interface.
+class NullGatewayServices : public GatewayServices {
  public:
   const ThreadSafeEntityCache & entity_cache() const override {
     return cache_;

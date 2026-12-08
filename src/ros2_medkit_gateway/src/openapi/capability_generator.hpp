@@ -232,16 +232,16 @@ class CapabilityGenerator {
   [[nodiscard]] static bool adopt_projected_framework(nlohmann::json & item, const nlohmann::json & paths,
                                                       const std::string & sibling_key);
 
-  /// Build a cache key for the given path, invalidating the cache if the
-  /// entity cache generation has changed.
-  std::string get_cache_key(const std::string & path) const;
+  /// Build a cache key and return its generation, invalidating the cache if
+  /// the entity cache generation has changed.
+  std::pair<std::string, uint64_t> get_cache_key(const std::string & path) const;
 
   /// Look up a previously cached document by key.
   std::optional<std::string> lookup_cache(const std::string & key) const;
 
-  /// Store a serialized document in the cache. A document that would not fit
-  /// the byte budget on its own is not stored.
-  void store_cache(const std::string & key, const std::string & document) const;
+  /// Store a serialized document only if its generation is still current.
+  /// A document that would not fit the byte budget on its own is not stored.
+  void store_cache(const std::string & key, uint64_t generation, const std::string & document) const;
 
   /// Drop every entry and reset the byte total. Caller holds `cache_mutex_`
   /// exclusively.

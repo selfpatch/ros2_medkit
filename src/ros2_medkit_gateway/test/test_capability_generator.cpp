@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <thread>
@@ -24,8 +25,10 @@
 
 #include "../src/openapi/capability_generator.hpp"
 #include "../src/openapi/route_registry.hpp"
+#include "null_gateway_services.hpp"
 #include "reserve_local_port.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
+#include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/dto/health.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -110,6 +113,53 @@ std::string first_component_id(const GatewayNode & node) {
   auto components = cache.get_components();
   return components.empty() ? std::string{} : components.front().id;
 }
+
+// No type introspection is needed by the generation-race cases below.
+class EmptySchemaProvider final : public TypeSchemaProvider {
+ public:
+  std::optional<nlohmann::json> message_schema(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::optional<nlohmann::json> type_info(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::shared_ptr<const nlohmann::json> service_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+  std::shared_ptr<const nlohmann::json> action_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+};
+
+class GenerationChangingServices final : public test_support::NullGatewayServices {
+ public:
+  TypeSchemaProvider * type_schemas() override {
+    return &schemas_;
+  }
+
+  const ThreadSafeEntityCache & entity_cache() const override {
+    if (on_build_ && --reads_until_build_ == 0) {
+      // Disarm before calling, so a second request can read the cache too.
+      auto callback = std::exchange(on_build_, {});
+      callback();
+    }
+    return cache;
+  }
+
+  // A scoped document first reads the cache for its key, then for hierarchy
+  // validation. Change the graph on that second read, with no timing sleeps.
+  void on_document_build(std::function<void()> callback) {
+    reads_until_build_ = 2;
+    on_build_ = std::move(callback);
+  }
+
+  ThreadSafeEntityCache cache;
+
+ private:
+  EmptySchemaProvider schemas_;
+  mutable unsigned int reads_until_build_{0};
+  mutable std::function<void()> on_build_;
+};
 
 }  // namespace
 
@@ -856,6 +906,73 @@ TEST_F(CapabilityGeneratorTest, SerializedAndParsedFormsAgree) {
 // =============================================================================
 // Cache invalidation - verify generation-based key prevents stale results
 // =============================================================================
+
+TEST(CapabilityGeneratorCacheRaceTest, GenerationChangeDuringBuildSkipsInsertion) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.name = "Sensor";
+  services.cache.update_apps({app});
+  const auto generation = services.cache.generation();
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_document_build([&]() {
+    app.name = "Updated sensor";
+    services.cache.update_apps({app});
+  });
+
+  // No newer /docs request has invalidated the document cache yet, but the
+  // entity generation has already advanced before this request stores.
+  auto stale = generator.generate_serialized("/apps/sensor");
+  ASSERT_TRUE(stale.has_value());
+  ASSERT_GT(services.cache.generation(), generation);
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  EXPECT_EQ(generator.cache_byte_size(), 0u);
+
+  // With no change during the next request, normal caching resumes.
+  auto current = generator.generate_serialized("/apps/sensor");
+  ASSERT_TRUE(current.has_value());
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+  EXPECT_EQ(generator.generate_serialized("/apps/sensor"), current);
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, LateInsertionCannotEvictNewerDocument) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.name = "Sensor";
+  services.cache.update_apps({app});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  DocsCacheBounds bounds;
+  bounds.max_entries = 1;
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080, bounds);
+
+  std::optional<std::string> current;
+  services.on_document_build([&]() {
+    app.name = "Updated sensor";
+    services.cache.update_apps({app});
+
+    // A second request completes under the newer generation before the
+    // first request resumes. Give it a separate thread (as HTTP would), but
+    // join it here so the interleaving is deterministic.
+    std::thread newer([&]() {
+      current = generator.generate_serialized("/areas");
+    });
+    newer.join();
+  });
+
+  ASSERT_TRUE(generator.generate_serialized("/apps/sensor").has_value());
+  ASSERT_TRUE(current.has_value());
+  const auto key = std::to_string(services.cache.generation()) + ":/areas";
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+  EXPECT_EQ(generator.cache_byte_size(), key.size() + current->size());
+  EXPECT_EQ(generator.generate_serialized("/areas"), current);
+}
 
 TEST_F(CapabilityGeneratorTest, DifferentGenerationsProduceDifferentCacheKeys) {
   // First generate should work and be cacheable
