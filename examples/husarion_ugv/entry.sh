@@ -154,6 +154,14 @@ child_name() { # <pid>
     *) echo "process $1" ;;
   esac
 }
+reap() { # <pid>: waits up to 3 s for the process, then kills it
+  local pid=$1 until_ms
+  [ -n "$pid" ] || return 0
+  until_ms=$(($(now_ms) + 3000))
+  while kill -0 "$pid" 2>/dev/null && [ "$(now_ms)" -lt "$until_ms" ]; do sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
 stop_all() { # <exit status to report>
   trap - TERM INT
   local pid deadline gw_deadline open="" status=$1 fm_status=0 failed_before failed_seen snapshot final last tee_deadline incomplete=0
@@ -166,6 +174,7 @@ stop_all() { # <exit status to report>
   if open_in "$snapshot"; then open=$(fault_in "$snapshot"); fi
   deadline=$(awk -v n="$(now_ms)" -v a="$BAG_AFTER" 'BEGIN { printf "%d", n + a * 1000 + 11000 }')
   if [ -n "$GW_PID" ]; then
+    echo "signalling the gateway; it is killed after $GATEWAY_STOP_S s" >&2
     kill "$GW_PID" 2>/dev/null || true
     gw_deadline=$(($(now_ms) + GATEWAY_STOP_S * 1000))
     while kill -0 "$GW_PID" 2>/dev/null && [ "$(now_ms)" -lt "$gw_deadline" ]; do sleep 0.1; done
@@ -197,9 +206,12 @@ stop_all() { # <exit status to report>
   wait "$FM_PID" 2>/dev/null || fm_status=$?
   # The tee ends at the fault manager's EOF, after it has written the last line to the log.
   tee_deadline=$(($(now_ms) + 5000))
-  [ "$tee_deadline" -ge "$deadline" ] || tee_deadline=$deadline
   while kill -0 "$TEE_PID" 2>/dev/null && [ "$(now_ms)" -lt "$tee_deadline" ]; do sleep 0.1; done
-  wait 2>/dev/null || true
+  if kill -0 "$TEE_PID" 2>/dev/null; then
+    echo "the log copy of the fault manager did not end within 5 s of its exit: it was killed" >&2
+    [ "$status" != 0 ] || status=1
+  fi
+  for pid in $TEE_PID $GW_PID $UGV_PID $MON_PID; do reap "$pid"; done
   last=$(log_text)
   if [ "$(failed_in "$last")" -gt "$failed_seen" ]; then
     echo "the recording of $(fault_in "$last") was not kept: storing it failed as the fault manager stopped" >&2

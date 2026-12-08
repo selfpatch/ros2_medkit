@@ -17,7 +17,8 @@
 # FAKE_GW_EXIT_STATUS (default 5) after that many seconds. With FAKE_FM_MODE=failstore it logs a
 # store failure in the fault manager's log when it gets the stop, with latefail a recording that
 # starts and fails then. It logs before it exits. With FAKE_GW_IGNORE_TERM=1 it does not exit on
-# the stop and logs that it is still running until it is killed.
+# the stop and logs that it is still running until it is killed. With FAKE_GW_END_S it logs the end of
+# a recording that many seconds after the stop, while it exits at once.
 fm_log() {
   local pid
   read -r pid </tmp/fm.pid
@@ -29,6 +30,10 @@ on_stop() {
     stopping=1
     return
   fi
+  [ -z "${FAKE_GW_END_S:-}" ] || (
+    sleep "$FAKE_GW_END_S"
+    fm_log "Bag file completed: /fake"
+  ) &
   case "${FAKE_FM_MODE:-}" in
     latefail) fm_log "RosbagCapture: fault 'LATE_FAULT' confirmed, flushing buffer to bag" ;;
     swap)
