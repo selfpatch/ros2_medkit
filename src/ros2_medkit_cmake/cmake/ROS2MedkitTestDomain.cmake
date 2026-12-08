@@ -478,6 +478,47 @@ function(_medkit_set_domain_wait_budgets)
   endforeach()
 endfunction()
 
+# Hand every wrapped test its TIMEOUT as the runner's own deadline, and raise
+# ctest's TIMEOUT above it by the time the runner needs to report and clean up.
+#
+# ctest ends a test at its TIMEOUT with SIGKILL to the runner alone: no stack,
+# and every process of the test keeps running into the next one. The runner
+# (medkit_test_watchdog.py) now stops the test itself at the same point, prints
+# the stacks of its processes and kills the whole tree; ctest's TIMEOUT stays as
+# a backstop for a runner that hangs. One path for every distro, where ctest's
+# TIMEOUT_SIGNAL_NAME would need CMake 3.27 (Humble has 3.22).
+#
+# The test keeps exactly the time it had. Deferred like the wait budgets, for
+# the same reason: a set_tests_properties after registration may raise TIMEOUT.
+set(MEDKIT_TEST_KILL_GRACE 30)  # medkit_test_watchdog.KILL_GRACE
+function(_medkit_set_test_deadlines)
+  if(NOT BUILD_TESTING)
+    return()
+  endif()
+  get_property(_mstd_tests DIRECTORY PROPERTY TESTS)
+  foreach(_mstd_test IN LISTS _mstd_tests)
+    get_property(_mstd_env TEST ${_mstd_test} PROPERTY ENVIRONMENT)
+    string(FIND "${_mstd_env}" "MEDKIT_TEST_DOMAINS=" _mstd_wrapped)
+    if(_mstd_wrapped LESS 0)
+      continue()
+    endif()
+    string(FIND "${_mstd_env}" "MEDKIT_TEST_DEADLINE=" _mstd_explicit)
+    if(NOT _mstd_explicit LESS 0)
+      continue()  # a caller said what it wants; leave it alone
+    endif()
+    get_property(_mstd_timeout TEST ${_mstd_test} PROPERTY TIMEOUT)
+    if(NOT _mstd_timeout)
+      # No TIMEOUT property means CTest's own default of 1500 seconds.
+      set(_mstd_timeout 1500)
+    endif()
+    string(REGEX REPLACE "\\..*$" "" _mstd_timeout "${_mstd_timeout}")
+    math(EXPR _mstd_backstop "${_mstd_timeout} + ${MEDKIT_TEST_KILL_GRACE}")
+    set_property(TEST ${_mstd_test} APPEND PROPERTY
+      ENVIRONMENT "MEDKIT_TEST_DEADLINE=${_mstd_timeout}")
+    set_tests_properties(${_mstd_test} PROPERTIES TIMEOUT ${_mstd_backstop})
+  endforeach()
+endfunction()
+
 function(_medkit_register_domain_gate)
   if(NOT BUILD_TESTING)
     return()
