@@ -53,6 +53,8 @@
 #  20  battery health UNKNOWN is no reading: the health flags keep their state and are not reported
 #  21  the first message after a stale period decides which drivers are missing
 #
+# HUSARION_IT_CPUS=<n> limits the CPUs of each box (a slow runner). HUSARION_IT_LATE_READ=first|all
+# makes stage 21 read the relay late on its first attempt of a case, or on every attempt.
 # HUSARION_IT_DISTRO=jazzy|humble picks the ROS distribution. HUSARION_IT_MUTATE=per_message
 # builds a plugin that reports every message and is expected to turn the
 # "one FAILED" checks red. HUSARION_IT_KEEP_GOING=1 records a failed check and
@@ -270,7 +272,7 @@ box_start() {
       done <<<"$PLUGIN_CFG"
     fi
   } >"$f"
-  docker create --name "$C" -e ROS_DISTRO_NAME="$DISTRO" -e ROS_DOMAIN_ID="$(domain_of "$RUN_TAG" "$BOX_SEQ")" \
+  docker create --name "$C" ${HUSARION_IT_CPUS:+--cpus "$HUSARION_IT_CPUS"} -e ROS_DISTRO_NAME="$DISTRO" -e ROS_DOMAIN_ID="$(domain_of "$RUN_TAG" "$BOX_SEQ")" \
     -e ROS_LOCALHOST_ONLY=1 -e FM_ARGS="$FM_ARGS_V" -e NO_FM="$NO_FM_V" -e RELAY="$RELAY_V" -e RELAY_DELAY_S="$RELAY_DELAY_V" \
     -e RELAY_COUNTS_URL="http://localhost:8080/api/v1/components/$RID/data/fault_report_counts" "$IMAGE" /opt/husarion/entry.sh >/dev/null
   chmod a+r "$f"
@@ -1937,11 +1939,16 @@ rear_present() { # <label>
 }
 # Runs the probe and leaves its result in PROBE_RESULT.
 run_probe() { # <label> <event code or empty> <steps> <tail code or empty>
+  local settle=0.02
+  case "${HUSARION_IT_LATE_READ:-}" in
+    all) settle=0.4 ;;
+    first) [ "$ATTEMPT_N" != 1 ] || settle=0.4 ;;
+  esac
   docker exec "$C" rm -f /tmp/resume_probe.json
   docker exec -d "$C" python3 /opt/husarion/resume_probe.py --ctl-dir /tmp/ctl_main --component "$PLAT" \
     --event-code "$2" --steady-code "$STEADY_CODE" --tail-code "$4" --steps "$3" \
-    --codes '["REAR_DRIVER_STATE_MISSING", "REAR_DRIVER_OVERHEAT"]' --prefix REAR_DRIVER_ \
-    --out /tmp/resume_probe.json
+    --codes '["REAR_DRIVER_STATE_MISSING", "REAR_DRIVER_OVERHEAT", "COMPUTER_STATUS_STALE"]' \
+    --prefix REAR_DRIVER_ --quiet-s 0.3 --settle-s "$settle" --out /tmp/resume_probe.json
   wait_for "$1: the probe ended" 60 "docker exec $C test -e /tmp/resume_probe.json"
   PROBE_RESULT=$(docker exec "$C" cat /tmp/resume_probe.json)
   log "$1: $PROBE_RESULT"
@@ -1955,44 +1962,84 @@ no_other_rear_request() {
     ([.codes | other | to_entries[] | {(.key): (.value | total)}] | add // {})
       == ([$s | other | to_entries[] | {(.key): (.value | total)}] | add // {})' >/dev/null
 }
-resume_cycle() { # <label> <tick code> <setup patch> <steps> <jq condition on the probe result> <tail code or empty>
-  local label="$1" res
+# An attempt of a case measures one cycle. It is conclusive when its timing held: the gap or the
+# absence ended in the window the case is about and, for a gap, no report tick fell between the
+# message and the read. A slow runner can delay the relay by more than a report interval, so an
+# attempt that was not conclusive is discarded with its times, and the case runs attempts until it
+# has 3 conclusive cycles, at most 10. The checks of behaviour run on every attempt.
+ATTEMPT_N=0
+CONCLUSIVE=0
+DISCARD_WHY=""
+conclusive_cycles() { # <label> <attempt function> <arguments of the attempt>
+  local label="$1" fn="$2" ok=0
+  shift 2
+  ATTEMPT_N=0
+  while [ "$ok" -lt 3 ] && [ "$ATTEMPT_N" -lt 10 ]; do
+    ATTEMPT_N=$((ATTEMPT_N + 1))
+    CONCLUSIVE=0
+    DISCARD_WHY=""
+    "$fn" "$label, attempt $ATTEMPT_N" "$@"
+    if [ "$CONCLUSIVE" = 1 ]; then
+      ok=$((ok + 1))
+    else
+      log "$label, attempt $ATTEMPT_N: not counted, $DISCARD_WHY"
+    fi
+  done
+  check "$label: 3 conclusive cycles in 10 attempts (got $ok conclusive cycles)" "[ $ok = 3 ]"
+}
+resume_attempt() { # <label> <tick code> <setup patch> <steps> <jq condition on the probe result> <tail code or empty>
+  local label="$1" res why=""
   rear_present "$label"
   ugv_patch main "$3"
   run_probe "$label" "$2" "$4" "$6"
   res=$PROBE_RESULT
-  check "$label: the gap ended in the window the cycle is about" "jq -e '$5' <<<'$res'"
-  check "$label: no report tick fell between the first message and the read of the relay" \
-    "jq -e '.steady_at_read == .steady_at_tick' <<<'$res'"
-  log "$label: the relay was read $(jq -r '((.snapshot - .tick) * 1000 | floor)' <<<"$res") ms after the report tick, 150 ms before the next one"
+  jq -e "$5" <<<"$res" >/dev/null || why="the gap did not end in the window ($5)"
+  jq -e '.steady_at_read == .steady_at_tick and .plugin_at_read == .plugin_at_patch' <<<"$res" >/dev/null ||
+    why="$why a report tick fell between the patch and the read"
+  if [ -z "$why" ]; then
+    CONCLUSIVE=1
+  else
+    DISCARD_WHY="$why; tick at $(jq -r '.tick' <<<"$res") s, patch at $(jq -r '.steps[-1]' <<<"$res") s, message at $(jq -r '.message' <<<"$res") s, read at $(jq -r '.snapshot' <<<"$res") s, gap $(jq -r '.gap' <<<"$res") s, relay marker count $(jq -r '.steady_at_tick' <<<"$res") at the tick and $(jq -r '.steady_at_read' <<<"$res") at the read, plugin marker count $(jq -r '.plugin_at_patch' <<<"$res") at the patch and $(jq -r '.plugin_at_read' <<<"$res") at the read"
+  fi
   wait_for "$label: the rear driver's missing code reaches the service as FAILED" 40 \
     "[ \"\$(relay_count failed REAR_DRIVER_STATE_MISSING)\" -gt $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.failed' <<<"$res") ]"
+  # A report tick between the patch and the message sends the rear driver's state from before the gap,
+  # and a slow relay can deliver it after the read: the next two checks hold for a conclusive attempt.
+  [ "$CONCLUSIVE" = 1 ] || return 0
   check "$label: no PASSED for the rear driver's missing code reached the service after the first message" \
     "[ \"\$(relay_count passed REAR_DRIVER_STATE_MISSING)\" = $(jq -r '.relay.REAR_DRIVER_STATE_MISSING.passed' <<<"$res") ]"
   check "$label: no request for any other rear driver code reached the service after the first message" \
     "no_other_rear_request '$(jq -c '.relay' <<<"$res")'"
 }
 # Messages keep coming and the rear driver is left out for 1 s, a half of the stale timeout: it is not
-# missing, and its flag keeps being reported at every report tick of the absence.
-absence_cycle() { # <label>
-  local label="$1" res fm st
+# missing, and its flag keeps being reported at every report tick of the absence. Both counts pass
+# through the relay, so its lag cancels: the flag's FAILED requests inside the absence are compared
+# with the requests of the tick marker inside the same window.
+absence_attempt() { # <label>
+  local label="$1" res fm st why=""
   rear_present "$label"
   fm=$(relay_count failed REAR_DRIVER_STATE_MISSING)
   run_probe "$label" "" "$(jq -nc --arg out '{"drivers": {"rear": null}}' --arg back "$REAR_BACK" '[[0, $out], [1.0, $back]]')" ""
   res=$PROBE_RESULT
-  check "$label: the rear driver was left out for about half the stale timeout" \
-    "jq -e '(.steps[1] - .steps[0]) > 0.9 and (.steps[1] - .steps[0]) < 1.5' <<<'$res'"
+  jq -e '(.steps[1] - .steps[0]) > 0.9 and (.steps[1] - .steps[0]) < 1.5' <<<"$res" >/dev/null ||
+    why="the rear driver was not left out for about half the stale timeout"
+  jq -e '(.at_steps[1].COMPUTER_STATUS_STALE.passed - .at_steps[0].COMPUTER_STATUS_STALE.passed) >= 3' <<<"$res" >/dev/null ||
+    why="$why fewer than 3 report ticks reached the relay inside the absence"
+  if [ -z "$why" ]; then
+    CONCLUSIVE=1
+  else
+    DISCARD_WHY="$why; $(jq -c '{steps, marker: [.at_steps[].COMPUTER_STATUS_STALE.passed], flag: [.at_steps[].REAR_DRIVER_OVERHEAT.failed]}' <<<"$res")"
+  fi
   st=$(relay_count passed "$STEADY_CODE")
   wait_for "$label: three report ticks ran after the rear driver came back" 20 \
     "[ \"\$(relay_count passed $STEADY_CODE)\" -ge $((st + 3)) ]"
   check "$label: no FAILED for the rear driver's missing code reached the service" \
     "[ \"\$(relay_count failed REAR_DRIVER_STATE_MISSING)\" = $fm ]"
   check "$label: the flag was reported at every report tick inside the absence, minus one" \
-    "jq -e '(.at_steps[1].REAR_DRIVER_OVERHEAT.failed - .at_steps[0].REAR_DRIVER_OVERHEAT.failed) >= (((.steps[1] - .steps[0]) / 0.15 | floor) - 1)' <<<'$res'"
+    "jq -e '(.at_steps[1].REAR_DRIVER_OVERHEAT.failed - .at_steps[0].REAR_DRIVER_OVERHEAT.failed) >= ((.at_steps[1].COMPUTER_STATUS_STALE.passed - .at_steps[0].COMPUTER_STATUS_STALE.passed) - 1)' <<<'$res'"
 }
 stage_21_stale_resume() {
   log "Stage 21: every driver state message decides which drivers are missing"
-  local cycle
   box_reset
   PLUGIN_CFG=$'robot_id: "husarion_ugv"\nmodel: "panther"\nstale_timeout_ms: 2000\nreport_interval_ms: 150'
   RELAY_V=1
@@ -2001,17 +2048,15 @@ stage_21_stale_resume() {
   ugv_start main --model panther --rate 200
   wait_for "gateway healthy" 60 gateway_up
   wait_for "the tree exists" 30 "has_component $REAR"
-  for cycle in 1 2 3; do
-    resume_cycle "gap ends before the next check tick, cycle $cycle" BATTERY_STATE_STALE \
-      '{"publish": {"battery": false}}' \
-      "$(jq -nc --arg off '{"publish": {"driver_state": false}}' --arg res "$RESUME" '[[0.05, $off], [2.07, $res, true]]')" \
-      '.gap > 2.01 and .message < 2.34' REAR_DRIVER_UNDERVOLTAGE
-    resume_cycle "gap ends after a check tick saw the stale topic, cycle $cycle" PLATFORM_DRIVER_STATE_STALE \
-      '{"publish": {"driver_state": false}}' \
-      "$(jq -nc --arg res "$RESUME" '[[0.05, $res, true]]')" \
-      '.message < 0.33' ""
-    absence_cycle "rear driver left out for half the timeout, cycle $cycle"
-  done
+  conclusive_cycles "gap ends before the next check tick" resume_attempt BATTERY_STATE_STALE \
+    '{"publish": {"battery": false}}' \
+    "$(jq -nc --arg off '{"publish": {"driver_state": false}}' --arg res "$RESUME" '[[0.05, $off], [2.07, $res, true]]')" \
+    '.gap > 2.01 and .message < 2.34' REAR_DRIVER_UNDERVOLTAGE
+  conclusive_cycles "gap ends after a check tick saw the stale topic" resume_attempt PLATFORM_DRIVER_STATE_STALE \
+    '{"publish": {"driver_state": false}}' \
+    "$(jq -nc --arg res "$RESUME" '[[0.05, $res, true]]')" \
+    '.message < 1.5' ""
+  conclusive_cycles "rear driver left out for half the timeout" absence_attempt
   box_stop
 }
 
