@@ -89,6 +89,9 @@ class CorePluginContext : public RosPluginContext {
   /// one of these names is served only by the entities that list it.
   std::vector<std::string> entity_capability_names(SovdEntityType entity_type) const;
   std::vector<std::string> get_entity_capabilities(const std::string & entity_id) const override;
+  /// Resolve id-only registrations against the caller's entity snapshot.
+  std::vector<std::string> get_entity_capabilities(SovdEntityType entity_type, const std::string & entity_id,
+                                                   const ThreadSafeEntityCache & cache) const;
   LockAccessResult check_lock(const std::string & entity_id, const std::string & client_id,
                               const std::string & collection) const override;
   tl::expected<LockInfo, LockError> acquire_lock(const std::string & entity_id, const std::string & client_id,
@@ -126,7 +129,10 @@ class CorePluginContext : public RosPluginContext {
   /// more than one does: that is logged once per id (naming `call`, the id and the types), and again only after the
   /// id has been held by at most one entity in between. `holders` receives the types found.
   std::optional<SovdEntityType> resolve_bare_id(const std::string & id, const char * call,
-                                                std::vector<SovdEntityType> & holders) const;
+                                                std::vector<SovdEntityType> & holders,
+                                                const ThreadSafeEntityCache * cache = nullptr) const;
+  std::vector<std::string> entity_capabilities_for_cache(SovdEntityType entity_type, const std::string & entity_id,
+                                                         const ThreadSafeEntityCache * cache) const;
 
   GatewayServices * services_;
   CorePluginContextWiring wiring_;

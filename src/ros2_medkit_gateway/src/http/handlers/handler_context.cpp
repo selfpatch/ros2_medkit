@@ -90,7 +90,11 @@ HandlerContext::get_component_namespace_path(const std::string & component_id) c
 }
 
 EntityInfo HandlerContext::get_entity_info(const std::string & entity_id, SovdEntityType expected_type) const {
-  const auto & cache = services_.entity_cache();
+  return get_entity_info(entity_id, expected_type, services_.entity_cache());
+}
+
+EntityInfo HandlerContext::get_entity_info(const std::string & entity_id, SovdEntityType expected_type,
+                                           const ThreadSafeEntityCache & cache) const {
   EntityInfo info;
   info.id = entity_id;
 

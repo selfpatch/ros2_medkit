@@ -151,7 +151,6 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
   , identity_(std::move(identity)) {
 }
 
-// TODO(#273): Use cache.snapshot() for consistent reads across multiple queries
 std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
                                                                     const std::string & auth_header) const {
   const auto [cache_key, generation] = get_cache_key(base_path);
@@ -287,22 +286,25 @@ std::optional<nlohmann::json> CapabilityGenerator::build_document(const std::str
       return generate_entity_collection(resolved);
 
     case PathCategory::kSpecificEntity:
-      if (!validate_entity_hierarchy(resolved)) {
-        return std::nullopt;
-      }
-      return generate_specific_entity(resolved);
-
     case PathCategory::kResourceCollection:
-      if (!validate_entity_hierarchy(resolved) || !lists_collection(resolved)) {
+    case PathCategory::kSpecificResource: {
+      // Capture only on a scoped document cache miss. Validation, capability
+      // selection, peer attribution and resource enrichment all use this view.
+      const auto cache = ctx_.services().entity_cache().snapshot();
+      if (!validate_entity_hierarchy(resolved, *cache)) {
         return std::nullopt;
       }
-      return generate_resource_collection(resolved);
-
-    case PathCategory::kSpecificResource:
-      if (!validate_entity_hierarchy(resolved) || !lists_collection(resolved)) {
+      if (resolved.category == PathCategory::kSpecificEntity) {
+        return generate_specific_entity(resolved, *cache);
+      }
+      if (!lists_collection(resolved, *cache)) {
         return std::nullopt;
       }
-      return generate_specific_resource(resolved);
+      if (resolved.category == PathCategory::kResourceCollection) {
+        return generate_resource_collection(resolved, *cache);
+      }
+      return generate_specific_resource(resolved, *cache);
+    }
 
     case PathCategory::kUnresolved: {
       auto plugin_spec = generate_plugin_docs(base_path);
@@ -651,11 +653,12 @@ nlohmann::json keep_served(const nlohmann::json & paths, const std::string & ent
 
 }  // namespace
 
-nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved) const {
+nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath & resolved,
+                                                             const ThreadSafeEntityCache & cache) const {
   const auto [prefix, bindings] = entity_template(resolved, true);
   const nlohmann::json served = served_paths();
   const auto type = entity_type_from_keyword(resolved.entity_type);
-  const auto capabilities = entity_capabilities(type, resolved.entity_id);
+  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
   const auto governed = capability_collections(type);
   return build_subtree_document(
       resolved.entity_id,
@@ -666,14 +669,15 @@ nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath 
 // Resource collection spec (e.g., /apps/my_app/data)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedPath & resolved) const {
+nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedPath & resolved,
+                                                                 const ThreadSafeEntityCache & cache) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   prefix += "/" + resolved.resource_collection;
 
   const nlohmann::json served = served_paths();
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path);
+  add_cache_derived_items(paths, resolved, entity_path, cache);
 
   return build_subtree_document(resolved.entity_id + "/" + resolved.resource_collection, paths);
 }
@@ -682,7 +686,8 @@ nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedP
 // Specific resource spec (e.g., /apps/my_app/data/temperature)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved) const {
+nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved,
+                                                               const ThreadSafeEntityCache & cache) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   const std::string collection_prefix = prefix + "/" + resolved.resource_collection;
@@ -703,7 +708,7 @@ nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPat
   }
 
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path);
+  add_cache_derived_items(paths, resolved, entity_path, cache);
 
   return build_subtree_document(resolved.resource_id, paths);
 }
@@ -815,9 +820,9 @@ bool CapabilityGenerator::adopt_projected_framework(nlohmann::json & item, const
 }
 
 void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
-                                                  const std::string & entity_path) const {
+                                                  const std::string & entity_path,
+                                                  const ThreadSafeEntityCache & cache) const {
   const std::string collection_path = entity_path + "/" + resolved.resource_collection;
-  const auto & cache = ctx_.services().entity_cache();
   const PathBuilder path_builder(schema_builder_);
   const bool one_item = !resolved.resource_id.empty();
 
@@ -1061,20 +1066,20 @@ nlohmann::json CapabilityGenerator::generate_plugin_docs(const std::string & pat
 // Entity hierarchy validation
 // -----------------------------------------------------------------------------
 
-bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved) const {
+bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const {
   const auto type = entity_type_from_keyword(resolved.entity_type);
   const auto governed = capability_collections(type);
   if (std::find(governed.begin(), governed.end(), resolved.resource_collection) == governed.end()) {
     return true;
   }
-  const auto capabilities = entity_capabilities(type, resolved.entity_id);
+  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
   return handlers::has_capability(capabilities, resolved.resource_collection);
 }
 
-std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(SovdEntityType type,
-                                                                            const std::string & id) const {
-  auto capabilities = handlers::served_capabilities(type, id, ctx_);
-  const auto entity = ctx_.get_entity_info(id, type);
+std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(SovdEntityType type, const std::string & id,
+                                                                            const ThreadSafeEntityCache & cache) const {
+  auto capabilities = handlers::served_capabilities(type, id, ctx_, cache);
+  const auto entity = ctx_.get_entity_info(id, type, cache);
   if (!entity.is_remote) {
     return capabilities;
   }
@@ -1127,9 +1132,8 @@ std::vector<std::string> CapabilityGenerator::capability_collections(SovdEntityT
   return names;
 }
 
-bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved) const {
-  const auto & cache = ctx_.services().entity_cache();
-
+bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved,
+                                                    const ThreadSafeEntityCache & cache) const {
   // Validate the main entity exists
   if (!resolved.entity_id.empty()) {
     auto entity_type = entity_type_from_keyword(resolved.entity_type);

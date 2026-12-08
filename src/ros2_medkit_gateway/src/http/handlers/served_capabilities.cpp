@@ -18,6 +18,7 @@
 
 #include "ros2_medkit_gateway/core/http/handlers/capability_builder.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 
@@ -108,7 +109,7 @@ bool served(Cap cap, SovdEntityType type, const std::string & id, const EntityFa
 /// Plugin-added capabilities. A resource the gateway does not serve stays out:
 /// the route behind it is the gateway's, and it answers 404.
 void append_plugin_capabilities(std::vector<dto::EntityCapability> & capabilities, SovdEntityType type,
-                                const std::string & id, HandlerContext & ctx) {
+                                const std::string & id, HandlerContext & ctx, const ThreadSafeEntityCache & cache) {
   auto * pmgr = ctx.services().plugin_manager();
   if (!pmgr) {
     return;
@@ -137,7 +138,10 @@ void append_plugin_capabilities(std::vector<dto::EntityCapability> & capabilitie
   for (const auto & name : plugin_ctx->get_type_capabilities(type)) {
     add(name);
   }
-  for (const auto & name : plugin_ctx->get_entity_capabilities(type, id)) {
+  const auto * core_ctx = dynamic_cast<const CorePluginContext *>(plugin_ctx);
+  const auto entity_capabilities =
+      core_ctx ? core_ctx->get_entity_capabilities(type, id, cache) : plugin_ctx->get_entity_capabilities(type, id);
+  for (const auto & name : entity_capabilities) {
     add(name);
   }
 }
@@ -152,7 +156,12 @@ bool has_capability(const std::vector<dto::EntityCapability> & capabilities, con
 
 std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, const std::string & entity_id,
                                                        HandlerContext & ctx) {
-  const auto facts = entity_facts(type, entity_id, ctx.services().entity_cache());
+  return served_capabilities(type, entity_id, ctx, ctx.services().entity_cache());
+}
+
+std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, const std::string & entity_id,
+                                                       HandlerContext & ctx, const ThreadSafeEntityCache & cache) {
+  const auto facts = entity_facts(type, entity_id, cache);
   if (!facts) {
     return {};
   }
@@ -163,7 +172,7 @@ std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, cons
     }
   }
   auto result = CapabilityBuilder::build_capabilities(route_segment(type), entity_id, caps);
-  append_plugin_capabilities(result, type, entity_id, ctx);
+  append_plugin_capabilities(result, type, entity_id, ctx, cache);
   return result;
 }
 

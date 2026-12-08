@@ -16,7 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ros2_medkit_gateway;
@@ -120,4 +122,89 @@ TEST(EntityCacheIncremental, TopicTypesAndNodeMapConditional) {
   c.update_topic_types({{"/t", "std_msgs/msg/String"}});
   EXPECT_EQ(c.generation(), g);  // identical -> no bump
   EXPECT_EQ(c.get_topic_type("/t"), "std_msgs/msg/String");
+}
+
+TEST(EntityCacheSnapshot, RetainsGraphAndIndexesAfterLiveCacheChanges) {
+  ThreadSafeEntityCache cache(64);
+  Area area;
+  area.id = "area";
+  auto component = mkcomp("host");
+  component.area = area.id;
+  auto app = mkapp("sensor");
+  app.topics.publishes = {"/old_reading"};
+  app.services = {{"calibrate", "/sensor/calibrate", "std_srvs/srv/Trigger", std::nullopt}};
+  Function function;
+  function.id = "monitor";
+  function.hosts = {app.id};
+  auto peer_ids = std::make_shared<PeerIdIndex>();
+  cache.update_all({area}, {component}, {app}, {function}, {{"/sensor", app.id}}, peer_ids);
+  cache.update_topic_types({{"/old_reading", "std_msgs/msg/String"}});
+  const auto generation = cache.generation();
+  const auto last_update = cache.get_last_update();
+
+  const auto snapshot = cache.snapshot();
+  // Replace the entire graph while retaining a snapshot of the old one.
+  cache.update_all({}, {}, {mkapp("replacement")}, {});
+  cache.update_topic_types({{"/new_reading", "std_msgs/msg/Float32"}});
+  EXPECT_GT(cache.generation(), generation);
+  EXPECT_EQ(snapshot->generation(), generation);
+  EXPECT_EQ(snapshot->get_last_update(), last_update);
+  EXPECT_TRUE(snapshot->validate().empty());
+  EXPECT_EQ(snapshot->get_areas().size(), 1u);
+  EXPECT_EQ(snapshot->get_components_for_area("area"), std::vector<std::string>{"host"});
+  EXPECT_EQ(snapshot->get_apps_for_component("host"), std::vector<std::string>{"sensor"});
+  EXPECT_EQ(snapshot->get_apps_for_function("monitor"), std::vector<std::string>{"sensor"});
+  EXPECT_EQ(snapshot->resolve_node_to_app("/sensor"), "sensor");
+  EXPECT_EQ(snapshot->get_topic_type("/old_reading"), "std_msgs/msg/String");
+  EXPECT_EQ(snapshot->get_peer_id_index(), peer_ids);
+  EXPECT_FALSE(snapshot->has_app("replacement"));
+
+  auto data = snapshot->get_area_data("area");
+  ASSERT_EQ(data.topics.size(), 1u);
+  EXPECT_EQ(data.topics.front().name, "/old_reading");
+  auto ops = snapshot->get_function_operations("monitor");
+  ASSERT_EQ(ops.services.size(), 1u);
+  EXPECT_EQ(ops.services.front().full_path, "/sensor/calibrate");
+  EXPECT_TRUE(snapshot->find_operation_owner("/sensor/calibrate"));
+  EXPECT_FALSE(cache.find_operation_owner("/sensor/calibrate"));
+}
+
+TEST(EntityCacheSnapshot, EmptyCache) {
+  ThreadSafeEntityCache cache(64);
+  const auto snapshot = cache.snapshot();
+  EXPECT_EQ(snapshot->generation(), 0u);
+  EXPECT_TRUE(snapshot->get_apps().empty());
+  EXPECT_TRUE(snapshot->validate().empty());
+}
+
+TEST(EntityCacheSnapshot, ConcurrentRefreshesKeepRelationshipsConsistent) {
+  ThreadSafeEntityCache cache;
+  auto update = [&](const std::string & id) {
+    auto app = mkapp("sensor");
+    app.component_id = id;
+    cache.update_all({}, {mkcomp(id)}, {app}, {});
+  };
+  update("a");
+  std::atomic<bool> start{false};
+  std::thread writer([&]() {
+    while (!start.load()) {
+      std::this_thread::yield();
+    }
+    for (int i = 0; i < 200; ++i) {
+      update(i % 2 == 0 ? "b" : "a");
+    }
+  });
+  start.store(true);
+  for (int i = 0; i < 200; ++i) {
+    const auto snapshot = cache.snapshot();
+    const auto app = snapshot->get_app("sensor");
+    // Use non-fatal assertions so the writer is always joined.
+    EXPECT_TRUE(app.has_value());
+    if (app) {
+      EXPECT_TRUE(snapshot->has_component(app->component_id));
+      EXPECT_EQ(snapshot->get_apps_for_component(app->component_id), std::vector<std::string>{"sensor"});
+    }
+    EXPECT_TRUE(snapshot->validate().empty());
+  }
+  writer.join();
 }

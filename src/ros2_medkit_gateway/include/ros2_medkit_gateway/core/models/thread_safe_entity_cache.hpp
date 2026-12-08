@@ -306,6 +306,13 @@ class ThreadSafeEntityCache {
   // Reader methods (shared lock) - called by HTTP handlers
   // =========================================================================
 
+  /// Capture the logical cache contents and their generation under one shared
+  /// lock. The returned cache is read-only and independent of later updates;
+  /// the existing lookup and aggregation methods work on it unchanged.
+  /// Copies only live entities and maps, not the writer's reserved storage or
+  /// reconcile scratch space. Its storage statistics describe the copy.
+  [[nodiscard]] std::unique_ptr<const ThreadSafeEntityCache> snapshot() const;
+
   // --- List all entities (returns copy) ---
   std::vector<Area> get_areas() const;
   std::vector<Component> get_components() const;

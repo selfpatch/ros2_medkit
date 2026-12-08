@@ -21,6 +21,7 @@
 #include "ros2_medkit_gateway/dto/entity_capability.hpp"
 
 namespace ros2_medkit_gateway {
+class ThreadSafeEntityCache;
 namespace handlers {
 
 class HandlerContext;
@@ -34,6 +35,10 @@ class HandlerContext;
 /// Empty for an entity the cache does not hold.
 std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, const std::string & entity_id,
                                                        HandlerContext & ctx);
+
+/// Same calculation, using the caller's captured entity-cache generation.
+std::vector<dto::EntityCapability> served_capabilities(SovdEntityType type, const std::string & entity_id,
+                                                       HandlerContext & ctx, const ThreadSafeEntityCache & cache);
 
 /// Is `name` in `capabilities`?
 bool has_capability(const std::vector<dto::EntityCapability> & capabilities, const std::string & name);

@@ -310,6 +310,47 @@ std::string ThreadSafeEntityCache::resolve_node_to_app(const std::string & node_
 // Reader methods - List all
 // ============================================================================
 
+std::unique_ptr<const ThreadSafeEntityCache> ThreadSafeEntityCache::snapshot() const {
+  std::vector<Area> areas;
+  std::vector<Component> components;
+  std::vector<App> apps;
+  std::vector<Function> functions;
+  std::unordered_map<std::string, std::string> node_to_app;
+  std::unordered_map<std::string, std::string> topic_types;
+  std::shared_ptr<const PeerIdIndex> peer_ids;
+  uint64_t generation;
+  std::chrono::system_clock::time_point last_update;
+  {
+    std::shared_lock lock(mutex_);
+    areas = areas_.collect_live();
+    components = components_.collect_live();
+    apps = apps_.collect_live();
+    functions = functions_.collect_live();
+    node_to_app.reserve(node_to_app_.size());
+    node_to_app_.for_each([&](const std::string & fqn, const std::string & id) {
+      node_to_app.emplace(fqn, id);
+    });
+    topic_types.reserve(topic_type_cache_.size());
+    topic_type_cache_.for_each([&](const std::string & topic, const std::string & type) {
+      topic_types.emplace(topic, type);
+    });
+    peer_ids = peer_id_index_;
+    generation = generation_.load(std::memory_order_relaxed);
+    last_update = last_update_;
+  }
+
+  // Build the copy's indexes after releasing the source lock. Reuse the
+  // ordinary cache implementation rather than duplicating its aggregation
+  // rules, or holding up discovery while a caller uses the snapshot.
+  auto result = std::make_unique<ThreadSafeEntityCache>();
+  result->update_all(std::move(areas), std::move(components), std::move(apps), std::move(functions),
+                     std::move(node_to_app), std::move(peer_ids));
+  result->update_topic_types(std::move(topic_types));
+  result->generation_.store(generation, std::memory_order_relaxed);
+  result->last_update_ = last_update;
+  return result;
+}
+
 std::vector<Area> ThreadSafeEntityCache::get_areas() const {
   std::shared_lock lock(mutex_);
   return areas_.collect_live();

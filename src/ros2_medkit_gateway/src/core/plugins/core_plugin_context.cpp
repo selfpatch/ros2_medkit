@@ -119,8 +119,9 @@ std::vector<SovdEntityType> CorePluginContext::entity_types_of(const std::string
 }
 
 std::optional<SovdEntityType> CorePluginContext::resolve_bare_id(const std::string & id, const char * call,
-                                                                 std::vector<SovdEntityType> & holders) const {
-  holders = entity_types_of(id);
+                                                                 std::vector<SovdEntityType> & holders,
+                                                                 const ThreadSafeEntityCache * cache) const {
+  holders = cache ? cache->entity_types_of(id) : entity_types_of(id);
   bool newly_ambiguous = false;
   {
     std::lock_guard<std::mutex> lock(ambiguity_mutex_);
@@ -396,6 +397,18 @@ std::vector<std::string> CorePluginContext::get_entity_capabilities(const std::s
 
 std::vector<std::string> CorePluginContext::get_entity_capabilities_typed(SovdEntityType entity_type,
                                                                           const std::string & entity_id) const {
+  return entity_capabilities_for_cache(entity_type, entity_id, nullptr);
+}
+
+std::vector<std::string> CorePluginContext::get_entity_capabilities(SovdEntityType entity_type,
+                                                                    const std::string & entity_id,
+                                                                    const ThreadSafeEntityCache & cache) const {
+  return entity_capabilities_for_cache(entity_type, entity_id, &cache);
+}
+
+std::vector<std::string> CorePluginContext::entity_capabilities_for_cache(SovdEntityType entity_type,
+                                                                          const std::string & entity_id,
+                                                                          const ThreadSafeEntityCache * cache) const {
   std::vector<std::string> caps;
   bool has_untyped = false;
   {
@@ -412,7 +425,7 @@ std::vector<std::string> CorePluginContext::get_entity_capabilities_typed(SovdEn
   // An id-only registration names the one entity holding the id; while more
   // than one entity holds it, it applies to none.
   std::vector<SovdEntityType> holders;
-  auto holder = resolve_bare_id(entity_id, "register_entity_capability", holders);
+  auto holder = resolve_bare_id(entity_id, "register_entity_capability", holders, cache);
   if (holder != entity_type) {
     return caps;
   }
