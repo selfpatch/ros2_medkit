@@ -542,6 +542,10 @@ Basic Snapshot Settings
      - ``reject_newest``
      - Policy when the queue is full: ``reject_newest`` or ``drop_oldest``.
 
+A capture subscribes with the QoS the topic's publishers offer, so a latched
+(transient-local) topic that was published once is captured too. See
+:ref:`snapshot-subscription-qos` for the rule and its limits.
+
 Rosbag Recording
 ~~~~~~~~~~~~~~~~
 
