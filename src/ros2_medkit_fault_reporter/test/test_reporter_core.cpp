@@ -51,6 +51,7 @@ TEST(ReporterCore, PassedUnfilteredSendsExactlyOnePassedEachTime) {
   Sink sink;
   ReporterCore core("/x", filter_with_threshold(3), [&sink](const fd::FaultReport & r) {
     sink.reports.push_back(r);
+    return true;
   });
   // Two heals of one code inside the filter window: one PASSED each. The
   // filtered path would forward every call of the second batch, because its
@@ -69,6 +70,7 @@ TEST(ReporterCore, PassedUnfilteredClearsTheFilterCounts) {
   Sink sink;
   ReporterCore core("/x", filter_with_threshold(3), [&sink](const fd::FaultReport & r) {
     sink.reports.push_back(r);
+    return true;
   });
   const uint8_t warn = 1;
   // Two FAILED held back (threshold 3), then the code heals.

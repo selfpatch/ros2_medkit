@@ -101,12 +101,13 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
     : client(std::move(c)), logger(l), config(cfg), context(ctx) {
   }
 
-  void enqueue(const std::shared_ptr<ReportFault::Request> & request) {
+  // Returns false when the report was dropped because max_pending reports already wait.
+  bool enqueue(const std::shared_ptr<ReportFault::Request> & request) {
     std::lock_guard<std::mutex> lock(mutex);
     if (pending >= static_cast<size_t>(config.max_pending)) {
       RCLCPP_WARN(logger, "%zu reports wait for the FaultManager, dropping the report for '%s'", pending,
                   request->fault_code.c_str());
-      return;
+      return false;
     }
     auto & queue = queues[request->fault_code];
     Entry entry;
@@ -117,6 +118,7 @@ struct FaultReporter::Delivery : std::enable_shared_from_this<FaultReporter::Del
       send_front_locked(request->fault_code);
     }
     arm_timer_locked();
+    return true;
   }
 
   size_t pending_count() {
@@ -305,7 +307,7 @@ FaultReporter::FaultReporter(const rclcpp::node_interfaces::NodeBaseInterface::S
   , delivery_config_(load_delivery_config(node_params, logger))
   , core_(source_id, load_parameters(node_params, logger),
           [this](const ros2_medkit::fault_detection::FaultReport & report) {
-            send_report(report);
+            return send_report(report);
           }) {
   // Validate source_id
   if (source_id_.empty()) {
@@ -477,19 +479,19 @@ void FaultReporter::report_passed(const std::string & fault_code) {
   }
 }
 
-void FaultReporter::report_passed_unfiltered(const std::string & fault_code) {
+bool FaultReporter::report_passed_unfiltered(const std::string & fault_code) {
   if (fault_code.empty()) {
     RCLCPP_WARN(logger_, "Attempted to report PASSED with empty fault_code, ignoring");
-    return;
+    return false;
   }
-  core_.report_passed_unfiltered(fault_code);
+  return core_.report_passed_unfiltered(fault_code);
 }
 
 bool FaultReporter::is_service_ready() const {
   return client_->service_is_ready();
 }
 
-void FaultReporter::send_report(const ros2_medkit::fault_detection::FaultReport & report) {
+bool FaultReporter::send_report(const ros2_medkit::fault_detection::FaultReport & report) {
   using Request = ros2_medkit_msgs::srv::ReportFault::Request;
   static_assert(static_cast<uint8_t>(ros2_medkit::fault_detection::ReportKind::kFailed) == Request::EVENT_FAILED,
                 "ReportKind::kFailed must match ReportFault EVENT_FAILED");
@@ -505,7 +507,7 @@ void FaultReporter::send_report(const ros2_medkit::fault_detection::FaultReport 
     } else {
       RCLCPP_DEBUG(logger_, "FaultManager service not available, skipping report for '%s'", report.fault_code.c_str());
     }
-    return;
+    return false;
   }
 
   auto request = std::make_shared<Request>();
@@ -515,13 +517,16 @@ void FaultReporter::send_report(const ros2_medkit::fault_detection::FaultReport 
   request->description = report.description;
   request->source_id = source_id_;
 
-  delivery_->enqueue(request);
+  if (!delivery_->enqueue(request)) {
+    return false;
+  }
 
   if (failed) {
     RCLCPP_DEBUG(logger_, "Reported FAILED: %s (severity=%d)", report.fault_code.c_str(), report.severity);
   } else {
     RCLCPP_DEBUG(logger_, "Reported PASSED: %s", report.fault_code.c_str());
   }
+  return true;
 }
 
 }  // namespace ros2_medkit_fault_reporter

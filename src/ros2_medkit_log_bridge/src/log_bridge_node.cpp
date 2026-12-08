@@ -39,6 +39,15 @@ constexpr uint8_t kLevelWarn = 30;
 constexpr uint8_t kLevelError = 40;
 constexpr uint8_t kLevelFatal = 50;
 
+// Largest report_cooldown_sec / heal_after_sec accepted: about 31 years, well
+// inside rclcpp::Duration's int64 nanoseconds (about 9.2e9 s).
+constexpr double kMaxWindowSec = 1.0e9;
+
+// isfinite plus a range test, so NaN (every comparison false) never passes.
+bool window_sec_is_valid(double sec) {
+  return std::isfinite(sec) && sec >= 0.0 && sec <= kMaxWindowSec;
+}
+
 bool contains_substr(const std::vector<std::string> & list, const std::string & value) {
   for (const auto & item : list) {
     if (!item.empty() && value.find(item) != std::string::npos) {
@@ -112,12 +121,15 @@ void LogBridgeNode::load_parameters() {
   // here AND past the "<= 0.0 disables the cooldown" check below it, into
   // Duration::from_seconds, where converting NaN to nanoseconds is undefined
   // and the resulting window silences either everything or nothing.
+  // The upper bound keeps the value inside what rclcpp::Duration holds (int64
+  // nanoseconds, about 9.2e9 s): from_seconds(1.0e10) overflows to a negative
+  // window, which silences nothing (cooldown) or makes every code quiet (heal).
   const double report_cooldown_raw = declare_parameter<double>("report_cooldown_sec", 5.0);
-  if (std::isfinite(report_cooldown_raw) && report_cooldown_raw >= 0.0) {
+  if (window_sec_is_valid(report_cooldown_raw)) {
     report_cooldown_sec_ = report_cooldown_raw;
   } else {
-    RCLCPP_WARN(get_logger(), "report_cooldown_sec %.2f must be finite and >= 0. Using default 5.0.",
-                report_cooldown_raw);
+    RCLCPP_WARN(get_logger(), "report_cooldown_sec %.2f must be finite, >= 0 and <= %.0f. Using default 5.0.",
+                report_cooldown_raw, kMaxWindowSec);
     report_cooldown_sec_ = 5.0;
   }
   exclude_medkit_stack_ = declare_parameter<bool>("exclude_medkit_stack", true);
@@ -125,10 +137,11 @@ void LogBridgeNode::load_parameters() {
 
   // Same validation as report_cooldown_sec, for the same NaN reason. 0 is off.
   const double heal_after_raw = declare_parameter<double>("heal_after_sec", 0.0);
-  if (std::isfinite(heal_after_raw) && heal_after_raw >= 0.0) {
+  if (window_sec_is_valid(heal_after_raw)) {
     heal_after_sec_ = heal_after_raw;
   } else {
-    RCLCPP_WARN(get_logger(), "heal_after_sec %.2f must be finite and >= 0. Healing stays off.", heal_after_raw);
+    RCLCPP_WARN(get_logger(), "heal_after_sec %.2f must be finite, >= 0 and <= %.0f. Healing stays off.",
+                heal_after_raw, kMaxWindowSec);
     heal_after_sec_ = 0.0;
   }
   // Only listed codes heal: a line that goes quiet is not always a problem that
@@ -361,6 +374,17 @@ size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
       ++it;
       continue;
     }
+    // Exactly one PASSED per heal, past the reporter's local filter: the
+    // filtered path forwards only every default_threshold-th call, and after
+    // its first forward within the window it forwards every call. This also
+    // clears the filter's counts for the code, so a WARN line that comes back
+    // is counted from zero again. The reporter drops the PASSED when
+    // max_pending of its reports already wait: keep the code then, the next
+    // pass sends it again.
+    if (!reporter->report_passed_unfiltered(fault_code)) {
+      ++it;
+      continue;
+    }
     // A code that comes back after healing must reach the fault manager at once
     // to confirm it again, so forget when it was last forwarded.
     {
@@ -369,12 +393,6 @@ size_t LogBridgeNode::heal_quiet_codes(const rclcpp::Time & now) {
         e = (e->first.rfind(fault_code + ":", 0) == 0) ? last_forward_.erase(e) : std::next(e);
       }
     }
-    // Exactly one PASSED per heal, past the reporter's local filter: the
-    // filtered path forwards only every default_threshold-th call, and after
-    // its first forward within the window it forwards every call. This also
-    // clears the filter's counts for the code, so a WARN line that comes back
-    // is counted from zero again.
-    reporter->report_passed_unfiltered(fault_code);
     RCLCPP_DEBUG(get_logger(), "Fault %s quiet for %.1f s -> PASSED", fault_code.c_str(), heal_after_sec_);
     ++sent;
     it = seen_.erase(it);
@@ -403,11 +421,22 @@ ros2_medkit_fault_reporter::FaultReporter * LogBridgeNode::reporter_for(const st
   // declaration with has_parameter().
   auto reporter = std::make_unique<ros2_medkit_fault_reporter::FaultReporter>(this->shared_from_this(), source_id);
   auto * raw = reporter.get();
+  if (!touch) {
+    // A heal check for a node whose reporter was evicted. It must not evict the
+    // reporter of a node that still logs (that node would lose its LocalFilter
+    // counts), so the new reporter goes in at the least-recently-used end and
+    // nothing is evicted now: the map is over the cap until the next node that
+    // logs is added, and this reporter is the first to go then. A report it
+    // has queued is still delivered after that (the context holds it).
+    reporters_lru_.push_front(ReporterEntry{source_id, std::move(reporter)});
+    reporters_[source_id] = reporters_lru_.begin();
+    return raw;
+  }
   reporters_lru_.push_back(ReporterEntry{source_id, std::move(reporter)});
   reporters_[source_id] = std::prev(reporters_lru_.end());
 
   // Cap the map: evict the least-recently-used node to bound growth under churn.
-  if (static_cast<int>(reporters_lru_.size()) > max_tracked_nodes_) {
+  while (static_cast<int>(reporters_lru_.size()) > max_tracked_nodes_) {
     RCLCPP_WARN_ONCE(get_logger(), "max_tracked_nodes (%d) reached; evicting least-recently-used reporters",
                      max_tracked_nodes_);
     reporters_.erase(reporters_lru_.front().source_id);

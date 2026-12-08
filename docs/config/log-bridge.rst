@@ -114,9 +114,10 @@ Parameters
        the same severity. Applies to ``ERROR`` and ``FATAL`` only, because
        ``WARN`` is already debounced by the reporter-side local filter and
        cooling it here would starve that filter's threshold counting. ``0``
-       disables the cooldown. Must be finite and not negative; anything else is
-       refused with a warning and ``5.0`` is used, because a non-finite value
-       would otherwise reach the duration the window is built from.
+       disables the cooldown. Must be finite, not negative and at most ``1e9``
+       (about 31 years, inside what a ROS duration holds); anything else is
+       refused with a warning and ``5.0`` is used, because a non-finite or too
+       large value would otherwise reach the duration the window is built from.
    * - ``heal_after_sec``
      - ``0.0``
      - Report one PASSED for a fault code listed in ``heal_codes`` once its line
@@ -124,13 +125,17 @@ Parameters
        Every occurrence counts, also one the cooldown or the reporter's local
        filter holds back, so choose a value longer than the gap between two
        repeats of a problem that is still present. ``0`` (off) never sends
-       PASSED. Must be finite and not negative; anything else is refused with a
-       warning and healing stays off. See `Healing`_.
+       PASSED. Must be finite, not negative and at most ``1e9``; anything else
+       is refused with a warning and healing stays off. See `Healing`_.
    * - ``heal_codes``
      - ``[]``
      - The fault codes that may heal: exact codes, or patterns where ``*``
-       stands for any run of characters (``LOG_LIDAR_DRIVER_*``). List only
-       lines that repeat while their problem lasts: a line that goes quiet is
+       stands for any run of characters
+       (``LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*``). With
+       ``readable_codes`` on, a code holds the words of its line, so a pattern
+       for one line keeps the node's other lines out; a node pattern such as
+       ``LOG_LIDAR_DRIVER_*`` heals every line of that node, also a one-off
+       ERROR. List only lines that repeat while their problem lasts: a line that goes quiet is
        not always a problem that is gone. Empty: no code heals, also with
        ``heal_after_sec`` set (the bridge warns at startup).
    * - ``exclude_medkit_stack``
@@ -174,10 +179,16 @@ preset; see :doc:`fault-manager` (Debounce Settings). A repeating line can send
 several FAILED (an ERROR once per cooldown, a WARN on every occurrence past the
 threshold), and each moves the counter down to ``confirmation_threshold``. With
 ``-3`` it sits at ``-3``, and one PASSED brings it only to ``-2``, so the fault
-never heals. With the fault manager defaults the PASSED events change nothing.
+never heals. With the fault manager defaults (``healing_enabled: false``,
+``confirmation_threshold: -1``) the status stays ``CONFIRMED``, but one PASSED
+still changes the fault: its counter goes from ``-1`` to ``0``, ``last_passed``
+is set, and the fault manager publishes an ``UPDATED`` event, which the gateway
+sends on its SSE stream.
 
 While the reporter does not see the fault manager service (it is starting or
-restarting), the bridge keeps the code and sends its PASSED at the next check.
+restarting), or drops the PASSED because ``fault_reporter.delivery.max_pending``
+of its reports already wait, the bridge keeps the code and sends its PASSED at a
+later check. A heal check never evicts the reporter of a node that still logs.
 The bridge keeps the codes it waits on in memory only: if the bridge itself
 restarts, a fault whose line stopped before the restart gets no PASSED and stays
 ``CONFIRMED`` until it is cleared or its line comes back and goes quiet again.

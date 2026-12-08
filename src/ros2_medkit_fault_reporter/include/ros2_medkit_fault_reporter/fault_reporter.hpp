@@ -161,10 +161,12 @@ class FaultReporter {
   ///
   /// For a caller that decides itself when a condition has cleared and sends one PASSED for it
   /// (the log bridge heals a log line that stopped). Like every report, it is dropped when the
-  /// FaultManager service is not ready: check is_service_ready() first.
+  /// FaultManager service is not ready, or when max_pending reports already wait for it.
   ///
   /// @param fault_code Global fault identifier (must match a previously reported fault)
-  void report_passed_unfiltered(const std::string & fault_code);
+  /// @return true when the PASSED was queued for delivery; false when it was dropped, so the
+  ///         caller can keep its condition and send the PASSED again later
+  bool report_passed_unfiltered(const std::string & fault_code);
 
   /// Check if the FaultManager service is available
   bool is_service_ready() const;
@@ -192,7 +194,7 @@ class FaultReporter {
                        const rclcpp::Logger & logger);
 
   /// Hand the report to the delivery queue: it is sent, and sent again until a response arrives.
-  void send_report(const ros2_medkit::fault_detection::FaultReport & report);
+  bool send_report(const ros2_medkit::fault_detection::FaultReport & report);
 
   struct Delivery;
 

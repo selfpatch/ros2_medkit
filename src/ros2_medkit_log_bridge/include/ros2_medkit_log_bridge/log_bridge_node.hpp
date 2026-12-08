@@ -116,9 +116,11 @@ class LogBridgeNode : public rclcpp::Node {
 
   /// Fetch (or lazily create) the per-source FaultReporter for an originating
   /// node, so the fault's source_id is the node that logged, not the bridge.
-  /// Bounded by max_tracked_nodes_ with LRU eviction. With `touch` false a
-  /// tracked reporter keeps its place in the LRU order (the heal timer looks up
-  /// reporters without a new line from their node). Exposed for unit testing.
+  /// Bounded by max_tracked_nodes_ with LRU eviction. With `touch` false (the
+  /// heal timer, which has no new line from the node) a tracked reporter keeps
+  /// its place in the LRU order, and a missing one is created at the
+  /// least-recently-used end without evicting any other: a heal never costs a
+  /// node that still logs its LocalFilter counts. Exposed for unit testing.
   ros2_medkit_fault_reporter::FaultReporter * reporter_for(const std::string & source_id, bool touch = true);
 
   /// Number of currently tracked per-node reporters. Exposed for unit testing.

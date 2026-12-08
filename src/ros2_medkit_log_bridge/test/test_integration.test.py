@@ -154,7 +154,7 @@ class TestLogBridgeParameterRefusal(unittest.TestCase):
         """
         for fragment in (
             'max_tracked_nodes 0 clamped to 1',
-            'report_cooldown_sec nan must be finite and >= 0',
+            'report_cooldown_sec nan must be finite, >= 0',
         ):
             with self.subTest(fragment=fragment):
                 proc_output.assertWaitFor(

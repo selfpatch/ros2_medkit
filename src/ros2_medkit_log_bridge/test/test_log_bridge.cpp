@@ -693,6 +693,95 @@ TEST_F(LogBridgeTest, Heal_NonFiniteOrNegativeStaysOff) {
   }
 }
 
+TEST_F(LogBridgeTest, Heal_ValuesADurationCannotHoldAreRefused) {
+  // from_seconds(1.0e10) overflows int64 nanoseconds to a negative window: every
+  // listed code would be quiet at the next check. Refused, healing stays off.
+  auto node = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 1.0e10), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  node->note_seen("LOG_X_aaaa1111", "/x", rclcpp::Time(0, 0, RCL_ROS_TIME));
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  // The bound itself is accepted, and a code is not quiet a day later.
+  auto at_bound = make_node_with(
+      {rclcpp::Parameter("heal_after_sec", 1.0e9), rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"})});
+  const rclcpp::Time t0 = at_bound->now();
+  at_bound->note_seen("LOG_X_aaaa1111", "/x", t0);
+  EXPECT_EQ(at_bound->tracked_seen_count(), 1u);
+  EXPECT_TRUE(at_bound->quiet_codes(t0 + rclcpp::Duration::from_seconds(86400.0)).empty());
+}
+
+TEST_F(LogBridgeTest, Cooldown_ValuesADurationCannotHoldFallBackToTheDefault) {
+  // With 1.0e10 the overflowed window is negative and lets every repeat through;
+  // the default 5 s holds a repeat 1 s later and lets one 6 s later through.
+  auto node = make_node_with({rclcpp::Parameter("report_cooldown_sec", 1.0e10)});
+  const uint8_t error = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  const rclcpp::Time t0 = node->now();
+  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111", error, t0));
+  EXPECT_FALSE(node->cooldown_allows("LOG_X_aaaa1111", error, t0 + rclcpp::Duration::from_seconds(1.0)));
+  EXPECT_TRUE(node->cooldown_allows("LOG_X_aaaa1111", error, t0 + rclcpp::Duration::from_seconds(6.0)));
+}
+
+TEST_F(LogBridgeTest, Heal_APassedTheReporterDropsKeepsTheCode) {
+  // max_pending 1: the first PASSED waits for its answer, so the reporter drops
+  // the second code's PASSED in the same pass. That code must stay tracked and
+  // get its PASSED in a later pass, else its fault stays CONFIRMED.
+  auto node = make_node_with({rclcpp::Parameter("heal_after_sec", 100.0),
+                              rclcpp::Parameter("heal_codes", std::vector<std::string>{"*"}),
+                              rclcpp::Parameter("fault_reporter.delivery.max_pending", 1)});
+  FakeFaultManager fm;
+  rclcpp::executors::SingleThreadedExecutor exec;
+  exec.add_node(node);
+  exec.add_node(fm.node);
+  const rclcpp::Time t0 = node->now();
+  node->note_seen("LOG_X_FIRST_aaaa1111", "/x", t0);
+  node->note_seen("LOG_X_SECOND_bbbb2222", "/x", t0);
+  auto * reporter = node->reporter_for("/x");
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return reporter->is_service_ready();
+      },
+      std::chrono::seconds(10)));
+  const auto later = t0 + rclcpp::Duration::from_seconds(101.0);
+  // No spin in between: the first PASSED is still waiting when the second comes.
+  EXPECT_EQ(node->heal_quiet_codes(later), 1u);
+  EXPECT_EQ(node->tracked_seen_count(), 1u);
+  size_t sent = 0;
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return (sent += node->heal_quiet_codes(later)) > 0;
+      },
+      std::chrono::seconds(10)));
+  EXPECT_EQ(sent, 1u);
+  EXPECT_EQ(node->tracked_seen_count(), 0u);
+  ASSERT_TRUE(pump_until(
+      exec,
+      [&]() {
+        return fm.passed("LOG_X_FIRST_aaaa1111") == 1 && fm.passed("LOG_X_SECOND_bbbb2222") == 1;
+      },
+      std::chrono::seconds(5)));
+}
+
+TEST_F(LogBridgeTest, Heal_ACheckForAnEvictedReporterEvictsNoOther) {
+  // max_tracked_nodes 2: /a is evicted by /b and /c. A heal check for /a must
+  // not evict /b, which still logs and holds LocalFilter counts.
+  auto node = make_node_with({rclcpp::Parameter("max_tracked_nodes", 2)});
+  node->reporter_for("/a");
+  auto * b = node->reporter_for("/b");
+  auto * c = node->reporter_for("/c");  // evicts /a
+  ASSERT_EQ(node->tracked_reporter_count(), 2u);
+  node->reporter_for("/a", /*touch=*/false);
+  EXPECT_EQ(node->tracked_reporter_count(), 3u);
+  EXPECT_EQ(node->reporter_for("/b", /*touch=*/false), b);
+  EXPECT_EQ(node->reporter_for("/c", /*touch=*/false), c);
+  EXPECT_EQ(node->tracked_reporter_count(), 3u);
+  // The next node that logs brings the map back to the cap, the heal-check
+  // reporter first, then the least-recently-used node that logs (/b).
+  node->reporter_for("/d");
+  EXPECT_EQ(node->tracked_reporter_count(), 2u);
+  EXPECT_EQ(node->reporter_for("/c", /*touch=*/false), c);
+}
+
 // --- Node eligibility (include/exclude) ---
 
 TEST_F(LogBridgeTest, NodeEligibility_DefaultAllows) {

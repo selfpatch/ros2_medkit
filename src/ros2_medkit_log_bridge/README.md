@@ -114,7 +114,11 @@ one PASSED for a fault code listed in `heal_codes` once its line has not been
 logged for that many seconds:
 
 - Only codes in `heal_codes` heal: exact codes, or patterns where `*` stands
-  for any run of characters (`LOG_LIDAR_DRIVER_*`). List only lines that
+  for any run of characters (`LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*`).
+  With `readable_codes` on, a code holds the words of its line, so a pattern
+  for one line keeps the node's other lines out; a node pattern such as
+  `LOG_LIDAR_DRIVER_*` heals every line of that node, also a one-off ERROR.
+  List only lines that
   repeat while their problem lasts. A line that goes quiet is not always a
   problem that is gone: an ERROR logged once (`Lost connection to lidar`, any
   `RCLCPP_ERROR_ONCE`) stops while the lidar is still gone, and a node that
@@ -134,19 +138,26 @@ logged for that many seconds:
   line that comes back goes through the LocalFilter again and is held until
   `default_threshold` of them come within the window.
 - While the reporter does not see the FaultManager service (it is starting or
-  restarting), the code is kept and its PASSED is sent at the next check.
+  restarting), or drops the PASSED because `max_pending` of its reports already
+  wait, the code is kept and its PASSED is sent at a later check.
+- A heal check never evicts a reporter: when the node's reporter was evicted
+  (`max_tracked_nodes`), a new one is added at the least-recently-used end and
+  the map stays over the cap until the next node that logs is added.
 - The bridge tracks a listed code from its first occurrence until its PASSED is
   sent, so the state holds only listed codes seen within the last
   `heal_after_sec` (plus at most one check period), and codes waiting for the
-  FaultManager service.
+  FaultManager service or for room in the reporter's queue.
 - Whether PASSED heals the fault is the FaultManager's decision: it needs
   `healing_enabled: true`, `confirmation_threshold: -1` and
   `healing_threshold: 0`, as in the bringup preset. A repeating line can send
   several FAILED (an ERROR once per cooldown, a WARN on every occurrence past
   the threshold), and each moves the counter down to `confirmation_threshold`:
   with `-3` it sits at `-3` and one PASSED brings it only to `-2`, so the fault
-  never heals. With the FaultManager defaults (`healing_enabled: false`) the
-  PASSED events change nothing.
+  never heals. With the FaultManager defaults (`healing_enabled: false`,
+  `confirmation_threshold: -1`) the status stays `CONFIRMED`, but one PASSED
+  still changes the fault: its counter goes from `-1` to `0`, `last_passed` is
+  set, and the FaultManager publishes an `UPDATED` event (sent on the gateway's
+  SSE stream).
 - The quiet time is measured on the node clock (`use_sim_time` is honoured),
   as the cooldown is. A wall timer checks every half window, at least once a
   second and at most ten times a second.
@@ -184,8 +195,8 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `exclude_nodes` | `[]` | node-FQN substrings to skip |
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
-| `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables |
-| `heal_after_sec` | `0.0` | report PASSED for a fault code once its line has not been logged for this long, so a log fault can heal; `0.0` (off) never sends PASSED; needs `heal_codes`; see [Healing](#healing-a-fault-whose-line-stopped-heal_after_sec-heal_codes) |
+| `report_cooldown_sec` | `5.0` | per-fault_code forward debounce; `0.0` disables; finite, `0` to `1e9`, else `5.0` with a warning |
+| `heal_after_sec` | `0.0` | report PASSED for a fault code once its line has not been logged for this long, so a log fault can heal; `0.0` (off) never sends PASSED; finite, `0` to `1e9`, else off with a warning; needs `heal_codes`; see [Healing](#healing-a-fault-whose-line-stopped-heal_after_sec-heal_codes) |
 | `heal_codes` | `[]` | fault codes, or `*` patterns, that may heal; list only lines that repeat while their problem lasts; empty heals nothing |
 | `resolve_namespaced_nodes` | `true` | find the logging node in the ROS graph so a namespaced node is reported as itself, not as its namespace; `false` keeps the first-segment rule; see [Namespaced nodes](#namespaced-nodes) |
 | `exclude_medkit_stack` | `true` | skip medkit's own infrastructure nodes (`fault_manager`, gateway, the other bridges) so their logs do not feed back as faults; set `false` to debug medkit's own logs |

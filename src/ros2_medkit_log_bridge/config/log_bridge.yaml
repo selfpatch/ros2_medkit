@@ -34,7 +34,8 @@ log_bridge:
     # Codes, or '*' patterns, that may heal. Only lines that repeat while their
     # problem lasts: an ERROR logged once, or a crashed node, also goes quiet.
     # Defaults to empty (nothing heals); uncomment with a non-empty list, e.g.:
-    # heal_codes: ["LOG_CONTROLLER_SERVER_*"]
+    # heal_codes: ["LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*"]
+    # (one line; "LOG_CONTROLLER_SERVER_*" would heal every line of that node)
     # Skip the medkit stack's own infrastructure nodes (fault_manager, gateway,
     # the other bridges). Their /rosout lines would otherwise feed back as
     # faults about medkit itself. Set false only to debug medkit's own logs.

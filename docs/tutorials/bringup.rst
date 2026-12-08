@@ -130,6 +130,26 @@ reports one PASSED once the line has not been logged for that long, and this
 preset's fault manager settings heal the fault on it. List only lines that
 repeat while their problem lasts; see :doc:`../config/log-bridge` (Healing).
 
+Bringup starts the log bridge with its installed ``config/log_bridge.yaml``
+only: ``log_bridge.launch.py`` takes no parameters file, and the bridge reads
+its parameters once at startup, so ``ros2 param set`` changes nothing. To set
+the two parameters, turn the bridge off in bringup and start it yourself with
+the installed file plus your values:
+
+.. code-block:: bash
+
+   ros2 launch ros2_medkit_gateway bringup.launch.py enable_log_bridge:=false
+
+   # in a second terminal
+   ros2 run ros2_medkit_log_bridge log_bridge_node --ros-args \
+     -r __node:=log_bridge \
+     --params-file $(ros2 pkg prefix ros2_medkit_log_bridge)/share/ros2_medkit_log_bridge/config/log_bridge.yaml \
+     -p heal_after_sec:=30.0 \
+     -p "heal_codes:=['LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_*']"
+
+Editing the installed ``log_bridge.yaml`` works too, but a rebuild or a package
+update overwrites it.
+
 Bridge runtime cost and tuning
 ------------------------------
 
