@@ -236,15 +236,50 @@ def test_a_process_left_running_by_a_passing_test_is_reported_and_killed(tmp_pat
                 time.sleep(600)
             os._exit(0)
         os.wait()
-        time.sleep(0.5)
+        # Wait for the grandchild's record() with a deadline, not a fixed time:
+        # a slow machine must not end the command before the pid is written.
+        give_up = time.monotonic() + 30
+        while time.monotonic() < give_up:
+            with open(PIDS) as handle:
+                if len(handle.read().split()) >= 2:
+                    break
+            time.sleep(0.05)
     """)
     completed, _ = ament_runner(tmp_path, command, deadline=60)
     out = output_of(completed)
     assert completed.returncode == 0, 'leftovers are reported, they do not fail the test'
     pids = recorded_pids(tmp_path)
     assert len(pids) == 2, pids
-    assert 'still running when the test ended' in out, out
+    assert 'still running 5 s after the test command exited' in out, out
     assert wait_until_gone(pids) == [], out
+
+
+def test_a_leftover_that_stops_on_its_own_within_linger_is_not_killed(tmp_path):
+    # A child still stopping when the command exits gets LINGER seconds: here
+    # it ends 1 s later by itself, writes its marker, and is not reported.
+    done = tmp_path / 'done'
+    command = fake_test(tmp_path, f"""
+        if os.fork() == 0:
+            os.setsid()
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+            record(os.getpid())
+            time.sleep(1)
+            open({str(done)!r}, 'w').close()
+            os._exit(0)
+        give_up = time.monotonic() + 30
+        while time.monotonic() < give_up:
+            with open(PIDS) as handle:
+                if len(handle.read().split()) >= 2:
+                    break
+            time.sleep(0.05)
+    """)
+    completed, _ = ament_runner(tmp_path, command, deadline=60)
+    out = output_of(completed)
+    assert completed.returncode == 0, out
+    assert done.exists(), 'the child was killed before it could stop on its own: ' + out
+    assert 'still running' not in out, out
 
 
 def test_a_process_holding_the_output_pipe_no_longer_hangs_the_runner(tmp_path):

@@ -71,9 +71,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache and eu-stack
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          .github/scripts/apt-retry.sh install -y ccache elfutils
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.0 \
+            || python3 -m pip install py-spy==0.4.0
 
       - name: Restore ccache
         id: ccache
@@ -561,9 +567,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache and eu-stack
+      - name: Install ccache, eu-stack and py-spy
         run: |
-          .github/scripts/apt-retry.sh install -y ccache elfutils
+          .github/scripts/apt-retry.sh install -y ccache elfutils python3-pip
+          # py-spy gives the test watchdog a hung Python test's own stack, and
+          # test_test_watchdog runs its py-spy case only when it is there.
+          # --break-system-packages: PEP 668 on Noble and later; the pip of
+          # Jammy (Humble) does not know the flag and does not need it.
+          python3 -m pip install --break-system-packages py-spy==0.4.0 \
+            || python3 -m pip install py-spy==0.4.0
 
       - name: Restore ccache
         id: ccache

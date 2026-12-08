@@ -229,9 +229,28 @@ class Watchdog:
         self._stop.set()
         self._thread.join()
         subprocess.Popen = self._original_popen
-        self.kill_leftovers('when the test ended')
+        # The command has exited (the code that started it waited for it). A
+        # child still stopping on its own gets LINGER seconds from that exit,
+        # as while the loop ran; only what still runs after that is killed.
+        if not self.fired:
+            self._wait_for_leftovers()
+        self.kill_leftovers(f'{LINGER:.0f} s after the test command exited')
         self._reap()
         return False
+
+    def _leftovers(self, table=None):
+        table = process_table() if table is None else table
+        command_pids = self._command_pids()
+        return [pid for pid in descendants(os.getpid(), table)
+                if pid not in self._helpers and pid not in command_pids
+                and table[pid][1] != 'Z']
+
+    def _wait_for_leftovers(self):
+        """Wait up to LINGER s from the command's exit for its leftovers to end."""
+        exited_at = self._exited_at if self._exited_at is not None else time.monotonic()
+        while self._leftovers() and time.monotonic() - exited_at < LINGER:
+            self._reap()
+            time.sleep(POLL)
 
     # -- the loop -------------------------------------------------------------
 
@@ -378,10 +397,7 @@ class Watchdog:
     def kill_leftovers(self, when):
         """Report and kill the tree, if anything of it is still running."""
         table = process_table()
-        command_pids = self._command_pids()
-        pids = [pid for pid in descendants(os.getpid(), table)
-                if pid not in self._helpers and pid not in command_pids
-                and table[pid][1] != 'Z']
+        pids = self._leftovers(table)
         if not pids:
             return 0
         self._say(
