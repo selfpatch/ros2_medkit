@@ -14,15 +14,21 @@
 
 // Standalone TU: overrides global operator new/delete, gated by an armed flag, to assert the cache layer
 // performs ~zero net structural allocations during steady-state reconcile churn.
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <new>
 #include <string>
 #include <vector>
+#include "../src/openapi/capability_generator.hpp"
+#include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
+#include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
+#include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 namespace {
 std::atomic<long> g_net{0};
+std::atomic<size_t> g_allocations{0};
 std::atomic<bool> g_armed{false};
 
 // All allocation routes through malloc, all deallocation through free. The
@@ -33,6 +39,7 @@ std::atomic<bool> g_armed{false};
 void * counted_new(std::size_t n) {
   if (g_armed.load(std::memory_order_relaxed)) {
     g_net.fetch_add(1, std::memory_order_relaxed);
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
   }
   void * p = std::malloc(n ? n : 1);
   if (!p) {
@@ -43,6 +50,7 @@ void * counted_new(std::size_t n) {
 void * counted_new_nothrow(std::size_t n) noexcept {
   if (g_armed.load(std::memory_order_relaxed)) {
     g_net.fetch_add(1, std::memory_order_relaxed);
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
   }
   return std::malloc(n ? n : 1);
 }
@@ -148,4 +156,71 @@ TEST(EntityCacheAlloc, SteadyStateChurnNoNetStructuralGrowth) {
   // symmetric lower bound would therefore false-fail without catching any growth
   // (a net that only ever frees cannot grow memory under churn).
   EXPECT_LE(g_net.load(), kSlack) << "cache layer allocated under steady-state churn (regression to rebuild?)";
+}
+
+namespace {
+
+class DocsAllocServices final : public test_support::NullGatewayServices, public TypeSchemaProvider {
+ public:
+  const ThreadSafeEntityCache & entity_cache() const override {
+    return cache;
+  }
+  TypeSchemaProvider * type_schemas() override {
+    return this;
+  }
+  std::optional<nlohmann::json> message_schema(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::optional<nlohmann::json> type_info(const std::string & /*type_name*/) override {
+    return std::nullopt;
+  }
+  std::shared_ptr<const nlohmann::json> service_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+  std::shared_ptr<const nlohmann::json> action_type_info(const std::string & /*type_name*/) override {
+    return nullptr;
+  }
+
+  ThreadSafeEntityCache cache;
+};
+
+}  // namespace
+
+TEST(EntityCacheAlloc, MissingDocsEntityDoesNotCopyTheGraph) {
+  DocsAllocServices services;
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  openapi::CapabilityGenerator generator(ctx, nullptr, nullptr, "localhost", 8080);
+  const std::array<std::string, 2> paths = {"/apps/unknown", "/components/unknown/apps/known_app"};
+  auto count_allocations = [&](const std::string & path) {
+    // Warm up the generation key before measuring. Negative results must not
+    // be cached, so this still exercises document generation each time.
+    EXPECT_FALSE(generator.generate_serialized(path).has_value());
+    g_allocations.store(0);
+    g_armed.store(true);
+    const auto result = generator.generate_serialized(path);
+    g_armed.store(false);
+    const auto count = g_allocations.load();
+    EXPECT_FALSE(result.has_value());
+    return count;
+  };
+
+  // Keep the requested child present in both graphs, but its requested
+  // parent absent. The second graph has many unrelated heap-owning entities.
+  std::vector<App> apps{mkapp("known_app")};
+  services.cache.update_apps(apps);
+  std::array<size_t, paths.size()> small{};
+  for (size_t i = 0; i < paths.size(); ++i) {
+    small[i] = count_allocations(paths[i]);
+  }
+  for (size_t i = 0; i < 128; ++i) {
+    apps.push_back(mkapp("unrelated_application_with_long_id_" + std::to_string(i)));
+  }
+  services.cache.update_apps(std::move(apps));
+  for (size_t i = 0; i < paths.size(); ++i) {
+    // Count total allocations, not net growth: the temporary snapshot is
+    // destroyed before the request returns. Allocation cost must not grow
+    // with the number of unrelated entities.
+    EXPECT_LE(count_allocations(paths[i]), small[i]) << paths[i];
+  }
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
 }
