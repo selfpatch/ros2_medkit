@@ -16,13 +16,11 @@
 """FaultReporter delivery against a real fault_manager_node."""
 
 import os
-import queue
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 
@@ -30,6 +28,7 @@ from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
 import launch_ros.actions
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 from rcl_interfaces.srv import SetParameters
 import rclpy
 from rclpy.node import Node, NodeNameNonExistentError
@@ -62,60 +61,39 @@ def probe_path():
                         'lib', 'ros2_medkit_fault_reporter', 'delivery_probe_node')
 
 
-class Output:
-    """A process with its stdout and stderr read on a thread."""
+class Output(ManagedProcess):
+    """A started process in a session of its own, with its stdout and stderr read on a thread."""
 
-    def __init__(self, args):
-        self.proc = subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.lines = queue.Queue()
-        self.seen = []
-        self.ended = threading.Event()  # set once stdout reaches EOF
-        threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self):
-        for line in self.proc.stdout:
-            self.lines.put(line.rstrip())
-        self.ended.set()
-
-    def _drain(self):
-        while True:
-            try:
-                self.seen.append(self.lines.get_nowait())
-            except queue.Empty:
-                return
+    def __init__(self, args, **kwargs):
+        super().__init__(args, stop_signal=signal.SIGINT, stop_timeout=30.0, **kwargs)
+        self.start()
 
     def exit_message(self):
         """Name the exit code and the last output lines of the ended process."""
-        self.ended.wait(timeout=5.0)  # the last lines are queued at EOF, just after the exit
-        self._drain()
-        name = os.path.basename(self.proc.args[0])
-        return f'{name} exited with code {self.proc.poll()}; last output: {self.seen[-10:]}'
+        self.wait_exit(5.0)  # the last lines are read at EOF, just after the exit
+        return f'{self.name} exited with code {self.returncode}; last output: {self.tail(10)!r}'
 
     def wait_for(self, predicate, timeout=60.0):
         """Return the first output line (new or already seen) for which predicate is true."""
-        deadline = time.time() + timeout
-        index = 0
-        while time.time() < deadline:
-            while index < len(self.seen):
-                if predicate(self.seen[index]):
-                    return self.seen[index]
-                index += 1
-            try:
-                self.seen.append(self.lines.get(timeout=0.2))
-            except queue.Empty:
-                # Every line is read and none matched: the wait can only time out.
-                if self.ended.is_set() and self.lines.empty() and self.proc.poll() is not None:
-                    raise AssertionError(self.exit_message()) from None
-        raise AssertionError(f'no matching output; saw {self.seen[-10:]}')
+        seen = self.wait_for_line(predicate, timeout)
+        if seen is not None:
+            return seen.line.rstrip()
+        if self.eof_at is not None:
+            raise AssertionError(self.exit_message())
+        raise AssertionError(f'no matching output; saw {self.tail(10)!r}')
+
+    def lines(self):
+        return [line.rstrip() for line in self.output.splitlines()]
 
     def count(self, text):
-        self._drain()
-        return sum(1 for line in self.seen if text in line)
+        return sum(1 for line in self.lines() if text in line)
 
 
 class Manager(Output):
-    """A fault_manager_node process named name, so its services are /<name>/..."""
+    """A fault_manager_node process named name, so its services are /<name>/...
+
+    kill() is SIGKILL, which also ends a stopped process: requests it has not read are lost.
+    """
 
     def __init__(self, name, **params):
         args = [os.path.join(get_package_prefix('ros2_medkit_fault_manager'),
@@ -123,21 +101,7 @@ class Manager(Output):
                 '--ros-args', '-r', f'__node:={name}']
         for key, value in {**MANAGER_PARAMS, **params}.items():
             args += ['-p', f'{key}:={value}']
-        super().__init__(args)
-
-    def kill(self):
-        """SIGKILL, which also ends a stopped process: requests it has not read are lost."""
-        if self.proc.poll() is None:
-            self.proc.kill()
-        self.proc.wait()
-
-    def stop(self):
-        if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.kill()
+        super().__init__(args, name=name)
 
 
 def resends(probe, prefix):
@@ -172,22 +136,12 @@ class Probe(Output):
             args += ['--log-level', f'delivery_probe:={log_level}']
         for key, value in params.items():
             args += ['-p', f'{key.replace("__", ".")}:={value}']
-        super().__init__(args)
+        super().__init__(args, name='delivery_probe')
 
     def stop(self, exits_alone=False):
         if exits_alone:
-            try:
-                self.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-        if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-        return self.proc.returncode
+            self.wait_exit(30.0)
+        return super().stop()
 
 
 def stalled_probe(manager_pid, go_file, **params):
@@ -242,7 +196,7 @@ class TestDelivery(unittest.TestCase):
 
     def assert_probe_running(self, probe):
         """Fail with the exit code and last output of the probe if its process has ended."""
-        if probe.proc.poll() is not None:
+        if probe.returncode is not None:
             self.fail(probe.exit_message())
 
     def wait_clients_gone(self, service, probe, timeout=30.0):
@@ -263,9 +217,7 @@ class TestDelivery(unittest.TestCase):
             except NodeNameNonExistentError:
                 if seen:
                     # The node left the graph: name the probe's exit once its process ends.
-                    try:
-                        probe.proc.wait(timeout=max(0.0, deadline - time.time()))
-                    except subprocess.TimeoutExpired:
+                    if probe.wait_exit(max(0.0, deadline - time.time())) is None:
                         self.fail(f'{node_name} left the graph while its process runs')
                     self.fail(probe.exit_message())
                 clients = None
@@ -293,7 +245,7 @@ class TestDelivery(unittest.TestCase):
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
             # A budget of 30 s, well past the start of a new manager.
             probe = stalled_probe(
-                first.proc.pid, os.path.join(self.tmp, f'go_{name}'), count=count, prefix=prefix,
+                first.pid, os.path.join(self.tmp, f'go_{name}'), count=count, prefix=prefix,
                 service=f'/{name}/report_fault',
                 fault_reporter__delivery__ack_timeout_sec=0.3,
                 fault_reporter__delivery__max_attempts=100, **params)
@@ -313,7 +265,7 @@ class TestDelivery(unittest.TestCase):
             else:
                 probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertEqual(probe.count('dropping the report'), 0,
-                             [line for line in probe.seen if 'dropping' in line])
+                             [line for line in probe.lines() if 'dropping' in line])
             self.assert_probe_running(probe)
         finally:
             if probe is not None:
@@ -350,7 +302,7 @@ class TestDelivery(unittest.TestCase):
                     probe.wait_for(lambda line: line == f'REPORTED pending={count}')
                     if destroy == 'true':
                         probe.wait_for(lambda line: line == 'DESTROYED')
-                    probe.proc.send_signal(signal.SIGINT)
+                    probe.send_signal(signal.SIGINT)
                     for i in range(count):
                         probe.wait_for(
                             lambda line, i=i: f"dropping the report for '{prefix}_{i}'" in line)
@@ -425,14 +377,14 @@ class TestDelivery(unittest.TestCase):
         try:
             self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
             probe = stalled_probe(
-                manager.proc.pid, os.path.join(self.tmp, f'go_{name}'), count=count, reporters=1,
+                manager.pid, os.path.join(self.tmp, f'go_{name}'), count=count, reporters=1,
                 prefix=prefix, service=f'/{name}/report_fault', warm='true', log_level='debug',
                 fault_reporter__delivery__ack_timeout_sec=ack_timeout_sec)
             probe.wait_for(lambda line: line == f'REPORTED pending={count}')
-            os.kill(manager.proc.pid, signal.SIGCONT)
+            os.kill(manager.pid, signal.SIGCONT)
             check(probe, prefix, lister)
         finally:
-            os.kill(manager.proc.pid, signal.SIGCONT)
+            os.kill(manager.pid, signal.SIGCONT)
             if probe is not None:
                 probe.stop()
             manager.stop()

@@ -46,9 +46,8 @@ import hashlib
 import hmac
 import json
 import os
-import select
+import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -59,6 +58,7 @@ import uuid
 import launch
 import launch_testing
 import launch_testing.actions
+from medkit_test_harness import ManagedProcess
 import pytest
 import requests
 
@@ -462,7 +462,7 @@ def _claims(**overrides):
     return claims
 
 
-class _Gateway:
+class _Gateway(ManagedProcess):
     """A gateway_node subprocess, read until its ready line or its exit.
 
     ``rc`` is the exit code when it ended before the ready line, else None.
@@ -471,48 +471,21 @@ class _Gateway:
 
     def __init__(self, port, params):
         self.base_url = _base_url(port)
-        self.command = ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
-                        '-p', f'server.port:={port}']
+        command = ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node', '--ros-args',
+                   '-p', f'server.port:={port}']
         for key, value in params.items():
-            self.command += ['-p', f'{key}:={json.dumps(value)}']
+            command += ['-p', f'{key}:={json.dumps(value)}']
+        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
+        super().__init__(command, env=env, name='gateway_node', stop_timeout=30)
+        self.timeout = GATEWAY_STARTUP_TIMEOUT
         self.rc = None
         self.ready = False
-        self._chunks = []
-        self._process = None
-
-    @property
-    def output(self):
-        return b''.join(self._chunks).decode(errors='replace')
 
     def __enter__(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('MEDKIT_')}
-        self._process = subprocess.Popen(
-            self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
-            start_new_session=True)
-        deadline = time.monotonic() + GATEWAY_STARTUP_TIMEOUT
-        while time.monotonic() < deadline and not self.ready:
-            readable, _, _ = select.select([self._process.stdout], [], [], POLL_INTERVAL)
-            if not readable:
-                continue
-            chunk = os.read(self._process.stdout.fileno(), 65536)
-            if not chunk:
-                self.rc = self._process.wait(timeout=30)
-                break
-            self._chunks.append(chunk)
-            self.ready = READY_LINE in self.output
+        super().__enter__()
+        seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
+        self.ready = seen is not None
         return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._process.poll() is None:
-            os.killpg(os.getpgid(self._process.pid), signal.SIGTERM)
-            try:
-                self._process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(self._process.pid), signal.SIGKILL)
-        rest, _ = self._process.communicate()
-        if rest:
-            self._chunks.append(rest)
-        return False
 
 
 class TestRevocation(unittest.TestCase):

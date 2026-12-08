@@ -457,6 +457,29 @@ free up, that a wrapper killed with `SIGKILL` frees its domain, and - with the c
 makes the zero mean something - that two independently allocated ROS nodes hear nothing from
 each other while the same two on one domain hear each other fine.
 
+### medkit_test_harness (Python)
+
+A test that starts its own process (a gateway, a manager, a probe) uses
+`ManagedProcess` from the module `medkit_test_harness`, which this package installs on
+the Python path:
+
+```python
+from medkit_test_harness import ManagedProcess
+
+with ManagedProcess(['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node'], name='gateway') as gw:
+    seen, rc = gw.wait_for_line_or_exit('Gateway ready on', timeout=60)
+```
+
+The child gets a session of its own, and a thread reads its stdout and stderr from start
+to end, so a child that writes more than a pipe holds never blocks. Each line is echoed to
+stderr with a `[name]` prefix as it comes. `wait_for_line` returns the first matching line
+with the time it was read, or None as soon as the output ends, so a child that died is not
+waited for. Leaving the block sends SIGTERM to the process group and waits until no live
+process of the group is left, not only the child: `ros2 run` starts the node as a child of
+its own. After `stop_timeout` the group gets SIGKILL. When the block ends with an exception,
+the last output lines are printed. It lives here, not in `ros2_medkit_test_utils`, so every
+package's tests can use it without a dependency cycle.
+
 ## Usage
 
 In your package's `CMakeLists.txt`, before the first target:

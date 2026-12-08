@@ -16,6 +16,7 @@ cmake_minimum_required(VERSION 3.8)
 project(ros2_medkit_cmake NONE)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 
 # Install cmake modules to the ament share directory.
 # The *-extras.cmake hook adds this path to CMAKE_MODULE_PATH automatically.
@@ -43,6 +44,12 @@ install(
     scripts/medkit_run_with_domain.py
   DESTINATION share/${PROJECT_NAME}/cmake
 )
+
+# The child-process harness of the Python tests, a module on the Python path of
+# every package. It lives here because this package is a build dependency of all
+# of them, with no cycle: fault_reporter's tests cannot import a module of
+# ros2_medkit_integration_tests, whose tests depend on fault_reporter.
+ament_python_install_module(python/medkit_test_harness.py)
 
 # The shared lint configs are files of this package and are installed next to
 # the cmake modules, so medkit_lint_config() finds them at the same relative
@@ -126,6 +133,12 @@ if(BUILD_TESTING)
 
   set_property(TEST test_domain_band APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
   set_property(TEST test_domain_wrapper APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
+
+  # The harness over fake children that flood the pipe, ignore SIGTERM or leave a
+  # grandchild holding the pipe. Plain processes, no ROS.
+  ament_add_pytest_test(test_test_harness test/test_test_harness.py TIMEOUT 120)
+  set_tests_properties(test_test_harness PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_test_harness)
 
   # Real ROS nodes: the control that proves the probe can see cross-talk at all,
   # and the isolated pair that must then hear nothing.
