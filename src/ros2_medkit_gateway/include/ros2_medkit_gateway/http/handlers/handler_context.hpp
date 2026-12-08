@@ -255,6 +255,11 @@ class HandlerContext {
   EntityInfo get_entity_info(const std::string & entity_id,
                              SovdEntityType expected_type = SovdEntityType::UNKNOWN) const;
 
+  /// Resolve against an already captured cache, for callers that need
+  /// entity information from the same generation as their other queries.
+  EntityInfo get_entity_info(const std::string & entity_id, SovdEntityType expected_type,
+                             const ThreadSafeEntityCache & cache) const;
+
   /**
    * @brief The capability names a peer's entity detail lists, asked of its peer.
    *

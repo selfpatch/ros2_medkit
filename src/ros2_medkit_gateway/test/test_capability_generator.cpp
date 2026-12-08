@@ -28,6 +28,8 @@
 #include "null_gateway_services.hpp"
 #include "reserve_local_port.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
+#include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
+#include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/dto/health.hpp"
@@ -146,6 +148,20 @@ class GenerationChangingServices final : public test_support::NullGatewayService
     return cache;
   }
 
+  PluginManager * plugin_manager() override {
+    if (on_capabilities_) {
+      auto callback = std::exchange(on_capabilities_, {});
+      callback();
+    }
+    return plugins;
+  }
+
+  // Change the graph after hierarchy validation and the first capability
+  // read, before the resource paths are built.
+  void on_capability_lookup(std::function<void()> callback) {
+    on_capabilities_ = std::move(callback);
+  }
+
   // A scoped document first reads the cache for its key, then for hierarchy
   // validation. Change the graph on that second read, with no timing sleeps.
   void on_document_build(std::function<void()> callback) {
@@ -154,11 +170,13 @@ class GenerationChangingServices final : public test_support::NullGatewayService
   }
 
   ThreadSafeEntityCache cache;
+  PluginManager * plugins{nullptr};
 
  private:
   EmptySchemaProvider schemas_;
   mutable unsigned int reads_until_build_{0};
   mutable std::function<void()> on_build_;
+  std::function<void()> on_capabilities_;
 };
 
 }  // namespace
@@ -906,6 +924,111 @@ TEST_F(CapabilityGeneratorTest, SerializedAndParsedFormsAgree) {
 // =============================================================================
 // Cache invalidation - verify generation-based key prevents stale results
 // =============================================================================
+
+TEST(CapabilityGeneratorCacheRaceTest, DataDocumentUsesOneEntityGeneration) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.topics.publishes = {"/old_reading"};
+  services.cache.update_apps({app});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    app.topics.publishes = {"/new_reading"};
+    services.cache.update_apps({app});
+  });
+
+  const auto old_document = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains("/apps/sensor/data//old_reading"));
+  EXPECT_FALSE(old_document->at("paths").contains("/apps/sensor/data//new_reading"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+
+  const auto new_document = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_FALSE(new_document->at("paths").contains("/apps/sensor/data//old_reading"));
+  EXPECT_TRUE(new_document->at("paths").contains("/apps/sensor/data//new_reading"));
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, OperationDocumentUsesValidatedHierarchy) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.component_id = "old_host";
+  app.services = {{"old_op", "/sensor/old_op", "std_srvs/srv/Trigger", std::nullopt}};
+  Component old_host;
+  old_host.id = "old_host";
+  Component new_host;
+  new_host.id = "new_host";
+  services.cache.update_all({}, {old_host, new_host}, {app}, {});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  seed_get_no_summary(routes, "/components/{component_id}/apps/{app_id}/operations", "Operations");
+  seed_get_no_summary(routes, "/components/{component_id}/apps/{app_id}/operations/{operation_id}", "Operations");
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    // In the new generation, the app no longer belongs to the requested
+    // component and exposes a different service. Neither may leak into the
+    // document validated against the old hierarchy.
+    app.component_id = "new_host";
+    app.services = {{"new_op", "/sensor/new_op", "std_srvs/srv/Trigger", std::nullopt}};
+    services.cache.update_apps({app});
+  });
+
+  const std::string old_path = "/components/old_host/apps/sensor/operations";
+  const auto old_document = generator.generate(old_path);
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains(old_path + "/old_op"));
+  EXPECT_FALSE(old_document->at("paths").contains(old_path + "/new_op"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  EXPECT_FALSE(generator.generate(old_path).has_value());
+  const std::string new_path = "/components/new_host/apps/sensor/operations";
+  const auto new_document = generator.generate(new_path);
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_TRUE(new_document->at("paths").contains(new_path + "/new_op"));
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, PluginCapabilityUsesTheSameEntitySnapshot) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  services.cache.update_apps({app});
+  CorePluginContext plugin_context(&services, {});
+  PluginManager plugins;
+  plugins.set_context(plugin_context);
+  services.plugins = &plugins;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  plugin_context.register_entity_capability("sensor", "x-vendor-diag");
+#pragma GCC diagnostic pop
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  seed_get_no_summary(routes, "/apps/{app_id}/x-vendor-diag", "Vendor");
+  CapabilityGenerator generator(ctx, &plugins, &routes, "localhost", 8080);
+
+  services.on_capability_lookup([&]() {
+    // The id-only capability was unambiguous when the document started.
+    // Another entity now holds the same id, so new documents must omit it.
+    Component component;
+    component.id = "sensor";
+    services.cache.update_components({component});
+  });
+
+  const auto old_document = generator.generate("/apps/sensor");
+  ASSERT_TRUE(old_document.has_value());
+  EXPECT_TRUE(old_document->at("paths").contains("/apps/sensor/x-vendor-diag"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  const auto new_document = generator.generate("/apps/sensor");
+  ASSERT_TRUE(new_document.has_value());
+  EXPECT_FALSE(new_document->at("paths").contains("/apps/sensor/x-vendor-diag"));
+}
 
 TEST(CapabilityGeneratorCacheRaceTest, GenerationChangeDuringBuildSkipsInsertion) {
   GenerationChangingServices services;

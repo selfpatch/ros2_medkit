@@ -33,6 +33,7 @@
 namespace ros2_medkit_gateway {
 
 class PluginManager;
+class ThreadSafeEntityCache;
 
 namespace handlers {
 class HandlerContext;
@@ -110,22 +111,23 @@ class CapabilityGenerator {
 
   nlohmann::json generate_root() const;
   nlohmann::json generate_entity_collection(const ResolvedPath & resolved) const;
-  nlohmann::json generate_specific_entity(const ResolvedPath & resolved) const;
+  nlohmann::json generate_specific_entity(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
   /// Is `resolved.resource_collection` served for the entity? A collection that
   /// is a capability (capability_collections) must be listed by the entity; any
   /// other one is a plugin route described without a capability, and is.
-  bool lists_collection(const ResolvedPath & resolved) const;
+  bool lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
   /// The collection names that are capabilities, for an entity of `type`: every
   /// core capability, and those a plugin registered for the type.
   std::vector<std::string> capability_collections(SovdEntityType type) const;
   /// The capabilities this gateway serves for the entity: served_capabilities,
   /// and for an entity served from a peer only those the peer lists as well.
-  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const std::string & id) const;
-  nlohmann::json generate_resource_collection(const ResolvedPath & resolved) const;
-  nlohmann::json generate_specific_resource(const ResolvedPath & resolved) const;
+  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const std::string & id,
+                                                         const ThreadSafeEntityCache & cache) const;
+  nlohmann::json generate_resource_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  nlohmann::json generate_specific_resource(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
 
   /// Validate entity exists and parent-child relationships hold.
-  bool validate_entity_hierarchy(const ResolvedPath & resolved) const;
+  bool validate_entity_hierarchy(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
 
   /// Build the server URL from node parameters.
   std::string build_server_url() const;
@@ -194,8 +196,8 @@ class CapabilityGenerator {
   /// Adds nothing for a resource the cache does not hold, deliberately: the
   /// projected item route already describes what the gateway will do with the
   /// request, and a hand-built item with an empty schema would say less.
-  void add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
-                               const std::string & entity_path) const;
+  void add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved, const std::string & entity_path,
+                               const ThreadSafeEntityCache & cache) const;
 
   /// Every path item the loaded plugins describe (via the optional
   /// `describe_plugin_routes` dlsym export), normalised into the shape the
