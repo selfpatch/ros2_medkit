@@ -207,11 +207,22 @@ medkit_uptime() {
 }
 # Runs entry.sh in a container whose fault manager is in a recording at the stop (fake-fm).
 # Sets FAKE_RC and FAKE_LOG.
+# Waits until the wall clock is <phase> ms into a second, within 30 ms. A shell's SECONDS changes at
+# whole seconds of the wall clock, so a stop at a late phase ends a wait that counts SECONDS before
+# its time.
+stop_at_phase() { # <phase in ms, 100 to 850>
+  local ph end=$((SECONDS + 5))
+  while :; do
+    ph=$((10#$(date +%N) / 1000000))
+    [ "$ph" -lt $(($1 - 30)) ] || [ "$ph" -ge $(($1 + 30)) ] || return 0
+    [ "$SECONDS" -lt "$end" ] || die "the stop could not be put at phase $1 ms"
+  done
+}
 fake_stop() { # <never|complete|die|failstore|latefail|swap|termfail|termopen|discard|failopen> [seconds after which the stand-in gateway exits] [its exit status, default 5]
   local name="$PROJECT-fake-$1${2:+-gw}${3:+-s$3}"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker create --name "$name" --entrypoint bash -e ROS_DOMAIN_ID=79 -e RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
-    -e HUSARION_SIM_BAG_AFTER=1 -e HUSARION_SIM_GATEWAY_STOP_S="${GW_STOP_S:-10}" -e FAKE_GW_IGNORE_TERM="${FAKE_GW_IGNORE_TERM:-}" -e FAKE_SLOW_TEE="${FAKE_SLOW_TEE:-}" -e FAKE_TEE_DELAY_S="${FAKE_TEE_DELAY_S:-}" -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
+    -e HUSARION_SIM_BAG_AFTER=1 -e HUSARION_SIM_GATEWAY_STOP_S="${GW_STOP_S:-10}" -e FAKE_GW_IGNORE_TERM="${FAKE_GW_IGNORE_TERM:-}" -e FAKE_SLOW_TEE="${FAKE_SLOW_TEE:-}" -e FAKE_TEE_HANG="${FAKE_TEE_HANG:-}" -e FAKE_GW_END_S="${FAKE_GW_END_S:-}" -e FAKE_TEE_DELAY_S="${FAKE_TEE_DELAY_S:-}" -e FAKE_FM_MODE="$1" -e FAKE_GW_EXIT_AFTER="${2:-}" -e FAKE_GW_EXIT_STATUS="${3:-5}" -e ROBOT_MODEL_NAME="$MODEL" -e ROBOT_NAMESPACE="$NS" \
     ros2-medkit-husarion-ugv-example:local -c 'source /tmp/fake/ros2.sh; export -f ros2; exec /opt/husarion/entry.sh' >/dev/null
   docker cp "$SIM_DIR/fake-fm" "$name:/tmp/fake"
   docker start "$name" >/dev/null
@@ -219,7 +230,12 @@ fake_stop() { # <never|complete|die|failstore|latefail|swap|termfail|termopen|di
   if [ -n "${2:-}" ]; then
     wait_for "the container ends by itself after the stand-in gateway exited" 60 "[ \"\$(docker inspect -f '{{.State.Status}}' $name)\" = exited ]"
   else
+    if [ -n "${FAKE_STOP_PHASE_MS:-}" ]; then
+      stop_at_phase "$FAKE_STOP_PHASE_MS"
+    fi
+    FAKE_STOP_START=$(date +%s%N)
     docker stop -t 60 "$name" >/dev/null
+    FAKE_STOP_MS=$((($(date +%s%N) - FAKE_STOP_START) / 1000000))
   fi
   FAKE_RC=$(docker inspect -f '{{.State.ExitCode}}' "$name")
   FAKE_LOG=$(docker logs ${FAKE_TS:+--timestamps} "$name" 2>&1)
@@ -368,16 +384,30 @@ check "and names the recording that failed as the fault manager stopped" "grep -
 fake_stop termopen
 check "a stop in which a recording starts as the fault manager stops and never ends exits nonzero" "[ \"\$FAKE_RC\" -gt 0 ]"
 check "and the log names that recording" "grep -q 'the recording of TERM_FAULT did not complete before the fault manager exited' <<<\"\$FAKE_LOG\""
-# The kill comes no earlier than the setting after the stop began: the stand-in gateway logs at once
-# when it gets the stop and keeps logging until it is killed. Three runs, at three phases of the clock.
-for n in 1 2 3; do
-  GW_STOP_S=2 FAKE_GW_IGNORE_TERM=1 FAKE_TS=1 fake_stop complete
-  begun=$(grep -m1 'stand-in gateway still running' <<<"$FAKE_LOG" | cut -d' ' -f1)
+# The kill comes no earlier than the setting after the entry script signalled the gateway (it logs that
+# line itself), whatever fraction of a second the stop falls in. The stop is put at three late phases,
+# where a wait that counts whole SECONDS ends 0.6 s or more early. The log driver's timestamps
+# differ by up to a few milliseconds from the moments of the writes, so the bound has 50 ms.
+for ph in ${KILL_PHASES:-700 760 820}; do
+  GW_STOP_S=2 FAKE_GW_IGNORE_TERM=1 FAKE_TS=1 FAKE_STOP_PHASE_MS=$ph fake_stop complete
+  begun=$(grep -m1 'signalling the gateway' <<<"$FAKE_LOG" | cut -d' ' -f1)
   killed=$(grep -m1 'it was killed' <<<"$FAKE_LOG" | cut -d' ' -f1)
   KILL_MS=$((($(date -d "$killed" +%s%N) - $(date -d "$begun" +%s%N)) / 1000000))
-  check "the kill of a gateway that ignores the stop came no earlier than 2 s after the stop began (run $n, $KILL_MS ms)" "[ $KILL_MS -ge 1900 ]"
-  check "and within 3 s of it" "[ $KILL_MS -le 5000 ]"
+  check "the kill of a gateway that ignores the stop came no earlier than 2 s after the signal (stop at $ph ms of the second, $KILL_MS ms)" "[ $KILL_MS -ge 1950 ]"
+  check "and within 1.5 s of that" "[ $KILL_MS -le 3500 ]"
 done
+# A log copy that does not end is killed at its deadline and the stop goes on.
+FAKE_SLOW_TEE=1 FAKE_TEE_HANG=1 fake_stop complete
+check "a stop with a log copy that never ends finishes within 15 s ($FAKE_STOP_MS ms)" "[ $FAKE_STOP_MS -le 15000 ]"
+check "and says the log copy did not end" "grep -q 'the log copy of the fault manager did not end' <<<\"\$FAKE_LOG\""
+check "and exits 1" "[ \"\$FAKE_RC\" = 1 ]"
+# The deadline for an open recording is the post-fault window (1 s in the stand-in) and 11 s after the stop began.
+FAKE_GW_END_S=11 fake_stop never
+check "a recording that ends 11 s after the stop began, before the deadline, lets the stop exit 0" "[ \"\$FAKE_RC\" = 0 ]"
+check "and the log does not say it did not complete" "fake_log_lacks 'did not complete'"
+FAKE_GW_END_S=13 fake_stop never
+check "a recording that ends 13 s after the stop began, after the deadline, makes the stop exit 1" "[ \"\$FAKE_RC\" = 1 ]"
+check "and the log says it did not complete before the stop deadline" "grep -q 'did not complete before the stop deadline' <<<\"\$FAKE_LOG\""
 fake_stop complete
 check "a stop with a recording that completes exits 0" "[ \"\$FAKE_RC\" = 0 ]"
 fake_stop discard
