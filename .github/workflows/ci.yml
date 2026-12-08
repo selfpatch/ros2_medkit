@@ -193,15 +193,14 @@ jobs:
             log/
             build/*/test_results/
 
-      # The test ledger reads these: each test's result and duration.
       - name: Upload ctest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-build-and-test-${{ matrix.ros_distro }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-build-and-test-${{ matrix.ros_distro }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
       - name: Save ccache
@@ -357,15 +356,14 @@ jobs:
             log/
             build/*/test_results/
 
-      # The test ledger reads these: each test's result and duration.
       - name: Upload ctest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-graph-watchdog-${{ matrix.ros_distro }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-graph-watchdog-${{ matrix.ros_distro }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
   # The fault manager's PostgreSQL backend (-DPOSTGRES_SUPPORT=ON) on every distro. Every other job
@@ -506,15 +504,14 @@ jobs:
             log/
             build/*/test_results/
 
-      # The test ledger reads these: each test's result and duration.
       - name: Upload ctest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-postgres-${{ matrix.ros_distro }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-postgres-${{ matrix.ros_distro }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
   # Builds AND tests Jazzy. These were two jobs (jazzy-build -> jazzy-test)
@@ -656,15 +653,14 @@ jobs:
             log/
             build/*/test_results/
 
-      # The test ledger reads these: each test's result and duration.
       - name: Upload ctest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-jazzy-test
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-jazzy-test-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
       - name: Save ccache
@@ -943,21 +939,20 @@ jobs:
 
           lcov --list coverage.info
 
-      # No completeness gate here: a shard only ever exercises its own packages, so
-      # every shard's tracefile is legitimately partial. The gate runs on the
-      # merged report in coverage-merge below, which is the first place the
-      # question "did every package reach the report" can be asked.
-      # The test ledger reads these: each test's result and duration.
       - name: Upload ctest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ctest-junit-coverage-${{ matrix.shard }}
-          # 14 days, so a weekly ledger run that is late or fails once
-          # still finds every run.
-          retention-days: 14
+          name: ctest-junit-coverage-${{ matrix.shard }}-a${{ github.run_attempt }}
+          # Read by this run's test-ledger-rows job; kept a few days to look into.
+          # A re-run attempt uploads its own, hence the attempt in the name.
+          retention-days: 7
           path: build/*/test_results/ctest.junit
 
+      # No completeness gate here: a shard only ever exercises its own packages, so
+      # every shard's tracefile is legitimately partial. The gate runs on the
+      # merged report in coverage-merge below, which is the first place the
+      # question "did every package reach the report" can be asked.
       - name: Upload this shard's tracefile
         uses: actions/upload-artifact@v4
         with:
@@ -1097,3 +1092,51 @@ jobs:
           repository: selfpatch/selfpatch_demos
           event-type: ros2_medkit_updated
           client-payload: '{"sha":"${{ github.sha }}","run_url":"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"}'
+
+  # The test ledger's rows of this run attempt: each test's result and duration
+  # from the ctest-junit-* artifacts above, and each job's minutes. Two REST
+  # calls; the daily test-ledger.yml reads the one artifact this writes, so the
+  # ledger costs about one call per run instead of one per artifact. Skipped
+  # when the run is cancelled; a cancelled job is left out of the rows.
+  test-ledger-rows:
+    if: ${{ !cancelled() }}
+    # Every other job, so all their minutes are final.
+    needs:
+      - changes
+      - build-and-test
+      - graph-watchdog
+      - postgres
+      - jazzy-test
+      - cores-without-ros
+      - ci-ok
+      - coverage
+      - coverage-merge
+      - notify-demos
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci_test_ledger.py
+          sparse-checkout-cone-mode: false
+
+      - name: Download this attempt's ctest results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ctest-junit-*-a${{ github.run_attempt }}
+          path: junit
+
+      - name: Ledger rows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_test_ledger.py rows --workflow ci.yml --junit-dir junit --out rows
+
+      - name: Upload the ledger rows
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-ledger-rows
+          retention-days: 7
+          path: rows/

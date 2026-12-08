@@ -102,7 +102,7 @@ Reported on pushes to `main`, not run on pull requests:
 
 - **Coverage:** Debug build with coverage instrumentation. Reports are archived as artifacts and uploaded to [Codecov](https://codecov.io/gh/selfpatch/ros2_medkit)
 
-Every test job above, coverage included, keeps each test's result and duration (`ctest --output-junit`) for 14 days. A weekly workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) reads them and reports which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
+These jobs keep each test's result and duration (`ctest --output-junit`): Build & Test (each distro, and its graph_watchdog and PostgreSQL jobs), the Sanitizers (graph_watchdog included) and Coverage. Quality's linter tests, clang-tidy and the OPC-UA plugin workflow keep none. The last job of each CI and Quality run turns them, with every job's minutes, into one `test-ledger-rows` artifact. A daily workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) merges those rows and reports, over the last 8 days, which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
 
 Merging additionally requires one approving review. Branch rules enforce the
 review requirement, a linear history, and two required status checks: `ci-ok`

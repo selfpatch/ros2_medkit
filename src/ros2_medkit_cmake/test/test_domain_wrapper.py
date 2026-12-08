@@ -638,7 +638,14 @@ def holds_until_stdin_closes(marker):
     return f'import os, pathlib, sys; {publish_domain(marker)}sys.stdin.read()'
 
 
-def test_ament_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp_path):
+RUNNERS = {
+    'ament runner': lambda tmp_path, command: runner_command(tmp_path / 'result.xml', command),
+    'exec wrapper': lambda tmp_path, command: [sys.executable, EXEC_WRAPPER, '--'] + command,
+}
+
+
+@pytest.mark.parametrize('runner', sorted(RUNNERS))
+def test_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp_path, runner):
     # The child writes a line without flushing, then dies the way ctest ends a test
     # at its TIMEOUT. Buffered, the line is lost with the process; the runner makes
     # every Python child unbuffered, so the line reaches the test's output.
@@ -652,7 +659,7 @@ def test_ament_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp
     env = dict(os.environ)
     env.pop('PYTHONUNBUFFERED', None)
     completed = subprocess.run(
-        runner_command(tmp_path / 'result.xml', [sys.executable, '-c', child]),
+        RUNNERS[runner](tmp_path, [sys.executable, '-c', child]),
         capture_output=True,
         text=True,
         env=env,
@@ -664,7 +671,8 @@ def test_ament_runner_keeps_the_output_of_a_python_child_killed_with_sigkill(tmp
         completed.stdout + completed.stderr)
 
 
-def test_ament_runner_keeps_a_pythonunbuffered_the_caller_set(tmp_path):
+@pytest.mark.parametrize('runner', sorted(RUNNERS))
+def test_runner_keeps_a_pythonunbuffered_the_caller_set(tmp_path, runner):
     output = tmp_path / 'seen.txt'
     child = (
         'import os, pathlib; '
@@ -673,7 +681,7 @@ def test_ament_runner_keeps_a_pythonunbuffered_the_caller_set(tmp_path):
     env = dict(os.environ)
     env['PYTHONUNBUFFERED'] = 'x'
     completed = subprocess.run(
-        runner_command(tmp_path / 'result.xml', [sys.executable, '-c', child]),
+        RUNNERS[runner](tmp_path, [sys.executable, '-c', child]),
         capture_output=True,
         text=True,
         env=env,

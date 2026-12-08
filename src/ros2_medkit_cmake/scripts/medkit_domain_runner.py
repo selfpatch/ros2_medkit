@@ -112,12 +112,6 @@ def main(argv=None):
                 + (f', {medkit_domain.SECONDARY_ENV}={domains[1:]}' if len(domains) > 1 else ''),
                 flush=True,
             )
-            # Python buffers stdout to a pipe. ctest ends a test that overruns its
-            # TIMEOUT with SIGKILL, which loses whatever the buffer held, so the
-            # log of a timed-out launch test stopped before its last lines. Every
-            # Python process the test starts inherits this. An explicit setting
-            # from the caller is kept.
-            os.environ.setdefault('PYTHONUNBUFFERED', '1')
             # A participant killed by the test leaves its shared memory behind.
             with medkit_domain.reclaim_shared_memory_after():
                 with medkit_domain.hold_mdns_port():
