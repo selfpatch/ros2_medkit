@@ -1,0 +1,4 @@
+# The repository ignores lib/; the harness package benchmarks/lib is source.
+!lib/
+results/
+_params.yaml
