@@ -34,9 +34,9 @@ that a float metric value changed between two SSE frames (greenwave's ~1 Hz
 cadence and the document's per-request ``timestamp`` field would make that
 assertion pass or fail for the wrong reason). Instead it asserts the
 ``metrics_status`` field's ``pending`` -> ``active`` transition, which is a
-one-way, stable liveness proof: the edge starts ``pending`` (greenwave has
-not started yet - see ``GREENWAVE_DELAY_SEC``) and is only ever able to
-become ``active`` once real ``/diagnostics`` data has arrived.
+one-way, stable liveness proof: the edge starts ``pending`` (greenwave runs
+but does not monitor the topic until the test adds it) and is only ever able
+to become ``active`` once real ``/diagnostics`` data has arrived.
 """
 
 import json
@@ -55,6 +55,7 @@ import requests
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
+    add_greenwave_topics,
     create_demo_nodes,
     create_gateway_node,
     create_greenwave_node,
@@ -82,12 +83,6 @@ FUNCTION_ID_OVERRIDE_KEY = (
 EXPECTED_FREQUENCY_HZ = 2.0
 
 DEMO_DELAY_SEC = 2.0
-# greenwave_monitor resolves its monitored topics ONCE at startup - see
-# create_greenwave_node's docstring - so it must start strictly after the
-# demo pair is already publishing. Because this suite's whole point is to
-# observe the pending -> active transition, it deliberately opens the SSE
-# subscription BEFORE this timer fires.
-GREENWAVE_DELAY_SEC = 10.0
 
 
 def _get_graph_plugin_path():
@@ -156,13 +151,10 @@ def generate_test_description():
     demo_pair = create_demo_nodes(['temp_sensor', 'temp_monitor'])
     demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_pair)
 
-    greenwave_timer = TimerAction(
-        period=GREENWAVE_DELAY_SEC,
-        actions=[create_greenwave_node(
-            monitored_topics=[PRIMARY_TOPIC],
-            name=GREENWAVE_NODE_NAME,
-        )],
-    )
+    # No topics at start: test_01 adds PRIMARY_TOPIC only after it has seen
+    # the edge pending, so the pending -> active order is set by the test,
+    # not by a start delay.
+    greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
 
     gateway_node = create_gateway_node(
         extra_params={
@@ -178,7 +170,7 @@ def generate_test_description():
     launch_description = LaunchDescription([
         gateway_node,
         demo_timer,
-        greenwave_timer,
+        greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -232,10 +224,10 @@ class TestGraphProviderSse(GatewayTestCase):
     def test_01_sse_stream_carries_graph_document_and_pending_becomes_active(self):
         """Create a cyclic subscription and observe the edge go pending -> active.
 
-        The subscription is opened immediately (well before
-        ``GREENWAVE_DELAY_SEC`` elapses), so the very first frames carrying
-        this edge must show it ``pending``; only once greenwave_monitor has
-        started and warmed up should later frames show it ``active``. Both
+        greenwave_monitor runs but monitors no topic yet, so the frames
+        carrying this edge show it ``pending``. Only once a ``pending`` frame
+        has arrived does the test add the topic to greenwave, so later frames
+        must show it ``active``. Both
         observations coming from the SAME SSE stream is the point of this
         test - it proves the sampler serves live, not frozen, data.
 
@@ -301,16 +293,21 @@ class TestGraphProviderSse(GatewayTestCase):
         thread = threading.Thread(target=collect_events, daemon=True)
         thread.start()
 
-        # Must clear GREENWAVE_DELAY_SEC (10s) plus warmup for the first
-        # useful greenwave sample, so budget generously past that.
-        transitioned = stop_event.wait(timeout=45.0)
+        if not seen_pending.wait(timeout=30.0):
+            stop_event.set()
+            thread.join(timeout=5)
+            self.fail(f'Never observed the primary edge as pending; errors: {errors}')
+        # Returns once greenwave monitors the topic; the first useful
+        # greenwave sample still takes a few seconds (~1 Hz /diagnostics).
+        add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME)
+        transitioned = stop_event.wait(timeout=30.0)
         thread.join(timeout=5)
 
         self.assertEqual(errors, [], f'SSE stream error(s): {errors}')
         self.assertTrue(
             seen_pending.is_set(),
             'Never observed the primary edge as pending - expected before '
-            'greenwave_monitor starts',
+            'greenwave_monitor monitors the topic',
         )
         self.assertTrue(
             seen_active.is_set(),

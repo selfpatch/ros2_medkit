@@ -32,7 +32,7 @@ import requests
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
-from ros2_medkit_test_utils.ros_graph import spinning_node, wait_until
+from ros2_medkit_test_utils.ros_graph import spinning_node, wait_for_publishers, wait_until
 from std_msgs.msg import Float32
 
 
@@ -307,10 +307,7 @@ class TestDataWrite(GatewayTestCase):
             self.assertEqual(node.count_publishers(refused_topic), 0)
             self.assertEqual(put(refused_topic, {'data': 'x'}).status_code, 400)
             self.assertEqual(put(valid_topic, {'data': 1.0}).status_code, 200)
-            self.assertTrue(
-                wait_until(lambda: node.count_publishers(valid_topic) > 0),
-                'the publisher of the valid write never appeared',
-            )
+            wait_for_publishers(node, valid_topic)
             self.assertEqual(node.count_publishers(refused_topic), 0)
 
     def test_publish_data_over_the_limits_of_the_type(self):

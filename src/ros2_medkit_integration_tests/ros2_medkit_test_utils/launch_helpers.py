@@ -31,6 +31,7 @@ import launch_testing.actions
 
 from ros2_medkit_test_utils.constants import DEFAULT_PORT
 from ros2_medkit_test_utils.coverage import get_coverage_env
+from ros2_medkit_test_utils.ros_graph import probe_service, spinning_node
 
 # ---------------------------------------------------------------------------
 # Demo node registry
@@ -299,14 +300,12 @@ def create_greenwave_node(
 ):
     """Create an NVIDIA ``greenwave_monitor`` node for real ``/diagnostics`` metrics.
 
-    ``greenwave_monitor`` resolves its monitored topics ONCE at node
-    startup and never re-resolves them: if a topic has no live publisher
-    yet when this node starts, greenwave logs "No topics to monitor" (or
-    simply never reports on that topic) and nothing is ever emitted for
-    it afterwards. Callers MUST schedule this node's launch action on a
-    LATER ``TimerAction`` than the publishers of every topic it should
-    monitor - see ``create_demo_nodes``'s ``TimerAction`` usage for the
-    earlier stage and give this node its own, later-firing timer.
+    ``greenwave_monitor`` resolves the topics of ``monitored_topics`` and
+    ``frequency_monitored_topics`` ONCE, at startup: a topic with no
+    publisher yet is dropped for good. So pass no topics, start the node with
+    the rest of the launch, and add the topics from the test with
+    ``add_greenwave_topics``. It returns only once greenwave has found each
+    topic, so there is no start delay to guess.
 
     ``greenwave_monitor`` also publishes ``/diagnostics`` at only ~1 Hz,
     with the first useful (non-transient) reading typically a few seconds
@@ -362,6 +361,27 @@ def create_greenwave_node(
         output='screen',
         parameters=[params],
     )
+
+
+def add_greenwave_topics(topics, *, node_name='greenwave_monitor', timeout=60.0):
+    """Make the running greenwave node monitor ``topics``; return once it does.
+
+    Calls greenwave's ``~/manage_topic`` service per topic until it answers
+    success. greenwave answers "Failed to find type for topic" while the
+    topic has no publisher it can see, so the call itself is the wait for
+    the publisher. "already being monitored" counts as success.
+    """
+    from greenwave_monitor_interfaces.srv import ManageTopic
+
+    def added(response):
+        return response.success or 'already being monitored' in response.message
+
+    service = f'/{node_name.lstrip("/")}/manage_topic'
+    with spinning_node('medkit_test_greenwave_topics') as node:
+        client = node.create_client(ManageTopic, service)
+        for topic in topics:
+            request = ManageTopic.Request(topic_name=topic, add_topic=True)
+            probe_service(client, request, timeout=timeout, accept=added)
 
 
 # ---------------------------------------------------------------------------
