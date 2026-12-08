@@ -157,9 +157,9 @@ Configure snapshot capture via fault manager parameters:
 Latched Topics and Subscription QoS
 -----------------------------------
 
-A capture subscribes with the QoS the topic's publishers offer: reliable when
-every publisher is reliable, transient-local when every publisher is
-transient-local, best-effort and volatile otherwise.
+An on-demand capture subscribes with the QoS the topic's publishers offer at
+that moment: reliable when every publisher is reliable, transient-local when
+every publisher is transient-local, best-effort and volatile otherwise.
 ``snapshots.rosbag.qos_match`` applies the same rule to recordings, so a
 fault's freeze frame and its recording see the same topics.
 
@@ -168,18 +168,35 @@ setpoint or ``/tf_static`` is published once and then stays silent; its
 publisher retains that sample and hands it only to a subscription that asks
 for transient-local durability. When a latched publisher retains several
 samples (history depth above one), the freeze frame holds the newest of them:
-on-demand capture keeps listening until no sample has arrived for 100 ms, so
-each latched topic adds about that long to a capture. The retained sample
-still has to arrive within ``snapshots.timeout_sec``, like any other message;
-with ``snapshots.background_capture`` it is cached as soon as it arrives,
-ahead of the fault.
+on-demand capture keeps listening until no sample has arrived for 100 ms, or
+until 300 ms after the first sample when the topic is also published more
+often than every 100 ms and so never goes quiet. Each latched topic therefore
+adds 100 to 300 ms to a capture. The retained sample still has to arrive
+within ``snapshots.timeout_sec``, like any other message; with
+``snapshots.background_capture`` it is cached as soon as it arrives, ahead of
+the fault.
 
-The QoS is resolved when the subscription is created: at every capture in
-on-demand mode, once per topic with ``snapshots.background_capture``. A
-background subscription created while the topic has no publisher (the graph
-knows the topic from its subscribers only) is best-effort and volatile. It
-receives what a publisher sends once the two have discovered each other, but
-not a sample that publisher sent before then.
+A freeze frame holds one message per topic, the last one received. Each
+latched publisher of a topic hands over its own retained sample, so with
+several of them the frame holds what one publisher retains, and not
+necessarily the one that published last. ``/tf_static`` with more than one
+static broadcaster is the usual case: the frame holds the transforms of one
+broadcaster only.
+
+With ``snapshots.background_capture`` a subscription is created once per
+topic and its QoS is not refreshed, while the topic's publishers come and go.
+A background subscription is therefore best-effort and volatile, which matches
+any publisher, with one exception: a latched topic, one whose publishers all
+offer reliable and transient-local, is subscribed reliable and
+transient-local. Two limits remain:
+
+- A topic that was latched when the subscription was created stays subscribed
+  that way. A publisher that joins it later without offering both is not
+  heard.
+- A subscription created while the topic has no publisher (the graph knows the
+  topic from its subscribers only) is best-effort and volatile. It receives
+  what a publisher sends once the two have discovered each other, but not a
+  sample that publisher sent before then.
 
 Advanced Configuration
 ----------------------

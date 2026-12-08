@@ -79,6 +79,12 @@ struct LockedSubscriptionGuard {
 /// takes that sample as the last one the publishers retain.
 constexpr std::chrono::milliseconds kReplayQuietPeriod{100};
 
+/// The longest an on-demand capture of a latched topic goes on listening after its first
+/// sample. A topic that is latched and also published more often than every kReplayQuietPeriod
+/// never goes quiet. Without this cap its capture would last the whole timeout, and a fault's
+/// recording is flushed only after its captures are done.
+constexpr std::chrono::milliseconds kReplayWaitCap{300};
+
 /// QoS for a capture subscription, taken from what the topic's publishers offer.
 ///
 /// A latched topic is published once and then stays silent: the only sample there is to capture
@@ -89,9 +95,10 @@ constexpr std::chrono::milliseconds kReplayQuietPeriod{100};
 /// RosbagCapture::resolve_topic_qos applies, so a fault's freeze frame and its recording see the
 /// same topics.
 ///
-/// Resolved once, when the subscription is created. With no publisher known the subscription
-/// stays best-effort and volatile, which matches whatever publisher arrives later and receives
-/// what that publisher sends from then on.
+/// Resolved once, when the subscription is created. That suits a subscription made for one
+/// capture; one that lives on takes qos_for_background_capture. With no publisher known the
+/// subscription stays best-effort and volatile, which matches whatever publisher arrives later
+/// and receives what that publisher sends from then on.
 rclcpp::QoS qos_offered_by_publishers(rclcpp::Node * node, const std::string & topic) {
   rclcpp::QoS qos = rclcpp::SensorDataQoS();
 
@@ -124,6 +131,23 @@ rclcpp::QoS qos_offered_by_publishers(rclcpp::Node * node, const std::string & t
     qos.transient_local();
   }
   return qos;
+}
+
+/// QoS for a background subscription: reliable and transient-local for a latched topic, the
+/// sensor-data profile (best-effort, volatile) for every other.
+///
+/// A background subscription outlives the publishers it was created against, and its QoS is
+/// not refreshed. Best-effort and volatile is the one kind that matches any publisher: had the
+/// subscription asked for reliable delivery because the publishers of the moment offer it, it
+/// would hear nothing from a best-effort publisher that joins later. So it asks for more only
+/// where there is no other way to the data, on a latched topic, one whose publishers all offer
+/// reliable and transient-local. Latched topics alone carry the limit: a publisher that joins
+/// one later without offering both is not heard.
+rclcpp::QoS qos_for_background_capture(rclcpp::Node * node, const std::string & topic) {
+  const rclcpp::QoS offered = qos_offered_by_publishers(node, topic);
+  const bool latched = offered.reliability() == rclcpp::ReliabilityPolicy::Reliable &&
+                       offered.durability() == rclcpp::DurabilityPolicy::TransientLocal;
+  return latched ? offered : rclcpp::SensorDataQoS();
 }
 
 }  // namespace
@@ -485,24 +509,44 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
   // A volatile subscription only sees what is published after it joined, so its first sample is
   // the newest there is. A transient-local one is first handed everything the publishers
   // retain, oldest first, and nothing marks the end of that replay: the wait goes on until no
-  // sample has arrived for kReplayQuietPeriod, so the frame holds the newest retained sample
+  // sample has arrived for kReplayQuietPeriod, or until kReplayWaitCap after the first sample
+  // on a topic that never goes quiet. So the frame holds the newest sample a publisher retains
   // and not the first one delivered.
+  //
+  // That is the newest of one publisher. The frame holds one message per topic, the last one
+  // received, and each latched publisher of a topic replays its own samples: with several of
+  // them (/tf_static with more than one static broadcaster) the frame holds what one of them
+  // retains, and not necessarily the one that published last.
   const bool expects_replay = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
   const auto timeout = std::chrono::duration<double>(config_.timeout_sec);
   const auto start_time = std::chrono::steady_clock::now();
 
   size_t samples_seen = 0;
+  auto first_arrival = start_time;
   auto last_arrival = start_time;
   while (true) {
     const auto now = std::chrono::steady_clock::now();
     const bool timed_out = now - start_time >= timeout;
     if (const size_t samples = received.load(); samples != samples_seen) {
+      if (samples_seen == 0) {
+        first_arrival = now;
+      }
       samples_seen = samples;
       last_arrival = now;
     }
     if (samples_seen > 0) {
-      if (!expects_replay || timed_out || now - last_arrival >= kReplayQuietPeriod) {
+      if (!expects_replay || timed_out) {
         break;
+      }
+      if (now - last_arrival >= kReplayQuietPeriod || now - first_arrival >= kReplayWaitCap) {
+        // Both limits are wall time, and this thread may have been held up for part of it
+        // while samples waited in the queue. Take what is waiting first, and end the wait only
+        // on a spin that delivered nothing; a sample it did deliver is noted at the loop's top.
+        executor.spin_some(std::chrono::milliseconds(10));
+        if (received.load() == samples_seen) {
+          break;
+        }
+        continue;
       }
     } else if (timed_out) {
       RCLCPP_DEBUG(node_->get_logger(), "Timeout waiting for message on '%s'", topic.c_str());
@@ -634,7 +678,7 @@ void SnapshotCapture::init_background_subscriptions() {
 
 void SnapshotCapture::subscribe_background(const std::string & topic, const std::string & msg_type) {
   try {
-    const rclcpp::QoS qos = qos_offered_by_publishers(node_, topic);
+    const rclcpp::QoS qos = qos_for_background_capture(node_, topic);
 
     // NOLINTNEXTLINE(performance-unnecessary-value-param)
     auto callback = [this, topic, msg_type](std::shared_ptr<const rclcpp::SerializedMessage> msg) {
