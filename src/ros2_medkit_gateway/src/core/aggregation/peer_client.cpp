@@ -1219,6 +1219,8 @@ const char * peer_failure_reason(PeerFailureKind kind) {
       return "invalid-response";
     case PeerFailureKind::kEntityNotFound:
       return "entity-not-found";
+    case PeerFailureKind::kResourceNotSupported:
+      return "resource-not-supported";
   }
   return "unreachable";
 }
@@ -2018,13 +2020,18 @@ tl::expected<nlohmann::json, PeerError> PeerClient::forward_and_get_json(const s
 
   // A 404 carrying `entity-not-found` is the peer saying it holds nothing by the
   // id in the path. A caller asking several peers about one entity reads that
-  // as "nothing from this peer", not as a call that failed.
+  // as "nothing from this peer", not as a call that failed. A 404
+  // `x-medkit-resource-not-supported` says the same of a whole resource the
+  // peer has turned off (`faults.enabled: false` and GET /faults).
   auto status_failure = [&](int status, const std::string & body) {
     auto kind = PeerFailureKind::kErrorStatus;
     if (status == 404 && judge_peer_json(body) == PeerJsonShape::kAcceptable) {
       auto error = nlohmann::json::parse(body, nullptr, false);
       if (error.is_object() && string_at(error, "error_code") == ERR_ENTITY_NOT_FOUND) {
         kind = PeerFailureKind::kEntityNotFound;
+      } else if (error.is_object() && string_at(error, "error_code") == ERR_VENDOR_ERROR &&
+                 string_at(error, "vendor_code") == ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED) {
+        kind = PeerFailureKind::kResourceNotSupported;
       }
     }
     return PeerError{kind,

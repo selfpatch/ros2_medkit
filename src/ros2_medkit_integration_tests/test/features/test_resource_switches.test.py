@@ -24,9 +24,11 @@ Each ``<resource>.enabled`` switch turns one resource off. Off means:
   root endpoint list, and its root capability flag is false;
 - creating a cyclic subscription or a trigger on it answers 501.
 
-Two gateways: ``all_off`` with every switch off, and ``watch_off`` with only
+Three gateways: ``all_off`` with every switch off, ``watch_off`` with only
 ``data`` and ``faults`` off, so the subscription and trigger refusals can be
-seen next to the resources that are still served.
+seen next to the resources that are still served, and ``updates_only`` with
+``updates`` on but no update provider and the other sampled resources off, so
+no sampler is left and the root reports no cyclic subscriptions.
 """
 
 import re
@@ -51,6 +53,7 @@ from ros2_medkit_test_utils.launch_helpers import (
 
 PORT_ALL_OFF = get_test_port(0)
 PORT_WATCH_OFF = get_test_port(1)
+PORT_UPDATES_ONLY = get_test_port(2)
 
 APP = 'temp_sensor'
 
@@ -97,6 +100,22 @@ def generate_test_description():
     )
     launch_description.entities.insert(0, watch_off)
     context['gateway_watch_off'] = watch_off
+    # updates on but no update provider, every other sampled resource off: no
+    # sampler is left, so the root must not report cyclic subscriptions.
+    updates_only = create_gateway_node(
+        name='gateway_updates_only',
+        port=PORT_UPDATES_ONLY,
+        extra_params={
+            'server.host': '127.0.0.1',
+            'updates.enabled': True,
+            'data.enabled': False,
+            'faults.enabled': False,
+            'configurations.enabled': False,
+            'logs.enabled': False,
+        },
+    )
+    launch_description.entities.insert(0, updates_only)
+    context['gateway_updates_only'] = updates_only
     return launch_description, context
 
 
@@ -225,6 +244,22 @@ class TestWatchersOnResourceOff(GatewayTestCase):
             self.assertNotIn(name, names)
         for name in ('operations', 'configurations', 'logs', 'cyclic-subscriptions', 'triggers'):
             self.assertIn(name, names)
+
+
+class TestUpdatesWithoutProvider(GatewayTestCase):
+    """updates on without a provider, the other sampled resources off."""
+
+    BASE_URL = f'http://127.0.0.1:{PORT_UPDATES_ONLY}{API_BASE_PATH}'
+    MIN_EXPECTED_APPS = 0
+
+    def test_01_no_sampler_no_cyclic_subscriptions(self):
+        """The root reports no cyclic subscriptions and no updates."""
+        flags = self.get_json('/')['capabilities']
+        self.assertFalse(flags['updates'])
+        self.assertFalse(flags['cyclic_subscriptions'])
+        # Anti-vacuous: the gateway answers, and its switches are as launched.
+        self.assertFalse(flags['data_access'])
+        self.assertTrue(flags['operations'])
 
 
 @launch_testing.post_shutdown_test()

@@ -1660,7 +1660,13 @@ they do not run: ``triggers`` (``triggers.enabled``), ``fault-triggers``
 The switches are read once at start. On an aggregator they also apply to the
 entities of its peers: the request reaches the aggregator first, so a resource
 it does not serve is refused there and left out of the peer's entity details
-it forwards.
+it forwards. A subscription or trigger a peer already holds on such a resource
+(created before the aggregator turned it off) is left out of the lists the
+aggregator forwards, and its routes, the event stream included, answer 404 like
+a watcher that does not exist; the aggregator asks the peer for the watcher's
+detail first to learn what it observes. A peer that has a resource off answers
+404 ``x-medkit-resource-not-supported`` for it, and a fan-out read (``GET
+/faults``) counts that as an answer, not as a failed peer.
 The ``/docs`` of a peer's entity lists what both gateways serve: the
 aggregator asks the peer for the entity's capabilities on every such request.
 When the peer does not answer (it is down, or refuses the aggregator's

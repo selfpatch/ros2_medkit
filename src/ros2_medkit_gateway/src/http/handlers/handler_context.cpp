@@ -15,6 +15,7 @@
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/entity_path_utils.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/http/handlers/trigger_handlers.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_capabilities.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
@@ -738,6 +740,114 @@ void drop_unserved_snapshots(httplib::Response & res, const ResourceSwitches & s
   res.headers.erase("ETag");
 }
 
+/// A route of a watcher collection (`cyclic-subscriptions`, `triggers`) of an
+/// entity: the list, `<entity>/<collection>`, or one watcher,
+/// `<entity>/<collection>/<id>` and its `/events`.
+struct WatcherRoute {
+  std::string collection;
+  /// Empty for the list.
+  std::string id;
+  /// The path of the watcher's detail, `<entity>/<collection>/<id>` (no `/events`).
+  std::string detail_path;
+};
+
+/// The watcher route `path` is, if it is one. The segment two before the
+/// collection must be an entity type, so an entity whose id is `triggers`
+/// (`/apps/triggers`) is not taken for a list.
+std::optional<WatcherRoute> watcher_route(const std::string & path) {
+  std::vector<std::string> segments;
+  size_t start = 0;
+  while (start <= path.size()) {
+    const size_t slash = path.find('/', start);
+    const size_t end = slash == std::string::npos ? path.size() : slash;
+    if (end > start) {
+      segments.push_back(path.substr(start, end - start));
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    start = slash + 1;
+  }
+  static const std::unordered_set<std::string> entity_types = {"areas",         "subareas", "components",
+                                                               "subcomponents", "apps",     "functions"};
+  auto is_watcher_collection = [](const std::string & segment) {
+    return segment == "cyclic-subscriptions" || segment == "triggers";
+  };
+  const size_t n = segments.size();
+  auto at = [&](size_t from_end) -> const std::string & {
+    return segments[n - 1 - from_end];
+  };
+  auto route_at = [&](size_t collection_from_end) -> std::optional<WatcherRoute> {
+    if (n < collection_from_end + 3 || !is_watcher_collection(at(collection_from_end)) ||
+        entity_types.count(at(collection_from_end + 2)) == 0) {
+      return std::nullopt;
+    }
+    WatcherRoute route;
+    route.collection = at(collection_from_end);
+    if (collection_from_end > 0) {
+      route.id = at(collection_from_end - 1);
+      const size_t cut = collection_from_end == 2 ? path.rfind('/') : std::string::npos;
+      route.detail_path = path.substr(0, cut);
+    }
+    return route;
+  };
+  if (auto list = route_at(0)) {
+    return list;
+  }
+  if (auto one = route_at(1)) {
+    return one;
+  }
+  if (n > 0 && at(0) == "events") {
+    return route_at(2);
+  }
+  return std::nullopt;
+}
+
+/// True when `watcher`, a subscription or trigger as a peer lists it, observes
+/// a resource that is off on this gateway (its `observed_resource` names the
+/// collection).
+bool watches_unserved(const nlohmann::json & watcher, const ResourceSwitches & switches) {
+  if (!watcher.is_object()) {
+    return false;
+  }
+  const auto observed = watcher.find("observed_resource");
+  if (observed == watcher.end() || !observed->is_string()) {
+    return false;
+  }
+  const auto parsed = handlers::TriggerHandlers::parse_resource_uri(observed->get<std::string>());
+  return parsed && !parsed->collection.empty() && !switches.on(parsed->collection);
+}
+
+/// A forwarded watcher list without the watchers of resources that are off on
+/// this gateway: their routes answer 404 here (see
+/// HandlerContext::validate_entity_for_route), so they are not listed either.
+void drop_unserved_watchers(httplib::Response & res, const ResourceSwitches & switches) {
+  if (res.status != 200 || !is_json_media_type(res.get_header_value("Content-Type")) ||
+      judge_peer_json(res.body) != PeerJsonShape::kAcceptable) {
+    return;
+  }
+  auto body = nlohmann::json::parse(res.body, nullptr, false);
+  if (!body.is_object()) {
+    return;
+  }
+  const auto items = body.find("items");
+  if (items == body.end() || !items->is_array()) {
+    return;
+  }
+  nlohmann::json kept = nlohmann::json::array();
+  for (const auto & item : *items) {
+    if (!watches_unserved(item, switches)) {
+      kept.push_back(item);
+    }
+  }
+  if (kept.size() == items->size()) {
+    return;
+  }
+  *items = std::move(kept);
+  res.set_content(body.dump(), res.get_header_value("Content-Type"));
+  res.headers.erase("ETag");
+}
+
 /// The answer `peer` gave to the forward of `req`, sent to `peer_path` there,
 /// made this gateway's: a discovery response (a GET of a discovery route
 /// answered 200) through rewrite_forwarded_discovery, any other answer through
@@ -750,6 +860,11 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
   if (req.method == "GET" && res.status == 200 && is_discovery_route(req.path)) {
     rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches);
   } else {
+    if (req.method == "GET" && switches.any_off()) {
+      if (const auto route = watcher_route(req.path); route && route->id.empty()) {
+        drop_unserved_watchers(res, switches);
+      }
+    }
     rewrite_forwarded_resource(peer_path, peer, peer_url, res, peer_ids);
     // Only a fault detail carries rosbag snapshots; every other answer is passed on unchanged.
     if (req.method == "GET" && req.path.find("/faults/") != std::string::npos) {
@@ -880,6 +995,34 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
     }
     if (tl_forward_response != nullptr) {
       const std::string peer_path = configuration_on_peer(path_on_peer(raw_req.path, entity_info), entity_info, cache);
+      // A subscription or trigger the peer holds on a resource that is off here
+      // (created before this gateway turned it off) is not served: the list
+      // leaves it out (serve_forwarded_answer), and each of its routes answers
+      // 404 like a watcher that does not exist, also its event stream. The peer
+      // is asked for the watcher's detail first, to learn what it observes.
+      if (resource_switches_.any_off()) {
+        if (const auto route = watcher_route(peer_path); route && !route->id.empty()) {
+          httplib::Request probe = raw_req;
+          probe.method = "GET";
+          probe.body.clear();
+          probe.params.clear();
+          for (const char * header : {"Accept", "Content-Type", "Content-Length"}) {
+            probe.headers.erase(header);
+          }
+          httplib::Response probe_res;
+          aggregation_mgr_->forward_request(entity_info.peer_name, probe, probe_res, route->detail_path);
+          if (probe_res.status == 200 && judge_peer_json(probe_res.body) == PeerJsonShape::kAcceptable &&
+              watches_unserved(nlohmann::json::parse(probe_res.body, nullptr, false), resource_switches_)) {
+            const bool trigger = route->collection == "triggers";
+            ErrorInfo err;
+            err.code = ERR_RESOURCE_NOT_FOUND;
+            err.message = trigger ? "Trigger not found" : "Subscription not found";
+            err.http_status = 404;
+            err.params = json{{trigger ? "trigger_id" : "subscription_id", route->id}};
+            return tl::unexpected(ErrorVariant{std::move(err)});
+          }
+        }
+      }
       if (auto body = body_on_peer(raw_req, entity_info)) {
         httplib::Request on_peer = raw_req;
         on_peer.body = std::move(*body);

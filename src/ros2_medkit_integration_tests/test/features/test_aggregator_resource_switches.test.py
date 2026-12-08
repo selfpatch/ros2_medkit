@@ -30,13 +30,20 @@ both. A request for a peer entity reaches the aggregator first, so:
 - a cyclic subscription or a trigger on the peer entity's data answers 501 at
   the aggregator instead of being forwarded to the peer.
 
-A second peer runs with ``locking.enabled: false``, ``data.enabled: false``
-and ``triggers.enabled: false``. Its App lists nothing the aggregator turns
+A second peer runs with ``locking.enabled: false``, ``data.enabled: false``,
+``triggers.enabled: false`` and ``faults.enabled: false``. Its App lists nothing the aggregator turns
 off, so nothing is dropped
 from its detail, and the capability list must come through whole. The
 aggregator serves triggers, so the other direction holds there: the App's
 ``/docs`` at the aggregator lists only what both gateways serve (no
-``/triggers``), and the scoped ``/docs`` of its triggers answers 404.
+``/triggers``), and the scoped ``/docs`` of its triggers answers 404. Its 404
+``x-medkit-resource-not-supported`` on ``GET /faults`` is an answer: the
+aggregator's global fault list does not name it as a failed peer.
+
+A subscription and a trigger the first peer already holds on its App's data
+(created there directly, as before an aggregator restart with ``data`` off)
+are left out of the lists the aggregator forwards, and each of their routes,
+the event stream included, answers 404 at the aggregator.
 """
 
 import re
@@ -59,6 +66,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
+    create_fault_manager_node,
     create_gateway_node,
 )
 
@@ -108,6 +116,7 @@ def generate_test_description():
             'locking.enabled': False,
             'data.enabled': False,
             'triggers.enabled': False,
+            'faults.enabled': False,
         },
         extra_env=peer2_domain_env,
     )
@@ -122,6 +131,9 @@ def generate_test_description():
         LaunchDescription([
             SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
             primary_gateway,
+            # The aggregator's own fault list, so GET /faults answers 200 and
+            # shows which peers failed.
+            create_fault_manager_node(),
             peer_gateway,
             peer2_gateway,
             TimerAction(period=2.0, actions=peer_demo_nodes + peer2_demo_nodes),
@@ -243,7 +255,7 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
             return [p for p in paths if re.search(rf'/{collection}(/|$)', p)]
 
         paths = _get(f'{PRIMARY_URL}/apps/{PEER2_APP}/docs')['paths']
-        self.assertTrue(under(paths, 'faults'), paths)
+        self.assertTrue(under(paths, 'logs'), paths)
         self.assertEqual(under(paths, 'triggers'), [], 'the peer does not serve triggers')
         response = requests.get(
             f'{PRIMARY_URL}/apps/{PEER2_APP}/triggers/docs', timeout=10)
@@ -282,6 +294,66 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
         trigger_url = f"{PRIMARY_URL}/apps/{PEER_APP}/triggers/{response.json()['id']}"
         response = requests.delete(trigger_url, timeout=10)
         self.assertEqual(response.status_code, 204, response.text)
+
+    def test_08_existing_peer_watchers_on_off_resource_are_hidden(self):
+        """A data subscription and trigger the peer holds answer 404 here."""
+        items = _get(f'{PEER_URL}/apps/{PEER_APP}/data')['items']
+        self.assertTrue(items, 'the peer App must have data')
+        data_uri = f"{API_BASE_PATH}/apps/{PEER_APP}/data/{items[0]['id']}"
+        created = []
+
+        def create(collection, body):
+            response = requests.post(
+                f'{PEER_URL}/apps/{PEER_APP}/{collection}', json=body, timeout=10)
+            self.assertEqual(response.status_code, 201, response.text)
+            created.append(f"{PEER_URL}/apps/{PEER_APP}/{collection}/{response.json()['id']}")
+            return response.json()['id']
+
+        try:
+            data_sub = create('cyclic-subscriptions', {
+                'resource': data_uri, 'interval': 'slow', 'duration': 120})
+            logs_sub = create('cyclic-subscriptions', {
+                'resource': f'{API_BASE_PATH}/apps/{PEER_APP}/logs',
+                'interval': 'slow', 'duration': 120})
+            data_trigger = create('triggers', {
+                'resource': data_uri, 'trigger_condition': {'condition_type': 'OnChange'}})
+            for collection, hidden, shown in (
+                    ('cyclic-subscriptions', data_sub, logs_sub), ('triggers', data_trigger, None)):
+                with self.subTest(collection=collection):
+                    ids = [w['id'] for w in _get(
+                        f'{PRIMARY_URL}/apps/{PEER_APP}/{collection}')['items']]
+                    self.assertNotIn(hidden, ids)
+                    if shown is not None:
+                        # Anti-vacuous: a watcher on a served resource is listed.
+                        self.assertIn(shown, ids)
+                    base = f'{PRIMARY_URL}/apps/{PEER_APP}/{collection}/{hidden}'
+                    for method, url in (('GET', base), ('GET', base + '/events'),
+                                        ('DELETE', base)):
+                        # stream: an event stream that was served would not end.
+                        with requests.request(method, url, timeout=10, stream=True) as response:
+                            self.assertEqual(response.status_code, 404, f'{method} {url}')
+                            self.assertEqual(response.json()['error_code'], 'resource-not-found')
+            # The peer still holds them: DELETE above was not forwarded.
+            for url in created:
+                self.assertEqual(requests.get(url, timeout=10).status_code, 200, url)
+            # Anti-vacuous: the served one answers at the aggregator.
+            self.assertEqual(requests.get(
+                f'{PRIMARY_URL}/apps/{PEER_APP}/cyclic-subscriptions/{logs_sub}',
+                timeout=10).status_code, 200)
+        finally:
+            for url in created:
+                requests.delete(url, timeout=10)
+
+    def test_09_peer_without_faults_does_not_make_the_fault_list_partial(self):
+        """A peer's 404 resource-not-supported on GET /faults is an answer."""
+        response = requests.get(f'{PEER2_URL}/faults', timeout=10)
+        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(response.json()['vendor_code'], 'x-medkit-resource-not-supported')
+        body = _get(f'{PRIMARY_URL}/faults')
+        x_medkit = body.get('x-medkit', {})
+        # The first peer has no fault manager and answers 503: it is the one
+        # failed peer, which also shows the list is filled in at all.
+        self.assertEqual(x_medkit.get('failed_peers'), ['peer_gateway'], x_medkit)
 
 
 @launch_testing.post_shutdown_test()

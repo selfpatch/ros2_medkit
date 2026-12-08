@@ -190,7 +190,8 @@ TEST(PeerFailureReason, every_kind_has_a_distinct_wire_token) {
                                    PeerFailureKind::kErrorStatus,
                                    PeerFailureKind::kTooLarge,
                                    PeerFailureKind::kInvalidResponse,
-                                   PeerFailureKind::kEntityNotFound};
+                                   PeerFailureKind::kEntityNotFound,
+                                   PeerFailureKind::kResourceNotSupported};
   std::set<std::string> tokens;
   for (auto kind : kinds) {
     tokens.insert(peer_failure_reason(kind));

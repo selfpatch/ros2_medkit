@@ -4557,8 +4557,11 @@ why, one entry per name, with ``reason`` one of:
        gateways, so this gateway did not ask the peer.
 
 A peer that answers ``404`` with error code ``entity-not-found`` holds nothing
-by the id in the path. It contributes no items and is not a failed peer, so it
-neither marks the answer partial nor appears in ``failed_peers``.
+by the id in the path. A peer that answers ``404`` with vendor code
+``x-medkit-resource-not-supported`` has the resource turned off (for example
+``faults.enabled: false`` on ``GET /faults``) and holds none of it. Neither
+contributes items, and neither is a failed peer: it does not mark the answer
+partial and does not appear in ``failed_peers``.
 
 On the global ``GET /faults`` a peer that could not reach one of its own
 peers is reported partial in turn. The entry names both hops,

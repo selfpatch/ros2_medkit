@@ -1228,10 +1228,12 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       pr.peer_name = peer->name();
 
       auto result = peer->forward_and_get_json("GET", path, auth_header, headers);
-      if (!result.has_value() && result.error().kind == PeerFailureKind::kEntityNotFound) {
-        // The peer holds nothing by the id in the path, so it has nothing to
-        // add. That is an answer, not a failed peer: counting it as one marks
-        // a complete result partial and names a healthy peer as failed.
+      if (!result.has_value() && (result.error().kind == PeerFailureKind::kEntityNotFound ||
+                                  result.error().kind == PeerFailureKind::kResourceNotSupported)) {
+        // The peer holds nothing by the id in the path, or does not serve the
+        // resource at all, so it has nothing to add. That is an answer, not a
+        // failed peer: counting it as one marks a complete result partial and
+        // names a healthy peer as failed.
         pr.success = true;
         return pr;
       }

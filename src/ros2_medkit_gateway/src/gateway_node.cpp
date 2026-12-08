@@ -1432,10 +1432,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   }
 
   // Register built-in resource samplers
-  register_builtin_samplers(*this, resources);
-
-  RCLCPP_INFO(get_logger(), "Registered built-in resource samplers: data, faults, configurations, logs%s",
-              update_mgr_ ? ", updates" : "");
+  const auto samplers = register_builtin_samplers(*this, resources);
+  std::string sampler_list;
+  for (const auto & name : samplers) {
+    sampler_list += (sampler_list.empty() ? "" : ", ") + name;
+  }
+  RCLCPP_INFO(get_logger(), "Registered built-in resource samplers: %s",
+              sampler_list.empty() ? "none" : sampler_list.c_str());
 
   // Register built-in SSE transport
   transport_registry_->register_transport(
