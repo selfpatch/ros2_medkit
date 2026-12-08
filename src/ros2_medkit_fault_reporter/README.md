@@ -107,11 +107,13 @@ Send one PASSED event now, past the local filter, and clear the filter's FAILED 
 counts for that code, so its next occurrence is counted from zero. For a caller that decides
 itself when a condition has cleared and wants exactly one PASSED for it, such as the log
 bridge healing a log line that stopped. Like every report, it is dropped while the
-FaultManager service is not ready, so check `is_service_ready()` first.
+FaultManager service is not ready, or when `max_pending` reports of this reporter already
+wait. It returns `true` only when the PASSED was queued, so a caller that sees `false` keeps
+its condition and tries again later.
 
 ```cpp
-if (reporter_->is_service_ready()) {
-  reporter_->report_passed_unfiltered("LOG_CONTROLLER_SERVER_a1b2c3d4");
+if (!reporter_->report_passed_unfiltered("LOG_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_a1b2c3d4")) {
+  // Dropped: try again on the next check.
 }
 ```
 

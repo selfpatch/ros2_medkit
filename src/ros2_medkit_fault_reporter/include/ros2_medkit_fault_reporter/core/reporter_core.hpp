@@ -41,8 +41,9 @@ inline constexpr int kMaxMaxAttempts = 100;
 inline constexpr int kMinMaxPending = 1;
 inline constexpr int kMaxMaxPending = 100000;
 
-/// Receives each report that passed the filter.
-using ReportSink = std::function<void(const ros2_medkit::fault_detection::FaultReport &)>;
+/// Receives each report that passed the filter. Returns true when the report was queued for
+/// delivery, false when it was dropped (no FaultManager service, or max_pending reports wait).
+using ReportSink = std::function<bool(const ros2_medkit::fault_detection::FaultReport &)>;
 
 /// Filtering and reporting logic of the fault reporter, without ROS.
 class ReporterCore {
@@ -58,8 +59,8 @@ class ReporterCore {
 
   /// One PASSED report past the filter, and the filter's FAILED and PASSED counts for the code
   /// cleared, so the next occurrence is counted from zero. For a caller that decides itself when
-  /// a condition is gone and sends one PASSED for it. Returns true when it reached the sink
-  /// (always, unless the code is empty).
+  /// a condition is gone and sends one PASSED for it. Returns the sink's answer: true when the
+  /// PASSED was queued for delivery, false when the sink dropped it or the code is empty.
   bool report_passed_unfiltered(const std::string & fault_code);
 
   const LocalFilter & filter() const {
