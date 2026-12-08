@@ -55,7 +55,8 @@ def wrapped_test(name, domains=1):
         f'add_test({name} "/usr/bin/python3" "-u" "{RUNNER}" "{name}.xml" '
         f'"--package-name" "ros2_medkit_example" "--command" "/bin/true")\n'
         f'set_tests_properties({name} PROPERTIES '
-        f'ENVIRONMENT "MEDKIT_TEST_DOMAINS={domains};MEDKIT_TEST_DOMAIN_WAIT=30" '
+        f'ENVIRONMENT "MEDKIT_TEST_DOMAINS={domains};MEDKIT_TEST_DOMAIN_WAIT=30;'
+        f'MEDKIT_TEST_DEADLINE=30" '
         f'LABELS "unit" TIMEOUT 60)\n'
     )
 
@@ -84,8 +85,8 @@ def test_the_exec_wrapper_also_counts_as_going_through_the_wrapper(tmp_path):
         tmp_path,
         f'add_test(test_exec "/usr/bin/python3" "{EXEC_WRAPPER}" "--" "/bin/true")\n'
         'set_tests_properties(test_exec PROPERTIES '
-        'ENVIRONMENT "MEDKIT_TEST_DOMAINS=1;MEDKIT_TEST_DOMAIN_WAIT=30" '
-        'LABELS "integration" TIMEOUT 60)\n',
+        'ENVIRONMENT "MEDKIT_TEST_DOMAINS=1;MEDKIT_TEST_DOMAIN_WAIT=30;'
+        'MEDKIT_TEST_DEADLINE=30" LABELS "integration" TIMEOUT 60)\n',
     )
     result = run_check(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -319,7 +320,7 @@ def test_the_sweep_still_reports_our_own_ungated_package(tmp_path):
     assert 'ungated' in result.stdout
 
 
-def wrapped_test_with(name, domains=1, wait=None, timeout=None):
+def wrapped_test_with(name, domains=1, wait=None, timeout=None, deadline=30):
     body = (
         f'add_test({name} "/usr/bin/python3" "-u" "{RUNNER}" "{name}.xml" '
         f'"--package-name" "ros2_medkit_example" "--command" "/bin/true")\n'
@@ -327,6 +328,8 @@ def wrapped_test_with(name, domains=1, wait=None, timeout=None):
     env = [f'MEDKIT_TEST_DOMAINS={domains}']
     if wait is not None:
         env.append(f'MEDKIT_TEST_DOMAIN_WAIT={wait}')
+    if deadline is not None:
+        env.append(f'MEDKIT_TEST_DEADLINE={deadline}')
     props = f'ENVIRONMENT "{";".join(env)}" LABELS "unit"'
     if timeout is not None:
         props += f' TIMEOUT {timeout}'
@@ -353,6 +356,35 @@ def test_a_wrapped_test_with_no_wait_budget_is_reported(tmp_path):
 
 def test_a_wait_budget_inside_the_timeout_is_accepted(tmp_path):
     write_ctest_file(tmp_path, wrapped_test_with('test_sane', wait=30, timeout=60))
+    result = run_check(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_wrapped_test_with_no_deadline_is_reported(tmp_path):
+    # Without it a hang ends with ctest killing the runner: no stacks, and the
+    # test's processes left running into the next test.
+    write_ctest_file(
+        tmp_path, wrapped_test_with('test_no_deadline', wait=30, timeout=60, deadline=None))
+    result = run_check(tmp_path)
+    assert result.returncode != 0
+    assert 'test_no_deadline' in result.stdout
+    assert 'MEDKIT_TEST_DEADLINE' in result.stdout
+
+
+def test_a_deadline_that_leaves_ctest_less_than_the_grace_is_reported(tmp_path):
+    # TIMEOUT raised to 60 by the helpers, then set back to 40 by a later call:
+    # ctest would kill the runner 20 s into the 30 s it needs for the stacks.
+    write_ctest_file(
+        tmp_path, wrapped_test_with('test_tight', wait=10, timeout=40, deadline=30))
+    result = run_check(tmp_path)
+    assert result.returncode != 0
+    assert 'test_tight' in result.stdout
+    assert 'stop the test' in result.stdout
+
+
+def test_a_deadline_exactly_one_grace_below_the_timeout_is_accepted(tmp_path):
+    write_ctest_file(
+        tmp_path, wrapped_test_with('test_edge', wait=10, timeout=60, deadline=30))
     result = run_check(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
 

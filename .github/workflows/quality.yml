@@ -291,7 +291,10 @@ jobs:
       image: ros:jazzy-ros-base
       # See ci.yml's build-and-test for the size. Fast DDS runs here, so its
       # shared memory segments and port files land in this /dev/shm.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
       # Bind-mount the runner's large temp disk. The ASan+UBSan build tree
       # measured ~27 GB before the sanitizer module started passing -g1; the
       # post -g1 size has not been measured on a real run yet, so treat that
@@ -315,9 +318,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -551,9 +554,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -757,7 +760,8 @@ jobs:
       # container overlay on small GitHub runners, so build on /mnt.
       volumes:
         - "/mnt:/mnt"
-      options: ${{ matrix.sanitizer == 'tsan' && '--privileged --shm-size=1g' || '--shm-size=1g' }}
+      # TSan runs privileged, which includes SYS_PTRACE; see sanitizer-asan.
+      options: ${{ matrix.sanitizer == 'tsan' && '--privileged --shm-size=1g' || '--shm-size=1g --cap-add=SYS_PTRACE' }}
     # A cold cache builds the chain from scratch, which is the ~20 min the TSan
     # workspace job measures, before the 45-minute test budget starts.
     timeout-minutes: 90
@@ -777,9 +781,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         # Restore, never save. This job compiles a subset of the sources

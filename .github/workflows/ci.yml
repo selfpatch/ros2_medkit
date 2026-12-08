@@ -51,7 +51,10 @@ jobs:
       # than shut down never gets its segments back. Measured: 15 live
       # participants take 9.6 MB, and 125 killed ones fill 63 MB. 1g is tmpfs, so
       # it costs only what is used, against 16 GB of runner memory.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
     # Must stay above the build plus the test step's own budget below, or the job cap kills the
     # run before that step's cap can - which loses the "which step ran long" answer. The build
     # side of this job is around 18 minutes.
@@ -68,9 +71,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -249,7 +252,10 @@ jobs:
       # than shut down never gets its segments back. Measured: 15 live
       # participants take 9.6 MB, and 125 killed ones fill 63 MB. 1g is tmpfs, so
       # it costs only what is used, against 16 GB of runner memory.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
     timeout-minutes: 90
     defaults:
       run:
@@ -259,9 +265,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         # Restore, never save. This job compiles a subset of the sources the distro's own
@@ -392,7 +398,10 @@ jobs:
     container:
       image: ${{ matrix.os_image }}
       # See graph-watchdog for the /dev/shm size.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
     services:
       postgres:
         image: postgres:14
@@ -414,9 +423,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         # Restore, never save, as in graph-watchdog: the distro's own sweep holds the objects of
@@ -535,7 +544,10 @@ jobs:
       # than shut down never gets its segments back. Measured: 15 live
       # participants take 9.6 MB, and 125 killed ones fill 63 MB. 1g is tmpfs, so
       # it costs only what is used, against 16 GB of runner memory.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
     # 90, like build-and-test and graph-watchdog. This job covers both the build
     # and the test phase, a cold ccache makes the build phase the variable one,
     # and at 60 it had been finishing in 54 to 56 minutes on main - close enough
@@ -549,9 +561,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Restore ccache
         id: ccache
@@ -813,7 +825,10 @@ jobs:
       # than shut down never gets its segments back. Measured: 15 live
       # participants take 9.6 MB, and 125 killed ones fill 63 MB. 1g is tmpfs, so
       # it costs only what is used, against 16 GB of runner memory.
-      options: --shm-size=1g
+      # SYS_PTRACE: at a test's deadline the runner prints a stack of each of its
+      # processes with eu-stack (medkit_test_watchdog.py), which ptrace allows only
+      # with this capability in a container.
+      options: --shm-size=1g --cap-add=SYS_PTRACE
     timeout-minutes: 90
     defaults:
       run:
@@ -823,9 +838,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ccache
+      - name: Install ccache and eu-stack
         run: |
-          .github/scripts/apt-retry.sh install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache elfutils
 
       - name: Cache ccache
         uses: actions/cache@v4
