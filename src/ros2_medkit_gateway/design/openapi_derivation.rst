@@ -482,11 +482,13 @@ is served but not cached. A document built across a generation change is also
 served uncached: before insertion, its generation must still match both the
 document cache and the current entity cache. This keeps a late request from
 evicting documents generated for the newer graph. On a scoped document cache
-miss, the generator takes one immutable entity cache snapshot: hierarchy
-validation, entity capabilities, peer attribution and local resource
-enrichment read that same view. Only the capture holds the live cache's read
-lock; indexes are rebuilt on the copy, and no live cache lock is held while
-building the document or asking a peer. Cache hits and unscoped documents do
+miss, cheap indexed existence checks reject missing entity or parent IDs
+before the generator takes an immutable entity cache snapshot. Hierarchy
+validation (including existence checks), entity capabilities, peer
+attribution and local resource enrichment read that same snapshot. The live
+cache's read lock is held only for indexed lookups and capture; indexes are
+rebuilt on the copy, and no live cache lock is held while building the document
+or asking a peer. Cache hits and unscoped documents do
 not copy the graph. The snapshot covers local entity-cache contents, not
 independently changing plugin state or a remote gateway's response. The cache
 does not change the

@@ -126,6 +126,9 @@ class CapabilityGenerator {
   nlohmann::json generate_resource_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
   nlohmann::json generate_specific_resource(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
 
+  /// Cheap indexed existence checks for the entity and each parent.
+  static bool entity_ids_exist(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache);
+
   /// Validate entity exists and parent-child relationships hold.
   bool validate_entity_hierarchy(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
 

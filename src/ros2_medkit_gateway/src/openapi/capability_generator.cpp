@@ -288,9 +288,16 @@ std::optional<nlohmann::json> CapabilityGenerator::build_document(const std::str
     case PathCategory::kSpecificEntity:
     case PathCategory::kResourceCollection:
     case PathCategory::kSpecificResource: {
+      // Reject missing ids using cheap indexed lookups before copying the
+      // graph. This is only a preflight: discovery may change the cache after
+      // these checks, so the snapshot must still validate every id and link.
+      const auto & live_cache = ctx_.services().entity_cache();
+      if (!entity_ids_exist(resolved, live_cache)) {
+        return std::nullopt;
+      }
       // Capture only on a scoped document cache miss. Validation, capability
       // selection, peer attribution and resource enrichment all use this view.
-      const auto cache = ctx_.services().entity_cache().snapshot();
+      const auto cache = live_cache.snapshot();
       if (!validate_entity_hierarchy(resolved, *cache)) {
         return std::nullopt;
       }
@@ -1132,68 +1139,23 @@ std::vector<std::string> CapabilityGenerator::capability_collections(SovdEntityT
   return names;
 }
 
-bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved,
-                                                    const ThreadSafeEntityCache & cache) const {
-  // Validate the main entity exists
-  if (!resolved.entity_id.empty()) {
-    auto entity_type = entity_type_from_keyword(resolved.entity_type);
-    switch (entity_type) {
-      case SovdEntityType::AREA:
-        if (!cache.has_area(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::COMPONENT:
-        if (!cache.has_component(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::APP:
-        if (!cache.has_app(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::FUNCTION:
-        if (!cache.has_function(resolved.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::SERVER:
-      case SovdEntityType::UNKNOWN:
-      default:
-        return false;
+bool CapabilityGenerator::entity_ids_exist(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) {
+  if (!resolved.entity_id.empty() &&
+      !cache.has_entity(entity_type_from_keyword(resolved.entity_type), resolved.entity_id)) {
+    return false;
+  }
+  for (const auto & parent : resolved.parent_chain) {
+    if (!cache.has_entity(entity_type_from_keyword(parent.entity_type), parent.entity_id)) {
+      return false;
     }
   }
+  return true;
+}
 
-  // Validate each parent in the chain
-  for (const auto & parent : resolved.parent_chain) {
-    auto parent_type = entity_type_from_keyword(parent.entity_type);
-    switch (parent_type) {
-      case SovdEntityType::AREA:
-        if (!cache.has_area(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::COMPONENT:
-        if (!cache.has_component(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::APP:
-        if (!cache.has_app(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::FUNCTION:
-        if (!cache.has_function(parent.entity_id)) {
-          return false;
-        }
-        break;
-      case SovdEntityType::SERVER:
-      case SovdEntityType::UNKNOWN:
-      default:
-        return false;
-    }
+bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolved,
+                                                    const ThreadSafeEntityCache & cache) const {
+  if (!entity_ids_exist(resolved, cache)) {
+    return false;
   }
 
   // Validate parent-child relationships
