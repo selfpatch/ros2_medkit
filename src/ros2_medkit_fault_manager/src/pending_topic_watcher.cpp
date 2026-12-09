@@ -18,15 +18,9 @@
 #include <stdexcept>
 #include <utility>
 
-namespace ros2_medkit_fault_manager {
+#include "ros2_medkit_fault_manager/topic_name.hpp"
 
-std::string resolve_topic_name(rclcpp::Node & node, const std::string & topic) {
-  try {
-    return node.get_node_topics_interface()->resolve_topic_name(topic);
-  } catch (const std::exception &) {
-    return topic;
-  }
-}
+namespace ros2_medkit_fault_manager {
 
 PendingTopicWatcher::PendingTopicWatcher(rclcpp::Node * node, std::mutex & node_ops_mutex,
                                          std::vector<std::string> topics, std::chrono::milliseconds period,

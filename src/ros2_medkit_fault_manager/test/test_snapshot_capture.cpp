@@ -499,7 +499,10 @@ class ConfiguredTopicNameTest : public SnapshotCaptureTest {
       }
     });
     await_topic_type(node_, published);
+    return capture_frame(fault_code, configured);
+  }
 
+  nlohmann::json capture_frame(const std::string & fault_code, const std::string & configured) {
     SnapshotConfig config;
     config.enabled = true;
     config.background_capture = false;
@@ -533,6 +536,35 @@ TEST_F(ConfiguredTopicNameTest, OnDemandCaptureFollowsARemap) {
 
   ASSERT_TRUE(frame.contains("pressure")) << "no freeze-frame for a remapped topic: " << frame.dump();
   EXPECT_DOUBLE_EQ(frame["pressure"]["data"].get<double>(), 42.5);
+}
+
+// With a swap rule, a name remapped twice lands back on the topic it started from.
+// @verifies REQ_INTEROP_088
+TEST_F(ConfiguredTopicNameTest, OnDemandCaptureRemapsOnlyOnce) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_snapshot_capture_node",
+      rclcpp::NodeOptions().arguments({"--ros-args", "-r", "/swap_a:=/swap_b", "-r", "/swap_b:=/swap_a"}));
+  auto pub_node = std::make_shared<rclcpp::Node>("swap_publisher");
+  // A reliable subscription, picked from the wrong topic's publisher, would not match /swap_b.
+  auto pub_a = pub_node->create_publisher<std_msgs::msg::Float64>("/swap_a", rclcpp::QoS(10));
+  auto pub_b = pub_node->create_publisher<std_msgs::msg::Float64>("/swap_b", rclcpp::SensorDataQoS());
+  ScopedPublisherThread pub_thread([&pub_a, &pub_b](std::atomic<bool> & stop) {
+    while (!stop.load()) {
+      std_msgs::msg::Float64 msg;
+      msg.data = 1.0;
+      pub_a->publish(msg);
+      msg.data = 2.0;
+      pub_b->publish(msg);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+  await_topic_type(node_, "/swap_a");
+  await_topic_type(node_, "/swap_b");
+
+  auto frame = capture_frame("SWAP_FAULT", "/swap_a");
+
+  ASSERT_TRUE(frame.contains("/swap_a")) << "no freeze-frame under a swap remap: " << frame.dump();
+  EXPECT_DOUBLE_EQ(frame["/swap_a"]["data"].get<double>(), 2.0);
 }
 
 // @verifies REQ_INTEROP_088

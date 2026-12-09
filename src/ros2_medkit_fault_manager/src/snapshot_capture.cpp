@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "ros2_medkit_fault_manager/time_utils.hpp"
+#include "ros2_medkit_fault_manager/topic_name.hpp"
 #include "ros2_medkit_serialization/json_serializer.hpp"
 #include "ros2_medkit_serialization/serialization_error.hpp"
 
@@ -365,7 +366,7 @@ std::vector<std::string> SnapshotCapture::resolve_entity_topics(const std::strin
 
 bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, const std::string & topic,
                                               nlohmann::json & freeze_frame, std::vector<SnapshotData> & rows) {
-  // count_publishers and get_publishers_info_by_topic do not apply remap rules.
+  // count_publishers and the graph's topic list do not apply remap rules.
   const std::string resolved = resolve_topic_name(*node_, topic);
   std::string msg_type = get_topic_type(resolved);
   if (msg_type.empty()) {
@@ -387,7 +388,7 @@ bool SnapshotCapture::capture_topic_on_demand(const std::string & fault_code, co
   rclcpp::QoS qos = rclcpp::SensorDataQoS();  // Best effort for sensor data
 
   // Try to match publisher QoS
-  auto pub_info = node_->get_publishers_info_by_topic(resolved);
+  auto pub_info = node_->get_publishers_info_by_topic(topic);
   if (!pub_info.empty()) {
     if (pub_info[0].qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable) {
       qos = rclcpp::QoS(10);  // Reliable

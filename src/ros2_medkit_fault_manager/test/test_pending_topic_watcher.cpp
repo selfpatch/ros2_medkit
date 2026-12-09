@@ -27,6 +27,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_fault_manager/pending_topic_watcher.hpp"
+#include "ros2_medkit_fault_manager/topic_name.hpp"
 
 using ros2_medkit_fault_manager::PendingTopicWatcher;
 using namespace std::chrono_literals;
@@ -123,6 +124,11 @@ TEST_F(PendingTopicWatcherTest, KeepsWatchingTheTopicsThatAreStillMissing) {
   })) << "stopped watching the second topic once the first was handed over";
   EXPECT_EQ(handed_over_["/watcher/first"].size(), 1u);
   EXPECT_EQ(handed_over_["/watcher/second"].size(), 1u);
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(PendingTopicWatcherTest, ResolveTopicNameLeavesAnInvalidNameAsGiven) {
+  EXPECT_EQ(ros2_medkit_fault_manager::resolve_topic_name(*node_, "not a topic"), "not a topic");
 }
 
 // @verifies REQ_INTEROP_088

@@ -38,6 +38,7 @@
 
 #include "ros2_medkit_fault_manager/core/recording_manifest.hpp"
 #include "ros2_medkit_fault_manager/time_utils.hpp"
+#include "ros2_medkit_fault_manager/topic_name.hpp"
 
 namespace ros2_medkit_fault_manager {
 
@@ -697,7 +698,8 @@ void RosbagCapture::init_subscriptions() {
 
   // Track topics that couldn't be subscribed yet (type not discoverable)
   std::vector<std::string> pending_topics;
-  for (const auto & topic : resolve_topics()) {
+  subscribe_names_ = resolve_topics();
+  for ([[maybe_unused]] const auto & [topic, subscribe_name] : subscribe_names_) {
     if (!try_subscribe_topic(topic)) {
       pending_topics.push_back(topic);
     }
@@ -725,6 +727,9 @@ bool RosbagCapture::try_subscribe_topic(const std::string & topic) {
 }
 
 bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::string & msg_type) {
+  const auto known_name = subscribe_names_.find(topic);
+  const std::string & sub_name = known_name == subscribe_names_.end() ? topic : known_name->second;
+
   // A type this process cannot load (its message package is not installed here)
   // fails the same way on every try. The discovery timer retries unsubscribed
   // topics every 500 ms for the whole run in the broad modes, so retrying it
@@ -745,7 +750,7 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
   }
 
   try {
-    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(topic) : rclcpp::QoS(rclcpp::SensorDataQoS());
+    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name) : rclcpp::QoS(rclcpp::SensorDataQoS());
 
     auto callback = [this, topic, msg_type](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
       message_callback(topic, msg_type, msg);
@@ -756,7 +761,7 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
     rclcpp::GenericSubscription::SharedPtr subscription;
     {
       std::lock_guard<std::mutex> lock(node_ops_mutex_);
-      subscription = node_->create_generic_subscription(topic, msg_type, qos, callback);
+      subscription = node_->create_generic_subscription(sub_name, msg_type, qos, callback);
     }
     subscriptions_.push_back(subscription);
     subscribed_topics_.insert(topic);
@@ -789,7 +794,7 @@ void RosbagCapture::discovery_retry_callback() {
     // Re-resolve the broad set every tick and subscribe to anything new, so topics
     // whose publishers come up after startup are captured. Runs for the capture's
     // lifetime; already-subscribed topics are skipped cheaply.
-    for (const auto & topic : resolve_topics()) {
+    for ([[maybe_unused]] const auto & [topic, subscribe_name] : resolve_topics()) {
       if (subscribed_topics_.count(topic) == 0) {
         try_subscribe_topic(topic);
       }
@@ -934,22 +939,27 @@ bool RosbagCapture::is_high_bandwidth_topic(const std::string & topic) {
   return false;
 }
 
-std::vector<std::string> RosbagCapture::resolve_topics() const {
-  std::set<std::string> topics_set;
+std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
+  // Subscribing remaps a name, so a configured name is kept as written. Names read
+  // from the graph are not resolved again.
+  std::map<std::string, std::string> topics;
+  auto add_configured = [this, &topics](const std::string & name) {
+    topics.insert_or_assign(resolve_topic_name(*node_, name), name);
+  };
 
   if (config_.topics == "config") {
     // Reuse JSON snapshot config topics
     for (const auto & topic : snapshot_config_.default_topics) {
-      topics_set.insert(topic);
+      add_configured(topic);
     }
     for (const auto & [code, topics_vec] : snapshot_config_.fault_specific) {
       for (const auto & topic : topics_vec) {
-        topics_set.insert(topic);
+        add_configured(topic);
       }
     }
     for (const auto & [pattern, topics_vec] : snapshot_config_.patterns) {
       for (const auto & topic : topics_vec) {
-        topics_set.insert(topic);
+        add_configured(topic);
       }
     }
   } else if (config_.topics == "all" || config_.topics == "auto" || config_.topics == "entity") {
@@ -967,7 +977,7 @@ std::vector<std::string> RosbagCapture::resolve_topics() const {
         if (config_.exclude_sensor_topics && is_high_bandwidth_topic(topic)) {
           continue;
         }
-        topics_set.insert(topic);
+        topics.emplace(topic, topic);
       }
     } catch (const std::runtime_error &) {
       // context invalid during shutdown - no topics to add
@@ -984,27 +994,22 @@ std::vector<std::string> RosbagCapture::resolve_topics() const {
       topic.erase(0, topic.find_first_not_of(" \t"));
       topic.erase(topic.find_last_not_of(" \t") + 1);
       if (!topic.empty()) {
-        topics_set.insert(topic);
+        add_configured(topic);
       }
     }
   }
 
   // Add include_topics
   for (const auto & topic : config_.include_topics) {
-    topics_set.insert(topic);
-  }
-
-  std::set<std::string> resolved;
-  for (const auto & topic : topics_set) {
-    resolved.insert(resolve_topic_name(*node_, topic));
+    add_configured(topic);
   }
 
   // Remove exclude_topics
   for (const auto & topic : config_.exclude_topics) {
-    resolved.erase(resolve_topic_name(*node_, topic));
+    topics.erase(resolve_topic_name(*node_, topic));
   }
 
-  return {resolved.begin(), resolved.end()};
+  return topics;
 }
 
 rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
@@ -1101,8 +1106,7 @@ std::set<std::string> RosbagCapture::compute_entity_topics(const std::string & f
       // Intersect with the actually-subscribed set so the filter never names a
       // topic that was never buffered (an excluded/sensor topic, or one with no
       // publisher) - which would otherwise be silently absent from the bag.
-      const auto subscribed_vec = resolve_topics();
-      const std::set<std::string> subscribed(subscribed_vec.begin(), subscribed_vec.end());
+      const auto subscribed = resolve_topics();
       std::set<std::string> scoped;
       for (const auto & t : topics) {
         if (subscribed.count(t)) {
