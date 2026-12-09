@@ -22,7 +22,9 @@
 #include "ros2_medkit_gateway/core/discovery/models/area.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/function.hpp"
+#include "ros2_medkit_gateway/core/discovery/refresh_debounce.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -51,6 +53,7 @@ class EntityDiscovery {
   virtual std::optional<discovery::LinkingResult> get_linking_result() const = 0;
   /// Defaults when no manifest is loaded.
   virtual discovery::ManifestConfig get_manifest_config() const = 0;
+  virtual DiscoveryRefreshStatus get_refresh_status() const = 0;
 };
 
 }  // namespace ros2_medkit_gateway

@@ -137,6 +137,10 @@ void DiscoveryManager::apply_manifest_layer_policies(discovery::ManifestLayer & 
   apply_layer_policy_overrides("manifest", manifest_layer);
 }
 
+DiscoveryRefreshStatus DiscoveryManager::get_refresh_status() const {
+  return refresh_tracker_.status();
+}
+
 void DiscoveryManager::refresh_manifest_config() {
   if (!pipeline_) {
     return;
