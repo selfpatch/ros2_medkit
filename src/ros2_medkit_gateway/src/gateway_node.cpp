@@ -1493,11 +1493,21 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     const auto decision = decide_graph_refresh(event_fired, graph_dirty_.load(std::memory_order_relaxed), elapsed_ms,
                                                refresh_debounce_ms_);
     graph_dirty_.store(decision.dirty, std::memory_order_relaxed);
+    auto & tracker = discovery_mgr_->refresh_tracker();
     if (!decision.refresh) {
+      // GET /health reports the change as pending until the pass that reads it has run.
+      tracker.set_pending(decision.dirty);
       return;  // nothing pending, or still within the debounce window
     }
     last_graph_refresh_.store(now, std::memory_order_relaxed);
-    refresh_cache();
+    // A change that came in during the pass is still pending: its event waits for the next tick.
+    tracker.run_graph_pass(
+        [this] {
+          refresh_cache();
+        },
+        [this] {
+          return graph_dirty_.load(std::memory_order_relaxed) || graph_event_->check();
+        });
     // Note: orphan-trigger sweep is deliberately NOT run from the graph-event
     // path. Graph events fire on every node up/down at high frequency,
     // including the cold-start window where DDS discovery has only seen a
@@ -2258,6 +2268,12 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
 }
 
 void GatewayNode::refresh_cache() {
+  discovery_mgr_->refresh_tracker().run_pass([this] {
+    refresh_cache_pass();
+  });
+}
+
+void GatewayNode::refresh_cache_pass() {
   // Serialize refresh passes across the refresh timer, plugin
   // `notify_entities_changed` notifications, and any other caller. The
   // discovery pipeline cached inside DiscoveryManager is not thread-safe on

@@ -1100,3 +1100,143 @@ TEST_F(HealthLinkingTest, ErrorPolicyWithoutOrphansRaisesNoWarning) {
       << "no orphans means nothing to warn about: " << health["warnings"].dump();
   EXPECT_EQ(health.value("status", std::string{}), "healthy");
 }
+
+// ---------------------------------------------------------------------------
+// discovery.refresh: a client can wait until a graph change has been read.
+// ---------------------------------------------------------------------------
+
+TEST(HealthSchemaSurface, DiscoveryCarriesTheRefreshStatus) {
+  auto schemas = ros2_medkit_gateway::dto::collect_component_schemas();
+
+  ASSERT_TRUE(schemas.contains("HealthDiscoveryRefresh"));
+  const auto & props = schemas["HealthDiscoveryRefresh"]["properties"];
+  EXPECT_EQ(props["passes"]["type"], "integer");
+  EXPECT_EQ(props["pending"]["type"], "boolean");
+  ASSERT_TRUE(schemas["HealthDiscovery"]["properties"].contains("refresh"));
+}
+
+class HealthRefreshStatusTest : public ::testing::Test {
+ protected:
+  // Long enough that a sample inside the window is certain; the backstop is out of the way.
+  static constexpr int kDebounceMs = 2000;
+
+  void SetUp() override {
+    port_ = reserve_free_port();
+    ASSERT_NE(port_, 0);
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({rclcpp::Parameter("server.port", port_),
+                                 rclcpp::Parameter("refresh_interval_ms", 600000),
+                                 rclcpp::Parameter("discovery.refresh_debounce_ms", kDebounceMs)});
+    node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    executor_.add_node(node_);
+    spinner_ = std::thread([this] {
+      executor_.spin();
+    });
+  }
+
+  void TearDown() override {
+    executor_.cancel();
+    if (spinner_.joinable()) {
+      spinner_.join();
+    }
+    executor_.remove_node(node_);
+    node_.reset();
+  }
+
+  json get(const std::string & path) {
+    httplib::Client client("127.0.0.1", port_);
+    auto res = client.Get(std::string(API_BASE_PATH) + path);
+    if (!res || res->status != 200) {
+      return json();
+    }
+    return json::parse(res->body);
+  }
+
+  json refresh() {
+    auto health = get("/health");
+    return health.is_null() ? json() : health["discovery"]["refresh"];
+  }
+
+  bool apps_list(const std::string & id) {
+    auto apps = get("/apps");
+    if (apps.is_null()) {
+      return false;
+    }
+    for (const auto & item : apps["items"]) {
+      if (item.value("id", std::string{}) == id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int port_{0};
+  std::shared_ptr<ros2_medkit_gateway::GatewayNode> node_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  std::thread spinner_;
+};
+
+TEST_F(HealthRefreshStatusTest, APendingChangeIsReportedUntilItsPassHasRun) {
+  // Wait until the start-up refreshes are done and nothing is pending.
+  json before;
+  const auto settle_deadline = std::chrono::steady_clock::now() + 30s;
+  while (std::chrono::steady_clock::now() < settle_deadline) {
+    before = refresh();
+    if (!before.is_null() && !before["pending"].get<bool>() && before["passes"].get<int64_t>() >= 1) {
+      // An observation window, not a wait for an event: the test below needs a whole
+      // debounce window with no pass, so the next graph event is read at once.
+      std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs + 500));
+      if (refresh() == before) {
+        break;  // no pass ran for a whole debounce window: settled
+      }
+    }
+    std::this_thread::sleep_for(100ms);
+  }
+  ASSERT_FALSE(before.is_null());
+  ASSERT_FALSE(before["pending"].get<bool>()) << before.dump();
+  const auto passes_before = before["passes"].get<int64_t>();
+
+  // A first node: its graph event is read at once, since no graph-event pass ran in the
+  // last debounce window. That pass starts the window.
+  auto first = std::make_shared<rclcpp::Node>("refresh_status_first");
+  int64_t passes_first = passes_before;
+  const auto first_deadline = std::chrono::steady_clock::now() + 10s;
+  while (std::chrono::steady_clock::now() < first_deadline && passes_first == passes_before) {
+    auto now = refresh();
+    if (!now.is_null()) {
+      passes_first = now["passes"].get<int64_t>();
+    }
+    std::this_thread::sleep_for(20ms);
+  }
+  ASSERT_GT(passes_first, passes_before) << "the first node's change was never refreshed";
+
+  // A second node inside that window: its change waits for the window to end, and is
+  // pending meanwhile, with no pass run for it and the cache not listing the node.
+  auto probe = std::make_shared<rclcpp::Node>("refresh_status_probe");
+  bool saw_pending = false;
+  const auto pending_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kDebounceMs);
+  while (std::chrono::steady_clock::now() < pending_deadline && !saw_pending) {
+    auto now = refresh();
+    if (!now.is_null() && now["pending"].get<bool>()) {
+      saw_pending = true;
+      EXPECT_FALSE(apps_list("refresh_status_probe")) << "listed while its change was still pending";
+    } else {
+      std::this_thread::sleep_for(20ms);
+    }
+  }
+  EXPECT_TRUE(saw_pending) << "the second node was never reported as a pending change";
+
+  // Once a later pass has run and nothing is pending, GET /apps lists the node.
+  json after;
+  const auto deadline = std::chrono::steady_clock::now() + 30s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    after = refresh();
+    if (!after.is_null() && !after["pending"].get<bool>() && after["passes"].get<int64_t>() > passes_first) {
+      break;
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+  ASSERT_GT(after["passes"].get<int64_t>(), passes_first) << after.dump();
+  EXPECT_FALSE(after["pending"].get<bool>());
+  EXPECT_TRUE(apps_list("refresh_status_probe"));
+}

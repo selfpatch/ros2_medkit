@@ -47,6 +47,7 @@ from ros2_medkit_test_utils.constants import (
     API_BASE_PATH,
     get_test_port,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
 
@@ -197,8 +198,8 @@ class TestTriggersPersistent(GatewayTestCase):
         """Wait for both gateways and the demo node."""
         _wait_for_health(BASE_URL_PRIMARY, timeout=60.0)
         _wait_for_app(BASE_URL_PRIMARY, APP_ID, timeout=60.0)
-        # Allow a few discovery refresh cycles so the entity is stable
-        time.sleep(3.0)
+        # Two refresh passes with the app listed, so the entity is stable
+        wait_refresh_passes(BASE_URL_PRIMARY, 2)
         # The secondary is not running yet: it starts once test_01 opens the
         # gate, and test_03 waits for it there. The gate file is dropped at the
         # end of the class so a rerun in the same temp directory cannot inherit
@@ -288,7 +289,8 @@ class TestTriggersPersistent(GatewayTestCase):
         # the first point at which it can be up at all.
         _wait_for_health(BASE_URL_SECONDARY, timeout=60.0)
         _wait_for_app(BASE_URL_SECONDARY, APP_ID, timeout=30.0)
-        time.sleep(2.0)  # Allow discovery to stabilize
+        # Two refresh passes with the app listed, so the entity is stable
+        wait_refresh_passes(BASE_URL_SECONDARY, 2)
 
         deadline = time.monotonic() + 15.0
         found = False

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace ros2_medkit_gateway {
@@ -49,5 +50,60 @@ inline GraphRefreshDecision decide_graph_refresh(bool event_fired, bool currentl
   }
   return {true, false};  // service the pending change and clear the latch
 }
+
+/// How far the entity cache has caught up with the ROS graph.
+struct DiscoveryRefreshStatus {
+  /// Refresh passes completed since start. Every pass counts: graph change, backstop timer,
+  /// plugin notification, manifest reload.
+  std::uint64_t passes{0};
+  /// A graph change was seen and its refresh pass has not completed yet.
+  bool pending{false};
+};
+
+/// Keeps GET /health's discovery.refresh. Free of ROS so the order of its
+/// updates is unit-tested: a client waits on these two values, so an update
+/// one step early would let it read the cache before the pass wrote it.
+class RefreshTracker {
+ public:
+  DiscoveryRefreshStatus status() const {
+    DiscoveryRefreshStatus s;
+    s.passes = passes_.load();
+    s.pending = pending_.load();
+    return s;
+  }
+
+  /// A graph change was seen; its pass waits for the debounce window.
+  void set_pending(bool pending) {
+    pending_.store(pending);
+  }
+
+  /// Runs one refresh pass. `pass` writes the cache; the count moves only
+  /// after it returns, also when it throws, so a client that sees the count
+  /// grow reads the cache that pass wrote.
+  template <class Pass>
+  void run_pass(Pass && pass) {
+    struct Count {
+      std::atomic<std::uint64_t> & passes;
+      ~Count() {
+        passes.fetch_add(1);
+      }
+    } count{passes_};
+    pass();
+  }
+
+  /// The graph-event path: the change stays pending while its pass runs.
+  /// After it, `still_pending()` decides: true when another change came in
+  /// during the pass and waits for the next one.
+  template <class Pass, class StillPending>
+  void run_graph_pass(Pass && pass, StillPending && still_pending) {
+    pending_.store(true);
+    pass();
+    pending_.store(still_pending());
+  }
+
+ private:
+  std::atomic<std::uint64_t> passes_{0};
+  std::atomic<bool> pending_{false};
+};
 
 }  // namespace ros2_medkit_gateway

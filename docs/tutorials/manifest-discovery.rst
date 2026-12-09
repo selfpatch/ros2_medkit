@@ -251,6 +251,7 @@ In hybrid mode, the ``GET /health`` response includes full discovery diagnostics
      "discovery": {
        "mode": "hybrid",
        "strategy": "hybrid",
+       "refresh": {"passes": 12, "pending": false},
        "pipeline": {
          "layers": ["manifest", "runtime"],
          "total_entities": 12,

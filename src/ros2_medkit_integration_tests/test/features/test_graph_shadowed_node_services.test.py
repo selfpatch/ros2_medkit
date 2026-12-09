@@ -38,6 +38,7 @@ from ros2_medkit_test_utils.constants import (
     DEFAULT_DOMAIN_ID,
     get_time_scale,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.graph_fixtures import (
     GhostInjection,
     observed_enclaves,
@@ -54,9 +55,12 @@ TIME_SCALE = get_time_scale()
 
 REFRESH_INTERVAL_MS = 500
 REFRESH_DEBOUNCE_MS = 500
-# Six refreshes. An observation window, so TIME_SCALE does not apply.
-OBSERVE_SEC = 6 * REFRESH_INTERVAL_MS / 1000.0
+# Refresh passes watched once the leftover is listed. Counted from /health, not timed, so
+# a slow runner still watches six passes.
+OBSERVE_PASSES = 6
 APPEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
+# One pass comes every REFRESH_INTERVAL_MS at the latest; 3 intervals, scaled by the helper.
+PASS_TIMEOUT_SEC = 3 * REFRESH_INTERVAL_MS / 1000.0
 INJECTION_TIMEOUT_SEC = 45.0 * TIME_SCALE
 
 # App id -> FQN of the demo nodes the ghosts shadow.
@@ -169,12 +173,12 @@ class TestGraphShadowedNodeServices(unittest.TestCase):
                 f'GET /apps never listed {marker_id}, so the gateway graph may not hold the '
                 'leftovers')
 
-            deadline = time.monotonic() + OBSERVE_SEC
-            while time.monotonic() < deadline:
+            # Checked after each pass: OBSERVE_PASSES x PASS_TIMEOUT_SEC = 9 s at most (x scale).
+            for _ in range(OBSERVE_PASSES):
+                wait_refresh_passes(DEFAULT_BASE_URL, 1, timeout=PASS_TIMEOUT_SEC)
                 self.assertEqual(
                     {app_id: _operation_ids(app_id) for app_id in before}, before,
                     'operations changed once a leftover of the node name was listed')
-                time.sleep(REFRESH_INTERVAL_MS / 1000.0)
         finally:
             injection.stop()
 

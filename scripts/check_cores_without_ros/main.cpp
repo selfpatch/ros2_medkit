@@ -503,6 +503,9 @@ class EmptyDiscovery : public gw::EntityDiscovery {
   std::optional<gw::discovery::LinkingResult> get_linking_result() const override {
     return std::nullopt;
   }
+  gw::DiscoveryRefreshStatus get_refresh_status() const override {
+    return {};
+  }
   gw::discovery::ManifestConfig get_manifest_config() const override {
     return {};
   }

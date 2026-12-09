@@ -447,7 +447,16 @@ class DiscoveryManager : public ServiceActionResolver, public EntityDiscovery {
    */
   std::optional<discovery::LinkingResult> get_linking_result() const override;
 
+  DiscoveryRefreshStatus get_refresh_status() const override;
+
+  /// What GET /health reports as discovery.refresh; the gateway runs its refresh passes through it.
+  RefreshTracker & refresh_tracker() {
+    return refresh_tracker_;
+  }
+
  private:
+  RefreshTracker refresh_tracker_;
+
   /**
    * @brief Build the merge pipeline for the active discovery mode.
    *

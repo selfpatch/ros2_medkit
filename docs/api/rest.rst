@@ -199,6 +199,12 @@ Server Capabilities
    neither does a hybrid gateway configured with
    ``discovery.runtime.enabled: false``.
 
+   The ``discovery`` object always carries ``refresh``: ``passes`` (refresh
+   passes completed since start) and ``pending`` (true while a graph change
+   the gateway has seen waits for its pass). See
+   :ref:`waiting-for-a-refresh` for how a client waits on them. An
+   aggregator reports its own passes; a peer's are in the peer's ``/health``.
+
    The body also always includes two subscription-pool vendor-extension
    sections, populated from atomic reads so ``/health`` never blocks even
    when the sampling pool is under load:
@@ -259,6 +265,10 @@ Server Capabilities
         "discovery": {
           "mode": "hybrid",
           "strategy": "hybrid",
+          "refresh": {
+            "passes": 42,
+            "pending": false
+          },
           "pipeline": {
             "layers": ["manifest", "runtime", "graph_watchdog"],
             "total_entities": 48,

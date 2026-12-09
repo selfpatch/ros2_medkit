@@ -417,7 +417,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void stop_discovery_refresh_for_testing();
 
  private:
+  /// One refresh pass, counted in GET /health's discovery.refresh.
   void refresh_cache();
+  void refresh_cache_pass();
   void start_rest_server();
 
   /// Opens the store at `entity_freeze_frame.storage.path`, else `entity_freeze_frames.db`

@@ -74,9 +74,25 @@ inline constexpr std::string_view dto_name<HealthDiscoveryLinking> = "HealthDisc
 //   pipeline - optional free-form JSON (merge report)
 //   linking  - optional linking result sub-object
 // =============================================================================
+// HealthDiscoveryRefresh - discovery.refresh: how far the entity cache has
+// caught up with the ROS graph. `passes` counts completed refresh passes,
+// `pending` is true while a seen graph change waits for its pass.
+struct HealthDiscoveryRefresh {
+  int64_t passes{0};
+  bool pending{false};
+};
+
+template <>
+inline constexpr auto dto_fields<HealthDiscoveryRefresh> = std::make_tuple(
+    field("passes", &HealthDiscoveryRefresh::passes), field("pending", &HealthDiscoveryRefresh::pending));
+
+template <>
+inline constexpr std::string_view dto_name<HealthDiscoveryRefresh> = "HealthDiscoveryRefresh";
+
 struct HealthDiscovery {
   std::string mode;
   std::string strategy;
+  HealthDiscoveryRefresh refresh;
   std::optional<nlohmann::json> pipeline;
   std::optional<HealthDiscoveryLinking> linking;
 };
@@ -84,7 +100,8 @@ struct HealthDiscovery {
 template <>
 inline constexpr auto dto_fields<HealthDiscovery> =
     std::make_tuple(field("mode", &HealthDiscovery::mode), field("strategy", &HealthDiscovery::strategy),
-                    field("pipeline", &HealthDiscovery::pipeline), field("linking", &HealthDiscovery::linking));
+                    field("refresh", &HealthDiscovery::refresh), field("pipeline", &HealthDiscovery::pipeline),
+                    field("linking", &HealthDiscovery::linking));
 
 template <>
 inline constexpr std::string_view dto_name<HealthDiscovery> = "HealthDiscovery";

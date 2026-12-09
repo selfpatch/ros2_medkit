@@ -19,9 +19,16 @@ cannot stop the gateway from refreshing. It can prove that the cache did not
 change: the generation in /health moves only when a refresh changes what the
 cache holds. A run during which it moved proves nothing, so the phase runs
 again from its starting state.
+
+For the other direction, waiting until the gateway has run refresh passes after
+a change, use wait_refresh_passes: /health counts every pass, changed or not.
 """
 
+import time
+
 import requests
+
+from ros2_medkit_test_utils.constants import get_time_scale
 
 
 def cache_generation(base_url, timeout=10):
@@ -29,6 +36,49 @@ def cache_generation(base_url, timeout=10):
     response = requests.get(f'{base_url}/health', timeout=timeout)
     response.raise_for_status()
     return response.json()['x-medkit-entity-cache']['generation']
+
+
+def refresh_status(base_url, timeout=10, headers=None):
+    """Return the gateway's discovery.refresh from /health: {'passes': int, 'pending': bool}.
+
+    With auth on, /health without a token has no ``discovery``: pass ``headers``.
+    """
+    response = requests.get(f'{base_url}/health', timeout=timeout, headers=headers)
+    response.raise_for_status()
+    body = response.json()
+    if 'discovery' not in body:
+        raise AssertionError(
+            f'{base_url}/health has no discovery section (auth on? pass headers with a token)')
+    return body['discovery']['refresh']
+
+
+def wait_refresh_passes(base_url, count=1, *, timeout=30.0, headers=None):
+    """Wait until `count` refresh passes end after this call and none is pending.
+
+    Use it after a change to the ROS graph, before checking what the gateway
+    lists, and instead of a fixed sleep before a check that something is *not*
+    listed. A change the gateway has not seen yet is not pending, so this
+    proves that passes ran, not that the gateway saw the change.
+
+    A pass counts once it ends: one that started before this call and ended
+    after it counts too, so ask for 2 to be sure one started after the call.
+    Failed passes count too. On a quiet graph a pass comes only from the
+    backstop timer, so this can take up to ``refresh_interval_ms``.
+    `timeout` is multiplied by get_time_scale(). Return the last status;
+    raise AssertionError at the deadline, with the status it last saw.
+    """
+    start = refresh_status(base_url, headers=headers)['passes']
+    budget = timeout * get_time_scale()
+    deadline = time.monotonic() + budget
+    while True:
+        status = refresh_status(base_url, headers=headers)
+        if status['passes'] >= start + count and not status['pending']:
+            return status
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f'wanted {count} refresh pass(es) after {start} with none pending; '
+                f'last saw {status} after {budget:.1f} s')
+        time.sleep(0.1)
 
 
 def run_while_cache_unchanged(base_url, phase, reset, attempts=5):
