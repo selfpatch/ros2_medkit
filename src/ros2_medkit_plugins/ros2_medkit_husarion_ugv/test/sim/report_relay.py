@@ -18,7 +18,7 @@
 Serves /fault_manager/report_fault, counts every request that arrives per fault
 code and event type, answers at once and forwards the request to the real fault
 manager (started with the service remapped to /fault_manager_real/report_fault).
-The counts are written to --out as JSON after every request and every answer:
+The counts are written to --out as JSON within 10 ms of every request and every answer:
 {"total": {"failed": n, "passed": n}, "codes": {code: {"failed": n, "passed": n}},
  "answered": {"total": {...}, "codes": {...}}}
 "answered" counts the requests the real fault manager has answered. --forward-delay-s
@@ -78,6 +78,8 @@ class Relay(Node):
             ReportFault, '/fault_manager/report_fault', self.on_request, qos_profile=qos)
         self.create_timer(0.01, self.forward_due)
         self.create_timer(0.01, self.collect_reads)
+        self.create_timer(0.01, self.flush)
+        self.dirty = False
         self.write()
 
     def write(self):
@@ -85,6 +87,12 @@ class Relay(Node):
         with open(tmp, 'w') as f:
             json.dump(self.counts, f)
         os.replace(tmp, self.out)
+
+    def flush(self):
+        """Write the counts at most every 10 ms: a write per request slows the report tick."""
+        if self.dirty:
+            self.dirty = False
+            self.write()
 
     def on_request(self, request, response):
         key = 'passed' if request.event_type == ReportFault.Request.EVENT_PASSED else 'failed'
@@ -96,7 +104,7 @@ class Relay(Node):
         if key == 'passed' and entry[key] == 1 and self.counts_url:
             threading.Thread(
                 target=self.read_plugin_count, args=(request.fault_code,), daemon=True).start()
-        self.write()
+        self.dirty = True
         self.pending.append((time.monotonic() + self.forward_delay_s, request, key))
         response.accepted = True
         return response
@@ -140,7 +148,7 @@ class Relay(Node):
         answered = self.counts['answered']
         answered['total'][key] += 1
         answered['codes'].setdefault(code, {'failed': 0, 'passed': 0})[key] += 1
-        self.write()
+        self.dirty = True
 
 
 def main():
