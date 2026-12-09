@@ -18,9 +18,11 @@
 #include "ros2_medkit_gateway/core/providers/update_provider.hpp"
 
 #include <gtest/gtest.h>
+#include <httplib.h>
 
 #include <ament_index_cpp/get_package_prefix.hpp>
 #include <string>
+#include <thread>
 
 using namespace ros2_medkit_gateway;
 namespace {
@@ -162,4 +164,74 @@ TEST(TestPluginLoader, LoadPluginsSuccessPath) {
   EXPECT_EQ(mgr.plugin_names()[0], "test_plugin");
   EXPECT_NE(mgr.get_update_provider(), nullptr);
   EXPECT_EQ(mgr.get_introspection_providers().size(), 1u);
+}
+
+TEST(TestPluginLoader, WarnsAboutUndocumentedRoutesAtRegistration) {
+  PluginManager mgr;
+  ASSERT_EQ(mgr.load_plugins({{"test", test_plugin_path(), nlohmann::json::object()}}), 1u);
+  httplib::Server server;
+
+  testing::internal::CaptureStderr();
+  mgr.register_routes(server, "/api/v1");
+  const auto startup_log = testing::internal::GetCapturedStderr();
+  const std::string warning =
+      "[WARN] [plugin_manager]: Plugin 'test_plugin' registers 2 route(s) without OpenAPI documentation "
+      "(missing describe_plugin_routes export)";
+  const auto pos = startup_log.find(warning);
+  ASSERT_NE(pos, std::string::npos) << startup_log;
+  EXPECT_EQ(startup_log.find(warning, pos + warning.size()), std::string::npos);
+
+  // Repeated OpenAPI collection must not repeat the startup warning.
+  testing::internal::CaptureStderr();
+  EXPECT_TRUE(mgr.collect_route_descriptions().empty());
+  EXPECT_TRUE(mgr.collect_route_descriptions().empty());
+  const auto docs_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(docs_log.find("describe_plugin_routes"), std::string::npos);
+
+  // A missing description is only a warning: the actual plugin route remains callable.
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread server_thread([&server] {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+  httplib::Client client("127.0.0.1", port);
+  client.set_read_timeout(5, 0);
+  auto response = client.Get("/api/v1/x-test/ping");
+  server.stop();
+  server_thread.join();
+  ASSERT_TRUE(response);
+  EXPECT_EQ(response->status, 200);
+  EXPECT_EQ(nlohmann::json::parse(response->body)["response"], "pong");
+}
+
+TEST(TestPluginLoader, NoWarningForPluginWithoutRoutes) {
+  PluginManager mgr;
+  ASSERT_EQ(mgr.load_plugins({{"minimal", plugin_lib_dir() + "libtest_minimal_plugin.so", nlohmann::json::object()}}),
+            1u);
+  httplib::Server server;
+  testing::internal::CaptureStderr();
+  mgr.register_routes(server, "/api/v1");
+  const auto startup_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(startup_log.find("describe_plugin_routes"), std::string::npos);
+  EXPECT_TRUE(mgr.collect_route_descriptions().empty());
+}
+
+TEST(TestPluginLoader, NoWarningForPluginWithDocumentedRoutes) {
+  PluginManager mgr;
+  ASSERT_EQ(
+      mgr.load_plugins({{"documented", plugin_lib_dir() + "libtest_documented_plugin.so", nlohmann::json::object()}}),
+      1u);
+  httplib::Server server;
+  testing::internal::CaptureStderr();
+  mgr.register_routes(server, "/api/v1");
+  const auto startup_log = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(startup_log.find("describe_plugin_routes"), std::string::npos);
+
+  const auto descriptions = mgr.collect_route_descriptions();
+  ASSERT_EQ(descriptions.size(), 1u);
+  const auto endpoints = descriptions.front().endpoints();
+  ASSERT_EQ(endpoints.size(), 1u);
+  EXPECT_EQ(endpoints.front().first, "GET");
+  EXPECT_EQ(endpoints.front().second, "/x-documented/ping");
 }

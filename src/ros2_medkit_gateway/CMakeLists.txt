@@ -867,6 +867,11 @@ if(BUILD_TESTING)
     LIBRARY DESTINATION lib/${PROJECT_NAME}
   )
 
+  # Plugin with a route and its optional OpenAPI description export.
+  add_library(test_documented_plugin MODULE test/demo_nodes/test_documented_plugin.cpp)
+  target_link_libraries(test_documented_plugin gateway_ros2)
+  install(TARGETS test_documented_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
+
   # Minimal test plugins for error-path coverage
   foreach(_plugin test_bad_version_plugin test_no_symbols_plugin test_null_factory_plugin test_version_only_plugin)
     add_library(${_plugin} MODULE test/demo_nodes/${_plugin}.cpp)
