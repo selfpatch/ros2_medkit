@@ -983,7 +983,9 @@ TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
           received.append(data, size);
           return received.find("\n\n") == std::string::npos;
         });
-    client.stop();
+    // Returning false from the receiver cancels Get and closes the socket.
+    // No Client::stop() is needed: its system-library tail-call unlock can
+    // also confuse TSan (see tsan_suppressions.txt).
     EXPECT_EQ(status, 200);
     EXPECT_NE(received.find("IDLE_DISCONNECT"), std::string::npos);
     EXPECT_EQ(result.error(), httplib::Error::Canceled);
