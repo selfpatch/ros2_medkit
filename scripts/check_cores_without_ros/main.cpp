@@ -1506,6 +1506,7 @@ static int run() {
   cfg.default_threshold = 2;
   core::ReporterCore reporter("no_ros", cfg, [&sunk](const ros2_medkit::fault_detection::FaultReport &) {
     ++sunk;
+    return true;
   });
 
   bool ok = true;
