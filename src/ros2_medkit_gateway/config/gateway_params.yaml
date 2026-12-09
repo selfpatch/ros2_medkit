@@ -237,9 +237,9 @@ ros2_medkit_gateway:
       # Default: 3600 (1 hour)
       max_duration_sec: 3600
 
-      # Comment interval on an idle fault stream, in seconds. Socket liveness
-      # is checked separately, so detected disconnects release slots without
-      # waiting for a keepalive.
+      # Comment interval on an idle fault stream, in seconds. Transport
+      # disconnects are checked separately; a TLS close_notify alone may
+      # still go undetected until a later write fails.
       # Shorten it behind a proxy that drops idle connections sooner than 30 s.
       # Range 1-3600, clamped to the nearest end with a warning.
       # Default: 30

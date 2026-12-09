@@ -203,7 +203,10 @@ class SSEFaultHandler {
   /// connection. False when the request carries `X-Medkit-No-Fan-Out`, which
   /// is what an aggregating gateway sends when relaying from another one -
   /// without it a chain would relay the same event back round the loop.
-  std::function<bool(httplib::DataSink &)> make_stream_loop(uint64_t initial_last_event_id, bool relay_peers);
+  /// @param tls_fd Non-owning descriptor for the TLS connection, valid only
+  /// while the provider runs; -1 for plain HTTP.
+  std::function<bool(httplib::DataSink &)> make_stream_loop(uint64_t initial_last_event_id, bool relay_peers,
+                                                            int tls_fd);
 
   /// Callback for events from the fault event source
   void on_fault_event(const ros2_medkit::fault_detection::FaultEventRecord & event);

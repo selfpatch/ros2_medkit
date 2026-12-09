@@ -24,6 +24,9 @@
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -257,6 +260,8 @@ class SSEFaultHandlerTest : public ::testing::Test {
     }
     FAIL() << "Timed out waiting for SSE fault handler subscription on " << fault_events_topic_;
   }
+
+  void expect_idle_socket_disconnect(httplib::Server & server, X509 * trusted_cert = nullptr);
 
   std::shared_ptr<GatewayNode> node_;
   static inline int test_counter_ = 0;
@@ -945,7 +950,7 @@ TEST_F(SSEFaultHandlerTest, DisconnectReleasesTrackedClientSlot) {
   EXPECT_EQ(handler_->connected_clients(), 0u);
 }
 
-TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
+void SSEFaultHandlerTest::expect_idle_socket_disconnect(httplib::Server & server, X509 * trusted_cert) {
   auto tracker = std::make_shared<SSEClientTracker>(1);
   SSEFaultHandler handler(*ctx_, tracker, 30s);
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "IDLE_DISCONNECT", 10));
@@ -957,7 +962,6 @@ TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
   registry.sse("/faults/stream", [&handler](ros2_medkit_gateway::http::TypedRequest req) {
     return handler.sse_stream(req);
   });
-  httplib::Server server;
   registry.register_all(server, "/api/v1");
   const int port = server.bind_to_any_port("127.0.0.1");
   ASSERT_GT(port, 0);
@@ -967,7 +971,15 @@ TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
   server.wait_until_ready();
 
   auto connect_and_disconnect = [&] {
-    httplib::Client client("127.0.0.1", port);
+    httplib::Client client(std::string(trusted_cert ? "https://" : "http://") + "127.0.0.1:" + std::to_string(port));
+    if (trusted_cert) {
+      // Trust just the test's ephemeral certificate; the handshake and peer
+      // verification must succeed rather than disabling TLS verification.
+      std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> store(X509_STORE_new(), X509_STORE_free);
+      ASSERT_NE(store, nullptr);
+      ASSERT_EQ(X509_STORE_add_cert(store.get(), trusted_cert), 1);
+      client.set_ca_cert_store(store.release());
+    }
     client.set_read_timeout(5, 0);
     int status = 0;
     std::string received;
@@ -1010,6 +1022,45 @@ TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
   handler.request_shutdown();
   server.stop();
   server_thread.join();
+}
+
+TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
+  httplib::Server server;
+  expect_idle_socket_disconnect(server);
+}
+
+TEST_F(SSEFaultHandlerTest, IdleTlsDisconnectFreesSlotBeforeKeepalive) {
+  // Make an ephemeral key/certificate in memory, with the loopback address
+  // in its SAN. Both the server and the client use the real TLS transport.
+  std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr),
+                                                                      EVP_PKEY_CTX_free);
+  ASSERT_NE(key_ctx, nullptr);
+  ASSERT_EQ(EVP_PKEY_keygen_init(key_ctx.get()), 1);
+  ASSERT_EQ(EVP_PKEY_CTX_set_rsa_keygen_bits(key_ctx.get(), 2048), 1);
+  EVP_PKEY * raw_key = nullptr;
+  ASSERT_EQ(EVP_PKEY_keygen(key_ctx.get(), &raw_key), 1);
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(raw_key, EVP_PKEY_free);
+  std::unique_ptr<X509, decltype(&X509_free)> cert(X509_new(), X509_free);
+  ASSERT_NE(cert, nullptr);
+  ASSERT_EQ(X509_set_version(cert.get(), 2), 1);
+  ASSERT_EQ(ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1), 1);
+  ASSERT_NE(X509_gmtime_adj(X509_getm_notBefore(cert.get()), -60), nullptr);
+  ASSERT_NE(X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600), nullptr);
+  ASSERT_EQ(X509_set_pubkey(cert.get(), key.get()), 1);
+  auto * subject = X509_get_subject_name(cert.get());
+  ASSERT_EQ(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                       reinterpret_cast<const unsigned char *>("127.0.0.1"), -1, -1, 0),
+            1);
+  ASSERT_EQ(X509_set_issuer_name(cert.get(), subject), 1);
+  std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> san(
+      X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "IP:127.0.0.1"), X509_EXTENSION_free);
+  ASSERT_NE(san, nullptr);
+  ASSERT_EQ(X509_add_ext(cert.get(), san.get(), -1), 1);
+  ASSERT_GT(X509_sign(cert.get(), key.get(), EVP_sha256()), 0);
+
+  httplib::SSLServer server(cert.get(), key.get());
+  ASSERT_TRUE(server.is_valid());
+  expect_idle_socket_disconnect(server, cert.get());
 }
 
 TEST_F(SSEFaultHandlerTest, TwoHandlersShareOneSource) {

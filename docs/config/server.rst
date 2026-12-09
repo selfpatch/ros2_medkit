@@ -891,7 +891,7 @@ Configure limits for SSE-based streaming (fault events and cyclic subscriptions)
    * - ``sse.keepalive_interval_sec``
      - int
      - ``30``
-     - How often an idle fault stream writes a keepalive comment. Idle fault streams check socket writability every 250 ms (without sending extra frames), so locally observable disconnects can release their slots without waiting for a keepalive. Shorten the keepalive interval behind a proxy that drops idle connections sooner than 30 s. Range: 1-3600, clamped with a warning.
+     - How often an idle fault stream writes a keepalive comment. Idle fault streams check socket writability every 250 ms without sending extra frames. Plain HTTP disconnects and, on Linux, TCP half-closes behind TLS can release their slots without waiting for a keepalive, even with unread encrypted data. A TLS close notification without a TCP half-close, or a silent network failure, may still go undetected until a later write fails. Shorten the keepalive interval behind a proxy that drops idle connections sooner than 30 s. Range: 1-3600, clamped with a warning.
 
 Example:
 

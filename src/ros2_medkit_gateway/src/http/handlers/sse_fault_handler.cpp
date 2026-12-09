@@ -21,6 +21,8 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <openssl/ssl.h>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -43,6 +45,22 @@ namespace handlers {
 namespace fd = ros2_medkit::fault_detection;
 
 namespace {
+
+// cpp-httplib's TLS writability check peeks encrypted bytes, so a queued
+// close_notify can hide a TCP FIN. POLLRDHUP reports that FIN even when there
+// are unread bytes. Do not treat POLLIN itself as a disconnect: TLS control
+// records (e.g. KeyUpdate) can arrive on an otherwise healthy stream.
+bool tls_peer_closed(int fd) {
+  if (fd < 0) {
+    return false;  // Plain HTTP, or no native TLS socket available
+  }
+  pollfd watched{fd, 0, 0};
+#ifdef POLLRDHUP
+  watched.events = POLLRDHUP;
+#endif
+  const auto closed_events = watched.events | POLLHUP | POLLERR | POLLNVAL;
+  return ::poll(&watched, 1, 0) > 0 && (watched.revents & closed_events) != 0;
+}
 
 std::string sanitize_sse_event_type(std::string event_type) {
   event_type.erase(std::remove(event_type.begin(), event_type.end(), '\r'), event_type.end());
@@ -402,7 +420,7 @@ void SSEFaultHandler::note_progress_locked(const std::shared_ptr<ClientCursor> &
 }
 
 std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint64_t initial_last_event_id,
-                                                                           bool relay_peers) {
+                                                                           bool relay_peers, int tls_fd) {
   // Clamp to the newest id issued so far: a Last-Event-ID above it (any bogus
   // value, e.g. "18446744073709551615") would otherwise leave collect_pending
   // permanently empty (blind stream, no keepalives under steady traffic) and
@@ -443,7 +461,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
     peer_relay_->acquire();
   }
 
-  return [this, cursor, unregister, relay_peers,
+  return [this, cursor, unregister, relay_peers, tls_fd,
           last_event_id = initial_last_event_id](httplib::DataSink & sink) mutable -> bool {
     // Formatting happens under the lock, writing does not: the buffer now
     // erases from the middle to coalesce, so holding an iterator across a
@@ -544,7 +562,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
           // never hold the queue lock across it. Keep the original deadline
           // so these checks neither reset the keepalive nor send extra frames.
           lock.unlock();
-          if (!sink.is_writable()) {
+          if (tls_peer_closed(tls_fd) || !sink.is_writable()) {
             return false;  // Client disconnected / socket no longer writable
           }
           lock.lock();
@@ -613,7 +631,10 @@ http::Result<http::SseStream> SSEFaultHandler::sse_stream(const http::TypedReque
   // chained or bidirectional peering. Serve that request from the local graph
   // only.
   const bool relay_peers = !req.header("X-Medkit-No-Fan-Out").has_value();
-  auto loop = make_stream_loop(last_event_id, relay_peers);
+  // The descriptor belongs to httplib and stays valid while the response's
+  // content provider runs. We only poll it, never read from or close it.
+  const int tls_fd = raw_req.ssl ? SSL_get_fd(raw_req.ssl) : -1;
+  auto loop = make_stream_loop(last_event_id, relay_peers, tls_fd);
   http::SseStream stream;
   stream.next_event = [loop = std::move(loop), release_guard](httplib::DataSink & sink) mutable {
     return loop(sink);
@@ -652,7 +673,8 @@ void SSEFaultHandler::handle_stream(const httplib::Request & req, httplib::Respo
   res.set_header("Connection", "keep-alive");
   res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
 
-  auto loop = make_stream_loop(last_event_id, !req.has_header("X-Medkit-No-Fan-Out"));
+  const int tls_fd = req.ssl ? SSL_get_fd(req.ssl) : -1;
+  auto loop = make_stream_loop(last_event_id, !req.has_header("X-Medkit-No-Fan-Out"), tls_fd);
 
   // Use chunked content provider for streaming
   res.set_chunked_content_provider(
