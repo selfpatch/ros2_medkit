@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from ros2_medkit_test_utils.ros_graph import probe_service, wait_until
+from ros2_medkit_test_utils.ros_graph import probe_service, wait_for_publishers, wait_until
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +71,35 @@ def test_wait_until_checks_once_more_at_the_deadline(no_scale):
 
 
 # ---------------------------------------------------------------------------
+# wait_for_publishers
+# ---------------------------------------------------------------------------
+
+
+class _Node:
+    """Reports the scripted publisher counts in turn, then repeats the last."""
+
+    def __init__(self, counts):
+        self.counts = list(counts)
+        self.topics = []
+
+    def count_publishers(self, topic):
+        self.topics.append(topic)
+        return self.counts.pop(0) if len(self.counts) > 1 else self.counts[0]
+
+
+def test_wait_for_publishers_returns_once_the_count_is_reached(no_scale):
+    node = _Node([0, 1, 2])
+    wait_for_publishers(node, '/t', count=2, timeout=5.0)
+    assert node.topics == ['/t', '/t', '/t']
+
+
+def test_wait_for_publishers_failure_names_the_count_it_saw(no_scale):
+    node = _Node([1])
+    with pytest.raises(AssertionError, match=r'wanted 2 publisher\(s\) on /t, saw 1'):
+        wait_for_publishers(node, '/t', count=2, timeout=0.2)
+
+
+# ---------------------------------------------------------------------------
 # probe_service
 # ---------------------------------------------------------------------------
 
@@ -106,9 +135,11 @@ class _Client:
         self.waits = 0
         self.requests = []
         self.futures = []
+        self.wait_budgets = []
 
     def wait_for_service(self, timeout_sec):
         self.waits += 1
+        self.wait_budgets.append(timeout_sec)
         return self.waits > self.ready_after
 
     def call_async(self, request):
@@ -121,20 +152,20 @@ class _Client:
 
 def test_probe_service_sends_again_after_a_dropped_request(no_scale):
     client = _Client([None, 'ok'])
-    assert probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05) == 'ok'
+    assert probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05, interval=0.01) == 'ok'
     assert client.requests == ['req', 'req']
     assert client.futures[0].cancelled
 
 
 def test_probe_service_waits_for_the_service_to_appear(no_scale):
     client = _Client(['ok'], ready_after=3)
-    assert probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05) == 'ok'
+    assert probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05, interval=0.01) == 'ok'
     assert len(client.requests) == 1
 
 
 def test_probe_service_retries_a_rejected_answer(no_scale):
     client = _Client(['not yet', 'not yet', 'done'])
-    response = probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05,
+    response = probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05, interval=0.01,
                              accept=lambda r: r == 'done')
     assert response == 'done'
     assert len(client.requests) == 3
@@ -143,7 +174,7 @@ def test_probe_service_retries_a_rejected_answer(no_scale):
 def test_probe_service_failure_names_the_service_and_last_answer(no_scale):
     client = _Client(['not yet'])
     with pytest.raises(AssertionError) as raised:
-        probe_service(client, 'req', timeout=0.3, attempt_timeout=0.05,
+        probe_service(client, 'req', timeout=0.3, attempt_timeout=0.05, interval=0.01,
                       accept=lambda r: False)
     assert '/fake/service' in str(raised.value)
     assert "'not yet'" in str(raised.value)
@@ -152,4 +183,22 @@ def test_probe_service_failure_names_the_service_and_last_answer(no_scale):
 def test_probe_service_failure_says_when_nothing_answered(no_scale):
     client = _Client([None])
     with pytest.raises(AssertionError, match='no response'):
-        probe_service(client, 'req', timeout=0.3, attempt_timeout=0.05)
+        probe_service(client, 'req', timeout=0.3, attempt_timeout=0.05, interval=0.01)
+
+
+def test_probe_service_attempt_budget_is_scaled(monkeypatch):
+    monkeypatch.setenv('MEDKIT_TEST_TIME_SCALE', '3')
+    client = _Client(['ok'])
+    probe_service(client, 'req', timeout=5.0, attempt_timeout=0.05, interval=0.01)
+    assert client.wait_budgets == [pytest.approx(0.15)]
+
+
+def test_probe_service_failure_names_the_time_really_spent(no_scale):
+    # The last attempt may end past the budget; the message says how far.
+    client = _Client([None])
+    with pytest.raises(AssertionError) as raised:
+        probe_service(client, 'req', timeout=0.1, attempt_timeout=0.3, interval=0.01)
+    message = str(raised.value)
+    assert 'budget 0.1 s' in message
+    spent = float(message.split(' after ')[1].split(' s')[0])
+    assert spent >= 0.3

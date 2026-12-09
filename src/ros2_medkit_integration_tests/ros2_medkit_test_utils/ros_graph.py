@@ -95,7 +95,8 @@ def wait_for_publishers(node, topic, count=1, *, timeout=30.0):
                     count, timeout)
 
 
-def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=None):
+def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=None,
+                  interval=1.0):
     """Send ``request`` until a response arrives and return the response.
 
     A service that is listed can still drop the first request, before the
@@ -107,8 +108,13 @@ def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=
     response is sent again too, for a server that answers "not ready yet".
     The client's node must be spun by another thread, for example by
     ``spinning_node``. Both budgets are scaled like ``wait_until``'s.
+    ``interval`` is the pause between attempts: a server that logs every
+    rejected request (greenwave logs an ERROR) logs about once a second.
+    The last attempt can end up to ``attempt_timeout`` past ``timeout``;
+    the failure names the time really spent.
     """
     attempt_budget = attempt_timeout * get_time_scale()
+    start = time.monotonic()
     last = []
 
     def attempt():
@@ -126,11 +132,12 @@ def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=
             return response
         return None
 
-    response = wait_until(attempt, timeout=timeout, interval=0.2)
+    response = wait_until(attempt, timeout=timeout, interval=interval)
     if response is None:
         seen = repr(last[0]) if last else 'no response'
         raise AssertionError(
-            f'service {client.srv_name}: {seen} after {timeout * get_time_scale():.1f} s')
+            f'service {client.srv_name}: {seen} after {time.monotonic() - start:.1f} s '
+            f'(budget {timeout * get_time_scale():.1f} s)')
     return response
 
 

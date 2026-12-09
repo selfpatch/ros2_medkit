@@ -347,15 +347,22 @@ Possible causes:
    ``DiagnosticStatus`` messages for the topic at all.
 2. **The producer's monitored-topic list omits this topic** - many producers
    (including the reference ``greenwave_monitor``) resolve their monitored
-   topics once at startup and never re-resolve; a topic added or renamed
-   afterward is silently skipped forever.
+   topics once at startup and never re-resolve on their own; a topic added
+   or renamed afterward is skipped until it is added again (see cause 4).
 3. **Name mismatch** - ``DiagnosticStatus.name`` must equal the ROS topic name
    exactly (leading ``/``, no aliasing, no shortened form). Any other string
    never matches, however close.
 4. **Producer started before its publishers existed** - a producer that
-   resolves its monitored topics once at startup (see cause 2) must be
-   started strictly after the topics it monitors already have live
-   publishers in the ROS graph.
+   resolves its monitored topics once at startup (see cause 2) skips a topic
+   that had no live publisher yet. Start it after the publishers, or add the
+   topic at runtime if the producer allows it. ``greenwave_monitor`` does,
+   through its ``manage_topic`` service:
+
+   .. code-block:: bash
+
+      ros2 service call /greenwave_monitor/manage_topic \
+        greenwave_monitor_interfaces/srv/ManageTopic \
+        "{topic_name: /my/topic, add_topic: true}"
 
 Check what is actually being published:
 

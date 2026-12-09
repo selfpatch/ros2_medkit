@@ -52,7 +52,7 @@ import launch_testing
 import launch_testing.actions
 import requests
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_time_scale
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
     add_greenwave_topics,
@@ -60,6 +60,7 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_gateway_node,
     create_greenwave_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 FUNCTION_ID = 'engine-monitoring'
@@ -293,15 +294,20 @@ class TestGraphProviderSse(GatewayTestCase):
         thread = threading.Thread(target=collect_events, daemon=True)
         thread.start()
 
-        if not seen_pending.wait(timeout=30.0):
+        # stop_event also ends this wait when the stream fails early.
+        wait_until(lambda: seen_pending.is_set() or stop_event.is_set(), timeout=30.0)
+        if not seen_pending.is_set():
             stop_event.set()
             thread.join(timeout=5)
             self.fail(f'Never observed the primary edge as pending; errors: {errors}')
         # Returns once greenwave monitors the topic; the first useful
         # greenwave sample still takes a few seconds (~1 Hz /diagnostics).
-        add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME)
-        transitioned = stop_event.wait(timeout=30.0)
-        thread.join(timeout=5)
+        try:
+            add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME)
+            transitioned = stop_event.wait(timeout=30.0 * get_time_scale())
+        finally:
+            stop_event.set()
+            thread.join(timeout=5)
 
         self.assertEqual(errors, [], f'SSE stream error(s): {errors}')
         self.assertTrue(
