@@ -1,0 +1,213 @@
+# Test-code patterns that wait on time instead of on an event.
+#
+# CI runs these on the lines a pull request adds (quality.yml passes
+# --baseline-commit). Semgrep matches a finding to the base by its text, so a
+# sleep that is moved to another file or copied counts as new. A line that is
+# not a wait, such as a slow fake or pacing, carries
+# `nosemgrep: <rule-id> -- <reason>`; exemptions.yml refuses one without a
+# reason.
+rules:
+  - id: medkit-test-sleep-outside-loop
+    languages: [python]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+    message: >-
+      A sleep that is not in a polling loop waits a guessed time, which is too
+      short under load and too long everywhere else. Wait for the condition
+      instead: ros2_medkit_test_utils.ros_graph.wait_until (time-scaled),
+      wait_for_publishers, probe_service, or entity_cache.wait_refresh_passes.
+    patterns:
+      - pattern: time.sleep(...)
+      # A polling loop ends when the state is reached: its condition reads the
+      # state, or an `if` in it breaks or returns.
+      - pattern-not-inside: |
+          while not $C:
+            ...
+      - pattern-not-inside: |
+          while $A and $B:
+            ...
+      - pattern-not-inside: |
+          while $A or $B:
+            ...
+      - pattern-not-inside: |
+          while $C is None:
+            ...
+      - pattern-not-inside: |
+          while $C:
+            ...
+            if $X:
+              ...
+              break
+            ...
+      - pattern-not-inside: |
+          while $C:
+            ...
+            if $X:
+              ...
+              return ...
+            ...
+      - pattern-not-inside: |
+          for $V in $Y:
+            ...
+            if $X:
+              ...
+              break
+            ...
+      - pattern-not-inside: |
+          for $V in $Y:
+            ...
+            if $X:
+              ...
+              return ...
+            ...
+      - pattern-either:
+          # Not in a loop.
+          - patterns:
+              - pattern: $F(...)
+              - pattern-not-inside: |
+                  while $C:
+                    ...
+              - pattern-not-inside: |
+                  for $V in $Y:
+                    ...
+          # N rounds.
+          - pattern-inside: |
+              for $V in $Y:
+                ...
+          # A loop on a clock or a counter only: no call but the clock.
+          - patterns:
+              - pattern-inside: |
+                  while $C:
+                    ...
+              - metavariable-regex:
+                  metavariable: $C
+                  regex: '^[^()]*((time\.)?(monotonic|time|perf_counter)\(\)[^()]*)*$'
+
+  - id: medkit-test-sleep-for-outside-loop
+    languages: [cpp]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**']
+    message: >-
+      A sleep that is not in a polling loop waits a guessed time, which is too
+      short under load and too long everywhere else. Poll the condition with a
+      deadline and assert after the loop.
+    patterns:
+      - pattern-either:
+          - pattern: std::this_thread::sleep_for(...)
+          - pattern: std::this_thread::sleep_until(...)
+          - pattern: this_thread::sleep_for(...)
+          - pattern: this_thread::sleep_until(...)
+          - pattern: rclcpp::sleep_for(...)
+          - pattern: usleep(...)
+      # A polling loop ends when the state is reached: its condition reads the
+      # state, or an `if` in it breaks or returns.
+      - pattern-not-inside: |
+          while (!$C) { ... }
+      - pattern-not-inside: |
+          do { ... } while (!$C);
+      - pattern-not-inside: |
+          while ($A && $B) { ... }
+      - pattern-not-inside: |
+          while ($A || $B) { ... }
+      - pattern-not-inside: |
+          for (...; $A && $B; ...) { ... }
+      - pattern-not-inside: |
+          for (...; !$C; ...) { ... }
+      - pattern-not-inside: |
+          do { ... } while ($A && $B);
+      - pattern-not-inside: |
+          while ($C) { ... if ($X) break; ... }
+      - pattern-not-inside: |
+          while ($C) { ... if ($X) return ...; ... }
+      - pattern-not-inside: |
+          for (...) { ... if ($X) break; ... }
+      - pattern-not-inside: |
+          for (...; $COND; ...) { ... if ($X) return ...; ... }
+      - pattern-not-inside: |
+          do { ... if ($X) break; ... } while ($C);
+      - pattern-either:
+          # Not in a loop.
+          - patterns:
+              - pattern: $F(...)
+              - pattern-not-inside: |
+                  while ($C) { ... }
+              - pattern-not-inside: |
+                  for (...) { ... }
+              - pattern-not-inside: |
+                  do { ... } while ($C);
+          # N rounds.
+          - pattern-inside: |
+              for (...) { ... }
+          # A loop on a clock or a counter only: no call but the clock.
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      while ($C) { ... }
+                  - pattern-inside: |
+                      do { ... } while ($C);
+              - metavariable-regex:
+                  metavariable: $C
+                  regex: '^[^()]*([\w:]*now\(\)[^()]*)*$'
+
+  - id: medkit-test-wait-without-timeout
+    languages: [python]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+    message: >-
+      A wait with no timeout turns a stuck child into a test killed at its ctest
+      TIMEOUT, with nothing printed about why. Pass timeout=, or use
+      medkit_test_harness.ManagedProcess, which bounds every wait.
+    patterns:
+      - pattern-either:
+          - pattern: $P.communicate()
+          - pattern: $P.communicate($I)
+          - pattern: $P.communicate(input=$I)
+          - pattern: $P.wait()
+          - pattern: subprocess.$F(..., timeout=None, ...)
+          - patterns:
+              - pattern-either:
+                  - pattern: subprocess.run(...)
+                  - pattern: subprocess.check_output(...)
+                  - pattern: subprocess.check_call(...)
+                  - pattern: subprocess.call(...)
+              - pattern-not: subprocess.$F(..., timeout=$T, ...)
+      # A child that got SIGKILL is reaped at once.
+      - pattern-not-inside: |
+          $P.kill()
+          $P.wait()
+
+  - id: medkit-test-timer-action-start-delay
+    languages: [python]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**']
+    message: >-
+      A TimerAction start delay guesses when the earlier processes are ready. Start
+      everything with the launch and wait in the test for what it needs: the
+      gateway's /health, wait_for_publishers, probe_service, or for greenwave
+      launch_helpers.add_greenwave_topics.
+    pattern: TimerAction(period=$P, ...)
+
+  - id: medkit-test-port-picked-and-released
+    languages: [python]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+    message: >-
+      A port taken from a socket bound to port 0 and then closed is free for any
+      parallel test to take before the server binds it. Use
+      ros2_medkit_test_utils.constants.get_test_port(offset): CMake gives each
+      test its own port range.
+    patterns:
+      - pattern: $S.bind(($H, 0))
+      - pattern-either:
+          - pattern-inside: |
+              $S.bind(($H, 0))
+              ...
+              $S.close()
+          - pattern-inside: |
+              with $CTX as $S:
+                ...
