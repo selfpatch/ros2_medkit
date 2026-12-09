@@ -129,6 +129,8 @@ now_ms() {
   echo $((10#${up%.*} * 1000 + 10#${up#*.} * 10))
 }
 FM_LOG=/tmp/fault_manager.log
+# The log and the FIFOs are in the writable layer: a start begins without those of the run before.
+rm -f "$FM_LOG" /tmp/fault_manager.*.fifo
 FM_PID=
 TEE_PID=
 GW_PID=
@@ -154,7 +156,8 @@ open_in() { # <log text>: true when an attempt has started and not ended
 fault_in() { # <log text>: the fault of the last attempt
   grep -o "fault '[^']*' confirmed, flushing buffer" <<<"$1" | tail -n 1 | sed "s/fault '\(.*\)' confirmed.*/\1/"
 }
-log_text() { cat "$FM_LOG" 2>/dev/null || true; }
+# Only the fault manager of this run writes the log the stop judges.
+log_text() { [ -z "$FM_PID" ] || cat "$FM_LOG" 2>/dev/null || true; }
 child_name() { # <pid>
   case "$1" in
     "$FM_PID") echo "fault manager" ;;
