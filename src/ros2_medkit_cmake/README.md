@@ -477,7 +477,11 @@ with the time it was read, or None as soon as the output ends, so a child that d
 waited for. Leaving the block sends SIGTERM to the process group and waits until no live
 process of the group is left, not only the child: `ros2 run` starts the node as a child of
 its own. After `stop_timeout` the group gets SIGKILL. When the block ends with an exception,
-the last output lines are printed. It lives here, not in `ros2_medkit_test_utils`, so every
+the last output lines are printed. A subclass puts its start-up checks in `on_started()`:
+when one raises, the group is stopped before the error leaves the `with` statement.
+`die_with_parent=True` (the default) makes the kernel SIGKILL the child when the thread
+that started it ends, so a test killed by its runner leaves no child behind; a grandchild
+(the node under `ros2 run`) is not covered. It lives here, not in `ros2_medkit_test_utils`, so every
 package's tests can use it without a dependency cycle.
 
 ## Usage

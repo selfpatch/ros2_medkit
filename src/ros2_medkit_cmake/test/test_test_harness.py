@@ -208,12 +208,18 @@ def test_a_dead_grandchild_nobody_reaps_does_not_hold_up_stop(tmp_path):
         child = _child("""
             import subprocess, sys
             subprocess.Popen([sys.executable, '-c',
-                              'import time; time.sleep(1); print("NODE DONE", flush=True)'])
+                              'import os, time; time.sleep(1); '
+                              'print("NODE DONE", os.getpid(), flush=True)'])
             print('READY', flush=True)
         """, echo=False, stop_timeout=BOUND_SEC)
         with child:
-            assert child.wait_for_line('NODE DONE', BOUND_SEC)
-            time.sleep(0.5)  # the grandchild is a zombie now, under this test process
+            seen = child.wait_for_line(r'NODE DONE (\d+)', BOUND_SEC)
+            assert seen
+            grandchild = int(seen.match.group(1))
+            deadline = time.monotonic() + BOUND_SEC
+            while _alive(grandchild):  # until it is a zombie, under this test process
+                assert time.monotonic() < deadline, 'the grandchild never exited'
+                time.sleep(0.05)
             started = time.monotonic()
         assert time.monotonic() - started < 5.0
     finally:
@@ -223,3 +229,71 @@ def test_a_dead_grandchild_nobody_reaps_does_not_hold_up_stop(tmp_path):
                 pass
         except ChildProcessError:
             pass
+
+
+class _FailingStart(ManagedProcess):
+    def on_started(self):
+        assert self.wait_for_line('READY', BOUND_SEC)
+        raise AssertionError('start-up check failed')
+
+
+def test_a_failing_start_up_check_stops_the_group():
+    # __exit__ does not run when __enter__ raises: the harness must stop the group itself.
+    child = _FailingStart([sys.executable, '-c', textwrap.dedent("""
+        import signal, time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        print('READY', flush=True)
+        time.sleep(600)
+    """)], echo=False, stop_timeout=1.0)
+    with pytest.raises(AssertionError, match='start-up check failed'):
+        with child:
+            pass
+    assert child.returncode == -signal.SIGKILL
+    assert not _alive(child.pid)
+
+
+class _OwnWaitExit(ManagedProcess):
+    def wait_exit(self, timeout):
+        raise AssertionError('the harness called the subclass wait_exit')
+
+
+def test_wait_for_line_or_exit_does_not_call_a_subclass_wait_exit():
+    with _OwnWaitExit([sys.executable, '-c', 'import sys; sys.exit(4)'], echo=False) as child:
+        assert child.wait_for_line_or_exit('READY', BOUND_SEC) == (None, 4)
+
+
+def test_stop_does_not_signal_a_reaped_child(monkeypatch):
+    # Once the child is reaped and its group is empty, its pid may belong to a new process.
+    with _child('pass', echo=False) as child:
+        assert child.wait_exit(BOUND_SEC) == 0
+        sent = []
+        monkeypatch.setattr(os, 'killpg', lambda pgid, signum: sent.append((pgid, signum)))
+    assert [s for s in sent if s[1] != 0] == []
+
+
+@pytest.mark.parametrize('die_with_parent', [True, False])
+def test_the_child_dies_with_the_test_process(tmp_path, die_with_parent):
+    # The test process killed by its runner: with die_with_parent the child goes too.
+    pid_file = tmp_path / 'pid'
+    import medkit_test_harness
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(medkit_test_harness.__file__))
+    test_process = ManagedProcess([sys.executable, '-c', textwrap.dedent(f"""
+        import sys, time
+        from medkit_test_harness import ManagedProcess
+        code = ('import os, sys, time; open(sys.argv[1], "w").write(str(os.getpid())); '
+                'time.sleep(600)')
+        ManagedProcess([sys.executable, '-c', code, {str(pid_file)!r}],
+                       echo=False, die_with_parent={die_with_parent}).start()
+        time.sleep(600)
+    """)], env=env, echo=False)
+    with test_process:
+        child = int(_wait_file(str(pid_file)))
+        os.kill(test_process.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 2.0
+        while _alive(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        try:
+            assert _alive(child) is (not die_with_parent)
+        finally:
+            if _alive(child):
+                os.kill(child, signal.SIGKILL)

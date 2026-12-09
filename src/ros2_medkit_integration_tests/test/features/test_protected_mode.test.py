@@ -456,11 +456,9 @@ class _Process(ManagedProcess):
         """Return when the output ended, or None."""
         return self.eof_at
 
-    def __enter__(self):
-        super().__enter__()
+    def on_started(self):
         _, self.rc = self.wait_for_line_or_exit(re.escape(self.until), self.timeout)
         self.ready = READY_LINE in self.output
-        return self
 
     def wait_exit(self, timeout=90):
         """Read until the process ends; return its exit code."""
