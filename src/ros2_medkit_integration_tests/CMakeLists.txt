@@ -337,16 +337,14 @@ if(BUILD_TESTING)
   #
   # test_graph_provider_greenwave drives a real greenwave_monitor node, which
   # only publishes /diagnostics at ~1 Hz with the first useful reading a few
-  # seconds in, plus an 8s launch-ordering delay so greenwave starts strictly
-  # after the demo nodes it monitors are already publishing (see the test's
-  # module docstring). The default 120s feature timeout does not leave enough
-  # headroom for that startup delay plus the 30-90s polling budgets its cases
-  # need, so it is widened to match the scenario-test timeout.
+  # seconds after its topic is added. The default 120s feature timeout does not
+  # leave enough headroom for adding the topic plus the 30-90s polling budgets
+  # its cases need, so it is widened to match the scenario-test timeout.
   #
   # test_graph_provider_stale and test_graph_provider_sse also drive a real
-  # greenwave_monitor node through the same 10s launch-ordering delay plus
-  # warmup as test_graph_provider_greenwave above, and their staleness/SSE
-  # polling budgets are similarly generous - both widened to match.
+  # greenwave_monitor node with the same warmup as test_graph_provider_greenwave
+  # above, and their staleness/SSE polling budgets are similarly generous - both
+  # widened to match.
   # test_rosbag_history_download drives two full occurrences of one real fault -
   # break the range, wait for the confirmation, wait for the post-roll to finalise
   # into a listed descriptor, repair, acknowledge - and then downloads every bag.

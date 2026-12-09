@@ -73,6 +73,7 @@ from rclpy.parameter import Parameter
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
+from ros2_medkit_test_utils.greenwave import add_greenwave_topic
 from ros2_medkit_test_utils.launch_helpers import (
     create_demo_nodes,
     create_gateway_node,
@@ -108,10 +109,6 @@ STALE_PUBLISH_RATE_HZ = 0.1
 
 # Demo nodes start on this timer (matches create_test_launch's default).
 DEMO_DELAY_SEC = 2.0
-# greenwave_monitor resolves its monitored topics ONCE at startup - see
-# create_greenwave_node's docstring - so it must start strictly after the
-# demo pair is already publishing.
-GREENWAVE_DELAY_SEC = 10.0
 
 
 def _get_graph_plugin_path():
@@ -181,16 +178,8 @@ def generate_test_description():
     demo_pair = create_demo_nodes(['temp_sensor', 'temp_monitor'])
     demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_pair)
 
-    # See create_greenwave_node's docstring and GREENWAVE_DELAY_SEC above:
-    # this MUST fire strictly after demo_timer's nodes are already
-    # publishing, so it gets its own, later TimerAction.
-    greenwave_timer = TimerAction(
-        period=GREENWAVE_DELAY_SEC,
-        actions=[create_greenwave_node(
-            monitored_topics=[PRIMARY_TOPIC],
-            name=GREENWAVE_NODE_NAME,
-        )],
-    )
+    # The topic is added in setUpClass, once greenwave sees its publisher.
+    greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
 
     override_key = (
         f'plugins.graph_provider.function_overrides.{FUNCTION_ID}'
@@ -210,7 +199,7 @@ def generate_test_description():
     launch_description = LaunchDescription([
         gateway_node,
         demo_timer,
-        greenwave_timer,
+        greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -245,6 +234,7 @@ class TestGraphProviderStale(GatewayTestCase):
         only) so this suite also loads and runs on Humble.
         """
         super().setUpClass()
+        add_greenwave_topic(PRIMARY_TOPIC, name=GREENWAVE_NODE_NAME)
         rclpy.init()
         cls._param_node = Node('graph_provider_stale_param_client')
         cls._param_client = cls._param_node.create_client(
