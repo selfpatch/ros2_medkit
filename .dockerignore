@@ -19,6 +19,7 @@ docs/_build/
 
 # CI
 .github/
+!.github/scripts/apt-retry.sh
 
 # Coverage
 coverage_html/
