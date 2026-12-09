@@ -41,6 +41,7 @@ install(
     scripts/medkit_domain.py
     scripts/medkit_domain_runner.py
     scripts/medkit_run_with_domain.py
+    scripts/medkit_test_watchdog.py
   DESTINATION share/${PROJECT_NAME}/cmake
 )
 
@@ -89,6 +90,7 @@ if(BUILD_TESTING)
   # the gate still registers after this package's own tests exist.
   cmake_language(DEFER CALL _medkit_register_domain_gate)
   cmake_language(DEFER CALL _medkit_set_domain_wait_budgets)
+  cmake_language(DEFER CALL _medkit_set_test_deadlines)
 
   # test_domain_band and test_domain_wrapper drive the allocator directly: they hold
   # coordination ports across the whole band, so they hold no domain of their own
@@ -126,6 +128,13 @@ if(BUILD_TESTING)
 
   set_property(TEST test_domain_band APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
   set_property(TEST test_domain_wrapper APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
+
+  # Drives both runners over fake tests that hang, leave processes behind or hold
+  # the output pipe. The runners take domains, so it takes the band like above.
+  ament_add_pytest_test(test_test_watchdog test/test_test_watchdog.py TIMEOUT 300)
+  set_tests_properties(test_test_watchdog PROPERTIES LABELS "integration")
+  medkit_test_needs_no_domain(test_test_watchdog)
+  set_property(TEST test_test_watchdog APPEND PROPERTY RESOURCE_LOCK medkit_domain_band)
 
   # Real ROS nodes: the control that proves the probe can see cross-talk at all,
   # and the isolated pair that must then hear nothing.

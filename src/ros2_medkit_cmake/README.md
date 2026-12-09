@@ -191,6 +191,23 @@ the output still in its buffer when it is killed. With the variable set, the log
 launch test shows its lines up to the kill. It covers every test registered through these
 macros. A test added with plain `ament_add_pytest_test` does not run through the runner.
 
+The runner also keeps the test to its `TIMEOUT` itself, and keeps its processes
+(`medkit_test_watchdog.py`). At configure time the test's `TIMEOUT` becomes the runner's
+`MEDKIT_TEST_DEADLINE`, and ctest's `TIMEOUT` is raised by 30 s, so ctest only acts if the
+runner itself hangs. The test keeps exactly the time it had. When the deadline passes, the
+runner prints each process of the test (pid, parent, state, kernel wait channel, command
+line) and a stack of each one, then kills them all. Stacks come from `py-spy` for Python
+processes and from `eu-stack` or `gdb` otherwise, whichever is installed; each dump is cut
+off after 10 s, and all of them after 20 s. In a container, ptrace needs
+`--cap-add=SYS_PTRACE`, which the CI test jobs have.
+
+The runner is a child subreaper, so a process the test starts and then loses track of is
+still the runner's to see. Once the test command has exited, any of its processes still
+running after 5 s is reported by pid and command line, then killed. Before this, such a
+process kept running into the next tests, and one that held the test's output open kept the
+runner reading until ctest killed it at `TIMEOUT`. A leftover does not fail the test; the
+report is there so the test gets fixed to stop what it starts.
+
 The lock reaches one network namespace only, so it keeps the tests apart from each other but
 not from other ROS processes on the network: a stack in another container on the same Docker
 bridge, or on the same LAN, that uses the domain would see the test's nodes and answer its

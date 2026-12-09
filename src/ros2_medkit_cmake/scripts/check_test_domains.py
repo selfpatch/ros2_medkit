@@ -65,6 +65,7 @@ import sys
 # than a copy of the constants: the previous check carried its own copy of the
 # port arithmetic and the two drifted apart.
 import medkit_domain
+import medkit_test_watchdog
 
 #: Command basenames that acquire and hold a domain. Kept as names rather than
 #: paths because the same scripts are referenced from the source tree under
@@ -74,6 +75,8 @@ WRAPPER_SCRIPTS = ('medkit_domain_runner.py', 'medkit_run_with_domain.py')
 DOMAIN_COUNT_ENV = 'MEDKIT_TEST_DOMAINS'
 
 WAIT_ENV = 'MEDKIT_TEST_DOMAIN_WAIT'
+
+DEADLINE_ENV = medkit_test_watchdog.DEADLINE_ENV
 
 #: CTest's own default when a test carries no TIMEOUT property.
 CTEST_DEFAULT_TIMEOUT = 1500.0
@@ -212,6 +215,27 @@ def audit_package(build_dir, package):
                         f'kills it at {timeout:.0f}s, so it would be killed mid-wait and '
                         'the reason it could not get a domain would never print. Lower '
                         f'{WAIT_ENV} for this test.'
+                    )
+                # The runner stops the test at its deadline, prints the stacks
+                # and kills the tree. That only happens if ctest has not killed
+                # the runner first, so ctest's TIMEOUT must leave the grace.
+                deadline = env_value(props.get('ENVIRONMENT', []), DEADLINE_ENV)
+                grace = medkit_test_watchdog.KILL_GRACE
+                if deadline is None:
+                    failures.append(
+                        f'{package}: {name} goes through the domain wrapper but carries '
+                        f'no {DEADLINE_ENV}, so a hang ends with ctest killing the runner: '
+                        'no stacks, and its processes left running. Register it with one '
+                        "of the medkit_add_* helpers, which set the deadline from the test's "
+                        'own TIMEOUT.'
+                    )
+                elif float(deadline) + grace > timeout:
+                    failures.append(
+                        f'{package}: {name} has a deadline of {deadline}s but CTest kills '
+                        f'it at {timeout:.0f}s, less than the {grace}s the runner needs '
+                        'to print the stacks and stop the test. Its TIMEOUT was changed '
+                        'after the helpers set the deadline; set it in the CMakeLists.txt '
+                        'that registers the test.'
                     )
             continue
 

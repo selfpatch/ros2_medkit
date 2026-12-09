@@ -37,3 +37,5 @@ list(APPEND CMAKE_MODULE_PATH "${ros2_medkit_cmake_DIR}")
 include("${ros2_medkit_cmake_DIR}/ROS2MedkitTestDomain.cmake")
 cmake_language(DEFER CALL _medkit_register_domain_gate)
 cmake_language(DEFER CALL _medkit_set_domain_wait_budgets)
+# After the wait budgets: those are read from the TIMEOUT this one raises.
+cmake_language(DEFER CALL _medkit_set_test_deadlines)
