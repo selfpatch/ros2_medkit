@@ -78,8 +78,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -92,10 +91,9 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
           # Upgrade the image to the apt sync rosdep installs from: packages from two syncs can be ABI-incompatible.
-          apt-get upgrade -y
-          apt-get install -y ros-${{ matrix.ros_distro }}-test-msgs libyaml-cpp-dev libssl-dev
+          .github/scripts/apt-retry.sh upgrade -y
+          .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-test-msgs libyaml-cpp-dev libssl-dev
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
           # Skip nav2_msgs (vda5050_agent declares it; not available on all
@@ -104,7 +102,7 @@ jobs:
           # medkit packages have already been switched to QUIET + FOUND for
           # those find_package calls so the build degrades gracefully without
           # the linter packages installed.
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys='nav2_msgs ament_cmake_clang_format ament_cmake_clang_tidy'
 
       - name: Install asyncua (jazzy)
@@ -112,7 +110,7 @@ jobs:
         # without it. --user leaves the apt cryptography alone.
         if: matrix.ros_distro == 'jazzy'
         run: |
-          apt-get install -y python3-pip
+          .github/scripts/apt-retry.sh install -y python3-pip
           pip3 install --break-system-packages --user asyncua
 
       - name: Build ros2_medkit_opcua (and upstream deps)
@@ -450,8 +448,7 @@ jobs:
 
       - name: Install jq + asyncua (smoke test prerequisite)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y jq python3-pip
+          sudo .github/scripts/apt-retry.sh install -y jq python3-pip
           pip3 install --break-system-packages asyncua
 
       - name: Run alarm integration suite
@@ -506,8 +503,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -520,13 +516,12 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
           # openssl: cert generation. libssl-dev: encryption backend for both
           # the plugin's open62541pp and the fixture's static open62541.
-          apt-get install -y ros-jazzy-test-msgs libyaml-cpp-dev libssl-dev openssl
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs libyaml-cpp-dev libssl-dev openssl
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys='nav2_msgs ament_cmake_clang_format ament_cmake_clang_tidy'
 
       - name: Build gateway + OPC-UA plugin + fault_manager
@@ -589,8 +584,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -603,11 +597,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs libyaml-cpp-dev libssl-dev python3-pip
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs libyaml-cpp-dev libssl-dev python3-pip
           source /opt/ros/jazzy/setup.bash
           rosdep update
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys='nav2_msgs ament_cmake_clang_format ament_cmake_clang_tidy'
           # asyncua: the server of test_opcua_browse_path and the client of
           # test_alarm_server_smoke. --user leaves the apt cryptography alone.

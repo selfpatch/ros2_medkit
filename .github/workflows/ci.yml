@@ -70,8 +70,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -84,12 +83,11 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
           # Upgrade the image to the apt sync rosdep installs from: packages from two syncs can be ABI-incompatible.
-          apt-get upgrade -y
-          apt-get install -y ros-${{ matrix.ros_distro }}-test-msgs
+          .github/scripts/apt-retry.sh upgrade -y
+          .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-test-msgs
           if [ "${{ matrix.ros_distro }}" = "humble" ]; then
-            apt-get install -y ros-humble-rmw-cyclonedds-cpp
+            .github/scripts/apt-retry.sh install -y ros-humble-rmw-cyclonedds-cpp
           fi
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
@@ -99,7 +97,7 @@ jobs:
           # test runners from pulling in linter packages they never use. Also
           # defensive against transient binary-deb gaps on newly-released
           # distros.
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys "ament_cmake_clang_tidy ament_cmake_clang_format"
 
       - name: Build packages
@@ -247,8 +245,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         # Restore, never save. This job compiles a subset of the sources the distro's own
@@ -265,17 +262,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
           # Upgrade the image to the apt sync rosdep installs from: packages from two syncs can be ABI-incompatible.
-          apt-get upgrade -y
-          apt-get install -y ros-${{ matrix.ros_distro }}-test-msgs
+          .github/scripts/apt-retry.sh upgrade -y
+          .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-test-msgs
           if [ "${{ matrix.ros_distro }}" = "humble" ] || [ "${{ matrix.ros_distro }}" = "jazzy" ]; then
-            apt-get install -y ros-${{ matrix.ros_distro }}-rmw-cyclonedds-cpp
+            .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-rmw-cyclonedds-cpp
           fi
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
           # Same skip-keys as build-and-test: the linters run only in the Jazzy quality job.
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys "ament_cmake_clang_tidy ament_cmake_clang_format"
 
       - name: Build packages
@@ -388,8 +384,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         # Restore, never save, as in graph-watchdog: the distro's own sweep holds the objects of
@@ -403,17 +398,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
           # Upgrade the image to the apt sync rosdep installs from: packages from two syncs can be ABI-incompatible.
-          apt-get upgrade -y
+          .github/scripts/apt-retry.sh upgrade -y
           # libpq-dev and git: POSTGRES_SUPPORT needs libpq and fetches libpqxx at configure time.
-          apt-get install -y ros-${{ matrix.ros_distro }}-test-msgs libpq-dev git
+          .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-test-msgs libpq-dev git
           if [ "${{ matrix.ros_distro }}" = "humble" ] || [ "${{ matrix.ros_distro }}" = "jazzy" ]; then
-            apt-get install -y ros-${{ matrix.ros_distro }}-rmw-cyclonedds-cpp
+            .github/scripts/apt-retry.sh install -y ros-${{ matrix.ros_distro }}-rmw-cyclonedds-cpp
           fi
           source /opt/ros/${{ matrix.ros_distro }}/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y \
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y \
             --skip-keys "ament_cmake_clang_tidy ament_cmake_clang_format"
 
       - name: Build packages
@@ -509,8 +503,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -530,13 +523,12 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y \
+          .github/scripts/apt-retry.sh install -y \
             ros-jazzy-test-msgs \
             ros-jazzy-rmw-cyclonedds-cpp
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Build packages
         env:
@@ -631,8 +623,7 @@ jobs:
 
       - name: Install toolchain
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-9 cmake make ccache \
+          DEBIAN_FRONTEND=noninteractive .github/scripts/apt-retry.sh install -y --no-install-recommends g++-9 cmake make ccache \
             libsqlite3-dev libssl-dev nlohmann-json3-dev libyaml-cpp-dev
 
       - name: Restore ccache
@@ -770,8 +761,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -788,11 +778,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y lcov ros-jazzy-test-msgs
+          .github/scripts/apt-retry.sh install -y lcov ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -r -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -r -y
 
       - name: Build packages with coverage
         env:
@@ -918,10 +907,15 @@ jobs:
     steps:
       - name: Install tools
         run: |
-          apt-get update
           # gpg and curl are both required by the codecov action's dependency
           # check, which fails the step rather than skipping the upload.
-          apt-get install -y git lcov gpg curl
+          # Runs before checkout, so .github/scripts/apt-retry.sh is not there yet: same retry inline.
+          for attempt in 1 2 3 4; do
+            apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 install -y git lcov gpg curl && break
+            [ "$attempt" = 4 ] && exit 1
+            echo "apt-get install failed (attempt $attempt of 4), retrying in $((attempt * 30)) s" >&2
+            sleep $((attempt * 30))
+          done
 
       - name: Checkout repository
         uses: actions/checkout@v4

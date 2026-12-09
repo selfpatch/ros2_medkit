@@ -59,11 +59,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y clang-format ccache
+          .github/scripts/apt-retry.sh install -y clang-format ccache
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Restore ccache
         id: ccache
@@ -141,8 +140,7 @@ jobs:
 
       - name: Install ccache and clang-tidy
         run: |
-          apt-get update
-          apt-get install -y ccache clang-tidy
+          .github/scripts/apt-retry.sh install -y ccache clang-tidy
 
       - name: Restore ccache
         id: ccache
@@ -155,8 +153,7 @@ jobs:
 
       - name: Install clang-tidy-cache (ctcache)
         run: |
-          apt-get update
-          apt-get install -y python3-pip
+          .github/scripts/apt-retry.sh install -y python3-pip
           for attempt in 1 2 3; do pip3 install --break-system-packages git+https://github.com/matus-chochlik/ctcache.git@3880541496c7ce0d2e2830d2f525375078fe0b1f && break; [ "$attempt" = 3 ] && exit 1; echo "ctcache install attempt $attempt failed, retrying" >&2; sleep 5; done
           printf '#!/bin/sh\nexec clang-tidy-cache /usr/bin/clang-tidy "$@"\n' > /usr/local/bin/ctcache-wrapper
           chmod +x /usr/local/bin/ctcache-wrapper
@@ -172,11 +169,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Build (compile database only, no clang-tidy)
         env:
@@ -303,8 +299,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -317,11 +312,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Redirect heavy build output to /mnt
         run: |
@@ -522,8 +516,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         id: ccache
@@ -536,11 +529,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Redirect heavy build output to /mnt
         run: |
@@ -731,8 +723,7 @@ jobs:
 
       - name: Install ccache
         run: |
-          apt-get update
-          apt-get install -y ccache
+          .github/scripts/apt-retry.sh install -y ccache
 
       - name: Restore ccache
         # Restore, never save. This job compiles a subset of the sources
@@ -749,11 +740,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
-          apt-get install -y ros-jazzy-test-msgs
+          .github/scripts/apt-retry.sh install -y ros-jazzy-test-msgs
           source /opt/ros/jazzy/setup.bash
           for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
-          rosdep install --from-paths src --ignore-src -y
+          .github/scripts/apt-retry.sh -- rosdep install --from-paths src --ignore-src -y
 
       - name: Redirect heavy build output to /mnt
         run: |
