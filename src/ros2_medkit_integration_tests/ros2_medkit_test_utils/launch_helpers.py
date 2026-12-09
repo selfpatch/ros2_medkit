@@ -497,17 +497,37 @@ def full_feature_gateway_params(scripts_dir):
     # update routes are not supported and are left out of the document, so
     # the test update backend is loaded beside the graph provider.
     graph = graph_provider_params()
-    update_backend = os.path.join(
-        get_package_prefix('ros2_medkit_gateway'), 'lib',
-        'ros2_medkit_gateway', 'libtest_update_backend.so')
+    updates = update_backend_params()
     return {
-        'updates.enabled': True,
+        **updates,
         'scripts.scripts_dir': scripts_dir,
         'triggers.enabled': True,
         'locking.enabled': True,
         **graph,
-        'plugins': graph['plugins'] + ['test_update_backend'],
-        'plugins.test_update_backend.path': update_backend,
+        'plugins': graph['plugins'] + updates['plugins'],
+    }
+
+
+def update_backend_params():
+    """Return gateway parameters that turn updates on with the test backend.
+
+    The updates routes, and the sampler that triggers and cyclic subscriptions
+    on ``/updates`` use, exist only with an UpdateProvider plugin, so a test
+    that needs them loads ``libtest_update_backend.so``.
+
+    Returns
+    -------
+    dict
+        Parameter overrides for ``create_test_launch(gateway_params=...)``.
+        Merge ``plugins`` by hand when another plugin is loaded too.
+
+    """
+    return {
+        'updates.enabled': True,
+        'plugins': ['test_update_backend'],
+        'plugins.test_update_backend.path': os.path.join(
+            get_package_prefix('ros2_medkit_gateway'), 'lib',
+            'ros2_medkit_gateway', 'libtest_update_backend.so'),
     }
 
 
