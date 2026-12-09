@@ -30,7 +30,7 @@
 #   HUSARION_SIM_BAG_BEFORE        seconds recorded before the fault, default 10
 #   HUSARION_SIM_BAG_AFTER         seconds recorded after the fault, 0 to 60, default 10
 #                                  (the three window settings take up to 6 decimals, as 10, 8.5, .5 or .04)
-#   HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
+#   HUSARION_SIM_BAG_MAX_PER_FAULT whole number from 0 to 999999, bags kept per fault code, default 3, 0 = unlimited
 #   HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
 #   HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
 #   HUSARION_SIM_CLOCK_WAIT_S      whole seconds, 1 to 3600, the start waits for Gazebo's /clock, default 180
@@ -71,6 +71,13 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
   check_seconds HUSARION_SIM_BAG_BEFORE "${HUSARION_SIM_BAG_BEFORE:-10}" 'v > 0 && v <= 3600' 'above 0 and up to 3600'
   check_seconds HUSARION_SIM_BAG_AFTER "$BAG_AFTER" 'v <= 60' 'from 0 to 60'
   check_seconds HUSARION_SIM_BAG_COOLDOWN "${HUSARION_SIM_BAG_COOLDOWN:-10}" 'v >= 0 && v <= 3600' 'from 0 to 3600'
+  # The fault manager reads a negative limit as unlimited with a warning and stops on a fraction.
+  BAG_MAX="${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}"
+  if ! [[ $BAG_MAX =~ ^[0-9]{1,6}$ ]]; then
+    echo "HUSARION_SIM_BAG_MAX_PER_FAULT must be a whole number from 0 to 999999, got '$BAG_MAX'" >&2
+    exit 2
+  fi
+  BAG_MAX=$((10#$BAG_MAX))
 fi
 # A double parameter must read as a decimal number: 10 becomes 10.0, .04 stays 0.04 (6 decimals).
 ros_double() { # <seconds>
@@ -105,7 +112,10 @@ EOF
 
 # Gazebo publishes e_stop (its battery bridge is off); the system monitor publishes
 # system_status. The virtual UGV publishes the rest, the battery included, and takes fault
-# patches in /tmp/ugv_ctl (inject.sh).
+# patches in /tmp/ugv_ctl (inject.sh). The directory is in the container's writable layer, so a
+# restart finds the files of the run before: a patch whose inject.sh died, a hold, a claim.
+# The publisher creates the directory again when it starts.
+rm -rf /tmp/ugv_ctl
 VIRTUAL_STATE='{"publish": {"system": false, "e_stop": false}}'
 
 # On a stop, or when a process ends, PID 1 first stops the gateway, lets an open recording
@@ -266,7 +276,7 @@ if [ "${HUSARION_SIM_RECORD:-1}" = 1 ]; then
     -p snapshots.rosbag.storage_path:="${HUSARION_SIM_BAG_DIR:-/var/lib/husarion-sim/bags}"
     -p snapshots.rosbag.duration_sec:="$(ros_double "${HUSARION_SIM_BAG_BEFORE:-10}")"
     -p snapshots.rosbag.duration_after_sec:="$(ros_double "$BAG_AFTER")"
-    -p snapshots.rosbag.max_bags_per_fault:="${HUSARION_SIM_BAG_MAX_PER_FAULT:-3}"
+    -p snapshots.rosbag.max_bags_per_fault:="$BAG_MAX"
     -p snapshots.recapture_cooldown_sec:="$(ros_double "${HUSARION_SIM_BAG_COOLDOWN:-10}")"
   )
 fi

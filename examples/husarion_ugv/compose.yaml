@@ -34,7 +34,7 @@
 # HUSARION_SIM_RECORD            1 (default) or 0
 # HUSARION_SIM_BAG_BEFORE        seconds before the fault, default 10
 # HUSARION_SIM_BAG_AFTER         seconds after the fault, 0 to 60 (refused at start otherwise), default 10
-# HUSARION_SIM_BAG_MAX_PER_FAULT bags kept per fault code, default 3, 0 = unlimited
+# HUSARION_SIM_BAG_MAX_PER_FAULT whole number from 0 to 999999, bags kept per fault code, default 3, 0 = unlimited
 # HUSARION_SIM_BAG_COOLDOWN      seconds before the same fault is recorded again, default 10
 # HUSARION_SIM_GATEWAY_STOP_S    whole seconds, 1 to 10, the stop waits for the gateway to exit before it kills it, default 10
 # HUSARION_SIM_CLOCK_WAIT_S      whole seconds, 1 to 3600, the start waits for Gazebo's /clock, default 180

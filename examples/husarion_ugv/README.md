@@ -68,7 +68,7 @@ Environment variables of `docker compose`, or a `.env` file next to the compose 
 | `HUSARION_SIM_RECORD` | `1` | `0` turns recording off |
 | `HUSARION_SIM_BAG_BEFORE` | `10` | seconds recorded before the fault; a decimal number above 0 and up to 3600 with up to 6 decimals |
 | `HUSARION_SIM_BAG_AFTER` | `10` | seconds recorded after the fault; a decimal number from 0 to 60 with up to 6 decimals, any other value, and a value outside the range of the other two, stops the container at start with an error; the check runs only with `HUSARION_SIM_RECORD=1` |
-| `HUSARION_SIM_BAG_MAX_PER_FAULT` | `3` | bags kept per fault code, `0` is unlimited; the oldest goes first |
+| `HUSARION_SIM_BAG_MAX_PER_FAULT` | `3` | bags kept per fault code, a whole number from 0 to 999999 (digits only), `0` is unlimited; the oldest goes first; any other value stops the container at start with an error; the check runs only with `HUSARION_SIM_RECORD=1` |
 | `HUSARION_SIM_BAG_COOLDOWN` | `10` | seconds before the same fault is recorded again; a decimal number from 0 to 3600 with up to 6 decimals |
 | `HUSARION_SIM_GATEWAY_STOP_S` | `10` | whole seconds from 1 to 10 the stop waits for the gateway to exit before it kills it; any other value stops the container at start with an error |
 | `HUSARION_SIM_CLOCK_WAIT_S` | `180` | whole seconds from 1 to 3600 the start waits for Gazebo's `/clock`; when none arrives the container exits 1 and says so; any other value stops the container at start with an error |
@@ -203,7 +203,8 @@ recording that was open at the stop was not kept: it did not complete before the
 storing it failed during the stop, or the fault manager died in it; a write error that happened
 before the stop does not count. The stop is judged from the fault manager's log once more after the
 fault manager has exited, so a recording that fails or does not end as the fault manager stops
-exits 1 too. When any process of the
+exits 1 too. A start empties the control directory of the virtual UGV (`/tmp/ugv_ctl`), so a
+patch that `inject.sh` left when the container went down is not applied after the restart. When any process of the
 container ends by itself, the container stops the others the same way and exits with the status
 of the one that ended (1 when that was 0); its log says which one. `down -v` removes the volume
 and starts clean.
