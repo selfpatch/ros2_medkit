@@ -204,7 +204,9 @@ storing it failed during the stop, or the fault manager died in it; a write erro
 before the stop does not count. The stop is judged from the fault manager's log once more after the
 fault manager has exited, so a recording that fails or does not end as the fault manager stops
 exits 1 too. A start empties the control directory of the virtual UGV (`/tmp/ugv_ctl`), so a
-patch that `inject.sh` left when the container went down is not applied after the restart. When any process of the
+patch that `inject.sh` left when the container went down is not applied after the restart. A start also
+removes the fault manager's log and FIFOs of the run before, so a stop judges only the log of its own run.
+When any process of the
 container ends by itself, the container stops the others the same way and exits with the status
 of the one that ended (1 when that was 0); its log says which one. `down -v` removes the volume
 and starts clean.

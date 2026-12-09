@@ -816,7 +816,7 @@ heal
 ctl_leftovers() { # <restart|stop>: the files are in the directory when Medkit restarts, or stops and starts
   "${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
   printf '%s' "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}" \
-    | "${SIM[@]}" exec -T medkit sh -c 'cat >/tmp/ugv_ctl/0000.json; touch /tmp/ugv_ctl/hold /tmp/ugv_ctl/held /tmp/ugv_ctl/0001.claimed /tmp/ugv_ctl/leftover_marker; echo leftover >/tmp/ugv_ctl/latched_published' \
+    | "${SIM[@]}" exec -T medkit sh -c 'cat >/tmp/ugv_ctl/0000.json; touch /tmp/ugv_ctl/hold /tmp/ugv_ctl/held /tmp/ugv_ctl/0001.claimed /tmp/ugv_ctl/leftover_marker; echo leftover >/tmp/ugv_ctl/latched_published; mkfifo /tmp/fault_manager.leftover.fifo' \
     || die "the leftover files were not created"
   case "$1" in
     restart)
@@ -837,10 +837,35 @@ for how in restart stop; do
   ctl_leftovers "$how"
   check "after $how none of the leftover files is in the control directory" \
     "! ctl_has 0000.json && ! ctl_has 0000.claimed && ! ctl_has 0001.claimed && ! ctl_has hold && ! ctl_has held && ! ctl_has leftover_marker && ! \"\${SIM[@]}\" exec -T medkit grep -q leftover /tmp/ugv_ctl/latched_published"
+  check "after $how no FIFO of an earlier start remains" "! \"\${SIM[@]}\" exec -T medkit test -e /tmp/fault_manager.leftover.fifo"
   check "after $how a new patch is applied within its wait: nothing holds the publisher" \
     "INJECT_WAIT_S=10 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
   holds "after $how the fault of the leftover patch is not raised" 60 "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
 done
+
+# A stop while Medkit waits for /clock judges only a log the fault manager of this run wrote. The log of
+# the run before is in the container's writable layer with an open recording; docker cp puts it into the
+# stopped container, because a run that ends in a recording that stays open cannot be made on demand.
+# The file belongs to the container's user, as the one the fault manager's log copy wrote.
+MK_UID=$("${SIM[@]}" exec -T medkit id -u | tr -d '\r')
+"${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
+"${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+OLD_DIR=$(mktemp -d)
+echo "[fault_manager]: fault 'EARLIER_RUN_FAULT' confirmed, flushing buffer" >"$OLD_DIR/fault_manager.log"
+MK_CID=$("${SIM[@]}" ps -aq medkit)
+tar -C "$OLD_DIR" --owner="$MK_UID" --group="$MK_UID" -cf - fault_manager.log | docker cp - "$MK_CID:/tmp" \
+  || die "the log of the earlier run was not put in"
+rm -rf "$OLD_DIR"
+MK_SINCE=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+docker start "$MK_CID" >/dev/null || die "medkit did not start"
+wait_for "medkit waits for /clock with the log of an earlier run in place" 60 \
+  "docker logs --since $MK_SINCE $MK_CID 2>&1 | grep -q \"waiting for Gazebo's /clock\""
+docker stop -t 60 "$MK_CID" >/dev/null || die "medkit did not stop"
+check "a stop during the wait for /clock exits 0" "[ \"\$(docker inspect -f '{{.State.ExitCode}}' $MK_CID)\" = 0 ]"
+check "and does not judge the recording of the earlier run" "! docker logs --since $MK_SINCE $MK_CID 2>&1 | grep -q 'did not complete'"
+"${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
+"${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+medkit_back
 
 # inject.sh takes the drivers from the model of the running container. A container started as a Lynx
 # from an env file, with no variable in the caller's environment, accepts default and refuses front.
