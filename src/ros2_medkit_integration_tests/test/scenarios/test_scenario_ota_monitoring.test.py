@@ -38,7 +38,7 @@ import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
-from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.launch_helpers import create_test_launch, update_backend_params
 
 
 def generate_test_description():
@@ -47,9 +47,7 @@ def generate_test_description():
         demo_nodes=['temp_sensor'],
         fault_manager=True,
         fault_manager_params={'confirmation_threshold': -2},
-        gateway_params={
-            'updates.enabled': True,
-        },
+        gateway_params=update_backend_params(),
     )
 
 

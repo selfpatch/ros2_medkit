@@ -31,14 +31,14 @@ both. A request for a peer entity reaches the aggregator first, so:
   the aggregator instead of being forwarded to the peer.
 
 A second peer runs with ``locking.enabled: false``, ``data.enabled: false``,
-``triggers.enabled: false`` and ``faults.enabled: false``. Its App lists nothing the aggregator turns
-off, so nothing is dropped
-from its detail, and the capability list must come through whole. The
-aggregator serves triggers, so the other direction holds there: the App's
-``/docs`` at the aggregator lists only what both gateways serve (no
-``/triggers``), and the scoped ``/docs`` of its triggers answers 404. Its 404
-``x-medkit-resource-not-supported`` on ``GET /faults`` is an answer: the
-aggregator's global fault list does not name it as a failed peer.
+``triggers.enabled: false`` and ``faults.enabled: false``. Its App lists
+nothing the aggregator turns off, so nothing is dropped from its detail, and
+the capability list must come through whole. The aggregator serves triggers, so
+the other direction holds there: the App's ``/docs`` at the aggregator lists
+only what both gateways serve (no ``/triggers``), and the scoped ``/docs`` of
+its triggers answers 404. Its 404 ``x-medkit-resource-not-supported`` on
+``GET /faults`` is an answer: the aggregator's global fault list does not name
+it as a failed peer.
 
 A subscription and a trigger the first peer already holds on its App's data
 (created there directly, as before an aggregator restart with ``data`` off)
@@ -317,8 +317,9 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
                 'interval': 'slow', 'duration': 120})
             data_trigger = create('triggers', {
                 'resource': data_uri, 'trigger_condition': {'condition_type': 'OnChange'}})
-            for collection, hidden, shown in (
-                    ('cyclic-subscriptions', data_sub, logs_sub), ('triggers', data_trigger, None)):
+            cases = (('cyclic-subscriptions', data_sub, logs_sub),
+                     ('triggers', data_trigger, None))
+            for collection, hidden, shown in cases:
                 with self.subTest(collection=collection):
                     ids = [w['id'] for w in _get(
                         f'{PRIMARY_URL}/apps/{PEER_APP}/{collection}')['items']]

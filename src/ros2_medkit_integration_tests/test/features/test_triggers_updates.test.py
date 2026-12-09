@@ -15,11 +15,10 @@
 
 """Feature tests for triggers on update status changes.
 
-Validates trigger CRUD operations on the updates collection. Since the
-UpdateManager requires a loaded backend plugin to actually produce status
-changes, this test focuses on CRUD correctness (create, list, get,
-update lifetime, delete) which works independently of whether a backend
-is loaded.
+Validates trigger CRUD operations on the updates collection (create, list,
+get, update lifetime, delete). The updates sampler exists only with an
+UpdateProvider plugin (without one, creating the trigger answers 501), so the
+test update backend is loaded; status changes themselves are not exercised.
 
 """
 
@@ -31,16 +30,14 @@ import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
-from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.launch_helpers import create_test_launch, update_backend_params
 
 
 def generate_test_description():
     return create_test_launch(
         demo_nodes=['temp_sensor'],
         fault_manager=False,
-        gateway_params={
-            'updates.enabled': True,
-        },
+        gateway_params=update_backend_params(),
     )
 
 
