@@ -24,6 +24,7 @@ Two hangs this removes, both of which look like a product hang in a test log:
 """
 
 import collections
+import ctypes
 import os
 import re
 import signal
@@ -39,6 +40,8 @@ _POLL_SEC = 0.05
 # After SIGKILL the group is gone within milliseconds; this only bounds a stuck kernel.
 _KILL_WAIT_SEC = 5.0
 _READER_JOIN_SEC = 5.0
+_PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def _write_stderr(text):
@@ -79,7 +82,7 @@ class ManagedProcess:
     """
 
     def __init__(self, command, *, env=None, name=None, echo=True, stop_timeout=20.0,
-                 stop_signal=signal.SIGTERM, tail_lines=60):
+                 stop_signal=signal.SIGTERM, tail_lines=60, die_with_parent=True):
         self.command = [str(part) for part in command]
         self.env = env
         self.name = name or os.path.basename(self.command[0])
@@ -87,6 +90,7 @@ class ManagedProcess:
         self.stop_timeout = stop_timeout
         self.stop_signal = stop_signal
         self.tail_lines = tail_lines
+        self.die_with_parent = die_with_parent
         self.eof_at = None  # time.monotonic() when the output reached its end
         self._proc = None
         self._lines = []
@@ -96,16 +100,42 @@ class ManagedProcess:
     # -- lifetime ---------------------------------------------------------------
 
     def start(self):
+        parent = os.getpid()
+
+        def die_with_parent():
+            # SIGKILL the child when the thread that started it dies, so a test
+            # killed by its runner leaves no child behind. Only the child gets
+            # it: a grandchild (the node under `ros2 run`) is left to stop().
+            _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+            if os.getppid() != parent:  # the parent died before prctl
+                os.kill(os.getpid(), signal.SIGKILL)
+
         self._proc = subprocess.Popen(
             self.command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, env=self.env, start_new_session=True)
+            stderr=subprocess.STDOUT, env=self.env, start_new_session=True,
+            preexec_fn=die_with_parent if self.die_with_parent else None)
         self._reader = threading.Thread(
             target=self._read, name=f'output of {self.name}', daemon=True)
         self._reader.start()
         return self
 
     def __enter__(self):
-        return self.start()
+        self.start()
+        try:
+            self.on_started()
+        except BaseException:
+            # __exit__ does not run when __enter__ raises: stop the group here.
+            self.stop()
+            _write_stderr(self.tail_report())
+            raise
+        return self
+
+    def on_started(self):
+        """Run by __enter__ after start(), for a subclass's start-up checks.
+
+        When it raises, the process group is stopped before the error leaves
+        the with statement.
+        """
 
     def __exit__(self, exc_type, exc, tb):
         self.stop()
@@ -168,8 +198,12 @@ class ManagedProcess:
         return rc
 
     def _signal_group(self, signum):
-        # A session of its own makes the child the group leader: pgid == pid. The pid
-        # stays reserved until the child is reaped, which happens only in _group_gone.
+        # A session of its own makes the child the group leader: pgid == pid. Linux does
+        # not reuse a pid while it is still the id of a group with a member. Once the
+        # child is reaped and no member is left, the number may belong to a new
+        # process, so do not signal it.
+        if self._proc.poll() is not None and not _live_members(self._proc.pid):
+            return
         try:
             os.killpg(self._proc.pid, signum)
         except ProcessLookupError:
@@ -213,6 +247,9 @@ class ManagedProcess:
 
     def wait_exit(self, timeout):
         """Wait for the child to exit and its output to end; return the exit code, or None."""
+        return self._wait_exit(timeout)
+
+    def _wait_exit(self, timeout):
         deadline = time.monotonic() + timeout
         try:
             rc = self._proc.wait(timeout=timeout)
@@ -264,7 +301,7 @@ class ManagedProcess:
         """
         seen = self.wait_for_line(pattern, timeout)
         if seen is None and self.eof_at is not None:
-            return None, self.wait_exit(exit_timeout)
+            return None, self._wait_exit(exit_timeout)
         return seen, None
 
     @property

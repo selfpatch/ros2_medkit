@@ -343,11 +343,9 @@ class _Gateway(ManagedProcess):
         self.rc = None
         self.ready = False
 
-    def __enter__(self):
-        super().__enter__()
+    def on_started(self):
         seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
         self.ready = seen is not None
-        return self
 
 
 MALFORMED = (

@@ -287,11 +287,9 @@ class _Gateway(ManagedProcess):
         resp = requests.get(f'{SWEEP_BASE_URL}/health', timeout=15)
         self.testcase.assertIn(resp.status_code, (200, 401, 403))
 
-    def __enter__(self):
-        super().__enter__()
+    def on_started(self):
         seen, self.rc = self.wait_for_line_or_exit(re.escape(READY_LINE), self.timeout)
         self.ready = seen is not None
-        return self
 
     def __exit__(self, exc_type, exc, tb):
         super().__exit__(exc_type, exc, tb)
