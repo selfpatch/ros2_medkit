@@ -185,11 +185,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("sse.max_clients", 2);
   declare_parameter("sse.max_subscriptions", 100);  // Maximum active cyclic subscriptions across all entities
   declare_parameter("sse.max_duration_sec", 3600);  // Maximum subscription duration in seconds (1 hour default)
-  // Comment interval on an idle SSE stream. It is also how long the server
-  // takes to notice a client has gone, because a closed socket is discovered
-  // on the next write - which on an aggregating gateway is how long a relay
-  // keeps a slot on a peer after nobody is watching. Shorten it behind a proxy
-  // that drops idle connections sooner than 30 s.
+  // Comment interval on an idle fault stream. Socket liveness is checked
+  // separately, so a detected disconnect does not need to wait for a keepalive.
+  // Shorten it behind a proxy that drops idle connections sooner than 30 s.
   declare_parameter("sse.keepalive_interval_sec", 30);
 
   // Log management parameters

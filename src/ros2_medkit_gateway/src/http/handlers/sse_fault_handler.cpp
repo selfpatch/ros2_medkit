@@ -503,8 +503,9 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       }
     }
 
-    // Wait for new events or keepalive timeout
-    const auto timeout = keepalive_interval_;
+    // Check idle sockets independently of the wire keepalive cadence. The
+    // probe uses httplib's socket liveness check, not another SSE write.
+    constexpr auto disconnect_check_interval = std::chrono::milliseconds(250);
 
     while (true) {
       // A peer that appeared or went away since the last wakeup. Cheap - a
@@ -523,12 +524,30 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
         // Predicate form: an event enqueued between the last flush and this
         // wait already spent its notify_all while nobody was waiting; a plain
         // wait_for would sleep the full keepalive interval on top of it.
-        const bool woke = queue_cv_.wait_for(lock, timeout, [this, &last_event_id, relay_peers] {
-          return shutdown_flag_.load() || has_pending_locked(last_event_id, relay_peers);
-        });
+        const auto keepalive_deadline = std::chrono::steady_clock::now() + keepalive_interval_;
+        bool woke = false;
+        while (true) {
+          const auto deadline =
+              std::min(keepalive_deadline, std::chrono::steady_clock::now() + disconnect_check_interval);
+          woke = queue_cv_.wait_until(lock, deadline, [this, &last_event_id, relay_peers] {
+            return shutdown_flag_.load() || has_pending_locked(last_event_id, relay_peers);
+          });
 
-        if (shutdown_flag_.load()) {
-          return false;  // Handler is shutting down
+          if (shutdown_flag_.load()) {
+            return false;  // Handler is shutting down
+          }
+          if (woke || std::chrono::steady_clock::now() >= keepalive_deadline) {
+            break;
+          }
+
+          // A socket check can block on the transport's write timeout, so
+          // never hold the queue lock across it. Keep the original deadline
+          // so these checks neither reset the keepalive nor send extra frames.
+          lock.unlock();
+          if (!sink.is_writable()) {
+            return false;  // Client disconnected / socket no longer writable
+          }
+          lock.lock();
         }
 
         pending = collect_pending();

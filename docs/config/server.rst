@@ -891,7 +891,7 @@ Configure limits for SSE-based streaming (fault events and cyclic subscriptions)
    * - ``sse.keepalive_interval_sec``
      - int
      - ``30``
-     - How often an idle stream writes a keepalive comment. This is also how long a client that has gone away stays counted against ``sse.max_clients``, because a closed connection is only noticed on the next write: a gateway whose clients come and go faster than this interval can refuse a stream for a slot nobody is using. Lower it where streams are short-lived, at the cost of more traffic on idle ones. Range: 1-3600, clamped with a warning.
+     - How often an idle fault stream writes a keepalive comment. Idle fault streams check socket writability every 250 ms (without sending extra frames), so locally observable disconnects can release their slots without waiting for a keepalive. Shorten the keepalive interval behind a proxy that drops idle connections sooner than 30 s. Range: 1-3600, clamped with a warning.
 
 Example:
 

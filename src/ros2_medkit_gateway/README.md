@@ -1453,7 +1453,7 @@ falls back to the `Ros2TopicDataProvider` default of 8.
 
 | Parameter        | Type | Default | Description                                                                |
 | ---------------- | ---- | ------- | -------------------------------------------------------------------------- |
-| `sse.max_clients` | int  | `10`    | Maximum concurrent SSE connections. Prevents resource exhaustion attacks. Returns 503 when limit reached. |
+| `sse.max_clients` | int  | `2`     | Maximum concurrent SSE connections. Returns 503 when limit reached. Increase `server.http_thread_pool_size` to cover `sse.max_clients + data_provider.cold_wait_cap` when raising this limit. |
 
 #### Native Sampling
 

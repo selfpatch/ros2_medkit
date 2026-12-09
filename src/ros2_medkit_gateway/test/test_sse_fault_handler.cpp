@@ -29,6 +29,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "../src/openapi/route_registry.hpp"
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_id_index.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
@@ -593,6 +594,20 @@ TEST_F(SSEFaultHandlerTest, StreamSendsKeepaliveCommentAfterTimeout) {
   EXPECT_EQ(fast_handler.connected_clients(), 0u);
 }
 
+TEST_F(SSEFaultHandlerTest, DisconnectChecksDoNotShortenKeepaliveInterval) {
+  constexpr auto interval = 750ms;
+  auto tracker = std::make_shared<SSEClientTracker>(1);
+  SSEFaultHandler handler(*ctx_, tracker, interval);
+
+  httplib::Response res;
+  handler.handle_stream(make_stream_request("127.0.0.1"), res);
+
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(read_stream_once(res, 1), ":keepalive\n\n");
+  EXPECT_GE(std::chrono::steady_clock::now() - start, interval);
+  release_stream(res);
+}
+
 TEST_F(SSEFaultHandlerTest, NonPositiveKeepaliveOverrideLogsWarning) {
   testing::internal::CaptureStderr();
   {
@@ -928,6 +943,71 @@ TEST_F(SSEFaultHandlerTest, DisconnectReleasesTrackedClientSlot) {
   release_stream(res, false);
 
   EXPECT_EQ(handler_->connected_clients(), 0u);
+}
+
+TEST_F(SSEFaultHandlerTest, IdleSocketDisconnectFreesSlotBeforeKeepalive) {
+  auto tracker = std::make_shared<SSEClientTracker>(1);
+  SSEFaultHandler handler(*ctx_, tracker, 30s);
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "IDLE_DISCONNECT", 10));
+  ASSERT_EQ(handler.events_received(), 1u);
+
+  // Exercise the typed route used by RestServer, including its real chunked
+  // content provider and the tracker-release guard.
+  ros2_medkit_gateway::openapi::RouteRegistry registry;
+  registry.sse("/faults/stream", [&handler](ros2_medkit_gateway::http::TypedRequest req) {
+    return handler.sse_stream(req);
+  });
+  httplib::Server server;
+  registry.register_all(server, "/api/v1");
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread server_thread([&server] {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+
+  auto connect_and_disconnect = [&] {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(5, 0);
+    int status = 0;
+    std::string received;
+    // Read a replayed event before disconnecting so the server is already
+    // inside the stream loop, rather than racing its first invocation.
+    auto result = client.Get(
+        "/api/v1/faults/stream",
+        [&status](const httplib::Response & response) {
+          status = response.status;
+          return status == 200;
+        },
+        [&received](const char * data, size_t size) {
+          received.append(data, size);
+          return received.find("\n\n") == std::string::npos;
+        });
+    client.stop();
+    EXPECT_EQ(status, 200);
+    EXPECT_NE(received.find("IDLE_DISCONNECT"), std::string::npos);
+    EXPECT_EQ(result.error(), httplib::Error::Canceled);
+  };
+
+  auto expect_slot_released = [&] {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (handler.connected_clients() != 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_EQ(handler.connected_clients(), 0u);
+  };
+
+  // No further faults are published. A reconnect must succeed well before the
+  // 30-second keepalive deadline, even with only one slot.
+  connect_and_disconnect();
+  expect_slot_released();
+  connect_and_disconnect();
+  expect_slot_released();
+
+  // Non-fatal assertions above ensure cleanup also runs on the buggy code.
+  handler.request_shutdown();
+  server.stop();
+  server_thread.join();
 }
 
 TEST_F(SSEFaultHandlerTest, TwoHandlersShareOneSource) {
