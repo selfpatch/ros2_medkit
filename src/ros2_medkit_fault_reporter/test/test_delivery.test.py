@@ -90,7 +90,8 @@ class Output(ManagedProcess):
 
 
 class Manager(Output):
-    """A fault_manager_node process named name, so its services are /<name>/...
+    """
+    A fault_manager_node process named name, so its services are /<name>/...
 
     kill() is SIGKILL, which also ends a stopped process: requests it has not read are lost.
     """
