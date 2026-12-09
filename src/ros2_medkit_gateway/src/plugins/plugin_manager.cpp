@@ -32,6 +32,13 @@ const log::Logger & logger() {
   static const log::Logger instance("plugin_manager");
   return instance;
 }
+
+using DescribeRoutesFn = openapi::RouteDescriptions (*)();
+
+DescribeRoutesFn find_route_describer(void * handle) {
+  // In-process plugins have no dlopen handle. Do not search global symbols.
+  return handle ? reinterpret_cast<DescribeRoutesFn>(dlsym(handle, "describe_plugin_routes")) : nullptr;
+}
 }  // namespace
 
 void PluginManager::setup_plugin_logging(GatewayPlugin & plugin) {
@@ -364,6 +371,7 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
     if (!lp.load_result.plugin || !cache_routes_locked(lp)) {
       continue;
     }
+    size_t mounted_routes = 0;
     for (auto & route : lp.routes) {
       std::string full_pattern = api_prefix + "/" + route.pattern;
       auto handler_fn = route.handler;  // capture by value for lambda
@@ -398,7 +406,18 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
       } else {
         MEDKIT_LOG_WARN(logger(), "Plugin '%s' registered route with unknown method '%s' - skipping",
                         lp.load_result.plugin->name().c_str(), route.method.c_str());
+        continue;
       }
+      ++mounted_routes;
+    }
+    // Check the cached routes at startup, not on every /docs or root request.
+    // Only warn; older plugins without descriptions remain callable.
+    if (mounted_routes > 0 && !find_route_describer(lp.load_result.dl_handle())) {
+      MEDKIT_LOG_WARN(
+          logger(),
+          "Plugin '%s' registers %zu route(s) without OpenAPI documentation (missing describe_plugin_routes "
+          "export)",
+          lp.load_result.plugin->name().c_str(), mounted_routes);
     }
   }
 }
@@ -728,16 +747,10 @@ std::vector<openapi::RouteDescriptions> PluginManager::collect_route_description
       continue;
     }
 
-    void * handle = lp.load_result.dl_handle();
-    if (!handle) {
-      continue;
-    }
-
     // Check for optional describe_plugin_routes symbol
-    using DescribeFn = openapi::RouteDescriptions (*)();
-    auto fn = reinterpret_cast<DescribeFn>(dlsym(handle, "describe_plugin_routes"));
+    auto fn = find_route_describer(lp.load_result.dl_handle());
     if (!fn) {
-      continue;  // Plugin doesn't export route descriptions - skip silently
+      continue;  // Any undocumented mounted routes were reported at registration.
     }
 
     try {

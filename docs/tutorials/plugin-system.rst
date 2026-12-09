@@ -511,6 +511,9 @@ Documenting a Plugin Route
 mounted straight onto the HTTP server by ``PluginManager``, so the gateway's
 ``RouteRegistry`` - the source of the OpenAPI document - knows nothing about it,
 and a client reading ``GET /api/v1/docs`` sees no trace of it.
+At startup, the gateway warns if a plugin mounts routes but has no description
+export, naming the plugin and the number of undocumented routes. The routes
+remain callable; plugins that mount no routes need no export.
 
 Export the optional C symbol ``describe_plugin_routes`` to fix that. The gateway
 resolves it with ``dlsym`` for each loaded plugin, skipping any that does not
