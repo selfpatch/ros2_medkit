@@ -1,0 +1,14 @@
+# Every exemption from test-waits.yml names its rule and says why. Semgrep's own
+# `nosem` hides every rule on its line, this one too, so CI runs this file in a
+# second scan with --disable-nosem.
+rules:
+  - id: medkit-test-exemption-without-reason
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+    message: >-
+      An exemption needs the rule id and a reason, as in
+      `nosemgrep: medkit-test-sleep-outside-loop -- paces the fake publisher`.
+    # nosem or nosemgrep not followed by ": <rule-id>[, <rule-id>] -- <reason>".
+    pattern-regex: '(?<![\w-])nosem(?:grep)?\b(?!:[ \t]*[\w.-]+(?:[ \t]*,[ \t]*[\w.-]+)*[ \t]+--[ \t]+\S)[^\n]*'

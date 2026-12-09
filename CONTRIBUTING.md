@@ -159,6 +159,17 @@ them, and cancels and joins before any node leaves, so the two never overlap.
 A fixture may still add its nodes in `SetUp()` as long as it does so before the
 spin thread starts and removes them after joining it.
 
+#### Tests wait on events, not on time
+
+A test that sleeps a fixed time is too slow on an idle machine and too fast on a loaded CI runner. The `test-wait-gate` job in the Quality workflow runs [Semgrep](https://semgrep.dev) with the rules in `.semgrep/test-waits.yml` over the lines a pull request adds to test code, and fails on:
+
+- `time.sleep`, `sleep_for`, `sleep_until` or `usleep` that is not in a polling loop: one whose condition reads the state, not only a clock or a counter, or that has an `if` that breaks or returns. `for _ in range(3): time.sleep(1)` and `while time.monotonic() < end: time.sleep(0.4)` are fixed waits and fail;
+- `communicate()`, `wait()` or `subprocess.run` with no timeout or `timeout=None` (`wait()` right after `kill()` is fine);
+- a `TimerAction` start delay in a launch test;
+- a port taken from a socket bound to port 0 and then closed.
+
+Each message names what to use instead: `ros2_medkit_test_utils.ros_graph.wait_until`, `wait_for_publishers`, `probe_service`, `entity_cache.wait_refresh_passes`, `medkit_test_harness.ManagedProcess`, `constants.get_test_port`. A line that is not a wait, such as a slow fake or pacing, carries `# nosemgrep: <rule-id> -- <reason>` (`// nosemgrep: ...` in C++); a `nosem` or `nosemgrep` without a rule id and a reason fails too (`.semgrep/exemptions.yml`). Existing waits are not reported, but Semgrep matches a finding to the base by its text: a wait moved to another file or copied counts as new and needs the comment. Shell scripts are not checked. To run it locally: `pip install semgrep==1.188.0`, `base=$(git merge-base origin/main HEAD)`, then `semgrep scan --config .semgrep/test-waits.yml --baseline-commit $base .` and `semgrep scan --disable-nosem --config .semgrep/exemptions.yml --baseline-commit $base .`
+
 #### Code Coverage
 
 Run from the workspace root. This mirrors the measurement pipeline of the CI
