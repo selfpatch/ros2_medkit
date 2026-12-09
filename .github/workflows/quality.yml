@@ -325,8 +325,8 @@ jobs:
           # test_test_watchdog runs its py-spy case only when it is there.
           # --break-system-packages: PEP 668 on Noble and later; the pip of
           # Jammy (Humble) does not know the flag and does not need it.
-          python3 -m pip install --break-system-packages py-spy==0.4.0 \
-            || python3 -m pip install py-spy==0.4.0
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
@@ -571,8 +571,8 @@ jobs:
           # test_test_watchdog runs its py-spy case only when it is there.
           # --break-system-packages: PEP 668 on Noble and later; the pip of
           # Jammy (Humble) does not know the flag and does not need it.
-          python3 -m pip install --break-system-packages py-spy==0.4.0 \
-            || python3 -m pip install py-spy==0.4.0
+          python3 -m pip install --break-system-packages py-spy==0.4.4 \
+            || python3 -m pip install py-spy==0.4.4
 
       - name: Restore ccache
         id: ccache
