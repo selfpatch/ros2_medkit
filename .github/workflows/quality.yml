@@ -35,6 +35,73 @@ jobs:
         id: classify
         run: ./scripts/ci_code_changed.sh >> "$GITHUB_OUTPUT"
 
+  # Test code must wait on events, not on time. Only the lines this change adds
+  # are checked (--baseline-commit). Semgrep matches findings to the base by
+  # their text, so a moved or copied wait counts as new. The rules and how to
+  # exempt a line are in .semgrep/.
+  test-wait-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Semgrep
+        run: python -m pip install --retries 5 semgrep==1.188.0
+
+      # Each `ruleid:` fixture line must match and each `ok:` line must not. Run
+      # from a plain directory: semgrep --test fails on a path under a dot
+      # directory (1.188.0). --test applies nosem, so the exemption fixtures are
+      # checked by a scan with --disable-nosem on a copy under test/ (the rule's
+      # include path).
+      - name: The rules match their fixtures
+        run: |
+          mkdir "$RUNNER_TEMP/rules" "$RUNNER_TEMP/test"
+          cp .semgrep/test-waits.* .semgrep/exemptions.yml "$RUNNER_TEMP/rules/"
+          cp .semgrep/exemptions.py "$RUNNER_TEMP/test/"
+          cd "$RUNNER_TEMP"
+          semgrep --metrics=off --test rules
+          semgrep scan --metrics=off --quiet --disable-nosem --json \
+            --config rules/exemptions.yml test/exemptions.py > exemptions.json
+          python - <<'EOF'
+          import json
+          found = sorted(r['start']['line'] for r in json.load(open('exemptions.json'))['results'])
+          lines = open('test/exemptions.py').read().splitlines()
+          want = [i + 2 for i, line in enumerate(lines) if 'ruleid: medkit-test-exemption' in line]
+          assert found == want, f'exemption rule matched lines {found}, fixtures expect {want}'
+          print(f'exemption rule: {len(want)} expected lines matched')
+          EOF
+
+      - name: Check the lines this change adds
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            pull_request) base=$(git merge-base "$PR_BASE" HEAD) ;;
+            merge_group) base="$QUEUE_BASE" ;;
+            *) base="$PUSH_BEFORE" ;;
+          esac
+          # A new branch has no before commit; a force push can drop it.
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::warning::No base commit ($base) to compare with; the wait gate checked nothing."
+            exit 0
+          fi
+          rc=0
+          semgrep scan --metrics=off --error --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
+          # nosem hides every rule on its line, so the reason check runs without it.
+          semgrep scan --metrics=off --error --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          exit $rc
+
   # Runs on docs-only changes too: some linter-labelled tests read docs/api and
   # the gateway design docs.
   format-lint:
@@ -912,7 +979,7 @@ jobs:
   # stays out: it is advisory.
   quality-ok:
     if: always()
-    needs: [changes, format-lint, sanitizer-asan, sanitizer-tsan, sanitizer-graph-watchdog]
+    needs: [changes, test-wait-gate, format-lint, sanitizer-asan, sanitizer-tsan, sanitizer-graph-watchdog]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -941,6 +1008,7 @@ jobs:
     # Every other job, so all their minutes are final.
     needs:
       - changes
+      - test-wait-gate
       - format-lint
       - clang-tidy
       - sanitizer-asan
