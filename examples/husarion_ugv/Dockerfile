@@ -20,19 +20,18 @@
 FROM base
 ARG HUSARION_UGV_ROS_TAG=2.3.2
 USER root
+# apt-retry.sh (from the base image) refreshes the package index and retries when a mirror is mid-sync.
 # hadolint ignore=DL3008
-RUN apt-get update -qq >/dev/null \
- && apt-get install -y -qq --no-install-recommends libyaml-cpp-dev \
+RUN apt-retry.sh install -y -qq --no-install-recommends libyaml-cpp-dev \
       ros-jazzy-husarion-ugv-msgs ros-jazzy-generate-parameter-library ros-jazzy-diagnostic-updater \
-      ros-jazzy-realtime-tools >/dev/null \
+      ros-jazzy-realtime-tools \
  && rm -rf /var/lib/apt/lists/*
 # Message packages of the topics Gazebo's ros2_control publishes: controller_manager_msgs
 # (controller_manager/activity), pal_statistics_msgs (statistics and introspection_data),
 # control_msgs (dynamic_joint_states). The gateway and the fault manager need them to decode.
 # hadolint ignore=DL3008
-RUN apt-get update -qq >/dev/null \
- && apt-get install -y -qq --no-install-recommends ros-jazzy-controller-manager-msgs \
-      ros-jazzy-pal-statistics-msgs ros-jazzy-control-msgs >/dev/null \
+RUN apt-retry.sh install -y -qq --no-install-recommends ros-jazzy-controller-manager-msgs \
+      ros-jazzy-pal-statistics-msgs ros-jazzy-control-msgs \
  && rm -rf /var/lib/apt/lists/*
 # The system monitor is not in the Gazebo image and not released as a package, so it is built
 # from husarion_ugv_ros at the tag of the Gazebo image.
