@@ -794,19 +794,53 @@ holds "the withdrawn patch does not apply when the simulation runs again" 40 "fa
 HELD_OUT=$(mktemp)
 (
   rc=0
-  INJECT_WAIT_S=3 inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}" >"$HELD_OUT" 2>&1 || rc=$?
+  INJECT_WAIT_S=10 inject "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}" >"$HELD_OUT" 2>&1 || rc=$?
   echo "rc=$rc" >>"$HELD_OUT"
 ) &
 HELD_PID=$!
 wait_for "the publisher claimed the patch and holds it" 30 "\"\${SIM[@]}\" exec -T medkit test -e /tmp/ugv_ctl/held"
 wait_for "inject.sh is past its wait and knows the publisher has the patch" 30 "grep -q 'has the patch' $HELD_OUT"
+HELD_FROM=$(date +%s%N)
 check "the claimed patch is not applied while it is held" "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
 "${SIM[@]}" exec -T medkit rm /tmp/ugv_ctl/hold || die "the hold file was not removed"
+log "hold case: $((($(date +%s%N) - HELD_FROM) / 1000000)) ms from the line \"has the patch\" to the removed hold file, inject.sh waits 10 s"
 wait $HELD_PID
 check "inject.sh reports the claimed patch as applied and exits 0" "grep -q 'took the patch as the wait ended' $HELD_OUT && grep -qx 'rc=0' $HELD_OUT"
 wait_for "the claimed patch applied: ${DRV_CODE}_OVERHEAT is confirmed" 30 "[ \"\$(fault_status $DRV_ID ${DRV_CODE}_OVERHEAT)\" = CONFIRMED ]"
 rm -f "$HELD_OUT"
 heal
+
+# The control directory is in the container's writable layer. What a restart finds there is not
+# applied or held: a patch whose inject.sh died, a hold, and the files of a claim. The files are put in
+# while the simulation stands still, the way inject.sh leaves a patch when the publisher takes nothing.
+ctl_leftovers() { # <restart|stop>: the files are in the directory when Medkit restarts, or stops and starts
+  "${SIM[@]}" pause gazebo >/dev/null 2>&1 || die "the Gazebo container did not pause"
+  printf '%s' "{\"drivers\": {\"$DRV\": {\"fault_flag\": {\"overheat\": true}}}}" \
+    | "${SIM[@]}" exec -T medkit sh -c 'cat >/tmp/ugv_ctl/0000.json; touch /tmp/ugv_ctl/hold /tmp/ugv_ctl/held /tmp/ugv_ctl/0001.claimed /tmp/ugv_ctl/leftover_marker; echo leftover >/tmp/ugv_ctl/latched_published' \
+    || die "the leftover files were not created"
+  case "$1" in
+    restart)
+      "${SIM[@]}" restart medkit >/dev/null 2>&1 || die "medkit did not restart"
+      "${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
+      ;;
+    stop)
+      "${SIM[@]}" stop medkit >/dev/null 2>&1 || die "medkit did not stop"
+      # up waits for Gazebo to be healthy, which a paused container is not.
+      "${SIM[@]}" unpause gazebo >/dev/null 2>&1 || die "the Gazebo container did not unpause"
+      "${SIM[@]}" up -d medkit >/dev/null 2>&1 || die "medkit did not start again"
+      ;;
+  esac
+  medkit_back
+}
+ctl_has() { "${SIM[@]}" exec -T medkit test -e "/tmp/ugv_ctl/$1"; }
+for how in restart stop; do
+  ctl_leftovers "$how"
+  check "after $how none of the leftover files is in the control directory" \
+    "! ctl_has 0000.json && ! ctl_has 0000.claimed && ! ctl_has 0001.claimed && ! ctl_has hold && ! ctl_has held && ! ctl_has leftover_marker && ! \"\${SIM[@]}\" exec -T medkit grep -q leftover /tmp/ugv_ctl/latched_published"
+  check "after $how a new patch is applied within its wait: nothing holds the publisher" \
+    "INJECT_WAIT_S=10 inject '{\"drivers\": {\"$DRV\": {\"voltage\": 41.5}}}'"
+  holds "after $how the fault of the leftover patch is not raised" 60 "fault_not $DRV_ID ${DRV_CODE}_OVERHEAT CONFIRMED"
+done
 
 # inject.sh takes the drivers from the model of the running container. A container started as a Lynx
 # from an env file, with no variable in the caller's environment, accepts default and refuses front.
@@ -1042,6 +1076,20 @@ check "a clock wait that is not a number is refused at start" "refused HUSARION_
 check "a clock wait of 20 digits is refused at start" "refused HUSARION_SIM_CLOCK_WAIT_S 18446744073709551617"
 check "a cooldown past the upper bound is refused at start" "refused HUSARION_SIM_BAG_COOLDOWN 3601"
 check "a pre-fault window past the upper bound is refused at start" "refused HUSARION_SIM_BAG_BEFORE 99999999999999999999"
+check "a negative bag limit is refused at start" "refused HUSARION_SIM_BAG_MAX_PER_FAULT -1"
+check "a fractional bag limit is refused at start" "refused HUSARION_SIM_BAG_MAX_PER_FAULT 3.5"
+check "a bag limit that is not a number is refused at start" "refused HUSARION_SIM_BAG_MAX_PER_FAULT abc"
+check "a bag limit of 1000000 is refused at start" "refused HUSARION_SIM_BAG_MAX_PER_FAULT 1000000"
+check "a bag limit of 20 digits is refused at start" "refused HUSARION_SIM_BAG_MAX_PER_FAULT 18446744073709551617"
+# A setting that passes the checks lets the start go on to the wait for /clock (no Gazebo, no network).
+accepted() { # <setting> <value>
+  (export "$1=$2"; clock_wait_start 3600)
+  wait_for "a start with $1=$2 passes the checks and waits for /clock" 60 "docker logs $CLOCK_NAME 2>&1 | grep -q \"waiting for Gazebo's /clock\""
+  docker stop -t 20 "$CLOCK_NAME" >/dev/null
+  docker rm -f "$CLOCK_NAME" >/dev/null
+}
+accepted HUSARION_SIM_BAG_MAX_PER_FAULT 0
+accepted HUSARION_SIM_BAG_MAX_PER_FAULT 999999
 export HUSARION_SIM_BAG_BEFORE=$DEFAULT_BEFORE
 settings_up "$DEFAULT_AFTER" "$DEFAULT_COOLDOWN"
 fi
