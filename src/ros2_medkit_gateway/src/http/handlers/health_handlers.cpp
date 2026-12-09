@@ -113,6 +113,9 @@ http::Result<dto::Health> HealthHandlers::get_health(const http::TypedRequest & 
       dto::HealthDiscovery discovery;
       discovery.mode = discovery_mode_to_string(dm->get_mode());
       discovery.strategy = dm->get_strategy_name();
+      const auto refresh = dm->get_refresh_status();
+      discovery.refresh.passes = static_cast<int64_t>(refresh.passes);
+      discovery.refresh.pending = refresh.pending;
 
       auto report = dm->get_merge_report();
       if (report) {
