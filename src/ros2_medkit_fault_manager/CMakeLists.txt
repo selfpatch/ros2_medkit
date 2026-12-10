@@ -402,9 +402,10 @@ endif()
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_report_read_failed_pg test/integration/test_report_read_failed_pg.test.py
       TIMEOUT 120 LABELS "integration")
-    # No write comes between a report's change and its read: the report is announced as it left the fault.
+    # No write comes between a report's change and its read, nor before the decision of a report of unknown outcome.
+    # Each case with an unknown commit outcome waits out the 5 s reconnection backoff.
     medkit_add_launch_test(test_report_changed_before_read_pg test/integration/test_report_changed_before_read_pg.test.py
-      TIMEOUT 120 LABELS "integration")
+      TIMEOUT 180 LABELS "integration")
     # A report whose commit outcome is unknown is announced only when a later read shows the commit.
     # Each cut waits out the 5 s reconnection backoff, hence the timeout.
     medkit_add_launch_test(test_report_commit_in_doubt_pg test/integration/test_report_commit_in_doubt_pg.test.py

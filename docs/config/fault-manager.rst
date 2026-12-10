@@ -74,10 +74,14 @@ write now delays ``ReportFault`` and ``ClearFault`` instead, see
   later report of the same code in the same batch hides the earlier one's time. A stored report
   gets its event, audit records and capture only while the fault is as that report left it. When a
   later write changed the fault first, only the audit records that the read still proves are
-  written, the occurrence and the confirmation, and nothing is announced. A report that was not
-  stored, or whose outcome the server cannot tell, writes and announces nothing, and the node logs
-  ``ReportFault of '<code>' is not announced: the read does not show its commit``. The first failed
-  read is logged as a warning, each retry at debug level, and the node logs
+  written, the occurrence and the confirmation, and nothing is announced. A report that the server
+  did not commit is written again by the node, once, with its own fields and arrival time, and
+  then announced like a stored one; it gets no second answer. When that write is in doubt too, it
+  waits again for its new transaction. A report whose outcome the server cannot tell is lost: the
+  node logs ``ReportFault of '<code>' may be lost`` as a warning. Until a queued write is decided,
+  the later reports and clears of its code wait, as in an outage, so the events of one code are
+  applied in arrival order; a ``PASSED`` goes through the writer while any write is queued. The
+  first failed read is logged as a warning, each retry at debug level, and the node logs
   ``The write queue is empty again`` once every queued write is decided. A restart in between
   loses them.
 - A report announced this way keeps the time of its commit. Its event carries that time, and
@@ -155,7 +159,8 @@ a later read.
   new event, so the fault can confirm early. A ``ClearFault`` whose PostgreSQL commit has an
   unknown outcome ends it the same way. No report is lost.
 - A ``PASSED`` for a code that the storage does not hold or holds as ``CLEARED`` writes nothing.
-  When no request of that code waits in the writer, it does not enter the queue: it answers
+  When no request of that code waits in the writer, and no PostgreSQL write of unknown commit
+  outcome waits to be decided, it does not enter the queue: it answers
   ``accepted=true`` after its read of the storage, also while other reports wait for the storage.
   That read waits at most for the commit in progress.
 - A report's event time (``first_occurred``, ``last_occurred``) is the time it arrived, also when
@@ -180,7 +185,8 @@ a later read.
   PostgreSQL commit whose outcome is unknown (see `Storage Errors`_). After a refusal for content
   the reports written with it are written one by one: that report fails alone, with an ERROR that
   names its fault code, and the others are stored. A batch whose commit outcome is unknown is
-  never written again.
+  never sent again by the writer; the node writes a report of it again only when the server says
+  it was not committed.
 - At most ``report_fault_queue_depth`` distinct reports wait. A report past that gets no answer
   and a WARN (``ReportFault queue full``, at most one per second); its reporter sends it again.
 - ``ClearFault`` runs behind the reports that arrived before it, so it never overtakes a report of
@@ -214,6 +220,8 @@ Known limits:
 - A time-based confirmation, or the startup change of ``HEALED`` faults to ``CLEARED``, whose
   PostgreSQL commit has an unknown outcome is not queued. When the server committed it, the faults
   hold the new status with no audit record, event or capture for that change.
+- A PostgreSQL report whose commit has an unknown outcome is lost when the server cannot tell
+  whether its transaction committed, or when the node restarts before it decides.
 - The gateway's fault triggers send ``ReportFault`` through a transport that waits up to
   ``fault_manager.service_timeout_sec`` (5 s) and holds the gateway's other fault calls meanwhile.
   While the storage cannot write, such a report waits that long. The fault manager keeps it

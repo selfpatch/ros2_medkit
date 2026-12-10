@@ -573,7 +573,8 @@ void FaultManagerNode::on_clear_fault(const std::shared_ptr<rmw_request_id_t> & 
 }
 
 bool FaultManagerNode::passed_changes_nothing(const std::string & code) {
-  if (writer_->has_job(code)) {
+  // A queued write of unknown commit outcome may still be written: the PASSED goes behind it, through the writer.
+  if (writer_->has_job(code) || core_->has_queued_writes()) {
     return false;
   }
   try {

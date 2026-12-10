@@ -139,8 +139,8 @@ class FaultManagerNode : public rclcpp::Node {
   void on_report_fault(const std::shared_ptr<rmw_request_id_t> & header,
                        const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request);
 
-  /// True when the writer has no job of @p code and the store holds it as unknown or CLEARED: a
-  /// PASSED then writes nothing. False when the read fails.
+  /// True when the writer has no job of @p code, the core queues no write of unknown commit outcome, and the
+  /// store holds @p code as unknown or CLEARED: a PASSED then writes nothing. False when the read fails.
   bool passed_changes_nothing(const std::string & code);
 
   /// Start announce_timer_ when writes of unknown commit outcome wait in the core and it is not running.

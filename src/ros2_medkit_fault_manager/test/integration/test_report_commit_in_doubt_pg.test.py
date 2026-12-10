@@ -21,7 +21,7 @@ connection at the COMMIT of one FAILED report. In the first case that report con
 and the server commits it before the cut, so its reply never reaches the fault manager. In the
 second case the fault was cleared first, the report would reopen it, and the server never sees
 the COMMIT. The report is answered accepted=false either way. A later read decides: a committed
-report is announced, one that was not committed writes and announces nothing.
+report is announced, and the fault manager writes one that was not committed again itself, once.
 
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
@@ -71,14 +71,8 @@ POLL_SEC = 0.1
 FAILED_UPDATE = b'UPDATE faults SET severity'
 
 
-def _not_announced(code):
-    return re.compile(
-        r"ReportFault of '" + code + r"' is not announced: the read does not show its commit")
-
-
-def _drained(code):
-    """Match each line the fault manager logs when a read takes a report it did not announce."""
-    return re.compile(r"ReportFault of '" + code + r"' (is not announced|audited, not announced)")
+def _written_again(code):
+    return re.compile(r"ReportFault of '" + code + r"' was not committed, writing it again")
 
 
 _case = {}
@@ -295,28 +289,41 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
                    'the capture of the stored confirmation')
         self.assertEqual(len(self._confirmed_events(REPLY_LOST_CODE)), 1)
 
-    def test_2_commit_the_server_never_saw_is_not_announced(self, proc_output, fault_manager_node):
+    def test_2_commit_the_server_never_saw_is_written_again(self, proc_output, fault_manager_node):
         self._accepted_once(self._failed_report(COMMIT_LOST_CODE))
         clear = self._poll(
             lambda: self._call(self.clear_client, ClearFault.Request(fault_code=COMMIT_LOST_CODE)),
             f'the clear of {COMMIT_LOST_CODE} to be answered')
         self.assertTrue(clear.success, clear.message)
-        # Stored, this report would open a new occurrence of the CLEARED fault.
+        # Stored once, this report opens a new occurrence of the CLEARED fault, PREFAILED. Stored
+        # twice, it confirms it.
         response = self._cut_report(COMMIT_LOST_CODE, CUT_BEFORE_COMMIT)
         self.assertFalse(response.accepted)
         self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'CLEARED',
                          'the server committed a report whose COMMIT it never saw')
 
         self._accepted_once(self._failed_report(SIGN_CODE, Fault.SEVERITY_CRITICAL))
-        proc_output.assertWaitFor(expected_output=_drained(COMMIT_LOST_CODE),
+        proc_output.assertWaitFor(expected_output=_written_again(COMMIT_LOST_CODE),
                                   process=fault_manager_node, timeout=WAIT_SEC)
-        self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'CLEARED')
+        self._poll(lambda: self._direct_status(COMMIT_LOST_CODE) != 'CLEARED',
+                   'the report the server did not commit to be stored')
+        self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'PREFAILED',
+                         'the report the server did not commit was not stored exactly once')
+        # The audit append follows the write.
+        self._poll(lambda: len(self._audited(COMMIT_LOST_CODE, 'occurred')) == 2,
+                   'the audit record of the occurrence the report opened')
+        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'occurred'), [(SOURCE, 'PREFAILED')] * 2)
         self.assertEqual(self._confirmed_events(COMMIT_LOST_CODE), [])
         self.assertEqual(self._audited(COMMIT_LOST_CODE, 'confirmed'), [])
-        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'occurred'), [(SOURCE, 'PREFAILED')],
-                         'an occurrence was audited for a report the server never committed')
-        proc_output.assertWaitFor(expected_output=_not_announced(COMMIT_LOST_CODE),
-                                  process=fault_manager_node, timeout=WAIT_SEC)
+
+        # One more FAILED confirms the occurrence that report opened.
+        self._accepted_once(self._failed_report(COMMIT_LOST_CODE))
+        self._poll(lambda: self._confirmed_events(COMMIT_LOST_CODE),
+                   f'the CONFIRMED event of {COMMIT_LOST_CODE}')
+        self._poll(lambda: self._audited(COMMIT_LOST_CODE, 'confirmed'),
+                   'the audit record of the confirmation')
+        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'confirmed'), [(SOURCE, 'CONFIRMED')])
+        self.assertEqual(len(self._confirmed_events(COMMIT_LOST_CODE)), 1)
 
 
 @launch_testing.post_shutdown_test()
