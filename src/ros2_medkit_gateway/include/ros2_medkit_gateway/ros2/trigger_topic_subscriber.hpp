@@ -79,12 +79,24 @@ class TriggerTopicSubscriber {
   /// rclcpp executor thread.
   using SampleCallback = std::function<void(const nlohmann::json & sample)>;
 
+  /// Default interval between retry attempts for pending subscriptions.
+  static constexpr std::chrono::milliseconds kDefaultRetryInterval{5000};
+  /// Default time a pending subscription waits for its topic type before giving up.
+  static constexpr std::chrono::seconds kDefaultPendingTimeout{60};
+
   /**
    * @brief Construct the subscriber.
    * @param node Non-owning ROS node used to create rclcpp::GenericSubscription
    *             and the retry wall timer.
+   * @param retry_interval Period of the retry timer that resolves pending
+   *             subscriptions and unresolved data triggers
+   *             (``triggers.topic_retry_interval_ms``). Must be positive.
+   * @param pending_timeout How long a pending subscription waits for its
+   *             topic type before it is dropped with an error
+   *             (``triggers.topic_resolve_timeout_sec``). Must be positive.
    */
-  explicit TriggerTopicSubscriber(rclcpp::Node * node);
+  explicit TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval = kDefaultRetryInterval,
+                                  std::chrono::seconds pending_timeout = kDefaultPendingTimeout);
 
   ~TriggerTopicSubscriber();
 
@@ -172,12 +184,6 @@ class TriggerTopicSubscriber {
     std::chrono::steady_clock::time_point created_at;
   };
 
-  /// Timeout for pending subscriptions before giving up (seconds).
-  static constexpr int kPendingTimeoutSec = 60;
-
-  /// Interval between retry attempts for pending subscriptions (seconds).
-  static constexpr int kRetryIntervalSec = 5;
-
   /// Build the rclcpp callback that deserializes a sample and dispatches it to
   /// the handle's user callback (looked up under mutex_). Pure builder - no
   /// locking, safe to call outside mutex_.
@@ -199,6 +205,8 @@ class TriggerTopicSubscriber {
   void retry_pending_subscriptions();
 
   rclcpp::Node * node_;
+  /// Time a pending subscription waits for its topic type before giving up.
+  std::chrono::seconds pending_timeout_;
   // Non-owning shared subscription executor. All slot create/destroy/dispatch
   // is serialized on its single worker thread. Must outlive every slot.
   // Atomic because it is set once on the main thread (after construction) while

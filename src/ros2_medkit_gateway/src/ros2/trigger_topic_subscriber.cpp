@@ -25,13 +25,19 @@
 
 namespace ros2_medkit_gateway {
 
-TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node)
-  : node_(node), serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
+TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval,
+                                               std::chrono::seconds pending_timeout)
+  : node_(node)
+  , pending_timeout_(pending_timeout)
+  , serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
   if (!node_) {
     throw std::invalid_argument("TriggerTopicSubscriber requires a valid node pointer");
   }
+  if (retry_interval.count() <= 0 || pending_timeout.count() <= 0) {
+    throw std::invalid_argument("TriggerTopicSubscriber requires a positive retry interval and pending timeout");
+  }
 
-  retry_timer_ = node_->create_wall_timer(std::chrono::seconds(kRetryIntervalSec), [this]() {
+  retry_timer_ = node_->create_wall_timer(retry_interval, [this]() {
     retry_pending_subscriptions();
   });
 
@@ -357,10 +363,10 @@ void TriggerTopicSubscriber::retry_pending_subscriptions() {
     std::vector<std::string> expired_keys;
 
     for (auto & [handle_key, entry] : pending_) {
-      if (now - entry.created_at > std::chrono::seconds(kPendingTimeoutSec)) {
+      if (now - entry.created_at > pending_timeout_) {
         RCLCPP_ERROR(node_->get_logger(),
-                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %ds, giving up",
-                     handle_key.c_str(), entry.topic_name.c_str(), kPendingTimeoutSec);
+                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %llds, giving up",
+                     handle_key.c_str(), entry.topic_name.c_str(), static_cast<long long>(pending_timeout_.count()));
         expired_keys.push_back(handle_key);
         continue;
       }

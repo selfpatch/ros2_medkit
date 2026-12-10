@@ -95,13 +95,22 @@ RESTARTED_DOMAIN = get_test_domain_id(1)
 # which the sweep is furthest from being a proxy for DDS convergence.
 SWEEP_INTERVAL_MS = 100
 
+# The give-up budget the trigger subsystem gives a single subscription
+# attempt (``triggers.topic_resolve_timeout_sec``, 60 s by default), shortened
+# so the window below can outlast it without a minute-long wait.
+RESOLVE_TIMEOUT_SEC = 5
+
+# Period of the retry that resolves pending and restored data triggers
+# (``triggers.topic_retry_interval_ms``, 5000 by default).
+TOPIC_RETRY_INTERVAL_MS = 500
+
 # How long the restarted gateway is left running with its entity provably
 # absent. Two things set this length. It is hundreds of sweep cadences, so the
-# restored trigger is offered to the sweep many times over. And it outlasts the
-# 60 s budget the trigger subsystem gives a single subscription attempt, which
-# is what makes the firing check below discriminating: a gateway that abandons
-# the attempt on that budget survives any shorter window unnoticed.
-ABSENCE_WINDOW_SECONDS = 75.0
+# restored trigger is offered to the sweep many times over. And it outlasts
+# RESOLVE_TIMEOUT_SEC three times over, which is what makes the firing check
+# below discriminating: a gateway that abandons the attempt on that budget
+# survives any shorter window unnoticed.
+ABSENCE_WINDOW_SECONDS = 3.0 * RESOLVE_TIMEOUT_SEC
 
 DB_PATH = os.path.join(
     tempfile.gettempdir(),
@@ -166,6 +175,8 @@ def generate_test_description():
             'triggers.enabled': True,
             'triggers.storage.path': DB_PATH,
             'triggers.on_restart_behavior': 'restore',
+            'triggers.topic_resolve_timeout_sec': RESOLVE_TIMEOUT_SEC,
+            'triggers.topic_retry_interval_ms': TOPIC_RETRY_INTERVAL_MS,
             'refresh_interval_ms': SWEEP_INTERVAL_MS,
         },
         extra_env={'ROS_DOMAIN_ID': str(RESTARTED_DOMAIN)},
@@ -585,8 +596,8 @@ class TestTriggersRestoreBeforeDiscovery(GatewayTestCase):
             f'{BASE_URL_RESTARTED}'
             f'{trig["event_source"].removeprefix(API_BASE_PATH)}'
         )
-        # The demo node publishes at 2 Hz and deferred resolution runs on a 5 s
-        # tick, so this covers several ticks over: a failure here means "never
+        # The demo node publishes at 2 Hz and deferred resolution runs on a
+        # TOPIC_RETRY_INTERVAL_MS tick, so this covers many ticks over: a failure here means "never
         # fired", not "not yet".
         events = _collect_trigger_events(events_url, 1, timeout=45)
 

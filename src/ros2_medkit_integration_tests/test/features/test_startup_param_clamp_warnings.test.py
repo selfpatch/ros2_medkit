@@ -129,6 +129,9 @@ CLAMPED_PARAMS = [
     # The ceiling is INT_MAX because the value is narrowed to int for the timer;
     # it is a type boundary, not a tuning choice.
     ('fault_triggers.poll_interval_ms', 50, 2147483647, 0, 4294967296),
+    # triggers.* - gateway_node.cpp, read when triggers are enabled (default).
+    ('triggers.topic_retry_interval_ms', 100, 60000, 50, 120000),
+    ('triggers.topic_resolve_timeout_sec', 1, 3600, 0, 7200),
 ]
 
 # In-range values, one per clamped parameter. A gateway launched with these must
@@ -165,6 +168,8 @@ IN_RANGE_PARAMS = {
     'aggregation.fetch_deadline_per_entity_ms': 5,
     'aggregation.discovered_peer_expiry_ms': 240000,
     'fault_triggers.poll_interval_ms': 1000,
+    'triggers.topic_retry_interval_ms': 5000,
+    'triggers.topic_resolve_timeout_sec': 60,
 }
 
 # Parameters whose out-of-range value is REFUSED and replaced by the documented
