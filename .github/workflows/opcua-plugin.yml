@@ -49,6 +49,15 @@ on:
     # Daily at 04:00 UTC - safety net against breaks that slip past the path filter.
     - cron: '0 4 * * *'
 
+concurrency:
+  # A new push to a pull request cancels that pull request's run for the older
+  # commit. Without it, the old run keeps its runners while the new one queues
+  # behind it: in the 22 days to 2026-12-10, 50 of 200 pull request runs of this
+  # workflow were still running after a newer push to the same branch. Runs on
+  # main and in the merge queue are grouped by commit, so they never cancel.
+  group: opcua-plugin-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit-tests:
     name: Unit tests (${{ matrix.ros_distro }})
