@@ -245,7 +245,7 @@ class SnapshotCapture {
   /// store could not answer then; no capture runs unseeded.
   std::atomic<int64_t> capture_seq_{0};
 
-  /// Seed capture_seq_ from storage once. False while the store is unreachable.
+  /// Seed capture_seq_ from storage once. False while the storage is unavailable; the next call tries again.
   bool seed_capture_seq();
 
   std::atomic<bool> capture_seq_seeded_{false};

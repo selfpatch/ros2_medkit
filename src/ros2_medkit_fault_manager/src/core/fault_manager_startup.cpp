@@ -17,7 +17,6 @@
 #include <chrono>
 #include <cinttypes>
 #include <filesystem>
-#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -323,30 +322,22 @@ void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdRes
                              const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
                              const std::string & logger, const ReclassifyAuditFn & audit) {
   try {
-    // Read before the commit: a committed reclassification never depends on a later read for its audit record.
-    std::map<std::string, fd::FaultRecord> healed;
-    if (audit_enabled) {
-      for (auto & fault : storage.list_faults(false, 0, {fd::fault_status::kHealed})) {
-        healed.emplace(fault.fault_code, std::move(fault));
-      }
-    }
-    const auto reclassified =
-        storage.reclassify_healed_as_cleared([fault_code_resolver, &global_debounce](const std::string & fault_code) {
+    // Each flipped fault as the reclassifying transaction read it: its audit record needs no later read.
+    std::vector<fd::FaultRecord> healed;
+    const auto reclassified = storage.reclassify_healed_as_cleared(
+        [fault_code_resolver, &global_debounce](const std::string & fault_code) {
           if (fault_code_resolver) {
             return fault_code_resolver->resolve(fault_code, global_debounce).healing_enabled;
           }
           return global_debounce.healing_enabled;
-        });
+        },
+        audit_enabled ? &healed : nullptr);
     if (!reclassified.empty()) {
       if (audit_enabled) {
         const int64_t reclassified_at_ns = wall_clock_ns();
-        for (const auto & fault_code : reclassified) {
-          // Nothing else writes during startup, so every reclassified code was read above.
-          const auto found = healed.find(fault_code);
-          if (found != healed.end()) {
-            found->second.status = fd::fault_status::kCleared;
-            audit(found->second, reclassified_at_ns);
-          }
+        for (auto & fault : healed) {
+          fault.status = fd::fault_status::kCleared;
+          audit(fault, reclassified_at_ns);
         }
       }
       logf(sink, LogLevel::kInfo, logger,

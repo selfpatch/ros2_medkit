@@ -183,8 +183,12 @@ Main Components
 2. **FaultStorage** - Abstract interface for fault storage backends
    - Defines the contract for fault storage implementations
    - Enables pluggable storage backends (in-memory, persistent, distributed)
-   - ``report_fault_event`` and ``clear_fault`` throw ``CommitInDoubtException`` when a commit was
-   sent and the storage cannot tell whether it was applied
+   - ``report_fault_event``, ``apply_report_batch`` and ``clear_fault`` throw ``CommitInDoubtException``
+   when a commit was sent and the storage cannot tell whether it was applied.
+   ``apply_report_batch`` throws ``ReportBatchInDoubtException``, which carries the results its
+   transaction read
+   - ``apply_report_batch``, ``clear_fault``, ``check_time_based_confirmation`` and
+   ``reclassify_healed_as_cleared`` hand back the faults as their own transaction read them
    - ``commit_status(transaction_id)`` answers whether a transaction committed: committed, not
    committed or unknown. The id comes from a ``CommitInDoubtException``. The default answers
    unknown, so a backend that never throws that exception needs no implementation
@@ -263,10 +267,12 @@ Reports a new fault or updates an existing one.
   so one reporter can fill the queue alone. Past the depth the middleware drops requests without an
   answer. FaultReporter sends a dropped request again. graph_watchdog and the gateway's fault
   triggers report again on their next tick while the condition holds. The OPC UA plugin reports
-  once per alarm transition, so for it a dropped report is lost. A FaultReporter request that
-  waits longer than ``ack_timeout_sec`` is sent again while the first copy is still in the queue,
-  and the manager processes both.
-- **Returns**: ``accepted=true`` if event was processed
+  once per alarm transition, so for it a dropped report is lost.
+- **Deferred answer**: A valid report goes to the ``ReportWriter`` (see `Report Writer`_) and is
+  answered after its commit. At most ``report_fault_queue_depth`` distinct reports wait; one past
+  that gets no answer and its reporter sends it again.
+- **Returns**: ``accepted=true`` once the report is committed; ``accepted=false`` for a validation
+  error (at once) or a report the storage refuses for its content
 
 ~/list_faults
 ~~~~~~~~~~~~~
@@ -284,7 +290,9 @@ Clears (acknowledges) a fault by setting its status to CLEARED.
 
 - **Input validation**: fault_code cannot be empty
 - **Idempotent**: Clearing an already-cleared fault succeeds
-- **Returns**: ``success=true`` if fault existed, ``success=false`` if not found
+- **Order**: Runs on the ``ReportWriter`` behind the reports received before it
+- **Returns**: ``success=true`` if fault existed, ``success=false`` if not found, or when the
+  storage stayed unavailable for ``clear_timeout_sec``; such a clear is never applied later
 
 Design Decisions
 ----------------
@@ -294,7 +302,95 @@ Thread Safety
 
 All ``FaultStorage`` public methods acquire a mutex lock to ensure thread safety
 when handling concurrent service requests. This is essential since ROS 2 service
-callbacks may execute on different threads.
+callbacks may execute on different threads. ``FaultManagerCore`` serialises its calls with its
+own mutex. Reads and writes share one storage connection, so a read waits at most for the one
+write attempt in progress. SQLite's ``begin_write()`` runs ``BEGIN IMMEDIATE`` without a busy
+timeout and, when the database is busy, tries again with the mutex released until 5 s have passed;
+under ``SingleAttemptWrites`` it fails at once. A PostgreSQL write after startup runs through
+``run_write()``: each attempt sets ``lock_timeout`` (200 ms) and ``statement_timeout`` (2 s) in its
+transaction. Under ``SingleAttemptWrites`` it tries one connection and turns a lock or statement
+timeout into ``StorageUnavailableError``. Otherwise it releases the mutex for a backoff (1 ms,
+doubling to 100 ms) and tries again until 5 s have passed, then throws ``StorageUnavailableError``.
+A PostgreSQL read runs through ``run_in_transaction()``: one attempt with the same bounds, and a
+lock or statement timeout throws ``StorageUnavailableError``. The bounds cover the schema check
+that the first transaction on a new connection runs. So a PostgreSQL attempt holds the mutex at
+most 200 ms for each lock it waits for, reads answer while a write is refused or backs off, and no
+read waits for a retry backoff. The GetRosbag and ListRosbags deletes of stale rows try once and
+leave the rows when the storage is unavailable.
+
+``run_startup()`` sets no bound. It runs the schema creation, the near-miss trim and the
+reclassification of ``HEALED`` faults before the node creates its services. The read of the highest
+snapshot capture id runs through ``run_in_transaction()``: ``SnapshotCapture`` runs it at
+construction and, when it failed there, at its first capture, which it skips while the read fails.
+
+Report Writer
+~~~~~~~~~~~~~
+
+``core::ReportWriter`` owns one thread that runs every write of the fault state: reports,
+``ClearFault`` and the timer ticks, in arrival order. Reads stay on the executor.
+
+- **Batches**: The reports that arrive while a write runs form the next batch (a double buffer that
+  swaps after each commit). ``FaultManagerCore::report_batch`` applies a batch in one
+  ``FaultStorage::apply_report_batch`` transaction, then publishes the events, writes the audit
+  records and starts the captures per report. A batch that throws leaves nothing applied,
+  published or audited, with one exception: ``AuditFailClosedError`` from the audit append after
+  the commit. Then the batch is stored but not all of it is announced, and the process ends with
+  the batch unanswered; the reporters send those reports to the next fault manager, where they
+  count once more. A clear or a tick ends a batch and runs alone. Each report keeps its
+  arrival time as its event time, also when it is retried.
+- **Merge**: The node passes the request's writer GUID as the client key. A report merges into
+  the client's newest report of the same code when it is identical to it in all five fields
+  (``fault_code``, ``event_type``, ``severity``, ``description``, ``source_id``), that report is
+  not yet handed to rcl, and no clear of the code arrived after it (``cleared_after``). The newest
+  report can be waiting, in flight, or written with its answer not yet handed to rcl. Its answer
+  replaces the earlier one, so a job holds one answer and only the client's newest request is
+  answered. Any other report is a new event, applied in arrival order: a resend that crosses a
+  clear of its code, or follows a different report of the same client and code, counts again.
+  Reports of different clients never merge. ``cleared_after`` is set also for a clear that is not
+  applied: during a storage stall, a clear that fails at its deadline still makes the client's
+  later resends count as a new event, so the fault can confirm early. No report is lost.
+- **No-op PASSED**: The node answers a ``PASSED`` without the writer, after its read of the
+  storage, when ``has_job()`` finds no job of its code and the storage holds the code as unknown or
+  ``CLEARED``. Such a report does not enter the queue and writes nothing; its read runs on the
+  executor and waits at most for the commit in progress. A read that fails sends it to the writer.
+- **Unavailable storage**: ``StorageUnavailableError`` (SQLite busy, locked, full, I/O, cannot
+  open; PostgreSQL connection lost before ``COMMIT``) leaves the batch unanswered and retries it
+  after 50 ms, doubling to 1 s. The writer runs its jobs in a ``SingleAttemptWrites`` scope, so a
+  storage call fails at once instead of waiting a busy timeout. One ERROR marks the start of an
+  outage, with the number of waiting reports, also when the failed call only read. One INFO marks
+  its end, at the next writer call that commits a write: the writer runs each job in a
+  ``CommittedWrites`` scope, which SQLite marks after a transaction that took the write lock and
+  PostgreSQL after one that ran an ``INSERT``, ``UPDATE`` or ``DELETE``. A call that only reads
+  ends nothing, so a recovery that no write tried is not seen. A tick whose confirmation pass ran
+  logs a DEBUG ``Tick done`` line on ``fault_manager.writer``, after the INFO. The same logger
+  logs a DEBUG line for each queued report and clear, with the number of jobs ahead of it.
+- **Commit in doubt**: ``FaultStorage::CommitInDoubtException`` is caught before
+  ``StorageUnavailableError``, its base. The batch is never sent again: each report answers
+  ``accepted=false``, and the core decides the batch later (see `Storage Errors`_). A clear in doubt
+  comes back with ``storage_unavailable`` false, so it is not retried either.
+- **Refused content**: Any other exception from a batch makes the writer write its reports one by
+  one; a report that still throws answers ``accepted=false`` with an ERROR naming its fault code.
+- **Clear timeout**: A clear whose outcome says ``storage_unavailable`` is retried until
+  ``clear_timeout_sec`` after it arrived, then answered as failed and dropped. A clear that waits
+  behind a retried batch is answered as failed at the same time. Before each job and each batch
+  attempt the writer answers the queued clears whose time is up, as failed with no storage call, so
+  they end no outage. So a clear answers at most one storage attempt after its deadline, also with
+  several batches ahead of it.
+- **Ticks**: At most one tick waits. A newer tick drops it and queues at the end, behind the
+  requests that arrived before it. A tick job that throws is logged and runs again at its next due
+  time. A tick that the storage refuses as unavailable logs nothing of its own: the outage's ERROR
+  and INFO cover it.
+- **Answers**: Written jobs keep their answers in the writer, where resends still merge, until
+  ``take_answers()`` moves them out. The writer resets a canceled zero-period timer of the node;
+  its callback takes the answers and sends them on the executor thread, because
+  ``rcl_send_response`` must not run concurrently with ``rcl_take_request`` on the same service.
+- **Stop**: A pre-shutdown callback of the context stops the writer while the executor still
+  spins: the write in progress ends, and the callback waits up to 2 s until the executor has sent
+  its answers (``answers_sent()``). A resend that merges meanwhile is answered with them; a report
+  that merges into no job is refused (``Submit::kStopping``) and gets no answer. A batch that
+  waits for a retry and every queued job get no answer. The callback is registered last in the
+  constructor, so a constructor that throws leaves none behind. The destructor stops the writer
+  again before the core.
 
 Storage Errors
 ~~~~~~~~~~~~~~
@@ -305,8 +401,9 @@ statement, or one that a read decides, in ``BEGIN IMMEDIATE`` ... ``COMMIT`` and
 throw; a call that will not write (a heal heartbeat for a fault that is not stored or is cleared,
 a confirmation pass with nothing due) takes no write lock. The SQLite schema setup and its
 migrations are one transaction too, so a startup that fails part way leaves the file as it was.
-PostgreSQL runs each method in one ``run_in_transaction``. The in-memory storage changes its state
-only in steps that cannot throw, or puts it back. A read that fails throws too: an empty result
+PostgreSQL runs each method in one transaction (``run_in_transaction``, ``run_write`` or
+``run_startup``). The in-memory storage changes its state only in steps that cannot throw, or puts
+it back. A read that fails throws too: an empty result
 or ``nullopt`` means that nothing matches, never that the read failed. In SQLite,
 ``SqliteStatement::step_row()`` makes every read tell ``SQLITE_DONE`` from an error. The one
 exception is the check whether a bag is still referenced: it runs after a commit, and a failed
@@ -314,47 +411,60 @@ check keeps the bag. The audit log follows the same rule with ``Stmt::step_row()
 of the chain head stops the start, a failed read in the rotation counts as a rotation failure, and
 ``read()``, ``record_count()`` and ``verify()`` throw instead of answering.
 
-The time-based confirmation commits in the storage first and then reads each fault back for its
-event, audit record and capture. ``FaultManagerCore`` keeps each committed code with its commit
-time in ``unannounced_confirmations_`` until that read succeeds, so a read that fails or throws
-delays the announcement to a later run of the same process. The queue lives in memory: a restart
-drops it, and those faults stay ``CONFIRMED`` with no audit record, event or capture of that
-confirmation. The audit record is written from the read with status ``CONFIRMED`` and the commit
-time. The event and the capture follow only while the confirmation holds: the read shows
-``CONFIRMED`` and ``confirmed_at_ns`` equal to the commit time. A clear, a heal or a newer
-confirmation in between changes one of the two, and the newer confirmation announced itself.
-A report follows the same rule. ``report_locked`` commits, then reads the fault for its events,
-audit records, capture and hooks. When that read fails, the report is still accepted, and
-``queued_writes_`` keeps it with the fault as read before the commit, the commit time
-(the report's own time, which the storage writes) and a steady-clock time taken at the commit.
-Each report, clear and tick first reads the queued faults again, oldest first, and stops at the
-first read that fails. While the queue is not empty, ``FaultManagerNode`` also runs a one-second
-timer that calls ``announce_queued_writes``: it reads the queue in the same way and runs no
-tick job. The node starts it after a report or a clear that left the queue not empty, and the
-timer stops itself once the queue is empty. The first read that fails while the queue waits is
-logged as a warning, each retry at debug level, and one info line when the queue is empty again. A fault that is still as the report left it is announced as if
-read at once: no clear since, ``last_occurred_ns`` (FAILED) or ``last_passed_ns`` (PASSED) equal
-to the commit time, and the other times as before the report, except a ``confirmed_at_ns`` the
-report set itself. Otherwise the audit gets the occurrence of a new fault and a confirmation
-whose ``confirmed_at_ns`` is the commit time, and nothing is announced. A queued report keeps its
-commit times when it is announced. Its event carries the commit time. ``process_fault`` gets the
-steady-clock commit time, and drops only the root causes whose window ended before it; the
-correlation cleanup keeps every window that was still open at the commit of the oldest queued
-report. So the mute decision is the one a read at the commit would have made. The capture and
-the freeze frame run at the announcement.
+Each write reads the faults it announces in its own transaction, before its commit:
+``apply_report_batch`` reads each report's fault before and after it, ``clear_fault`` the fault
+before the clear, ``check_time_based_confirmation`` each confirmed fault after the change, and
+``reclassify_healed_as_cleared`` each ``HEALED`` fault before the change. The core publishes the
+events, writes the audit records and starts the captures from those reads, so a committed write
+needs no later read, and a read that fails rolls its write back. The writer runs every write and
+the announcement after it on one thread, so no write of this fault manager comes between a commit
+and its announcement. ``clear_locked`` writes the event and the audit record from its read with
+status CLEARED, the only field a clear changes. Each auto-cleared symptom is read in its own
+clear's transaction. A storage error in the symptom loop stops it: the clears committed so far get
+their records, the root cause gets its event, which lists only those symptoms, and then the request
+fails. The startup reclassification writes each audit record from its read, with status CLEARED.
 
-PostgreSQL reports a commit whose reply never came (``pqxx::in_doubt_error``) as
-``FaultStorage::CommitInDoubtException`` for ``report_fault_event`` and ``clear_fault`` only, and
-never retries it: the server may have applied it. ``report_locked`` answers ``accepted=false`` and queues the report
-marked as of unknown outcome, with ``is_new`` taken from the read before the commit (no fault, or
-a CLEARED one, for a FAILED report). The read that reaches it decides: ``last_occurred_ns``
-(FAILED) or ``last_passed_ns`` (PASSED) equal to the commit time shows the commit, since no other
-write stores that time, and the report then follows the rule above. Otherwise nothing is
-written or announced, and one line is logged. ``clear_fault`` reads its transaction id
-(``txid_current()``) in the transaction before the commit, and the exception carries it.
-``clear_locked`` answers ``success=false`` and queues the clear in ``queued_writes_``, behind the
-reports, with the fault as read before it, the transaction id and the time of the clear. The
-queue asks ``FaultStorage::commit_status`` for it; ``PgFaultStorage`` answers from
+The one exception is a PostgreSQL commit whose reply never came (``pqxx::in_doubt_error``).
+libpqxx raises it only when the connection breaks after ``COMMIT`` was sent
+(``basic_transaction::do_commit`` in ``src/transaction.cxx``). An error answer to ``COMMIT``, a
+cancel or a statement or lock timeout included, means the transaction rolled back: the server
+holds those interrupts from before it writes the commit record (``CommitTransaction`` in
+``src/backend/access/transam/xact.c``). So ``run_write`` retries only writes that did not commit.
+``PgFaultStorage`` reports an in-doubt commit as ``FaultStorage::CommitInDoubtException`` for
+``report_fault_event``, ``apply_report_batch`` and ``clear_fault``, with the transaction id
+(``txid_current()``) read in the transaction where a caller uses it, and never retries it: the
+server may have applied it.
+
+``report_batch`` queues each report of an in-doubt batch in ``queued_writes_`` with what the
+transaction read (``ReportBatchInDoubtException::results``): the fault before it and ``is_new``,
+with the report's own time, a steady-clock time and the transaction id. The writer answers each
+``accepted=false``. The queue holds only writes of unknown outcome. Each ``report_batch``,
+``clear`` and ``tick`` decides it first, oldest first, and stops at the first read that fails. All
+three run on the writer thread under the core mutex, so the queue is read and changed on that
+thread only. While the queue is not empty, a one-second timer of ``FaultManagerNode`` queues a
+writer tick; a tick runs no job before it is due. The node starts that timer after it sends
+answers and ``has_queued_writes`` (an atomic flag the core sets under its mutex) is true, and the
+timer stops itself once the flag is false. The first read that fails while the queue waits is
+logged as a warning, each retry at debug level, and one info line when the queue is empty again.
+
+A queued report is stored when the read shows its commit: ``last_occurred_ns`` (FAILED) or
+``last_passed_ns`` (PASSED) equal to the report's time, which no other write stores. When it does
+not, a later report of the same code in the same batch may hold that field, so the queue asks
+``FaultStorage::commit_status`` for the batch's transaction. A stored report whose fault is still
+as the report left it is announced as if read at once: no clear since, its own time as above, and
+the other times as before the report, except a ``confirmed_at_ns`` the report set itself. A stored
+report whose fault changed since gets the audit records the read still proves, the occurrence of a
+new fault and a confirmation whose ``confirmed_at_ns`` is the report's time, and nothing is
+announced. A report not stored, or whose outcome stays unknown, writes and announces nothing, and
+one line is logged. An announced queued report keeps its commit times. Its event carries the
+report's time. ``process_fault`` gets the steady-clock time, and drops only the root causes whose
+window ended before it; the correlation cleanup keeps every window that was still open at the
+oldest queued write. So the mute decision is the one a read at the commit would have made. The
+capture and the freeze frame run at the announcement.
+
+``clear_locked`` answers an in-doubt clear ``success=false`` and queues it in ``queued_writes_``,
+behind the reports, with the fault as its transaction read it, the transaction id and the time of
+the clear. The queue asks ``FaultStorage::commit_status`` for it; ``PgFaultStorage`` answers from
 ``txid_status()``. Committed: ``announce_clear`` runs as for a direct clear. The event and the
 audit record of the cleared fault carry the time of the clear; the correlation auto-clear of its
 symptoms runs then, as new writes. Not committed, unknown (``NULL``, ``in progress``, or any
@@ -363,25 +473,20 @@ connection keeps the clear queued, as a failed read keeps a report. ``announce_c
 auto-cleared symptom whose clear throws ``CommitInDoubtException`` the same way, with
 ``skip_correlation_auto_clear`` set, and stops its symptom loop. The root cause's event leaves that
 symptom out, and the request fails. A committed symptom clear is announced with an event of its
-own, carrying the time of its clear. Every other PostgreSQL write
-treats an unknown commit outcome as a lost connection.
-The startup reclassification of HEALED faults reads them before its commit and writes each audit
-record from that read, with status CLEARED: a read that fails stops the start before anything is
-committed, and a committed reclassification needs no later read. ``clear_locked`` follows the same
-rule: it reads the fault, then clears it, and writes the event and the audit record from that read
-with status CLEARED, the only field a clear changes. Each auto-cleared symptom is read before its
-own clear. A storage error in the symptom loop stops it: the clears committed so far get their
-records, the root cause gets its event, which lists only those symptoms, and then the request
-fails.
+own, carrying the time of its clear. The time-based confirmation and the startup reclassification
+treat an unknown commit outcome as a lost connection: when the server committed it, that change
+gets no audit record, event or capture.
 
-``FaultManagerNode`` wraps each service and each timer callback where it registers it, with
+``FaultManagerNode`` wraps each read service and each timer callback where it registers it, with
 ``guarded_service`` and ``guarded_timer``. The service wrapper catches the exception, logs it at
 ERROR and answers on a fresh response: ``success=false`` with ``Fault storage unavailable:`` and
-the reason, ``accepted=false`` for ``ReportFault``, an empty list for ``ListFaults``. The timer
-wrapper logs it; the timer keeps running and its next tick runs the job again. So a storage error
-never leaves an executor callback, and the process keeps serving. ``AuditFailClosedError``, thrown
-when ``audit_log.fail_closed`` is set and an audit append fails, passes both wrappers and ends the
-process. The capture pool and the rosbag store thread catch every exception in their own loops.
+the reason, an empty list for ``ListFaults``. ``ReportFault`` and ``ClearFault`` catch an exception
+on the executor side the same way (``accepted=false``, ``success=false``). A tick job that throws
+on the writer thread is logged by ``FaultManagerCore::tick``; its next run tries again. So a
+storage error never leaves an executor callback or the writer thread, and the process keeps
+serving. ``AuditFailClosedError``, thrown when ``audit_log.fail_closed`` is set and an audit append
+fails, passes the wrappers and the writer and ends the process. The capture pool and the rosbag
+store thread catch every exception in their own loops.
 
 Fault Aggregation
 ~~~~~~~~~~~~~~~~~

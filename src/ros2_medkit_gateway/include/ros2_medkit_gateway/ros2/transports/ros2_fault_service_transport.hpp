@@ -107,6 +107,8 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
   rclcpp::Client<ros2_medkit_msgs::srv::ListRosbags>::SharedPtr list_rosbags_client_;
 
   double service_timeout_sec_{5.0};
+  /// Answers each fault service client holds: `fault_manager.reply_queue_depth`.
+  int64_t reply_queue_depth_{10};
   std::string fault_manager_base_path_{"/fault_manager"};
 
   /// Serialises access to `executor_`. `SingleThreadedExecutor::spin_until_future_complete()`

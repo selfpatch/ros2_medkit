@@ -30,12 +30,6 @@ namespace ros2_medkit_fault_reporter {
 namespace {
 using Clock = std::chrono::steady_clock;
 using ReportFault = ros2_medkit_msgs::srv::ReportFault;
-
-/// Requests and responses the client holds. Each fault code has one request in flight. The
-/// responses include answers to the other clients of the service, dropped when read. Past the
-/// depth the oldest is dropped, and its report waits for a resend. Same depth as the manager's
-/// default request queue.
-constexpr size_t kClientQueueDepth = 100;
 }  // namespace
 
 // Confirms delivery. Per fault code the reports form a queue and only the front is in flight, so the
@@ -319,10 +313,11 @@ FaultReporter::FaultReporter(const rclcpp::node_interfaces::NodeBaseInterface::S
   // is not safe.
 #if RCLCPP_VERSION_GTE(29, 0, 0)  // Kilted and later
   client_ = rclcpp::create_client<ros2_medkit_msgs::srv::ReportFault>(
-      node_base, node_graph, node_services, service_name, rclcpp::ServicesQoS().keep_last(kClientQueueDepth));
+      node_base, node_graph, node_services, service_name,
+      rclcpp::ServicesQoS().keep_last(static_cast<size_t>(delivery_config_.reply_queue_depth)));
 #else  // Humble, Jazzy
   rmw_qos_profile_t qos = rmw_qos_profile_services_default;
-  qos.depth = kClientQueueDepth;
+  qos.depth = static_cast<size_t>(delivery_config_.reply_queue_depth);
   client_ = rclcpp::create_client<ros2_medkit_msgs::srv::ReportFault>(node_base, node_graph, node_services,
                                                                       service_name, qos, nullptr);
 #endif
@@ -443,13 +438,18 @@ FaultReporter::load_delivery_config(const rclcpp::node_interfaces::NodeParameter
     node_params->declare_parameter("fault_reporter.delivery.max_pending",
                                    rclcpp::ParameterValue(static_cast<int64_t>(defaults.max_pending)));
   }
+  if (!node_params->has_parameter("fault_reporter.delivery.reply_queue_depth")) {
+    node_params->declare_parameter("fault_reporter.delivery.reply_queue_depth",
+                                   rclcpp::ParameterValue(static_cast<int64_t>(defaults.reply_queue_depth)));
+  }
 
   // Parameters are int64: the range is checked before narrowing.
   std::vector<std::string> warnings;
   const auto config = core::validate_delivery_params(
       node_params->get_parameter("fault_reporter.delivery.ack_timeout_sec").as_double(),
       node_params->get_parameter("fault_reporter.delivery.max_attempts").as_int(),
-      node_params->get_parameter("fault_reporter.delivery.max_pending").as_int(), &warnings);
+      node_params->get_parameter("fault_reporter.delivery.max_pending").as_int(),
+      node_params->get_parameter("fault_reporter.delivery.reply_queue_depth").as_int(), &warnings);
   for (const auto & warning : warnings) {
     RCLCPP_WARN(logger, "%s", warning.c_str());
   }

@@ -23,6 +23,41 @@
 
 namespace ros2_medkit_fault_manager {
 
+namespace {
+
+thread_local bool t_single_attempt_writes = false;
+thread_local bool t_write_committed = false;
+
+}  // namespace
+
+SingleAttemptWrites::SingleAttemptWrites() : previous_(t_single_attempt_writes) {
+  t_single_attempt_writes = true;
+}
+
+SingleAttemptWrites::~SingleAttemptWrites() {
+  t_single_attempt_writes = previous_;
+}
+
+bool SingleAttemptWrites::active() {
+  return t_single_attempt_writes;
+}
+
+CommittedWrites::CommittedWrites() : previous_(t_write_committed) {
+  t_write_committed = false;
+}
+
+CommittedWrites::~CommittedWrites() {
+  t_write_committed = previous_ || t_write_committed;
+}
+
+bool CommittedWrites::any() const {
+  return t_write_committed;
+}
+
+void CommittedWrites::mark() {
+  t_write_committed = true;
+}
+
 std::string rosbag_recording_id(const std::string & file_path) {
   std::filesystem::path p(file_path);
   if (!p.has_filename()) {
@@ -130,7 +165,45 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
                                               const std::string & description, const std::string & source_id,
                                               int64_t timestamp_ns, const DebounceConfig & config) {
   std::lock_guard<std::mutex> lock(mutex_);
+  return report_fault_event_locked(fault_code, kind, severity, description, source_id, timestamp_ns, config);
+}
 
+std::vector<BatchReportResult> InMemoryFaultStorage::apply_report_batch(const std::vector<BatchReport> & batch) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto record_of = [this](const std::string & fault_code) -> std::optional<fd::FaultRecord> {
+    const auto it = faults_.find(fault_code);
+    if (it == faults_.end()) {
+      return std::nullopt;
+    }
+    return it->second.to_record();
+  };
+
+  // A report changes only faults_ and near_misses_: the copies put both back on a throw.
+  auto faults_before = faults_;
+  auto near_misses_before = near_misses_;
+  std::vector<BatchReportResult> results;
+  results.reserve(batch.size());
+  try {
+    for (const auto & report : batch) {
+      BatchReportResult result;
+      result.before = record_of(report.fault_code);
+      result.is_new = report_fault_event_locked(report.fault_code, report.kind, report.severity, report.description,
+                                                report.source_id, report.timestamp_ns, report.config);
+      result.after = record_of(report.fault_code);
+      results.push_back(std::move(result));
+    }
+  } catch (...) {
+    faults_ = std::move(faults_before);
+    near_misses_ = std::move(near_misses_before);
+    throw;
+  }
+  return results;
+}
+
+bool InMemoryFaultStorage::report_fault_event_locked(const std::string & fault_code, fd::ReportKind kind,
+                                                     uint8_t severity, const std::string & description,
+                                                     const std::string & source_id, int64_t timestamp_ns,
+                                                     const DebounceConfig & config) {
   const bool is_failed = (kind == fd::ReportKind::kFailed);
 
   auto it = faults_.find(fault_code);
@@ -340,10 +413,13 @@ std::optional<fd::FaultRecord> InMemoryFaultStorage::get_fault(const std::string
   return it->second.to_record();
 }
 
-bool InMemoryFaultStorage::clear_fault(const std::string & fault_code) {
+bool InMemoryFaultStorage::clear_fault(const std::string & fault_code, std::optional<fd::FaultRecord> * before) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   auto it = faults_.find(fault_code);
+  if (before) {
+    *before = it == faults_.end() ? std::nullopt : std::optional<fd::FaultRecord>(it->second.to_record());
+  }
   if (it == faults_.end()) {
     return false;
   }
@@ -374,7 +450,8 @@ bool InMemoryFaultStorage::contains(const std::string & fault_code) const {
   return faults_.find(fault_code) != faults_.end();
 }
 
-std::vector<std::string> InMemoryFaultStorage::check_time_based_confirmation(int64_t now_ns) {
+std::vector<std::string>
+InMemoryFaultStorage::check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   std::vector<std::string> confirmed;
@@ -390,10 +467,15 @@ std::vector<std::string> InMemoryFaultStorage::check_time_based_confirmation(int
       confirmed.push_back(code);
     }
   }
+  std::vector<fd::FaultRecord> records;
   for (const auto & code : confirmed) {
     auto & state = faults_.at(code);
     state.status = fd::fault_status::kConfirmed;
     state.confirmed_at_ns = now_ns;
+    records.push_back(state.to_record());
+  }
+  if (confirmed_faults) {
+    *confirmed_faults = std::move(records);
   }
 
   return confirmed;
@@ -886,7 +968,9 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::get_all_faults() const {
   return result;
 }
 
-std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
+std::vector<std::string>
+InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed,
+                                                   std::vector<fd::FaultRecord> * reclassified_faults) {
   std::lock_guard<std::mutex> lock(mutex_);
   // The codes are picked before anything changes, so a throwing keep_healed flips nothing.
   std::vector<std::string> reclassified;
@@ -896,8 +980,14 @@ std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(cons
     }
   }
   const std::set<std::string> affected(reclassified.begin(), reclassified.end());
+  std::vector<fd::FaultRecord> records;
   for (const auto & code : reclassified) {
-    faults_.at(code).status = fd::fault_status::kCleared;
+    auto & state = faults_.at(code);
+    records.push_back(state.to_record());
+    state.status = fd::fault_status::kCleared;
+  }
+  if (reclassified_faults) {
+    *reclassified_faults = std::move(records);
   }
 
   // Reclassified rows must match CLEARED semantics, snapshots included - the SQLite backend drops
