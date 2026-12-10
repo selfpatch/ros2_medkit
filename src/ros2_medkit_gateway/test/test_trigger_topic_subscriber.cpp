@@ -37,7 +37,7 @@ namespace ros2_medkit_gateway {
 
 // Friend shim: reach the private retry hook and the pending_/live_ maps so a
 // test can drive the retry path deterministically (the retry timer would take
-// kRetryIntervalSec seconds) and assert the pending -> live transition.
+// triggers.topic_retry_interval_ms) and assert the pending -> live transition.
 struct TriggerTopicSubscriberTestAccess {
   static void run_retry(TriggerTopicSubscriber & s) {
     s.retry_pending_subscriptions();
@@ -50,6 +50,9 @@ struct TriggerTopicSubscriberTestAccess {
   static std::size_t live_count(TriggerTopicSubscriber & s) {
     std::lock_guard<std::mutex> lock(s.mutex_);
     return s.live_.size();
+  }
+  static std::chrono::nanoseconds time_until_retry(TriggerTopicSubscriber & s) {
+    return s.retry_timer_->time_until_trigger();
   }
   static Ros2SubscriptionExecutor * executor(TriggerTopicSubscriber & s) {
     return s.sub_exec_.load(std::memory_order_acquire);
@@ -185,4 +188,51 @@ TEST_F(TriggerTopicSubscriberTest, SetSubscriptionExecutorIsSetOnceAndIgnoresNul
   auto other = std::make_shared<Ros2SubscriptionExecutor>(publisher_node_);
   subscriber_->set_subscription_executor(other.get());
   EXPECT_EQ(TriggerTopicSubscriberTestAccess::executor(*subscriber_), sub_exec_.get());
+}
+
+// The retry timer runs at the interval it is given, not at the 5 s default:
+// right after construction the next tick is at most one interval away.
+TEST_F(TriggerTopicSubscriberTest, RetryTimerUsesTheGivenInterval) {
+  subscriber_->shutdown();
+  subscriber_ = std::make_unique<TriggerTopicSubscriber>(node_.get(), 200ms, 60s);
+  const auto until = TriggerTopicSubscriberTestAccess::time_until_retry(*subscriber_);
+  EXPECT_LE(until, std::chrono::nanoseconds(200ms));
+
+  subscriber_->shutdown();
+  subscriber_ = std::make_unique<TriggerTopicSubscriber>(node_.get());
+  EXPECT_GT(TriggerTopicSubscriberTestAccess::time_until_retry(*subscriber_), std::chrono::nanoseconds(1s));
+}
+
+// A pending subscription whose topic never appears is dropped after the given
+// timeout, not after the 60 s default, and not before it.
+TEST_F(TriggerTopicSubscriberTest, PendingGivesUpAfterTheGivenTimeout) {
+  subscriber_->shutdown();
+  subscriber_ =
+      std::make_unique<TriggerTopicSubscriber>(node_.get(), TriggerTopicSubscriber::kDefaultRetryInterval, 1s);
+  subscriber_->set_subscription_executor(sub_exec_.get());
+
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_NO_THROW(subscriber_->subscribe("/trigger_sub_test_never_published", /*msg_type=*/"", "handle_never",
+                                         [](const nlohmann::json & /*sample*/) {}));
+  ASSERT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 1u);
+
+  // Drive the retry by hand until the handle is dropped. The deadline only
+  // catches a timeout that is not honoured (the 60 s default would never drop it).
+  const auto deadline = start + 10s;
+  while (TriggerTopicSubscriberTestAccess::pending_count(*subscriber_) != 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    TriggerTopicSubscriberTestAccess::run_retry(*subscriber_);
+    std::this_thread::sleep_for(50ms);
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 0u);
+  EXPECT_EQ(TriggerTopicSubscriberTestAccess::live_count(*subscriber_), 0u);
+  EXPECT_GE(elapsed, std::chrono::nanoseconds(1s));
+}
+
+// A zero interval or timeout is refused at construction (the gateway clamps
+// the parameters before it gets here).
+TEST_F(TriggerTopicSubscriberTest, RejectsNonPositiveIntervalOrTimeout) {
+  EXPECT_THROW(TriggerTopicSubscriber(node_.get(), 0ms, 60s), std::invalid_argument);
+  EXPECT_THROW(TriggerTopicSubscriber(node_.get(), 200ms, 0s), std::invalid_argument);
 }

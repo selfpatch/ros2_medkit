@@ -942,6 +942,23 @@ Configure condition-based push notifications for resource changes.
      - ``""``
      - Path to SQLite database for persistent trigger storage. When empty
        (default), triggers are stored in-memory only and lost on restart.
+   * - ``triggers.topic_retry_interval_ms``
+     - int
+     - ``5000``
+     - Period of the retry that subscribes a data trigger whose topic could not
+       be resolved yet: its publisher is not up, or the trigger was restored
+       before its entity was discovered. Such a trigger fires its first event
+       up to one period after the topic appears. Range 100-60000; a value
+       outside it is clamped with a warning.
+   * - ``triggers.topic_resolve_timeout_sec``
+     - int
+     - ``60``
+     - How long a data trigger keeps trying to resolve its topic before it
+       gives up with an error in the log. The trigger then stays active but
+       cannot fire. For a trigger whose entity is not discovered yet, the time
+       counts from its discovery, and is at least twice
+       ``refresh_interval_ms``. Range 1-3600; a value outside it is clamped
+       with a warning.
 
 Example:
 

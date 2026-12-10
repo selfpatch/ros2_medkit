@@ -348,6 +348,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("triggers.max_triggers", 1000);
   declare_parameter("triggers.on_restart_behavior", "reset");
   declare_parameter("triggers.storage.path", "");
+  // Period of the retry that subscribes data triggers whose topic was not
+  // resolvable yet (late publisher, restored trigger). Clamped to [100, 60000] ms.
+  declare_parameter("triggers.topic_retry_interval_ms", static_cast<int64_t>(5000));
+  // How long a data trigger keeps trying to resolve its topic before it gives up
+  // with an error. Clamped to [1, 3600] s.
+  declare_parameter("triggers.topic_resolve_timeout_sec", static_cast<int64_t>(60));
 
   // Config-less threshold-rule (fault-trigger) engine parameters (issue #235).
   declare_parameter("fault_triggers.enabled", true);
@@ -1256,7 +1262,24 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     // Subscribe to data topics for data triggers. The adapter is created
     // before the trigger manager because the manager takes the transport
     // by shared_ptr at construction time.
-    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(this);
+    static constexpr int64_t kMinTopicRetryMs = 100;
+    static constexpr int64_t kMaxTopicRetryMs = 60000;
+    const auto raw_retry_ms = get_parameter("triggers.topic_retry_interval_ms").as_int();
+    const auto retry_ms = std::clamp(raw_retry_ms, kMinTopicRetryMs, kMaxTopicRetryMs);
+    if (retry_ms != raw_retry_ms) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_retry_interval_ms %" PRId64 " clamped to %" PRId64, raw_retry_ms,
+                  retry_ms);
+    }
+    static constexpr int64_t kMinTopicResolveSec = 1;
+    static constexpr int64_t kMaxTopicResolveSec = 3600;
+    const auto raw_resolve_sec = get_parameter("triggers.topic_resolve_timeout_sec").as_int();
+    const auto resolve_sec = std::clamp(raw_resolve_sec, kMinTopicResolveSec, kMaxTopicResolveSec);
+    if (resolve_sec != raw_resolve_sec) {
+      RCLCPP_WARN(get_logger(), "triggers.topic_resolve_timeout_sec %" PRId64 " clamped to %" PRId64, raw_resolve_sec,
+                  resolve_sec);
+    }
+    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(this, std::chrono::milliseconds(retry_ms),
+                                                                         std::chrono::seconds(resolve_sec));
     trigger_topic_transport_ = std::make_shared<ros2::Ros2TopicSubscriptionTransport>(trigger_topic_subscriber_.get());
 
     // The deferred-resolution budget must outlive at least one full discovery
@@ -1273,7 +1296,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       RCLCPP_WARN(get_logger(), "%s", message.c_str());
     };
     trigger_wiring.unresolved_timeout =
-        std::max(std::chrono::seconds(60), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
+        std::max(std::chrono::seconds(resolve_sec), std::chrono::seconds(2 * refresh_interval_ms_ / 1000));
     trigger_host_ = make_trigger_host(trigger_config, *resource_change_notifier_, *condition_registry_, trigger_wiring);
     // Persistent triggers are restored once, inside make_trigger_host. A trigger the store holds but that pass does not
     // put back stays absent until the next restart, so the count is worth having in the log of every start that asked
