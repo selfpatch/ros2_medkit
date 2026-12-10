@@ -315,8 +315,10 @@ class TestAggregatorResourceSwitches(unittest.TestCase):
             logs_sub = create('cyclic-subscriptions', {
                 'resource': f'{API_BASE_PATH}/apps/{PEER_APP}/logs',
                 'interval': 'slow', 'duration': 120})
+            # The watcher must survive pressure updates until the peer-presence check.
             data_trigger = create('triggers', {
-                'resource': data_uri, 'trigger_condition': {'condition_type': 'OnChange'}})
+                'resource': data_uri, 'multishot': True,
+                'trigger_condition': {'condition_type': 'OnChange'}})
             cases = (('cyclic-subscriptions', data_sub, logs_sub),
                      ('triggers', data_trigger, None))
             for collection, hidden, shown in cases:
