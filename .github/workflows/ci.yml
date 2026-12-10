@@ -856,7 +856,13 @@ jobs:
       - name: Build packages with coverage
         env:
           CCACHE_DIR: /root/.cache/ccache
-          CCACHE_MAXSIZE: 500M
+          # One cold Debug + coverage build fills 0.67 GiB (543 objects, measured
+          # uncapped). At 500M it evicted its own objects mid-build, so main ran
+          # at 14-19% hits and 17-26 min builds. A warm build from the same
+          # commit's cache measured 100% hits and 4 min - the upper bound; main
+          # restores the previous commit's. 1G (0.93 GiB) leaves about a quarter
+          # spare and no more, because the repo's 10 GB Actions cache is full.
+          CCACHE_MAXSIZE: 1G
           CCACHE_SLOPPINESS: pch_defines,time_macros
         run: |
           source /opt/ros/jazzy/setup.bash
@@ -867,6 +873,12 @@ jobs:
             --event-handlers console_direct+
           ccache -s
           ./scripts/ccache_report.sh coverage
+          # restore-keys carries every older commit's objects forward, so without
+          # this the cache is back at the cap within a few commits and evicts
+          # live objects mid-build again. Every shard builds the whole workspace,
+          # so dropping what this build did not touch (a hit refreshes an
+          # object's mtime) leaves exactly one build's set to save.
+          ccache --evict-older-than "${SECONDS}s"
 
       - name: Run unit and integration tests for coverage
         run: |
