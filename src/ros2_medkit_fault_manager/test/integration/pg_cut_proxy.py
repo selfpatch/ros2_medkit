@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A TCP proxy between the fault manager and PostgreSQL that cuts its connections at one commit."""
+"""A TCP proxy between the fault manager and PostgreSQL that cuts or holds one of its messages."""
 
 import socket
 import threading
@@ -24,16 +24,20 @@ COMMIT = b'Q\x00\x00\x00\x0bCOMMIT\x00'
 CUT_BEFORE_COMMIT = 'before_commit'      # the server never sees the COMMIT
 CUT_COMMIT_REPLY = 'commit_reply'        # the server commits, its reply never reaches the client
 CUT_NEXT_STATEMENT = 'next_statement'    # the client gets the reply; its next message is cut
+# Relative to the first client message after the mark that holds the `at` text of arm().
+CUT_AT_STATEMENT = 'at_statement'        # the server never sees that message
+HOLD_AT_STATEMENT = 'hold_statement'     # that message waits until release(), then goes on
 
 
 class CommitCutProxy:
     """
-    Forward connections to a server; once armed, cut them at one commit.
+    Forward connections to a server; once armed, cut at one commit, or cut or hold one message.
 
     The commit is the one of the next transaction whose client data holds the mark. A tuple
     mark matches client data that holds every part of it.
 
-    A cut closes every connection and refuses new ones until accept_connections(). The client
+    A cut closes every connection and refuses new ones until accept_connections(), or, armed with
+    keep_accepting, closes only the connection it cut. The client
     side is synchronous: it sends the COMMIT only after the reply to its last statement, so the
     first server data after the COMMIT is the reply to it.
     """
@@ -45,19 +49,34 @@ class CommitCutProxy:
         self._sockets = []
         self._mark = None
         self._cut_at = None
+        self._at = None
+        self._unless = None
+        self._keep_accepting = False
         self._stage = None
         self.cut = threading.Event()
+        self.held = threading.Event()
+        self._release = threading.Event()
         probe = socket.socket()
         probe.bind(('127.0.0.1', 0))
         self.port = probe.getsockname()[1]
         probe.close()
 
-    def arm(self, mark, cut_at):
+    def arm(self, mark, cut_at, at=None, unless=None, keep_accepting=False):
+        """Arm one cut or hold. A message with `unless` before `at` waits for the mark again."""
         with self._lock:
             self._mark = mark
             self._cut_at = cut_at
+            self._at = at
+            self._unless = unless
+            self._keep_accepting = keep_accepting
             self._stage = 'mark'
             self.cut.clear()
+            self.held.clear()
+            self._release.clear()
+
+    def release(self):
+        """Forward the held message."""
+        self._release.set()
 
     def accept_connections(self):
         listener = socket.socket()
@@ -99,22 +118,30 @@ class CommitCutProxy:
             threading.Thread(target=self._pipe, args=(upstream, client, False),
                              daemon=True).start()
 
-    def _client_cuts(self, data):
-        """Advance the armed stages on client data; return True when this data must be cut."""
+    def _client_action(self, data):
+        """Advance the armed stages on client data; return 'cut', 'cut_one', 'hold' or None."""
         with self._lock:
             marks = self._mark if isinstance(self._mark, tuple) else (self._mark,)
             if self._stage == 'mark' and all(mark in data for mark in marks):
-                self._stage = 'commit'
+                at_statement = self._cut_at in (CUT_AT_STATEMENT, HOLD_AT_STATEMENT)
+                self._stage = 'statement' if at_statement else 'commit'
+            elif self._stage == 'statement' and self._unless is not None and self._unless in data:
+                self._stage = 'mark'
+            elif self._stage == 'statement' and self._at in data:
+                self._stage = None
+                if self._cut_at == HOLD_AT_STATEMENT:
+                    return 'hold'
+                return 'cut_one' if self._keep_accepting else 'cut'
             elif self._stage == 'commit' and COMMIT in data:
                 if self._cut_at == CUT_BEFORE_COMMIT:
                     self._stage = None
-                    return True
+                    return 'cut'
                 # Set before the COMMIT is forwarded, so its reply finds it.
                 self._stage = 'reply' if self._cut_at == CUT_COMMIT_REPLY else 'next'
             elif self._stage == 'next':
                 self._stage = None
-                return True
-        return False
+                return 'cut'
+        return None
 
     def _server_cuts(self):
         """Return True when this server data is the reply to a COMMIT that must be cut."""
@@ -130,11 +157,21 @@ class CommitCutProxy:
                 data = source.recv(65536)
                 if not data:
                     break
-                if self._client_cuts(data) if from_client else self._server_cuts():
+                if from_client:
+                    action = self._client_action(data)
+                else:
+                    action = 'cut' if self._server_cuts() else None
+                if action == 'cut_one':
+                    self.cut.set()
+                    break
+                if action == 'cut':
                     # Set first: the client sees the close only after it.
                     self.cut.set()
                     self.refuse_connections()
                     return
+                if action == 'hold':
+                    self.held.set()
+                    self._release.wait()
                 sink.sendall(data)
         except OSError:
             pass
