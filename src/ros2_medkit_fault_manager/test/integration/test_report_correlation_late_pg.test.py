@@ -14,13 +14,14 @@
 # limitations under the License.
 
 """
-A symptom whose read after the commit fails is correlated as of its commit, not of its read.
+A symptom whose commit outcome is unknown is correlated as of its commit, not of its read.
 
 A TCP proxy owned by the test sits between the fault manager and the server. A root cause is
-reported, then its symptom, inside the rule's default 500 ms window. The proxy lets the symptom
-commit and cuts the connection at the read after the commit. The fault manager reconnects after
-its 5 s backoff, so the symptom is read, and announced, seconds after the window ended. It must be
-muted as the symptom of the root cause, and cleared with it.
+reported, then its symptom, inside the rule's default 500 ms window. The server commits the
+symptom, and the proxy cuts the connection before the reply to that COMMIT reaches the fault
+manager, which answers accepted=false. The fault manager reconnects after its 5 s backoff, so the
+symptom is read, and announced, seconds after the window ended. It must be muted as the symptom of
+the root cause, and cleared with it.
 
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
@@ -52,7 +53,7 @@ from ros2_medkit_msgs.srv import ClearFault, ListFaults, ReportFault
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 # pg_cut_proxy is importable only after the sys.path line above.
-from pg_cut_proxy import CommitCutProxy, CUT_NEXT_STATEMENT  # noqa: E402, I100
+from pg_cut_proxy import CommitCutProxy, CUT_COMMIT_REPLY  # noqa: E402, I100
 
 ROOT_CODE = 'LATE_ROOT'
 SYMPTOM_CODE = 'LATE_SYMPTOM'
@@ -64,7 +65,8 @@ WAIT_SEC = 60.0
 POLL_SEC = 0.1
 WINDOW_SEC = 0.5
 SYMPTOM_INSERT = b'INSERT INTO faults'
-STORED_UNREAD = re.compile(r"ReportFault of '" + SYMPTOM_CODE + r"' is stored, its read failed")
+IN_DOUBT = re.compile(
+    r"ReportFault of '" + SYMPTOM_CODE + r"' may be stored, the commit outcome is unknown")
 # The rule takes the default window, correlation.default_window_ms 500.
 CORRELATION_CONFIG = f"""
 correlation:
@@ -232,13 +234,14 @@ class TestReportCorrelationLatePostgres(unittest.TestCase):
         root_answered = time.monotonic()
 
         proxy = _case['proxy']
-        proxy.arm(SYMPTOM_INSERT, CUT_NEXT_STATEMENT)
+        proxy.arm(SYMPTOM_INSERT, CUT_COMMIT_REPLY)
         symptom = self._answered(self.report_client, self._failed_report(SYMPTOM_CODE))
-        self.assertTrue(symptom is not None and symptom.accepted,
-                        'a symptom report the storage committed was refused')
-        self.assertTrue(proxy.cut.is_set(), 'the proxy never cut the read after the commit')
+        self.assertIsNotNone(symptom, 'the symptom report got no answer')
+        self.assertFalse(symptom.accepted,
+                         'a symptom report whose commit outcome is unknown was accepted')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never cut the reply to the commit')
         proxy.accept_connections()
-        proc_output.assertWaitFor(expected_output=STORED_UNREAD, process=fault_manager_node,
+        proc_output.assertWaitFor(expected_output=IN_DOUBT, process=fault_manager_node,
                                   timeout=WAIT_SEC)
         committed_apart = self._first_occurred(SYMPTOM_CODE) - self._first_occurred(ROOT_CODE)
         self.assertLess(committed_apart, WINDOW_SEC,

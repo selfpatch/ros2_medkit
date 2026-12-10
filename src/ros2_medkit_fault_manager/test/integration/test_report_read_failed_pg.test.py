@@ -14,26 +14,23 @@
 # limitations under the License.
 
 """
-A report that PostgreSQL committed is accepted, also when the read after it fails.
+A report whose read fails commits nothing; the writer sends it again and announces it once.
 
-The second FAILED report confirms the fault. The test holds the fault's row, so
-the report's UPDATE waits; it then queues an ACCESS EXCLUSIVE lock on the faults
-table behind that UPDATE and releases the row. The report commits, the lock is
-granted, and the read after the commit waits on it. The test cancels that read:
-an SQL error on a live connection. The report must be accepted. Once the lock is
-gone, a later read announces the confirmation: one CONFIRMED event, one audit
-record and a snapshot capture. The fault manager runs with the default timers, and
-the test sends no further report or clear: the read that announces it is the fault
-manager's own. The event carries the time of the commit.
+A TCP proxy owned by the test sits between the fault manager and the server. The second FAILED
+report confirms the fault. The proxy cuts the connection at the read of the fault that follows
+the report's UPDATE in the same transaction, so the server never sees that read and rolls the
+transaction back. The report must stay unanswered, be written when the server answers again,
+and be accepted: one CONFIRMED event, one audit record and a capture.
 
-ROS2_MEDKIT_TEST_PG_CONN names the server, as
-`postgresql://user:password@host:port/database`. The test runs in its own database.
+ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
+The test runs in its own database.
 """
 
 import os
-import re
+import pathlib
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -53,13 +50,22 @@ from ros2_medkit_msgs.msg import Fault, FaultEvent
 from ros2_medkit_msgs.srv import ReportFault
 from sensor_msgs.msg import Temperature
 
-CODE = 'READ_BACK_FAILS'
-SOURCE = '/read_back_test'
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+# pg_cut_proxy is importable only after the sys.path line above.
+from pg_cut_proxy import CommitCutProxy, CUT_AT_STATEMENT  # noqa: E402, I100
+
+CODE = 'READ_IN_REPORT_FAILS'
+SOURCE = '/read_in_report_test'
 EVENT_TOPIC = '/fault_manager/events'
-SNAPSHOT_TOPIC = '/read_back_test/reading'
+SNAPSHOT_TOPIC = '/read_in_report_test/reading'
 PUBLISH_PERIOD_SEC = 0.05
 WAIT_SEC = 60.0
-STORED_UNREAD = re.compile(r"ReportFault of '" + CODE + r"' is stored, its read failed")
+# A condition that asks the fault manager is checked at most this often.
+POLL_SEC = 0.1
+FAILED_UPDATE = b'UPDATE faults SET severity'
+# Only FaultStorage reads of one fault end their column list so.
+FAULT_READ = b'confirmed_at_ns FROM faults WHERE fault_code'
 
 _case = {}
 
@@ -74,17 +80,24 @@ def _admin(statement):
         conn.close()
 
 
-def _database_url():
+def _database_url(netloc=None):
     parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
-    return urllib.parse.urlunsplit(parts._replace(path='/' + _case['database']))
+    parts = parts._replace(path='/' + _case['database'])
+    if netloc is not None:
+        parts = parts._replace(netloc=netloc)
+    return urllib.parse.urlunsplit(parts)
 
 
 @launch_testing.markers.keep_alive
 def generate_test_description():
-    """Launch the fault manager on its own database, with the audit log and captures on."""
+    """Launch the fault manager behind the proxy, with the audit log and captures on."""
     _case['temp_dir'] = tempfile.mkdtemp(prefix='report_read_failed_pg_')
     _case['database'] = 'report_read_failed_' + uuid.uuid4().hex[:12]
     _admin('CREATE DATABASE ' + _case['database'])
+    parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
+    proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
+    proxy.accept_connections()
+    _case['proxy'] = proxy
     fault_manager_node = launch_ros.actions.Node(
         package='ros2_medkit_fault_manager',
         executable='fault_manager_node',
@@ -92,7 +105,8 @@ def generate_test_description():
         output='screen',
         parameters=[{
             'storage_type': 'postgres',
-            'database_url': _database_url(),
+            'database_url': _database_url(
+                f'{parts.username}:{parts.password}@127.0.0.1:{proxy.port}'),
             # The first FAILED leaves the fault PREFAILED, the second confirms it.
             'confirmation_threshold': -2,
             'snapshots.enabled': True,
@@ -168,34 +182,42 @@ class TestReportReadFailedPostgres(unittest.TestCase):
         request.fault_code = CODE
         request.event_type = ReportFault.Request.EVENT_FAILED
         request.severity = Fault.SEVERITY_ERROR
-        request.description = 'read back test'
+        request.description = 'read in report test'
         request.source_id = SOURCE
         return request
 
-    def _connect(self):
-        conn = psycopg2.connect(_database_url())
-        self.addCleanup(conn.close)
-        return conn
-
     def _poll(self, condition, what):
-        """Spin until condition() returns a truthy value; return it."""
+        """Check condition() every POLL_SEC, spinning in between, until it is truthy; return it."""
         deadline = time.monotonic() + WAIT_SEC
         while time.monotonic() < deadline:
             value = condition()
             if value:
                 return value
-            rclpy.spin_once(self.node, timeout_sec=0.05)
+            pause_end = time.monotonic() + POLL_SEC
+            while time.monotonic() < pause_end:
+                rclpy.spin_once(self.node, timeout_sec=max(0.0, pause_end - time.monotonic()))
         self.fail(f'timed out waiting for {what}')
 
-    def _waiting_on_lock(self, monitor, query_prefix, exclude):
-        """Return the pid of a fault manager backend that waits on a lock in such a query."""
-        with monitor.cursor() as cur:
-            cur.execute(
-                'SELECT pid FROM pg_stat_activity WHERE datname = current_database() '
-                "AND wait_event_type = 'Lock' AND query LIKE %s AND NOT (pid = ANY(%s))",
-                (query_prefix + '%', list(exclude) or [0]))
-            row = cur.fetchone()
-        return row[0] if row else None
+    @staticmethod
+    def _stored():
+        """Return the status of the fault, read past the proxy."""
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT status FROM faults WHERE fault_code = %s', (CODE,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _snapshot_count():
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT count(*) FROM snapshots WHERE fault_code = %s', (CODE,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
 
     def _confirmed_events(self):
         with self.events_lock:
@@ -212,69 +234,31 @@ class TestReportReadFailedPostgres(unittest.TestCase):
         finally:
             conn.close()
 
-    def _snapshot_count(self, monitor):
-        with monitor.cursor() as cur:
-            cur.execute('SELECT count(*) FROM snapshots WHERE fault_code = %s', (CODE,))
-            return cur.fetchone()[0]
-
-    def test_committed_report_is_accepted_and_announced(self, proc_output, fault_manager_node):
+    def test_report_whose_read_fails_is_written_again_and_announced_once(self):
         response = self._answered(self._failed_report())
         self.assertIsNotNone(response, 'the first report got no answer')
         self.assertTrue(response.accepted, 'the first report was refused')
+        self.assertEqual(self._stored(), Fault.STATUS_PREFAILED)
 
-        monitor = self._connect()
-        monitor.autocommit = True
-        row_holder = self._connect()
-        table_locker = self._connect()
-        own_pids = []
-        for conn in (monitor, row_holder, table_locker):
-            with conn.cursor() as cur:
-                cur.execute('SELECT pg_backend_pid()')
-                own_pids.append(cur.fetchone()[0])
-
-        with row_holder.cursor() as cur:
-            cur.execute('SELECT 1 FROM faults WHERE fault_code = %s FOR UPDATE', (CODE,))
+        proxy = _case['proxy']
+        proxy.arm(FAILED_UPDATE, CUT_AT_STATEMENT, at=FAULT_READ)
         future = self.report_client.call_async(self._failed_report())
-        self._poll(lambda: self._waiting_on_lock(monitor, 'UPDATE faults', own_pids),
-                   'the report UPDATE to wait on the held row')
+        self._poll(proxy.cut.is_set, 'the proxy to cut the read in the report transaction')
+        self.assertFalse(future.done(), 'a report whose transaction was cut was answered')
+        self.assertEqual(self._stored(), Fault.STATUS_PREFAILED,
+                         'the report was committed before its read')
 
-        granted = threading.Event()
-
-        def lock_table():
-            with table_locker.cursor() as cur:
-                cur.execute('LOCK TABLE faults IN ACCESS EXCLUSIVE MODE')
-            granted.set()
-
-        locker = threading.Thread(target=lock_table, daemon=True)
-        locker.start()
-        self._poll(lambda: self._waiting_on_lock(monitor, 'LOCK TABLE faults', []),
-                   'the table lock to queue behind the report')
-        row_holder.commit()
-        self._poll(granted.is_set, 'the table lock to be granted after the report commits')
-        reader = self._poll(
-            lambda: self._waiting_on_lock(monitor, 'SELECT fault_code, severity', own_pids),
-            'the read after the commit to wait on the table lock')
-        with monitor.cursor() as cur:
-            cur.execute('SELECT pg_cancel_backend(%s)', (reader,))
-
+        proxy.accept_connections()
         rclpy.spin_until_future_complete(self.node, future, timeout_sec=WAIT_SEC)
-        self.assertTrue(future.done(), 'the second report got no answer')
-        table_locker.rollback()
-        locker.join(timeout=WAIT_SEC)
-        self.assertTrue(future.result().accepted,
-                        'a report the storage committed was answered accepted=false')
-        proc_output.assertWaitFor(expected_output=STORED_UNREAD, process=fault_manager_node,
-                                  timeout=WAIT_SEC)
+        self.assertTrue(future.done(), 'the report got no answer after the server came back')
+        self.assertTrue(future.result().accepted, 'the report written again was refused')
+        self.assertEqual(self._stored(), Fault.STATUS_CONFIRMED)
 
-        event = self._poll(self._confirmed_events, 'the CONFIRMED event of the stored report')[0]
-        # The confirming report set last_occurred to its own time.
-        self.assertEqual((event.timestamp.sec, event.timestamp.nanosec),
-                         (event.fault.last_occurred.sec, event.fault.last_occurred.nanosec),
-                         'the event of a stored report does not carry the time of its commit')
+        self._poll(self._confirmed_events, 'the CONFIRMED event of the report')
         # The audit append follows the event.
-        self._poll(self._audited_confirmations, 'the audit record of the stored report')
+        self._poll(self._audited_confirmations, 'the audit record of the confirmation')
         self.assertEqual(self._audited_confirmations(), [(SOURCE, 'CONFIRMED')])
-        self._poll(lambda: self._snapshot_count(monitor) > 0, 'the capture of the confirmation')
+        self._poll(lambda: self._snapshot_count() > 0, 'the capture of the confirmation')
         self.assertEqual(len(self._confirmed_events()), 1)
 
 
@@ -285,6 +269,7 @@ class TestReportReadFailedPostgresShutdown(unittest.TestCase):
         launch_testing.asserts.assertExitCodes(proc_info, process=fault_manager_node)
 
     def test_cleanup(self):
+        _case['proxy'].refuse_connections()
         _admin(f"DROP DATABASE IF EXISTS {_case['database']} WITH (FORCE)")
         shutil.rmtree(_case['temp_dir'], ignore_errors=True)
         self.assertFalse(os.path.exists(_case['temp_dir']))
