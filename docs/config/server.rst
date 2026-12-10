@@ -948,17 +948,21 @@ Configure condition-based push notifications for resource changes.
      - Period of the retry that subscribes a data trigger whose topic could not
        be resolved yet: its publisher is not up, or the trigger was restored
        before its entity was discovered. Such a trigger fires its first event
-       up to one period after the topic appears. Range 100-60000; a value
+       up to one period after the topic appears. While such a trigger is
+       waiting, each period reads the ROS graph once. Range 100-60000; a value
        outside it is clamped with a warning.
    * - ``triggers.topic_resolve_timeout_sec``
      - int
      - ``60``
      - How long a data trigger keeps trying to resolve its topic before it
        gives up with an error in the log. The trigger then stays active but
-       cannot fire. For a trigger whose entity is not discovered yet, the time
-       counts from its discovery, and is at least twice
-       ``refresh_interval_ms``. Range 1-3600; a value outside it is clamped
-       with a warning.
+       cannot fire. Two waits use it: finding the topic for the trigger's
+       ``resource_path`` counts from the moment discovery first reports the
+       entity and lasts at least twice ``refresh_interval_ms``; waiting for the
+       topic's message type counts from the subscription request. A trigger
+       whose entity is never discovered does not give up: it logs one warning
+       after this time and keeps waiting. Range 1-3600; a value outside it is
+       clamped with a warning.
 
 Example:
 
