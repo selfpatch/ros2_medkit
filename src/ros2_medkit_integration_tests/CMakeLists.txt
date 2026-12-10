@@ -353,11 +353,12 @@ if(BUILD_TESTING)
   # Two of those cycles do not fit the feature glob's 120s.
   #
   # test_triggers_restore_before_discovery keeps its entity provably absent for
-  # longer than the 60s budget a trigger subscription attempt gets, because a
-  # shorter window is one a gateway that abandons the attempt would also pass.
-  # That window plus two gateway startups and the SSE wait after it exceed the
-  # 120s the feature glob assigns, so it gets its own budget rather than have
-  # the file killed with no test name in the output.
+  # three times the resolve budget it sets (triggers.topic_resolve_timeout_sec 5,
+  # so 15 s), because a shorter window is one a gateway that abandons the attempt
+  # would also pass. It takes about 37 s when it passes. Its give-up bounds (two
+  # gateway startups of up to 60 s each, the 15 s window, the 45 s SSE wait) add
+  # up past the 120s the feature glob assigns, so it keeps its own budget: a
+  # failing run then names the test that failed instead of being killed.
   #
   # test_aggregation_time_budgets holds a peer-owned operation open for four
   # seconds twice on purpose - a budget cannot be measured against a service
