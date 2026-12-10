@@ -211,7 +211,7 @@ jobs:
           key: ccache-${{ matrix.ros_distro }}-${{ github.sha }}
 
   # ros2_medkit_graph_watchdog on every distro, in a job of its own.
-  # Same reasoning as sanitizer-graph-watchdog in quality.yml: the package's end-to-end suite is
+  # The package's end-to-end suite is
   # long and grows with every new detector, so it should not decide whether the other packages
   # get to run. Not path-filtered: the plugin drives the gateway, the fault manager and discovery,
   # so the changes most likely to break it are outside its own tree.
