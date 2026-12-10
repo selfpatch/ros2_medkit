@@ -21,9 +21,11 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rcutils/logging.h>
 #include <std_msgs/msg/int32.hpp>
 
 #include "ros2_medkit_gateway/ros2/trigger_topic_subscriber.hpp"
@@ -235,4 +237,51 @@ TEST_F(TriggerTopicSubscriberTest, PendingGivesUpAfterTheGivenTimeout) {
 TEST_F(TriggerTopicSubscriberTest, RejectsNonPositiveIntervalOrTimeout) {
   EXPECT_THROW(TriggerTopicSubscriber(node_.get(), 0ms, 60s), std::invalid_argument);
   EXPECT_THROW(TriggerTopicSubscriber(node_.get(), 200ms, 0s), std::invalid_argument);
+}
+
+namespace {
+std::atomic<int> g_create_failure_errors{0};
+rcutils_logging_output_handler_t g_previous_handler = nullptr;
+
+void count_create_failures(const rcutils_log_location_t * location, int severity, const char * name,
+                           rcutils_time_point_value_t timestamp, const char * format, va_list * args) {
+  if (severity == RCUTILS_LOG_SEVERITY_ERROR && format != nullptr &&
+      std::string(format).find("failed to create subscription") != std::string::npos) {
+    g_create_failure_errors.fetch_add(1);
+  }
+  if (g_previous_handler != nullptr) {
+    g_previous_handler(location, severity, name, timestamp, format, args);
+  }
+}
+}  // namespace
+
+// A topic whose type cannot be loaded fails on every attempt. The trigger
+// manager retries it on every tick, and the tick can be 100 ms, so the error
+// is throttled: 25 failures in well under 5 s log one line per call site.
+TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerFiveSeconds) {
+  const std::string bad_type = "medkit_no_such_pkg/msg/Missing";
+  g_create_failure_errors.store(0);
+  g_previous_handler = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(count_create_failures);
+
+  // Retry path: three handles queued before the executor is wired, then five ticks.
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_NO_THROW(subscriber_->subscribe("/no_such_type_" + std::to_string(i), bad_type,
+                                           "pending_" + std::to_string(i), [](const nlohmann::json &) {}));
+  }
+  subscriber_->set_subscription_executor(sub_exec_.get());
+  for (int tick = 0; tick < 5; ++tick) {
+    TriggerTopicSubscriberTestAccess::run_retry(*subscriber_);
+  }
+  EXPECT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 3u);
+
+  // subscribe() path: ten direct attempts, each rejected.
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_THROW(subscriber_->subscribe("/no_such_type_direct", bad_type, "direct_" + std::to_string(i),
+                                        [](const nlohmann::json &) {}),
+                 std::runtime_error);
+  }
+
+  rcutils_logging_set_output_handler(g_previous_handler);
+  EXPECT_EQ(g_create_failure_errors.load(), 2);
 }
