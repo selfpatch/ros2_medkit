@@ -128,9 +128,26 @@ function(ros2_medkit_clang_tidy)
   cmake_parse_arguments(ARG "" "HEADER_FILTER;TIMEOUT;JOBS" "" ${ARGN})
 
   find_package(ament_cmake_clang_tidy REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
   medkit_lint_config(.clang-tidy _clang_tidy_config)
-  set(_args "${CMAKE_CURRENT_BINARY_DIR}" CONFIG_FILE "${_clang_tidy_config}")
+  # CMake writes the compilation database at generate time, not configure time.
+  # Refresh the deduplicated copy before each analysis, including when CTest
+  # selects only clang_tidy. Keep the original database for other tools.
+  # ament derives its default header filter and test exclusion from the
+  # database's parent directory name. A hidden parent avoids discovery of the
+  # copy by ament's recursive scan of the build tree.
+  set(_db "${CMAKE_CURRENT_BINARY_DIR}/.medkit_clang_tidy/${PROJECT_NAME}/compile_commands.json")
+  add_test(NAME clang_tidy_prepare
+    COMMAND "${Python3_EXECUTABLE}"
+      "${_ROS2_MEDKIT_LINT_CONFIG_DIR}/deduplicate_compile_commands.py"
+      "${CMAKE_CURRENT_BINARY_DIR}/compile_commands.json" "${_db}")
+  set_tests_properties(clang_tidy_prepare PROPERTIES
+    FIXTURES_SETUP medkit_clang_tidy_db
+    LABELS "clang_tidy;linter"
+    TIMEOUT 30)
+
+  set(_args "${_db}" CONFIG_FILE "${_clang_tidy_config}")
 
   if(ARG_HEADER_FILTER)
     list(APPEND _args HEADER_FILTER "${ARG_HEADER_FILTER}")
@@ -147,4 +164,5 @@ function(ros2_medkit_clang_tidy)
   endif()
 
   ament_clang_tidy(${_args})
+  set_property(TEST clang_tidy APPEND PROPERTY FIXTURES_REQUIRED medkit_clang_tidy_db)
 endfunction()

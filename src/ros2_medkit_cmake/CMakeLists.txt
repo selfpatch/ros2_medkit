@@ -31,11 +31,12 @@ install(
   DESTINATION share/${PROJECT_NAME}/cmake
 )
 
-# Installed next to the modules, not in a scripts/ directory of its own, so
-# ROS2MedkitTestDomain.cmake can find them from CMAKE_CURRENT_LIST_DIR under both
-# a plain install and a --symlink-install.
+# Install helpers next to the modules so ROS2MedkitLinting.cmake and
+# ROS2MedkitTestDomain.cmake can find them from CMAKE_CURRENT_LIST_DIR under
+# both a plain install and a --symlink-install.
 install(
   PROGRAMS
+    cmake/deduplicate_compile_commands.py
     scripts/check_test_domains.py
     scripts/domain_crosstalk_peer.py
     scripts/medkit_domain.py
@@ -62,7 +63,7 @@ install(
 )
 
 if(BUILD_TESTING)
-  # Lints the domain-allocation scripts. Without this they sit outside
+  # Lints the helper scripts. Without this they sit outside
   # `colcon test -L linter` even though every package in the tree runs them.
   find_package(ament_cmake_flake8 REQUIRED)
   # Without CONFIG_FILE, ament_flake8 reads the ini bundled inside the
@@ -112,6 +113,10 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_lint_config test/test_lint_config.py TIMEOUT 300)
   set_tests_properties(test_lint_config PROPERTIES LABELS "unit")
   medkit_test_needs_no_domain(test_lint_config)
+
+  ament_add_pytest_test(test_clang_tidy_database test/test_clang_tidy_database.py TIMEOUT 300)
+  set_tests_properties(test_clang_tidy_database PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(test_clang_tidy_database)
 
   ament_add_pytest_test(test_launch_test_guard test/test_launch_test_guard.py TIMEOUT 300)
   set_tests_properties(test_launch_test_guard PROPERTIES LABELS "unit")

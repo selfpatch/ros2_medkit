@@ -57,8 +57,11 @@ runs `run-clang-tidy` over the compilation database instead.
 
 A participating package registers exactly one such test - packages that exclude
 `ament_cmake_clang_tidy` and never call `ros2_medkit_clang_tidy()` register none.
-colcon runs a separate `ctest` per package, so `--ctest-args -j` has nothing to
-parallelise: CTest only ever sees one matching test. The analysis is therefore
+A CTest setup fixture, `clang_tidy_prepare`, refreshes a separate compilation
+database before each analysis, keeping the first compile command for each
+source path. The original database remains available to editors and other
+tools. The fixture also runs automatically when selecting only `clang_tidy`.
+CTest-level parallelism does not speed up the analysis itself; it is
 parallelised **inside** the test:
 
 - `-DROS2_MEDKIT_CLANG_TIDY_JOBS=<n>` at configure time sets how many
