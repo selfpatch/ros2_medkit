@@ -316,27 +316,100 @@ endif()
   medkit_add_launch_test(test_schema_setup_failed test/integration/test_schema_setup_failed.test.py TIMEOUT 120
     LABELS "integration")
 
-  # A write the SQLite storage refuses fails that request or timer pass; the node keeps running.
-  # Each refusal waits out the 5 s busy timeout, hence the timeout.
+  # A write the SQLite storage refuses delays the report, and a timer pass retries; the node keeps running.
   medkit_add_launch_test(test_storage_write_refused test/integration/test_storage_write_refused.test.py
     TIMEOUT 120 LABELS "integration")
+
+  # Resends of reports that wait for a refused write count once.
+  medkit_add_launch_test(test_report_burst_slow_write test/integration/test_report_burst_slow_write.test.py
+    TIMEOUT 120 LABELS "integration")
+
+  # Reports past report_fault_queue_depth are resent and stored once. Two launches, and depth 1
+  # stores about two codes per client resend round.
+  medkit_add_launch_test(test_report_queue_bound test/integration/test_report_queue_bound.test.py
+    TIMEOUT 240 LABELS "integration")
+
+  # Reads answer while a write waits for the lock.
+  medkit_add_launch_test(test_reads_during_refused_write test/integration/test_reads_during_refused_write.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # A report the storage refuses for its content fails alone.
+  medkit_add_launch_test(test_report_refused_content test/integration/test_report_refused_content.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # A ClearFault never overtakes an earlier report and is never applied after its answer.
+  medkit_add_launch_test(test_clear_order test/integration/test_clear_order.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # SIGKILL right after an accepted answer loses nothing. Starts the node twice.
+  medkit_add_launch_test(test_answer_implies_committed test/integration/test_answer_implies_committed.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # SIGINT while a batch waits for the lock ends the node; a restart stores each report once.
+  # SIGINT during a slow commit answers it. A constructor that throws exits 1. Starts the node seven times.
+  medkit_add_launch_test(test_writer_shutdown test/integration/test_writer_shutdown.test.py
+    TIMEOUT 240 LABELS "integration")
+
+  # A resend merges into the same client's newest request; a waiting report keeps its arrival time.
+  # Seven tests, each failing at one 30 s deadline, plus the node start and its stop.
+  medkit_add_launch_test(test_report_merge test/integration/test_report_merge.test.py
+    TIMEOUT 300 LABELS "integration")
+
+  # Reads during a slow commit wait for that commit only; a resend during it counts once; a clear past its
+  # deadline is not applied. Four tests, each failing at one 30 s deadline, plus the node start and its stop.
+  medkit_add_launch_test(test_slow_commit test/integration/test_slow_commit.test.py
+    TIMEOUT 210 LABELS "integration")
+
+  # Only a write ends a storage outage; a read-only timer pass does not.
+  medkit_add_launch_test(test_outage_ends_on_a_write test/integration/test_outage_ends_on_a_write.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # A tick queued before a refresh does not confirm the refreshed fault.
+  medkit_add_launch_test(test_tick_order test/integration/test_tick_order.test.py
+    TIMEOUT 90 LABELS "integration")
+
+  # clear_timeout_sec default, lowest value and clamping. Starts the node five times.
+  medkit_add_launch_test(test_clear_timeout_range test/integration/test_clear_timeout_range.test.py
+    TIMEOUT 150 LABELS "integration")
+
+  if(POSTGRES_SUPPORT)
+    # Against the server in ROS2_MEDKIT_TEST_PG_CONN, each in a schema or database of its own. The role
+    # needs CREATEDB: test_postgres_outage and test_postgres_capture_seed create a database.
+    medkit_add_launch_test(test_postgres_connection_cut test/integration/test_postgres_connection_cut.test.py
+      TIMEOUT 90 LABELS "integration")
+    medkit_add_launch_test(test_report_refused_content_postgres
+      test/integration/test_report_refused_content.test.py
+      TIMEOUT 90 LABELS "integration" ENV "FAULT_TEST_STORAGE=postgres")
+    # Starts the node three times.
+    medkit_add_launch_test(test_postgres_lock_wait test/integration/test_postgres_lock_wait.test.py
+      TIMEOUT 210 LABELS "integration")
+    # Two tests, each failing at one 60 s deadline, plus the node start and its stop.
+    medkit_add_launch_test(test_postgres_outage test/integration/test_postgres_outage.test.py
+      TIMEOUT 240 LABELS "integration")
+    # Six tests, each up to 30 s plus about 5 s of lock, each with a node start of its own.
+    medkit_add_launch_test(test_postgres_capture_lock test/integration/test_postgres_capture_lock.test.py
+      TIMEOUT 300 LABELS "integration")
+    # One test: a 30 s deadline, the node start and a 10 s stop.
+    medkit_add_launch_test(test_postgres_capture_seed test/integration/test_postgres_capture_seed.test.py
+      TIMEOUT 120 LABELS "integration")
+  endif()
 
   # A read that fails at sqlite3_step answers a storage failure, never "not found".
   medkit_add_launch_test(test_storage_read_failed test/integration/test_storage_read_failed.test.py
     TIMEOUT 60 LABELS "integration")
 
-  # A report PostgreSQL committed is accepted when the read after it fails, and announced later.
+  # A report whose read in its own transaction fails commits nothing, and is written again once.
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_report_read_failed_pg test/integration/test_report_read_failed_pg.test.py
       TIMEOUT 120 LABELS "integration")
-    # A stored report whose fault a clear changed before any read is audited, not announced.
+    # No write comes between a report's change and its read: the report is announced as it left the fault.
     medkit_add_launch_test(test_report_changed_before_read_pg test/integration/test_report_changed_before_read_pg.test.py
       TIMEOUT 120 LABELS "integration")
     # A report whose commit outcome is unknown is announced only when a later read shows the commit.
     # Each cut waits out the 5 s reconnection backoff, hence the timeout.
     medkit_add_launch_test(test_report_commit_in_doubt_pg test/integration/test_report_commit_in_doubt_pg.test.py
       TIMEOUT 180 LABELS "integration")
-    # A symptom read late is correlated as of its commit.
+    # A symptom whose commit outcome is unknown is correlated as of its commit.
     medkit_add_launch_test(test_report_correlation_late_pg test/integration/test_report_correlation_late_pg.test.py
       TIMEOUT 120 LABELS "integration")
     # A clear whose commit outcome is unknown is announced only when the storage says it committed.

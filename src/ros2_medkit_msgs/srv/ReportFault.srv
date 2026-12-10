@@ -52,6 +52,10 @@ string source_id
 ---
 # Response fields
 
-# True if the event was accepted (valid input). False only for validation errors
-# (e.g., empty fault_code, invalid event_type, invalid severity for FAILED events).
+# True once the event is committed to the fault storage. A PASSED that changes nothing (the
+# code is not stored or is CLEARED, and no report of the code waits) is true with no write.
+# False for a validation error (e.g., empty fault_code, invalid event_type, invalid severity
+# for FAILED events), an event the storage refuses for its content, or a PostgreSQL commit whose
+# outcome is unknown: the fault manager decides that one later and never applies it twice. While
+# the storage cannot write, no answer is sent.
 bool accepted

@@ -215,7 +215,8 @@ bool SnapshotCapture::seed_capture_seq() {
   }
   try {
     capture_seq_.store(storage_->get_max_capture_id());
-  } catch (const FaultStorage::IgnorableConnectionException &) {
+  } catch (const StorageUnavailableError & e) {
+    RCLCPP_WARN(node_->get_logger(), "Capture ids not seeded: %s", e.what());
     return false;
   }
   capture_seq_seeded_.store(true);
