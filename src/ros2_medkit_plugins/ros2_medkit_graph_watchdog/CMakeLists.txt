@@ -105,6 +105,7 @@ if(BUILD_TESTING)
     ament_cmake_uncrustify
     ament_cmake_cpplint
     ament_cmake_clang_format
+    ament_cmake_clang_tidy
     ament_cmake_pep257
   )
   ament_lint_auto_find_test_dependencies()
@@ -120,6 +121,8 @@ if(BUILD_TESTING)
     ament_clang_format(${_format_files}
       CONFIG_FILE "${_clang_format_config}")
   endif()
+
+  ros2_medkit_clang_tidy(TIMEOUT 1200)
 
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rosgraph_msgs REQUIRED)
