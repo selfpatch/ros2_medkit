@@ -350,7 +350,8 @@ Report Writer
   applied: during a storage stall, a clear that fails at its deadline still makes the client's
   later resends count as a new event, so the fault can confirm early. No report is lost.
 - **No-op PASSED**: The node answers a ``PASSED`` without the writer, after its read of the
-  storage, when ``has_job()`` finds no job of its code and the storage holds the code as unknown or
+  storage, when ``has_job()`` finds no job of its code, the core queues no write of unknown commit
+  outcome (``has_queued_writes()``), and the storage holds the code as unknown or
   ``CLEARED``. Such a report does not enter the queue and writes nothing; its read runs on the
   executor and waits at most for the commit in progress. A read that fails sends it to the writer.
 - **Unavailable storage**: ``StorageUnavailableError`` (SQLite busy, locked, full, I/O, cannot
@@ -455,9 +456,16 @@ as the report left it is announced as if read at once: no clear since, its own t
 the other times as before the report, except a ``confirmed_at_ns`` the report set itself. A stored
 report whose fault changed since gets the audit records the read still proves, the occurrence of a
 new fault and a confirmation whose ``confirmed_at_ns`` is the report's time, and nothing is
-announced. A report not stored, or whose outcome stays unknown, writes and announces nothing, and
-one line is logged. An announced queued report keeps its commit times. Its event carries the
-report's time. ``process_fault`` gets the steady-clock time, and drops only the root causes whose
+announced. A report that ``commit_status`` says was not committed is written again, once, through
+``apply_report_batch`` on the writer thread, with its own fields, debounce config and arrival
+time. It is then announced late from that write's own reads, and gets no second answer. When that
+write is in doubt too, the report stays first in the queue with the new transaction id. A report
+whose outcome stays unknown, or that has no transaction id, writes and announces nothing, and one
+WARN is logged. While a write of a code waits in the queue, ``report_batch`` throws
+``StorageUnavailableError`` for a batch with that code, ``clear`` answers it as unavailable, and the
+symptom loop of a clear stops at it: the writer retries them, and each retry decides the queue
+first. So the writes of one code apply in arrival order. An announced queued report keeps its
+commit times. Its event carries the report's time. ``process_fault`` gets the steady-clock time, and drops only the root causes whose
 window ended before it; the correlation cleanup keeps every window that was still open at the
 oldest queued write. So the mute decision is the one a read at the commit would have made. The
 capture and the freeze frame run at the announcement.

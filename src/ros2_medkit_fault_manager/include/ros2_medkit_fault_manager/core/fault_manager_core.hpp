@@ -335,13 +335,14 @@ class FaultManagerCore {
   /// commit left it; nothing is announced when it is null. A @p late event carries the commit time.
   void announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after, bool late);
   /// Decides the queued writes, oldest first: a report from a new read of its fault, else from
-  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). Stops at the first read that fails.
+  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). A report that was not committed is
+  /// written again, once. Stops at the first read or write that fails.
   /// Runs only inside report_batch, clear and tick, so on the writer thread of the node.
   void announce_queued_writes_locked();
-  /// Decides one queued report from @p fault, its fault as read now. @p committed_known: commit_status() said
-  /// committed.
-  void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault,
-                     bool committed_known);
+  /// Announces one queued report that is stored, from @p fault, its fault as read now.
+  void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault);
+  /// Whether the queue holds a write of @p code: a later write of the code waits for its decision.
+  bool queued_write_of_locked(const std::string & code) const;
   /// Clears the correlated @p symptom_codes of the cleared @p code, then publishes the event and the audit
   /// records. @p fault is the fault as the clear's transaction read it; no event without it. A @p late clear's
   /// event and audit record carry @p cleared_at_ns, a direct one's the time now.
