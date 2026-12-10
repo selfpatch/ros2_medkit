@@ -25,13 +25,24 @@
 
 namespace ros2_medkit_gateway {
 
-TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node)
-  : node_(node), serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
+namespace {
+// Period of the throttled "failed to create subscription" errors.
+constexpr int kCreateFailureLogPeriodMs = 5000;
+}  // namespace
+
+TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval,
+                                               std::chrono::seconds pending_timeout)
+  : node_(node)
+  , pending_timeout_(pending_timeout)
+  , serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
   if (!node_) {
     throw std::invalid_argument("TriggerTopicSubscriber requires a valid node pointer");
   }
+  if (retry_interval.count() <= 0 || pending_timeout.count() <= 0) {
+    throw std::invalid_argument("TriggerTopicSubscriber requires a positive retry interval and pending timeout");
+  }
 
-  retry_timer_ = node_->create_wall_timer(std::chrono::seconds(kRetryIntervalSec), [this]() {
+  retry_timer_ = node_->create_wall_timer(retry_interval, [this]() {
     retry_pending_subscriptions();
   });
 
@@ -205,9 +216,12 @@ void TriggerTopicSubscriber::subscribe(const std::string & topic_name, const std
   // Phase B (outside lock): create the slot on the shared executor worker.
   auto slot_or_err = create_slot_unlocked(handle_key, topic_name, resolved_type);
   if (!slot_or_err) {
-    RCLCPP_ERROR(node_->get_logger(),
-                 "TriggerTopicSubscriber: failed to create subscription for '%s' (handle '%s'): %s", topic_name.c_str(),
-                 handle_key.c_str(), slot_or_err.error().c_str());
+    // Throttled: the trigger manager calls this on every retry tick for a topic
+    // whose type cannot be loaded, and the tick can be as short as 100 ms. At most
+    // one line per 5 s, which is what the fixed 5 s retry used to log.
+    RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), kCreateFailureLogPeriodMs,
+                          "TriggerTopicSubscriber: failed to create subscription for '%s' (handle '%s'): %s",
+                          topic_name.c_str(), handle_key.c_str(), slot_or_err.error().c_str());
     // Propagate so the transport returns nullptr and the trigger is rejected.
     throw std::runtime_error(slot_or_err.error());
   }
@@ -357,10 +371,10 @@ void TriggerTopicSubscriber::retry_pending_subscriptions() {
     std::vector<std::string> expired_keys;
 
     for (auto & [handle_key, entry] : pending_) {
-      if (now - entry.created_at > std::chrono::seconds(kPendingTimeoutSec)) {
+      if (now - entry.created_at > pending_timeout_) {
         RCLCPP_ERROR(node_->get_logger(),
-                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %ds, giving up",
-                     handle_key.c_str(), entry.topic_name.c_str(), kPendingTimeoutSec);
+                     "TriggerTopicSubscriber: handle '%s' (topic '%s') type not available after %llds, giving up",
+                     handle_key.c_str(), entry.topic_name.c_str(), static_cast<long long>(pending_timeout_.count()));
         expired_keys.push_back(handle_key);
         continue;
       }
@@ -400,9 +414,10 @@ void TriggerTopicSubscriber::retry_pending_subscriptions() {
 
     auto slot_or_err = create_slot_unlocked(r.handle_key, r.topic_name, r.msg_type);
     if (!slot_or_err) {
-      RCLCPP_ERROR(node_->get_logger(),
-                   "TriggerTopicSubscriber: retry failed to create subscription for '%s' (handle '%s'): %s",
-                   r.topic_name.c_str(), r.handle_key.c_str(), slot_or_err.error().c_str());
+      // Throttled for the same reason as in subscribe(): one line per 5 s at most.
+      RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), kCreateFailureLogPeriodMs,
+                            "TriggerTopicSubscriber: retry failed to create subscription for '%s' (handle '%s'): %s",
+                            r.topic_name.c_str(), r.handle_key.c_str(), slot_or_err.error().c_str());
       continue;  // leave it pending; a later tick retries until the timeout
     }
     // Populate the entry BEFORE the lock. If live_'s insert throws bad_alloc

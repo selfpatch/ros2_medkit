@@ -577,6 +577,17 @@ ros2_medkit_gateway:
         # Example: "/var/lib/ros2_medkit/triggers.db"
         path: ""
 
+      # Period of the retry that subscribes a data trigger whose topic is not
+      # resolvable yet (publisher not up, or trigger restored before discovery).
+      # Range 100-60000; a value outside it is clamped with a warning.
+      # Default: 5000
+      topic_retry_interval_ms: 5000
+
+      # How long a data trigger keeps trying to resolve its topic before it gives
+      # up and logs why. Range 1-3600; clamped with a warning.
+      # Default: 60
+      topic_resolve_timeout_sec: 60
+
     # OpenAPI Documentation Endpoints
     # Controls the /docs endpoints that serve OpenAPI capability descriptions
     docs:

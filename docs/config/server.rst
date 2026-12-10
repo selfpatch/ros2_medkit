@@ -29,7 +29,8 @@ range and the gateway logs both values. This applies to the thread and pool knob
 ``server.keep_alive_timeout_sec``, ``sse.max_clients``,
 ``service_call_timeout_sec``, ``logs.buffer_size``, ``entity_cache.capacity``,
 ``aggregation.max_discovered_peers``, ``aggregation.max_discovered_peer_slots``,
-``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``) and to
+``aggregation.discovered_peer_expiry_ms``, ``fault_triggers.poll_interval_ms``,
+``triggers.topic_retry_interval_ms``, ``triggers.topic_resolve_timeout_sec``) and to
 the ``subscription_executor.*`` and ``data_provider.*`` knobs:
 
 .. code-block:: text
@@ -942,6 +943,30 @@ Configure condition-based push notifications for resource changes.
      - ``""``
      - Path to SQLite database for persistent trigger storage. When empty
        (default), triggers are stored in-memory only and lost on restart.
+   * - ``triggers.topic_retry_interval_ms``
+     - int
+     - ``5000``
+     - Period of the retry that subscribes a data trigger whose topic could not
+       be resolved yet: its publisher is not up, or the trigger was restored
+       before its entity was discovered. Such a trigger fires its first event
+       up to one period after the topic appears. While triggers are waiting,
+       each period reads the ROS graph once and looks up the topic of each
+       trigger not resolved yet. Range 100-60000; a value outside it is clamped
+       with a warning.
+   * - ``triggers.topic_resolve_timeout_sec``
+     - int
+     - ``60``
+     - How long a data trigger keeps trying to resolve its topic before it
+       gives up with a warning or error in the log; the check runs on each
+       retry period, so the give-up can come up to one period later. The
+       trigger then stays active but
+       cannot fire. Two waits use it: finding the topic for the trigger's
+       ``resource_path`` counts from the moment discovery first reports the
+       entity and lasts at least twice ``refresh_interval_ms``; waiting for the
+       topic's message type counts from the subscription request. A trigger
+       whose entity is never discovered does not give up: it logs one warning
+       after this time and keeps waiting. Range 1-3600; a value outside it is
+       clamped with a warning.
 
 Example:
 
