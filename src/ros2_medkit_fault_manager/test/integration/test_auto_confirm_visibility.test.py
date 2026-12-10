@@ -371,16 +371,16 @@ class TestAutoConfirmVisibility(unittest.TestCase):
             'suppressed the event'
         )
 
-    def test_05_a_committed_confirmation_is_announced_after_a_failed_read(
+    def test_05_a_confirmation_whose_read_fails_commits_nothing(
             self, proc_output, fault_manager_node):
         """
-        The timer commits a confirmation, then reads the fault back to announce it.
+        The timer reads each fault it confirms in the confirming transaction.
 
-        A renamed column that only that read uses fails the read after the commit. Once the
-        column is back, a later tick must write the audit record, publish the event and
-        capture, with no new report.
+        A renamed column that only that read uses fails the read, so nothing is committed.
+        Once the column is back, a later tick confirms the fault and announces it from its
+        own read: one audit record, the event and the capture, with no new report.
         """
-        code = 'READ_FAILS_AFTER_COMMIT'
+        code = 'READ_FAILS_IN_CONFIRMATION'
         faults_db = os.path.join(_temp_dirs[0], 'faults.db')
         audit_db = os.path.join(_temp_dirs[0], 'fault_audit.db')
         reading = Temperature()
@@ -390,60 +390,47 @@ class TestAutoConfirmVisibility(unittest.TestCase):
             PUBLISH_PERIOD_SEC, lambda: self.default_publisher.publish(reading))
         self.addCleanup(self.node.destroy_timer, publish_timer)
 
+        failures = self._count(proc_output, fault_manager_node, READ_FAILED)
         self._report_failed(code)
         conn = sqlite3.connect(faults_db, isolation_level=None, timeout=30.0)
         self.addCleanup(conn.close)
         conn.execute(f'ALTER TABLE faults RENAME COLUMN {RENAMED_COLUMN} TO renamed_by_test')
         try:
-            proc_output.assertWaitFor(re.compile(READ_FAILED), process=fault_manager_node,
-                                      timeout=CONFIRM_WAIT_SEC)
+            self.assertTrue(
+                self._poll(lambda: self._count(proc_output, fault_manager_node,
+                                               READ_FAILED) > failures),
+                'the read in the confirming transaction did not fail')
             self.assertEqual(
                 conn.execute('SELECT status FROM faults WHERE fault_code = ?', (code,)).fetchall(),
-                [(Fault.STATUS_CONFIRMED,)], 'the confirmation was not committed')
+                [(Fault.STATUS_PREFAILED,)],
+                'a confirmation whose read failed was committed')
             self.assertEqual(self._audited(audit_db, code), [])
         finally:
             conn.execute(f'ALTER TABLE faults RENAME COLUMN renamed_by_test TO {RENAMED_COLUMN}')
 
         event = self._wait_for_confirmed_event(code, CONFIRM_WAIT_SEC)
-        self.assertIsNotNone(event, 'the committed confirmation was never announced')
+        self.assertIsNotNone(event, 'the confirmation was never announced')
         (confirmed_at_ns,) = conn.execute(
             'SELECT confirmed_at_ns FROM faults WHERE fault_code = ?', (code,)).fetchone()
-        # The record carries the time of the commit, not of the later tick.
         self.assertEqual(self._audited(audit_db, code),
                          [('auto_confirm_timer', confirmed_at_ns, Fault.STATUS_CONFIRMED)])
+        self.assertEqual(len([e for e in self._events_for(code)
+                              if e.event_type == FaultEvent.EVENT_CONFIRMED]), 1)
         snapshot = self._wait_for_snapshot(code, timeout_sec=20.0)
-        self.assertIsNotNone(snapshot, 'the committed confirmation captured no snapshot')
+        self.assertIsNotNone(snapshot, 'the confirmation captured no snapshot')
         self.assertIn(DEFAULT_TOPIC, json.loads(snapshot)['topics'])
 
-    def test_06_a_late_confirmation_of_a_cleared_fault_is_only_audited(
+    def test_06_a_fault_cleared_while_the_confirming_read_fails_is_not_confirmed(
             self, proc_output, fault_manager_node):
         """
-        The fault is cleared after the commit, before the read back succeeds.
+        The fault is cleared while the confirming read fails.
 
-        The audit log gets the confirmation with status CONFIRMED and the commit time. An
-        event or a capture would describe a fault that is no longer confirmed: neither happens.
+        No confirmation was committed, so none is audited, announced or captured later.
         """
-        self._check_late_confirmation_of_a_changed_fault(
-            proc_output, fault_manager_node, 'CLEARED_BEFORE_READ',
-            "UPDATE faults SET status = 'CLEARED' WHERE fault_code = ?")
-
-    def test_07_a_late_confirmation_after_a_newer_one_is_only_audited(
-            self, proc_output, fault_manager_node):
-        """
-        The fault is confirmed again after the commit, before the read back succeeds.
-
-        Its status is CONFIRMED, but by the newer confirmation, which announced itself: only
-        confirmed_at_ns tells the two apart.
-        """
-        self._check_late_confirmation_of_a_changed_fault(
-            proc_output, fault_manager_node, 'CONFIRMED_AGAIN_BEFORE_READ',
-            'UPDATE faults SET confirmed_at_ns = confirmed_at_ns + 1 WHERE fault_code = ?')
-
-    def _check_late_confirmation_of_a_changed_fault(self, proc_output, process, code, change):
-        """Commit a confirmation of `code`, fail its read, apply `change`, then let it be read."""
+        code = 'CLEARED_WHILE_READ_FAILS'
         faults_db = os.path.join(_temp_dirs[0], 'faults.db')
         audit_db = os.path.join(_temp_dirs[0], 'fault_audit.db')
-        failures = self._count(proc_output, process, READ_FAILED)
+        failures = self._count(proc_output, fault_manager_node, READ_FAILED)
         self._report_failed(code)
         conn = sqlite3.connect(faults_db, isolation_level=None, timeout=30.0)
         self.addCleanup(conn.close)
@@ -454,23 +441,18 @@ class TestAutoConfirmVisibility(unittest.TestCase):
 
         conn.execute(f'ALTER TABLE faults RENAME COLUMN {RENAMED_COLUMN} TO renamed_by_test')
         try:
-            self.assertTrue(self._poll(lambda: status() == Fault.STATUS_CONFIRMED),
-                            'the confirmation was not committed')
             self.assertTrue(
-                self._poll(lambda: self._count(proc_output, process, READ_FAILED) > failures),
-                'the read after the commit did not fail')
-            (committed_at_ns,) = conn.execute(
-                'SELECT confirmed_at_ns FROM faults WHERE fault_code = ?', (code,)).fetchone()
-            # Changed by the test itself: each service that changes a fault also reads the
+                self._poll(lambda: self._count(proc_output, fault_manager_node,
+                                               READ_FAILED) > failures),
+                'the read in the confirming transaction did not fail')
+            self.assertEqual(status(), Fault.STATUS_PREFAILED,
+                             'a confirmation whose read failed was committed')
+            # Cleared by the test itself: each service that changes a fault also reads the
             # renamed column.
-            conn.execute(change, (code,))
+            conn.execute("UPDATE faults SET status = 'CLEARED' WHERE fault_code = ?", (code,))
         finally:
             conn.execute(f'ALTER TABLE faults RENAME COLUMN renamed_by_test TO {RENAMED_COLUMN}')
 
-        self.assertTrue(self._poll(lambda: self._audited(audit_db, code)),
-                        'the committed confirmation was never audited')
-        self.assertEqual(self._audited(audit_db, code),
-                         [('auto_confirm_timer', committed_at_ns, Fault.STATUS_CONFIRMED)])
         # One publisher on one topic delivers in order: the sentinel's event comes after any
         # event of the code.
         sentinel = code + '_SENTINEL'
@@ -478,13 +460,16 @@ class TestAutoConfirmVisibility(unittest.TestCase):
         self._report_failed(sentinel)
         self.assertIsNotNone(self._wait_for_confirmed_event(sentinel, CONFIRM_WAIT_SEC),
                              'the sentinel was never announced')
+        self.assertEqual(status(), Fault.STATUS_CLEARED)
         self.assertNotIn(FaultEvent.EVENT_CONFIRMED,
                          [e.event_type for e in self._events_for(code)],
-                         'a confirmation that no longer holds was announced')
-        proc_output.assertWaitFor(CAPTURING.format(sentinel), process=process,
+                         'a fault cleared before its confirmation committed was announced')
+        self.assertEqual(self._audited(audit_db, code), [])
+        proc_output.assertWaitFor(CAPTURING.format(sentinel), process=fault_manager_node,
                                   timeout=CONFIRM_WAIT_SEC)
-        self.assertEqual(self._count(proc_output, process, re.escape(CAPTURING.format(code))), 0,
-                         'a confirmation that no longer holds was captured')
+        self.assertEqual(
+            self._count(proc_output, fault_manager_node, re.escape(CAPTURING.format(code))), 0,
+            'a fault cleared before its confirmation committed was captured')
 
     def _poll(self, predicate, timeout_sec=CONFIRM_WAIT_SEC):
         """Spin until `predicate()` is true; False at the deadline."""
