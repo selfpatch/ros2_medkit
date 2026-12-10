@@ -47,6 +47,80 @@ Storage
        (``PGHOST``, ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGPASSWORD``) and ``~/.pgpass``.
        Keep the password out of this parameter: any process on the ROS graph can read parameters.
 
+Storage Errors
+~~~~~~~~~~~~~~
+
+A request that the storage refuses fails alone, and the node keeps running. Examples: another
+process holds the SQLite database longer than the 5 s busy timeout, a read fails, or PostgreSQL
+rejects a statement. Every write is one transaction: a refused write changes nothing. The one
+exception is a PostgreSQL commit whose outcome is unknown, described below for ``ReportFault``
+and ``ClearFault``.
+
+- A service that has an error field answers ``success=false`` and ``Fault storage unavailable:``
+  with the reason. A read that fails is answered this way too, never as "not found" or as an
+  empty result. ``ReportFault`` answers ``accepted=false``, and the fault reporter does not send
+  that report again.
+- A report that the storage committed is accepted, also when the read after the commit fails. Its
+  event, audit records and capture follow from a later read in the same run: at the next report
+  or clear, at the next tick of the time-based confirmation or correlation cleanup timer, or from
+  a timer that reads again once a second while such writes wait. The first failed read is logged
+  as a warning, each retry at debug level, and the node logs ``The write queue is empty again``
+  once every queued write is decided. They follow only while the
+  fault is as that report left it. When a later write changed the fault first, only the audit
+  records that the read still proves are written, the occurrence and the confirmation, and
+  nothing is announced. A restart in between loses them.
+- A report announced this way keeps the time of its commit. Its event carries that time, and
+  correlation decides as of that time: a symptom committed inside its root cause's window is
+  muted and cleared with the root cause, however late it is read. The capture runs at the read,
+  one second or more after the commit. So the freeze frame holds the values of that moment, and
+  the rosbag recording still holds the confirmation only while the delay is shorter than
+  ``snapshots.rosbag.duration_sec``.
+- With PostgreSQL, a connection lost while a report's commit is pending leaves the outcome
+  unknown: the server may have applied the report or not. ``ReportFault`` answers
+  ``accepted=false``, and a later read decides, as above. When the fault holds the report's time
+  (``last_occurred`` for a FAILED report, ``last_passed`` for a PASSED one), the report was stored,
+  and its event, audit records and capture follow as above. Otherwise the node writes and
+  announces nothing for it and logs
+  ``ReportFault of '<code>' is not announced: the read does not show its commit``. That is also
+  the outcome when a later report of the same code was stored before that read.
+- ``ListFaults`` has no error field and answers with an empty list, so its client cannot tell a
+  refused request from an empty store.
+- ``ClearFault`` reads the fault before it clears it, so a failed read clears nothing. When a
+  correlated symptom cannot be cleared, the root cause stays cleared, with its event and audit
+  record, and ``ClearFault`` answers ``success=false`` with the error. The event lists only the
+  symptoms that were cleared.
+- With PostgreSQL, a connection lost while a clear's commit is pending leaves the outcome
+  unknown. ``ClearFault`` answers ``success=false``, and the clear waits in the same queue as the
+  reports above, in commit order. Once the server answers again, the node asks it whether the
+  clear's transaction committed. Committed: the clear is announced as a direct clear would be,
+  with its event, audit record and the auto-clear of its correlated symptoms. The event and the
+  audit record of the cleared fault carry the time of the clear; the symptoms are cleared at that
+  moment, also when they changed in between. Not committed: nothing is announced, and the node
+  logs ``ClearFault of '<code>' is not announced: it was not committed``. When the server cannot
+  tell, nothing is announced either, and the node logs a warning. A restart of the node in
+  between loses the queued clear.
+- The same holds for a correlated symptom whose clear commit has an unknown outcome while
+  ``ClearFault`` clears its root cause. The root cause stays cleared, with its event and audit
+  record, and ``ClearFault`` answers ``success=false`` with the error, as for any symptom that
+  cannot be cleared. The root cause's event does not list that symptom. When the server says the
+  symptom's clear committed, the symptom gets a ``CLEARED`` event of its own and its audit record,
+  both with the time of its clear. Otherwise nothing is announced for it, and the node logs one
+  line, with the symptom's code.
+- The time-based confirmation timer logs the failure and keeps running. A fault that it could not
+  confirm stays ``PREFAILED``, and the next pass, one second later, tries again. A confirmation it
+  stored but could not read back gets its audit record, with status ``CONFIRMED`` and the time it
+  was stored, in a later pass of the same run. The event and the capture follow only if that
+  confirmation still holds: the fault was not cleared, healed or confirmed again in between. A
+  restart in between loses the pending confirmations: the faults stay ``CONFIRMED``, with no
+  audit record, event or capture for that confirmation.
+- The node logs each failure with its reason.
+- At startup the node stops with exit code 1 when it cannot open its storage: the SQLite file or
+  its schema cannot be created, ``database_url`` is not a valid connection string, the PostgreSQL
+  server refuses the schema, or the audit log cannot be opened or its chain head cannot be read. A
+  PostgreSQL server that cannot be reached does not stop it: the node starts without storage, see
+  `PostgreSQL Storage`_.
+- With ``audit_log.fail_closed`` set, a failed audit append still ends the process.
+
 PostgreSQL Storage
 ~~~~~~~~~~~~~~~~~~
 

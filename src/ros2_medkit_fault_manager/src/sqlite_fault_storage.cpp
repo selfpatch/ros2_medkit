@@ -80,6 +80,19 @@ class SqliteStatement {
     return sqlite3_step(stmt_);
   }
 
+  /// One step of a read: true on a row, false when the rows are done. Any other result throws, so
+  /// a failed read never looks like "no rows".
+  bool step_row() {
+    const int rc = sqlite3_step(stmt_);
+    if (rc == SQLITE_ROW) {
+      return true;
+    }
+    if (rc == SQLITE_DONE) {
+      return false;
+    }
+    throw std::runtime_error(std::string("Failed to read from the fault database: ") + sqlite3_errmsg(db_));
+  }
+
   void reset() {
     sqlite3_reset(stmt_);
     sqlite3_clear_bindings(stmt_);
@@ -130,7 +143,22 @@ SqliteFaultStorage::SqliteFaultStorage(const std::string & db_path, core::LogSin
   // Set busy timeout to handle concurrent access
   sqlite3_busy_timeout(db_, 5000);
 
-  initialize_schema();
+  // The schema setup and every migration are one transaction: a failed step leaves the database as
+  // it was.
+  try {
+    exec_or_throw("BEGIN IMMEDIATE");
+    try {
+      initialize_schema();
+      exec_or_throw("COMMIT");
+    } catch (...) {
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      throw;
+    }
+  } catch (...) {
+    sqlite3_close(db_);
+    db_ = nullptr;
+    throw;
+  }
 }
 
 SqliteFaultStorage::~SqliteFaultStorage() {
@@ -180,7 +208,7 @@ void SqliteFaultStorage::initialize_schema() {
   {
     bool has_confirmed_at = false;
     SqliteStatement info(db_, "PRAGMA table_info(faults)");
-    while (info.step() == SQLITE_ROW) {
+    while (info.step_row()) {
       if (info.column_text(1) == "confirmed_at_ns") {
         has_confirmed_at = true;
         break;
@@ -253,7 +281,7 @@ void SqliteFaultStorage::initialize_schema() {
   {
     bool has_capture_id = false;
     SqliteStatement info(db_, "PRAGMA table_info(snapshots)");
-    while (info.step() == SQLITE_ROW) {
+    while (info.step_row()) {
       if (info.column_text(1) == "capture_id") {
         has_capture_id = true;
         break;
@@ -299,7 +327,7 @@ void SqliteFaultStorage::initialize_schema() {
   {
     bool has_resulting_status = false;
     SqliteStatement info(db_, "PRAGMA table_info(near_misses)");
-    while (info.step() == SQLITE_ROW) {
+    while (info.step_row()) {
       if (info.column_text(1) == "resulting_status") {
         has_resulting_status = true;
         break;
@@ -401,7 +429,7 @@ bool SqliteFaultStorage::rosbag_files_has_unique_constraint() const {
   // idx_rosbag_files_fault_path reports 'c'. That asymmetry is the whole reason
   // this probe works without a version counter to maintain.
   SqliteStatement info(db_, "PRAGMA index_list(rosbag_files)");
-  while (info.step() == SQLITE_ROW) {
+  while (info.step_row()) {
     if (info.column_text(3) == "u") {
       return true;
     }
@@ -428,46 +456,39 @@ void SqliteFaultStorage::migrate_rosbag_files_drop_unique() {
     }
   };
 
-  exec("BEGIN IMMEDIATE", "begin");
-  try {
-    exec(
-        "CREATE TABLE rosbag_files_new ("
-        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " fault_code TEXT NOT NULL,"
-        " recording_id TEXT NOT NULL DEFAULT '',"
-        " file_path TEXT NOT NULL,"
-        " format TEXT NOT NULL,"
-        " duration_sec REAL NOT NULL,"
-        " size_bytes INTEGER NOT NULL,"
-        " created_at_ns INTEGER NOT NULL)",
-        "create new table");
+  exec(
+      "CREATE TABLE rosbag_files_new ("
+      " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      " fault_code TEXT NOT NULL,"
+      " recording_id TEXT NOT NULL DEFAULT '',"
+      " file_path TEXT NOT NULL,"
+      " format TEXT NOT NULL,"
+      " duration_sec REAL NOT NULL,"
+      " size_bytes INTEGER NOT NULL,"
+      " created_at_ns INTEGER NOT NULL)",
+      "create new table");
 
-    // ORDER BY id so the fresh autoincrement ids preserve the old relative order.
-    // Every read below breaks created_at_ns ties by id, and a burst writes one
-    // created_at_ns for all its rows, so that tiebreak is load-bearing.
-    // recording_id stays '' here and is filled by the next migration step, which
-    // also has to serve a database that only lacks the column.
-    exec(
-        "INSERT INTO rosbag_files_new "
-        "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
-        "SELECT fault_code, '', file_path, format, duration_sec, size_bytes, created_at_ns "
-        "FROM rosbag_files ORDER BY id",
-        "copy rows");
+  // ORDER BY id so the fresh autoincrement ids preserve the old relative order.
+  // Every read below breaks created_at_ns ties by id, and a burst writes one
+  // created_at_ns for all its rows, so that tiebreak is load-bearing.
+  // recording_id stays '' here and is filled by the next migration step, which
+  // also has to serve a database that only lacks the column.
+  exec(
+      "INSERT INTO rosbag_files_new "
+      "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
+      "SELECT fault_code, '', file_path, format, duration_sec, size_bytes, created_at_ns "
+      "FROM rosbag_files ORDER BY id",
+      "copy rows");
 
-    exec("DROP TABLE rosbag_files", "drop old table");
-    exec("ALTER TABLE rosbag_files_new RENAME TO rosbag_files", "rename");
-    exec("COMMIT", "commit");
-  } catch (...) {
-    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-    throw;
-  }
+  exec("DROP TABLE rosbag_files", "drop old table");
+  exec("ALTER TABLE rosbag_files_new RENAME TO rosbag_files", "rename");
 }
 
 void SqliteFaultStorage::migrate_rosbag_files_add_recording_id() {
   bool has_recording_id = false;
   {
     SqliteStatement info(db_, "PRAGMA table_info(rosbag_files)");
-    while (info.step() == SQLITE_ROW) {
+    while (info.step_row()) {
       if (info.column_text(1) == "recording_id") {
         has_recording_id = true;
         break;
@@ -493,7 +514,7 @@ void SqliteFaultStorage::migrate_rosbag_files_add_recording_id() {
   std::vector<std::pair<int64_t, std::string>> pending;
   {
     SqliteStatement select(db_, "SELECT id, file_path FROM rosbag_files WHERE recording_id = ''");
-    while (select.step() == SQLITE_ROW) {
+    while (select.step_row()) {
       pending.emplace_back(select.column_int64(0), select.column_text(1));
     }
   }
@@ -501,31 +522,16 @@ void SqliteFaultStorage::migrate_rosbag_files_add_recording_id() {
     return;
   }
 
-  if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, &err_msg) != SQLITE_OK) {
-    std::string error = err_msg ? err_msg : "Unknown error";
-    sqlite3_free(err_msg);
-    throw std::runtime_error("Failed to begin recording_id backfill: " + error);
-  }
-  try {
-    for (const auto & [row_id, file_path] : pending) {
-      SqliteStatement update(db_, "UPDATE rosbag_files SET recording_id = ? WHERE id = ?");
-      update.bind_text(1, rosbag_recording_id(file_path));
-      update.bind_int64(2, row_id);
-      // A dropped result here (SQLITE_BUSY, SQLITE_FULL) would leave the row with an
-      // empty recording_id while COMMIT still reported success, and an empty id is
-      // what delete_rosbag_recording refuses to act on.
-      if (update.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to backfill recording_id: ") + sqlite3_errmsg(db_));
-      }
+  for (const auto & [row_id, file_path] : pending) {
+    SqliteStatement update(db_, "UPDATE rosbag_files SET recording_id = ? WHERE id = ?");
+    update.bind_text(1, rosbag_recording_id(file_path));
+    update.bind_int64(2, row_id);
+    // A dropped result here (SQLITE_BUSY, SQLITE_FULL) would leave the row with an
+    // empty recording_id while COMMIT still reported success, and an empty id is
+    // what delete_rosbag_recording refuses to act on.
+    if (update.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("Failed to backfill recording_id: ") + sqlite3_errmsg(db_));
     }
-    if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, &err_msg) != SQLITE_OK) {
-      std::string error = err_msg ? err_msg : "Unknown error";
-      sqlite3_free(err_msg);
-      throw std::runtime_error("Failed to commit recording_id backfill: " + error);
-    }
-  } catch (...) {
-    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-    throw;
   }
 }
 
@@ -668,19 +674,18 @@ bool SqliteFaultStorage::report_fault_event(const std::string & fault_code, fd::
                                             int64_t timestamp_ns, const DebounceConfig & config) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // Only a FAILED report can write two rows, and only those two have to land together: written as
-  // separate autocommit statements, a failure on the second would leave the debounce counter
-  // already advanced, so the caller's retry would advance it a second time and the near miss it
-  // retried for would still be missing from the series.
-  //
-  // A PASSED report writes one row at most and never appends a near miss, so it keeps the plain
-  // autocommit path. BEGIN IMMEDIATE takes the writer lock up front, which would make a heal
-  // heartbeat - including one that turns out to write nothing at all - contend for that lock and
-  // fail with SQLITE_BUSY where before it could not.
+  // A PASSED report writes nothing for a fault that is not stored or is CLEARED: such a heal
+  // heartbeat takes no write lock.
   if (kind != fd::ReportKind::kFailed) {
-    return report_fault_event_locked(fault_code, kind, severity, description, source_id, timestamp_ns, config);
+    SqliteStatement check_stmt(db_, "SELECT status FROM faults WHERE fault_code = ?");
+    check_stmt.bind_text(1, fault_code);
+    if (!check_stmt.step_row() || check_stmt.column_text(0) == fd::fault_status::kCleared) {
+      return false;
+    }
   }
 
+  // The read of the fault and the writes it decides share one transaction. IMMEDIATE takes the write
+  // lock up front, so a busy database is waited for up to the busy timeout.
   exec_or_throw("BEGIN IMMEDIATE");
   try {
     const bool is_new_occurrence =
@@ -705,7 +710,7 @@ bool SqliteFaultStorage::report_fault_event_locked(const std::string & fault_cod
                              "confirmed_at_ns, first_occurred_ns FROM faults WHERE fault_code = ?");
   check_stmt.bind_text(1, fault_code);
 
-  if (check_stmt.step() == SQLITE_ROW) {
+  if (check_stmt.step_row()) {
     // Fault exists - update it
     int existing_severity = check_stmt.column_int(0);
     int64_t existing_count = check_stmt.column_int64(1);
@@ -909,7 +914,7 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::list_faults(bool filter_by_seve
   // Build query
   std::string sql =
       "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-      "occurrence_count, status, reporting_sources, last_passed_ns FROM faults WHERE status IN (";
+      "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults WHERE status IN (";
   for (size_t i = 0; i < status_filter.size(); ++i) {
     if (i > 0) {
       sql += ", ";
@@ -933,7 +938,7 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::list_faults(bool filter_by_seve
   }
 
   std::vector<fd::FaultRecord> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     fd::FaultRecord fault;
     fault.fault_code = stmt.column_text(0);
     fault.severity = static_cast<uint8_t>(stmt.column_int(1));
@@ -948,6 +953,7 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::list_faults(bool filter_by_seve
     fault.status = stmt.column_text(6);
     fault.reporting_sources = parse_json_array(stmt.column_text(7));
     fault.last_passed_ns = stmt.column_int64(8);
+    fault.confirmed_at_ns = stmt.column_int64(9);
 
     result.push_back(fault);
   }
@@ -960,10 +966,11 @@ std::optional<fd::FaultRecord> SqliteFaultStorage::get_fault(const std::string &
 
   SqliteStatement stmt(db_,
                        "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults WHERE fault_code = ?");
+                       "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults "
+                       "WHERE fault_code = ?");
   stmt.bind_text(1, fault_code);
 
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return std::nullopt;
   }
 
@@ -981,6 +988,7 @@ std::optional<fd::FaultRecord> SqliteFaultStorage::get_fault(const std::string &
   fault.status = stmt.column_text(6);
   fault.reporting_sources = parse_json_array(stmt.column_text(7));
   fault.last_passed_ns = stmt.column_int64(8);
+  fault.confirmed_at_ns = stmt.column_int64(9);
 
   return fault;
 }
@@ -996,50 +1004,51 @@ bool SqliteFaultStorage::clear_fault(const std::string & fault_code) {
   // Acknowledging a fault drops its value snapshots, unless a history was asked
   // for: with recordings retained past a clear, deleting the readings that go with
   // them leaves a fault holding bags whose matching values are gone.
-  if (!retain_snapshots_on_clear_) {
-    SqliteStatement delete_snapshots(db_, "DELETE FROM snapshots WHERE fault_code = ?");
-    delete_snapshots.bind_text(1, fault_code);
-    if (delete_snapshots.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("Failed to delete snapshots: ") + sqlite3_errmsg(db_));
+  // One transaction: a refused status update keeps the snapshots.
+  exec_or_throw("BEGIN IMMEDIATE");
+  try {
+    if (!retain_snapshots_on_clear_) {
+      SqliteStatement delete_snapshots(db_, "DELETE FROM snapshots WHERE fault_code = ?");
+      delete_snapshots.bind_text(1, fault_code);
+      if (delete_snapshots.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to delete snapshots: ") + sqlite3_errmsg(db_));
+      }
     }
+
+    SqliteStatement stmt(db_, "UPDATE faults SET status = ? WHERE fault_code = ?");
+    stmt.bind_text(1, fd::fault_status::kCleared);
+    stmt.bind_text(2, fault_code);
+
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("Failed to clear fault: ") + sqlite3_errmsg(db_));
+    }
+    const bool cleared = sqlite3_changes(db_) > 0;
+    exec_or_throw("COMMIT");
+    return cleared;
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
-
-  SqliteStatement stmt(db_, "UPDATE faults SET status = ? WHERE fault_code = ?");
-  stmt.bind_text(1, fd::fault_status::kCleared);
-  stmt.bind_text(2, fault_code);
-
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to clear fault: ") + sqlite3_errmsg(db_));
-  }
-
-  return sqlite3_changes(db_) > 0;
 }
 
 std::vector<std::string> SqliteFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // Collect the codes that will flip first so the caller can audit each one. Codes the
-  // caller keeps HEALED are left out. Everything runs under the same lock, so the
-  // returned list matches the rows actually reclassified below.
+  // One transaction with the read that picks the codes, so the returned list matches the rows
+  // reclassified and a failure part way flips none. Codes the caller keeps HEALED are left out.
   std::vector<std::string> reclassified;
-  {
-    SqliteStatement select_stmt(db_, "SELECT fault_code FROM faults WHERE status = ?");
-    select_stmt.bind_text(1, fd::fault_status::kHealed);
-    while (select_stmt.step() == SQLITE_ROW) {
-      std::string code = select_stmt.column_text(0);
-      if (!(keep_healed && keep_healed(code))) {
-        reclassified.push_back(std::move(code));
-      }
-    }
-  }
-
-  if (reclassified.empty()) {
-    return reclassified;
-  }
-
-  // One transaction, so a failure part way does not leave some codes flipped.
   exec_or_throw("BEGIN IMMEDIATE");
   try {
+    {
+      SqliteStatement select_stmt(db_, "SELECT fault_code FROM faults WHERE status = ?");
+      select_stmt.bind_text(1, fd::fault_status::kHealed);
+      while (select_stmt.step_row()) {
+        std::string code = select_stmt.column_text(0);
+        if (!(keep_healed && keep_healed(code))) {
+          reclassified.push_back(std::move(code));
+        }
+      }
+    }
     for (const auto & code : reclassified) {
       // Drop snapshots for the affected faults so a reclassified row matches CLEARED semantics.
       // clear_fault is not the only place that takes a fault's readings, so retain_snapshots_on_clear_
@@ -1074,7 +1083,7 @@ size_t SqliteFaultStorage::size() const {
 
   SqliteStatement stmt(db_, "SELECT COUNT(*) FROM faults");
 
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return 0;
   }
 
@@ -1087,7 +1096,7 @@ bool SqliteFaultStorage::contains(const std::string & fault_code) const {
   SqliteStatement stmt(db_, "SELECT 1 FROM faults WHERE fault_code = ? LIMIT 1");
   stmt.bind_text(1, fault_code);
 
-  return stmt.step() == SQLITE_ROW;
+  return stmt.step_row();
 }
 
 std::vector<std::string> SqliteFaultStorage::check_time_based_confirmation(int64_t now_ns) {
@@ -1100,35 +1109,50 @@ std::vector<std::string> SqliteFaultStorage::check_time_based_confirmation(int64
   int64_t threshold_ns = std::llround(config_.auto_confirm_after_sec * 1e9);
   int64_t cutoff_ns = now_ns - threshold_ns;
 
-  // Collect the codes that will flip first so the caller can audit each one. The
-  // SELECT predicate mirrors the UPDATE exactly, and both run under the same lock,
-  // so the returned list matches the rows actually confirmed below.
+  // A pass with nothing to confirm takes no write lock.
   {
-    SqliteStatement select_stmt(
-        db_, "SELECT fault_code FROM faults WHERE status = ? AND last_failed_ns <= ? AND last_failed_ns > 0");
-    select_stmt.bind_text(1, fd::fault_status::kPrefailed);
-    select_stmt.bind_int64(2, cutoff_ns);
-    while (select_stmt.step() == SQLITE_ROW) {
-      confirmed.push_back(select_stmt.column_text(0));
+    SqliteStatement due_stmt(
+        db_, "SELECT 1 FROM faults WHERE status = ? AND last_failed_ns <= ? AND last_failed_ns > 0 LIMIT 1");
+    due_stmt.bind_text(1, fd::fault_status::kPrefailed);
+    due_stmt.bind_int64(2, cutoff_ns);
+    if (!due_stmt.step_row()) {
+      return confirmed;
     }
   }
 
-  if (confirmed.empty()) {
-    return confirmed;
+  // Collect the codes that will flip first so the caller can audit each one. The SELECT predicate
+  // mirrors the UPDATE, and both run in one transaction, so the returned list matches the rows
+  // confirmed. IMMEDIATE takes the write lock up front, so a busy database is waited for.
+  exec_or_throw("BEGIN IMMEDIATE");
+  try {
+    {
+      SqliteStatement select_stmt(
+          db_, "SELECT fault_code FROM faults WHERE status = ? AND last_failed_ns <= ? AND last_failed_ns > 0");
+      select_stmt.bind_text(1, fd::fault_status::kPrefailed);
+      select_stmt.bind_int64(2, cutoff_ns);
+      while (select_stmt.step_row()) {
+        confirmed.push_back(select_stmt.column_text(0));
+      }
+    }
+
+    if (!confirmed.empty()) {
+      SqliteStatement update_stmt(db_,
+                                  "UPDATE faults SET status = ?, confirmed_at_ns = ? "
+                                  "WHERE status = ? AND last_failed_ns <= ? AND last_failed_ns > 0");
+      update_stmt.bind_text(1, fd::fault_status::kConfirmed);
+      update_stmt.bind_int64(2, now_ns);
+      update_stmt.bind_text(3, fd::fault_status::kPrefailed);
+      update_stmt.bind_int64(4, cutoff_ns);
+
+      if (update_stmt.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to confirm faults: ") + sqlite3_errmsg(db_));
+      }
+    }
+    exec_or_throw("COMMIT");
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
-
-  SqliteStatement update_stmt(db_,
-                              "UPDATE faults SET status = ?, confirmed_at_ns = ? "
-                              "WHERE status = ? AND last_failed_ns <= ? AND last_failed_ns > 0");
-  update_stmt.bind_text(1, fd::fault_status::kConfirmed);
-  update_stmt.bind_int64(2, now_ns);
-  update_stmt.bind_text(3, fd::fault_status::kPrefailed);
-  update_stmt.bind_int64(4, cutoff_ns);
-
-  if (update_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to confirm faults: ") + sqlite3_errmsg(db_));
-  }
-
   return confirmed;
 }
 
@@ -1194,7 +1218,7 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
       SqliteStatement newest(db_, "SELECT MAX(capture_id) FROM snapshots WHERE fault_code = ?");
       newest.bind_text(1, fault_code);
       int64_t newest_capture = 0;
-      if (newest.step() == SQLITE_ROW) {
+      if (newest.step_row()) {
         newest_capture = newest.column_int64(0);
       }
 
@@ -1206,7 +1230,7 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
       while (true) {
         count.reset();
         count.bind_text(1, fault_code);
-        if (count.step() != SQLITE_ROW || static_cast<size_t>(count.column_int64(0)) <= max_snapshots_per_fault_) {
+        if (!count.step_row() || static_cast<size_t>(count.column_int64(0)) <= max_snapshots_per_fault_) {
           break;
         }
         trim.reset();
@@ -1251,7 +1275,7 @@ std::vector<SnapshotData> SqliteFaultStorage::get_snapshots(const std::string & 
     stmt.bind_text(2, topic_filter);
   }
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     SnapshotData snapshot;
     snapshot.fault_code = stmt.column_text(0);
     snapshot.topic = stmt.column_text(1);
@@ -1272,7 +1296,7 @@ int64_t SqliteFaultStorage::get_max_capture_id() const {
   // below any id already on disk is what lets a restart evict the capture it just
   // wrote. NULL on an empty table reads back as 0.
   SqliteStatement stmt(db_, "SELECT IFNULL(MAX(capture_id), 0) FROM snapshots");
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return 0;
   }
   return stmt.column_int64(0);
@@ -1300,7 +1324,7 @@ std::optional<FreezeFrameData> SqliteFaultStorage::get_freeze_frame(const std::s
   SqliteStatement stmt(db_, "SELECT fault_code, data, captured_at_ns FROM freeze_frames WHERE fault_code = ?");
   stmt.bind_text(1, fault_code);
 
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return std::nullopt;
   }
 
@@ -1398,7 +1422,7 @@ std::vector<NearMissRecord> SqliteFaultStorage::get_near_misses(const std::strin
                        "ORDER BY id ASC");
   stmt.bind_text(1, fault_code);
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     NearMissRecord record;
     record.fault_code = stmt.column_text(0);
     record.occurred_at_ns = stmt.column_int64(1);
@@ -1529,7 +1553,7 @@ std::vector<std::string> SqliteFaultStorage::store_rosbag_file_locked(const Rosb
     SqliteStatement select(db_, (std::string("SELECT DISTINCT file_path ") + doomed_sql).c_str());
     select.bind_text(1, row.fault_code);
     select.bind_int64(2, static_cast<int64_t>(max_rosbags_per_fault_));
-    while (select.step() == SQLITE_ROW) {
+    while (select.step_row()) {
       evicted.push_back(select.column_text(0));
     }
   }
@@ -1575,7 +1599,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files(const std::stri
   stmt.bind_text(1, fault_code);
 
   std::vector<RosbagFileInfo> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     result.push_back(read_rosbag_row(stmt));
   }
   return result;
@@ -1590,7 +1614,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files_by_recording(co
   stmt.bind_text(1, recording_id);
 
   std::vector<RosbagFileInfo> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     result.push_back(read_rosbag_row(stmt));
   }
   return result;
@@ -1607,21 +1631,23 @@ size_t SqliteFaultStorage::delete_rosbag_recording(const std::string & recording
 
   std::lock_guard<std::mutex> lock(mutex_);
 
+  // The read of the paths and the delete share one transaction, so the paths unlinked below are the
+  // ones of the rows deleted.
   std::set<std::string> paths;
-  {
-    SqliteStatement select(db_, "SELECT DISTINCT file_path FROM rosbag_files WHERE recording_id = ?");
-    select.bind_text(1, recording_id);
-    while (select.step() == SQLITE_ROW) {
-      paths.insert(select.column_text(0));
-    }
-  }
-  if (paths.empty()) {
-    return 0;
-  }
-
   size_t removed = 0;
   exec_or_throw("BEGIN IMMEDIATE");
   try {
+    {
+      SqliteStatement select(db_, "SELECT DISTINCT file_path FROM rosbag_files WHERE recording_id = ?");
+      select.bind_text(1, recording_id);
+      while (select.step_row()) {
+        paths.insert(select.column_text(0));
+      }
+    }
+    if (paths.empty()) {
+      exec_or_throw("COMMIT");
+      return 0;
+    }
     SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE recording_id = ?");
     del.bind_text(1, recording_id);
     if (del.step() != SQLITE_DONE) {
@@ -1658,7 +1684,7 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::str
                        "ORDER BY created_at_ns DESC, id DESC LIMIT 1");
   stmt.bind_text(1, fault_code);
 
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return std::nullopt;
   }
 
@@ -1681,27 +1707,35 @@ bool SqliteFaultStorage::delete_rosbag_file(const std::string & fault_code) {
   // allows, and stepping once would unlink one bag and leak the rest - rows gone,
   // directories left behind, uncounted by a quota that sums rows.
   std::set<std::string> paths;
-  {
-    SqliteStatement select_stmt(db_, "SELECT file_path FROM rosbag_files WHERE fault_code = ?");
-    select_stmt.bind_text(1, fault_code);
-    while (select_stmt.step() == SQLITE_ROW) {
-      paths.insert(select_stmt.column_text(0));
+  bool deleted = false;
+  // The read of the paths and the delete share one transaction, so the paths are exactly the rows deleted.
+  exec_or_throw("BEGIN IMMEDIATE");
+  try {
+    {
+      SqliteStatement select_stmt(db_, "SELECT file_path FROM rosbag_files WHERE fault_code = ?");
+      select_stmt.bind_text(1, fault_code);
+      while (select_stmt.step_row()) {
+        paths.insert(select_stmt.column_text(0));
+      }
     }
+
+    // Row first, file after, exactly as delete_rosbag_files() does it. The step()
+    // below throws on a busy, full or unwritable database; with the unlink already
+    // done, that would leave a surviving row pointing at a bag that is gone -
+    // unreadable for good, and still charged against the storage quota, which sums
+    // rows. This way the worst case is an orphaned directory instead.
+    SqliteStatement delete_stmt(db_, "DELETE FROM rosbag_files WHERE fault_code = ?");
+    delete_stmt.bind_text(1, fault_code);
+
+    if (delete_stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("Failed to delete rosbag file record: ") + sqlite3_errmsg(db_));
+    }
+    deleted = sqlite3_changes(db_) > 0;
+    exec_or_throw("COMMIT");
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
-
-  // Row first, file after, exactly as delete_rosbag_files() does it. The step()
-  // below throws on a busy, full or unwritable database; with the unlink already
-  // done, that would leave a surviving row pointing at a bag that is gone -
-  // unreadable for good, and still charged against the storage quota, which sums
-  // rows. This way the worst case is an orphaned directory instead.
-  SqliteStatement delete_stmt(db_, "DELETE FROM rosbag_files WHERE fault_code = ?");
-  delete_stmt.bind_text(1, fault_code);
-
-  if (delete_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to delete rosbag file record: ") + sqlite3_errmsg(db_));
-  }
-
-  const bool deleted = sqlite3_changes(db_) > 0;
 
   // Unlink only once no fault references the bag any more. These rows are already
   // gone, so path_referenced() sees exactly the siblings of a shared recording.
@@ -1735,7 +1769,7 @@ size_t SqliteFaultStorage::delete_rosbag_files(const std::vector<std::string> & 
         // sweep must be able to reclaim every one of their bags.
         SqliteStatement select_stmt(db_, "SELECT file_path FROM rosbag_files WHERE fault_code = ?");
         select_stmt.bind_text(1, code);
-        while (select_stmt.step() == SQLITE_ROW) {
+        while (select_stmt.step_row()) {
           paths.insert(select_stmt.column_text(0));
         }
       }
@@ -1765,9 +1799,16 @@ size_t SqliteFaultStorage::delete_rosbag_files(const std::vector<std::string> & 
 }
 
 bool SqliteFaultStorage::path_referenced(const std::string & file_path) const {
-  SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ?");
-  stmt.bind_text(1, file_path);
-  return stmt.step() == SQLITE_ROW && stmt.column_int64(0) > 0;
+  // Every caller runs after its commit and unlinks on false, so a failed check keeps the bag.
+  try {
+    SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ?");
+    stmt.bind_text(1, file_path);
+    return stmt.step_row() && stmt.column_int64(0) > 0;
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, "sqlite_fault_storage",
+               "Could not check whether '%s' is still referenced, keeping it: %s", file_path.c_str(), e.what());
+    return true;
+  }
 }
 
 size_t SqliteFaultStorage::get_total_rosbag_storage_bytes() const {
@@ -1780,7 +1821,7 @@ size_t SqliteFaultStorage::get_total_rosbag_storage_bytes() const {
       "SELECT COALESCE(SUM(size_bytes), 0) FROM (SELECT MAX(size_bytes) AS size_bytes FROM rosbag_files "
       "GROUP BY file_path)");
 
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return 0;
   }
 
@@ -1796,7 +1837,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_all_rosbag_files() const {
                        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
                        "FROM rosbag_files ORDER BY created_at_ns ASC, id ASC");
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     RosbagFileInfo info;
     info.fault_code = stmt.column_text(0);
     info.recording_id = stmt.column_text(1);
@@ -1829,7 +1870,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const st
 
   stmt.bind_text(1, entity_fqn);
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     RosbagFileInfo info;
     info.fault_code = stmt.column_text(0);
     info.recording_id = stmt.column_text(1);
@@ -1849,10 +1890,10 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::get_all_faults() const {
 
   SqliteStatement stmt(db_,
                        "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults");
+                       "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults");
 
   std::vector<fd::FaultRecord> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     fd::FaultRecord fault;
     fault.fault_code = stmt.column_text(0);
     fault.severity = static_cast<uint8_t>(stmt.column_int(1));
@@ -1867,6 +1908,7 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::get_all_faults() const {
     fault.status = stmt.column_text(6);
     fault.reporting_sources = parse_json_array(stmt.column_text(7));
     fault.last_passed_ns = stmt.column_int64(8);
+    fault.confirmed_at_ns = stmt.column_int64(9);
 
     result.push_back(fault);
   }

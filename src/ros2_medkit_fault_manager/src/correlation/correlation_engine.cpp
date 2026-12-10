@@ -30,14 +30,12 @@ ProcessFaultResult CorrelationEngine::process_fault(const std::string & fault_co
 
   ProcessFaultResult result;
 
-  // First, clean up expired entries
-  // (This could also be done periodically via cleanup_expired())
-  auto now = std::chrono::steady_clock::now();
+  // Drop the root causes whose window ended before this fault occurred.
   pending_root_causes_.erase(
       std::remove_if(pending_root_causes_.begin(), pending_root_causes_.end(),
-                     [now](const PendingRootCause & prc) {
+                     [timestamp](const PendingRootCause & prc) {
                        auto elapsed =
-                           std::chrono::duration_cast<std::chrono::milliseconds>(now - prc.timestamp).count();
+                           std::chrono::duration_cast<std::chrono::milliseconds>(timestamp - prc.timestamp).count();
                        return elapsed > static_cast<int64_t>(prc.window_ms);
                      }),
       pending_root_causes_.end());
@@ -231,10 +229,8 @@ uint32_t CorrelationEngine::get_cluster_count() const {
   return static_cast<uint32_t>(active_clusters_.size());
 }
 
-void CorrelationEngine::cleanup_expired() {
+void CorrelationEngine::cleanup_expired(std::chrono::steady_clock::time_point now) {
   std::lock_guard<std::mutex> lock(mutex_);
-
-  auto now = std::chrono::steady_clock::now();
 
   // Clean up expired pending root causes
   pending_root_causes_.erase(
