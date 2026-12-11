@@ -302,6 +302,10 @@ def launch_setup(context):
     cert_dir = LaunchConfiguration('cert_dir').perform(context)
     server_host = LaunchConfiguration('server_host').perform(context)
     server_port = LaunchConfiguration('server_port').perform(context)
+    # Port 0: the kernel picks the port when the gateway starts.
+    shown_port = '<port>' if int(server_port) == 0 else server_port
+    port_zero_hint = ([LogInfo(msg=["The gateway names <port> in its 'ready on' line."])]
+                      if int(server_port) == 0 else [])
     refresh_interval = LaunchConfiguration('refresh_interval_ms').perform(context)
     min_tls_version = LaunchConfiguration('min_tls_version').perform(context)
     require_client_cert = LaunchConfiguration('require_client_cert').perform(context)
@@ -386,9 +390,10 @@ def launch_setup(context):
         LogInfo(msg=['         Do NOT use in production.']),
         LogInfo(msg=['']),
         LogInfo(msg=['Certificate directory: ', cert_dir]),
-        LogInfo(msg=['Server URL: ', f'{protocol.lower()}://{server_host}:{server_port}']),
+        LogInfo(msg=['Server URL: ', f'{protocol.lower()}://{server_host}:{shown_port}']),
+        *port_zero_hint,
         LogInfo(msg=['']),
-        *curl_hints(cert_paths, client_paths, client_ca, server_host, server_port),
+        *curl_hints(cert_paths, client_paths, client_ca, server_host, shown_port),
         LogInfo(msg=['='*60]),
 
         gateway,

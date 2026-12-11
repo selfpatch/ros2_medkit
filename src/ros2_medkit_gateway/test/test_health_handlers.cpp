@@ -15,17 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -309,31 +306,6 @@ TEST_F(HealthHandlersTest, HandleRootTlsEnabledIncludesTlsMetadataBlock) {
 
 static constexpr const char * API_BASE_PATH = "/api/v1";
 
-static int reserve_free_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 // rclcpp is brought up once for the whole binary rather than per fixture: two
 // fixtures here need a live context, and cycling init/shutdown between them
 // would tear the default context down under the next suite.
@@ -357,14 +329,11 @@ const ::testing::Environment * kRclcppEnvironment = ::testing::AddGlobalTestEnvi
 class HealthHandlersLiveTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    int free_port = reserve_free_port();
-    ASSERT_NE(free_port, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
-    options.parameter_overrides({rclcpp::Parameter("server.port", free_port)});
+    options.parameter_overrides({rclcpp::Parameter("server.port", 0)});
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
 
-    server_port_ = free_port;
+    server_port_ = node_->bound_port();
 
     // Wait for the server to be ready
     const auto start = std::chrono::steady_clock::now();
@@ -619,17 +588,15 @@ class HealthLinkingTest : public ::testing::Test {
 
   void start_gateway(const std::string & manifest_yaml) {
     const auto path = write_manifest(manifest_yaml);
-    server_port_ = reserve_free_port();
-    ASSERT_NE(server_port_, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
     options.parameter_overrides({
-        rclcpp::Parameter("server.port", server_port_),
+        rclcpp::Parameter("server.port", 0),
         rclcpp::Parameter("discovery.mode", std::string("hybrid")),
         rclcpp::Parameter("discovery.manifest_path", path),
         rclcpp::Parameter("discovery.manifest_strict_validation", false),
     });
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    server_port_ = node_->bound_port();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     httplib::Client client("127.0.0.1", server_port_);
@@ -834,17 +801,15 @@ TEST_P(HealthLinkingPolicyTest, PolicyIsReportedAndOnlyErrorWarns) {
 class HealthPeerWarningTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    server_port_ = reserve_free_port();
-    ASSERT_NE(server_port_, 0) << "Failed to reserve a free port for test";
-
     rclcpp::NodeOptions options;
     options.parameter_overrides({
-        rclcpp::Parameter("server.port", server_port_),
+        rclcpp::Parameter("server.port", 0),
         rclcpp::Parameter("aggregation.enabled", true),
         rclcpp::Parameter("aggregation.peer_urls", std::vector<std::string>{"http://127.0.0.1:1"}),
         rclcpp::Parameter("aggregation.peer_names", std::vector<std::string>{"rogue_peer"}),
     });
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
+    server_port_ = node_->bound_port();
 
     httplib::Client client("127.0.0.1", server_port_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);

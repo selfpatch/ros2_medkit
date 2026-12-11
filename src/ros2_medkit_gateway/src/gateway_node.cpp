@@ -501,9 +501,10 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
                      .with_max_age(static_cast<int>(get_parameter("cors.max_age_seconds").as_int()))
                      .build();
 
-  // Validate port range
-  if (server_port_raw < 1024 || server_port_raw > 65535) {
-    RCLCPP_ERROR(get_logger(), "Invalid port %" PRId64 ". Must be between 1024-65535. Using default 8080.",
+  // 0 lets the kernel pick a free port at bind time.
+  if (server_port_raw != 0 && (server_port_raw < 1024 || server_port_raw > 65535)) {
+    RCLCPP_ERROR(get_logger(),
+                 "Invalid port %" PRId64 ". Must be 0 (any free port) or between 1024-65535. Using default 8080.",
                  server_port_raw);
     server_port_ = 8080;
   } else {
@@ -1325,6 +1326,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   }
 
   // --- Aggregation (peer gateway federation) ---
+  // The host is built after the REST API is bound: mDNS announces the bound port.
+  std::optional<AggregationConfig> aggregation_config;
   if (get_parameter("aggregation.enabled").as_bool()) {
     AggregationConfig agg_config;
     agg_config.enabled = true;
@@ -1423,9 +1426,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       }
     }
 
-    aggregation_host_ =
-        std::make_unique<AggregationHost>(agg_config, server_port_, get_parameter("aggregation.mdns_name").as_string(),
-                                          log::Logger(get_logger().get_name()));
+    aggregation_config = std::move(agg_config);
   } else {
     RCLCPP_INFO(get_logger(), "Aggregation: disabled");
   }
@@ -1557,6 +1558,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_server_ =
       std::make_unique<RESTServer>(*this, std::make_shared<Ros2LifecycleStateReader>(this), server_host_, server_port_,
                                    cors_config_, auth_config_, rate_limit_config_, rest_config, tls_config_);
+  bind_rest_server();
+
+  if (aggregation_config) {
+    aggregation_host_ = std::make_unique<AggregationHost>(*aggregation_config, bound_port(),
+                                                          get_parameter("aggregation.mdns_name").as_string(),
+                                                          log::Logger(get_logger().get_name()));
+  }
 
   // Wire trigger handlers into REST server
   if (trigger_host_.manager) {
@@ -1582,7 +1590,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   std::string protocol = tls_config_.enabled ? "HTTPS" : "HTTP";
   RCLCPP_INFO(get_logger(), "ROS 2 Medkit Gateway ready on %s://%s:%d", protocol.c_str(), server_host_.c_str(),
-              server_port_);
+              bound_port());
 
   // One-shot discovery summary a few seconds after startup. The delay lets DDS
   // discovery settle so the counts (and any empty-graph warning) reflect a
@@ -1711,7 +1719,7 @@ void GatewayNode::log_startup_summary() {
                               thread_safe_cache_.get_apps().size() + thread_safe_cache_.get_functions().size();
 
   const std::string protocol = tls_config_.enabled ? "https" : "http";
-  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(server_port_);
+  const std::string url = protocol + "://" + connectable_host(server_host_) + ":" + std::to_string(bound_port());
 
   RCLCPP_INFO(get_logger(),
               "Discovery summary: %zu peer node(s), %zu topic(s), %zu medkit entit%s. REST API: %s  Try: curl "
@@ -2097,6 +2105,10 @@ TriggerManager * GatewayNode::get_trigger_manager() const {
 
 ConditionRegistry * GatewayNode::get_condition_registry() const {
   return condition_registry_.get();
+}
+
+int GatewayNode::bound_port() const {
+  return rest_server_ ? rest_server_->bound_port() : 0;
 }
 
 AggregationManager * GatewayNode::get_aggregation_manager() const {
@@ -2539,8 +2551,8 @@ void GatewayNode::refresh_cache() {
   }
 }
 
-void GatewayNode::start_rest_server() {
-  // Bound here so a failure ends the gateway before it announces itself.
+void GatewayNode::bind_rest_server() {
+  // Bound before the mDNS announcement and the ready line, so a failure ends the gateway before it announces itself.
   std::string bind_error;
   const BindResult bound = rest_server_->bind(bind_error);
   if (bound == BindResult::kStopped) {
@@ -2552,6 +2564,9 @@ void GatewayNode::start_rest_server() {
     throw std::runtime_error("Cannot bind the REST API to " + server_host_ + ":" + std::to_string(server_port_) + ": " +
                              bind_error);
   }
+}
+
+void GatewayNode::start_rest_server() {
   server_thread_ = std::make_unique<std::thread>([this]() {
     try {
       rest_server_->start();

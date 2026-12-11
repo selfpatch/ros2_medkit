@@ -18,6 +18,7 @@
 
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,7 @@ class SqliteFaultStorage : public FaultStorage {
 
   void store_rosbag_file(const RosbagFileInfo & info) override;
   void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) override;
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
@@ -128,8 +130,12 @@ class SqliteFaultStorage : public FaultStorage {
   /// only be unlinked once the last of them is gone. Caller holds mutex_.
 
   /// Whether any fault at all still references @p file_path. Caller holds mutex_.
-  /// A check that fails answers true, so the bag is kept.
+  /// @throws std::runtime_error when the check fails; a failed check is never "unreferenced"
   bool path_referenced(const std::string & file_path) const;
+
+  /// After a commit: remove each directory of @p paths that no row references. A failed check
+  /// keeps the directory and logs a warning; nothing is thrown. Caller holds mutex_.
+  void remove_unreferenced(const std::set<std::string> & paths) const;
 
   /// store_rosbag_file body without taking mutex_. Caller holds mutex_ and
   /// unlinks the returned replaced-bag path once the row change is durable.

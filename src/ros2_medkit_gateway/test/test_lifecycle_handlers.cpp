@@ -23,7 +23,6 @@
 #include <string>
 #include <thread>
 
-#include "reserve_local_port.hpp"
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
@@ -106,10 +105,8 @@ class LifecycleHandlersTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    const int port = ros2_medkit_gateway::test_support::reserve_local_port();
-    ASSERT_NE(port, 0);
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", port);
+    options.append_parameter_override("server.port", 0);
     gateway_node_ = std::make_shared<GatewayNode>(options);
     ASSERT_NE(gateway_node_, nullptr);
     // The tests seed the entity cache; a discovery refresh would replace it.
@@ -420,10 +417,8 @@ class EntityDetailStatusLinkTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    const int port = ros2_medkit_gateway::test_support::reserve_local_port();
-    ASSERT_NE(port, 0);
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", port);
+    options.append_parameter_override("server.port", 0);
     gateway_node_ = std::make_shared<GatewayNode>(options);
     ASSERT_NE(gateway_node_, nullptr);
     // The tests seed the entity cache; a discovery refresh would replace it.
@@ -575,10 +570,8 @@ class LifecycleHandlersWithProviderTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    const int port = ros2_medkit_gateway::test_support::reserve_local_port();
-    ASSERT_NE(port, 0);
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", port);
+    options.append_parameter_override("server.port", 0);
     gateway_node_ = std::make_shared<GatewayNode>(options);
     ASSERT_NE(gateway_node_, nullptr);
     // The tests seed the entity cache; a discovery refresh would replace it.

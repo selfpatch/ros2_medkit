@@ -178,7 +178,8 @@ IN_RANGE_PARAMS = {
 # band and was accepted in silence: port 4294976296 narrows to 9000.
 REJECTED_PARAMS = [
     ('server.port', 4294976296,
-     'Invalid port 4294976296. Must be between 1024-65535. Using default 8080.'),
+     'Invalid port 4294976296. Must be 0 (any free port) or between 1024-65535. '
+     'Using default 8080.'),
     ('refresh_interval_ms', 4294967396,
      'Invalid backstop refresh interval 4294967396ms'),
     ('sse.max_duration_sec', 4294967300,

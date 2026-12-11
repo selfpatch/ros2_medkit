@@ -1485,14 +1485,80 @@ void SqliteFaultStorage::store_rosbag_files(const std::vector<RosbagFileInfo> & 
   // eviction saw: two faults of one burst can link the same bag, and a row-by-row
   // check inside the loop would find it still held by a sibling that a later
   // iteration then evicts, leaking the directory.
-  std::set<std::string> unique_paths(evicted.begin(), evicted.end());
-  for (const auto & path : unique_paths) {
-    if (path_referenced(path)) {
-      continue;
+  remove_unreferenced(std::set<std::string>(evicted.begin(), evicted.end()));
+}
+
+RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet & changes) {
+  check_rosbag_change_set(changes);
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  RosbagApplyResult result;
+  exec_or_throw("BEGIN IMMEDIATE");
+  try {
+    std::set<std::string> candidates;
+    for (const auto & link : changes.remove) {
+      SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE fault_code = ? AND file_path = ?");
+      del.bind_text(1, link.fault_code);
+      del.bind_text(2, link.file_path);
+      if (del.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to remove rosbag link: ") + sqlite3_errmsg(db_));
+      }
+      if (sqlite3_changes(db_) > 0) {
+        candidates.insert(link.file_path);
+      }
     }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
+    for (const auto & recording_id : changes.remove_recordings) {
+      if (recording_id.empty()) {
+        continue;
+      }
+      {
+        SqliteStatement select(db_, "SELECT DISTINCT file_path FROM rosbag_files WHERE recording_id = ?");
+        select.bind_text(1, recording_id);
+        while (select.step_row()) {
+          candidates.insert(select.column_text(0));
+        }
+      }
+      SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE recording_id = ?");
+      del.bind_text(1, recording_id);
+      if (del.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to remove rosbag recording: ") + sqlite3_errmsg(db_));
+      }
+    }
+    for (const auto & in : changes.insert) {
+      const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
+      SqliteStatement stmt(db_,
+                           "INSERT INTO rosbag_files "
+                           "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                           "ON CONFLICT(fault_code, file_path) DO UPDATE SET "
+                           "recording_id = excluded.recording_id, format = excluded.format, "
+                           "duration_sec = excluded.duration_sec, size_bytes = excluded.size_bytes, "
+                           "created_at_ns = excluded.created_at_ns");
+      stmt.bind_text(1, in.fault_code);
+      stmt.bind_text(2, recording_id);
+      stmt.bind_text(3, in.file_path);
+      stmt.bind_text(4, in.format);
+      if (sqlite3_bind_double(stmt.get(), 5, in.duration_sec) != SQLITE_OK) {
+        throw std::runtime_error(std::string("Failed to bind duration_sec: ") + sqlite3_errmsg(db_));
+      }
+      stmt.bind_int64(6, static_cast<int64_t>(in.size_bytes));
+      stmt.bind_int64(7, in.created_at_ns);
+      if (stmt.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to store rosbag file: ") + sqlite3_errmsg(db_));
+      }
+    }
+    // A failed check throws: the change set rolls back and no path is reported orphaned.
+    for (const auto & path : candidates) {
+      if (!path_referenced(path)) {
+        result.orphaned_paths.push_back(path);
+      }
+    }
+    exec_or_throw("COMMIT");
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
+  return result;
 }
 
 std::vector<std::string> SqliteFaultStorage::store_rosbag_file_locked(const RosbagFileInfo & info) {
@@ -1660,13 +1726,8 @@ size_t SqliteFaultStorage::delete_rosbag_recording(const std::string & recording
     throw;
   }
 
-  for (const auto & path : paths) {
-    if (path_referenced(path)) {
-      continue;  // another recording writes into the same directory - leave it
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
+  // A directory another recording writes into stays.
+  remove_unreferenced(paths);
   return removed;
 }
 
@@ -1739,13 +1800,7 @@ bool SqliteFaultStorage::delete_rosbag_file(const std::string & fault_code) {
 
   // Unlink only once no fault references the bag any more. These rows are already
   // gone, so path_referenced() sees exactly the siblings of a shared recording.
-  for (const auto & path : paths) {
-    if (!path_referenced(path)) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-      // Ignore errors - file may already be deleted
-    }
-  }
+  remove_unreferenced(paths);
 
   return deleted;
 }
@@ -1788,26 +1843,34 @@ size_t SqliteFaultStorage::delete_rosbag_files(const std::vector<std::string> & 
     throw;
   }
 
-  for (const auto & path : paths) {
-    if (!path_referenced(path)) {
-      std::error_code ec;
-      std::filesystem::remove_all(path, ec);
-      // Ignore errors - file may already be deleted
-    }
-  }
+  remove_unreferenced(paths);
   return deleted;
 }
 
 bool SqliteFaultStorage::path_referenced(const std::string & file_path) const {
-  // Every caller runs after its commit and unlinks on false, so a failed check keeps the bag.
-  try {
-    SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ?");
-    stmt.bind_text(1, file_path);
-    return stmt.step_row() && stmt.column_int64(0) > 0;
-  } catch (const std::exception & e) {
-    core::logf(log_sink_, core::LogLevel::kWarn, "sqlite_fault_storage",
-               "Could not check whether '%s' is still referenced, keeping it: %s", file_path.c_str(), e.what());
-    return true;
+  SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ?");
+  stmt.bind_text(1, file_path);
+  // COUNT(*) yields a row on every success, and step_row() throws on a failed step.
+  if (!stmt.step_row()) {
+    throw std::runtime_error("Failed to check the rosbag rows of '" + file_path + "': no row");
+  }
+  return stmt.column_int64(0) > 0;
+}
+
+void SqliteFaultStorage::remove_unreferenced(const std::set<std::string> & paths) const {
+  for (const auto & path : paths) {
+    try {
+      if (path_referenced(path)) {
+        continue;
+      }
+    } catch (const std::exception & e) {
+      // The rows are committed. Without proof that no row names the directory, it stays.
+      core::logf(log_sink_, core::LogLevel::kWarn, "sqlite_fault_storage",
+                 "Kept rosbag directory '%s': its reference check failed: %s", path.c_str(), e.what());
+      continue;
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);  // a directory already gone is not an error
   }
 }
 

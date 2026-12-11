@@ -46,7 +46,7 @@ names the value that was refused. This applies to ``server.port``,
 
 .. code-block:: text
 
-   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be between 1024-65535. Using default 8080.
+   [ERROR] [ros2_medkit_gateway]: Invalid port 70000. Must be 0 (any free port) or between 1024-65535. Using default 8080.
 
 **Refused at startup.** The parameters declared with a range descriptor
 (``parameter_service_timeout_sec`` and ``parameter_service_negative_cache_sec``,
@@ -112,7 +112,10 @@ Network Settings
    * - ``server.port``
      - int
      - ``8080``
-     - Port for REST API. Valid range: 1024-65535.
+     - Port for REST API: ``0`` or 1024-65535. ``0`` lets the kernel pick a free port when the
+       gateway binds. The gateway names that port in its ready line
+       (``ROS 2 Medkit Gateway ready on HTTP://127.0.0.1:<port>``), and the mDNS announcement,
+       the server URL in ``/docs`` and the startup summary use it.
 
 .. _protected-mode:
 

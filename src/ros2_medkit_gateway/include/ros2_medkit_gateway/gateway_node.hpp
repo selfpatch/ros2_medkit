@@ -372,6 +372,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   AggregationManager * get_aggregation_manager() const;
 
+  /// The port the REST API listens on: server.port, or the port the kernel picked when server.port is 0.
+  int bound_port() const;
+
   /**
    * @brief Handle a plugin's `PluginContext::notify_entities_changed` request.
    *
@@ -418,6 +421,8 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
 
  private:
   void refresh_cache();
+  /// Binds the REST API socket; throws when it cannot.
+  void bind_rest_server();
   void start_rest_server();
 
   /// Opens the store at `entity_freeze_frame.storage.path`, else `entity_freeze_frames.db`
