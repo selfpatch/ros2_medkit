@@ -477,12 +477,15 @@ bool RosbagCapture::is_current_recording_primary(const std::string & fault_code)
 }
 
 bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
-                                               const std::set<std::string> & entity_topics) {
+                                               const std::set<std::string> & entity_topics, uint64_t generation) {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
     return false;
   }
-  if (fault_code == current_fault_code_) {
+  // A code already in the recording confirms a new episode: a delete action whose detach missed it
+  // (a removal that threw, a heal before the post-roll was published) must not drop that row.
+  if (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0) {
+    recording_generations_[fault_code] = generation;
     return true;
   }
   // Cap the attachment set: a flapping detector must not grow it without bound
@@ -498,12 +501,24 @@ bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
     widen_capture_filter_for(fault_code, entity_topics);
     return true;
   }
-  if (attached_fault_codes_.insert(fault_code).second) {
-    RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
-                fault_code.c_str(), current_fault_code_.empty() ? "<cleared primary>" : current_fault_code_.c_str());
-    widen_capture_filter_for(fault_code, entity_topics);
-  }
+  attached_fault_codes_.insert(fault_code);
+  recording_generations_[fault_code] = generation;
+  RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
+              fault_code.c_str(), current_fault_code_.empty() ? "<cleared primary>" : current_fault_code_.c_str());
+  widen_capture_filter_for(fault_code, entity_topics);
   return true;
+}
+
+void RosbagCapture::detach_from_active_recording(const std::string & fault_code) {
+  std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+  if (!recording_post_fault_.load()) {
+    return;
+  }
+  attached_fault_codes_.erase(fault_code);
+  recording_generations_.erase(fault_code);
+  if (fault_code == current_fault_code_) {
+    current_fault_code_.clear();
+  }
 }
 
 void RosbagCapture::widen_capture_filter_for(const std::string & fault_code, const std::set<std::string> & topics) {
@@ -539,6 +554,9 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     return;
   }
 
+  // Read before the code joins a recording: a delete action from now on releases its row.
+  const uint64_t generation = retention_->delete_generation(fault_code);
+
   // Resolved before any lock is taken, and once for both users below. It reads the
   // fault store - whose busy timeout is five seconds - and enumerates the ROS graph
   // per topic. Done while holding post_fault_timer_mutex_, as the attach path used
@@ -554,7 +572,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
-  if (attach_to_active_recording(fault_code, entity_topics)) {
+  if (attach_to_active_recording(fault_code, entity_topics, generation)) {
     return;
   }
 
@@ -620,6 +638,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
       current_fault_code_ = fault_code;
       current_bag_path_ = bag_path;
       attached_fault_codes_.clear();
+      recording_generations_ = {{fault_code, generation}};
       recording_post_fault_.store(true);
       arm_post_fault_timer();
     }
@@ -674,7 +693,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     info.size_bytes = bag_size;
     info.created_at_ns = created_at_ns;
 
-    if (store_rows_or_discard_bag({info}, bag_path)) {
+    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}})) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
@@ -685,36 +704,24 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
 }
 
 void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
-  if (!config_.enabled || !config_.auto_cleanup) {
+  if (!config_.enabled) {
     return;
-  }
-
-  // A fault whose max_bags is not 1 keeps its history. The store applies the same rule, so the two
-  // never disagree about one fault.
-  if (!retention_->deletes_recordings_on_clear(fault_code)) {
-    RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings: its max_bags is not 1",
-                 fault_code.c_str());
-    return;
-  }
-
-  // A fault of the in-flight burst has no row yet: drop it from the recording
-  // state so the finalize never writes one. A leftover row for a cleared fault
-  // would keep the shared bag referenced forever and break the burst's cleanup.
-  {
-    std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-    if (recording_post_fault_.load()) {
-      attached_fault_codes_.erase(fault_code);
-      if (fault_code == current_fault_code_) {
-        current_fault_code_.clear();
-      }
-    }
   }
 
   // Called from the clear service, where a throw terminates the process. The retention orders this
-  // removal against a store in progress. The directories go on the retention worker: one line per
-  // removed recording, then one line for the fault once all of them are gone.
+  // removal against a store in progress and makes the only decision of this clear. The directories
+  // go on the retention worker: one line per removed recording, then one line for the fault once all
+  // of them are gone.
   try {
     auto removal = retention_->on_fault_cleared(fault_code);
+    if (!removal.deletes) {
+      RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings", fault_code.c_str());
+      return;
+    }
+    // A fault of the in-flight burst has no row yet: drop it from the recording
+    // state so the finalize never writes one. A leftover row for a cleared fault
+    // would keep the shared bag referenced forever and break the burst's cleanup.
+    detach_from_active_recording(fault_code);
     if (removal.removed_rows == 0) {
       return;
     }
@@ -736,6 +743,49 @@ void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
     });
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Auto-cleanup of the bag for fault '%s' failed: %s", fault_code.c_str(), e.what());
+  }
+}
+
+bool RosbagCapture::on_fault_healed(const std::string & fault_code) {
+  if (!config_.enabled) {
+    return false;
+  }
+
+  // Called from the report service under the core mutex: no throw, and the directories go on the worker.
+  // The retention makes the only decision of this heal.
+  try {
+    auto removal = retention_->on_fault_healed(fault_code);
+    if (!removal.deletes) {
+      RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' healed; keeping its recordings", fault_code.c_str());
+      return false;
+    }
+    // As the clear: a fault that heals inside its post-fault window gets no row in that recording.
+    detach_from_active_recording(fault_code);
+    if (removal.removed_rows == 0) {
+      return true;
+    }
+    if (removal.unlink_paths.empty()) {
+      // A sibling of the burst still names each recording: the rows are gone and no directory is.
+      RCLCPP_INFO(node_->get_logger(), "Heal cleanup: deleted the recordings of fault '%s'", fault_code.c_str());
+      return true;
+    }
+    // The job runs on the worker, so the worker outlives it.
+    retention_worker_->post("heal", [worker = retention_worker_.get(), logger = node_->get_logger(), fault_code,
+                                     freed = std::move(removal.unlink_paths)]() {
+      bool removed_all = true;
+      for (const auto & recording : freed) {
+        removed_all = worker->remove_recording(recording) && removed_all;
+      }
+      if (removed_all) {
+        RCLCPP_INFO(logger, "Heal cleanup: deleted the recordings of fault '%s'", fault_code.c_str());
+      }
+    });
+    return true;
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Heal cleanup of the recordings of fault '%s' failed: %s", fault_code.c_str(),
+                e.what());
+    // The retention catches a failed decision itself, so a throw comes after the decision to delete.
+    return true;
   }
 }
 
@@ -1592,8 +1642,9 @@ void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created
   }
 }
 
-bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path) {
-  auto outcome = retention_->store(std::move(rows));
+bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
+                                              const core::DeleteGenerations & joined) {
+  auto outcome = retention_->store(std::move(rows), joined);
   // On this thread, with the retention mutex released, and before the caller logs the stored bag.
   for (const auto & recording : outcome.unlink_paths) {
     retention_worker_->remove_recording(recording);
@@ -1696,6 +1747,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   // lock also settles a timer firing concurrently with stop() - the loser sees the
   // recording already claimed and returns.
   std::set<std::string> attached;
+  core::DeleteGenerations generations;
   std::string fault_code;
   std::string bag_path;
   int64_t started_at_ns = 0;
@@ -1713,6 +1765,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     }
     recording_post_fault_.store(false);
     attached.swap(attached_fault_codes_);
+    generations.swap(recording_generations_);
     fault_code.swap(current_fault_code_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
@@ -1792,6 +1845,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   recording.bag_path = std::move(bag_path);
   recording.fault_code = std::move(fault_code);
   recording.attached_fault_codes = std::move(attached);
+  recording.delete_generations = std::move(generations);
   recording.duration_sec = recording_span_sec;
   recording.created_at_ns = get_wall_clock_ns();
   enqueue_closed_recording(std::move(recording));
@@ -1826,7 +1880,7 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
       rows.push_back(info);
     }
 
-    if (store_rows_or_discard_bag(std::move(rows), bag_path)) {
+    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file completed: %s (%.2f MB, %.1fs, %zu attached fault(s))",
                   bag_path.c_str(), static_cast<double>(bag_size) / (1024.0 * 1024.0), info.duration_sec,
                   recording.attached_fault_codes.size());

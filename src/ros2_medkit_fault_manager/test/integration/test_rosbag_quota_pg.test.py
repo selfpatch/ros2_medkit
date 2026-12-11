@@ -22,6 +22,7 @@ Each test creates its own database on it. An unreachable server fails the test.
 
 import os
 import pathlib
+import re
 import shutil
 import sys
 import threading
@@ -36,12 +37,20 @@ import psycopg2
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from rosbag_fm_harness import bag_dirs, RetentionCase, rules  # noqa: E402
+from rosbag_fm_harness import (  # noqa: E402
+    bag_dirs, EVENT_TIMEOUT_SEC, HEALING, MESSAGE_SIZE, RetentionCase, rules,
+)
 
 REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
 LISTED = r'ListRosbags returned \d+ rosbags for entity'
 POLL_SEC = 0.05
 RULE_PRIORITY = 42
+# The fault manager's statements give up after this long on a lock the test holds.
+LOCK_TIMEOUT_MS = 200
+HEAL_FAILED = "Heal cleanup of the recordings of fault '{}' failed"
+ATTACHED = "Fault '{}' confirmed during post-fault recording"
+WINDOW_OPEN = r'Recording [\d.]+s more after fault confirmation'
+WINDOW_CLOSED = "Post-fault window of '{}' closed"
 
 
 class LockWaiterKiller:
@@ -124,6 +133,98 @@ class TestRosbagQuotaPostgres(RetentionCase):
 
     def test_keep_first_plus_newest(self):
         self.check_keep_first_plus_newest()
+
+    def test_heal_deletes(self):
+        self.check_heal_deletes()
+
+    def test_heal_removal_fails_then_confirms_again(self):
+        """
+        A heal with delete whose removal fails, then a new confirmation inside the same window.
+
+        The primary and an attached code each confirm again inside the window: both keep a row.
+        """
+        codes = ('AGAIN_P', 'AGAIN_A')
+        with self.failed_heal_run() as fm:
+            mark, path = self.heal_with_failed_removal(fm, codes)
+            for code in codes:
+                self.assertTrue(self.client.report(code).accepted)
+                self.assertEqual(self.client.get_fault(code).fault.status, 'CONFIRMED')
+            self.stop_after_fence(fm, mark, path, codes[0], 'AGAIN_Z')
+        self.assertEqual(sorted(self.stored_rows()),
+                         [('AGAIN_A', path), ('AGAIN_P', path), ('AGAIN_Z', path)])
+        self.assertTrue(os.path.isdir(path), f'{path} is gone')
+
+    def test_heal_removal_fails_without_a_new_confirmation(self):
+        """
+        A heal with delete whose removal fails, and no new confirmation inside the same window.
+
+        The primary and an attached code stay healed until the stop: neither gets a row.
+        """
+        codes = ('ONCE_P', 'ONCE_A')
+        with self.failed_heal_run() as fm:
+            mark, path = self.heal_with_failed_removal(fm, codes)
+            self.stop_after_fence(fm, mark, path, codes[0], 'ONCE_Z')
+        self.assertEqual(self.stored_rows(), [('ONCE_Z', path)])
+        self.assertTrue(os.path.isdir(path), f'{path} is gone')
+
+    def failed_heal_run(self):
+        """Heal with delete, one capture worker, a window that outlasts the test, lock timeout."""
+        self._admin(f"ALTER DATABASE {self.database} SET lock_timeout = '{LOCK_TIMEOUT_MS}ms'")
+        return self.fm_run(**HEALING, **{'snapshots.capture_pool_size': 1,
+                                         'snapshots.rosbag.duration_after_sec': EVENT_TIMEOUT_SEC,
+                                         **rules({'defaults.on_healed': 'delete'})})
+
+    def heal_with_failed_removal(self, fm, codes):
+        """
+        Open a window with codes[0], attach codes[1], then heal both while the test locks the rows.
+
+        The removal fails at the database's lock timeout, after the delete action counted.
+        Return the log mark and the recording path.
+        """
+        self.assert_rules_valid(fm)
+        known = set(bag_dirs(self.storage))
+        mark = fm.mark()
+        self.client.publish_bytes(2, MESSAGE_SIZE)
+        self.assertTrue(self.client.report(codes[0]).accepted)
+        self.assertIsNotNone(fm.wait_line(WINDOW_OPEN, since=mark), fm.output()[-3000:])
+        fresh = [name for name in bag_dirs(self.storage) if name not in known]
+        self.assertEqual(len(fresh), 1, fresh)
+        path = os.path.join(self.storage, fresh[0])
+        self.assertTrue(self.client.report(codes[1]).accepted)
+        self.assertIsNotNone(fm.wait_line(ATTACHED.format(codes[1]), since=mark),
+                             fm.output()[-3000:])
+
+        holder = psycopg2.connect(self.url)
+        try:
+            with holder.cursor() as cur:
+                cur.execute('SET LOCAL lock_timeout = 0')
+                cur.execute('LOCK TABLE rosbag_files IN ACCESS EXCLUSIVE MODE')
+                for code in codes:
+                    self.assertTrue(self.client.report_passed(code).accepted)
+                    self.assertIsNotNone(fm.wait_line(HEAL_FAILED.format(code), since=mark),
+                                         fm.output()[-3000:])
+        finally:
+            holder.rollback()
+            holder.close()
+        for code in codes:
+            self.assertEqual(self.client.get_fault(code).fault.status, 'HEALED')
+        return mark, path
+
+    def stop_after_fence(self, fm, mark, path, primary, fence):
+        """
+        Confirm the fence code, then stop the fault manager and wait for the bag.
+
+        With one capture worker the fence's attach line follows the earlier captures.
+        """
+        self.assertTrue(self.client.report(fence).accepted)
+        self.assertIsNotNone(fm.wait_line(ATTACHED.format(fence), since=mark),
+                             fm.output()[-3000:])
+        self.assertEqual(fm.count_lines(WINDOW_CLOSED.format(primary), since=mark), 0,
+                         'the post-fault window closed before the stop:\n' + fm.output()[-3000:])
+        self.assertEqual(fm.terminate(), 0, fm.output()[-3000:])
+        self.assertIsNotNone(
+            fm.wait_line(r'Bag file completed: ' + re.escape(path), since=mark),
+            fm.output()[-3000:])
 
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:

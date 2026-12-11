@@ -148,6 +148,8 @@ struct RosbagRetention::FaultFacts {
   OverQuota over_quota{OverQuota::kKeep};
   size_t cap{0};  ///< The rule's max_bags, else max_bags_per_fault. 0 = no cap
   bool keep_first{false};
+  StatusAction on_healed{StatusAction::kKeep};
+  std::optional<StatusAction> on_cleared;  ///< Unset: the clear default applies
   int status{kStatusCleared};
   bool cleared{false};     ///< The storage holds the fault as CLEARED
   std::string read_error;  ///< Set when the read failed: the facts are not known
@@ -190,7 +192,7 @@ void RosbagRetention::set_policy(RetentionMode mode, std::shared_ptr<const Reten
   std::atomic_store(&state_, std::move(published));
 }
 
-StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
+StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined) {
   for ([[maybe_unused]] const auto & row : rows) {
     assert(!row.recording_id.empty() && row.recording_id == rosbag_recording_id(row.file_path));
   }
@@ -200,9 +202,19 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows) {
   // Each fault is read once for the whole decision: its clear default, its cap and its rank.
   FactsCache cache;
 
-  // A clear either shows here as cleared, or its removal waits for this mutex and takes the rows.
+  // A delete action after the code joined the recording releases its row, also when the fault
+  // failed again since. A clear or a heal with delete either shows here as the fault's status, or
+  // its removal waits for this mutex and takes the rows.
   rows.erase(std::remove_if(rows.begin(), rows.end(),
-                            [this, &state, &cache](const RosbagFileInfo & row) {
+                            [this, &state, &cache, &joined](const RosbagFileInfo & row) {
+                              const auto read = joined.find(row.fault_code);
+                              if (read != joined.end() && read->second != generation_of(row.fault_code)) {
+                                logf(log_sink_, LogLevel::kDebug, logger_name_,
+                                     "Not storing the row of fault '%s' for '%s': a delete action ran after it "
+                                     "joined the recording",
+                                     row.fault_code.c_str(), row.recording_id.c_str());
+                                return true;
+                              }
                               return !row_still_wanted(*state, row.fault_code, cache);
                             }),
              rows.end());
@@ -542,6 +554,8 @@ RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicySt
   facts.over_quota = rule.over_quota;
   facts.cap = rule.max_bags.value_or(limits_.max_bags_per_fault);
   facts.keep_first = rule.keep_first;
+  facts.on_healed = rule.on_healed;
+  facts.on_cleared = rule.on_cleared;
   facts.status = status_rank(fault);
   facts.cleared = fault.has_value() && fault->status == fd::fault_status::kCleared;
   cache.emplace(fault_code, facts);
@@ -701,30 +715,63 @@ std::vector<std::string> RosbagRetention::evict_over_quota(size_t max_bytes, con
   return paths;
 }
 
-bool RosbagRetention::deletes_recordings_on_clear(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto state = std::atomic_load(&state_);
-  FactsCache cache;
-  try {
-    return clear_deletes(*state, fault_code, cache);
-  } catch (const std::exception & e) {
-    logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' for its clear, keeping its recordings: %s", fault_code.c_str(), e.what());
-  } catch (...) {
-    logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' for its clear, keeping its recordings: unknown exception", fault_code.c_str());
-  }
-  return false;
+uint64_t RosbagRetention::delete_generation(const std::string & fault_code) {
+  return generation_of(fault_code);
+}
+
+uint64_t RosbagRetention::generation_of(const std::string & fault_code) const {
+  std::lock_guard<std::mutex> lock(generations_mutex_);
+  const auto known = delete_generations_.find(fault_code);
+  return known != delete_generations_.end() ? known->second : 0;
 }
 
 RemovalOutcome RosbagRetention::on_fault_cleared(const std::string & fault_code) {
+  return on_status_change(StatusChange::kCleared, fault_code);
+}
+
+RemovalOutcome RosbagRetention::on_fault_healed(const std::string & fault_code) {
+  return on_status_change(StatusChange::kHealed, fault_code);
+}
+
+RemovalOutcome RosbagRetention::on_startup_reclassified(const std::string & fault_code) {
+  return on_status_change(StatusChange::kReclassified, fault_code);
+}
+
+RemovalOutcome RosbagRetention::on_status_change(StatusChange change, const std::string & fault_code) {
+  const char * what = change == StatusChange::kHealed ? "heal" : "clear";
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  FactsCache cache;
+  bool deletes = false;
+  try {
+    deletes = change_deletes(*state, change, fault_code, cache);
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not read fault '%s' for its %s, keeping its recordings: %s",
+         fault_code.c_str(), what, e.what());
+    return {};
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Could not read fault '%s' for its %s, keeping its recordings: unknown exception", fault_code.c_str(), what);
+    return {};
+  }
+  if (!deletes) {
+    return {};
+  }
+  // Advanced before the removal: a recording the code joined earlier loses its row at its store,
+  // also when this removal throws.
+  {
+    std::lock_guard<std::mutex> generations_lock(generations_mutex_);
+    ++delete_generations_[fault_code];
+  }
   const auto rows = storage_.get_rosbag_files(fault_code);
   RosbagChangeSet changes;
   for (const auto & row : rows) {
     changes.remove.push_back({row.fault_code, row.file_path});
   }
-  return remove(rows, changes, RemovalReason::kCleared);
+  RemovalOutcome outcome =
+      remove(rows, changes, change == StatusChange::kHealed ? RemovalReason::kHealed : RemovalReason::kCleared);
+  outcome.deletes = true;
+  return outcome;
 }
 
 RemovalOutcome RosbagRetention::forget_recording(const std::string & recording_id) {
@@ -741,24 +788,48 @@ RemovalOutcome RosbagRetention::forget_recording(const std::string & recording_i
 
 bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,
                                     FactsCache & cache) {
-  // Only a cap of exactly 1 loses its recording on a clear: a longer history is kept.
-  if (!limits_.auto_cleanup) {
-    return false;
-  }
   if (state.mode != RetentionMode::kConfigured) {
-    return limits_.max_bags_per_fault == 1;
+    return limits_.auto_cleanup && limits_.max_bags_per_fault == 1;
   }
-  return fault_facts(state, fault_code, cache).cap == 1;
+  const FaultFacts facts = fault_facts(state, fault_code, cache);
+  if (facts.on_cleared) {
+    return *facts.on_cleared == StatusAction::kDelete;
+  }
+  // The default: only a cap of exactly 1 loses its recording on a clear, a longer history is kept.
+  return limits_.auto_cleanup && facts.cap == 1;
+}
+
+bool RosbagRetention::heal_deletes(const RetentionPolicyState & state, const std::string & fault_code,
+                                   FactsCache & cache) {
+  return state.mode == RetentionMode::kConfigured &&
+         fault_facts(state, fault_code, cache).on_healed == StatusAction::kDelete;
+}
+
+bool RosbagRetention::change_deletes(const RetentionPolicyState & state, StatusChange change,
+                                     const std::string & fault_code, FactsCache & cache) {
+  switch (change) {
+    case StatusChange::kCleared:
+      return clear_deletes(state, fault_code, cache);
+    case StatusChange::kHealed:
+      return heal_deletes(state, fault_code, cache);
+    case StatusChange::kReclassified:
+      return state.mode == RetentionMode::kConfigured &&
+             fault_facts(state, fault_code, cache).on_cleared == StatusAction::kDelete;
+  }
+  return false;
 }
 
 bool RosbagRetention::row_still_wanted(const RetentionPolicyState & state, const std::string & fault_code,
                                        FactsCache & cache) {
   try {
-    if (!clear_deletes(state, fault_code, cache)) {
-      return true;
-    }
     // Absent is not cleared: only a fault the storage holds AND reports as cleared loses its row.
-    return !fault_facts(state, fault_code, cache).cleared;
+    if (clear_deletes(state, fault_code, cache) && fault_facts(state, fault_code, cache).cleared) {
+      return false;
+    }
+    // A capture that runs after a heal with delete joined after it: its generation cannot tell.
+    const bool healed_away =
+        heal_deletes(state, fault_code, cache) && fault_facts(state, fault_code, cache).status == kStatusHealed;
+    return !healed_away;
   } catch (const std::exception & e) {
     warn_unreadable(state, fault_code, e.what(), cache);
   } catch (...) {

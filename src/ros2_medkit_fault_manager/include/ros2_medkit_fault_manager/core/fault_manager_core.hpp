@@ -88,6 +88,12 @@ class CaptureHooks {
     (void)code;
     (void)committed_at;
   }
+  /// An existing fault that just moved to HEALED from any other status, PREFAILED included.
+  /// @return true when the heal deletes the fault's recordings; the core then lifts its recapture cooldown
+  virtual bool on_healed(const std::string & code) {
+    (void)code;
+    return false;
+  }
   /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The
   /// receiver checks the status itself.
   virtual void on_confirm_candidate(const std::string & code) {
