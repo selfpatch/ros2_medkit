@@ -403,6 +403,9 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_rosbag_files_fault_path ON rosbag_files(fault_code, file_path);
     )");
 
+  // One row, id 1: the id the store marker in storage_path holds.
+  execute(tx, "CREATE TABLE IF NOT EXISTS rosbag_store (id INTEGER PRIMARY KEY, store_id TEXT NOT NULL)");
+
   // CREATE TABLE IF NOT EXISTS keeps a table of another layout. Check the columns so that startup fails.
   execute(tx, R"(
       SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, occurrence_count, status,
@@ -415,6 +418,7 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
         FROM near_misses LIMIT 0;
       SELECT id, fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns
         FROM rosbag_files LIMIT 0;
+      SELECT id, store_id FROM rosbag_store LIMIT 0;
     )");
 }
 
@@ -1369,6 +1373,29 @@ std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
       result.push_back(fault);
     }
     return result;
+  });
+}
+
+std::optional<std::string> PgFaultStorage::get_rosbag_store_id() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  return run_in_transaction("get_rosbag_store_id", [&](pqxx::work & tx) -> std::optional<std::string> {
+    auto res = execute(tx, "SELECT store_id FROM rosbag_store WHERE id = 1");
+    if (res.empty()) {
+      return std::nullopt;
+    }
+    return res[0]["store_id"].as<std::string>();
+  });
+}
+
+void PgFaultStorage::set_rosbag_store_id(const std::string & store_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  run_in_transaction("set_rosbag_store_id", [&](pqxx::work & tx) {
+    execute(tx,
+            "INSERT INTO rosbag_store (id, store_id) VALUES (1, $1) "
+            "ON CONFLICT(id) DO UPDATE SET store_id = excluded.store_id",
+            store_id);
   });
 }
 

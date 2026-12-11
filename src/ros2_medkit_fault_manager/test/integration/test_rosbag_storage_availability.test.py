@@ -1,0 +1,688 @@
+# Copyright 2026 bburda
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+The startup check of the recorded directories against a real fault_manager_node on SQLite.
+
+A case starts the fault manager twice on one SQLite file and one storage directory. Between the
+runs it removes a recording's directory, or renames the storage directory away as a disk that is
+not mounted.
+"""
+
+import errno
+import os
+import pathlib
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+
+from launch import LaunchDescription
+import launch_testing
+import launch_testing.actions
+import launch_testing.util
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from rosbag_fm_harness import (  # noqa: E402
+    AGE_REMOVAL, AGE_SEC, base_params, create_store_marker, FaultManager, FLOOR_PASS, HEALING,
+    MESSAGE_SIZE, MIB, NS_PER_SEC, poll, RetentionCase, rules, SCALE, sqlite_exec,
+    sqlite_store_ids,
+    STORAGE_CODE,
+    STORAGE_UNAVAILABLE, STORE_MARKER_PREFIX, store_markers, SWEEP_EVERY_SECOND, SWEEP_LINE,
+    UNUSED_OVERRIDES,
+)
+
+NOT_ON_DISK = 'Rosbag file not found on disk'
+CAPACITY_ENV = 'ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE'
+FLOOR_MB = 64
+# How far back the age case moves the last FAILED report of its fault.
+LONG_AGO_NS = 3600 * NS_PER_SEC
+CAP_REMOVAL = r'Recording removed: (\S+) \(its max_bags\)'
+QUOTA_OVER_PROTECTED = (r"Recording '(\S+)' is kept over snapshots\.rosbag\.max_total_storage_mb "
+                        r'\((\d+) MB\): (\d+) bytes of the total are')
+QUOTA_LINE = r'max_total_storage_mb'
+# What became of the recording of FRESH: stored, refused before recording, or dropped at the store.
+FRESH_OUTCOME = (r'Bag file (?:created|completed): (\S*fault_FRESH_\d+)'
+                 r"|Not recording fault 'FRESH'"
+                 r"|Recording '\S*fault_FRESH_\d+' .*(?:dropped|does not fit)")
+QUOTA_ALONE = r'alone exceeds snapshots\.rosbag\.max_total_storage_mb'
+FREE_REMOVAL = r'Recording removed: (\S+) \(min_free_disk_mb\)'
+# The store id in the reason of an unavailable storage whose marker is missing.
+MISSING_MARKER = r'its store marker \.ros2_medkit_rosbag_store\.(\w+) is missing'
+AVAILABLE_AGAIN = r"Rosbag storage path '[^']*' is available again"
+# The period of the node's retention_config timer and its SQLite busy timeout.
+RETENTION_TIMER_SEC = 1.0
+BUSY_TIMEOUT_SEC = 5.0
+
+
+def generate_test_description():
+    return LaunchDescription([launch_testing.util.KeepAliveProc(),
+                              launch_testing.actions.ReadyToTest()]), {}
+
+
+class TestRosbagStorageAvailability(RetentionCase):
+
+    def recording_ids(self, listing):
+        self.assertTrue(listing.success, listing.error_message)
+        return list(listing.recording_ids)
+
+    def start_unavailable(self, codes):
+        """Record `codes`, unmount, and start a fault manager that finds no directory."""
+        paths = self.record_then_unmount(codes)
+        rows = self.stored_rows()
+        self.assertEqual(sorted(path for _, path in rows), sorted(paths))
+        return paths, rows
+
+    def test_startup_removes_rows_of_missing_bags(self):
+        with self.fm_run() as fm:
+            kept_a = self.record(fm, 'KEPT_A', 0.25)
+            gone = self.record(fm, 'GONE', 0.25)
+            kept_b = self.record(fm, 'KEPT_B', 0.25)
+        shutil.rmtree(gone)
+        # Rosbag capture off: the check still runs.
+        with self.fm_run(**{'snapshots.rosbag.enabled': False}) as fm:
+            self.assertEqual(sorted(self.stored_rows()),
+                             [('KEPT_A', kept_a), ('KEPT_B', kept_b)])
+            self.assertTrue(os.path.isdir(kept_a))
+            self.assertTrue(os.path.isdir(kept_b))
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('3', '3', '1', 'true'), check.string)
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
+            self.assertEqual(self.storage_fault_statuses(), [])
+
+    def test_temp_dir_emptied_by_a_reboot_is_available(self):
+        # storage_path empty: the recordings go to the system temp directory, here TMPDIR.
+        temp = os.path.join(os.path.dirname(self.db), 'tmp')
+        os.mkdir(temp)
+        temp_dir = {'snapshots.rosbag.storage_path': "''"}
+        with self.fm_run(env_extra={'TMPDIR': temp}, **temp_dir) as fm:
+            old = self.record(fm, 'OLD', 2)
+        self.assertEqual(os.path.dirname(old), temp)
+        self.assertEqual(self.stored_rows(), [('OLD', old)])
+        # A reboot empties the temp directory.
+        shutil.rmtree(temp)
+        os.mkdir(temp)
+        # The new recording fits the quota alone; with the old row it does not.
+        with self.fm_run(env_extra={'TMPDIR': temp},
+                         **{**temp_dir, 'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+            self.assertEqual(self.stored_rows(), [])
+            self.assertEqual(self.storage_fault_statuses(), [])
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('1', '1', '1', 'true'), check.string)
+            fresh = self.record(fm, 'FRESH', 2)
+            self.assertEqual(self.stored_rows(), [('FRESH', fresh)])
+            self.assertEqual(fm.count_lines(QUOTA_OVER_PROTECTED), 0, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(QUOTA_ALONE), 0, fm.output()[-3000:])
+            self.assertEqual(self.storage_fault_statuses(), [])
+        # The temp directory gets no store marker.
+        self.assertEqual(store_markers(temp), [])
+
+    def test_capture_off_keeps_rows_of_an_unmounted_disk(self):
+        _, rows = self.start_unavailable(('FIRST', 'SECOND'))
+        # Rosbag capture off: storage_path is not declared, and the check reads its override.
+        with self.fm_run(**{'snapshots.rosbag.enabled': False}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            # Logged before the node logs that it started; the other rosbag overrides are unused.
+            unused = fm.wait_line(UNUSED_OVERRIDES, timeout=0)
+            self.assertIsNotNone(unused, fm.output()[-3000:])
+            self.assertIn('snapshots.rosbag.topics', unused.group(1))
+            self.assertNotIn('snapshots.rosbag.storage_path', unused.group(1))
+
+    def test_storage_path_of_another_type_stops_the_node(self):
+        with self.fm_run() as fm:
+            first = self.record(fm, 'FIRST', 0.25)
+        # A missing directory: the rule of an empty storage_path would remove its rows.
+        os.rename(first, first + '.away')
+        rows = self.stored_rows()
+        for enabled in (True, False):
+            with self.subTest(capture=enabled):
+                params = base_params(self.db, self.storage, **self.storage_params())
+                params.update({'snapshots.rosbag.enabled': enabled,
+                               'snapshots.rosbag.storage_path': 5})
+                fm = FaultManager(params)
+                try:
+                    outcome = fm.wait_line(
+                        r'FaultManager node started|Fault manager did not start: (.*)')
+                    self.assertIsNotNone(outcome, fm.output()[-3000:])
+                    self.assertIsNotNone(outcome.group(1), fm.output()[-3000:])
+                    self.assertIn('snapshots.rosbag.storage_path', outcome.group(1))
+                    self.assertEqual(fm.wait_exit(), 1)
+                finally:
+                    fm.kill()
+                self.assertEqual(self.stored_rows(), rows)
+
+    def test_bare_mount_point_recording_is_not_the_disk(self):
+        self.check_bare_mount_point_is_not_the_disk()
+
+    def test_store_from_before_the_marker_gets_one(self):
+        with self.fm_run() as fm:
+            first = self.record(fm, 'FIRST', 0.25)
+        # The first start of an empty store created the marker and saved its id.
+        (store_id,) = store_markers(self.storage)
+        self.assertEqual(sqlite_store_ids(self.db), [store_id])
+        # A store from before the marker: no marker and no saved id.
+        os.remove(os.path.join(self.storage, STORE_MARKER_PREFIX + store_id))
+        sqlite_exec(self.db, 'DELETE FROM rosbag_store')
+        with self.fm_run() as fm:
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('1', '1', '0', 'true'), check.string)
+            self.assertEqual(self.marker_state(fm), 'unchecked')
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+            self.assertEqual(self.storage_fault_statuses(), [])
+            (upgraded,) = store_markers(self.storage)
+            self.assertEqual(sqlite_store_ids(self.db), [upgraded])
+        with self.fm_run() as fm:
+            self.assertEqual(self.marker_state(fm), 'match')
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+            self.assertEqual(self.storage_fault_statuses(), [])
+
+    def test_marker_of_another_store_keeps_rows(self):
+        (first,), rows = self.start_unavailable(('FIRST',))
+        (store_id,) = store_markers(self.unmounted)
+        # Another disk at the path, holding the marker of another store.
+        other = 'f' * 32
+        os.mkdir(self.storage)
+        create_store_marker(self.storage, other)
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.assertEqual(self.marker_state(fm), 'other')
+            reason = fm.wait_line(STORAGE_UNAVAILABLE, timeout=0).group(2)
+            named = re.search(MISSING_MARKER, reason)
+            self.assertIsNotNone(named, reason)
+            self.assertEqual(named.group(1), store_id)
+            self.assertIn(other, reason)
+            self.assertIn(STORE_MARKER_PREFIX + store_id,
+                          self.client.get_fault(STORAGE_CODE).fault.description)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.assertEqual(store_markers(self.storage), [other])
+            self.assertEqual(self.stored_rows(), rows)
+            # The operator takes the replaced disk: creates the marker the ERROR names.
+            create_store_marker(self.storage, named.group(1))
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.wait_storage_fault('CLEARED')
+            # The call that found the marker removed the rows of the recordings not on the disk.
+            self.assertEqual(self.stored_rows(), [])
+        self.assertTrue(os.path.isdir(os.path.join(self.unmounted, os.path.basename(first))))
+
+    def test_unavailable_at_startup(self):
+        self.check_unavailable_at_startup()
+
+    def test_available_again_after_a_listing(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.mount()
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [os.path.basename(second), os.path.basename(first)])
+            self.wait_storage_fault('CLEARED')
+            shutil.rmtree(second)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [os.path.basename(first)])
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+            self.assertEqual(fm.count_lines(STORAGE_UNAVAILABLE), 1)
+
+    def test_get_rosbag_keeps_rows_while_unavailable(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            missing = self.client.get_rosbag('FIRST')
+            self.assertFalse(missing.success)
+            self.assertIn(NOT_ON_DISK, missing.error_message)
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.wait_storage_fault('CONFIRMED')
+            self.mount()
+            found = self.client.get_rosbag('FIRST')
+            self.assertTrue(found.success, found.error_message)
+            self.assertEqual(found.file_path, first)
+            self.wait_storage_fault('CLEARED')
+            shutil.rmtree(second)
+            self.assertFalse(self.client.get_rosbag('SECOND').success)
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+
+    def test_clear_refused_by_a_locked_database_is_retried(self):
+        (first,), rows = self.start_unavailable(('FIRST',))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            # WAL mode: the node keeps reading, and its clear of the own fault waits, then fails.
+            lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
+            lock.execute('BEGIN EXCLUSIVE')
+            try:
+                refused = self.client.list_rosbags(all_recordings=True)
+                self.assertFalse(refused.success)
+                self.assertIsNotNone(fm.wait_line(AVAILABLE_AGAIN), fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
+                                     fm.output()[-3000:])
+            finally:
+                lock.execute('ROLLBACK')
+                lock.close()
+            # No further lookup: the retention timer retries the clear.
+            statuses = []
+
+            def cleared():
+                statuses[:] = self.storage_fault_statuses()
+                return statuses == ['CLEARED']
+            deadline = (RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE
+            self.assertTrue(poll(cleared, timeout=deadline),
+                            f'{STORAGE_CODE} is {statuses}\n' + fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+
+    def test_recovery_call_removes_rows_it_finds_missing(self):
+        # Found by its marker before the listing, or by the directory of NEW during it.
+        for name in ('marker', 'store from before the marker'):
+            with self.subTest(name):
+                self.new_scratch()
+                # The listing serves the newest first: it meets NEW, then the missing OLD.
+                (old, new), rows = self.start_unavailable(('OLD', 'NEW'))
+                if name != 'marker':
+                    self.make_legacy(self.unmounted)
+                with self.fm_run() as fm:
+                    self.assert_started_unavailable(fm, rows)
+                    self.mount()
+                    shutil.rmtree(old)
+                    self.assertEqual(
+                        self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                        [os.path.basename(new)])
+                    self.assertEqual(self.stored_rows(), [('NEW', new)])
+                    self.wait_storage_fault('CLEARED')
+
+    def test_new_recording_does_not_end_unavailable(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            # Written under the storage path while the disk is not mounted.
+            fresh = self.record(fm, 'FRESH', 0.25)
+            all_rows = sorted(rows + [('FRESH', fresh)])
+            for _ in range(2):
+                self.assertEqual(
+                    self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                    [os.path.basename(fresh)])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+                self.assertEqual(sorted(self.stored_rows()), all_rows)
+            served = self.client.get_rosbag('FRESH')
+            self.assertTrue(served.success, served.error_message)
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+            self.assertEqual(sorted(self.stored_rows()), all_rows)
+            # The disk mounts over the path and hides the fresh recording.
+            hidden = self.storage + '.hidden'
+            os.rename(self.storage, hidden)
+            self.mount()
+            self.assertEqual(
+                self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                [os.path.basename(path) for path in (second, first)])
+            self.wait_storage_fault('CLEARED')
+            # Its row goes; its directory stays under the mount point.
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+            self.assertTrue(os.path.isdir(os.path.join(hidden, os.path.basename(fresh))))
+
+    def test_reclassification_keeps_rows_while_unavailable(self):
+        with self.fm_run(**HEALING) as fm:
+            healed = self.record(fm, 'HEALS', 0.25)
+            self.heal('HEALS')
+        rows = self.stored_rows()
+        self.assertEqual(rows, [('HEALS', healed)])
+        self.unmount()
+        # Healing off: the start reclassifies HEALS as CLEARED, and its rule deletes on a clear.
+        with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.assertEqual(self.client.get_fault('HEALS').fault.status, 'CLEARED')
+
+    def test_age_keeps_rows_while_unavailable(self):
+        (aged,) = self.record_then_unmount(('AGED',))
+        rows = self.stored_rows()
+        past = time.time_ns() - LONG_AGO_NS
+        sqlite_exec(self.db, 'UPDATE faults SET last_occurred_ns = ?, last_failed_ns = ? '
+                    'WHERE fault_code = ?', past, past, 'AGED')
+        with self.fm_run(**rules({'defaults.max_age_sec.active': AGE_SEC,
+                                  **SWEEP_EVERY_SECOND})) as fm:
+            self.assert_started_unavailable(fm, rows)
+            since = 0
+            for _ in range(2):
+                swept, index = fm.wait_line_at(SWEEP_LINE, since=since)
+                self.assertIsNotNone(swept, fm.output()[-3000:])
+                self.assertEqual(swept.group(2), '0', swept.string)
+                since = index + 1
+            self.assertEqual(self.stored_rows(), rows)
+            self.mount()
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [os.path.basename(aged)])
+            self.wait_storage_fault('CLEARED')
+            removed = fm.wait_line(AGE_REMOVAL.format('active'), since=since)
+            self.assertIsNotNone(removed, fm.output()[-3000:])
+            self.assertEqual(removed.group(1), os.path.basename(aged))
+            self.assert_recording_gone('AGED', aged)
+
+    def test_floor_keeps_rows_while_unavailable(self):
+        self.record_then_unmount(('FLOORED',))
+        rows = self.stored_rows()
+        # Free space is the capacity less the files under the storage path, so far below the floor.
+        capacity = os.path.join(os.path.dirname(self.db), 'capacity')
+        with open(capacity, 'w') as handle:
+            handle.write(f'{MIB}\n')
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity},
+                         **rules({'min_free_disk_mb': FLOOR_MB, **SWEEP_EVERY_SECOND})) as fm:
+            self.assert_started_unavailable(fm, rows)
+            floor_pass = fm.wait_line(FLOOR_PASS)
+            self.assertIsNotNone(floor_pass, fm.output()[-3000:])
+            self.assertEqual(floor_pass.group(1), '0', floor_pass.string)
+            self.assertEqual(floor_pass.group(4), 'false', floor_pass.string)
+            self.assertEqual(floor_pass.group(5), 'test-capacity', floor_pass.string)
+            self.assertEqual(self.stored_rows(), rows)
+
+    def test_new_recordings_follow_the_rules_while_unavailable(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        # max_bags_per_fault 1, and a clear keeps.
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            # Still CONFIRMED from the first run: a new recording needs a new confirmation.
+            self.assertTrue(self.client.clear('FIRST').success)
+            fresh = self.record(fm, 'FIRST', 0.25)
+            self.assertEqual(sorted(self.row_paths('FIRST')), sorted([first, fresh]))
+            mark = fm.mark()
+            self.assertTrue(self.client.clear('FIRST').success)
+            newer = self.record(fm, 'FIRST', 0.25)
+            removed = fm.wait_line(CAP_REMOVAL, since=mark)
+            self.assertIsNotNone(removed, fm.output()[-3000:])
+            self.assertEqual(removed.group(1), os.path.basename(fresh))
+            self.assertFalse(os.path.exists(fresh))
+            self.assertEqual(sorted(self.row_paths('FIRST')), sorted([first, newer]))
+            self.assertEqual(self.row_paths('SECOND'), [second])
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+
+    def test_failed_lookup_is_not_a_found_directory(self):
+        # The storage path in a directory of its own: a loop there leaves the database reachable.
+        disk = os.path.join(os.path.dirname(self.db), 'disk')
+        self.storage = os.path.join(disk, 'bags')
+        with self.fm_run(**HEALING) as fm:
+            healed = self.record(fm, 'HEALS', 0.25)
+            self.heal('HEALS')
+        rows = self.stored_rows()
+        self.assertEqual(rows, [('HEALS', healed)])
+        # A symlink to itself: every lookup under it fails with ELOOP, also for root.
+        os.rename(disk, disk + '.real')
+        os.symlink('disk', disk)
+        with self.assertRaises(OSError) as lookup:
+            os.stat(healed)
+        self.assertEqual(lookup.exception.errno, errno.ELOOP)
+        # Healing off: the start reclassifies HEALS as CLEARED, and its rule deletes on a clear.
+        with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.assertEqual(self.startup_check(fm).group(3), '0')
+            self.assertEqual(self.client.get_fault('HEALS').fault.status, 'CLEARED')
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            served = self.client.get_rosbag('HEALS')
+            self.assertFalse(served.success)
+            self.assertIn('cannot be looked up', served.error_message)
+            self.assertEqual(self.stored_rows(), rows)
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+            os.remove(disk)
+            os.rename(disk + '.real', disk)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [os.path.basename(healed)])
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(self.stored_rows(), rows)
+
+    def test_keep_first_counts_only_unprotected_recordings(self):
+        (old,), rows = self.start_unavailable(('KEEPER',))
+        keeper = rules({'fault_codes.KEEPER.max_bags': 2, 'fault_codes.KEEPER.keep_first': True,
+                        'fault_codes.KEEPER.on_cleared': 'keep'})
+        with self.fm_run(**keeper) as fm:
+            self.assert_started_unavailable(fm, rows)
+            fresh = []
+            for _ in range(3):
+                # A new recording needs a new confirmation.
+                self.assertTrue(self.client.clear('KEEPER').success)
+                fresh.append(self.record(fm, 'KEEPER', 0.25))
+            self.assertEqual(sorted(self.row_paths('KEEPER')), sorted([old, fresh[0], fresh[2]]))
+            self.assertFalse(os.path.exists(fresh[1]))
+
+    def test_floor_ranks_keep_first_among_unprotected(self):
+        (old,), rows = self.start_unavailable(('KEEPER',))
+        # Free space is the capacity less the files under the storage path: two 1 MiB recordings
+        # stay above the floor, a third breaks it by about half a recording.
+        capacity = os.path.join(os.path.dirname(self.db), 'capacity')
+        with open(capacity, 'w') as handle:
+            handle.write(f'{FLOOR_MB * MIB + 5 * MIB // 2}\n')
+        # One priority for every code; no cap but KEEPER's; no periodic pass.
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'fault_codes.KEEPER.max_bags': 3, 'fault_codes.KEEPER.keep_first': True,
+                           'fault_codes.KEEPER.on_cleared': 'keep', 'min_free_disk_mb': FLOOR_MB,
+                           'sweep_interval_sec': 86400})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.assert_started_unavailable(fm, rows)
+            # A new recording needs a new confirmation.
+            self.assertTrue(self.client.clear('KEEPER').success)
+            first = self.record(fm, 'KEEPER', 1)
+            other = self.record(fm, 'OTHER_A', 1)
+            mark = fm.mark()
+            newest = self.record(fm, 'OTHER_B', 1)
+            removed, index = fm.wait_line_at(FREE_REMOVAL, since=mark)
+            self.assertIsNotNone(removed, fm.output()[-3000:])
+            self.assertEqual(removed.group(1), os.path.basename(other))
+            floor_pass = fm.wait_line(FLOOR_PASS, since=index)
+            self.assertIsNotNone(floor_pass, fm.output()[-3000:])
+            self.assertEqual((floor_pass.group(1), floor_pass.group(4)), ('1', 'true'),
+                             floor_pass.string)
+            self.assertEqual(sorted(self.row_paths('KEEPER')), sorted([old, first]))
+            self.assertTrue(os.path.isdir(first))
+            self.assertEqual(self.row_paths('OTHER_A'), [])
+            self.assertEqual(self.row_paths('OTHER_B'), [newest])
+
+    def start_with_protected(self, mib):
+        """Record OLD of `mib` MiB and unmount: the next start protects its rows."""
+        with self.fm_run() as fm:
+            self.record(fm, 'OLD', mib)
+        self.unmount()
+        return self.stored_rows()
+
+    def test_quota_leaves_out_the_unavailable_recordings(self):
+        rows = self.start_with_protected(2)
+        # The two new recordings fit the quota together; with the protected one they do not.
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            mark = fm.mark()
+            first = self.record(fm, 'NEW_A', 0.75)
+            second = self.record(fm, 'NEW_B', 0.75)
+            self.assertEqual(sorted(self.stored_rows()),
+                             sorted(rows + [('NEW_A', first), ('NEW_B', second)]))
+            self.assertEqual(fm.count_lines(QUOTA_LINE, since=mark), 0, fm.output()[-3000:])
+
+    def test_quota_counts_every_recording_once_the_disk_is_back(self):
+        # The call that finds the storage again: a listing of every recording, or a GetRosbag
+        # that meets only OLD.
+        for name in ('ListRosbags', 'GetRosbag'):
+            with self.subTest(name):
+                self.new_scratch()
+                rows = self.start_with_protected(2)
+                ((_, old),) = rows
+                with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+                    self.assert_started_unavailable(fm, rows)
+                    self.record(fm, 'NEW_A', 0.75)
+                    self.record(fm, 'NEW_B', 0.75)
+                    # The disk mounts over the path and hides the new recordings.
+                    os.rename(self.storage, self.storage + '.hidden')
+                    self.mount()
+                    if name == 'ListRosbags':
+                        self.assertEqual(
+                            self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                            [os.path.basename(old)])
+                    else:
+                        served = self.client.get_rosbag('OLD')
+                        self.assertTrue(served.success, served.error_message)
+                    self.wait_storage_fault('CLEARED')
+                    # The hidden recordings cost no quota: the next store keeps OLD.
+                    third = self.record(fm, 'NEW_C', 0.75)
+                    self.assertIn(('OLD', old), self.stored_rows())
+                    self.assertTrue(os.path.isdir(old), f'{old} was removed')
+                    self.assertEqual(sorted(self.stored_rows()),
+                                     sorted([('OLD', old), ('NEW_C', third)]))
+                    # OLD counts again: the next store over the quota removes it, the oldest.
+                    fourth = self.record(fm, 'NEW_D', 0.75)
+                    self.assertEqual(sorted(self.stored_rows()),
+                                     sorted([('NEW_C', third), ('NEW_D', fourth)]))
+                    self.assertTrue(poll(lambda: not os.path.exists(old)),
+                                    f'{old} is still on disk')
+
+    def test_drop_rules_leave_out_the_unavailable_recordings(self):
+        for name, config in (('over_quota drop', rules({'fault_codes.FRESH.over_quota': 'drop'})),
+                             ('degraded', rules({'defaults.over_quota': 'maybe'}))):
+            with self.subTest(name):
+                self.new_scratch()
+                rows = self.start_with_protected(2)
+                # The new recording fits the quota alone; with the protected one it does not.
+                with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3}, **config) as fm:
+                    check = self.startup_check(fm)
+                    self.assertEqual(check.group(4), 'false', check.string)
+                    mark = fm.mark()
+                    self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+                    self.assertTrue(self.client.report('FRESH').accepted)
+                    outcome = fm.wait_line(FRESH_OUTCOME, since=mark)
+                    self.assertIsNotNone(outcome, fm.output()[-3000:])
+                    self.assertIsNotNone(outcome.group(1), outcome.group(0))
+                    self.assertEqual(sorted(self.stored_rows()),
+                                     sorted(rows + [('FRESH', outcome.group(1))]))
+
+    def test_bare_mount_point_at_an_empty_start_gets_no_marker(self):
+        disk = self.storage + '.disk'
+        os.mkdir(disk)
+        # The bare mount point of a disk not mounted yet.
+        os.mkdir(self.storage)
+        with self.fm_run() as fm:
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('0', '0', '0', 'true'), check.string)
+            self.assertEqual(store_markers(self.storage), [])
+            # The disk mounts over the mount point while the fault manager runs.
+            os.rename(self.storage, self.storage + '.bare')
+            os.rename(disk, self.storage)
+            first = self.record(fm, 'FIRST', 0.25)
+        # The first recording wrote the marker next to it and saved its id.
+        (store_id,) = store_markers(self.storage)
+        self.assertEqual(sqlite_store_ids(self.db), [store_id])
+        with self.fm_run() as fm:
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('1', '1', '0', 'true'), check.string)
+            self.assertEqual(self.marker_state(fm), 'match')
+            self.assertEqual(self.stored_rows(), [('FIRST', first)])
+            self.assertEqual(self.storage_fault_statuses(), [])
+
+    def new_scratch_in(self, parent):
+        """Start a fresh database file and bag directory under `parent`."""
+        tmp = tempfile.mkdtemp(prefix='rosbag_pin_', dir=parent)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.storage = os.path.join(tmp, 'bags')
+        self.db = os.path.join(tmp, 'faults.db')
+
+    def make_legacy(self, path):
+        """Turn the store into one from before the marker: no marker in `path`, no saved id."""
+        for store_id in store_markers(path):
+            os.remove(os.path.join(path, STORE_MARKER_PREFIX + store_id))
+        sqlite_exec(self.db, 'DELETE FROM rosbag_store')
+
+    def legacy_with_directories_removed(self, codes):
+        """Record `codes` into a store from before the marker, then remove their directories."""
+        with self.fm_run() as fm:
+            paths = [self.record(fm, code, 0.25) for code in codes]
+        self.make_legacy(self.storage)
+        for path in paths:
+            shutil.rmtree(path)
+        return self.stored_rows()
+
+    def named_marker(self, fm):
+        """Return the store id of the marker the ERROR of an unavailable start names."""
+        unavailable = fm.wait_line(STORAGE_UNAVAILABLE, timeout=0)
+        self.assertIsNotNone(unavailable, fm.output()[-3000:])
+        named = re.search(MISSING_MARKER, unavailable.group(2))
+        self.assertIsNotNone(named, unavailable.string)
+        return named.group(1)
+
+    def test_store_from_before_the_marker_stays_unavailable_after_a_recording(self):
+        _, rows = self.start_unavailable(('FIRST', 'SECOND'))
+        self.make_legacy(self.unmounted)
+        # The disk is not mounted: the storage path does not exist.
+        self.assertFalse(os.path.exists(self.storage))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            # Written onto the bare mount point while the disk is not mounted.
+            fresh = self.record(fm, 'FRESH', 0.25)
+        all_rows = sorted(rows + [('FRESH', fresh)])
+        with self.fm_run() as fm:
+            check = self.startup_check(fm)
+            self.assertEqual(check.group(4), 'false', check.string)
+            self.assertEqual(self.marker_state(fm), 'missing')
+            self.assertEqual(sorted(self.stored_rows()), all_rows)
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+            self.assertEqual(sqlite_store_ids(self.db), [self.named_marker(fm)])
+        self.assertEqual(store_markers(self.storage), [])
+
+    def test_store_from_before_the_marker_names_a_marker_to_create(self):
+        rows = self.legacy_with_directories_removed(('FIRST',))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            store_id = self.named_marker(fm)
+            self.assertEqual(sqlite_store_ids(self.db), [store_id])
+            self.assertEqual(store_markers(self.storage), [])
+            marker = os.path.join(self.storage, STORE_MARKER_PREFIX + store_id)
+            self.assertIn(f'touch {marker}', fm.wait_line(STORAGE_UNAVAILABLE, timeout=0).string)
+            self.assertIn(STORE_MARKER_PREFIX + store_id,
+                          self.client.get_fault(STORAGE_CODE).fault.description)
+            # The operator takes the disk as it is.
+            create_store_marker(self.storage, store_id)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.wait_storage_fault('CLEARED')
+            # The call that found the marker removed the rows of the recordings not on the disk.
+            self.assertEqual(self.stored_rows(), [])
+
+    def test_store_from_before_the_marker_found_again_in_the_same_run(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        self.make_legacy(self.unmounted)
+        self.assertFalse(os.path.exists(self.storage))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            store_id = self.named_marker(fm)
+            self.mount()
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [os.path.basename(second), os.path.basename(first)])
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+        # The listing wrote the marker of the id the start saved.
+        self.assertEqual(store_markers(self.storage), [store_id])
+        self.assertEqual(sqlite_store_ids(self.db), [store_id])
+        with self.fm_run() as fm:
+            self.assertEqual(self.marker_state(fm), 'match')
+            self.assertEqual(self.storage_fault_statuses(), ['CLEARED'])
+
+    def test_store_from_before_the_marker_on_another_filesystem_stays_unavailable(self):
+        self.new_scratch_in('/dev/shm')
+        rows = self.legacy_with_directories_removed(('FIRST', 'SECOND'))
+        # Another filesystem than '/', as a bind mount of a bare host mount point in a container.
+        self.assertNotEqual(os.stat(self.storage).st_dev, os.stat('/').st_dev)
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            store_id = self.named_marker(fm)
+            self.assertEqual(sqlite_store_ids(self.db), [store_id])
+            self.assertEqual(store_markers(self.storage), [])
+        self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+
+    def test_zero_rows_is_available(self):
+        self.assertFalse(os.path.exists(self.storage))
+        with self.fm_run() as fm:
+            check = self.startup_check(fm)
+            self.assertEqual(check.groups(), ('0', '0', '0', 'true'), check.string)
+            self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
+            self.assertEqual(self.storage_fault_statuses(), [])

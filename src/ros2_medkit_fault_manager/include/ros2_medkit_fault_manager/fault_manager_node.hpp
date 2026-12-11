@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -188,17 +190,60 @@ class FaultManagerNode : public rclcpp::Node {
   /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
   core::FlatParams read_retention_overrides();
 
-  /// Report the retention configuration fault through the core. True when the core accepted it.
-  bool report_retention_config_fault();
+  /// Report an own fault (severity CRITICAL, source this node) through the core. True when the core accepted it.
+  bool report_own_fault(const char * fault_code, const std::string & description);
 
-  /// Report the fault unless it is CONFIRMED. True when nothing is left to do.
-  bool ensure_retention_config_fault();
+  /// Report the own fault unless it is CONFIRMED. True when nothing is left to do.
+  bool ensure_own_fault(const char * fault_code, const std::string & description);
 
-  /// Clear the fault if it is stored. True when nothing is left to do.
-  bool clear_retention_config_fault();
+  /// Clear the own fault if it is stored. True when nothing is left to do.
+  bool clear_own_fault(const char * fault_code);
+
+  /// Run the pending report or clear of the storage fault. True when nothing is left to do.
+  bool storage_fault_step();
 
   /// One pass of the own-fault work. True while something stays pending.
   bool retention_pass();
+
+  /// Once at startup, also with rosbag capture off: reads the storage path and runs the storage check. When the
+  /// storage cannot be read, every recording is protected and the check stays pending.
+  void check_rosbag_storage_at_startup();
+
+  /// The storage check: removes the rows of recordings whose directory is gone, or, when storage_path is set, rows
+  /// exist and the store marker does not hold the saved store id (with no id saved: no recorded directory exists),
+  /// marks the storage unavailable and reports ROSBAG_STORAGE_UNAVAILABLE. An available storage path without a
+  /// matching marker gets one. False when the storage could not be read; @p first logs that at WARN, else at DEBUG.
+  bool run_rosbag_storage_check(bool first);
+
+  /// Run a pending storage check. On the executor thread: the own-fault pass, GetRosbag and ListRosbags.
+  void retry_rosbag_storage_check();
+
+  /// The storage check ran: the store hook stops recording the recordings it stores.
+  void storage_check_finished();
+
+  /// Write a store marker into storage_path and save its id: the saved id, or a new one when none is saved. Runs on
+  /// the executor thread, or once on a capture thread for the marker the first stored recording writes.
+  void write_store_marker(const std::optional<std::string> & store_id);
+
+  /// GetRosbag or ListRosbags runs while the storage is unavailable and an id is saved: a marker holding it makes the
+  /// storage available again.
+  void recheck_store_marker();
+
+  /// GetRosbag or ListRosbags found the directory of @p recording_id. For a store from before the marker, a recording
+  /// the startup check did not find makes an unavailable storage available again and writes the marker of the id that
+  /// start saved, or of a new one; any other does nothing.
+  void recorded_directory_found(const std::string & recording_id);
+
+  /// End the unavailable state: release the protected recordings, remove the rows of every missing directory and
+  /// clear ROSBAG_STORAGE_UNAVAILABLE. A clear that fails or throws stays pending on the retention timer.
+  void storage_found_again(const std::string & reason);
+
+  /// Remove the rows of every recording whose directory is missing, as an available start does. Returns the number
+  /// of such recordings; a removal that fails logs one WARN and leaves those rows to the next lookup.
+  size_t forget_missing_recordings();
+
+  /// Remove the rows of each of @p recording_ids as stale rows. A removal that fails logs one WARN.
+  void forget_recordings(const std::vector<std::string> & recording_ids);
 
   /// A fault moved to CONFIRMED: the own fault is reported again, unless the confirmation was committed before its
   /// last clear. Runs under the core mutex: it only records the request and arms the timer.
@@ -207,11 +252,15 @@ class FaultManagerNode : public rclcpp::Node {
   /// The core could not read the result of a report: the timer reads the status of this fault before it reports.
   void on_confirm_candidate(const std::string & fault_code);
 
-  /// Whether a clear of @p code that auto-cleared @p auto_cleared clears the own fault.
-  static bool clears_retention_config_fault(const std::string & code, const std::vector<std::string> & auto_cleared);
+  /// Whether a clear of @p code that auto-cleared @p auto_cleared clears the own fault @p own_code.
+  static bool clear_covers(const char * own_code, const std::string & code,
+                           const std::vector<std::string> & auto_cleared);
 
   /// The own fault was cleared at @p cleared_at: confirmations committed before it do not raise it again.
   void retention_config_fault_cleared(std::chrono::steady_clock::time_point cleared_at);
+
+  /// ROSBAG_STORAGE_UNAVAILABLE was cleared, directly or announced late: a report of it still pending is dropped.
+  void storage_fault_cleared();
 
   void arm_retention_timer();
 
@@ -262,6 +311,36 @@ class FaultManagerNode : public rclcpp::Node {
   std::chrono::steady_clock::time_point retention_cleared_at_{};
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
+  /// Set by the startup check. While true, GetRosbag and ListRosbags keep the rows of missing directories.
+  bool storage_unavailable_{false};
+  /// Guards stored_before_check_ and storage_check_ran_; the store hook takes it on a capture thread.
+  std::mutex stored_before_check_mutex_;
+  /// The recordings this process stored before the storage check ran: the check leaves their rows out.
+  std::set<std::string> stored_before_check_;
+  bool storage_check_ran_{false};
+  /// The storage check could not read the storage yet. While true, every recording is protected, GetRosbag and
+  /// ListRosbags keep the rows of missing directories, and the own-fault pass retries the check.
+  bool storage_check_pending_{false};
+  /// The saved store id while the storage is unavailable; nullopt for a store from before the marker whose id could
+  /// not be saved.
+  std::optional<std::string> unavailable_store_id_;
+  /// unavailable_store_id_ was saved by this start for a store from before the marker: a recorded directory found
+  /// ends the state too.
+  bool unavailable_store_id_new_{false};
+  /// The recordings the startup check of an unavailable storage did not find; the retention protects them.
+  std::set<std::string> unavailable_recordings_;
+  /// snapshots.rosbag.storage_path, also with rosbag capture off. Empty: the system temp directory.
+  std::string rosbag_storage_path_;
+  /// The storage check found the storage available, without its marker and without a recorded directory: the first
+  /// recording stored writes the marker. pending_store_id_ is set before this flag.
+  std::atomic<bool> store_marker_pending_{false};
+  /// The id that marker takes; nullopt for a new one. Written once on the executor thread before the flag is set,
+  /// read on a capture thread after it.
+  std::optional<std::string> pending_store_id_;
+  enum class StorageFaultAction { kNone, kReport, kClear };
+  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE the core has not accepted yet.
+  StorageFaultAction storage_fault_action_{StorageFaultAction::kNone};
+  std::string storage_fault_description_;
   std::string storage_type_;
   int32_t confirmation_threshold_{-1};
   bool healing_enabled_{false};

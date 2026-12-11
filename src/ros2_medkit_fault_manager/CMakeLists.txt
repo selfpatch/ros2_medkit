@@ -315,6 +315,11 @@ endif()
   medkit_add_launch_test(test_rosbag_free_space test/integration/test_rosbag_free_space.test.py
     TIMEOUT 600 LABELS "integration")
 
+  # The startup check of the recorded directories: rows of missing recordings, an unavailable storage
+  # path (no recorded directory found), its recovery and an empty store. Two runs per case.
+  medkit_add_launch_test(test_rosbag_storage_availability test/integration/test_rosbag_storage_availability.test.py
+    TIMEOUT 300 LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")
