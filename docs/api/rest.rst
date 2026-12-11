@@ -2065,6 +2065,7 @@ List all bulk-data items in a category for the entity.
            "fault_codes": ["MOTOR_OVERHEAT", "MOTOR_STALL"],
            "duration_sec": 6.0,
            "format": "mcap",
+           "priority": 900,
            "recording_id": "fault_MOTOR_OVERHEAT_1738664999000",
            "storage_files": 1
          }
@@ -2075,10 +2076,42 @@ List all bulk-data items in a category for the entity.
 For ``rosbags``, the descriptor ``id`` is the recording id - the bag directory
 name - and it is what the download URL takes. There is **one descriptor per
 recording**, not one per fault: faults confirmed in one burst share a single
-recording, and ``x-medkit.fault_codes`` lists every fault attached to it. A
-recording therefore reports its size once. One fault code can appear on several
-descriptors, one per occurrence it kept, told apart by ``creation_date``, which
-is the time that recording was made.
+recording, and ``x-medkit.fault_codes`` lists the attached faults this
+entity's list includes. A recording therefore reports its size once. One fault
+code can appear on several descriptors, one per occurrence it kept, told apart
+by ``creation_date``, which is the time that recording was made.
+
+``x-medkit.priority`` is the recording's retention priority: the highest
+``priority`` of every fault attached to the recording, also the faults this
+entity's list leaves out, from each fault's current severity (see Rosbag
+Retention Rules in :doc:`/config/fault-manager`). It is ``0`` when the fault
+manager runs without a valid retention configuration. A client that fetches the
+most important recordings first sorts by ``priority``, then by
+``creation_date``.
+
+**Which entity lists a recording.** An entity lists a recording when one of its
+fault sources is exactly a reporting source of one of the recording's faults. A
+recording shared by faults of two apps is listed under both, and each list names
+its own faults in ``x-medkit.fault_codes``. The fault manager's own App lists
+every recording: its source is the fault manager's FQN, ``/fault_manager``, or
+``<fault_manager.namespace>/fault_manager``. A Component or Function whose
+sources include that FQN, such as the host Component of runtime discovery, lists
+every recording too. In runtime discovery the fault manager node is an App like
+every other node. In hybrid discovery it is an App no manifest declares, unless
+``unmanifested_nodes: ignore`` hides it. In manifest-only discovery it exists
+only when the manifest declares it.
+
+**Which entity downloads a recording.** The download route and the
+:ref:`manifest and file routes <rest-rosbag-recording-files>` serve a recording
+to an entity whose sources include the fault manager's FQN, or when one of the
+recording's faults passes the list's rule above or the rule of the entity's
+fault route: every reporting source is one of the entity's sources or lies below
+one at a ``/`` boundary (``plc`` does not cover ``plc_line1``). So every
+recording the list shows and every ``bulk_data_uri`` the entity's faults
+advertise downloads, and nothing else: a fault reported by two apps downloads
+under both, and a fault reported by a node below the entity and by an outside
+app downloads under that node's App and the outside app, not under the entity. A
+fault-code URL also needs the requested fault in that scope.
 
 ``x-medkit.storage_files`` is how many storage files the recording is held in,
 read from the recording's own metadata. A ``1`` is the normal case and says the
@@ -2416,8 +2449,13 @@ the file, and that answer carries ``Content-Range: bytes */<size>``.
 
 **The listing is complete or refused.** ``GET
 /api/v1/{entity-path}/bulk-data/rosbags`` answers ``503`` when the fault manager
-cannot be read for any of the sources the entity covers. A ``200`` is a
-complete list, so an empty ``items`` means there are no recordings.
+cannot be read for any of the sources the entity covers, or for every recording
+on the fault manager's own App. A ``200`` is a complete list, so an empty
+``items`` means there are no recordings. A recording downloads under an entity,
+also through the manifest and file routes, when the entity's sources include the
+fault manager's node, which lists and downloads every recording, or when one of
+its faults has a reporting source equal to one of the entity's sources, or has
+every reporting source at or below the entity's sources at a ``/`` boundary.
 
 Software Updates
 ----------------

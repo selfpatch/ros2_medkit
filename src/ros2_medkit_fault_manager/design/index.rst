@@ -689,6 +689,10 @@ Rosbag retention
   with the measured size. A refusal leaves the ring buffer in place. The size is an estimate: a recording that grows past it in its post-roll is
   dropped at the store.
 - ``recording_priority``: the priority of a stored recording.
+- ``recording_priorities``: the priority of each of several recordings, for ``ListRosbags``. One
+  read of the rosbag rows and one read per distinct fault code, however many recordings.
+  ``ListRosbags`` reads them before its stale-row cleanup, so a cleanup that loses the connection
+  does not fail the listing. A failure of this read still does.
 - ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` decides whether a
   clear removes recordings at all.
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for

@@ -1386,20 +1386,42 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
 void FaultManagerNode::handle_list_rosbags(
     const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Request> & request,
     const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Response> & response) {
-  RCLCPP_DEBUG(get_logger(), "ListRosbags request for entity: %s", request->entity_fqn.c_str());
+  RCLCPP_DEBUG(get_logger(), "ListRosbags request for entity: %s (all recordings: %s)", request->entity_fqn.c_str(),
+               request->all_recordings ? "true" : "false");
 
-  if (request->entity_fqn.empty()) {
+  if (!request->all_recordings && request->entity_fqn.empty()) {
     response->success = false;
     response->error_message = "entity_fqn cannot be empty";
     return;
   }
 
-  // Use batch storage API to get all rosbags for this entity
   std::vector<RosbagFileInfo> rosbags = {};
   try {
-    rosbags = storage_->list_rosbags_for_entity(request->entity_fqn);
+    if (request->all_recordings) {
+      rosbags = storage_->get_all_rosbag_files();
+      std::reverse(rosbags.begin(), rosbags.end());  // newest first, as the entity listing orders its rows
+    } else {
+      rosbags = storage_->list_rosbags_for_entity(request->entity_fqn);
+    }
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
+    response->success = false;
+    response->error_message = storage_unavailable(e);
+    return;
+  }
+
+  // Read before the stale-row cleanup: a cleanup that loses the connection leaves the storage
+  // refusing every call until its reconnect backoff ends. One retention call for the whole response.
+  std::unordered_map<std::string, int64_t> priorities;
+  try {
+    std::vector<std::string> recording_ids;
+    recording_ids.reserve(rosbags.size());
+    for (const auto & info : rosbags) {
+      recording_ids.push_back(info.recording_id);
+    }
+    priorities = rosbag_retention_->recording_priorities(recording_ids);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(get_logger(), "Failed to read the rosbag priorities: %s", e.what());
     response->success = false;
     response->error_message = storage_unavailable(e);
     return;
@@ -1444,6 +1466,7 @@ void FaultManagerNode::handle_list_rosbags(
     response->durations_sec.push_back(info.duration_sec);
     response->sizes_bytes.push_back(core::rosbag_served_bytes(info.file_path, info.size_bytes));
     response->created_at_ns.push_back(info.created_at_ns);
+    response->priorities.push_back(priorities.at(info.recording_id));
   }
 
   response->success = true;

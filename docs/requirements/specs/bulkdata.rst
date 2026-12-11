@@ -19,7 +19,8 @@ BulkData
    The endpoint shall list all bulk-data items available in the addressed bulk-data category on the entity.
 
    Returns BulkDataDescriptor array with id, name, mimetype, size, creation_date fields.
-   Includes ``x-medkit`` extensions with fault_code, duration_sec, format.
+   For ``rosbags``, includes ``x-medkit`` extensions with fault_codes, duration_sec, format,
+   recording_id and priority, the recording's retention priority.
 
 .. req:: GET /{entity}/bulk-data/{category}/{bulk-data-id}
    :id: REQ_INTEROP_073

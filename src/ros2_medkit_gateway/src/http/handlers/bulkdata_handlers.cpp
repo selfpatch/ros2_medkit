@@ -14,7 +14,6 @@
 
 #include "ros2_medkit_gateway/core/http/handlers/bulkdata_handlers.hpp"
 
-#include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/faults/rosbag_recording.hpp"
 
 #include <fcntl.h>
@@ -294,6 +293,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     std::optional<std::size_t> storage_files;
     double duration_sec{0.0};
     int64_t created_at_ns{0};
+    int64_t priority{0};
     bool manifest{false};
     std::vector<std::string> fault_codes;
   };
@@ -349,6 +349,8 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     entry.storage_files = storage.file_count;
     entry.duration_sec = row.value("duration_sec", 0.0);
     entry.created_at_ns = created_at_ns;
+    // The fault manager repeats the recording's priority on each of its rows.
+    entry.priority = row.value("priority", int64_t{0});
     entry.manifest = row.value("manifest", false);
     entry.fault_codes.push_back(fault_code);
     index_by_recording.emplace(recording_id, recordings.size());
@@ -370,6 +372,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     descriptor.x_medkit = nlohmann::json{{"fault_codes", entry.fault_codes},
                                          {"duration_sec", entry.duration_sec},
                                          {"format", entry.format},
+                                         {"priority", entry.priority},
                                          // Redundant with the descriptor id, kept because
                                          // clients already group on it.
                                          {"recording_id", entry.recording_id}};
@@ -509,20 +512,19 @@ BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
       }
     }
 
-    // Collect rosbags across all source filters. A listing that could not read every
-    // one of them is refused rather than served short: a 200 here is a complete list.
+    // Collect rosbags across all source filters, or every recording for the fault manager's own
+    // entity. A listing that could not read every one of them is refused rather than served
+    // short: a 200 here is a complete list.
     std::vector<json> all_rosbags;
-    for (const auto & source_filter : source_filters) {
-      auto rosbags_result = fault_mgr->list_rosbags(source_filter);
-      if (!rosbags_result.success) {
-        return tl::unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Recordings could not be listed",
-                                         json{{"details", rosbags_result.error_message}}));
-      }
-      if (rosbags_result.data.contains("rosbags")) {
-        for (auto rosbag : rosbags_result.data["rosbags"]) {
-          rosbag["manifest"] = faults::recording_has_manifest(rosbag.value("file_path", std::string{}));
-          all_rosbags.push_back(std::move(rosbag));
-        }
+    auto rosbags_result = faults::list_entity_rosbags(*fault_mgr, source_filters);
+    if (!rosbags_result.success) {
+      return tl::unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Recordings could not be listed",
+                                       json{{"details", rosbags_result.error_message}}));
+    }
+    if (rosbags_result.data.contains("rosbags")) {
+      for (auto rosbag : rosbags_result.data["rosbags"]) {
+        rosbag["manifest"] = faults::recording_has_manifest(rosbag.value("file_path", std::string{}));
+        all_rosbags.push_back(std::move(rosbag));
       }
     }
 
@@ -612,13 +614,9 @@ http::Result<http::BinaryResponse> BulkDataHandlers::download(const http::TypedR
           make_error(404, ERR_RESOURCE_NOT_FOUND, "Bulk-data not found", json{{"bulk_data_id", bulk_data_id}}));
     }
 
-    // Security check: the bag belongs to this entity when ANY fault it was captured
-    // for is within the entity's source scope. Union rather than a single code
-    // because a burst shares one recording, and each of those faults already had its
-    // own downloadable copy of it before - so this grants nothing new, it only
-    // renames the door. Tested with the shared boundary-aware matcher: the
-    // transport's get_fault(code, source) check is a raw prefix match, so app id
-    // "plc" would otherwise claim the assets of "plc_line1".
+    // Security check: faults::recording_scope(), the rule of every rosbag download route. What
+    // the list or a fault route shows downloads, and nothing else. Not the transport's
+    // get_fault(code, source) check: a raw prefix match lets app id "plc" claim "plc_line1".
     auto source_filters = get_source_filters(entity);
     std::set<std::string> scope(source_filters.begin(), source_filters.end());
 
@@ -629,21 +627,14 @@ http::Result<http::BinaryResponse> BulkDataHandlers::download(const http::TypedR
     // the caller that another fault shares its recording. build_sovd_fault_response
     // refuses to mix sources for the same reason. When the id really was a recording
     // id there is no requested code and the union is the whole answer.
-    if (detail::rosbag_resolved_by_fault_code(rosbag_result.data, bulk_data_id)) {
-      auto requested = fault_mgr->get_fault(bulk_data_id, "");
-      if (!requested.success || !faults::fault_in_source_scope(requested.data, scope)) {
-        return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Bulk-data not found for this entity",
-                                         json{{"entity_id", path_info->entity_id}}));
-      }
+    if (detail::rosbag_resolved_by_fault_code(rosbag_result.data, bulk_data_id) &&
+        faults::recording_scope(*fault_mgr, {bulk_data_id}, scope) != faults::RecordingScope::kInScope) {
+      return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Bulk-data not found for this entity",
+                                       json{{"entity_id", path_info->entity_id}}));
     }
 
     const auto attached_codes = detail::rosbag_attached_fault_codes(rosbag_result.data, bulk_data_id);
-
-    const bool authorized = std::any_of(attached_codes.begin(), attached_codes.end(), [&](const std::string & code) {
-      auto fault_result = fault_mgr->get_fault(code, "");
-      return fault_result.success && faults::fault_in_source_scope(fault_result.data, scope);
-    });
-    if (!authorized) {
+    if (faults::recording_scope(*fault_mgr, attached_codes, scope) != faults::RecordingScope::kInScope) {
       return tl::unexpected(make_error(404, ERR_RESOURCE_NOT_FOUND, "Bulk-data not found for this entity",
                                        json{{"entity_id", path_info->entity_id}}));
     }
