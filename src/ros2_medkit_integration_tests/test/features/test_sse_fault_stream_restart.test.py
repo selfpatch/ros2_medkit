@@ -88,7 +88,8 @@ class _Gateway:
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
         self.log = tempfile.TemporaryFile(mode='w+')
         self.proc = subprocess.Popen(
-            [binary, '--ros-args', '-p', f'server.port:={PORT}', '-p', 'refresh_interval_ms:=1000'],
+            [binary, '--ros-args', '-p', f'server.port:={PORT}',
+             '-p', 'refresh_interval_ms:=1000'],
             stdout=self.log, stderr=subprocess.STDOUT, env=env,
             preexec_fn=_die_with_parent)
 
@@ -146,7 +147,9 @@ class _Stream:
 
     def find(self, fault_code):
         for frame in list(self.frames):
-            if 'data' in frame and json.loads(frame['data'])['fault'].get('fault_code') == fault_code:
+            if 'data' not in frame:
+                continue
+            if json.loads(frame['data'])['fault'].get('fault_code') == fault_code:
                 return frame
         return None
 
@@ -218,7 +221,8 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
         second = _Gateway()
         try:
-            self.assertTrue(second.wait_healthy(FAULT_TIMEOUT * 2), 'restarted gateway never healthy')
+            self.assertTrue(second.wait_healthy(FAULT_TIMEOUT * 2),
+                            'restarted gateway never healthy')
             # A fresh connection proves the restarted pipeline is live and puts
             # an event in the new run's buffer.
             primer = _Stream()
