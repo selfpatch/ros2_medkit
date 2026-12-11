@@ -439,6 +439,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   // Create service servers. A storage error fails the one request, never the process.
   using ros2_medkit_msgs::srv::ClearFault;
+  using ros2_medkit_msgs::srv::DeleteRosbag;
   using ros2_medkit_msgs::srv::GetFault;
   using ros2_medkit_msgs::srv::GetRosbag;
   using ros2_medkit_msgs::srv::GetSnapshots;
@@ -517,6 +518,20 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                                         handle_list_rosbags(request, response);
                                                       },
                                                       fail_with_error_message<ListRosbags::Response>));
+
+  // The code storage_unavailable tells a refused delete from a recording that is not there.
+  delete_rosbag_srv_ = create_service<DeleteRosbag>(
+      "~/delete_rosbag", guarded_service<DeleteRosbag>(
+                             get_logger(), "DeleteRosbag",
+                             [this](const std::shared_ptr<DeleteRosbag::Request> & request,
+                                    const std::shared_ptr<DeleteRosbag::Response> & response) {
+                               handle_delete_rosbag(request, response);
+                             },
+                             [](DeleteRosbag::Response & response, const std::string & message) {
+                               response.success = false;
+                               response.error_code = "storage_unavailable";
+                               response.error_message = message;
+                             }));
 
   list_faults_for_entity_srv_ = create_service<ListFaultsForEntity>(
       "~/list_faults_for_entity", guarded_service<ListFaultsForEntity>(
@@ -2200,16 +2215,16 @@ void FaultManagerNode::handle_list_rosbags(
 
   // Read before the stale-row cleanup: a cleanup that loses the connection leaves the storage
   // refusing every call until its reconnect backoff ends. One retention call for the whole response.
-  std::unordered_map<std::string, int64_t> priorities;
+  std::unordered_map<std::string, core::RecordingListFacts> facts;
   try {
     std::vector<std::string> recording_ids;
     recording_ids.reserve(rosbags.size());
     for (const auto & info : rosbags) {
       recording_ids.push_back(info.recording_id);
     }
-    priorities = rosbag_retention_->recording_priorities(recording_ids);
+    facts = rosbag_retention_->recording_list_facts(recording_ids);
   } catch (const std::exception & e) {
-    RCLCPP_WARN(get_logger(), "Failed to read the rosbag priorities: %s", e.what());
+    RCLCPP_WARN(get_logger(), "Failed to read the rosbag priorities and statuses: %s", e.what());
     response->success = false;
     response->error_message = storage_unavailable(e);
     return;
@@ -2273,7 +2288,9 @@ void FaultManagerNode::handle_list_rosbags(
     response->durations_sec.push_back(info.duration_sec);
     response->sizes_bytes.push_back(core::rosbag_served_bytes(info.file_path, info.size_bytes));
     response->created_at_ns.push_back(info.created_at_ns);
-    response->priorities.push_back(priorities.at(info.recording_id));
+    const auto & fact = facts.at(info.recording_id);
+    response->priorities.push_back(fact.priority);
+    response->deletable.push_back(fact.deletable);
   }
   if (failed_lookups > 0) {
     RCLCPP_WARN(get_logger(), "ListRosbags left out %zu row(s) whose directory could not be looked up, first %s",
@@ -2283,6 +2300,68 @@ void FaultManagerNode::handle_list_rosbags(
   response->success = true;
   RCLCPP_DEBUG(get_logger(), "ListRosbags returned %zu rosbags for entity '%s'", response->fault_codes.size(),
                request->entity_fqn.c_str());
+}
+
+void FaultManagerNode::handle_delete_rosbag(
+    const std::shared_ptr<ros2_medkit_msgs::srv::DeleteRosbag::Request> & request,
+    const std::shared_ptr<ros2_medkit_msgs::srv::DeleteRosbag::Response> & response) {
+  const std::string & recording_id = request->recording_id;
+  const auto refuse = [&response](const char * error_code, std::string message) {
+    response->success = false;
+    response->error_code = error_code;
+    response->error_message = std::move(message);
+  };
+  if (!validate_recording_id(recording_id).empty()) {
+    refuse("not_found", "No recording: " + recording_id);
+    return;
+  }
+
+  const auto decision = rosbag_retention_->decide_delete(recording_id, request->scope_fault_codes);
+  switch (decision.result) {
+    case core::DeleteDecision::Result::kDelete:
+      break;
+    case core::DeleteDecision::Result::kNotFound:
+      refuse("not_found", "No recording: " + recording_id);
+      return;
+    case core::DeleteDecision::Result::kFaultActive:
+      refuse("fault_active", "A fault linked to recording " + recording_id + " is active");
+      response->active_fault_codes = decision.active_fault_codes;
+      return;
+    case core::DeleteDecision::Result::kStorageUnavailable:
+      refuse("storage_unavailable", "Recording " + recording_id +
+                                        " cannot be deleted now: its rows or faults could not be read, or its "
+                                        "storage path is unavailable");
+      return;
+  }
+
+  // Written before the rows go: the event records the decision.
+  try {
+    core_->record_rosbag_deleted(recording_id, decision.fault_codes, wall_clock_.now_ns());
+  } catch (const std::exception & e) {
+    refuse("storage_unavailable", "The audit log could not record the delete of " + recording_id + ": " + e.what());
+    return;
+  }
+
+  auto outcome = rosbag_retention_->delete_recording(decision.rows);
+  switch (outcome.result) {
+    case core::DeleteOutcome::Result::kDeleted:
+      break;
+    case core::DeleteOutcome::Result::kNotFound:
+      refuse("not_found", "No recording: " + recording_id);
+      return;
+    case core::DeleteOutcome::Result::kStorageUnavailable:
+      refuse("storage_unavailable", "The rows of recording " + recording_id + " could not be removed");
+      return;
+    case core::DeleteOutcome::Result::kInDoubt:
+      refuse("storage_unavailable",
+             "Recording " + recording_id + " kept: the commit outcome is unknown for the removal of its rows");
+      return;
+  }
+  // The callback does not wait for the removal: this is the node's only executor.
+  retention_worker_->post_removals("delete", std::move(outcome.unlink_paths));
+  response->success = true;
+  RCLCPP_INFO(get_logger(), "Recording '%s' deleted on request, %zu linked fault(s)", recording_id.c_str(),
+              decision.fault_codes.size());
 }
 
 void FaultManagerNode::handle_list_faults_for_entity(

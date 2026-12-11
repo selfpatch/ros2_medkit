@@ -720,3 +720,26 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(check.groups(), ('0', '0', '0', 'true'), check.string)
             self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
             self.assertEqual(self.storage_fault_statuses(), [])
+
+    def test_delete_refused_while_unavailable(self):
+        (path,), rows = self.start_unavailable(('PROTECTED',))
+        recording_id = os.path.basename(path)
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.assertTrue(self.client.clear('PROTECTED').success)
+            self.assertEqual(self.client.get_fault('PROTECTED').fault.status, 'CLEARED')
+            refused = self.client.delete_rosbag(recording_id, ['PROTECTED'])
+            self.assertFalse(refused.success)
+            self.assertEqual(refused.error_code, 'storage_unavailable', refused.error_message)
+            self.assertEqual(self.stored_rows(), rows)
+            self.mount()
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)),
+                             [recording_id])
+            self.wait_storage_fault('CLEARED')
+            mark = fm.mark()
+            deleted = self.client.delete_rosbag(recording_id, ['PROTECTED'])
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertEqual(self.stored_rows(), [])
+            removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
+            self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertFalse(os.path.exists(path), f'{path} is still on disk')

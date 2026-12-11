@@ -62,7 +62,7 @@ inline constexpr std::string_view dto_name<BulkDataCategoryList> = "BulkDataCate
 //   description     - optional human-readable description
 //   x-medkit        - optional open vendor extension object. For rosbags:
 //                     {fault_codes, duration_sec, format, priority,
-//                     recording_id}, plus
+//                     deletable, recording_id}, plus
 //                     manifest: true when the recording has a manifest, and
 //                     storage_files, how many storage files the recording's
 //                     metadata names, omitted when that metadata cannot be read

@@ -42,7 +42,8 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from ros2_medkit_msgs.srv import (
-    ClearFault, GetFault, GetRosbag, ListFaults, ListFaultsForEntity, ListRosbags, ReportFault,
+    ClearFault, DeleteRosbag, GetFault, GetRosbag, ListFaults, ListFaultsForEntity, ListRosbags,
+    ReportFault,
 )
 from std_msgs.msg import UInt8MultiArray
 
@@ -312,7 +313,8 @@ class FaultManagerClient:
         """
         for srv_type, name in ((ReportFault, 'report_fault'), (ClearFault, 'clear_fault'),
                                (GetRosbag, 'get_rosbag'), (ListRosbags, 'list_rosbags'),
-                               (GetFault, 'get_fault'), (ListFaults, 'list_faults'),
+                               (GetFault, 'get_fault'), (DeleteRosbag, 'delete_rosbag'),
+                               (ListFaults, 'list_faults'),
                                (GetParameters, 'get_parameters'),
                                (DescribeParameters, 'describe_parameters'),
                                (SetParameters, 'set_parameters'),
@@ -431,6 +433,12 @@ class FaultManagerClient:
         request.entity_fqn = entity
         request.all_recordings = all_recordings
         return self._call(ListRosbags, 'list_rosbags', request)
+
+    def delete_rosbag(self, recording_id, scope_fault_codes):
+        request = DeleteRosbag.Request()
+        request.recording_id = recording_id
+        request.scope_fault_codes = list(scope_fault_codes)
+        return self._call(DeleteRosbag, 'delete_rosbag', request)
 
     def _wait_for_subscription_count(self, reached, what):
         deadline = time.monotonic() + STARTUP_TIMEOUT_SEC

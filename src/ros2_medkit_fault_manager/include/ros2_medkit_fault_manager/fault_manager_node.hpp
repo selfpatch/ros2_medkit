@@ -44,6 +44,7 @@
 #include "ros2_medkit_fault_manager/threshold_resolver.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
+#include "ros2_medkit_msgs/srv/delete_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_fault.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
@@ -165,6 +166,17 @@ class FaultManagerNode : public rclcpp::Node {
   /// Handle ListRosbags batch service request
   void handle_list_rosbags(const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Request> & request,
                            const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Response> & response);
+
+  /// Handle DeleteRosbag: delete one recording once every linked fault is CLEARED or HEALED.
+  ///
+  /// Three steps: RosbagRetention::decide_delete() under the retention mutex, the audit events under the core
+  /// mutex, then RosbagRetention::delete_recording() under the retention mutex and the directory posted to the
+  /// retention worker. The audit cannot run inside a hold of the retention mutex: the lock order is core mutex,
+  /// retention mutex, storage. Precondition: every status change runs on this node's only executor, the
+  /// executor that runs this callback, so no linked fault changes status between the decision and the removal.
+  /// The retention worker may remove rows meanwhile; delete_recording() removes only the rows still stored.
+  void handle_delete_rosbag(const std::shared_ptr<ros2_medkit_msgs::srv::DeleteRosbag::Request> & request,
+                            const std::shared_ptr<ros2_medkit_msgs::srv::DeleteRosbag::Response> & response);
 
   /// Handle ListFaultsForEntity service request
   void
@@ -388,6 +400,7 @@ class FaultManagerNode : public rclcpp::Node {
   rclcpp::Service<ros2_medkit_msgs::srv::GetSnapshots>::SharedPtr get_snapshots_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::GetRosbag>::SharedPtr get_rosbag_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::ListRosbags>::SharedPtr list_rosbags_srv_;
+  rclcpp::Service<ros2_medkit_msgs::srv::DeleteRosbag>::SharedPtr delete_rosbag_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::ListFaultsForEntity>::SharedPtr list_faults_for_entity_srv_;
   rclcpp::TimerBase::SharedPtr auto_confirm_timer_;
 
