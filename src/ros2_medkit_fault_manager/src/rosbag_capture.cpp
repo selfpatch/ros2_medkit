@@ -1634,6 +1634,15 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     return false;
   }
 
+  if (outcome.result == core::StoreResult::kInDoubt) {
+    // The row may be committed: removing the directory could lose a stored recording.
+    RCLCPP_WARN(node_->get_logger(),
+                "Recording '%s' kept: the commit outcome of its rosbag metadata is unknown (%s). If its row was not "
+                "stored, the directory is not listed and not counted against the quota",
+                bag_path.c_str(), outcome.error.c_str());
+    return false;
+  }
+
   if (outcome.result == core::StoreResult::kStoreFailed) {
     // Without a row nothing can ever reach this bag: retrieval is keyed by fault
     // code, and quota accounting enumerates rows, so a kept directory would sit

@@ -253,6 +253,11 @@ bool RosbagRetention::apply_store(const std::vector<RosbagFileInfo> & rows, cons
       outcome.unlink_paths =
           freed(storage_.apply_rosbag_changes(changes).orphaned_paths, recording_ids, RemovalReason::kCap);
     }
+  } catch (const RosbagCommitInDoubt & e) {
+    // The caller logs it: the bag stays, and no eviction runs on rows that may not exist.
+    outcome.result = StoreResult::kInDoubt;
+    outcome.error = e.what();
+    return false;
   } catch (const std::exception & e) {
     outcome.result = StoreResult::kStoreFailed;
     outcome.error = e.what();

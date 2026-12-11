@@ -343,8 +343,9 @@ report. So the mute decision is the one a read at the commit would have made. Th
 the freeze frame run at the announcement.
 
 PostgreSQL reports a commit whose reply never came (``pqxx::in_doubt_error``) as
-``FaultStorage::CommitInDoubtException`` for ``report_fault_event`` and ``clear_fault`` only, and
-never retries it: the server may have applied it. ``report_locked`` answers ``accepted=false`` and queues the report
+``FaultStorage::CommitInDoubtException`` for ``report_fault_event`` and ``clear_fault``, and as
+``RosbagCommitInDoubt`` for ``apply_rosbag_changes`` (below), and never retries it: the server
+may have applied it. ``report_locked`` answers ``accepted=false`` and queues the report
 marked as of unknown outcome, with ``is_new`` taken from the read before the commit (no fault, or
 a CLEARED one, for a FAILED report). The read that reaches it decides: ``last_occurred_ns``
 (FAILED) or ``last_passed_ns`` (PASSED) equal to the commit time shows the commit, since no other
@@ -621,7 +622,8 @@ span can also legitimately exceed ``duration_sec + duration_after_sec``.
 
 If the metadata row cannot be stored, the bag is discarded rather than kept: retrieval is
 keyed by fault code and quota accounting enumerates rows, so a bag with no row would
-occupy disk that nothing can find and nothing can evict.
+occupy disk that nothing can find and nothing can evict. When the outcome of the commit is
+unknown (``kInDoubt``, PostgreSQL only), the bag is kept: its row may be stored.
 
 Known interval: between the empty-buffer flush and the moment the recording guard is
 published, the writer is being created - directory creation plus a storage-backend open.
@@ -638,7 +640,11 @@ in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`
 unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
 removed, once, so the caller decides what happens to the directory. A throw leaves every row as
 it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
-under the mutex in memory. A failed reference check throws, so no path is reported orphaned and the
+under the mutex in memory. One exception: PostgreSQL throws ``RosbagCommitInDoubt`` when libpqxx
+does not know the outcome of the commit (``pqxx::in_doubt_error``, for example a connection lost
+during ``COMMIT``). The rows may then be either way, and the call is not retried. SQLite and memory
+never throw it. A store in doubt returns ``StoreResult::kInDoubt``, and ``RosbagCapture`` keeps the
+bag and logs one warning. A failed reference check throws, so no path is reported orphaned and the
 directory stays.
 
 A set must not insert and remove the same link, directly or through ``remove_recordings`` of an
@@ -688,10 +694,11 @@ Rosbag retention
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for
   ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
   so this cleanup runs then too. When the storage refuses the removal or loses the connection, the
-  rows stay and the node logs a warning: ``GetRosbag`` still answers that the file is missing, and
-  ``ListRosbags`` answers with every recording that is on disk and without the stale ones. After
-  one refused removal a listing tries no other, so it waits on a failing storage once. The next
-  lookup tries again.
+  rows stay; when the commit is in doubt (``RosbagCommitInDoubt``), they may stay. The node logs a
+  warning: ``GetRosbag`` still answers that the file is missing, and ``ListRosbags`` answers with
+  every recording that is on disk and without the stale ones. After one refused or in-doubt
+  removal a listing tries no other, so it waits on a failing storage once. The next lookup tries
+  again.
 
 ``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
 ``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
@@ -757,7 +764,8 @@ depends on the path:
   own thread removes the cap victims, a new recording that lost the cap and the quota evictions,
   once the retention mutex is released and before "Bag file created" or "Bag file completed" is
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
-  thread.
+  thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
+  victim's directory can stay with no row when the commit was applied.
 - Clear and stale rows (the executor): the rows go inside the service call. The node's
   ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear service
   returns before a large bag is removed.

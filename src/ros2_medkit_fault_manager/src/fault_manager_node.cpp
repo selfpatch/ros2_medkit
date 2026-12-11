@@ -1359,6 +1359,10 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
       return;
+    } catch (const RosbagCommitInDoubt & e) {
+      RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' may still be stored: %s",
+                  rosbag_info->recording_id.c_str(), e.what());
+      return;
     } catch (const std::exception & e) {
       // The rows stay. The next lookup tries again.
       RCLCPP_WARN(get_logger(), "Failed to remove the stale rows of recording '%s': %s",
@@ -1414,6 +1418,13 @@ void FaultManagerNode::handle_list_rosbags(
         try {
           auto removal = rosbag_retention_->forget_recording(info.recording_id);
           retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
+        } catch (const RosbagCommitInDoubt & e) {
+          // A read does not fail for its cleanup: the entry is left out, the rows may stay.
+          RCLCPP_WARN(get_logger(),
+                      "Stale rows of recording '%s' may still be stored; the remaining stale rows wait for the next "
+                      "lookup: %s",
+                      info.recording_id.c_str(), e.what());
+          removal_refused = true;
         } catch (const std::exception & e) {
           // A read does not fail for its cleanup, a lost connection included: the rows stay.
           RCLCPP_WARN(get_logger(),
