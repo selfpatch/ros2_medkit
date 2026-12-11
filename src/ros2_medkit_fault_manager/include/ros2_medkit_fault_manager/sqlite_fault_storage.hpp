@@ -103,7 +103,8 @@ class SqliteFaultStorage : public FaultStorage {
   }
 
  private:
-  /// Initialize database schema
+  /// Create or migrate the schema. Runs, with every migration below, in one transaction the
+  /// constructor opens.
   void initialize_schema();
 
   /// Whether rosbag_files still carries the legacy column-level UNIQUE on
@@ -127,6 +128,7 @@ class SqliteFaultStorage : public FaultStorage {
   /// only be unlinked once the last of them is gone. Caller holds mutex_.
 
   /// Whether any fault at all still references @p file_path. Caller holds mutex_.
+  /// A check that fails answers true, so the bag is kept.
   bool path_referenced(const std::string & file_path) const;
 
   /// store_rosbag_file body without taking mutex_. Caller holds mutex_ and

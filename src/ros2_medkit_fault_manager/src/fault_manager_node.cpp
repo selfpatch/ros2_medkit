@@ -86,6 +86,54 @@ auto report_fault_qos(size_t depth) {
 #endif
 }
 
+/// Service callback that runs @p handler. An exception from it is logged and the request is
+/// answered by @p fail on a fresh response. AuditFailClosedError passes and ends the process.
+template <typename ServiceT, typename Handler, typename Fail>
+auto guarded_service(const rclcpp::Logger & logger, const char * name, Handler handler, Fail fail) {
+  using Request = typename ServiceT::Request;
+  using Response = typename ServiceT::Response;
+  return [logger, name, handler = std::move(handler), fail = std::move(fail)](
+             const std::shared_ptr<Request> & request, const std::shared_ptr<Response> & response) {
+    try {
+      handler(request, response);
+    } catch (const core::AuditFailClosedError &) {
+      throw;
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(logger, "%s failed: %s", name, e.what());
+      *response = Response();
+      fail(*response, storage_unavailable(e));
+    } catch (...) {
+      RCLCPP_ERROR(logger, "%s failed: unknown exception", name);
+      *response = Response();
+      fail(*response, storage_unavailable(std::runtime_error("unknown exception")));
+    }
+  };
+}
+
+/// Timer callback that runs @p tick. An exception from it is logged; the timer keeps running and
+/// its next tick retries. AuditFailClosedError passes and ends the process.
+template <typename Tick>
+auto guarded_timer(const rclcpp::Logger & logger, const char * name, Tick tick) {
+  return [logger, name, tick = std::move(tick)]() {
+    try {
+      tick();
+    } catch (const core::AuditFailClosedError &) {
+      throw;
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(logger, "%s timer failed, the next tick retries: %s", name, e.what());
+    } catch (...) {
+      RCLCPP_ERROR(logger, "%s timer failed, the next tick retries: unknown exception", name);
+    }
+  };
+}
+
+/// Failure answer of a service whose response has success and error_message.
+template <typename Response>
+void fail_with_error_message(Response & response, const std::string & message) {
+  response.success = false;
+  response.error_message = message;
+}
+
 }  // namespace
 
 FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("fault_manager", options) {
@@ -142,58 +190,95 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                   audit_transition(kTransitionCleared, fault, "startup_reclassify", reclassified_at_ns);
                                 });
 
-  // Create service servers
-  report_fault_srv_ = create_service<ros2_medkit_msgs::srv::ReportFault>(
-      "~/report_fault",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
-             const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response) {
-        handle_report_fault(request, response);
-      },
-      report_fault_qos(static_cast<size_t>(config_.report_fault_queue_depth)));
+  // Create service servers. A storage error fails the one request, never the process.
+  using ros2_medkit_msgs::srv::ClearFault;
+  using ros2_medkit_msgs::srv::GetFault;
+  using ros2_medkit_msgs::srv::GetRosbag;
+  using ros2_medkit_msgs::srv::GetSnapshots;
+  using ros2_medkit_msgs::srv::ListFaults;
+  using ros2_medkit_msgs::srv::ListFaultsForEntity;
+  using ros2_medkit_msgs::srv::ListRosbags;
+  using ros2_medkit_msgs::srv::ReportFault;
+  report_fault_srv_ =
+      create_service<ReportFault>("~/report_fault",
+                                  guarded_service<ReportFault>(
+                                      get_logger(), "ReportFault",
+                                      [this](const std::shared_ptr<ReportFault::Request> & request,
+                                             const std::shared_ptr<ReportFault::Response> & response) {
+                                        handle_report_fault(request, response);
+                                      },
+                                      [](ReportFault::Response & response, const std::string & /*message*/) {
+                                        response.accepted = false;
+                                      }),
+                                  report_fault_qos(static_cast<size_t>(config_.report_fault_queue_depth)));
   RCLCPP_INFO(get_logger(), "Report queue depth: %" PRId64, config_.report_fault_queue_depth);
 
-  list_faults_srv_ = create_service<ros2_medkit_msgs::srv::ListFaults>(
-      "~/list_faults", [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & request,
-                              const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Response> & response) {
-        handle_list_faults(request, response);
-      });
+  // ListFaults has no failure field: a refused request answers an empty list.
+  list_faults_srv_ = create_service<ListFaults>(
+      "~/list_faults", guarded_service<ListFaults>(
+                           get_logger(), "ListFaults",
+                           [this](const std::shared_ptr<ListFaults::Request> & request,
+                                  const std::shared_ptr<ListFaults::Response> & response) {
+                             handle_list_faults(request, response);
+                           },
+                           [](ListFaults::Response & /*response*/, const std::string & /*message*/) {}));
 
-  get_fault_srv_ = create_service<ros2_medkit_msgs::srv::GetFault>(
-      "~/get_fault", [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
-                            const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
-        handle_get_fault(request, response);
-      });
+  get_fault_srv_ =
+      create_service<GetFault>("~/get_fault", guarded_service<GetFault>(
+                                                  get_logger(), "GetFault",
+                                                  [this](const std::shared_ptr<GetFault::Request> & request,
+                                                         const std::shared_ptr<GetFault::Response> & response) {
+                                                    handle_get_fault(request, response);
+                                                  },
+                                                  fail_with_error_message<GetFault::Response>));
 
-  clear_fault_srv_ = create_service<ros2_medkit_msgs::srv::ClearFault>(
-      "~/clear_fault", [this](const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
-                              const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response) {
-        handle_clear_fault(request, response);
-      });
+  clear_fault_srv_ =
+      create_service<ClearFault>("~/clear_fault", guarded_service<ClearFault>(
+                                                      get_logger(), "ClearFault",
+                                                      [this](const std::shared_ptr<ClearFault::Request> & request,
+                                                             const std::shared_ptr<ClearFault::Response> & response) {
+                                                        handle_clear_fault(request, response);
+                                                      },
+                                                      [](ClearFault::Response & response, const std::string & message) {
+                                                        response.success = false;
+                                                        response.message = message;
+                                                      }));
 
-  get_snapshots_srv_ = create_service<ros2_medkit_msgs::srv::GetSnapshots>(
-      "~/get_snapshots", [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetSnapshots::Request> & request,
-                                const std::shared_ptr<ros2_medkit_msgs::srv::GetSnapshots::Response> & response) {
-        handle_get_snapshots(request, response);
-      });
+  get_snapshots_srv_ = create_service<GetSnapshots>(
+      "~/get_snapshots", guarded_service<GetSnapshots>(
+                             get_logger(), "GetSnapshots",
+                             [this](const std::shared_ptr<GetSnapshots::Request> & request,
+                                    const std::shared_ptr<GetSnapshots::Response> & response) {
+                               handle_get_snapshots(request, response);
+                             },
+                             fail_with_error_message<GetSnapshots::Response>));
 
-  get_rosbag_srv_ = create_service<ros2_medkit_msgs::srv::GetRosbag>(
-      "~/get_rosbag", [this](const std::shared_ptr<ros2_medkit_msgs::srv::GetRosbag::Request> & request,
-                             const std::shared_ptr<ros2_medkit_msgs::srv::GetRosbag::Response> & response) {
-        handle_get_rosbag(request, response);
-      });
+  get_rosbag_srv_ =
+      create_service<GetRosbag>("~/get_rosbag", guarded_service<GetRosbag>(
+                                                    get_logger(), "GetRosbag",
+                                                    [this](const std::shared_ptr<GetRosbag::Request> & request,
+                                                           const std::shared_ptr<GetRosbag::Response> & response) {
+                                                      handle_get_rosbag(request, response);
+                                                    },
+                                                    fail_with_error_message<GetRosbag::Response>));
 
-  list_rosbags_srv_ = create_service<ros2_medkit_msgs::srv::ListRosbags>(
-      "~/list_rosbags", [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Request> & request,
-                               const std::shared_ptr<ros2_medkit_msgs::srv::ListRosbags::Response> & response) {
-        handle_list_rosbags(request, response);
-      });
+  list_rosbags_srv_ = create_service<ListRosbags>("~/list_rosbags",
+                                                  guarded_service<ListRosbags>(
+                                                      get_logger(), "ListRosbags",
+                                                      [this](const std::shared_ptr<ListRosbags::Request> & request,
+                                                             const std::shared_ptr<ListRosbags::Response> & response) {
+                                                        handle_list_rosbags(request, response);
+                                                      },
+                                                      fail_with_error_message<ListRosbags::Response>));
 
-  list_faults_for_entity_srv_ = create_service<ros2_medkit_msgs::srv::ListFaultsForEntity>(
-      "~/list_faults_for_entity",
-      [this](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Request> & request,
-             const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsForEntity::Response> & response) {
-        handle_list_faults_for_entity(request, response);
-      });
+  list_faults_for_entity_srv_ = create_service<ListFaultsForEntity>(
+      "~/list_faults_for_entity", guarded_service<ListFaultsForEntity>(
+                                      get_logger(), "ListFaultsForEntity",
+                                      [this](const std::shared_ptr<ListFaultsForEntity::Request> & request,
+                                             const std::shared_ptr<ListFaultsForEntity::Response> & response) {
+                                        handle_list_faults_for_entity(request, response);
+                                      },
+                                      fail_with_error_message<ListFaultsForEntity::Response>));
 
   // Initialize snapshot capture
   auto snapshot_config = create_snapshot_config();
@@ -243,18 +328,29 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
         config_.logger_name);
   }
 
-  // Both jobs run inside the core; the timers only deliver the wall clock.
+  // Created cancelled: it runs only while queued writes wait to be announced. It runs no tick job.
+  announce_timer_ = create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "announce_writes", [this]() {
+                                        if (!core_->announce_queued_writes()) {
+                                          announce_timer_->cancel();
+                                        }
+                                      }));
+  announce_timer_->cancel();
+
+  // Both jobs run inside the core; the timers only deliver the wall clock. A tick the storage
+  // refuses is logged, and the timer keeps running.
   if (core_->correlation()) {
     const auto cleanup_interval_ms = static_cast<int64_t>(config_.correlation_cleanup_interval_sec * 1000);
-    correlation_cleanup_timer_ = create_wall_timer(std::chrono::milliseconds(cleanup_interval_ms), [this]() {
-      core_->tick(get_wall_clock_ns());
-    });
+    correlation_cleanup_timer_ = create_wall_timer(std::chrono::milliseconds(cleanup_interval_ms),
+                                                   guarded_timer(get_logger(), "correlation_cleanup", [this]() {
+                                                     core_->tick(get_wall_clock_ns());
+                                                   }));
   }
 
   if (auto_confirm_after_sec_ > 0.0) {
-    auto_confirm_timer_ = create_wall_timer(std::chrono::seconds(1), [this]() {
-      core_->tick(get_wall_clock_ns());
-    });
+    auto_confirm_timer_ =
+        create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "auto_confirm", [this]() {
+                            core_->tick(get_wall_clock_ns());
+                          }));
     RCLCPP_INFO(get_logger(),
                 "FaultManager node started (storage=%s, confirmation_threshold=%d, "
                 "healing=%s, healing_threshold=%d, auto_confirm_after=%.1fs)",
@@ -346,6 +442,13 @@ void FaultManagerNode::handle_report_fault(
   report.description = request->description;
   report.source_id = request->source_id;
   response->accepted = core_->report(report).accepted;
+  arm_announce_timer();
+}
+
+void FaultManagerNode::arm_announce_timer() {
+  if (announce_timer_->is_canceled() && core_->has_queued_writes()) {
+    announce_timer_->reset();
+  }
 }
 
 void FaultManagerNode::handle_list_faults(
@@ -398,6 +501,7 @@ void FaultManagerNode::handle_clear_fault(
   response->success = outcome.success;
   response->message = std::move(outcome.message);
   response->auto_cleared_codes = std::move(outcome.auto_cleared_codes);
+  arm_announce_timer();
 }
 
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,

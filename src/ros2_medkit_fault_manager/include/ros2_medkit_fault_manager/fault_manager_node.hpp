@@ -132,6 +132,9 @@ class FaultManagerNode : public rclcpp::Node {
   void handle_report_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
                            const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response);
 
+  /// Start announce_timer_ when queued writes wait to be announced and it is not running.
+  void arm_announce_timer();
+
   /// Handle ListFaults service request
   void handle_list_faults(const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & request,
                           const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Response> & response);
@@ -215,6 +218,9 @@ class FaultManagerNode : public rclcpp::Node {
 
   /// Timer for periodic cleanup of expired correlation data
   rclcpp::TimerBase::SharedPtr correlation_cleanup_timer_;
+
+  /// Decides the queued writes a read could not decide yet, once a second while there are any.
+  rclcpp::TimerBase::SharedPtr announce_timer_;
 
   /// Publisher for fault events (SSE streaming via gateway)
   rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr event_publisher_;

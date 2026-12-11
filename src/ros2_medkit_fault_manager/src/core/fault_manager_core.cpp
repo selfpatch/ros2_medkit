@@ -122,11 +122,13 @@ FaultManagerCore::FaultManagerCore(FaultManagerConfig config, CoreParts parts, E
 
 ReportOutcome FaultManagerCore::report(const fd::FaultReport & report) {
   std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
   return report_locked(report);
 }
 
 ClearOutcome FaultManagerCore::clear(const std::string & code, bool skip_correlation_auto_clear) {
   std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
   return clear_locked(code, skip_correlation_auto_clear);
 }
 
@@ -169,6 +171,7 @@ void FaultManagerCore::record_transition(const char * transition, const fd::Faul
 
 void FaultManagerCore::tick(int64_t wall_now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
   const int64_t auto_confirm_period_ns = seconds_to_ns(kAutoConfirmPeriodSec);
   const int64_t cleanup_period_ns = seconds_to_ns(config_.correlation_cleanup_interval_sec);
 
@@ -188,8 +191,27 @@ void FaultManagerCore::tick(int64_t wall_now_ns) {
   if (correlation_ && job_is_due(wall_now_ns, cleanup_due_ns_, cleanup_period_ns)) {
     cleanup_due_ns_ = next_due_ns(cleanup_due_ns_, wall_now_ns, cleanup_period_ns);
     cleanup_runs_.fetch_add(1, std::memory_order_relaxed);
-    correlation_->cleanup_expired();
+    // A queued write keeps the windows that were open at its commit.
+    auto keep_from = std::chrono::steady_clock::now();
+    if (!queued_writes_.empty()) {
+      const auto & front = queued_writes_.front();
+      keep_from = std::min(keep_from, std::holds_alternative<CommittedReport>(front)
+                                          ? std::get<CommittedReport>(front).committed_at_steady
+                                          : std::get<InDoubtClear>(front).cleared_at_steady);
+    }
+    correlation_->cleanup_expired(keep_from);
   }
+}
+
+bool FaultManagerCore::announce_queued_writes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  announce_queued_writes_locked();
+  return !queued_writes_.empty();
+}
+
+bool FaultManagerCore::has_queued_writes() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !queued_writes_.empty();
 }
 
 void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
@@ -205,30 +227,47 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     connection_lost(e);
     return;
   }
-  if (confirmed.empty()) {
-    return;
+  // Committed: each one is announced in this run, or in a later one when its read fails.
+  for (auto & fault_code : confirmed) {
+    unannounced_confirmations_.emplace_back(std::move(fault_code), wall_now_ns);
   }
-  // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
-  for (const auto & fault_code : confirmed) {
+  size_t announced = 0;
+  while (!unannounced_confirmations_.empty()) {
     std::optional<fd::FaultRecord> fault;
     try {
-      fault = storage_->get_fault(fault_code);
+      fault = storage_->get_fault(unannounced_confirmations_.front().first);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       connection_lost(e);
-      return;
+      break;
     }
+    const auto [fault_code, confirmed_at_ns] = std::move(unannounced_confirmations_.front());
+    unannounced_confirmations_.pop_front();
     if (!fault) {
       continue;
     }
-    audit_transition(kTransitionConfirmed, *fault, "auto_confirm_timer", wall_now_ns);
+    // Audit every timer-driven PREFAILED->CONFIRMED transition, or the audit log's verify() cannot see it.
+    // The record is of the confirmation, also when the fault changed before this read.
+    fd::FaultRecord confirmation = *fault;
+    confirmation.status = fd::fault_status::kConfirmed;
+    audit_transition(kTransitionConfirmed, confirmation, "auto_confirm_timer", confirmed_at_ns);
+    // A clear, a heal or a newer confirmation since the commit changes the status or confirmed_at_ns.
+    if (fault->status != fd::fault_status::kConfirmed || fault->confirmed_at_ns != confirmed_at_ns) {
+      logf(log_, LogLevel::kInfo, logger,
+           "Time-based confirmation of '%s' audited, not announced: the fault changed after it was stored",
+           fault_code.c_str());
+      continue;
+    }
     // Same rules as the report path: a symptom muted by a root cause is not announced, and the
     // capture is not gated by muting.
     if (!correlation_ || !correlation_->is_muted(fault_code)) {
-      publish_event(fd::fault_event_type::kConfirmed, *fault);
+      publish_event(fd::fault_event_type::kConfirmed, *fault, clock_.now_ns());
     }
     capture_on_confirm(fault_code);
+    ++announced;
   }
-  logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", confirmed.size());
+  if (announced > 0) {
+    logf(log_, LogLevel::kInfo, logger, "Auto-confirmed %zu PREFAILED fault(s) due to time threshold", announced);
+  }
 }
 
 void FaultManagerCore::capture_on_confirm(const std::string & code) {
@@ -330,7 +369,6 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     connection_lost(e);
     return outcome;
   }
-  std::string status_before = fault_before ? fault_before->status : "";
 
   // Resolve the debounce config: global, then the entity override matching
   // source_id, then the fault code's own override.
@@ -341,32 +379,76 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
   try {
     is_new = storage_->report_fault_event(report.fault_code, report.kind, report.severity, report.description,
                                           report.source_id, event_time_ns, resolved_config);
+  } catch (const FaultStorage::CommitInDoubtException & e) {
+    // Answered as not accepted. A later read shows whether it was stored, and then announces it.
+    logf(log_, LogLevel::kWarn, logger,
+         "ReportFault of '%s' may be stored, the commit outcome is unknown; a later read decides: %s",
+         report.fault_code.c_str(), e.what());
+    // A stored FAILED is a new occurrence exactly when no fault, or a CLEARED one, was there before.
+    const bool new_if_stored = failed && (!fault_before || fault_before->status == fd::fault_status::kCleared);
+    queued_writes_.emplace_back(CommittedReport{report, resolved_config, std::move(fault_before), new_if_stored,
+                                                event_time_ns, std::chrono::steady_clock::now(), false});
+    return outcome;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     return outcome;
   }
+  const auto committed_at_steady = std::chrono::steady_clock::now();
 
   outcome.accepted = true;
+  if (failed) {
+    if (is_new) {
+      logf(log_, LogLevel::kInfo, logger, "New fault reported: %s (severity=%d, source=%s)", report.fault_code.c_str(),
+           report.severity, report.source_id.c_str());
+    } else {
+      logf(log_, LogLevel::kDebug, logger, "Fault updated: %s (source=%s)", report.fault_code.c_str(),
+           report.source_id.c_str());
+    }
+  } else {
+    logf(log_, LogLevel::kDebug, logger, "PASSED event for fault: %s (source=%s)", report.fault_code.c_str(),
+         report.source_id.c_str());
+  }
 
-  // Get updated fault state to publish event
+  // Committed: announced from the read below, or from a later read when this one fails.
+  CommittedReport committed{
+      report, resolved_config, std::move(fault_before), is_new, event_time_ns, committed_at_steady, true};
   std::optional<fd::FaultRecord> fault_after;
   try {
     fault_after = storage_->get_fault(report.fault_code);
-  } catch (const FaultStorage::IgnorableConnectionException & e) {
-    connection_lost(e);
+  } catch (const std::exception & e) {
+    logf(log_, LogLevel::kWarn, logger, "ReportFault of '%s' is stored, its read failed; a later read announces it: %s",
+         report.fault_code.c_str(), e.what());
+    queued_writes_.emplace_back(std::move(committed));
     return outcome;
   }
+  if (fault_after) {
+    announce_report(committed, &*fault_after);
+  }
+  return outcome;
+}
+
+void FaultManagerCore::announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after) {
+  const std::string & logger = config_.logger_name;
+  const fd::FaultReport & report = committed.report;
+  const bool failed = report.kind == fd::ReportKind::kFailed;
+  const bool is_new = committed.is_new;
+  const std::string status_before = committed.before ? committed.before->status : "";
+  const DebounceConfig & resolved_config = committed.config;
+  const int64_t event_time_ns = committed.committed_at_ns;
+  const auto publish = [&](const char * event_type) {
+    publish_event(event_type, *fault_after, event_time_ns);
+  };
 
   if (fault_after) {
     // Only for codes the store holds: a PASSED for an unknown code writes nothing, so it must
     // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
     warn_on_conflicting_debounce_policy(report.fault_code, report.source_id, resolved_config);
 
-    // Process through correlation engine (if enabled). Only FAILED events correlate.
+    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit.
     bool should_mute = false;
     if (correlation_ && failed) {
-      auto correlation_result =
-          correlation_->process_fault(report.fault_code, correlation::severity_to_string(report.severity));
+      auto correlation_result = correlation_->process_fault(
+          report.fault_code, correlation::severity_to_string(report.severity), committed.committed_at_steady);
 
       should_mute = correlation_result.should_mute;
 
@@ -393,21 +475,21 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     if (is_new && fault_after->status == fd::fault_status::kConfirmed) {
       // New fault immediately confirmed (e.g., CRITICAL severity or threshold=-1)
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kConfirmed, *fault_after);
+        publish(fd::fault_event_type::kConfirmed);
       }
       just_confirmed = true;
     } else if (!is_new && status_before != fd::fault_status::kConfirmed &&
                fault_after->status == fd::fault_status::kConfirmed) {
       // Existing fault transitioned to CONFIRMED
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kConfirmed, *fault_after);
+        publish(fd::fault_event_type::kConfirmed);
       }
       just_confirmed = true;
     } else if (!is_new && fault_after->status == fd::fault_status::kConfirmed) {
       // Fault was already CONFIRMED, data updated (last_occurred, severity, sources).
       // Not occurrence_count: a re-report inside one occurrence does not touch it.
       if (!should_mute) {
-        publish_event(fd::fault_event_type::kUpdated, *fault_after);
+        publish(fd::fault_event_type::kUpdated);
       }
     }
     // Note: PREFAILED/PREPASSED status changes don't emit events (debounce in progress)
@@ -423,7 +505,7 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     // consumers act on it; the payload's status = HEALED distinguishes auto-heal from
     // an acknowledged clear.
     if (just_healed) {
-      publish_event(fd::fault_event_type::kCleared, *fault_after);
+      publish(fd::fault_event_type::kCleared);
     }
 
     // Append tamper-evident audit records for the transitions that just happened.
@@ -451,20 +533,128 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
       hooks_.on_prefailed(report.fault_code);
     }
   }
+}
 
-  if (failed) {
-    if (is_new) {
-      logf(log_, LogLevel::kInfo, logger, "New fault reported: %s (severity=%d, source=%s)", report.fault_code.c_str(),
-           report.severity, report.source_id.c_str());
-    } else {
-      logf(log_, LogLevel::kDebug, logger, "Fault updated: %s (source=%s)", report.fault_code.c_str(),
-           report.source_id.c_str());
+void FaultManagerCore::announce_queued_writes_locked() {
+  const std::string & logger = config_.logger_name;
+  const auto read_failed = [&](const std::exception & e) {
+    const LogLevel level = queue_waiting_ ? LogLevel::kDebug : LogLevel::kWarn;
+    logf(log_, level, logger, "%zu queued write(s) not announced yet, the read failed: %s", queued_writes_.size(),
+         e.what());
+    queue_waiting_ = true;
+  };
+  while (!queued_writes_.empty()) {
+    if (auto * queued = std::get_if<CommittedReport>(&queued_writes_.front())) {
+      std::optional<fd::FaultRecord> fault;
+      try {
+        fault = storage_->get_fault(queued->report.fault_code);
+      } catch (const std::exception & e) {
+        read_failed(e);
+        return;
+      }
+      const CommittedReport committed = std::move(*queued);
+      queued_writes_.pop_front();
+      decide_report(committed, fault);
+      continue;
     }
-  } else {
-    logf(log_, LogLevel::kDebug, logger, "PASSED event for fault: %s (source=%s)", report.fault_code.c_str(),
-         report.source_id.c_str());
+    auto & queued = std::get<InDoubtClear>(queued_writes_.front());
+    auto status = FaultStorage::CommitStatus::kUnknown;
+    std::string unknown_reason = "the storage cannot tell whether it was committed";
+    if (queued.transaction_id) {
+      try {
+        status = storage_->commit_status(*queued.transaction_id);
+      } catch (const FaultStorage::IgnorableConnectionException & e) {
+        read_failed(e);
+        return;
+      } catch (const std::exception & e) {
+        unknown_reason = std::string("asking whether it was committed failed: ") + e.what();
+      }
+    }
+    const InDoubtClear clear = std::move(queued);
+    queued_writes_.pop_front();
+    if (status == FaultStorage::CommitStatus::kNotCommitted) {
+      logf(log_, LogLevel::kInfo, logger, "ClearFault of '%s' is not announced: it was not committed",
+           clear.code.c_str());
+      continue;
+    }
+    if (status == FaultStorage::CommitStatus::kUnknown) {
+      logf(log_, LogLevel::kWarn, logger, "ClearFault of '%s' is not announced: %s", clear.code.c_str(),
+           unknown_reason.c_str());
+      continue;
+    }
+    std::vector<std::string> symptom_codes;
+    if (correlation_ && !clear.skip_correlation_auto_clear) {
+      symptom_codes = correlation_->process_clear(clear.code).auto_cleared_codes;
+    }
+    ClearOutcome outcome;
+    if (const auto failure =
+            announce_clear(clear.code, clear.before, symptom_codes, clear.cleared_at_ns, true, outcome)) {
+      try {
+        std::rethrow_exception(failure);
+      } catch (const std::exception & e) {
+        logf(log_, LogLevel::kError, logger, "Auto-clear of the symptoms of '%s' failed: %s", clear.code.c_str(),
+             e.what());
+      }
+    }
   }
-  return outcome;
+  if (queue_waiting_) {
+    logf(log_, LogLevel::kInfo, logger, "The write queue is empty again");
+    queue_waiting_ = false;
+  }
+}
+
+void FaultManagerCore::decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault) {
+  if (!committed.known_stored && !(fault && shows_commit(committed, *fault))) {
+    logf(log_, LogLevel::kInfo, config_.logger_name,
+         "ReportFault of '%s' is not announced: the read does not show its commit",
+         committed.report.fault_code.c_str());
+    return;
+  }
+  if (!fault) {
+    return;
+  }
+  if (still_as_committed(committed, *fault)) {
+    announce_report(committed, &*fault);
+    return;
+  }
+  // A later write changed the fault: audit what the read still proves, announce nothing.
+  fd::FaultRecord record = *fault;
+  const bool confirmed =
+      committed.report.kind == fd::ReportKind::kFailed && fault->confirmed_at_ns == committed.committed_at_ns;
+  if (committed.is_new) {
+    record.status = confirmed ? fd::fault_status::kConfirmed : fd::fault_status::kPrefailed;
+    audit_transition(kTransitionOccurred, record, committed.report.source_id, committed.committed_at_ns);
+  }
+  if (confirmed) {
+    record.status = fd::fault_status::kConfirmed;
+    audit_transition(kTransitionConfirmed, record, committed.report.source_id, committed.committed_at_ns);
+  }
+  logf(log_, LogLevel::kInfo, config_.logger_name,
+       "ReportFault of '%s' audited, not announced: the fault changed after it was stored",
+       committed.report.fault_code.c_str());
+}
+
+bool FaultManagerCore::still_as_committed(const CommittedReport & committed, const fd::FaultRecord & fault) {
+  if (fault.status == fd::fault_status::kCleared) {
+    return false;  // no report leaves a fault CLEARED: a clear came after
+  }
+  const fd::FaultRecord none;
+  const fd::FaultRecord & before = committed.before ? *committed.before : none;
+  const int64_t at = committed.committed_at_ns;
+  if (committed.report.kind == fd::ReportKind::kFailed) {
+    // A FAILED sets last_occurred_ns, and confirmed_at_ns when it confirms. It leaves last_passed_ns.
+    return fault.last_occurred_ns == at && fault.last_passed_ns == before.last_passed_ns &&
+           (fault.confirmed_at_ns == before.confirmed_at_ns || fault.confirmed_at_ns == at);
+  }
+  // A PASSED sets last_passed_ns only. The time-based confirmation sets confirmed_at_ns.
+  return fault.last_passed_ns == at && fault.last_occurred_ns == before.last_occurred_ns &&
+         fault.confirmed_at_ns == before.confirmed_at_ns;
+}
+
+bool FaultManagerCore::shows_commit(const CommittedReport & committed, const fd::FaultRecord & fault) {
+  // The report's own time, which no other write stores: a FAILED sets last_occurred_ns, a PASSED last_passed_ns.
+  return committed.report.kind == fd::ReportKind::kFailed ? fault.last_occurred_ns == committed.committed_at_ns
+                                                          : fault.last_passed_ns == committed.committed_at_ns;
 }
 
 ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_correlation_auto_clear) {
@@ -481,10 +671,24 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  // Storage first: a clear that the storage refuses must not change the correlation state.
+  // Storage first: a clear that the storage refuses must not change the correlation state. The fault is read
+  // before the commit: a committed clear never depends on a later read for its event and audit record.
+  std::optional<fd::FaultRecord> fault;
   bool cleared = false;
   try {
+    fault = storage_->get_fault(code);
     cleared = storage_->clear_fault(code);
+  } catch (const FaultStorage::CommitInDoubtException & e) {
+    // Answered as failed. FaultStorage::commit_status() decides later whether it is announced.
+    logf(log_, LogLevel::kWarn, logger,
+         "ClearFault of '%s' may be stored, the commit outcome is unknown; the storage decides later: %s", code.c_str(),
+         e.what());
+    outcome.message = storage_unavailable(e);
+    if (fault) {
+      queued_writes_.emplace_back(InDoubtClear{code, skip_correlation_auto_clear, e.transaction_id(), std::move(fault),
+                                               clock_.now_ns(), std::chrono::steady_clock::now()});
+    }
+    return outcome;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     connection_lost(e);
     outcome.message = storage_unavailable(e);
@@ -495,10 +699,10 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
   // `skip_correlation_auto_clear` lets the caller opt out of cascade-clearing
   // correlated symptom fault codes. Per-entity DELETE routes set it to true
   // so they cannot reach across entity boundaries via the correlation graph.
-  std::vector<std::string> auto_cleared_codes;
+  std::vector<std::string> symptom_codes;
   if (correlation_ && !skip_correlation_auto_clear) {
     auto clear_result = correlation_->process_clear(code);
-    auto_cleared_codes = clear_result.auto_cleared_codes;
+    symptom_codes = clear_result.auto_cleared_codes;
   }
 
   outcome.success = cleared;
@@ -508,38 +712,62 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
     return outcome;
   }
 
+  if (const auto failure = announce_clear(code, fault, symptom_codes, 0, false, outcome)) {
+    std::rethrow_exception(failure);
+  }
+  return outcome;
+}
+
+std::exception_ptr FaultManagerCore::announce_clear(const std::string & code,
+                                                    const std::optional<fd::FaultRecord> & fault,
+                                                    const std::vector<std::string> & symptom_codes,
+                                                    int64_t cleared_at_ns, bool late, ClearOutcome & outcome) {
+  const std::string & logger = config_.logger_name;
+
   // Evict cooldown tracking for the cleared fault and the auto-cleared symptoms
   last_capture_times_.erase(code);
-  for (const auto & symptom_code : auto_cleared_codes) {
+  for (const auto & symptom_code : symptom_codes) {
     last_capture_times_.erase(symptom_code);
   }
 
-  // Auto-clear correlated symptoms
-  for (const auto & symptom_code : auto_cleared_codes) {
+  // Auto-clear correlated symptoms, each read before its own commit. A storage error stops this loop; the
+  // clears committed so far are announced first. A symptom clear of unknown outcome is queued like a ClearFault
+  // and is not listed in this clear's event.
+  std::vector<std::string> auto_cleared_codes;
+  std::string symptom_error;
+  std::exception_ptr symptom_failure;
+  for (const auto & symptom_code : symptom_codes) {
+    std::optional<fd::FaultRecord> symptom;
     try {
+      symptom = storage_->get_fault(symptom_code);
       storage_->clear_fault(symptom_code);
-    } catch (const FaultStorage::IgnorableConnectionException & e) {
-      connection_lost(e);
-      outcome.message = storage_unavailable(e);
-      return outcome;
-    }
-    if (audit_) {
-      std::optional<fd::FaultRecord> symptom;
-      try {
-        symptom = storage_->get_fault(symptom_code);
-      } catch (const FaultStorage::IgnorableConnectionException & e) {
-        connection_lost(e);
-        outcome.message = storage_unavailable(e);
-        return outcome;
-      }
+    } catch (const FaultStorage::CommitInDoubtException & e) {
+      logf(log_, LogLevel::kWarn, logger,
+           "Auto-clear of symptom '%s' may be stored, the commit outcome is unknown; the storage decides later: %s",
+           symptom_code.c_str(), e.what());
+      symptom_error = storage_unavailable(e);
       if (symptom) {
-        audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
+        queued_writes_.emplace_back(InDoubtClear{symptom_code, true, e.transaction_id(), std::move(symptom),
+                                                 clock_.now_ns(), std::chrono::steady_clock::now()});
       }
+      break;
+    } catch (const FaultStorage::IgnorableConnectionException & e) {
+      logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
+      symptom_error = storage_unavailable(e);
+      break;
+    } catch (const std::exception &) {
+      symptom_failure = std::current_exception();
+      break;
+    }
+    if (symptom) {
+      symptom->status = fd::fault_status::kCleared;
+      audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
     }
     logf(log_, LogLevel::kDebug, logger, "Auto-cleared symptom: %s (root cause: %s)", symptom_code.c_str(),
          code.c_str());
     // Also cleanup rosbag for auto-cleared faults
     hooks_.on_cleared(symptom_code);
+    auto_cleared_codes.push_back(symptom_code);
   }
 
   outcome.auto_cleared_codes = auto_cleared_codes;
@@ -555,20 +783,18 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, bool skip_
   // Cleanup rosbag for the main fault (auto_cleanup handled inside RosbagCapture)
   hooks_.on_cleared(code);
 
-  // Publish the cleared event - get the cleared fault to include in the event
-  std::optional<fd::FaultRecord> fault;
-  try {
-    fault = storage_->get_fault(code);
-  } catch (const FaultStorage::IgnorableConnectionException & e) {
-    connection_lost(e);
-    outcome.message = storage_unavailable(e);
-    return outcome;
-  }
+  // The clear changes only the status of the record.
   if (fault) {
-    publish_event(fd::fault_event_type::kCleared, *fault, auto_cleared_codes);
-    audit_transition(kTransitionCleared, *fault, "clear_service", clock_.now_ns());
+    fd::FaultRecord record = *fault;
+    record.status = fd::fault_status::kCleared;
+    publish_event(fd::fault_event_type::kCleared, record, late ? cleared_at_ns : clock_.now_ns(), auto_cleared_codes);
+    audit_transition(kTransitionCleared, record, "clear_service", late ? cleared_at_ns : clock_.now_ns());
   }
-  return outcome;
+  if (!symptom_error.empty()) {
+    outcome.success = false;
+    outcome.message = symptom_error;
+  }
+  return symptom_failure;
 }
 
 ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
@@ -824,27 +1050,24 @@ void FaultManagerCore::audit_transition(const char * transition, const fd::Fault
          "Failed to append audit record for '%s' (%s): %s [audit dropped_writes=%" PRIu64 "]", fault.fault_code.c_str(),
          transition, e.what(), dropped);
     if (audit_fail_closed_) {
-      // Explicit fail-FAST: surface the broken audit to the caller so a
-      // compliance-strict deployment learns the chain is now incomplete and an
-      // operator must act. Rethrowing propagates that signal ONLY - the fault-
-      // state change already committed (see above) and is NOT rolled back; this
-      // is not atomicity.
+      // Fail-fast: the node's entry points let this type through, so the process ends. The
+      // fault-state change already committed and is not rolled back.
       logf(log_, LogLevel::kFatal, config_.logger_name,
            "audit_log.fail_closed is set: audit append failed for '%s' (%s); the audit chain is now "
            "incomplete and requires operator action. The already-committed fault-state change is NOT "
            "rolled back (the fault store is a separate database).",
            fault.fault_code.c_str(), transition);
-      throw;
+      throw AuditFailClosedError(e.what());
     }
   }
 }
 
-void FaultManagerCore::publish_event(const char * event_type, const fd::FaultRecord & fault,
+void FaultManagerCore::publish_event(const char * event_type, const fd::FaultRecord & fault, int64_t timestamp_ns,
                                      const std::vector<std::string> & auto_cleared_codes) {
   fd::FaultEventRecord event;
   event.event_type = event_type;
   event.fault = fault;
-  event.timestamp_ns = clock_.now_ns();
+  event.timestamp_ns = timestamp_ns;
   event.auto_cleared_codes = auto_cleared_codes;
 
   events_.publish(event);

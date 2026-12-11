@@ -73,6 +73,9 @@ class PgFaultStorage : public FaultStorage {
 
   bool clear_fault(const std::string & fault_code) override;
 
+  /// Asks the server for the status of the transaction (txid_status). NULL or "in progress" is kUnknown.
+  CommitStatus commit_status(int64_t transaction_id) const override;
+
   size_t size() const override;
 
   bool contains(const std::string & fault_code) const override;
@@ -130,9 +133,20 @@ class PgFaultStorage : public FaultStorage {
   /// Open a new connection unless the current one is open. Caller holds mutex_.
   void ensure_connection() const;
 
+  /// How run_in_transaction() reports a commit whose outcome libpqxx does not know (pqxx::in_doubt_error).
+  enum class InDoubt {
+    kAsFailure,  ///< Like any other failure
+    kReport,     ///< As FaultStorage::CommitInDoubtException, without a retry
+  };
+
   /// Run @p fn in one transaction and commit. On a broken connection, reconnect and run it again. Caller holds mutex_.
   template <typename Fn>
-  auto run_in_transaction(const char * what, Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>()));
+  auto run_in_transaction(const char * what, Fn && fn,
+                          InDoubt in_doubt = InDoubt::kAsFailure) const -> decltype(fn(std::declval<pqxx::work &>()));
+
+  /// Throw the failure of a transaction: IgnorableConnectionException after fail_round() when the
+  /// connection is closed, std::runtime_error otherwise. Caller holds mutex_.
+  [[noreturn]] void throw_transaction_failure(const char * what, const std::string & error) const;
 
   /// Create the tables and indexes that do not exist yet, in @p tx, and check the columns of existing ones.
   void create_schema(pqxx::work & tx) const;
