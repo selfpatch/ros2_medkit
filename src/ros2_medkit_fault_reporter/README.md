@@ -161,14 +161,18 @@ retry covers that gap.
 - **Cap:** at most `max_pending` reports wait for a response, all codes of one reporter together. A
   report past the cap is dropped with a warning and the older ones are kept.
 - **Not ready:** a report made while the service is not ready is dropped at once, as before.
-- **Client queue:** the client holds 100 requests and 100 responses (the default service QoS holds
-  10). The responses include answers to every other client of the service, which the client drops
-  when it reads them. If more than 100 requests wait for the manager, or more than 100 answers
-  arrive while the node is not spun, the oldest are dropped. Their reports are sent again after
-  `ack_timeout_sec`. The FaultManager's request queue is `report_fault_queue_depth`.
+- **Client queue:** the client holds `reply_queue_depth` requests and responses, 100 by default (the
+  default service QoS holds 10). The responses include answers to every other client of the
+  service, which the client drops when it reads them. If more requests wait for the manager, or
+  more answers arrive while the node is not spun, the oldest are dropped. Their reports are sent
+  again after `ack_timeout_sec`. After a write stall the FaultManager answers up to its
+  `report_fault_queue_depth` (100 by default) reports at once, so keep `reply_queue_depth` at least
+  that large.
 - **Duplicates:** if the manager answers too late (the retry timer resends between 1 and 1.5 times
-  `ack_timeout_sec` after a send), or a response is lost, the report is sent again and the manager
-  processes every copy it receives. A repeated FAILED counts toward the manager's debounce.
+  `ack_timeout_sec` after a send), the report is sent again. The copy merges into the
+  reporter's newest request of that fault code and counts once, while the manager has not sent that
+  answer and no `ClearFault` of the code arrived after it. A copy sent after a lost response, or
+  after a `ClearFault` of its code, counts once more toward the manager's debounce.
 - **Spinning:** responses and retries need the node to be spun. Every constructor puts the retry
   timer on the node; the raw interfaces constructor without a timers interface uses the node's
   default callback group.
@@ -185,6 +189,7 @@ retry covers that gap.
 | `fault_reporter.delivery.ack_timeout_sec` | double | 0.5 | 0.05 - 60 | Well above a local round trip, short enough to recover within a second |
 | `fault_reporter.delivery.max_attempts` | int | 10 | 1 - 100 | With the default timeout a report is kept for 5 s |
 | `fault_reporter.delivery.max_pending` | int | 1024 | 1 - 100000 | Bounds memory when the manager does not answer |
+| `fault_reporter.delivery.reply_queue_depth` | int | 100 | 1 - 65536 | Holds the FaultManager's answers to a burst of its default `report_fault_queue_depth` |
 
 A value outside its range (a NaN timeout, an integer beyond the range) is replaced by its default and
 logged as a warning.

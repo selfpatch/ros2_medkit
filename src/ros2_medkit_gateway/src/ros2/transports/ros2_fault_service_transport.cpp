@@ -20,6 +20,7 @@
 #include <cmath>
 #include <string>
 
+#include "rclcpp/version.h"
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 #include "ros2_medkit_gateway/ros2/conversions/fault_msg_conversions.hpp"
 #include "ros2_medkit_gateway/ros2_common/helper_node.hpp"
@@ -29,6 +30,22 @@
 namespace ros2_medkit_gateway::ros2 {
 
 namespace {
+
+constexpr int64_t kDefaultReplyQueueDepth = 10;
+constexpr int64_t kMaxReplyQueueDepth = 65536;
+
+/// A fault service client whose QoS holds `depth` requests and answers.
+template <typename ServiceT>
+typename rclcpp::Client<ServiceT>::SharedPtr make_fault_client(rclcpp::Node & node, const std::string & name,
+                                                               int64_t depth) {
+#if RCLCPP_VERSION_GTE(28, 0, 0)  // Jazzy and later
+  return node.create_client<ServiceT>(name, rclcpp::ServicesQoS().keep_last(static_cast<size_t>(depth)));
+#else  // Humble
+  rmw_qos_profile_t qos = rmw_qos_profile_services_default;
+  qos.depth = static_cast<size_t>(depth);
+  return node.create_client<ServiceT>(name, qos);
+#endif
+}
 
 // Synchronous fault-manager RPC under the transport's private executor.
 //
@@ -95,6 +112,15 @@ Ros2FaultServiceTransport::Ros2FaultServiceTransport(rclcpp::Node * node) : node
                 service_timeout_sec_);
     service_timeout_sec_ = 5.0;
   }
+  if (!node_->get_parameter("fault_manager.reply_queue_depth", reply_queue_depth_)) {
+    reply_queue_depth_ = kDefaultReplyQueueDepth;
+  }
+  if (reply_queue_depth_ < 1 || reply_queue_depth_ > kMaxReplyQueueDepth) {
+    RCLCPP_WARN(node_->get_logger(), "fault_manager.reply_queue_depth %lld must be in [1, %lld]. Using default %lld.",
+                static_cast<long long>(reply_queue_depth_), static_cast<long long>(kMaxReplyQueueDepth),
+                static_cast<long long>(kDefaultReplyQueueDepth));
+    reply_queue_depth_ = kDefaultReplyQueueDepth;
+  }
   fault_manager_base_path_ = build_fault_manager_base_path(node_);
 
   // The fault service clients live on a private node driven by a private
@@ -110,23 +136,21 @@ Ros2FaultServiceTransport::Ros2FaultServiceTransport(rclcpp::Node * node) : node
       std::make_shared<rclcpp::executors::SingleThreadedExecutor>(ros2_common::executor_options_for(*client_node_));
   executor_->add_node(client_node_);
 
-  report_fault_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::ReportFault>(fault_manager_base_path_ + "/report_fault");
-  get_fault_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::GetFault>(fault_manager_base_path_ + "/get_fault");
-  list_faults_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::ListFaults>(fault_manager_base_path_ + "/list_faults");
-  clear_fault_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::ClearFault>(fault_manager_base_path_ + "/clear_fault");
+  auto & clients = *client_node_;
+  const std::string & base = fault_manager_base_path_;
+  const int64_t depth = reply_queue_depth_;
+  report_fault_client_ = make_fault_client<ros2_medkit_msgs::srv::ReportFault>(clients, base + "/report_fault", depth);
+  get_fault_client_ = make_fault_client<ros2_medkit_msgs::srv::GetFault>(clients, base + "/get_fault", depth);
+  list_faults_client_ = make_fault_client<ros2_medkit_msgs::srv::ListFaults>(clients, base + "/list_faults", depth);
+  clear_fault_client_ = make_fault_client<ros2_medkit_msgs::srv::ClearFault>(clients, base + "/clear_fault", depth);
   get_snapshots_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::GetSnapshots>(fault_manager_base_path_ + "/get_snapshots");
-  get_rosbag_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::GetRosbag>(fault_manager_base_path_ + "/get_rosbag");
-  list_rosbags_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::ListRosbags>(fault_manager_base_path_ + "/list_rosbags");
+      make_fault_client<ros2_medkit_msgs::srv::GetSnapshots>(clients, base + "/get_snapshots", depth);
+  get_rosbag_client_ = make_fault_client<ros2_medkit_msgs::srv::GetRosbag>(clients, base + "/get_rosbag", depth);
+  list_rosbags_client_ = make_fault_client<ros2_medkit_msgs::srv::ListRosbags>(clients, base + "/list_rosbags", depth);
 
-  RCLCPP_INFO(node_->get_logger(), "Ros2FaultServiceTransport initialized (base_path=%s, timeout=%.1fs)",
-              fault_manager_base_path_.c_str(), service_timeout_sec_);
+  RCLCPP_INFO(node_->get_logger(),
+              "Ros2FaultServiceTransport initialized (base_path=%s, timeout=%.1fs, reply_queue_depth=%lld)",
+              fault_manager_base_path_.c_str(), service_timeout_sec_, static_cast<long long>(reply_queue_depth_));
 }
 
 Ros2FaultServiceTransport::~Ros2FaultServiceTransport() {

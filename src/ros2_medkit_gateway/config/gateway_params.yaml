@@ -206,6 +206,12 @@ ros2_medkit_gateway:
       # Timeout (in seconds) for Fault Manager service calls
       service_timeout_sec: 5.0
 
+      # Answers each Fault Manager service client holds until the gateway reads them (1-65536).
+      # The answers include those to the other clients of the service. After a write stall the
+      # Fault Manager answers up to its report_fault_queue_depth reports at once; a smaller queue
+      # can lose the gateway's own answer, and that call then times out.
+      reply_queue_depth: 10
+
     # NOTE: Native-only implementation
     # The gateway uses native rclcpp APIs for all ROS 2 interactions:
     # - Topic discovery: node->get_topic_names_and_types()

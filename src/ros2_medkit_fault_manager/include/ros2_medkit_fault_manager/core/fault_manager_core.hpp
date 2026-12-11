@@ -18,13 +18,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ros2_medkit_fault_detection/fault_types.hpp"
@@ -99,18 +102,33 @@ inline constexpr size_t kMaxFaultCodeLength = 256;
 /// Empty when @p fault_code is well formed, else the reason it is not.
 std::string validate_fault_code(const std::string & fault_code);
 
-/// Response text for a request the fault storage server could not serve.
+/// Response text for a request the fault storage could not serve.
 std::string storage_unavailable(const std::exception & e);
+
+/// Thrown by an audit append that fails while audit_log.fail_closed is set. The node's entry points
+/// let it through, so it ends the process.
+class AuditFailClosedError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 struct ReportOutcome {
   bool accepted{false};
   std::string reject_reason;
 };
 
+/// A valid report and the wall-clock time it arrived, ns since the epoch: its event time.
+struct ReceivedReport {
+  fd::FaultReport report;
+  int64_t received_ns{0};
+};
+
 struct ClearOutcome {
   bool success{false};
   std::string message;
   std::vector<std::string> auto_cleared_codes;
+  /// The storage could not write; nothing was committed and the caller may try again.
+  bool storage_unavailable{false};
 };
 
 /// ListFaults.srv request.
@@ -180,9 +198,9 @@ struct FaultDetail {
   std::vector<SnapshotEntry> snapshots;
 };
 
-/// Report, clear and query sequences of the fault manager, without any ROS handle. report, clear,
-/// list, get, list_for_entity, record_transition and tick run under one internal mutex, so calls are
-/// serialised as the node's executor serialises them. The sink and the hooks run inside that
+/// Report, clear and query sequences of the fault manager, without any ROS handle. report, report_batch,
+/// clear, list, get, list_for_entity, record_transition and tick run under one internal mutex, so the
+/// writer thread's writes and the executor's reads are serialised. The sink and the hooks run inside that
 /// critical section. The accessors below return internals without the lock; they are for
 /// start-up code and the node's service handlers.
 class FaultManagerCore {
@@ -195,15 +213,29 @@ class FaultManagerCore {
   FaultManagerCore & operator=(FaultManagerCore &&) = delete;
   ~FaultManagerCore() = default;
 
+  /// Empty when @p report is valid, else the reason, logged at WARN.
+  std::string validate(const fd::FaultReport & report) const;
+
+  /// Decides the queued writes, then applies valid @p reports in one storage call, each at its
+  /// received_ns. On success, publishes events, writes audit records and starts captures per report, in
+  /// order, and returns one accepted outcome per report. Throws FaultStorage::CommitInDoubtException when
+  /// the commit outcome is unknown: the batch is queued, and the caller must not apply it again. Throws
+  /// another StorageUnavailableError or exception with nothing applied, published or audited.
+  /// AuditFailClosedError can also come after the commit: then the batch is stored and not all of it is
+  /// announced.
+  std::vector<ReportOutcome> report_batch(const std::vector<ReceivedReport> & received);
+
+  /// validate() and report_batch() of one report. A storage server that cannot be reached, or a commit
+  /// of unknown outcome, answers not accepted.
   ReportOutcome report(const fd::FaultReport & report);
   ClearOutcome clear(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list(const ListQuery & query);
   FaultDetail get(const std::string & code);
-  /// Throws FaultStorage::IgnorableConnectionException when the storage is unreachable.
+  /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
   std::vector<fd::FaultRecord> list_for_entity(const std::string & entity_id);
 
   /// Appends one audit event. No-op when the log is off, or when only confirmations are logged and
-  /// this is not one. Throws when audit_log.fail_closed is set and the append fails.
+  /// this is not one. Throws AuditFailClosedError when audit_log.fail_closed is set and the append fails.
   void record_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                          int64_t occurred_at_ns);
 
@@ -213,8 +245,16 @@ class FaultManagerCore {
   /// timers of the caller use the steady clock. After a run the next due time is the first one later than
   /// @p wall_now_ns on the job's own grid (the due time plus whole periods), so a late tick does not delay
   /// the run after it. A tick earlier than the previous one runs nothing: it pulls a due time that is
-  /// later than @p wall_now_ns plus one period back to that.
-  void tick(int64_t wall_now_ns);
+  /// later than @p wall_now_ns plus one period back to that. A job that throws is logged at ERROR and
+  /// runs again when it is next due; AuditFailClosedError passes. A job refused because the storage is
+  /// unavailable is not logged: the other jobs run, then the first StorageUnavailableError is thrown.
+  /// Returns true when the time-based confirmation pass ran and its storage calls succeeded, also when
+  /// they only read.
+  bool tick(int64_t wall_now_ns);
+
+  /// Whether writes of unknown commit outcome wait in the queue, as the last report_batch, clear or tick
+  /// left it. Takes no lock.
+  bool has_queued_writes() const;
 
   /// Number of times each tick job has run. For tests and observability.
   uint64_t auto_confirm_runs() const {
@@ -258,11 +298,67 @@ class FaultManagerCore {
     bool warned{false};
   };
 
-  ReportOutcome report_locked(const fd::FaultReport & report);
+  /// A report and what its transaction read: the fault before it, and whether it opens an occurrence. The
+  /// commit of a queued one has an unknown outcome.
+  struct CommittedReport {
+    fd::FaultReport report;
+    DebounceConfig config;
+    std::optional<fd::FaultRecord> before;
+    bool is_new{false};
+    /// The report's time, stored as last_occurred_ns (FAILED) or last_passed_ns (PASSED).
+    int64_t committed_at_ns{0};
+    /// Steady-clock time of the commit. The correlation windows are measured from it.
+    std::chrono::steady_clock::time_point committed_at_steady;
+    /// The transaction to ask FaultStorage::commit_status() about. Unset: only a read decides.
+    std::optional<int64_t> transaction_id;
+  };
+
+  /// A clear whose commit outcome is unknown (FaultStorage::CommitInDoubtException): a ClearFault, or the auto-clear
+  /// of one of its symptoms.
+  struct InDoubtClear {
+    std::string code;
+    bool skip_correlation_auto_clear{false};
+    /// The transaction to ask FaultStorage::commit_status() about. Unset: the outcome stays unknown.
+    std::optional<int64_t> transaction_id;
+    /// The fault as the clear's transaction read it before the change.
+    std::optional<fd::FaultRecord> before;
+    /// Wall-clock time of the clear, ns since the epoch. Its event and audit record carry it.
+    int64_t cleared_at_ns{0};
+    /// Steady-clock time of the clear. The correlation cleanup keeps the windows open at it.
+    std::chrono::steady_clock::time_point cleared_at_steady;
+  };
+
+  /// A write whose commit outcome is unknown: a report, or a clear.
+  using QueuedWrite = std::variant<CommittedReport, InDoubtClear>;
+
+  /// Publishes the event, audit records, capture and hooks of @p committed. @p fault_after is the fault as the
+  /// commit left it; nothing is announced when it is null. A @p late event carries the commit time.
+  void announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after, bool late);
+  /// Decides the queued writes, oldest first: a report from a new read of its fault, else from
+  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). A report that was not committed is
+  /// written again, once. Stops at the first read or write that fails.
+  /// Runs only inside report_batch, clear and tick, so on the writer thread of the node.
+  void announce_queued_writes_locked();
+  /// Announces one queued report that is stored, from @p fault, its fault as read now.
+  void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault);
+  /// Whether the queue holds a write of @p code: a later write of the code waits for its decision.
+  bool queued_write_of_locked(const std::string & code) const;
+  /// Clears the correlated @p symptom_codes of the cleared @p code, then publishes the event and the audit
+  /// records. @p fault is the fault as the clear's transaction read it; no event without it. A @p late clear's
+  /// event and audit record carry @p cleared_at_ns, a direct one's the time now.
+  /// @return an error that is not a lost connection and stopped the symptom loop, or null
+  std::exception_ptr announce_clear(const std::string & code, const std::optional<fd::FaultRecord> & fault,
+                                    const std::vector<std::string> & symptom_codes, int64_t cleared_at_ns, bool late,
+                                    ClearOutcome & outcome);
+  /// Whether @p fault is still as the commit of @p committed left it: no later write touched it.
+  static bool still_as_committed(const CommittedReport & committed, const fd::FaultRecord & fault);
+  /// Whether @p fault holds the time that only the commit of @p committed writes.
+  static bool shows_commit(const CommittedReport & committed, const fd::FaultRecord & fault);
   ClearOutcome clear_locked(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list_locked(const ListQuery & query);
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
   FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, std::string>> & rosbag_paths);
+  /// Throws StorageUnavailableError when the storage refuses the write.
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture unless @p code is inside its recapture cooldown.
   void capture_on_confirm(const std::string & code);
@@ -272,7 +368,8 @@ class FaultManagerCore {
                                            const DebounceConfig & resolved);
   void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                         int64_t occurred_at_ns);
-  void publish_event(const char * event_type, const fd::FaultRecord & fault,
+  /// Publishes one event. @p timestamp_ns is its time, ns since the epoch.
+  void publish_event(const char * event_type, const fd::FaultRecord & fault, int64_t timestamp_ns,
                      const std::vector<std::string> & auto_cleared_codes = {});
 
   FaultManagerConfig config_;
@@ -299,6 +396,12 @@ class FaultManagerCore {
   std::atomic<uint64_t> cleanup_runs_{0};
   /// Recapture cooldown starts, per fault code. Empty when the cooldown is off.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_capture_times_;
+  /// Writes whose commit outcome is unknown, oldest first. Each report_batch, clear and tick decides them first.
+  std::deque<QueuedWrite> queued_writes_;
+  /// !queued_writes_.empty() as the last report_batch, clear or tick left it.
+  std::atomic<bool> writes_queued_{false};
+  /// Set while a failed read keeps writes in the queue. Only its first failure is a warning.
+  bool queue_waiting_{false};
   std::atomic<uint64_t> audit_dropped_writes_{0};
   std::atomic<bool> audit_healthy_{true};
 };

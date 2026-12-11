@@ -23,7 +23,8 @@ string event_type
 # The fault data associated with this event (contains current state after the event)
 Fault fault
 
-# Timestamp when this event was generated
+# Time of the change this event reports. An event published late, after a commit whose
+# outcome was unknown, carries the time of the change.
 builtin_interfaces/Time timestamp
 
 # Event type constants

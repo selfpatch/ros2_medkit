@@ -394,22 +394,41 @@ class TestDelivery(unittest.TestCase):
         wrong = sorted(c for c, f in found.items() if f.status != Fault.STATUS_HEALED)
         self.assertEqual(wrong, [], f'{len(wrong)} codes not healed: {wrong[:5]}')
 
-    def test_one_reporter_reads_every_answer_to_a_burst(self):
-        """Answers to a burst of codes wait in the client until the reporter is spun."""
-        count = 100  # the client depth; the default service queue holds 10
-        go_file = os.path.join(self.tmp, 'go_held')
+    def held_burst(self, prefix, reply_queue_depth=None):
+        """
+        Report 100 codes from one reporter that is not spun until the manager stored them all.
+
+        Return the number of reports sent again once the reporter is spun: after every answer
+        with the default depth, at the first resend with a set depth.
+        """
+        count = 100  # the default reply_queue_depth; the default service queue holds 10
+        go_file = os.path.join(self.tmp, f'go_{prefix}')
+        params = {}
+        if reply_queue_depth is not None:
+            params['fault_reporter__delivery__reply_queue_depth'] = reply_queue_depth
         # The timeout outlasts the hold: once spun, a due timer resends before answers are read.
-        probe = Probe(mode='held', count=count, prefix='HELD', go_file=go_file, log_level='debug',
-                      fault_reporter__delivery__ack_timeout_sec=10.0)
+        probe = Probe(mode='held', count=count, prefix=prefix, go_file=go_file, log_level='debug',
+                      fault_reporter__delivery__ack_timeout_sec=10.0, **params)
         try:
             probe.wait_for(lambda line: line == f'REPORTED pending={count}')
-            found = self.wait_faults('HELD_', lambda f: len(f) == count)
+            found = self.wait_faults(f'{prefix}_', lambda f: len(f) == count)
             self.assertEqual(len(found), count)
             open(go_file, 'w').close()
-            probe.wait_for(lambda line: line == 'PENDING 0', timeout=30)
-            self.assertEqual(resends(probe, 'HELD'), 0)
+            if reply_queue_depth is None:
+                probe.wait_for(lambda line: line == 'PENDING 0', timeout=60)
+            else:
+                probe.wait_for(lambda line: f"No response for the report for '{prefix}_" in line)
+            return resends(probe, prefix)
         finally:
             probe.stop()
+
+    def test_one_reporter_reads_every_answer_to_a_burst(self):
+        """Answers to a burst of codes wait in the client until the reporter is spun."""
+        self.assertEqual(self.held_burst('HELD'), 0)
+
+    def test_a_small_reply_queue_loses_answers_to_a_burst(self):
+        """With reply_queue_depth 10, answers past 10 are dropped and their reports sent again."""
+        self.assertGreater(self.held_burst('SMALLQ', reply_queue_depth=10), 0)
 
     def burst_to_stopped_manager(self, name, count, ack_timeout_sec, check, **manager_params):
         """
@@ -463,15 +482,17 @@ class TestDelivery(unittest.TestCase):
         self.burst_to_stopped_manager('fm_past', count, 1.0, check)
 
     def test_report_queue_depth_sets_the_request_queue(self):
-        """With report_fault_queue_depth below the burst, the oldest requests are dropped."""
+        """With report_fault_queue_depth below the burst, requests are dropped and sent again."""
         count = 50
 
         def check(probe, prefix, lister):
             # Every request is sent again until answered, so PENDING 0 ends the resends.
             probe.wait_for(lambda line: line == 'PENDING 0')
             self.assertGreater(resends(probe, prefix), 0)
-            # A late answer would resend the newest report too. A full queue keeps it.
-            self.assertEqual(probe.count(f"for '{prefix}_{count - 1}'"), 0)
+            # The manager keeps the newest requests, and past the depth waiting for the
+            # storage it answers none: either way the report is sent again and stored.
+            found = self.wait_faults(prefix + '_', lambda f: len(f) == count, lister=lister)
+            self.assertEqual(len(found), count)
 
         self.burst_to_stopped_manager('fm_queue_small', count, 3.0, check,
                                       report_fault_queue_depth=10)
@@ -566,12 +587,17 @@ class TestDelivery(unittest.TestCase):
 
     def test_delivery_parameters(self):
         """Each parameter is accepted at both ends of its range; a bad value gets the default."""
-        default = 'CONFIG ack=0.5 attempts=10 pending=1024'
+        default = 'CONFIG ack=0.5 attempts=10 pending=1024 reply=100'
         cases = [
-            ({'ack_timeout_sec': 0.05, 'max_attempts': 1, 'max_pending': 1},
-             'CONFIG ack=0.05 attempts=1 pending=1'),
-            ({'ack_timeout_sec': 60.0, 'max_attempts': 100, 'max_pending': 100000},
-             'CONFIG ack=60 attempts=100 pending=100000'),
+            ({'ack_timeout_sec': 0.05, 'max_attempts': 1, 'max_pending': 1,
+              'reply_queue_depth': 1},
+             'CONFIG ack=0.05 attempts=1 pending=1 reply=1'),
+            ({'ack_timeout_sec': 60.0, 'max_attempts': 100, 'max_pending': 100000,
+              'reply_queue_depth': 65536},
+             'CONFIG ack=60 attempts=100 pending=100000 reply=65536'),
+            ({'reply_queue_depth': 0}, default),
+            ({'reply_queue_depth': -1}, default),
+            ({'reply_queue_depth': 65537}, default),
             ({'ack_timeout_sec': '.nan'}, default),
             ({'ack_timeout_sec': -1.0}, default),
             ({'ack_timeout_sec': 0.04}, default),
@@ -590,3 +616,9 @@ class TestDelivery(unittest.TestCase):
                 line = probe.wait_for(lambda line: line.startswith('CONFIG'), timeout=30)
                 self.assertEqual(probe.stop(exits_alone=True), 0)
                 self.assertEqual(line, expected)
+                if 'reply_queue_depth' in params and expected == default:
+                    probe.ended.wait(timeout=5.0)  # every line is read once stdout ends
+                    self.assertEqual(
+                        probe.count(f'fault_reporter.delivery.reply_queue_depth '
+                                    f"{params['reply_queue_depth']} is out of range, using 100"),
+                        1, probe.seen)

@@ -322,21 +322,22 @@ void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdRes
                              const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
                              const std::string & logger, const ReclassifyAuditFn & audit) {
   try {
-    const auto reclassified =
-        storage.reclassify_healed_as_cleared([fault_code_resolver, &global_debounce](const std::string & fault_code) {
+    // Each flipped fault as the reclassifying transaction read it: its audit record needs no later read.
+    std::vector<fd::FaultRecord> healed;
+    const auto reclassified = storage.reclassify_healed_as_cleared(
+        [fault_code_resolver, &global_debounce](const std::string & fault_code) {
           if (fault_code_resolver) {
             return fault_code_resolver->resolve(fault_code, global_debounce).healing_enabled;
           }
           return global_debounce.healing_enabled;
-        });
+        },
+        audit_enabled ? &healed : nullptr);
     if (!reclassified.empty()) {
       if (audit_enabled) {
         const int64_t reclassified_at_ns = wall_clock_ns();
-        for (const auto & fault_code : reclassified) {
-          auto fault = storage.get_fault(fault_code);
-          if (fault) {
-            audit(*fault, reclassified_at_ns);
-          }
+        for (auto & fault : healed) {
+          fault.status = fd::fault_status::kCleared;
+          audit(fault, reclassified_at_ns);
         }
       }
       logf(sink, LogLevel::kInfo, logger,

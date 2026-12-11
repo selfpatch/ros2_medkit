@@ -13,8 +13,8 @@
 # limitations under the License.
 
 # ROS-free fault manager core: storage records, the three backends, threshold resolver,
-# correlation engine and audit log. Plain CMake, no ament. Included by the ament build and by
-# scripts/check_cores_without_ros.
+# correlation engine, audit log and report writer. Plain CMake, no ament. Included by the
+# ament build and by scripts/check_cores_without_ros.
 if(CMAKE_VERSION VERSION_LESS 3.16)
   message(FATAL_ERROR "fault_manager_core needs CMake 3.16 or newer")
 endif()
@@ -52,6 +52,10 @@ if(TARGET yaml-cpp::yaml-cpp)
 else()
   set(_fmc_yaml_cpp yaml-cpp)
 endif()
+# The report writer runs its own thread.
+if(NOT TARGET Threads::Threads)
+  find_package(Threads REQUIRED)
+endif()
 
 set(_fmc_sources
   "${_fmc_root}/src/fault_storage.cpp"
@@ -80,7 +84,8 @@ target_link_libraries(fault_manager_core PUBLIC
   SQLite::SQLite3
   OpenSSL::Crypto
   nlohmann_json::nlohmann_json
-  ${_fmc_yaml_cpp})
+  ${_fmc_yaml_cpp}
+  Threads::Threads)
 
 # GCC before 9.1 keeps std::filesystem in a separate static libstdc++fs
 # (Humble on RHEL 8 builds with GCC 8.5).

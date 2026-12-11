@@ -28,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -49,6 +50,21 @@ constexpr const char * kDefaultKeepalivesIdle = "5";
 
 /// Time after a failed connection round before the next one. Requests in between fail at once.
 constexpr std::chrono::seconds kReconnectBackoff{5};
+
+/// Bounds of one attempt of every transaction after startup: a lock held elsewhere or a stuck statement fails it.
+constexpr const char * kAttemptLockTimeout = "SET LOCAL lock_timeout = '200ms'";
+constexpr const char * kAttemptStatementTimeout = "SET LOCAL statement_timeout = '2s'";
+
+/// How long a write outside SingleAttemptWrites tries again, as SQLite's busy timeout.
+constexpr std::chrono::milliseconds kWriteBudget{5000};
+constexpr std::chrono::milliseconds kWriteRetryFirst{1};
+constexpr std::chrono::milliseconds kWriteRetryMax{100};
+
+/// SQLSTATE of a lock wait past lock_timeout (lock_not_available) and of a canceled statement
+/// (query_canceled, also past statement_timeout).
+bool is_attempt_bound(const std::string & sqlstate) {
+  return sqlstate == "55P03" || sqlstate == "57014";
+}
 
 /// Parsed connection options by keyword, or nullopt when libpq rejects the string.
 std::optional<std::map<std::string, std::string>> parse_conn_info(const std::string & conn_info) {
@@ -102,6 +118,21 @@ std::string service_name(const std::map<std::string, std::string> & options) {
   return env == nullptr ? "" : env;
 }
 
+/// Whether @p query is an INSERT, UPDATE or DELETE. Each query here starts with its keyword in upper case.
+bool is_write_statement(const std::string & query) {
+  const auto start = query.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) {
+    return false;
+  }
+  const std::string_view head = std::string_view(query).substr(start);
+  for (const std::string_view keyword : {"INSERT", "UPDATE", "DELETE"}) {
+    if (head.substr(0, keyword.size()) == keyword) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 PgFaultStorage::PgFaultStorage(const std::string & conn_info, core::LogSink & log_sink)
@@ -135,7 +166,7 @@ PgFaultStorage::PgFaultStorage(const std::string & conn_info, const int max_retr
   // configuration and propagates.
   try {
     std::lock_guard<std::mutex> lock(mutex_);
-    run_in_transaction("initialize_schema", [](pqxx::work &) {});
+    run_startup("initialize_schema", [](pqxx::work &) {});
   } catch (const IgnorableConnectionException & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, "postgres_fault_storage",
                "Starting without fault storage, PostgreSQL is unreachable: %s", e.what());
@@ -205,6 +236,10 @@ PgFaultStorage::~PgFaultStorage() {
 
 template <typename... Args>
 pqxx::result PgFaultStorage::execute(pqxx::work & tx, const std::string & query, Args &&... args) const {
+  // A write statement counts also when it matches no row.
+  if (is_write_statement(query)) {
+    transaction_wrote_ = true;
+  }
   if constexpr (sizeof...(Args) > 0) {
     return tx.exec(query, pqxx::params(std::forward<Args>(args)...));
   } else {
@@ -212,7 +247,7 @@ pqxx::result PgFaultStorage::execute(pqxx::work & tx, const std::string & query,
   }
 }
 
-void PgFaultStorage::ensure_connection() const {
+void PgFaultStorage::ensure_connection(bool single_attempt) const {
   if (db_conn_ && db_conn_->is_open()) {
     return;
   }
@@ -220,7 +255,7 @@ void PgFaultStorage::ensure_connection() const {
     throw IgnorableConnectionException("Failed to connect to PostgreSQL: " + last_connect_error_);
   }
   // After a failed round the backoff is the retry, so one attempt keeps the caller's wait short.
-  const int retries = connect_failed_ ? 0 : max_retries_;
+  const int retries = connect_failed_ || single_attempt ? 0 : max_retries_;
   std::string last_error = "connection is not open";
   for (int attempt = 0; attempt <= retries; ++attempt) {
     if (attempt > 0) {
@@ -246,16 +281,50 @@ void PgFaultStorage::ensure_connection() const {
   throw IgnorableConnectionException("Failed to connect to PostgreSQL: " + last_error);
 }
 
-template <typename Fn>
-auto PgFaultStorage::run_in_transaction(const char * what,
-                                        Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>())) {
-  using Result = decltype(fn(std::declval<pqxx::work &>()));
+void PgFaultStorage::throw_transaction_failure(const char * what, const std::string & error) const {
+  // Some errors hide a lost connection: a closed connection counts as unreachable.
+  if (!db_conn_ || !db_conn_->is_open()) {
+    fail_round(error);
+    throw FaultStorage::IgnorableConnectionException(std::string(what) + " failed to connect to PostgreSQL: " + error);
+  }
+  throw std::runtime_error(std::string(what) + " PostgreSQL error: " + error);
+}
 
-  for (int attempt = 0;; ++attempt) {
-    ensure_connection();
+template <typename Fn>
+auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
+                                        InDoubt in_doubt) const -> decltype(fn(std::declval<pqxx::work &>())) {
+  return run_transaction(what, nullptr, true, in_doubt, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+auto PgFaultStorage::run_startup(const char * what, Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>())) {
+  return run_transaction(what, nullptr, false, InDoubt::kAsFailure, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+auto PgFaultStorage::run_write(const char * what, std::unique_lock<std::mutex> & lock, Fn && fn,
+                               InDoubt in_doubt) const -> decltype(fn(std::declval<pqxx::work &>())) {
+  return run_transaction(what, &lock, true, in_doubt, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+auto PgFaultStorage::run_transaction(const char * what, std::unique_lock<std::mutex> * write_lock, bool bounded,
+                                     InDoubt in_doubt, Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>())) {
+  using Result = decltype(fn(std::declval<pqxx::work &>()));
+  const bool single_attempt = SingleAttemptWrites::active();
+  const auto deadline = std::chrono::steady_clock::now() + kWriteBudget;
+  auto backoff = kWriteRetryFirst;
+
+  for (int reconnects = 0;;) {
+    ensure_connection(single_attempt);
 
     try {
       pqxx::work tx(*db_conn_);  // inside the try: BEGIN is a network operation too
+      transaction_wrote_ = false;
+      if (bounded) {
+        tx.exec(kAttemptLockTimeout);
+        tx.exec(kAttemptStatementTimeout);
+      }
       if (!schema_ready_) {
         create_schema(tx);
       }
@@ -263,36 +332,68 @@ auto PgFaultStorage::run_in_transaction(const char * what,
         fn(tx);
         tx.commit();
         schema_ready_ = true;
+        if (transaction_wrote_) {
+          CommittedWrites::mark();
+        }
         return;
       } else {
         Result result = fn(tx);
         tx.commit();
         schema_ready_ = true;
+        if (transaction_wrote_) {
+          CommittedWrites::mark();
+        }
         return result;
       }
-    } catch (const pqxx::broken_connection & e) {
+    } catch (const pqxx::in_doubt_error & e) {
+      // The commit may have been applied: a retry could apply it twice.
       const std::string error = redact(e.what());
-      if (attempt >= max_retries_) {
-        fail_round(error);
-        throw FaultStorage::IgnorableConnectionException(std::string(what) +
-                                                         " failed to connect to PostgreSQL: " + error);
+      if (in_doubt == InDoubt::kAsFailure) {
+        throw_transaction_failure(what, error);
       }
-      // No sleep here: ensure_connection spaces its own attempts.
-      core::logf(log_sink_, core::LogLevel::kWarn, "postgres_fault_storage",
-                 "%s lost the connection (%s); retrying transaction %d/%d", what, error.c_str(), attempt + 1,
-                 max_retries_);
-    } catch (const std::exception & e) {
-      // There are other types of error that "hide" connection issues
-      // Before throwing a runtime_error, check if the connection is open
-      const std::string error = redact(e.what());
       if (!db_conn_ || !db_conn_->is_open()) {
         fail_round(error);
+      }
+      throw FaultStorage::CommitInDoubtException(std::string(what) + ": the commit outcome is unknown: " + error);
+    } catch (const pqxx::broken_connection & e) {
+      const std::string error = redact(e.what());
+      if (single_attempt) {
+        // The next attempt of the caller reconnects once.
+        db_conn_.reset();
+        throw FaultStorage::IgnorableConnectionException(std::string(what) + " lost the connection: " + error);
+      }
+      if (reconnects >= max_retries_) {
+        fail_round(error);
         throw FaultStorage::IgnorableConnectionException(std::string(what) +
                                                          " failed to connect to PostgreSQL: " + error);
       }
-      throw std::runtime_error(std::string(what) + " PostgreSQL error: " + error);
+      ++reconnects;
+      // No sleep here: ensure_connection spaces its own attempts.
+      core::logf(log_sink_, core::LogLevel::kWarn, "postgres_fault_storage",
+                 "%s lost the connection (%s); retrying transaction %d/%d", what, error.c_str(), reconnects,
+                 max_retries_);
+    } catch (const std::exception & e) {
+      // A statement that the server failed rolled the transaction back. That holds for COMMIT too: the server holds
+      // cancels and timeouts while it commits, so an error answer to COMMIT means not committed.
+      const auto * sql_error = dynamic_cast<const pqxx::sql_error *>(&e);
+      if (bounded && sql_error != nullptr && is_attempt_bound(sql_error->sqlstate())) {
+        if (write_lock == nullptr || single_attempt || std::chrono::steady_clock::now() >= deadline) {
+          throw StorageUnavailableError(std::string(what) + " gave up waiting: " + redact(e.what()));
+        }
+        // The next attempt waits outside mutex_: the reads need it.
+        write_lock->unlock();
+        std::this_thread::sleep_for(backoff);
+        write_lock->lock();
+        backoff = std::min(backoff * 2, kWriteRetryMax);
+        continue;
+      }
+      throw_transaction_failure(what, redact(e.what()));
     }
   }
+}
+
+int64_t PgFaultStorage::current_transaction_id(pqxx::work & tx) const {
+  return execute(tx, "SELECT txid_current()")[0][0].as<int64_t>();
 }
 
 void PgFaultStorage::set_debounce_config(const DebounceConfig & config) {
@@ -541,16 +642,56 @@ std::string PgFaultStorage::serialize_json_array(const std::vector<std::string> 
 bool PgFaultStorage::report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
                                         const std::string & description, const std::string & source_id,
                                         int64_t timestamp_ns, const DebounceConfig & config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // Only a FAILED report can write two rows (fault row and near-miss row) and
   // both have to land together: written separately, a failure on the second would
   // leave the debounce counter already advanced, so the caller's retry would
   // advance it a second time and the near miss it retried for would still be
-  // missing from the series. run_in_transaction commits both rows together.
-  return run_in_transaction("report_fault_event", [&](pqxx::work & tx) {
-    return report_fault_event_locked(fault_code, kind, severity, description, source_id, timestamp_ns, config, tx);
-  });
+  // missing from the series. run_write commits both rows together.
+  return run_write(
+      "report_fault_event", lock,
+      [&](pqxx::work & tx) {
+        return report_fault_event_locked(fault_code, kind, severity, description, source_id, timestamp_ns, config, tx);
+      },
+      InDoubt::kReport);
+}
+
+std::vector<BatchReportResult> PgFaultStorage::apply_report_batch(const std::vector<BatchReport> & batch) {
+  std::unique_lock<std::mutex> lock(mutex_);
+
+  // Kept outside the transaction function: a commit in doubt hands them to the caller.
+  std::vector<BatchReportResult> results;
+  std::optional<int64_t> transaction_id;
+  try {
+    run_write(
+        "apply_report_batch", lock,
+        [&](pqxx::work & tx) {
+          transaction_id = current_transaction_id(tx);
+          results.clear();
+          results.reserve(batch.size());
+          for (const auto & report : batch) {
+            BatchReportResult result;
+            result.before = get_fault_in(tx, report.fault_code);
+            // A PASSED report writes nothing for a fault that is not stored or is CLEARED.
+            const bool writes = report.kind == fd::ReportKind::kFailed ||
+                                (result.before && result.before->status != fd::fault_status::kCleared);
+            if (writes) {
+              result.is_new =
+                  report_fault_event_locked(report.fault_code, report.kind, report.severity, report.description,
+                                            report.source_id, report.timestamp_ns, report.config, tx);
+              result.after = get_fault_in(tx, report.fault_code);
+            } else {
+              result.after = result.before;
+            }
+            results.push_back(std::move(result));
+          }
+        },
+        InDoubt::kReport);
+  } catch (const CommitInDoubtException & e) {
+    throw ReportBatchInDoubtException(e.what(), transaction_id, std::move(results));
+  }
+  return results;
 }
 
 bool PgFaultStorage::report_fault_event_locked(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
@@ -725,7 +866,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity
   // Build query
   std::string sql =
       "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, occurrence_count, status, "
-      "reporting_sources, last_passed_ns FROM faults WHERE status = ANY($1) ";
+      "reporting_sources, last_passed_ns, confirmed_at_ns FROM faults WHERE status = ANY($1) ";
   if (filter_by_severity) {
     sql += " AND severity = $2";
   }
@@ -746,6 +887,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity
       fault.status = r["status"].as<std::string>();
       fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
       fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+      fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
       result.push_back(fault);
     }
     return result;
@@ -756,53 +898,93 @@ std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const std::string & fau
   std::lock_guard<std::mutex> lock(mutex_);
 
   return run_in_transaction("get_fault", [&](pqxx::work & tx) -> std::optional<fd::FaultRecord> {
-    auto res = execute(tx,
-                       "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults WHERE fault_code = $1",
-                       fault_code);
-    if (res.empty()) {
-      return std::nullopt;
-    }
-    auto r = res[0];
-    fd::FaultRecord fault;
-    fault.fault_code = r["fault_code"].as<std::string>();
-    fault.severity = static_cast<uint8_t>(r["severity"].as<int>());
-    fault.description = r["description"].as<std::string>();
-    fault.first_occurred_ns = r["first_occurred_ns"].as<int64_t>();
-    fault.last_occurred_ns = r["last_occurred_ns"].as<int64_t>();
-    fault.occurrence_count = static_cast<uint32_t>(r["occurrence_count"].as<int64_t>());
-    fault.status = r["status"].as<std::string>();
-    fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
-    fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
-    return fault;
+    return get_fault_in(tx, fault_code);
   });
 }
 
-bool PgFaultStorage::clear_fault(const std::string & fault_code) {
+std::optional<fd::FaultRecord> PgFaultStorage::get_fault_in(pqxx::work & tx, const std::string & fault_code) const {
+  auto res = execute(tx,
+                     "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
+                     "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults "
+                     "WHERE fault_code = $1",
+                     fault_code);
+  if (res.empty()) {
+    return std::nullopt;
+  }
+  auto r = res[0];
+  fd::FaultRecord fault;
+  fault.fault_code = r["fault_code"].as<std::string>();
+  fault.severity = static_cast<uint8_t>(r["severity"].as<int>());
+  fault.description = r["description"].as<std::string>();
+  fault.first_occurred_ns = r["first_occurred_ns"].as<int64_t>();
+  fault.last_occurred_ns = r["last_occurred_ns"].as<int64_t>();
+  fault.occurrence_count = static_cast<uint32_t>(r["occurrence_count"].as<int64_t>());
+  fault.status = r["status"].as<std::string>();
+  fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
+  fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+  fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
+  return fault;
+}
+
+bool PgFaultStorage::clear_fault(const std::string & fault_code, std::optional<fd::FaultRecord> * before) {
+  std::unique_lock<std::mutex> lock(mutex_);
+
+  std::optional<int64_t> transaction_id;
+  try {
+    return run_write(
+        "clear_fault", lock,
+        [&](pqxx::work & tx) {
+          transaction_id = current_transaction_id(tx);
+          if (before) {
+            *before = get_fault_in(tx, fault_code);
+          }
+
+          // The near_misses rows for this code are deliberately left alone. Clearing acknowledges one
+          // fault cycle; the record of how often the code approached confirmation spans cycles and
+          // cannot be reconstructed once deleted.
+
+          // Acknowledging a fault drops its value snapshots, unless a history was asked
+          // for: with recordings retained past a clear, deleting the readings that go with
+          // them leaves a fault holding bags whose matching values are gone.
+          if (!retain_snapshots_on_clear_) {
+            execute(tx, "DELETE FROM snapshots WHERE fault_code = $1", fault_code);
+          }
+
+          auto res = execute(tx, "UPDATE faults SET status = $1 WHERE fault_code = $2", fd::fault_status::kCleared,
+                             fault_code);
+          return res.affected_rows() > 0;
+        },
+        InDoubt::kReport);
+  } catch (const CommitInDoubtException & e) {
+    throw CommitInDoubtException(e.what(), transaction_id);
+  }
+}
+
+FaultStorage::CommitStatus PgFaultStorage::commit_status(int64_t transaction_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  return run_in_transaction("clear_fault", [&](pqxx::work & tx) {
-    // The near_misses rows for this code are deliberately left alone. Clearing acknowledges one
-    // fault cycle; the record of how often the code approached confirmation spans cycles and
-    // cannot be reconstructed once deleted.
-
-    // Acknowledging a fault drops its value snapshots, unless a history was asked
-    // for: with recordings retained past a clear, deleting the readings that go with
-    // them leaves a fault holding bags whose matching values are gone.
-    if (!retain_snapshots_on_clear_) {
-      execute(tx, "DELETE FROM snapshots WHERE fault_code = $1", fault_code);
+  return run_in_transaction("commit_status", [&](pqxx::work & tx) {
+    const auto res = execute(tx, "SELECT txid_status($1)", transaction_id);
+    if (res.empty() || res[0][0].is_null()) {
+      return CommitStatus::kUnknown;  // the id is too old for the server to tell
     }
-
-    auto res =
-        execute(tx, "UPDATE faults SET status = $1 WHERE fault_code = $2", fd::fault_status::kCleared, fault_code);
-    return res.affected_rows() > 0;
+    const auto status = res[0][0].as<std::string>();
+    if (status == "committed") {
+      return CommitStatus::kCommitted;
+    }
+    if (status == "aborted") {
+      return CommitStatus::kNotCommitted;
+    }
+    return CommitStatus::kUnknown;  // "in progress"
   });
 }
 
-std::vector<std::string> PgFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
+std::vector<std::string>
+PgFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed,
+                                             std::vector<fd::FaultRecord> * reclassified_faults) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  return run_in_transaction("reclassify_healed_as_cleared", [&](pqxx::work & tx) {
+  return run_startup("reclassify_healed_as_cleared", [&](pqxx::work & tx) {
     // Collect the codes that will flip first so the caller can audit each one. Codes the
     // caller keeps HEALED are left out. Everything runs in the same transaction, so the
     // returned list matches the rows actually reclassified below.
@@ -812,6 +994,14 @@ std::vector<std::string> PgFaultStorage::reclassify_healed_as_cleared(const Keep
       auto code = r["fault_code"].as<std::string>();
       if (!(keep_healed && keep_healed(code))) {
         reclassified.push_back(std::move(code));
+      }
+    }
+    if (reclassified_faults) {
+      reclassified_faults->clear();
+      for (const auto & code : reclassified) {
+        if (auto fault = get_fault_in(tx, code)) {
+          reclassified_faults->push_back(std::move(*fault));
+        }
       }
     }
     for (const auto & code : reclassified) {
@@ -847,15 +1037,16 @@ bool PgFaultStorage::contains(const std::string & fault_code) const {
   });
 }
 
-std::vector<std::string> PgFaultStorage::check_time_based_confirmation(int64_t now_ns) {
-  std::lock_guard<std::mutex> lock(mutex_);
+std::vector<std::string>
+PgFaultStorage::check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults) {
+  std::unique_lock<std::mutex> lock(mutex_);
 
   if (config_.auto_confirm_after_sec <= 0.0) {
     return {};  // Time-based confirmation disabled
   }
   const int64_t cutoff_ns = now_ns - std::llround(config_.auto_confirm_after_sec * 1e9);
 
-  return run_in_transaction("check_time_based_confirmation", [&](pqxx::work & tx) {
+  return run_write("check_time_based_confirmation", lock, [&](pqxx::work & tx) {
     // Collect the codes that will flip first so the caller can audit each one. The
     // SELECT predicate mirrors the UPDATE exactly, and both run under the same lock,
     // so the returned list matches the rows actually confirmed below.
@@ -873,6 +1064,14 @@ std::vector<std::string> PgFaultStorage::check_time_based_confirmation(int64_t n
               "UPDATE faults SET status = $1, confirmed_at_ns = $2 WHERE status = $3 AND last_failed_ns <= $4 "
               "AND last_failed_ns > 0",
               fd::fault_status::kConfirmed, now_ns, fd::fault_status::kPrefailed, cutoff_ns);
+    }
+    if (confirmed_faults) {
+      confirmed_faults->clear();
+      for (const auto & code : confirmed) {
+        if (auto fault = get_fault_in(tx, code)) {
+          confirmed_faults->push_back(std::move(*fault));
+        }
+      }
     }
     return confirmed;
   });
@@ -901,13 +1100,13 @@ void PgFaultStorage::store_snapshots(const std::vector<SnapshotData> & snapshots
   if (snapshots.empty()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   const std::string & fault_code = snapshots.front().fault_code;
 
   // One transaction for the whole capture: a capture is all-or-nothing, and the
   // old row-at-a-time path could leave a confirmation's values half stored.
-  run_in_transaction("store_snapshots", [&](pqxx::work & tx) {
+  run_write("store_snapshots", lock, [&](pqxx::work & tx) {
     for (const auto & snapshot : snapshots) {
       execute(
           tx,
@@ -985,6 +1184,7 @@ std::vector<SnapshotData> PgFaultStorage::get_snapshots(const std::string & faul
 int64_t PgFaultStorage::get_max_capture_id() const {
   std::lock_guard<std::mutex> lock(mutex_);
 
+  // Bounded like every read: a capture can run this at runtime and holds mutex_ meanwhile.
   return run_in_transaction("get_max_capture_id", [&](pqxx::work & tx) {
     // Global, not per fault: the counter that mints these is global, and seeding it
     // below any id already on disk is what lets a restart evict the capture it just
@@ -995,9 +1195,9 @@ int64_t PgFaultStorage::get_max_capture_id() const {
 }
 
 void PgFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
-  run_in_transaction("store_freeze_frame", [&](pqxx::work & tx) {
+  run_write("store_freeze_frame", lock, [&](pqxx::work & tx) {
     // Keyed by fault_code (PRIMARY KEY): a re-confirm replaces the previous frame.
     execute(tx,
             "INSERT INTO freeze_frames (fault_code, data, captured_at_ns) VALUES ($1, $2, $3) ON CONFLICT(fault_code) "
@@ -1038,7 +1238,7 @@ size_t PgFaultStorage::set_max_near_misses_per_fault(size_t max_count) {
   // Apply the bound to what is already in the database. Without this, a database that grew under
   // a larger bound (or none) stays over the new bound until each fault code happens to record
   // another near miss - and a code that never does keeps its rows for good.
-  return run_in_transaction("set_max_near_misses_per_fault", [&](pqxx::work & tx) {
+  return run_startup("set_max_near_misses_per_fault", [&](pqxx::work & tx) {
     auto res = execute(tx,
                        "DELETE FROM near_misses WHERE id IN ("
                        "SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
@@ -1122,13 +1322,13 @@ void PgFaultStorage::store_rosbag_files(const std::vector<RosbagFileInfo> & info
   if (infos.empty()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // One transaction for the whole burst: a crash mid-store must not leave some
   // faults of the shared recording without their lookup row. Evicted bags are
   // unlinked only after COMMIT - a ROLLBACK (PostgreSQL transaction abort) resurrects the rows, which must keep
   // pointing at bags that still exist.
-  const std::vector<std::string> evicted = run_in_transaction("store_rosbag_files", [&](pqxx::work & tx) {
+  const std::vector<std::string> evicted = run_write("store_rosbag_files", lock, [&](pqxx::work & tx) {
     std::vector<std::string> paths;
     for (const auto & info : infos) {
       auto evicted_paths = store_rosbag_file_locked(info, tx);
@@ -1264,10 +1464,10 @@ size_t PgFaultStorage::delete_rosbag_recording(const std::string & recording_id)
     return 0;
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   auto outcome =
-      run_in_transaction("delete_rosbag_recording", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
+      run_write("delete_rosbag_recording", lock, [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
         // DELETE ... RETURNING reads and deletes the rows in one statement.
         auto res = execute(tx, "DELETE FROM rosbag_files WHERE recording_id = $1 RETURNING file_path", recording_id);
         std::set<std::string> paths;
@@ -1312,24 +1512,23 @@ std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string 
 }
 
 bool PgFaultStorage::delete_rosbag_file(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
-  auto outcome =
-      run_in_transaction("delete_rosbag_file", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, bool> {
-        // Row first, file after. Deleting the bag before its row would, on a failed
-        // DELETE, leave a surviving row pointing at a directory that is gone -
-        // unreadable for good, and still charged against the storage quota, which sums
-        // rows. This way the worst case is an orphaned directory instead.
-        auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 RETURNING file_path", fault_code);
-        // Every path, not the first one: a fault holds as many recordings as its cap
-        // allows, and reading one row would unlink one bag and leak the rest - rows gone,
-        // directories left behind, uncounted by a quota that sums rows.
-        std::set<std::string> paths;
-        for (const auto & r : res) {
-          paths.insert(r["file_path"].as<std::string>());
-        }
-        return {paths, res.affected_rows() > 0};
-      });
+  auto outcome = run_write("delete_rosbag_file", lock, [&](pqxx::work & tx) -> std::pair<std::set<std::string>, bool> {
+    // Row first, file after. Deleting the bag before its row would, on a failed
+    // DELETE, leave a surviving row pointing at a directory that is gone -
+    // unreadable for good, and still charged against the storage quota, which sums
+    // rows. This way the worst case is an orphaned directory instead.
+    auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 RETURNING file_path", fault_code);
+    // Every path, not the first one: a fault holds as many recordings as its cap
+    // allows, and reading one row would unlink one bag and leak the rest - rows gone,
+    // directories left behind, uncounted by a quota that sums rows.
+    std::set<std::string> paths;
+    for (const auto & r : res) {
+      paths.insert(r["file_path"].as<std::string>());
+    }
+    return {paths, res.affected_rows() > 0};
+  });
 
   for (const auto & path : outcome.first) {
     try {
@@ -1351,13 +1550,13 @@ size_t PgFaultStorage::delete_rosbag_files(const std::vector<std::string> & faul
   if (fault_codes.empty()) {
     return 0;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // Rows go first, in one transaction, and the files only after the commit: a
   // crash mid-delete leaves at worst an orphaned directory, never a row whose
   // bag is already gone.
   auto outcome =
-      run_in_transaction("delete_rosbag_files", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
+      run_write("delete_rosbag_files", lock, [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
         std::set<std::string> paths;
         size_t deleted = 0;
         for (const auto & code : fault_codes) {
@@ -1470,7 +1669,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
   return run_in_transaction("get_all_faults", [&](pqxx::work & tx) {
     auto res = execute(tx,
                        "SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
-                       "occurrence_count, status, reporting_sources, last_passed_ns FROM faults");
+                       "occurrence_count, status, reporting_sources, last_passed_ns, confirmed_at_ns FROM faults");
 
     std::vector<fd::FaultRecord> result;
     for (const auto & r : res) {
@@ -1484,6 +1683,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
       fault.status = r["status"].as<std::string>();
       fault.reporting_sources = parse_json_array(r["reporting_sources"].as<std::string>());
       fault.last_passed_ns = r["last_passed_ns"].as<int64_t>();
+      fault.confirmed_at_ns = r["confirmed_at_ns"].as<int64_t>();
       result.push_back(fault);
     }
     return result;

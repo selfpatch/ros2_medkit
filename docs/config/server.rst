@@ -458,6 +458,16 @@ Configure how the gateway connects to the fault manager services and event topic
        make every fault call report "service not available" instead of waiting,
        and a non-finite value would make it wait forever, holding an HTTP worker
        for the life of the process.
+   * - ``fault_manager.reply_queue_depth``
+     - int
+     - ``10``
+     - Answers each fault manager service client holds until the gateway reads
+       them (``1`` to ``65536``; anything else is refused with a warning and
+       ``10`` is used). The answers include those to the other clients of the
+       service. After a write stall the fault manager answers up to its
+       ``report_fault_queue_depth`` reports at once; a smaller queue can lose the
+       gateway's own answer, and that call then times out after
+       ``service_timeout_sec``. The fault is still stored.
    * - ``entity_freeze_frame.enabled``
      - bool
      - ``true``
@@ -512,6 +522,7 @@ Example:
        fault_manager:
          namespace: "robot1"
          service_timeout_sec: 5.0
+         reply_queue_depth: 10
 
 Logging Configuration
 ---------------------
