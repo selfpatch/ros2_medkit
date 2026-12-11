@@ -169,7 +169,14 @@ def _cli_waits_for_node(verb):
     return _CLI_WAITS[verb]
 
 
-def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+# Longest one `ros2 param` process may run before its request is sent again.
+PARAM_ATTEMPT_TIMEOUT_SEC = 30
+# Wall time the call may take beyond its discovery timeout, as attempts and their waits.
+PARAM_CALL_SLACK_SEC = 30
+
+
+def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC,
+               attempt_timeout=PARAM_ATTEMPT_TIMEOUT_SEC):
     """Run ``ros2 param <verb> --no-daemon <args>`` and return (returncode, output).
 
     With discovery limited to localhost, a new CLI process can need several seconds to find
@@ -178,17 +185,32 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
     ``--spin-time`` first. ``get`` and ``set`` then discover the node again in a new
     participant and wait only 5 s for its parameter services. The call repeats while the
     node or its parameter services are missing.
+
+    The CLI waits for the service response without a limit, and a participant that has not
+    yet matched the server's writer can lose it. A process still running after
+    ``attempt_timeout`` is killed and the request is sent again, so every verb the callers
+    use (get, set, list, load) must be idempotent. ``subprocess.TimeoutExpired`` is raised
+    when ``timeout + PARAM_CALL_SLACK_SEC`` is used up.
     """
     if _cli_waits_for_node(verb):
         wait = ['--timeout', str(int(timeout))]
     else:
         wait = ['--spin-time', str(min(PARAM_SPIN_TIME_SEC, timeout))]
-    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    deadline = start + timeout
+    hard_deadline = start + timeout + PARAM_CALL_SLACK_SEC
+    command = ['ros2', 'param', verb, '--no-daemon', *wait, *args]
     while True:
-        completed = subprocess.run(
-            ['ros2', 'param', verb, '--no-daemon', *wait, *args],
-            capture_output=True, text=True, timeout=timeout + 30, check=False,
-        )
+        remaining = hard_deadline - time.monotonic()
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True,
+                timeout=min(attempt_timeout, remaining), check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= hard_deadline:
+                raise
+            continue
         output = completed.stdout + completed.stderr
         missing = 'Node not found' in output or 'Wait for service timed out' in output
         if not missing or time.monotonic() >= deadline:
