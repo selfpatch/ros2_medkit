@@ -271,6 +271,12 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("auth.issuer", "ros2_medkit_gateway");
   declare_parameter("auth.public_routes", std::vector<std::string>{});
 
+  rcl_interfaces::msg::ParameterDescriptor audit_parameters;
+  audit_parameters.read_only = true;
+  declare_parameter("audit.enabled", false, audit_parameters);
+  declare_parameter("audit.record_for", "write", audit_parameters);
+  declare_parameter("audit.exclude_paths", std::vector<std::string>{}, audit_parameters);
+
   // The three parameters that carry secrets are never declared with their
   // value: the parameter services serve it to every participant on the domain.
   // Their values are taken from the overrides, handed to their consumers below,
@@ -1548,6 +1554,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     RCLCPP_INFO(get_logger(), "Resource '%s' is not supported: its routes answer 404", name.c_str());
   }
   rest_config.resources = resources;
+  rest_config.audit.enabled = get_parameter("audit.enabled").as_bool();
+  rest_config.audit.record_for = string_to_auth_requirement(get_parameter("audit.record_for").as_string());
+  rest_config.audit.exclude_paths = get_parameter("audit.exclude_paths").as_string_array();
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();

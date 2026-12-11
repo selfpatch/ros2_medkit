@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "ros2_medkit_gateway/core/config.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 
 #include "ros2_medkit_gateway/dto/health.hpp"
@@ -58,12 +59,13 @@ class HealthHandlers {
   /// @param identity Name, vendor name and version reported on `GET /` and `GET /version-info`.
   explicit HealthHandlers(HandlerContext & ctx, const openapi::RouteRegistry * route_registry = nullptr,
                           std::shared_ptr<const SSEClientTracker> sse_tracker = nullptr, bool docs_enabled = true,
-                          ServerIdentity identity = {})
+                          ServerIdentity identity = {}, const AsyncRequestAudit * request_audit = nullptr)
     : ctx_(ctx)
     , route_registry_(route_registry)
     , sse_tracker_(std::move(sse_tracker))
     , docs_enabled_(docs_enabled)
-    , identity_(std::move(identity)) {
+    , identity_(std::move(identity))
+    , request_audit_(request_audit) {
   }
 
   /// GET /health - Health check endpoint
@@ -81,6 +83,7 @@ class HealthHandlers {
   std::shared_ptr<const SSEClientTracker> sse_tracker_;
   bool docs_enabled_;
   ServerIdentity identity_;
+  const AsyncRequestAudit * request_audit_;
 };
 
 }  // namespace handlers

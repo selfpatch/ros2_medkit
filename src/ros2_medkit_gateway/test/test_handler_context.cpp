@@ -22,6 +22,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <rclcpp/rclcpp.hpp>
+#include <regex>
 #include <set>
 #include <string>
 #include <sys/socket.h>
@@ -31,6 +32,7 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
@@ -43,6 +45,9 @@
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
+#include "ros2_medkit_gateway/http/detail/forward_response_scope.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 #include "ros2_medkit_gateway/test_support/refused_port.hpp"
@@ -939,14 +944,15 @@ struct RecordingPeer {
   std::string path;
   int port{0};
 
-  RecordingPeer() {
-    server.Delete(".*", [this](const httplib::Request & req, httplib::Response & res) {
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        path = req.path;
-      }
-      res.set_content("{}", "application/json");
-    });
+  explicit RecordingPeer(std::string response_body = "{}") {
+    server.Delete(
+        ".*", [this, response_body = std::move(response_body)](const httplib::Request & req, httplib::Response & res) {
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            path = req.path;
+          }
+          res.set_content(response_body, "application/json");
+        });
     port = server.bind_to_any_port("127.0.0.1");
     thread = std::thread([this]() {
       server.listen_after_bind();
@@ -968,6 +974,72 @@ struct RecordingPeer {
 };
 
 }  // namespace
+
+TEST_F(HandlerContextForwardingTest, ForwardedFaultClearBudgetsOnlyThePeerCascade) {
+  auto fitting = json::parse(R"({"auto_cleared_codes":["RELATED_A",42,"",["IGNORED"],"RELATED_B"]})");
+  auto oversized = fitting;
+  oversized["auto_cleared_codes"].push_back(std::string(1024, 'x'));
+  fitting["vendor_acknowledgement"] = std::string(9 * 1024 * 1024, 'x');
+  for (int i = 0; i < 32; ++i) {
+    fitting["vendor_" + std::to_string(i)] = i;
+  }
+  const auto oversized_acknowledgement = oversized.dump();
+  const struct {
+    const char * name;
+    std::string acknowledgement;
+    bool complete;
+    std::vector<std::string> expected_codes;
+  } cases[] = {
+      {"fitting", fitting.dump(), true, {"RELATED_A", "RELATED_B"}},
+      {"oversized", oversized_acknowledgement, false, {}},
+      {"null", "null", true, {}},
+      {"wrong field shape", R"({"auto_cleared_codes":"RELATED_A"})", true, {}},
+      {"duplicate field", R"({"auto_cleared_codes":["RELATED_A"],"auto_cleared_codes":[]})", true, {}},
+      {"malformed after oversized field",
+       oversized_acknowledgement.substr(0, oversized_acknowledgement.size() - 1),
+       true,
+       {}},
+  };
+  constexpr std::size_t kRemainingBudget = 512;
+  for (const auto & [name, acknowledgement, complete, expected_codes] : cases) {
+    SCOPED_TRACE(name);
+    RecordingPeer peer(acknowledgement);
+    AggregationConfig config;
+    config.enabled = true;
+    config.timeout_ms = 2000;
+    config.peers.push_back({"http://127.0.0.1:" + std::to_string(peer.port), "peer_subsystem"});
+    AggregationManager manager(config);
+    HandlerContext ctx(*suite_node_, cors_, auth_, tls_, nullptr);
+    ctx.set_aggregation_manager(&manager);
+    FaultHandlers faults(ctx);
+
+    httplib::Request request;
+    request.method = "DELETE";
+    request.path = "/api/v1/components/remote_sensor/faults/ROOT";
+    ASSERT_TRUE(
+        std::regex_match(request.path, request.matches, std::regex("/api/v1/components/([^/]+)/faults/([^/]+)")));
+    httplib::Response response;
+    http::detail::ForwardResponseScope scope(&response);
+    auto & context = http::detail::request_context;
+    context = {};
+    context.request = &request;
+    context.audit_eligible = true;
+    context.audit_cascade_bytes_left = kRemainingBudget;
+    const auto result = faults.clear_fault(http::TypedRequest(request));
+    const auto audit = std::exchange(context, {});
+
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, HandlerContext::forwarded_sentinel_error().code);
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body, acknowledgement);
+    EXPECT_EQ(audit.audit_entry_complete, complete);
+    EXPECT_TRUE(audit.cleared_fault_codes.empty());
+    EXPECT_EQ(audit.auto_cleared_codes, expected_codes);
+    if (complete && expected_codes.empty()) {
+      EXPECT_EQ(audit.audit_cascade_bytes_left, kRemainingBudget);
+    }
+  }
+}
 
 // The peer is asked for an entity under the ID it knows it by: the original ID of a renamed one, the served ID of
 // one it declares under a name that merely starts with the peer prefix.

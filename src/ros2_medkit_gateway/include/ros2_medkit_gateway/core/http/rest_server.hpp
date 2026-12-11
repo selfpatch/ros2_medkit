@@ -29,6 +29,7 @@
 #include "ros2_medkit_gateway/core/http/handlers/handlers.hpp"
 #include "ros2_medkit_gateway/core/http/http_server.hpp"
 #include "ros2_medkit_gateway/core/http/rate_limiter.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 
 // Forward declare RouteRegistry to avoid pulling in full header
@@ -64,7 +65,7 @@ class RESTServer {
   RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStateReader> lifecycle_reader,
              const std::string & host, int port, const CorsConfig & cors_config, const AuthConfig & auth_config,
              const RateLimitConfig & rate_limit_config, const RestConfig & rest_config,
-             const TlsConfig & tls_config = TlsConfig{});
+             const TlsConfig & tls_config = TlsConfig{}, std::unique_ptr<RequestAuditSink> audit_sink = nullptr);
   ~RESTServer();
 
   RESTServer(const RESTServer &) = delete;
@@ -105,6 +106,9 @@ class RESTServer {
     return auth_manager_.get();
   }
 
+  std::size_t audit_dropped_writes() const;
+  bool audit_healthy() const;
+
  private:
   void setup_routes();
 
@@ -135,6 +139,8 @@ class RESTServer {
   std::unique_ptr<AuthManager> auth_manager_;
   std::unique_ptr<AuthMiddleware> auth_middleware_;
   std::unique_ptr<RateLimiter> rate_limiter_;
+  const RequestAuditFilter audit_filter_;
+  std::unique_ptr<AsyncRequestAudit> request_audit_;
 
   // HTTP/HTTPS server manager
   std::unique_ptr<HttpServerManager> http_server_;

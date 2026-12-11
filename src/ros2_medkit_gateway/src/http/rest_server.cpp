@@ -21,7 +21,9 @@
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
@@ -29,6 +31,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/parameter_error_classification.hpp"
+#include "ros2_medkit_gateway/core/http/request_audit.hpp"
 #include "ros2_medkit_gateway/core/http/sse_client_tracker.hpp"
 #include "ros2_medkit_gateway/core/managers/bulk_data_store.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
@@ -41,6 +44,7 @@
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/dto/fault_triggers.hpp"
 #include "ros2_medkit_gateway/dto/sse_frames.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 #include "ros2_medkit_gateway/http/detail/status_recorder.hpp"
 
 #include "../openapi/route_registry.hpp"
@@ -49,6 +53,54 @@
 namespace ros2_medkit_gateway {
 
 namespace {
+
+constexpr char kAuthorizePath[] = "/auth/authorize";
+constexpr char kTokenPath[] = "/auth/token";
+constexpr char kRevokePath[] = "/auth/revoke";
+
+bool uses_oauth_client_credentials(const httplib::Request & request) {
+  std::string_view path = request.path;
+  constexpr std::string_view prefix = API_BASE_PATH;
+  if (request.method != "POST" || path.substr(0, prefix.size()) != prefix) {
+    return false;
+  }
+  path.remove_prefix(prefix.size());
+  if (!path.empty() && path.back() == '/') {
+    path.remove_suffix(1);
+  }
+  return path == kAuthorizePath || path == kTokenPath || path == kRevokePath;
+}
+
+class LoggerRequestAuditSink : public RequestAuditSink {
+ public:
+  bool write(const RequestAuditEntry & entry) override {
+    if (!logger_.enabled(log::Level::kInfo)) {
+      return false;
+    }
+
+    nlohmann::json record = {{"method", entry.method},
+                             {"path", entry.path},
+                             {"status", entry.status},
+                             {"response_time_unix_ms", entry.response_time_unix_ms}};
+    if (entry.caller) {
+      record["sub"] = entry.caller->sub;
+      record["role"] = role_to_string(entry.caller->role);
+    }
+    if (!entry.cleared_fault_codes.empty()) {
+      record["cleared_fault_codes"] = entry.cleared_fault_codes;
+    }
+    if (!entry.auto_cleared_codes.empty()) {
+      record["auto_cleared_codes"] = entry.auto_cleared_codes;
+    }
+
+    const auto line = record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    log::detail::emit(logger_, log::Level::kInfo, {__FILE__, __func__, __LINE__}, "%s", line.c_str());
+    return true;
+  }
+
+ private:
+  log::Logger logger_{"request_audit"};
+};
 
 void set_internal_server_error(httplib::Response & res, const std::string & details) {
   nlohmann::json error;
@@ -116,14 +168,23 @@ const char * error_code_for_status(int status) {
 RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStateReader> lifecycle_reader,
                        const std::string & host, int port, const CorsConfig & cors_config,
                        const AuthConfig & auth_config, const RateLimitConfig & rate_limit_config,
-                       const RestConfig & rest_config, const TlsConfig & tls_config)
+                       const RestConfig & rest_config, const TlsConfig & tls_config,
+                       std::unique_ptr<RequestAuditSink> audit_sink)
   : services_(services)
   , host_(host)
   , port_(port)
   , bind_wait_sec_(rest_config.bind_wait_sec)
   , cors_config_(cors_config)
   , auth_config_(auth_config)
-  , tls_config_(tls_config) {
+  , tls_config_(tls_config)
+  , audit_filter_(rest_config.audit) {
+  if (rest_config.audit.enabled && rest_config.audit.record_for != AuthRequirement::NONE) {
+    if (!audit_sink) {
+      audit_sink = std::make_unique<LoggerRequestAuditSink>();
+    }
+    request_audit_ = std::make_unique<AsyncRequestAudit>(std::move(audit_sink), AsyncRequestAudit::kDefaultCapacity,
+                                                         rest_config.audit.byte_budget);
+  }
   // Create HTTP/HTTPS server manager with a bounded request thread pool and a
   // bounded keep-alive idle timeout (issue #440). clamp_thread_count keeps the
   // pool in [1, 1024]: a pool of 0 would queue every request forever, and a
@@ -230,8 +291,9 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   // HealthHandlers as a null pointer and silently omit the field.
   sse_client_tracker_ = services_.sse_client_tracker();
 
-  health_handlers_ = std::make_unique<handlers::HealthHandlers>(
-      *handler_ctx_, route_registry_.get(), sse_client_tracker_, rest_config.docs_enabled, rest_config);
+  health_handlers_ =
+      std::make_unique<handlers::HealthHandlers>(*handler_ctx_, route_registry_.get(), sse_client_tracker_,
+                                                 rest_config.docs_enabled, rest_config, request_audit_.get());
   discovery_handlers_ = std::make_unique<handlers::DiscoveryHandlers>(*handler_ctx_);
   data_handlers_ = std::make_unique<handlers::DataHandlers>(*handler_ctx_);
   lifecycle_handlers_ = std::make_unique<handlers::LifecycleHandlers>(*handler_ctx_, services_.plugin_manager(),
@@ -351,9 +413,57 @@ void RESTServer::setup_pre_routing_handler() {
     return httplib::Server::HandlerResponse::Handled;
   };
 
+  if (auth_middleware_ || request_audit_) {
+    // cpp-httplib calls this for early errors as well as routed responses, after status
+    // and ranges are resolved and before streaming a body or writing response headers.
+    srv->set_post_routing_handler([this](const httplib::Request & req, httplib::Response & res) {
+      auto & active = http::detail::request_context;
+      auto context = std::exchange(active, {});
+      if (!request_audit_) {
+        return;
+      }
+      try {
+        const auto response_time = std::chrono::system_clock::now();
+        if (context.request != &req) {
+          context = {};
+          context.audit_eligible = audit_filter_.records(req.method, req.path);
+        }
+        if (!context.audit_eligible) {
+          return;
+        }
+        if (!context.audit_entry_complete) {
+          request_audit_->record_drop();
+          return;
+        }
+        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(response_time.time_since_epoch());
+        request_audit_->enqueue({req.method, req.path, res.status, timestamp.count(), std::move(context.caller),
+                                 std::move(context.cleared_fault_codes), std::move(context.auto_cleared_codes)});
+      } catch (...) {
+        // Auditing is best-effort. The already selected response must still go out.
+        request_audit_->record_drop();
+      }
+    });
+  }
+
   // Set up pre-routing handler for CORS and Authentication
   // This handler runs before any route handler
   srv->set_pre_routing_handler([this, handled](const httplib::Request & req, httplib::Response & res) {
+    auto & context = http::detail::request_context;
+    if (auth_middleware_ || request_audit_) {
+      context = {};
+      context.request = &req;
+      if (request_audit_) {
+        try {
+          if (audit_filter_.records(req.method, req.path)) {
+            context.audit_eligible = true;
+            context.audit_cascade_bytes_left = request_audit_->byte_budget();
+          }
+        } catch (...) {
+          request_audit_->record_drop();
+        }
+      }
+    }
+
     // 1. Handle CORS (existing logic)
     if (cors_config_.enabled) {
       std::string origin = req.get_header_value("Origin");
@@ -396,23 +506,25 @@ void RESTServer::setup_pre_routing_handler() {
     }
 
     // 4. Authentication
-    if (auth_middleware_ && auth_middleware_->is_enabled()) {
+    if (auth_middleware_ && auth_middleware_->is_enabled() && !uses_oauth_client_credentials(req)) {
       auto auth_request = AuthMiddleware::from_httplib_request(req);
 
-      // Over the limit with an Authorization header on a protected route: refuse
-      // before the token is verified, and without limiter state.
-      if (rate_limited && auth_request.authorization_header.has_value() &&
-          AuthMiddleware::rate_limit_precedes_validation(rate_limited, true,
-                                                         auth_middleware_->requires_authentication(auth_request))) {
-        RateLimiter::apply_bare_rejection(res);
-        return handled(req, res);
-      }
+      // A throttled public request can skip optional identity verification. Protected
+      // routes retain their existing 401/429 ordering.
+      if (!rate_limited || auth_middleware_->requires_authentication(auth_request)) {
+        if (AuthMiddleware::rate_limit_precedes_validation(rate_limited, auth_request.authorization_header.has_value(),
+                                                           true)) {
+          RateLimiter::apply_bare_rejection(res);
+          return handled(req, res);
+        }
 
-      auto result = auth_middleware_->process(auth_request);
+        auto result = auth_middleware_->process(auth_request);
+        context.caller = std::move(result.caller);
 
-      if (!result.allowed) {
-        AuthMiddleware::apply_to_response(result, res);
-        return handled(req, res);
+        if (!result.allowed) {
+          AuthMiddleware::apply_to_response(result, res);
+          return handled(req, res);
+        }
       }
     }
 
@@ -485,6 +597,21 @@ void RESTServer::set_aggregation_manager(AggregationManager * mgr) {
 
 RESTServer::~RESTServer() {
   stop();
+  if (request_audit_) {
+    request_audit_->drain();
+    if (audit_dropped_writes() > 0) {
+      MEDKIT_LOG_WARN(log::Logger("rest_server"), "Request audit dropped %zu entries (sink healthy: %s)",
+                      audit_dropped_writes(), audit_healthy() ? "true" : "false");
+    }
+  }
+}
+
+std::size_t RESTServer::audit_dropped_writes() const {
+  return request_audit_ ? request_audit_->audit_dropped_writes() : 0;
+}
+
+bool RESTServer::audit_healthy() const {
+  return !request_audit_ || request_audit_->audit_healthy();
 }
 
 void RESTServer::setup_routes() {
@@ -740,9 +867,15 @@ void RESTServer::setup_routes() {
                 }
                 const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
                 const std::string id = req.matches.size() > 2 ? req.matches[2].str() : std::string{};
-                if (!engine->remove(app_id, id)) {
+                std::optional<FaultTriggerEngine::ClearedFault> cleared_fault;
+                const auto & context = http::detail::request_context;
+                const bool audit_eligible = context.request == &req && context.audit_eligible;
+                if (!engine->remove(app_id, id, audit_eligible ? &cleared_fault : nullptr)) {
                   ft_json_error(res, 404, "no such fault-trigger '" + id + "'");
                   return;
+                }
+                if (cleared_fault) {
+                  http::TypedRequest(req).record_fault_clear(cleared_fault->code, cleared_fault->data);
                 }
                 res.status = 204;
               })
@@ -2521,7 +2654,7 @@ void RESTServer::setup_routes() {
   const nlohmann::json generic_error = {{"$ref", "#/components/schemas/GenericError"}};
 
   reg.post<dto::AuthTokenResponse>(
-         "/auth/authorize",
+         kAuthorizePath,
          [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthTokenResponse, http::ResponseAttachments>> {
            return auth_handlers_->post_authorize(req);
          })
@@ -2542,7 +2675,7 @@ void RESTServer::setup_routes() {
       .error_renderer(openapi::ErrorRenderer::kOAuth2Error);
 
   reg.post<dto::AuthTokenResponse>(
-         "/auth/token",
+         kTokenPath,
          [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthTokenResponse, http::ResponseAttachments>> {
            return auth_handlers_->post_token(req);
          })
@@ -2564,7 +2697,7 @@ void RESTServer::setup_routes() {
       .error_renderer(openapi::ErrorRenderer::kOAuth2Error);
 
   reg.post<dto::AuthRevokeResponse>(
-         "/auth/revoke",
+         kRevokePath,
          [this](http::TypedRequest req) -> http::Result<std::pair<dto::AuthRevokeResponse, http::ResponseAttachments>> {
            return auth_handlers_->post_revoke(req);
          })

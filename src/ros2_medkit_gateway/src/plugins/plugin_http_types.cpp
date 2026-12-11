@@ -20,12 +20,17 @@
 
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/http/detail/primitives.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 
 namespace ros2_medkit_gateway {
 
 // --- PluginRequest ---
 
 PluginRequest::PluginRequest(const void * impl) : impl_(impl) {
+}
+
+const CallerIdentity * PluginRequest::caller() const {
+  return http::detail::verified_caller(*static_cast<const httplib::Request *>(impl_));
 }
 
 std::string PluginRequest::path_param(size_t index) const {
