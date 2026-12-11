@@ -4488,7 +4488,12 @@ Other extensions beyond SOVD:
   so consumers can hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly
   without enumerating entities - that address serves the fault's newest recording. To reach an
   older one, list ``/bulk-data/rosbags`` and use the descriptor ``id``. Resolution is snapshotted at event arrival; the entire
-  ``x-medkit`` object is omitted when no entity can be resolved.
+  ``x-medkit`` object is omitted when no entity can be resolved. Event ids are unique
+  across gateway restarts. When the stream cannot resume from ``Last-Event-ID`` (the id
+  was not issued by this run, or the events after it were evicted), the first frame is a
+  ``stream_reset`` event with an empty ``fault`` and a ``reason`` (``id_unknown`` or
+  ``events_evicted``): events were lost, so re-read ``GET /faults``. What is still buffered
+  after the loss is replayed after it.
 - ``/health`` - Health check with discovery pipeline diagnostics
 - ``/version-info`` - Gateway version information
 - ``/docs`` - OpenAPI capability description
@@ -4634,7 +4639,11 @@ is open only while a client is attached, because it holds one SSE client slot
 on each peer and ``sse.max_clients`` defaults to 2. Replay via
 ``Last-Event-ID`` covers this gateway's own ids: two peers number their events
 independently, so a reconnecting client resumes from what the aggregator has
-buffered rather than from each peer's own history. A request carrying
+buffered rather than from each peer's own history. A ``stream_reset`` a peer
+sends (it restarted, so the relay's cursor was unknown to it) is relayed like
+its fault events, with ``x-medkit.peer``: that peer's events were lost, so
+re-read ``GET /faults``. It is buffered, so it can arrive mid-stream or in a
+later replay, and its ``reason`` describes the peer's stream. A request carrying
 ``X-Medkit-No-Fan-Out`` is served from the local graph only, which is what
 stops a chain of aggregating gateways relaying one event round the loop.
 
