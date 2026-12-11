@@ -3538,16 +3538,21 @@ TEST(RosbagCapture, FloorPassWarnsOnceWhenTheStepFails) {
   RosbagConfig config;
   config.enabled = false;  // no ring buffer: only the floor pass runs
   config.storage_path = dir.string();
-  config.min_free_disk_mb = uint64_t{1} << 40;  // far above any disk: the floor is never met
   auto worker =
       std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline);
   auto retention =
       std::make_shared<RosbagRetention>(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["min_free_disk_mb"] = int64_t{1} << 40;  // far above any disk: the floor is never met
+  auto parsed = ros2_medkit_fault_manager::core::RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  retention->set_policy(ros2_medkit_fault_manager::core::RetentionMode::kConfigured,
+                        std::make_shared<const ros2_medkit_fault_manager::core::RetentionPolicy>(*parsed.policy));
   {
     RosbagCapture capture(node.get(), &storage, config, SnapshotConfig{}, retention, worker);
     LogCapture logs;
     worker->post("floor", [&capture]() {
-      capture.run_floor_pass(std::numeric_limits<int64_t>::max(), "", 0);
+      capture.run_floor_pass("", 0);
     });
     EXPECT_EQ(storage.removals_in_doubt, 1);
     EXPECT_EQ(logs.count_at(RCUTILS_LOG_SEVERITY_WARN), 1) << "the pass logs one WARN in all";

@@ -178,7 +178,8 @@ while no recording is stored is not detected.
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a
 `max_bags` cap, `keep_first`, `on_healed` and `on_cleared` (`keep` or `delete`) and `max_age_sec` (`active`,
 `healed`, `cleared`) per fault, from four levels: fault code, the first matching pattern of
-`pattern_order`, severity, defaults. They are read at startup and validated. Each fault code keeps at most its
+`pattern_order`, severity, defaults. They are read at startup and validated, and each one given at startup can be
+changed while the node runs (see below). Each fault code keeps at most its
 rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
 `max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
 the fault code still stored. A heal deletes a fault's recordings with `on_healed: delete` (default `keep`; HEALED
@@ -201,14 +202,15 @@ recordings are deleted one at a time in eviction order, and the free space is me
 the size a recording is listed with is not used. A recording on another filesystem (an earlier `storage_path` on
 another disk, with the database kept) is never deleted by the floor: that frees nothing it measures. Nor is one
 whose directory or parent the fault manager cannot write to (another owner, a read-only filesystem): its rows stay.
-A recording whose directory does not exist frees nothing: a pass drops its rows without measuring and goes on, and
-it does not let a new recording start below the floor. A directory that cannot be looked up for another reason (a
-parent that cannot be searched) may still exist: the floor skips it and keeps its rows. A pass ends after a removal
-that failed, or after which the free blocks (`f_bfree`, root reserve included, so a removal below the reserve still
-counts) did not go up (btrfs and ZFS free space late, a download holds its file open); the next pass carries on. On
-a filesystem where removing a recording frees no space (snapshots that include `storage_path`, hard links to its
-files), keep the floor off: each pass removes a recording and gains nothing. A removal that fails for another reason
-(`EBUSY`, an unwritable subdirectory) loses that recording's rows, one recording per pass at most. A pass runs on
+A recording whose directory does not exist frees nothing: while the storage is available a pass drops its rows
+without measuring and goes on, and it does not let a new recording start below the floor. A directory that cannot be
+looked up for another reason (a parent that cannot be searched) may still exist: the floor skips it and keeps its
+rows. A pass ends after a removal that failed, or after which the free blocks (`f_bfree`, root reserve included, so a
+removal below the reserve still counts) did not go up (btrfs and ZFS free space late, a download holds its file
+open); the next pass carries on. On a filesystem where removing a recording frees no space (snapshots that include
+`storage_path`, hard links to its files), keep the floor off: each pass removes a recording and gains nothing. A
+removal that fails for another reason (`EBUSY`, an unwritable subdirectory) loses that recording's rows, one recording
+per pass at most. A pass runs on
 the retention worker after each store that kept its recording, at its priority (never deleting a higher one or one
 of its priority created after it; the new recording goes last and is then dropped), and in the periodic job with
 no priority limit. A new recording below the floor with nothing of its priority or lower on that filesystem to
@@ -230,6 +232,22 @@ evicts the oldest recordings first.
 A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
 running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
 `config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
+
+A retention parameter given at startup can be set while the node runs, for example with
+`PUT /api/v1/apps/fault_manager/configurations/snapshots.rosbag.retention.fault_codes.MOTOR_OVERHEAT.priority` on
+the gateway. `min_free_disk_mb` and `sweep_interval_sec` always exist (defaults 0 and 60); the rules follow the
+parameters given at startup or changed since. Adding or removing a rule needs a restart: another key is not
+declared (400). A change is validated as the whole configuration with the same parser as at startup and refused
+(400, the reason names each new error) when it adds an error; nothing changes then. An accepted valid change is used
+at once and a job on the retention worker applies it to the stored recordings: a lower `max_bags` trims the code's
+recordings, an `on_cleared` or `on_healed` that became `delete` removes the recordings of faults already CLEARED or
+HEALED, and a changed max age, floor or interval sets the periodic job and runs the passes that are on: the age pass
+when a max age is set, the floor pass when the floor is above 0; no other change runs a pass. A floor pass that
+already runs takes a new floor at its next step. The job ends with `Rosbag retention change applied` (INFO). After a failure a failing pass logs its
+own WARN and the job one summary WARN naming what was not applied; the parameter keeps its value, and setting it again
+retries. In degrade each invalid value can be repaired on its own; the change that leaves no error ends degrade and
+clears `ROSBAG_RETENTION_CONFIG_INVALID`. With rosbag capture off a change is validated and not used. A value cannot
+be unset, a set that also holds other parameters is refused, and a change is lost at restart.
 
 ### Storage Backends
 

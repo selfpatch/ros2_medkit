@@ -341,6 +341,11 @@ endif()
     # A heal whose read after the commit loses the connection deletes its recordings at the next report.
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py
       TIMEOUT 300 LABELS "integration")
+
+    # A runtime retention change whose apply fails while the server is unreachable, and the same value set
+    # again once it answers.
+    medkit_add_launch_test(test_retention_runtime_pg test/integration/test_retention_runtime_pg.test.py
+      TIMEOUT 300 LABELS "integration")
   endif()
 
   # Launches without snapshots.rosbag.format, so the parameter default (mcap)

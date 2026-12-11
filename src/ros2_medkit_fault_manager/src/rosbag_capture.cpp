@@ -359,7 +359,6 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
   if (!retention_ || !retention_worker_) {
     throw std::invalid_argument("RosbagCapture requires a retention and a retention worker");
   }
-  floor_bytes_ = mib_to_bytes(config_.min_free_disk_mb);
   if (const char * capacity_file = std::getenv(kTestCapacityEnv); capacity_file != nullptr && *capacity_file != '\0') {
     capacity_file_ = capacity_file;
     RCLCPP_WARN(node_->get_logger(),
@@ -1821,61 +1820,55 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   return true;
 }
 
+uint64_t RosbagCapture::floor_bytes() const {
+  const auto state = retention_->policy_state();
+  return state->policy ? mib_to_bytes(static_cast<uint64_t>(state->policy->min_free_disk_mb())) : uint64_t{0};
+}
+
 void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns) {
-  if (floor_bytes_ == 0) {
+  if (floor_bytes() == 0) {
     return;
   }
-  // Without its priority the pass could delete a recording above it: none is posted, the periodic pass runs later.
-  try {
-    const int64_t priority = retention_->recording_priority(recording_id);
-    // The worker is drained before this capture is destroyed (see the constructor).
-    retention_worker_->post("floor", [this, priority, recording_id, created_at_ns]() {
-      run_floor_pass(priority, recording_id, created_at_ns);
-    });
-  } catch (const std::exception & e) {
-    RCLCPP_WARN(node_->get_logger(), "No free-space pass after storing '%s': %s", recording_id.c_str(), e.what());
-  } catch (...) {
-    RCLCPP_WARN(node_->get_logger(), "No free-space pass after storing '%s': unknown exception", recording_id.c_str());
-  }
+  // The worker is drained before this capture is destroyed (see the constructor).
+  retention_worker_->post("floor", [this, recording_id, created_at_ns]() {
+    run_floor_pass(recording_id, created_at_ns);
+  });
 }
 
 bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
-  if (floor_bytes_ == 0) {
+  const uint64_t floor = floor_bytes();
+  if (floor == 0) {
     return true;
   }
   const auto space = measure_free_space();
-  if (!space || space->available >= floor_bytes_) {
+  if (!space || space->available >= floor) {
     return true;
   }
-  int64_t priority = 0;
+  core::SpaceScope unreclaimable;
   try {
-    priority = retention_->fault_priority(fault_code);
+    list_unreclaimable(unreclaimable);
   } catch (const std::exception & e) {
-    RCLCPP_WARN(node_->get_logger(), "Could not read fault '%s' for the min_free_disk_mb check; recording it: %s",
+    RCLCPP_WARN(node_->get_logger(),
+                "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
                 fault_code.c_str(), e.what());
     return true;
   } catch (...) {
     RCLCPP_WARN(node_->get_logger(),
-                "Could not read fault '%s' for the min_free_disk_mb check; recording it: unknown exception",
+                "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: unknown "
+                "exception",
                 fault_code.c_str());
     return true;
   }
-  core::SpaceScope scope;
-  scope.priority_limit = priority;
-  try {
-    list_unreclaimable(scope);
-  } catch (...) {
-    return true;  // as a failed read of has_space_candidate()
-  }
-  if (retention_->has_space_candidate(scope)) {
+  if (retention_->has_space_candidate_for_fault(fault_code, unreclaimable.other_device_paths,
+                                                unreclaimable.unremovable_paths, unreclaimable.missing_paths)) {
     return true;
   }
   RCLCPP_INFO(node_->get_logger(),
               "Not recording fault '%s': the free space under the storage path is %llu bytes, below "
-              "snapshots.rosbag.retention.min_free_disk_mb (%llu bytes), and no recording of priority %lld or lower "
+              "snapshots.rosbag.retention.min_free_disk_mb (%llu bytes), and no recording of its priority or lower "
               "on that file system can be deleted; the buffered history stays for the next fault",
               fault_code.c_str(), static_cast<unsigned long long>(space->available),
-              static_cast<unsigned long long>(floor_bytes_), static_cast<long long>(priority));
+              static_cast<unsigned long long>(floor));
   return false;
 }
 
@@ -1938,39 +1931,44 @@ std::optional<RosbagCapture::FreeSpace> RosbagCapture::measure_free_space() cons
   return FreeSpace{static_cast<uint64_t>(space.available), saturated_int64(static_cast<uint64_t>(space.free))};
 }
 
-void RosbagCapture::run_floor_pass(int64_t priority_limit, const std::string & new_recording_id,
-                                   int64_t new_created_at_ns) {
-  if (floor_bytes_ == 0) {
-    return;
+bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns) {
+  uint64_t floor = floor_bytes();
+  if (floor == 0) {
+    return true;
   }
   // Measured after each removal, never estimated: the listed size of a recording is not what deleting it frees.
   size_t removed = 0;
   bool exhausted = false;
-  bool read_failed = false;
+  bool storage_failed = false;
   core::SpaceScope scope;
-  scope.priority_limit = priority_limit;
   scope.own_recording_id = new_recording_id;
   scope.own_created_at_ns = new_created_at_ns;
   auto space = measure_free_space();
-  if (space && space->available < floor_bytes_) {
+  // Read at each step: a runtime change of min_free_disk_mb applies to the next step of this pass.
+  const auto below_floor = [this, &floor, &space]() {
+    floor = floor_bytes();
+    return space && space->available < floor;
+  };
+  if (below_floor()) {
     // Once per pass: a recording stored during the pass is written under the storage path.
     try {
       list_unreclaimable(scope);
     } catch (const std::exception & e) {
-      read_failed = true;
+      storage_failed = true;
       RCLCPP_WARN(node_->get_logger(),
                   "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: %s",
                   e.what());
     } catch (...) {
-      read_failed = true;
+      storage_failed = true;
       RCLCPP_WARN(node_->get_logger(),
                   "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: "
                   "unknown exception");
     }
   }
-  while (!read_failed && space && space->available < floor_bytes_) {
+  while (!storage_failed && below_floor()) {
     const auto step = retention_->evict_one_for_space(scope);
     if (step.result == core::SpaceStep::Result::kFailed) {
+      storage_failed = true;
       break;  // the step logged its WARN
     }
     if (step.result == core::SpaceStep::Result::kNoCandidate) {
@@ -1995,13 +1993,13 @@ void RosbagCapture::run_floor_pass(int64_t priority_limit, const std::string & n
                     "bytes free, the floor is %llu bytes). It could not be removed (%s); the directory stays, "
                     "unreachable and uncounted",
                     freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor_bytes_), ec.message().c_str());
+                    static_cast<unsigned long long>(floor), ec.message().c_str());
       } else {
         RCLCPP_WARN(node_->get_logger(),
                     "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
                     "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
                     freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor_bytes_));
+                    static_cast<unsigned long long>(floor));
       }
     }
     // The failed removal logged its WARN, and its rows are gone. The pass ends, so no other row goes.
@@ -2021,21 +2019,22 @@ void RosbagCapture::run_floor_pass(int64_t priority_limit, const std::string & n
                   "Rosbag free-space pass ended below snapshots.rosbag.retention.min_free_disk_mb (%llu bytes) with "
                   "%llu bytes free: the measured free space did not go up after removing a recording; the next "
                   "pass carries on",
-                  static_cast<unsigned long long>(floor_bytes_), static_cast<unsigned long long>(space->available));
+                  static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
       break;
     }
   }
-  const bool met = space && space->available >= floor_bytes_;
+  const bool met = space && space->available >= floor;
   if (exhausted) {
     RCLCPP_WARN(node_->get_logger(),
                 "Rosbag free-space pass stopped below snapshots.rosbag.retention.min_free_disk_mb (%llu bytes) with "
                 "%llu bytes free: no recording that this pass may delete is left",
-                static_cast<unsigned long long>(floor_bytes_), static_cast<unsigned long long>(space->available));
+                static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
   }
   const std::string free_text = space ? std::to_string(space->available) : "unknown";
   RCLCPP_DEBUG(node_->get_logger(), "floor pass: removed=%zu free=%s floor=%llu met=%s source=%s", removed,
-               free_text.c_str(), static_cast<unsigned long long>(floor_bytes_), met ? "true" : "false",
+               free_text.c_str(), static_cast<unsigned long long>(floor), met ? "true" : "false",
                capacity_file_.empty() ? "filesystem" : "test-capacity");
+  return !storage_failed && space.has_value();
 }
 
 void RosbagCapture::arm_post_fault_timer() {

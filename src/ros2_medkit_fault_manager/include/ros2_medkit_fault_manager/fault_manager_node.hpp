@@ -174,9 +174,25 @@ class FaultManagerNode : public rclcpp::Node {
   /// Declare every startup parameter and read it into a config, unvalidated.
   core::FaultManagerConfig declare_config();
 
-  /// Declare every \`snapshots.rosbag.retention.*\` override as a read-only parameter holding its own value.
-  /// Returns the values keyed relative to that prefix.
+  /// Declare every \`snapshots.rosbag.retention.*\` override as a dynamically typed parameter holding its own value,
+  /// and min_free_disk_mb and sweep_interval_sec with their defaults when not given. Returns the given values keyed
+  /// relative to that prefix.
   core::FlatParams declare_retention_params();
+
+  /// The on-set callback of every parameter. Names outside the retention prefix pass; a set that mixes them with
+  /// retention names is refused. A set of retention names is validated as the whole candidate configuration and
+  /// refused when it adds an error; an accepted valid candidate is published at once and a job applies it to the
+  /// stored recordings. No storage or file system call.
+  rcl_interfaces::msg::SetParametersResult on_retention_params_set(const std::vector<rclcpp::Parameter> & parameters);
+
+  /// The worker job of an accepted change: lowered caps, status actions that became delete and, when a max age, the
+  /// floor or the interval changed, the periodic job and one sweep and floor pass. Compares @p next with the state
+  /// last applied in full; a failure logs one summary WARN and keeps that state, so the same change set again
+  /// retries.
+  void apply_retention_change(const std::shared_ptr<const core::RetentionPolicyState> & next);
+
+  /// One sweep pass and one floor pass on the policy snapshot. Returns the names of the passes that failed.
+  std::vector<std::string> run_retention_passes();
 
   /// Validate the retention parameters and keep the policy, or degrade. Throws on a shifted key.
   void configure_retention(const core::FlatParams & params);
@@ -266,8 +282,8 @@ class FaultManagerNode : public rclcpp::Node {
 
   /// One pass of the age sweep, on the retention worker: the rows go under the retention mutex,
   /// the directories after it is released. Logs `retention sweep: now=<ns> removed=<links>`, with
-  /// the time the pass decided with.
-  void sweep_expired_recordings();
+  /// the time the pass decided with. False when the storage failed.
+  bool sweep_expired_recordings();
 
   /// Create snapshot configuration from the validated config
   SnapshotConfig create_snapshot_config();
@@ -296,12 +312,23 @@ class FaultManagerNode : public rclcpp::Node {
 
   core::FaultManagerConfig config_;  ///< Validated startup configuration
 
-  /// Parsed retention rules. Null when none are configured, when rosbag is off or when degraded.
+  /// Parsed retention rules. Null when none are configured, when rosbag is off or when degraded. Executor only; the
+  /// worker reads the snapshot RosbagRetention publishes.
   std::shared_ptr<const core::RetentionPolicy> retention_policy_;
   bool retention_degraded_{false};  ///< The retention parameters are invalid: the rules are not used.
   std::string retention_fault_description_;
-  /// The startup report (degraded) or clear (valid or no rules) of the own fault is not done yet.
+  /// The report (degraded) or clear (valid or no rules) of the own fault is not done yet: set at startup and by a
+  /// change that ends degrade.
   bool retention_startup_pending_{true};
+  /// Retention keys, relative to the prefix, given at startup or changed since. Only these reach the parser.
+  std::set<std::string> retention_given_;
+  /// The policy state the worker applied last in full: caps, status actions and passes. Read and written on the
+  /// worker.
+  std::shared_ptr<const core::RetentionPolicyState> applied_retention_;
+  /// The interval of the periodic job set on the worker, unset when it is off. Written before the change callback
+  /// is registered, then only on the worker.
+  std::optional<int64_t> periodic_interval_sec_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr retention_params_handle_;
   /// Codes recorded under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
   std::set<std::string> retention_candidates_;
   /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
