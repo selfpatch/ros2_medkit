@@ -308,9 +308,9 @@ migrations are one transaction too, so a startup that fails part way leaves the 
 PostgreSQL runs each method in one ``run_in_transaction``. The in-memory storage changes its state
 only in steps that cannot throw, or puts it back. A read that fails throws too: an empty result
 or ``nullopt`` means that nothing matches, never that the read failed. In SQLite,
-``SqliteStatement::step_row()`` makes every read tell ``SQLITE_DONE`` from an error. The one
-exception is the check whether a bag is still referenced: it runs after a commit, and a failed
-check keeps the bag. The audit log follows the same rule with ``Stmt::step_row()``: a failed read
+``SqliteStatement::step_row()`` makes every read tell ``SQLITE_DONE`` from an error. A failed
+check whether a bag is still referenced throws too; a mutator that unlinks after its commit keeps
+the directory then. The audit log follows the same rule with ``Stmt::step_row()``: a failed read
 of the chain head stops the start, a failed read in the rotation counts as a rotation failure, and
 ``read()``, ``record_count()`` and ``verify()`` throw instead of answering.
 
@@ -628,3 +628,22 @@ published, the writer is being created - directory creation plus a storage-backe
 Messages arriving in that interval take the buffering path rather than the new bag, so a
 post-fault-only recording can miss its first few milliseconds. They are not lost; they
 stay in the ring buffer and serve the next fault as pre-history.
+
+Rosbag storage primitive
+""""""""""""""""""""""""
+
+``FaultStorage::apply_rosbag_changes(RosbagChangeSet)`` changes the rosbag rows of every backend
+in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`` drops links, and
+``remove_recordings`` drops every link of a recording id. It applies no per-fault cap and never
+unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
+removed, once, so the caller decides what happens to the directory. A throw leaves every row as
+it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
+under the mutex in memory. A failed reference check keeps the directory: here it throws, and in
+the mutators that unlink after their commit the directory stays (SQLite logs a warning).
+
+A set must not insert and remove the same link, directly or through ``remove_recordings`` of an
+inserted row's recording id. The call throws ``std::invalid_argument`` before it changes a row.
+With that rule, applying a set twice leaves the same rows and the second call returns no
+orphaned paths.
+
+Production code does not call it yet. The six existing rosbag mutators keep serving the node.

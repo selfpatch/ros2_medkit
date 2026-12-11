@@ -170,6 +170,8 @@ std::optional<std::string> CapabilityGenerator::generate_serialized(const std::s
     }
     PeerQueryScope(const PeerQueryScope &) = delete;
     PeerQueryScope & operator=(const PeerQueryScope &) = delete;
+    PeerQueryScope(PeerQueryScope &&) = delete;
+    PeerQueryScope & operator=(PeerQueryScope &&) = delete;
   } scope(auth_header);
 
   auto result = generate_impl(base_path);
@@ -957,8 +959,11 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
       if (item_ids.ambiguous(item_id)) {
         continue;
       }
-      emit(one_item ? sibling_key : collection_path + "/" + item_id,
-           path_builder.build_operation_item(entity_path, op));
+      std::string key = one_item ? sibling_key : collection_path;
+      if (!one_item) {
+        key.append("/").append(item_id);
+      }
+      emit(key, path_builder.build_operation_item(entity_path, op));
     }
   };
   for (const auto & svc : ops.services) {
@@ -1233,7 +1238,7 @@ bool CapabilityGenerator::validate_entity_hierarchy(const ResolvedPath & resolve
 
 std::string CapabilityGenerator::build_server_url() const {
   std::string host = server_host_;
-  const int port = static_cast<int>(server_port_);
+  const int port = static_cast<int>(server_port_.load());
 
   // Use localhost for display if bound to all interfaces
   if (host == "0.0.0.0") {

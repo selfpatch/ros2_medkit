@@ -18,19 +18,15 @@
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
-#include <arpa/inet.h>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <netinet/in.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 #include "../src/openapi/route_registry.hpp"
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
@@ -60,36 +56,6 @@ using ros2_medkit_msgs::msg::Fault;
 using ros2_medkit_msgs::msg::FaultEvent;
 
 namespace {
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    close(sock);
-    return 0;
-  }
-
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
 
 FaultEvent make_fault_event(const std::string & event_type, const std::string & fault_code, int32_t sec,
                             uint32_t nanosec = 0) {
@@ -175,9 +141,6 @@ class SSEFaultHandlerTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    int server_port = reserve_local_port();
-    ASSERT_NE(server_port, 0);
-
     // Per-test fault_manager namespace gives every TEST_F a unique events
     // topic (/test<N>/fault_manager/events). Without this, all tests share
     // /fault_manager/events, so a stale publisher/subscription in the same
@@ -185,7 +148,7 @@ class SSEFaultHandlerTest : public ::testing::Test {
     // alongside other gateway test binaries.
     const int test_id = test_counter_++;
     auto options = rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(false).parameter_overrides({
-        {"server.port", server_port},
+        {"server.port", 0},
         {"fault_manager.namespace", "test" + std::to_string(test_id)},
     });
 

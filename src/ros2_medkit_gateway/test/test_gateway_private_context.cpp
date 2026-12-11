@@ -16,16 +16,10 @@
 // initialise the default one. Only a host process can do that, so this test is
 // in-process: the shipped gateway always initialises the default context.
 
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,30 +42,7 @@ using ros2_medkit_gateway::ros2_common::Ros2SubscriptionExecutor;
 using std::chrono_literals::operator""ms;
 using std::chrono_literals::operator""s;
 
-namespace {
-
-int reserve_local_port() {
-  const int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "socket: " << std::strerror(errno);
-    return 0;
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  socklen_t addr_len = sizeof(addr);
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
-      getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    ADD_FAILURE() << "bind/getsockname: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-  close(sock);
-  return ntohs(addr.sin_port);
-}
-
-}  // namespace
+namespace {}  // namespace
 
 TEST(GatewayPrivateContext, RosPathsWorkWithoutTheDefaultContext) {
   ASSERT_FALSE(rclcpp::ok()) << "the default context must stay uninitialised";
@@ -107,7 +78,7 @@ TEST(GatewayPrivateContext, RosPathsWorkWithoutTheDefaultContext) {
 
   rclcpp::NodeOptions options = on_context;
   options.append_parameter_override("server.host", std::string("127.0.0.1"));
-  options.append_parameter_override("server.port", reserve_local_port());
+  options.append_parameter_override("server.port", 0);
   options.append_parameter_override("refresh_interval_ms", 60000);
   std::shared_ptr<GatewayNode> gateway;
   try {

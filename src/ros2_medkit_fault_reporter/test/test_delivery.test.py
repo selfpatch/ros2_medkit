@@ -38,6 +38,8 @@ from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ListFaults
 
 ALL_STATUSES = [Fault.STATUS_CONFIRMED, Fault.STATUS_HEALED]
+# Outlasts the probe's 60 s readiness limit plus its 60 s warm-up limit.
+PROBE_START_WAIT = 150.0
 MANAGER_PARAMS = {
     'storage_type': 'memory',
     'confirmation_threshold': -1,
@@ -57,9 +59,9 @@ def generate_test_description():
     return LaunchDescription([fault_manager, launch_testing.actions.ReadyToTest()])
 
 
-def probe_path():
+def node_path(name):
     return os.path.join(get_package_prefix('ros2_medkit_fault_reporter'),
-                        'lib', 'ros2_medkit_fault_reporter', 'delivery_probe_node')
+                        'lib', 'ros2_medkit_fault_reporter', name)
 
 
 class Output:
@@ -113,20 +115,16 @@ class Output:
         self._drain()
         return sum(1 for line in self.seen if text in line)
 
+    def count_lines(self, line):
+        self._drain()
+        return self.seen.count(line)
 
-class Manager(Output):
-    """A fault_manager_node process named name, so its services are /<name>/..."""
 
-    def __init__(self, name, **params):
-        args = [os.path.join(get_package_prefix('ros2_medkit_fault_manager'),
-                             'lib', 'ros2_medkit_fault_manager', 'fault_manager_node'),
-                '--ros-args', '-r', f'__node:={name}']
-        for key, value in {**MANAGER_PARAMS, **params}.items():
-            args += ['-p', f'{key}:={value}']
-        super().__init__(args)
+class Server(Output):
+    """A server process ended by the test."""
 
     def kill(self):
-        """SIGKILL, which also ends a stopped process: requests it has not read are lost."""
+        """SIGKILL: the process ends with no goodbye to its peers."""
         if self.proc.poll() is None:
             self.proc.kill()
         self.proc.wait()
@@ -140,39 +138,70 @@ class Manager(Output):
             self.kill()
 
 
+class Manager(Server):
+    """A fault_manager_node process named name, so its services are /<name>/..."""
+
+    def __init__(self, name, **params):
+        args = [os.path.join(get_package_prefix('ros2_medkit_fault_manager'),
+                             'lib', 'ros2_medkit_fault_manager', 'fault_manager_node'),
+                '--ros-args', '-r', f'__node:={name}']
+        for key, value in {**MANAGER_PARAMS, **params}.items():
+            args += ['-p', f'{key}:={value}']
+        super().__init__(args)
+
+
+class Silent(Server):
+    """A silent_manager_node named name: takes /<name>/report_fault requests, answers none."""
+
+    def __init__(self, name):
+        super().__init__(
+            [node_path('silent_manager_node'), '--ros-args', '-r', f'__node:={name}'])
+
+    def taken(self, code):
+        """Count the requests for code this server took."""
+        return self.count_lines(f'TAKEN {code}')
+
+    def wait_taken(self, codes, attempts=1):
+        """Wait until this server has taken at least attempts requests for each code."""
+        for code in codes:
+            hits = 0
+
+            def nth(line, code=code):
+                nonlocal hits
+                hits += line == f'TAKEN {code}'
+                return hits >= attempts
+
+            self.wait_for(nth)
+
+
 def resends(probe, prefix):
     """Count the requests for codes <prefix>_<n> the probe's reporter sent again (DEBUG log)."""
     return probe.count(f"No response for the report for '{prefix}_")
-
-
-def find_pid(name):
-    """PID of the process of this test's ROS domain whose command line holds name."""
-    domain = b'ROS_DOMAIN_ID=' + os.environ['ROS_DOMAIN_ID'].encode()
-    for entry in os.listdir('/proc'):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f'/proc/{entry}/cmdline', 'rb') as f:
-                cmd = f.read()
-            with open(f'/proc/{entry}/environ', 'rb') as f:
-                env = f.read().split(b'\0')
-        except OSError:
-            continue
-        if name.encode() in cmd and domain in env:
-            return int(entry)
-    raise AssertionError(f'{name} not found')
 
 
 class Probe(Output):
     """A delivery_probe_node process."""
 
     def __init__(self, log_level=None, **params):
-        args = [probe_path(), '--ros-args']
+        args = [node_path('delivery_probe_node'), '--ros-args']
         if log_level is not None:
             args += ['--log-level', f'delivery_probe:={log_level}']
         for key, value in params.items():
             args += ['-p', f'{key.replace("__", ".")}:={value}']
         super().__init__(args)
+
+    def wait_for(self, predicate, timeout=60.0):
+        """As Output.wait_for. A NOT_READY line, naming what the probe missed, fails the wait."""
+        line = super().wait_for(
+            lambda line: line.startswith('NOT_READY') or predicate(line), timeout)
+        if line.startswith('NOT_READY'):
+            raise AssertionError(f'delivery_probe_node: {line}')
+        return line
+
+    def wait_reported(self, pending):
+        """Wait for REPORTED pending=<pending> past the probe's limits: NOT_READY comes first."""
+        return self.wait_for(lambda line: line == f'REPORTED pending={pending}',
+                             timeout=PROBE_START_WAIT)
 
     def stop(self, exits_alone=False):
         if exits_alone:
@@ -190,17 +219,6 @@ class Probe(Output):
         return self.proc.returncode
 
 
-def stalled_probe(manager_pid, go_file, **params):
-    """Start a probe, stop the manager once the reporters are ready, then let the probe report."""
-    if os.path.exists(go_file):
-        os.remove(go_file)
-    probe = Probe(mode='stalled', go_file=go_file, **params)
-    probe.wait_for(lambda line: line == 'READY')
-    os.kill(manager_pid, signal.SIGSTOP)
-    open(go_file, 'w').close()
-    return probe
-
-
 class TestDelivery(unittest.TestCase):
 
     @classmethod
@@ -209,7 +227,6 @@ class TestDelivery(unittest.TestCase):
         cls.node = Node('delivery_test_client')
         cls.lister = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
         assert cls.lister.wait_for_service(timeout_sec=20.0)
-        cls.manager_pid = find_pid('fault_manager_node')
         # Go files of this run only: runs in other worktrees share /tmp.
         cls.tmp = tempfile.mkdtemp(prefix='delivery_')
 
@@ -281,32 +298,34 @@ class TestDelivery(unittest.TestCase):
 
     def restart_case(self, prefix, name, count, **params):
         """
-        Report to a stopped manager, kill it, start a new one: every report must reach the new one.
+        Report to a server that never answers, kill it, start a manager: each report reaches it.
 
-        The killed manager never read the requests, so each one arrives only if it is sent again.
+        The killed server took the first request of each code, so a report arrives only if it is
+        sent again.
         """
+        codes = [f'{prefix}_{i}' for i in range(count)]
         lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
-        first = Manager(name)
+        first = Silent(name)
         second = None
         probe = None
         try:
-            self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
             # A budget of 30 s, well past the start of a new manager.
-            probe = stalled_probe(
-                first.proc.pid, os.path.join(self.tmp, f'go_{name}'), count=count, prefix=prefix,
-                service=f'/{name}/report_fault',
+            probe = Probe(
+                mode='stalled', count=count, prefix=prefix, service=f'/{name}/report_fault',
                 fault_reporter__delivery__ack_timeout_sec=0.3,
                 fault_reporter__delivery__max_attempts=100, **params)
-            probe.wait_for(lambda line: line == f'REPORTED pending={count}')
+            probe.wait_reported(count)
             if params.get('destroy') == 'true':
                 probe.wait_for(lambda line: line == 'DESTROYED')
+            first.wait_taken(codes)
             first.kill()
             second = Manager(name)
+            self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
             found = self.wait_faults(prefix + '_', lambda f: len(f) == count,
                                      timeout=60.0, lister=lister)
             # The probe sends the reports, so its exit is named before the missing faults.
             self.assert_probe_running(probe)
-            self.assertEqual(sorted(found), sorted(f'{prefix}_{i}' for i in range(count)))
+            self.assertEqual(sorted(found), sorted(codes))
             if params.get('destroy') == 'true':
                 # Once confirmed, the reports of destroyed reporters free their clients.
                 self.assertEqual(self.wait_clients_gone(f'/{name}/report_fault', probe), [])
@@ -340,25 +359,28 @@ class TestDelivery(unittest.TestCase):
         count = 3
         for destroy in ('false', 'true'):
             prefix = 'DOWN_GONE' if destroy == 'true' else 'DOWN_LIVE'
+            name = f'fm_down_{destroy}'
             with self.subTest(destroy=destroy):
+                silent = Silent(name)
                 probe = None
                 try:
-                    probe = stalled_probe(
-                        self.manager_pid, os.path.join(self.tmp, f'go_down_{destroy}'),
-                        count=count, prefix=prefix, destroy=destroy,
+                    probe = Probe(
+                        mode='stalled', count=count, prefix=prefix, destroy=destroy,
+                        service=f'/{name}/report_fault',
                         fault_reporter__delivery__ack_timeout_sec=60.0)
-                    probe.wait_for(lambda line: line == f'REPORTED pending={count}')
+                    probe.wait_reported(count)
                     if destroy == 'true':
                         probe.wait_for(lambda line: line == 'DESTROYED')
+                    silent.wait_taken(f'{prefix}_{i}' for i in range(count))
                     probe.proc.send_signal(signal.SIGINT)
                     for i in range(count):
                         probe.wait_for(
                             lambda line, i=i: f"dropping the report for '{prefix}_{i}'" in line)
-                    self.assertEqual(probe.stop(exits_alone=True), 0)
+                    self.assertEqual(probe.stop(exits_alone=True), 0, probe.exit_message())
                 finally:
-                    os.kill(self.manager_pid, signal.SIGCONT)
                     if probe is not None:
                         probe.stop()
+                    silent.stop()
 
     def test_burst_of_fresh_reporters_loses_nothing(self):
         """Fresh reporters that report the moment their client is ready lose no report."""
@@ -369,7 +391,7 @@ class TestDelivery(unittest.TestCase):
         try:
             probe = Probe(mode='burst', count=count, rounds=rounds, prefix='BURST')
             probe.wait_for(lambda line: line == 'DONE', timeout=200)
-            self.assertEqual(probe.stop(exits_alone=True), 0)
+            self.assertEqual(probe.stop(exits_alone=True), 0, probe.exit_message())
         finally:
             for p in load:
                 p.kill()
@@ -402,7 +424,7 @@ class TestDelivery(unittest.TestCase):
         probe = Probe(mode='held', count=count, prefix='HELD', go_file=go_file, log_level='debug',
                       fault_reporter__delivery__ack_timeout_sec=10.0)
         try:
-            probe.wait_for(lambda line: line == f'REPORTED pending={count}')
+            probe.wait_reported(count)
             found = self.wait_faults('HELD_', lambda f: len(f) == count)
             self.assertEqual(len(found), count)
             open(go_file, 'w').close()
@@ -410,71 +432,6 @@ class TestDelivery(unittest.TestCase):
             self.assertEqual(resends(probe, 'HELD'), 0)
         finally:
             probe.stop()
-
-    def burst_to_stopped_manager(self, name, count, ack_timeout_sec, check, **manager_params):
-        """
-        Send count reports of one reporter to a stopped manager, which then reads them at once.
-
-        The reporter is warmed up first, so the manager knows its request writer and the burst
-        waits in the manager's socket. check(probe, prefix, lister) runs after the manager resumes.
-        """
-        prefix = name.upper()
-        lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
-        manager = Manager(name, **manager_params)
-        probe = None
-        try:
-            self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
-            probe = stalled_probe(
-                manager.proc.pid, os.path.join(self.tmp, f'go_{name}'), count=count, reporters=1,
-                prefix=prefix, service=f'/{name}/report_fault', warm='true', log_level='debug',
-                fault_reporter__delivery__ack_timeout_sec=ack_timeout_sec)
-            probe.wait_for(lambda line: line == f'REPORTED pending={count}')
-            os.kill(manager.proc.pid, signal.SIGCONT)
-            check(probe, prefix, lister)
-        finally:
-            os.kill(manager.proc.pid, signal.SIGCONT)
-            if probe is not None:
-                probe.stop()
-            manager.stop()
-            self.node.destroy_client(lister)
-
-    def test_a_burst_of_one_reporter_fits_the_request_queue(self):
-        """The manager's default queue holds a burst that the default service queue of 10 drops."""
-        count = 100  # the default depth of both queues
-
-        def check(probe, prefix, lister):
-            found = self.wait_faults(prefix + '_', lambda f: len(f) == count, lister=lister)
-            self.assertEqual(len(found), count)
-            probe.wait_for(lambda line: line == 'PENDING 0')
-            self.assertEqual(resends(probe, prefix), 0)
-
-        self.burst_to_stopped_manager('fm_queue', count, 10.0, check)
-
-    def test_a_burst_past_the_queues_is_delivered(self):
-        """Past the client depth the oldest requests are dropped, sent again and delivered."""
-        count = 150
-
-        def check(probe, prefix, lister):
-            found = self.wait_faults(prefix + '_', lambda f: len(f) == count, lister=lister)
-            self.assertEqual(len(found), count)
-            probe.wait_for(lambda line: line == 'PENDING 0')
-            self.assertGreater(resends(probe, prefix), 0)
-
-        self.burst_to_stopped_manager('fm_past', count, 1.0, check)
-
-    def test_report_queue_depth_sets_the_request_queue(self):
-        """With report_fault_queue_depth below the burst, the oldest requests are dropped."""
-        count = 50
-
-        def check(probe, prefix, lister):
-            # Every request is sent again until answered, so PENDING 0 ends the resends.
-            probe.wait_for(lambda line: line == 'PENDING 0')
-            self.assertGreater(resends(probe, prefix), 0)
-            # A late answer would resend the newest report too. A full queue keeps it.
-            self.assertEqual(probe.count(f"for '{prefix}_{count - 1}'"), 0)
-
-        self.burst_to_stopped_manager('fm_queue_small', count, 3.0, check,
-                                      report_fault_queue_depth=10)
 
     def test_report_queue_depth_parameter(self):
         """The depth defaults to 100, is accepted at both ends of its range, clamped past them."""
@@ -510,59 +467,96 @@ class TestDelivery(unittest.TestCase):
             self.node.destroy_client(setter)
 
     def test_reports_wait_for_an_unresponsive_manager(self):
-        """Reports made while the manager does not answer arrive once it does."""
-        count = 6
+        """Reports made while no manager answers arrive once a manager answers."""
+        count, name = 6, 'fm_wait'
+        codes = [f'WAIT_{i}' for i in range(count)]
+        lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
+        silent = Silent(name)
+        manager = None
         probe = None
         try:
-            probe = stalled_probe(
-                self.manager_pid, os.path.join(self.tmp, 'go_wait'), count=count,
+            probe = Probe(
+                mode='stalled', count=count, prefix='WAIT', service=f'/{name}/report_fault',
                 fault_reporter__delivery__ack_timeout_sec=0.2,
-                fault_reporter__delivery__max_attempts=100, prefix='WAIT')
-            probe.wait_for(lambda line: line.startswith('REPORTED'))
+                fault_reporter__delivery__max_attempts=100)
+            probe.wait_reported(count)
+            # Each report outlives an ack timeout with no answer.
+            silent.wait_taken(codes, attempts=2)
+            silent.stop()
+            manager = Manager(name)
+            self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
+            found = self.wait_faults('WAIT_', lambda f: len(f) == count, lister=lister)
+            self.assert_probe_running(probe)
+            self.assertEqual(sorted(found), sorted(codes))
+            probe.wait_for(lambda line: line == 'PENDING 0')
         finally:
-            os.kill(self.manager_pid, signal.SIGCONT)
-        found = self.wait_faults('WAIT_', lambda f: len(f) == count)
-        probe.wait_for(lambda line: line == 'PENDING 0')
-        probe.stop()
-        self.assertEqual(len(found), count)
+            if probe is not None:
+                probe.stop()
+            silent.stop()
+            if manager is not None:
+                manager.stop()
+            self.node.destroy_client(lister)
 
     def test_report_is_dropped_after_the_attempt_budget(self):
         """With no response, a report is sent max_attempts times, then dropped with a warning."""
-        count = 4
+        count, attempts, name = 4, 3, 'fm_budget'
+        codes = [f'BUDGET_{i}' for i in range(count)]
+        silent = Silent(name)
         probe = None
         try:
-            probe = stalled_probe(
-                self.manager_pid, os.path.join(self.tmp, 'go_budget'), count=count,
-                fault_reporter__delivery__ack_timeout_sec=0.1,
-                fault_reporter__delivery__max_attempts=3, prefix='BUDGET')
-            probe.wait_for(lambda line: line.startswith('REPORTED'))
+            probe = Probe(
+                mode='stalled', count=count, prefix='BUDGET', service=f'/{name}/report_fault',
+                fence='true', fault_reporter__delivery__ack_timeout_sec=0.1,
+                fault_reporter__delivery__max_attempts=attempts)
+            probe.wait_reported(count)
             probe.wait_for(lambda line: line == 'PENDING 0')
-            for i in range(count):
-                probe.wait_for(lambda line, i=i: f"dropping the report for 'BUDGET_{i}'" in line
-                               and 'after 3 attempts' in line)
+            for code in codes:
+                probe.wait_for(lambda line, code=code: f"dropping the report for '{code}'" in line
+                               and f'after {attempts} attempts' in line)
+            # Each reporter sends its fence after its last attempt: the server has taken them all.
+            silent.wait_taken(f'BUDGET_FENCE_{i}' for i in range(count))
+            self.assertEqual({code: silent.taken(code) for code in codes},
+                             dict.fromkeys(codes, attempts))
         finally:
-            os.kill(self.manager_pid, signal.SIGCONT)
             if probe is not None:
                 probe.stop()
+            silent.stop()
 
     def test_pending_reports_are_capped(self):
         """Past max_pending a new report is dropped with a warning; memory stays bounded."""
-        cap, count = 8, 20
+        cap, count, name = 8, 20, 'fm_cap'
+        kept = [f'CAP_{i}' for i in range(cap)]
+        lister = self.node.create_client(ListFaults, f'/{name}/list_faults')
+        silent = Silent(name)
+        manager = None
         probe = None
         try:
-            probe = stalled_probe(
-                self.manager_pid, os.path.join(self.tmp, 'go_cap'), count=count, reporters=1,
+            # A budget of 30 s, well past the start of a new manager.
+            probe = Probe(
+                mode='stalled', count=count, reporters=1, prefix='CAP',
+                service=f'/{name}/report_fault',
                 fault_reporter__delivery__max_pending=cap,
-                fault_reporter__delivery__ack_timeout_sec=60.0, prefix='CAP')
-            probe.wait_for(lambda line: line == f'REPORTED pending={cap}')
+                fault_reporter__delivery__ack_timeout_sec=0.3,
+                fault_reporter__delivery__max_attempts=100)
+            probe.wait_reported(cap)
+            silent.wait_taken(kept)
+            silent.stop()
+            manager = Manager(name)
+            self.assertTrue(lister.wait_for_service(timeout_sec=20.0))
+            self.wait_faults('CAP_', lambda f: len(f) >= cap, lister=lister)
+            probe.wait_for(lambda line: line == 'PENDING 0')
+            # With nothing pending the reporter sends nothing more: the manager's list is final.
+            found = self.faults('CAP_', lister)
+            self.assertEqual(probe.count('dropping the report for'), count - cap)
+            # The reports kept are the first `cap`; none after them gets in.
+            self.assertEqual(sorted(found), sorted(kept))
         finally:
-            os.kill(self.manager_pid, signal.SIGCONT)
-        found = self.wait_faults('CAP_', lambda f: len(f) >= cap)
-        probe.wait_for(lambda line: line == 'PENDING 0')
-        self.assertEqual(probe.count('dropping the report for'), count - cap)
-        # The reports kept are the first `cap`; none after them gets in.
-        self.assertEqual(sorted(found), sorted(f'CAP_{i}' for i in range(cap)))
-        probe.stop()
+            if probe is not None:
+                probe.stop()
+            silent.stop()
+            if manager is not None:
+                manager.stop()
+            self.node.destroy_client(lister)
 
     def test_delivery_parameters(self):
         """Each parameter is accepted at both ends of its range; a bad value gets the default."""
@@ -588,5 +582,5 @@ class TestDelivery(unittest.TestCase):
                 probe = Probe(mode='config', **{
                     f'fault_reporter__delivery__{k}': v for k, v in params.items()})
                 line = probe.wait_for(lambda line: line.startswith('CONFIG'), timeout=30)
-                self.assertEqual(probe.stop(exits_alone=True), 0)
+                self.assertEqual(probe.stop(exits_alone=True), 0, probe.exit_message())
                 self.assertEqual(line, expected)

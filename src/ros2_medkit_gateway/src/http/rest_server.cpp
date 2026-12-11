@@ -2738,6 +2738,10 @@ void RESTServer::report_route_metadata_issues() const {
 BindResult RESTServer::bind(std::string & error) {
   const BindResult result = http_server_->bind(host_, port_, bind_wait_sec_, error);
   bound_ = result == BindResult::kBound;
+  if (bound_) {
+    bound_port_ = http_server_->bound_port();
+    docs_handlers_->set_server_port(bound_port_);
+  }
   return result;
 }
 

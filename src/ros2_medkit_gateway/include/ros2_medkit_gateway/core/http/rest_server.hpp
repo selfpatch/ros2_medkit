@@ -16,6 +16,7 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -80,6 +81,11 @@ class RESTServer {
   void start();
   void stop();
 
+  /// The port the socket is bound to: the configured port, or the one the kernel picked for port 0. 0 until bound.
+  int bound_port() const {
+    return bound_port_.load();
+  }
+
   /// Set trigger handlers (called by GatewayNode after TriggerManager is created).
   /// Creates TriggerHandlers using the existing handler context and SSE client tracker.
   void set_trigger_handlers(TriggerManager & trigger_mgr);
@@ -129,6 +135,7 @@ class RESTServer {
   int port_;
   int64_t bind_wait_sec_{70};
   bool bound_{false};
+  std::atomic<int> bound_port_{0};
   CorsConfig cors_config_;
   AuthConfig auth_config_;
   TlsConfig tls_config_;
