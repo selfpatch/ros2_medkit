@@ -436,8 +436,7 @@ class TestRosbagQuota(RetentionCase):
                 self.assertTrue(self.client.clear('LOG_CAP').success)
                 make_slow_to_remove(first)
                 mark = self.start_store(fm, 'LOG_CAP', 1)
-                removed = (f'Recording removed: {os.path.basename(first)} '
-                           f'(max_bags_per_fault)')
+                removed = f'Recording removed: {os.path.basename(first)} (its max_bags)'
                 self.assertIsNotNone(fm.wait_line(re.escape(removed), since=mark),
                                      fm.output()[-3000:])
                 self.assertFalse(os.path.exists(first), f'{first} is still on disk')

@@ -295,6 +295,10 @@ endif()
   medkit_add_launch_test(test_rosbag_quota test/integration/test_rosbag_quota.test.py TIMEOUT 600
     LABELS "integration")
 
+  # max_bags and keep_first per retention rule: the cap, the clear and the eviction order.
+  medkit_add_launch_test(test_rosbag_max_bags test/integration/test_rosbag_max_bags.test.py TIMEOUT 600
+    LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")

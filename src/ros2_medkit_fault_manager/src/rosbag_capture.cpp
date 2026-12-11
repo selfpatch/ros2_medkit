@@ -689,16 +689,11 @@ void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
     return;
   }
 
-  // Acknowledging a fault must not destroy a history the operator asked to keep.
-  // auto_cleanup deletes EVERY recording of the fault, so with a history configured
-  // the first acknowledgement wiped the whole trail that max_bags_per_fault had just
-  // been raised to collect - one default silently cancelling another. When a
-  // history is configured the cap governs retention and acknowledgement leaves the
-  // evidence alone; at the default cap of 1 this is exactly the old behaviour.
-  if (keeps_history()) {
-    RCLCPP_DEBUG(node_->get_logger(),
-                 "Fault '%s' cleared; keeping its recordings because max_bags_per_fault is %zu, not 1",
-                 fault_code.c_str(), config_.max_bags_per_fault);
+  // A fault whose max_bags is not 1 keeps its history. The store applies the same rule, so the two
+  // never disagree about one fault.
+  if (!retention_->deletes_recordings_on_clear(fault_code)) {
+    RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings: its max_bags is not 1",
+                 fault_code.c_str());
     return;
   }
 
