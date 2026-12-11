@@ -4,13 +4,18 @@
 #   fault_codes.<CODE>, then the first label of pattern_order whose match covers the whole
 #   fault code, then severity.<SEVERITY> of the fault, then defaults, then the built-in value.
 # Fields: priority (integer 0-1000, built-in 0), over_quota (keep or drop, built-in keep),
-# max_bags (integer 0 or more, built-in snapshots.rosbag.max_bags_per_fault) and keep_first (true or
-# false, built-in false).
+# max_bags (integer 0 or more, built-in snapshots.rosbag.max_bags_per_fault), keep_first (true or
+# false, built-in false), on_healed (keep or delete, built-in keep) and on_cleared (keep or delete,
+# built-in: the clear default below).
 # max_bags is the number of recordings kept per fault code, 0 = no cap. Over the cap the oldest
 # recording goes; with keep_first and a max_bags of 2 or more the first recording stays and the
 # second oldest goes. "First" is the oldest recording of the fault code still stored. keep_first
-# with a max_bags below 2 is ignored with a warning. A clear deletes the fault's recordings when
-# snapshots.rosbag.auto_cleanup is true and its max_bags is 1.
+# with a max_bags below 2 is ignored with a warning.
+# on_healed and on_cleared run when the fault becomes HEALED or CLEARED. HEALED needs
+# healing_enabled: true. Without on_cleared a clear deletes the fault's recordings when
+# snapshots.rosbag.auto_cleanup is true and its max_bags is 1. A fault turned from HEALED into
+# CLEARED at startup, because healing is now disabled, loses its recordings only with an explicit
+# on_cleared: delete. A recording shared by a burst loses only the link of that fault.
 # A new recording evicts only recordings of equal or lower priority: lowest priority first, then
 # cleared, healed, active; inside that, a recording kept by keep_first after the others, then
 # oldest first. If it still does not fit, keep stores it over the quota and drop discards it alone.
@@ -31,6 +36,8 @@ fault_manager:
             over_quota: keep
           severity:
             # Severity names: INFO, WARN, ERROR, CRITICAL.
+            INFO:
+              on_healed: delete
             ERROR:
               priority: 50
             CRITICAL:
@@ -46,6 +53,7 @@ fault_manager:
             DEBUG_NOISE:
               priority: 0
               over_quota: drop
+              on_cleared: delete
           patterns:
             # A dotted fault code goes through a pattern whose match escapes the dot.
             # The match covers the whole fault code (ECMAScript regular expression).

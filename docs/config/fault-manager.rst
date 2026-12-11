@@ -752,6 +752,8 @@ Capture continuous rosbag recordings around fault events.
        for a fault whose cap is exactly ``1`` (its rule's ``max_bags``, else
        ``max_bags_per_fault``): a history someone configured must not be what
        an acknowledgement takes away, so the cap governs retention there instead.
+       A retention rule's ``on_cleared`` replaces it for the fault codes the rule
+       covers (see Rosbag Retention Rules below).
 
 .. note::
 
@@ -879,7 +881,8 @@ Rosbag Retention Rules
 ~~~~~~~~~~~~~~~~~~~~~~
 
 The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``priority``, an
-``over_quota`` choice, a ``max_bags`` cap and ``keep_first``. They are read at startup, validated and
+``over_quota`` choice, a ``max_bags`` cap, ``keep_first``, and what happens to the fault's recordings
+when it heals (``on_healed``) or is cleared (``on_cleared``). They are read at startup, validated and
 logged. They are read only while
 rosbag capture is on (``snapshots.rosbag.enabled: true``); with it off, the fault manager warns once
 and ignores them. Without any ``snapshots.rosbag.retention.*`` parameter the fault manager behaves as
@@ -895,6 +898,8 @@ before. An example file is ``config/rosbag_retention.example.yaml``.
              defaults:
                priority: 10
              severity:
+               INFO:
+                 on_healed: delete
                ERROR:
                  priority: 50
              fault_codes:
@@ -906,6 +911,7 @@ before. An example file is ``config/rosbag_retention.example.yaml``.
                gnss_fix:
                  match: 'GNSS\.FIX_LOST'
                  priority: 300
+                 on_cleared: delete
              pattern_order: [gnss_fix]
 
 Grammar, relative to ``snapshots.rosbag.retention.``:
@@ -951,6 +957,14 @@ Fields:
      - ``true`` or ``false`` (default)
      - With a ``max_bags`` of 2 or more, keep the first recording plus the ``max_bags - 1`` newest.
        Ignored with a warning when ``max_bags`` is below 2.
+   * - ``on_healed``
+     - ``keep`` (default) or ``delete``
+     - What happens to the fault's recordings when it becomes HEALED. HEALED needs
+       ``healing_enabled: true`` (default ``false``).
+   * - ``on_cleared``
+     - ``keep`` or ``delete``; default ``delete`` when ``rosbag.auto_cleanup`` is true and the fault's
+       ``max_bags`` is 1, else ``keep``
+     - What happens to the fault's recordings when it becomes CLEARED.
 
 **The cap per fault code.** When a recording is stored, each of its fault codes keeps at most its rule's
 ``max_bags`` recordings, resolved with the fault's severity as it is stored now. Over the cap the
@@ -962,9 +976,46 @@ store of that fault code logs a warning. A fault that cannot be read when a reco
 all its recordings in that store, with a warning; the next store decides again. A fault that is
 reported again at a higher severity takes the cap of the higher severity.
 
-**The clear.** With ``rosbag.auto_cleanup: true`` a clear deletes the fault's recordings only when its
-``max_bags`` is 1. ``max_bags: 3`` on a rule keeps the history of that fault also when
-``max_bags_per_fault`` is 1, and ``max_bags: 1`` deletes it also when ``max_bags_per_fault`` is 3.
+**The clear.** A clear deletes the fault's recordings when its rule says ``on_cleared: delete``, and
+keeps them with ``on_cleared: keep``, whatever ``rosbag.auto_cleanup`` and the cap are. Without
+``on_cleared`` the default applies: with ``rosbag.auto_cleanup: true`` a clear deletes the fault's
+recordings only when its ``max_bags`` is 1. ``max_bags: 3`` on a rule keeps the history of that fault
+also when ``max_bags_per_fault`` is 1, and ``max_bags: 1`` deletes it also when ``max_bags_per_fault``
+is 3.
+
+**The heal.** A fault that becomes HEALED loses its recordings when its rule says
+``on_healed: delete``. That holds for every status the fault heals from, PREFAILED included, and also
+removes the recordings of earlier episodes of the code. Such a heal ends the fault's
+``snapshots.recapture_cooldown_sec`` as a clear does, so a fault that confirms again inside the cooldown
+is recorded again. Without ``on_healed`` the recordings and the cooldown stay.
+
+Both actions run at the status change, resolved with the fault's severity at that moment. When the
+read after a heal fails, ``on_healed`` runs at a later read in the same run, only if the fault still
+reads as the heal left it: at the next report or clear, at the next tick of the time-based
+confirmation or correlation cleanup timer, or from the timer that reads again once a second while
+such writes wait. A recording shared by a burst loses only the link of the fault that healed or was
+cleared; the directory is removed with the last link. Each removed recording is logged as
+``Recording removed: <id> (fault healed)`` or ``(fault cleared)``, after its directory is gone.
+
+**A recording made before a delete action never survives it.** Each fault code joins a recording when
+the recording opens or when the fault confirms inside its post-fault window. A fault that heals or is
+cleared with delete inside the window gets no row in that recording, unless it confirms again inside
+the same window; a recording no fault keeps a row in is discarded when it is stored. A recording that
+is closed but not stored yet when its fault heals or is cleared with delete is not stored for that
+fault, also when the fault fails again before the store. A fault that joins after the delete action
+keeps its row, unless it is still HEALED or CLEARED with delete when the recording is stored: a
+confirmation whose capture runs only after the fault healed or was cleared with delete stores no row.
+
+**Startup reclassification.** A fault that is HEALED at startup while healing is now disabled for its
+code becomes CLEARED. Its recordings are deleted only when its rule says ``on_cleared: delete``
+explicitly; the default of ``on_cleared`` does not apply there. A restart with healing turned off thus
+deletes nothing that no rule asks to delete.
+
+With ``audit_log.fail_closed: true``, a failed audit append stops the status actions that follow it:
+a heal stops before its ``on_healed``, a startup reclassification before its ``on_cleared``, and a
+symptom auto-cleared with its root cause stops its own ``on_cleared`` and that of the root cause. The
+stored recordings stay until a space limit or a later status change removes them; a recording stored
+after the failed append follows the fault's status like any store.
 
 **What the rules do.** A new recording evicts only recordings whose priority is less than or equal to
 its own, and evicts them in this order: lowest ``priority`` first, then the recordings whose faults are
@@ -1006,7 +1057,7 @@ it in its post-fault window is dropped when it is stored.
 new recordings: a recording that does not fit after the per-fault cap is dropped, and nothing is
 evicted for the quota. The open-time check runs for every fault. The per-fault cap and the removal of
 a cleared fault's recording (``auto_cleanup``) work as without rules, with ``max_bags_per_fault`` for
-every fault code.
+every fault code. A heal keeps the recordings (``on_healed`` is ``keep``).
 
 A failed attempt to open a recording keeps the ring buffer, so the next fault within ``duration_sec``
 still gets its history.
@@ -1039,7 +1090,8 @@ A file the fault manager cannot read is reported with a warning and skipped.
 
 - a value of the wrong type (``priority: 5.0`` is a double, not an integer, ``max_bags: "3"`` is a
   string, ``keep_first: "yes"`` is a string, not a boolean), ``priority`` outside 0-1000, ``max_bags``
-  below 0, ``over_quota`` other than ``keep`` or ``drop``;
+  below 0, ``over_quota`` other than ``keep`` or ``drop``, ``on_healed`` or ``on_cleared`` other than
+  ``keep`` or ``delete`` (``on_cleared: 1`` is an integer);
 - an unknown severity name, an unknown field or an unknown key under the prefix;
 - ``match`` outside ``patterns``, a pattern without ``match``, a ``match`` that is not a valid regular expression;
 - a pattern missing from ``pattern_order``, a label in ``pattern_order`` that names no pattern, or twice.
@@ -1113,7 +1165,12 @@ by default: with it off there is no table, no file and no write cost.
        already committed to the separate fault-store database and the two
        databases cannot be made atomic. It signals a broken audit chain so an
        operator has to act. Off by default so the audit can never block fault
-       processing.
+       processing. A heal, a startup reclassification, or a symptom auto-cleared
+       with its root cause whose append fails does not run the rosbag status
+       actions that follow it (``on_healed``, ``on_cleared``; for the symptom also
+       the root cause's ``on_cleared``): the stored recordings stay until a space
+       limit or a later status change removes them, and a recording stored after
+       the failed append follows the fault's status like any store.
    * - ``audit_log.database_path``
      - ``""``
      - Where the audit database lives. Empty puts it beside the fault database,

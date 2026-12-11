@@ -36,12 +36,17 @@ using FlatParams = std::map<std::string, ParamValue>;
 /// What happens to a new recording that cannot fit the quota.
 enum class OverQuota { kKeep, kDrop };
 
+/// What happens to a fault's recordings when it heals or is cleared.
+enum class StatusAction { kKeep, kDelete };
+
 /// The fields one level of the configuration sets. An unset field falls through to the next level.
 struct RetentionRule {
   std::optional<int64_t> priority;
   std::optional<OverQuota> over_quota;
   std::optional<int64_t> max_bags;
   std::optional<bool> keep_first;
+  std::optional<StatusAction> on_healed;
+  std::optional<StatusAction> on_cleared;
 };
 
 /// The rule of one fault.
@@ -50,6 +55,8 @@ struct ResolvedRule {
   OverQuota over_quota{OverQuota::kKeep};
   std::optional<size_t> max_bags;  ///< Unset when no level sets it: the caller uses max_bags_per_fault
   bool keep_first{false};
+  StatusAction on_healed{StatusAction::kKeep};
+  std::optional<StatusAction> on_cleared;  ///< Unset when no level sets it: the caller applies the clear default
 };
 
 struct RetentionParse;

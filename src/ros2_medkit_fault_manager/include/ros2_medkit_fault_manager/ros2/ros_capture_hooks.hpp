@@ -33,15 +33,17 @@ class RosCaptureHooks : public core::CaptureHooks {
   using ConfirmedFn = std::function<void(const std::string &, std::chrono::steady_clock::time_point)>;
   using ClearedLateFn =
       std::function<void(const std::string &, const std::vector<std::string> &, std::chrono::steady_clock::time_point)>;
+  using HealFn = std::function<bool(const std::string &)>;
 
   RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared, ConfirmedFn on_confirmed,
-                  CodeFn on_confirm_candidate, ClearedLateFn on_cleared_late)
+                  CodeFn on_confirm_candidate, ClearedLateFn on_cleared_late, HealFn on_healed)
     : capture_now_(std::move(capture_now))
     , on_prefailed_(std::move(on_prefailed))
     , on_cleared_(std::move(on_cleared))
     , on_confirmed_(std::move(on_confirmed))
     , on_confirm_candidate_(std::move(on_confirm_candidate))
-    , on_cleared_late_(std::move(on_cleared_late)) {
+    , on_cleared_late_(std::move(on_cleared_late))
+    , on_healed_(std::move(on_healed)) {
   }
 
   core::CaptureResult capture_now(const std::string & code) override {
@@ -63,6 +65,9 @@ class RosCaptureHooks : public core::CaptureHooks {
                        std::chrono::steady_clock::time_point cleared_at) override {
     on_cleared_late_(code, auto_cleared_codes, cleared_at);
   }
+  bool on_healed(const std::string & code) override {
+    return on_healed_(code);
+  }
 
  private:
   CaptureFn capture_now_;
@@ -71,6 +76,7 @@ class RosCaptureHooks : public core::CaptureHooks {
   ConfirmedFn on_confirmed_;
   CodeFn on_confirm_candidate_;
   ClearedLateFn on_cleared_late_;
+  HealFn on_healed_;
 };
 
 }  // namespace ros2_medkit_fault_manager::ros2
