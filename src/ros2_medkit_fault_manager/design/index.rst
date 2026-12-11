@@ -657,7 +657,32 @@ Rosbag retention
   ``max_bags_per_fault`` of 1), applies the per-fault cap in the same change set as the insert,
   then the quota. One hold covers all three, so a clear finds the store either before its check
   or after its quota step. A new row that loses the cap is not inserted, and its directory is
-  removed like any other the cap frees.
+  removed like any other the cap frees. Without rules (``RetentionMode::kUnconfigured``) the quota
+  evicts the oldest recordings first. With rules (``kConfigured``) the store decides everything
+  before it applies anything: it predicts the total after the insert and the cap (the sum per path
+  of the largest row, the storage's own rule), picks the recordings the new one may evict, and
+  applies the insert, the cap and the evictions only when it fits. A recording that does not fit
+  after every allowed eviction follows ``over_quota``: ``keep`` stores it over the limit,
+  ``drop`` returns ``kDroppedOverQuota`` with nothing applied and the caller removes the bag.
+  The quota is enforced when a new recording is stored: if the per-fault cap removes every new
+  row (only when the new recording is older than the stored ones, after a backward clock step),
+  nothing is evicted in that store.
+  In degrade (``kDegraded``) there is no eviction for the quota: a new recording that does not
+  fit after the cap is dropped. A path the storage already holds (an upserted link) is never
+  dropped.
+- ``admits_new_recording``: the open-time check. ``RosbagCapture`` asks it where a new recording
+  is about to start, before the ring buffer is flushed. It runs in degrade and for a fault whose
+  rule says ``over_quota: drop``. It refuses when the stored bytes, less what the cap frees for the
+  fault and what the fault's rank may evict, plus the payload bytes of recordings that are closed
+  but not stored yet (kept in memory by ``RosbagCapture``, so no file system walk) and the
+  estimated size of the recording (the buffered bytes the flush writes times
+  ``1 + duration_after_sec / duration_sec``), exceed the quota. With ``topics: entity`` and a
+  resolved scope the buffered term counts only the messages on the entity topics. The pending
+  term is an estimate of the payload without container and metadata overhead, and the retention
+  counts a pending recording only while no stored row names its path. The store still decides
+  with the measured size. A refusal leaves the ring buffer in place. The size is an estimate: a recording that grows past it in its post-roll is
+  dropped at the store.
+- ``recording_priority``: the priority of a stored recording.
 - ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` decides whether a
   clear removes recordings at all.
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for
@@ -700,7 +725,24 @@ the last clear does not set the flag. The timer is created cancelled and runs on
 executor thread only while something is pending: the flag, or the startup report or clear that the core
 has not accepted yet. A pass that a storage error stops logs a warning and leaves the timer armed: what
 was pending stays pending, and the next pass tries again. The node's own report of the fault starts the
-announce timer, as a ``ReportFault`` call does, and so does its own clear. Nothing reads the policy yet.
+announce timer, as a ``ReportFault`` call does, and so does its own clear.
+
+The node publishes the mode and the policy once, with ``RosbagRetention::set_policy``, after it builds
+the retention and before capture starts. Each decision loads that snapshot once with ``std::atomic_load``
+and uses it throughout.
+
+The rank of a recording is read from the rows as they will be after the insert and the cap:
+
+- priority: the highest ``priority`` of the faults it links, each resolved with the fault's severity as
+  stored now. A link whose fault the storage does not hold counts as severity INFO and cleared;
+- ``over_quota``: that of its highest-priority fault, ``keep`` when faults of equal priority disagree;
+- status: active when any linked fault is PREFAILED, PREPASSED or CONFIRMED, else healed when any is
+  HEALED, else cleared.
+
+The eviction order is priority ascending, then cleared, healed, active, then oldest first. The
+candidates are every stored recording except the new one and the paths the cap removes in the same
+store, limited to a priority less than or equal to the new recording's. A read that only the rank
+needs and that fails makes the store fall back to the insert and the cap alone, with ``quota_failed``.
 
 Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path, the core
 mutex on the clear path), then the retention mutex, then the storage's own lock. Under the

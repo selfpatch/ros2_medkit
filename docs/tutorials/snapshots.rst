@@ -712,7 +712,9 @@ Rosbag Configuration Options
        is never one of them: when it alone is over the limit it is kept, a
        warning is logged, and every older bag is deleted. A recording shared by a burst of
        faults counts once towards the total, and eviction removes a whole
-       burst's bag at a time.
+       burst's bag at a time. This holds without retention rules; with rules,
+       or while their configuration is invalid, see
+       :ref:`rosbag-retention-rules`.
    * - ``snapshots.rosbag.max_bags_per_fault``
      - ``1``
      - Recordings kept per fault code; ``0`` means unlimited. Past the cap the
