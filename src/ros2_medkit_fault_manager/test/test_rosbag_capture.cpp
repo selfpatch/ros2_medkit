@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -100,8 +101,16 @@ class LogCapture {
   /// How many captured lines contain `needle`.
   int count(const std::string & needle) const {
     std::lock_guard<std::mutex> lk(mutex_);
-    return static_cast<int>(std::count_if(lines_.begin(), lines_.end(), [&needle](const std::string & line) {
-      return line.find(needle) != std::string::npos;
+    return static_cast<int>(std::count_if(lines_.begin(), lines_.end(), [&needle](const Line & line) {
+      return line.text.find(needle) != std::string::npos;
+    }));
+  }
+
+  /// How many captured lines have `severity` (an RCUTILS_LOG_SEVERITY value).
+  int count_at(int severity) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return static_cast<int>(std::count_if(lines_.begin(), lines_.end(), [severity](const Line & line) {
+      return line.severity == severity;
     }));
   }
 
@@ -111,7 +120,12 @@ class LogCapture {
     return current;
   }
 
-  static void handler(const rcutils_log_location_t * /*location*/, int /*severity*/, const char * /*name*/,
+  struct Line {
+    int severity;
+    std::string text;
+  };
+
+  static void handler(const rcutils_log_location_t * /*location*/, int severity, const char * /*name*/,
                       rcutils_time_point_value_t /*timestamp*/, const char * format, va_list * args) {
     char buf[1024];
     va_list copy;
@@ -132,11 +146,11 @@ class LogCapture {
       return;
     }
     std::lock_guard<std::mutex> lk(capture->mutex_);
-    capture->lines_.emplace_back(buf);
+    capture->lines_.push_back({severity, buf});
   }
 
   mutable std::mutex mutex_;
-  std::vector<std::string> lines_;
+  std::vector<Line> lines_;
 };
 
 /// The apt package name the storage warnings must name for `format`, built the
@@ -3484,4 +3498,66 @@ TEST_F(RosbagCaptureTest, UnloadableTypeIsTriedAgainAfterARestart) {
   rb.start();
   EXPECT_FALSE(rb.subscribe_with_type(topic, missing));
   EXPECT_EQ(capture.count(warn), 2);
+}
+
+/// Storage whose rosbag link removals are applied and then reported in doubt, as a commit whose
+/// reply never arrived. Reads keep working.
+class InDoubtRemovalStorage : public InMemoryFaultStorage {
+ public:
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    auto applied = InMemoryFaultStorage::apply_rosbag_changes(changes);
+    if (!changes.remove.empty()) {
+      ++removals_in_doubt;
+      throw ros2_medkit_fault_manager::RosbagCommitInDoubt("the reply to COMMIT never arrived");
+    }
+    return applied;
+  }
+
+  int removals_in_doubt = 0;
+};
+
+// A step in doubt ends the pass with its own WARN. A read after it finds the applied removal, and
+// must not add a WARN that nothing is left.
+TEST(RosbagCapture, FloorPassWarnsOnceWhenTheStepFails) {
+  rclcpp::init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("floor_pass_in_doubt_node");
+  InDoubtRemovalStorage storage;
+  const auto dir = std::filesystem::temp_directory_path() / ("floor_in_doubt_" + std::to_string(::getpid()));
+  const auto bag = dir / "fault_IN_DOUBT_1";
+  std::filesystem::create_directories(bag);
+  std::ofstream(bag / "data.mcap") << "payload";
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "IN_DOUBT";
+  row.file_path = bag.string();
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(row.file_path);
+  row.format = "mcap";
+  row.size_bytes = 7;
+  row.created_at_ns = 1;
+  seed_rosbag_rows(storage, {row});
+
+  RosbagConfig config;
+  config.enabled = false;  // no ring buffer: only the floor pass runs
+  config.storage_path = dir.string();
+  config.min_free_disk_mb = uint64_t{1} << 40;  // far above any disk: the floor is never met
+  auto worker =
+      std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline);
+  auto retention =
+      std::make_shared<RosbagRetention>(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  {
+    RosbagCapture capture(node.get(), &storage, config, SnapshotConfig{}, retention, worker);
+    LogCapture logs;
+    worker->post("floor", [&capture]() {
+      capture.run_floor_pass(std::numeric_limits<int64_t>::max(), "", 0);
+    });
+    EXPECT_EQ(storage.removals_in_doubt, 1);
+    EXPECT_EQ(logs.count_at(RCUTILS_LOG_SEVERITY_WARN), 1) << "the pass logs one WARN in all";
+    EXPECT_EQ(logs.count("the outcome of removing recording"), 1);
+    EXPECT_EQ(logs.count("free-space pass stopped below"), 0);
+    EXPECT_TRUE(storage.get_all_rosbag_files().empty()) << "the removal was not applied";
+    EXPECT_TRUE(std::filesystem::exists(bag)) << "a removal in doubt removed the directory";
+  }
+  node.reset();
+  rclcpp::shutdown();
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }

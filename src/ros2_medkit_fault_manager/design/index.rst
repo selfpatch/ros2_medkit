@@ -744,6 +744,27 @@ Rosbag retention
   the outcome is unknown and returns nothing, so a committed removal leaves the directory without a
   row, as in the store path. It does not advance a delete generation: the age of a fault whose
   recording is still in flight was just restarted by its FAILED report.
+- ``evict_one_for_space(scope)``: one removal step of the free-space floor. ``SpaceScope`` holds
+  ``priority_limit`` (``INT64_MAX`` for no limit), the pass's own recording (``own_recording_id``,
+  ``own_created_at_ns``; empty for the periodic pass), ``other_device_paths``,
+  ``unremovable_paths`` and ``missing_paths``. It reads ``get_all_rosbag_files`` once and leaves out
+  a recording in ``other_device_paths`` or ``unremovable_paths``, a recording
+  whose priority is above ``priority_limit``, and a recording other than the own one whose
+  ``created_at_ns`` (of its first row) is at or after ``own_created_at_ns`` and whose priority is
+  ``priority_limit``: that one is left to its own pass, so the order stays oldest first however the
+  passes and the stores interleave. A later recording of a lower priority stays, so the own
+  recording never goes while one is left. It ranks the rest in the eviction order below, picks the
+  first one that is not the own
+  recording, or that one when it is the only candidate, and removes every link of it in one change
+  set. It returns a ``SpaceStep``: ``kRemoved`` with the directory
+  (``RemovalReason::kFreeSpace``), ``kNoCandidate`` when no candidate is left, or ``kFailed``. A read
+  or apply failure logs one WARN and returns ``kFailed``; ``RosbagCommitInDoubt`` logs one WARN that
+  the outcome is unknown and returns ``kFailed``, so the directory stays. It never reads the free
+  space: that is a file system call.
+- ``has_space_candidate(scope)``: the same choice without the removal, for the open-time floor
+  check, and a recording in ``missing_paths`` does not count: dropping its rows frees nothing. A
+  failed read answers true and logs nothing.
+- ``fault_priority(fault_code)``: the priority of the fault's rule, 0 unless ``kConfigured``.
 
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then
@@ -853,6 +874,68 @@ depends on the path:
   then removes the returned directories on the same thread once the retention mutex is released,
   and logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG. ``now`` is the time the pass
   decided with, read before ``sweep_expired``, not the time of the line.
+- Free-space floor (the retention worker): ``RosbagCapture::run_floor_pass(priority_limit,
+  new_recording_id, new_created_at_ns)``. ``measure_free_space`` reads ``std::filesystem::space(path)``
+  of the nearest existing directory of the effective storage path (``storage_path``, or the system
+  temp directory), never under the retention mutex: ``available`` decides the floor, ``free`` (the
+  free blocks with the root reserve) measures the progress of a removal. Below the floor it first
+  lists, once per pass and outside the retention mutex, with one ``get_all_rosbag_files`` read
+  (``list_unreclaimable``): in ``missing_paths`` the stored recordings whose directory does not
+  exist (``lstat`` fails with ``ENOENT`` or ``ENOTDIR``), in ``unremovable_paths`` those whose
+  ``lstat`` fails with another error (``EACCES`` on a parent that cannot be searched, ``ELOOP``,
+  ``EIO``: the directory may exist, and dropping its rows would leave its files), in
+  ``other_device_paths`` the others whose directory (``lstat``) has another ``st_dev`` than that
+  directory (``stat``), and in ``unremovable_paths`` the others whose directory or parent directory
+  fails ``access(W_OK | X_OK)``, which is what ``remove_all`` needs to empty a directory and unlink
+  it. Deleting one in ``other_device_paths`` frees nothing the floor measures, for example
+  the recordings of an earlier ``storage_path`` on another disk while the database is kept; deleting
+  one in ``unremovable_paths`` would drop its rows and leave its directory. A failed storage read logs one WARN
+  and ends the pass.
+  A recording stored during the pass is written under the storage path, so the lists hold for the
+  whole pass. While the free space is below the floor it calls ``evict_one_for_space`` with them,
+  removes the returned directory on this thread and measures again; it stops when the floor is
+  met or no step is left. A step that returned a recording in ``missing_paths`` is not measured: its
+  directory does not exist, so the pass takes the next step. The size a row lists is never used for the
+  floor.
+  When the step returns the new recording, the pass removes its directory and logs the drop line
+  with ``min_free_disk_mb`` instead of a removal line. ``kFailed`` ends the pass with the step's WARN
+  and no second read; ``kNoCandidate`` ends it below the floor with one WARN that names the floor and
+  the free space. A removal that fails (``RetentionWorker::remove_recording`` false, or an error on
+  the new recording) ends the pass with its WARN and no second read: the step already removed the
+  rows, so the directory stays with no row, and the next pass carries on. The permission check does
+  not see ``EBUSY`` or an unwritable subdirectory, so such a recording still loses its rows, at most
+  one per pass. A measurement after a removal whose ``free`` is not above the one before it ends
+  the pass with one INFO line: a filesystem that frees space late (btrfs, ZFS) or a file held open
+  shows nothing yet, and continuing would delete every candidate. ``available`` would stay 0 after
+  a removal below the root reserve, so it does not measure progress. Every
+  pass ends with ``floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|false>
+  source=<filesystem|test-capacity>`` at DEBUG; ``removed`` counts the steps, a recording in
+  ``missing_paths`` included. A failed measurement logs one WARN and ends the pass
+  (``free=unknown``). For tests, ``ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE``, read with
+  ``std::getenv`` when the node's capture is built, replaces the measurement: the decimal capacity in
+  that file, read at each measurement, less the regular files under the storage path
+  (``recursive_directory_iterator``, symlinks not followed), at least 0 as ``available`` and not
+  floored as ``free``. The value moves with each
+  removal, as on a disk that holds only the recordings, so a test sets the floor to be met after an
+  exact number of removals while other writers share the disk. Standard C++ only, so the switch works
+  on every POSIX target; the capture logs one WARN at startup, and ``source=test-capacity`` marks
+  each pass. Two callers post or run it,
+  both on the retention worker thread, so one pass runs at a time: after a store that inserted at least
+  one row of its recording (``StoreOutcome::new_rows_stored``; a cap that removed every new row keeps
+  nothing), the store's thread reads the recording's priority and posts
+  ``run_floor_pass(priority, recording_id, created_at_ns)`` with the ``created_at_ns`` of its rows;
+  the periodic job runs ``run_floor_pass(INT64_MAX, "", 0)`` after the age sweep. A pass that waits
+  behind another job can run after a later recording was stored: it leaves that recording to the
+  later recording's own pass when it has the pass's priority; one of a lower priority is a candidate
+  of this pass. The floor exists only on the node's worker: a ``RosbagCapture`` built
+  with its own inline worker has no floor (``floor_bytes_`` 0), and in degrade the node passes no
+  floor.
+- Open-time floor check (the capture pool, under the node's rosbag mutex): when a recording is about
+  to open, after the quota check, ``RosbagCapture::floor_admits_recording`` measures the free space.
+  Below the floor it asks ``fault_priority``, ``list_unreclaimable`` and
+  ``has_space_candidate``; with no candidate the recording does not start and one INFO line names the
+  floor. A failed read of the recordings lets it start. A fault that joins an open burst is not
+  checked.
 
 **The periodic job.** ``RetentionWorker::set_periodic(interval, job)`` gives the worker thread a
 deadline one interval ahead. The thread waits on its condition variable until a job is posted, a
@@ -862,8 +945,10 @@ periods missed behind a long job give one run. Without a periodic job the wait h
 the thread does not wake on its own; ``clear_periodic()`` returns it to that state.
 ``drain_and_stop()`` ends the wait at once, runs the queued jobs and never the periodic job.
 ``Mode::kInline`` stores no periodic job: it has no thread to wait. The node sets the job last in its
-constructor, only when the policy is valid and ``sweeps()``, with ``sweep_interval_sec``; the startup
-policy line ends with ``sweep: off`` or ``sweep: every <n> s`` from the same ``sweeps()``.
+constructor, only when the policy is valid and ``runs_periodic()`` (``sweeps()`` or a
+``min_free_disk_mb`` above 0), with ``sweep_interval_sec``. The job runs the age sweep when
+``sweeps()``, then the floor pass. The startup policy line ends with ``sweep: off`` or
+``sweep: every <n> s`` from the same ``runs_periodic()``, then ``floor: off`` or ``floor: <n> MB``.
 
 Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
 removal after it succeeded. No line announces a removal that has not happened yet:
@@ -873,6 +958,8 @@ removal after it succeeded. No line announces a removal that has not happened ye
 - a recording of a fault that healed: ``Recording removed: <recording_id> (fault healed)``;
 - a recording whose last link aged out: ``Recording removed: <recording_id> (max_age_sec.active)``,
   ``(max_age_sec.healed)`` or ``(max_age_sec.cleared)``;
+- a recording the free-space floor deleted: ``Recording removed: <recording_id> (min_free_disk_mb)``;
+  the new recording of a post-store pass gets the drop line instead;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;
 - a removal that failed: a WARN with the path, the reason and the error.
@@ -885,7 +972,8 @@ the bag. A heal logs ``Heal cleanup: deleted the recordings of fault '<code>'`` 
 
 The node shuts down in this order: the capture pool, then ``RosbagCapture::stop()``, which
 finalizes an open post-fault window and stores it, then ``RetentionWorker::drain_and_stop()``,
-which runs the removals the clear and stale-row paths posted and lets a running sweep pass end. A ``RosbagCapture`` constructed
+which runs the removals the clear and stale-row paths posted and the floor passes the stores posted,
+and lets a running sweep pass end. A ``RosbagCapture`` constructed
 without a retention builds its own, with an inline worker that removes on the clearing thread.
 
 All fault manager service callbacks run on one executor thread (``rclcpp::spin`` in
