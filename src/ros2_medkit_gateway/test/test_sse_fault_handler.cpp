@@ -232,6 +232,16 @@ class SSEFaultHandlerTest : public ::testing::Test {
     node_.reset();
   }
 
+  /// Wire id of the n-th event this handler issued (1-based). Ids start at
+  /// the wall clock in microseconds, so tests address them by position.
+  std::string nth_id(uint64_t n) const {
+    return std::to_string(handler_->first_event_id() + n - 1);
+  }
+
+  std::string id_line(uint64_t n) const {
+    return "id: " + nth_id(n) + "\n";
+  }
+
   void enqueue_event(const FaultEvent & event) {
     // Wait until the handler has actually consumed this event (its
     // on_fault_event ran and snapshotted the owning entity) before returning,
@@ -321,7 +331,7 @@ TEST_F(SSEFaultHandlerTest, StreamReplaysBufferedEventsUsingSseFormat) {
 
   auto output = read_stream_once(res, 1);
 
-  EXPECT_NE(output.find("id: 1\n"), std::string::npos);
+  EXPECT_NE(output.find(id_line(1)), std::string::npos);
   EXPECT_NE(output.find("event: fault_confirmed\n"), std::string::npos);
   EXPECT_NE(output.find("data: "), std::string::npos);
 
@@ -360,17 +370,18 @@ TEST_F(SSEFaultHandlerTest, LastEventIdReplaysOnlyMissedBufferedEvents) {
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_ONE", 100));
   enqueue_event(make_fault_event(FaultEvent::EVENT_UPDATED, "FAULT_TWO", 101));
 
-  auto req = make_stream_request("127.0.0.1", "1");
+  auto req = make_stream_request("127.0.0.1", nth_id(1));
   httplib::Response res;
   handler_->handle_stream(req, res);
 
   auto output = read_stream_once(res, 1);
   auto payload = parse_sse_payload(output);
 
-  EXPECT_NE(output.find("id: 2\n"), std::string::npos);
+  EXPECT_NE(output.find(id_line(2)), std::string::npos);
   EXPECT_EQ(payload["event_type"], "fault_updated");
   EXPECT_EQ(payload["fault"]["fault_code"], "FAULT_TWO");
   EXPECT_EQ(payload["timestamp"], 101.0);
+  EXPECT_EQ(output.find("stream_reset"), std::string::npos) << "a resumable id must not reset";
 
   release_stream(res);
 }
@@ -384,7 +395,7 @@ TEST_F(SSEFaultHandlerTest, InvalidLastEventIdFallsBackToFullReplay) {
 
   auto output = read_stream_once(res, 1);
 
-  EXPECT_NE(output.find("id: 1\n"), std::string::npos);
+  EXPECT_NE(output.find(id_line(1)), std::string::npos);
   EXPECT_EQ(parse_sse_payload(output)["fault"]["fault_code"], "FAULT_X");
 
   release_stream(res);
@@ -404,8 +415,8 @@ TEST_F(SSEFaultHandlerTest, BufferedEventsAreReplayedToMultipleClients) {
   auto output_one = read_stream_once(res_one, 1);
   auto output_two = read_stream_once(res_two, 1);
 
-  EXPECT_NE(output_one.find("id: 1\n"), std::string::npos);
-  EXPECT_NE(output_two.find("id: 1\n"), std::string::npos);
+  EXPECT_NE(output_one.find(id_line(1)), std::string::npos);
+  EXPECT_NE(output_two.find(id_line(1)), std::string::npos);
   EXPECT_EQ(parse_sse_payload(output_one)["fault"]["fault_code"], "FAULT_MULTI");
   EXPECT_EQ(parse_sse_payload(output_two)["fault"]["fault_code"], "FAULT_MULTI");
 
@@ -425,7 +436,7 @@ TEST_F(SSEFaultHandlerTest, BufferEvictsOldestEventWhenFull) {
 
   auto output = read_stream_once(res, 1);
 
-  EXPECT_NE(output.find("id: 2\n"), std::string::npos);
+  EXPECT_NE(output.find(id_line(2)), std::string::npos);
   EXPECT_EQ(parse_sse_payload(output)["fault"]["fault_code"], "FAULT_2");
 
   release_stream(res);
@@ -529,10 +540,11 @@ TEST_F(SSEFaultHandlerTest, OwedDistinctEventsLostUnderPressureAreCountedAndLogg
   release_stream(res);
 }
 
-TEST_F(SSEFaultHandlerTest, HugeLastEventIdIsClampedToNewestIssuedId) {
-  // Last-Event-ID above the newest issued id (here: UINT64_MAX) used to make
-  // the stream permanently blind and alias the delivery watermark. It must be
-  // treated as "caught up": new events still flow.
+TEST_F(SSEFaultHandlerTest, HugeLastEventIdGetsStreamResetThenFullReplay) {
+  // A Last-Event-ID above the newest issued id was not issued by this run (a
+  // restart whose clock went back, or a bogus value). Kept as the cursor it
+  // would make the stream blind; the client is told to resync instead, then
+  // gets the buffer and new events.
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_OLD", 100));
 
   auto req = make_stream_request("127.0.0.1", "18446744073709551615");
@@ -541,11 +553,226 @@ TEST_F(SSEFaultHandlerTest, HugeLastEventIdIsClampedToNewestIssuedId) {
 
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_NEW", 101));
 
-  auto output = read_stream_once(res, 1);
-  EXPECT_NE(output.find("id: 2\n"), std::string::npos);
-  EXPECT_EQ(parse_sse_payload(output)["fault"]["fault_code"], "FAULT_NEW");
+  auto output = read_stream_once(res, 3);
+  const auto reset_pos = output.find("event: stream_reset\n");
+  ASSERT_EQ(reset_pos, output.find("event: ")) << "stream_reset must be the first frame:\n" << output;
+  EXPECT_EQ(output.rfind("id: " + nth_id(0) + "\n", reset_pos), 0u) << output;
+  const auto reset = parse_sse_payload(output.substr(reset_pos));
+  EXPECT_EQ(reset["event_type"], "stream_reset");
+  EXPECT_EQ(reset["reason"], "id_unknown");
+  EXPECT_TRUE(reset["fault"].is_object() && reset["fault"].empty());
+  EXPECT_NE(output.find(id_line(1)), std::string::npos) << output;
+  EXPECT_NE(output.find(id_line(2)), std::string::npos) << output;
+  EXPECT_NE(output.find("FAULT_NEW"), std::string::npos) << output;
 
   release_stream(res);
+}
+
+TEST_F(SSEFaultHandlerTest, IdFromEarlierRunGetsStreamResetThenEventsSinceRestart) {
+  // A client at id N reconnects to a restarted gateway that has issued
+  // two events since. Ids used to restart at 1, so its cursor was clamped to
+  // 2 and both events were skipped as already received.
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_A", 100));
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_B", 101));
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_C", 102));
+  const std::string cursor_from_earlier_run = nth_id(3);
+
+  handler_.reset();
+  handler_ = std::make_unique<SSEFaultHandler>(*ctx_, tracker_);
+  ASSERT_GT(handler_->first_event_id(), std::stoull(cursor_from_earlier_run) + 1)
+      << "a restarted run must number its events above every earlier id";
+
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER_D", 200));
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER_E", 201));
+
+  auto req = make_stream_request("127.0.0.1", cursor_from_earlier_run);
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 3);
+
+  const auto reset_pos = output.find("event: stream_reset\n");
+  ASSERT_NE(reset_pos, std::string::npos) << output;
+  EXPECT_EQ(parse_sse_payload(output.substr(reset_pos))["reason"], "id_unknown");
+  const auto d_pos = output.find("AFTER_D");
+  const auto e_pos = output.find("AFTER_E");
+  ASSERT_NE(d_pos, std::string::npos) << output;
+  ASSERT_NE(e_pos, std::string::npos) << output;
+  EXPECT_LT(reset_pos, d_pos);
+  EXPECT_LT(d_pos, e_pos);
+  release_stream(res);
+
+  // Resuming from the reset frame's own id is a valid cursor: no second reset,
+  // so a client that drops right after the reset does not loop on it.
+  auto again = make_stream_request("127.0.0.1", nth_id(0));
+  httplib::Response res_again;
+  handler_->handle_stream(again, res_again);
+  auto output_again = read_stream_once(res_again, 1);
+  EXPECT_EQ(output_again.find("stream_reset"), std::string::npos) << output_again;
+  EXPECT_NE(output_again.find("AFTER_D"), std::string::npos) << output_again;
+  release_stream(res_again);
+}
+
+TEST_F(SSEFaultHandlerTest, IdOlderThanBufferGetsStreamResetEventsEvicted) {
+  // 101 events with nobody connected: the first is rotated out. A client that
+  // last saw nothing of them (cursor just before event 1) lost event 1.
+  for (int i = 1; i <= 101; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_" + std::to_string(i), i));
+  }
+
+  auto req = make_stream_request("127.0.0.1", nth_id(0));
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 2);
+  const auto reset_pos = output.find("event: stream_reset\n");
+  ASSERT_NE(reset_pos, std::string::npos) << output;
+  EXPECT_EQ(parse_sse_payload(output.substr(reset_pos))["reason"], "events_evicted");
+  EXPECT_NE(output.find("id: " + nth_id(1) + "\nevent: stream_reset"), std::string::npos)
+      << "the reset id must sit just before the oldest buffered event:\n"
+      << output;
+  EXPECT_NE(output.find(id_line(2)), std::string::npos) << output;
+  release_stream(res);
+
+  // Boundary: a client that saw event 1 lost nothing.
+  auto boundary = make_stream_request("127.0.0.1", nth_id(1));
+  httplib::Response res_boundary;
+  handler_->handle_stream(boundary, res_boundary);
+  auto output_boundary = read_stream_once(res_boundary, 1);
+  EXPECT_EQ(output_boundary.find("stream_reset"), std::string::npos) << output_boundary;
+  EXPECT_NE(output_boundary.find(id_line(2)), std::string::npos) << output_boundary;
+  release_stream(res_boundary);
+}
+
+TEST_F(SSEFaultHandlerTest, CoalescedFrontIsNotAReset) {
+  // A live client owes every event, so the overflow coalesces the oldest
+  // entry (an update superseded by a newer one of the same fault) instead of
+  // dropping anything. A client resuming from before it lost nothing: the
+  // newer state is still buffered, so it must resume, not reset.
+  auto live_req = make_stream_request("127.0.0.1");
+  httplib::Response live_res;
+  handler_->handle_stream(live_req, live_res);
+
+  enqueue_event(make_fault_event(FaultEvent::EVENT_UPDATED, "FLAPPER", 1));
+  for (int i = 2; i <= 100; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_" + std::to_string(i), i));
+  }
+  enqueue_event(make_fault_event(FaultEvent::EVENT_UPDATED, "FLAPPER", 101));
+  ASSERT_EQ(handler_->coalesced_events(), 1u);
+  ASSERT_EQ(handler_->dropped_events(), 0u);
+
+  auto req = make_stream_request("127.0.0.1", nth_id(0));
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 1);
+  EXPECT_EQ(output.find("stream_reset"), std::string::npos) << output;
+  EXPECT_NE(output.find(id_line(2)), std::string::npos) << output;
+  release_stream(res);
+  release_stream(live_res);
+}
+
+TEST_F(SSEFaultHandlerTest, EventDroppedFromTheMiddleAboveTheCursorIsAReset) {
+  // Under pressure the victim is the oldest entry a newer one supersedes,
+  // which can sit behind the front: here event 2 goes while event 1 stays.
+  // A client that saw event 1 missed event 2, though its id is still the
+  // front's, so it must get a reset rather than a silent gap.
+  auto live_req = make_stream_request("127.0.0.1");
+  httplib::Response live_res;
+  handler_->handle_stream(live_req, live_res);
+
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "STAYS", 1));
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "SUPERSEDED", 2));
+  for (int i = 3; i <= 100; ++i) {
+    enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "FAULT_" + std::to_string(i), i));
+  }
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CLEARED, "SUPERSEDED", 101));
+  ASSERT_EQ(handler_->dropped_events(), 1u);
+
+  auto req = make_stream_request("127.0.0.1", nth_id(1));
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 2);
+  const auto reset_pos = output.find("event: stream_reset\n");
+  ASSERT_NE(reset_pos, std::string::npos) << output;
+  EXPECT_EQ(parse_sse_payload(output.substr(reset_pos))["reason"], "events_evicted");
+  EXPECT_NE(output.find("id: " + nth_id(2) + "\nevent: stream_reset"), std::string::npos)
+      << "the reset id must sit at the dropped event, a cursor that resumes:\n"
+      << output;
+  EXPECT_NE(output.find(id_line(3)), std::string::npos) << output;
+  EXPECT_EQ(output.find(id_line(1)), std::string::npos) << "events below the loss are not replayed:\n" << output;
+  release_stream(res);
+
+  // Reconnecting with the reset's own id resumes: no second reset, so a
+  // client that drops right after the reset does not loop on it.
+  auto again = make_stream_request("127.0.0.1", nth_id(2));
+  httplib::Response res_again;
+  handler_->handle_stream(again, res_again);
+  auto output_again = read_stream_once(res_again, 1);
+  EXPECT_EQ(output_again.find("stream_reset"), std::string::npos) << output_again;
+  EXPECT_NE(output_again.find(id_line(3)), std::string::npos) << output_again;
+  release_stream(res_again);
+
+  // A client past the dropped event lost nothing.
+  auto past = make_stream_request("127.0.0.1", nth_id(2));
+  httplib::Response res_past;
+  handler_->handle_stream(past, res_past);
+  auto output_past = read_stream_once(res_past, 1);
+  EXPECT_EQ(output_past.find("stream_reset"), std::string::npos) << output_past;
+  EXPECT_NE(output_past.find(id_line(3)), std::string::npos) << output_past;
+  release_stream(res_past);
+  release_stream(live_res);
+}
+
+TEST_F(SSEFaultHandlerTest, FirstEventIdIsTheStartTimeInMicrosecondsAndNeverZero) {
+  using std::chrono::system_clock;
+  EXPECT_EQ(SSEFaultHandler::first_event_id_at(system_clock::time_point{std::chrono::microseconds(1765432100000001)}),
+            1765432100000001u);
+  EXPECT_EQ(SSEFaultHandler::first_event_id_at(system_clock::time_point{}), 1u);
+  EXPECT_EQ(SSEFaultHandler::first_event_id_at(system_clock::time_point{} - std::chrono::seconds(5)), 1u);
+}
+
+TEST_F(SSEFaultHandlerTest, ClockSteppedBackAcrossRestartGetsStreamReset) {
+  // The restarted run's clock is 10 s behind the earlier run's, so the old
+  // cursor lies above every id the new run has issued: id_unknown, not a
+  // resume that would wait for an id the new run reaches only much later.
+  const auto started = std::chrono::system_clock::now();
+  handler_.reset();
+  handler_ = std::make_unique<SSEFaultHandler>(*ctx_, tracker_, std::chrono::seconds(30), started);
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE", 100));
+  const std::string cursor_from_earlier_run = nth_id(1);
+
+  handler_.reset();
+  handler_ =
+      std::make_unique<SSEFaultHandler>(*ctx_, tracker_, std::chrono::seconds(30), started - std::chrono::seconds(10));
+  ASSERT_LT(handler_->first_event_id(), std::stoull(cursor_from_earlier_run));
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER", 200));
+
+  auto req = make_stream_request("127.0.0.1", cursor_from_earlier_run);
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 2);
+  const auto reset_pos = output.find("event: stream_reset\n");
+  ASSERT_NE(reset_pos, std::string::npos) << output;
+  EXPECT_EQ(parse_sse_payload(output.substr(reset_pos))["reason"], "id_unknown");
+  EXPECT_LT(reset_pos, output.find("AFTER"));
+  release_stream(res);
+
+  // Boundaries: first - 1 is the cursor before this run's first event (a
+  // resume); first - 2 was never issued by this run (a reset).
+  auto before_first = make_stream_request("127.0.0.1", std::to_string(handler_->first_event_id() - 1));
+  httplib::Response res_before_first;
+  handler_->handle_stream(before_first, res_before_first);
+  auto output_before_first = read_stream_once(res_before_first, 1);
+  EXPECT_EQ(output_before_first.find("stream_reset"), std::string::npos) << output_before_first;
+  EXPECT_NE(output_before_first.find("AFTER"), std::string::npos) << output_before_first;
+  release_stream(res_before_first);
+
+  auto older = make_stream_request("127.0.0.1", std::to_string(handler_->first_event_id() - 2));
+  httplib::Response res_older;
+  handler_->handle_stream(older, res_older);
+  auto output_older = read_stream_once(res_older, 2);
+  const auto older_reset = output_older.find("event: stream_reset\n");
+  ASSERT_NE(older_reset, std::string::npos) << output_older;
+  EXPECT_EQ(parse_sse_payload(output_older.substr(older_reset))["reason"], "id_unknown");
+  release_stream(res_older);
 }
 
 TEST_F(SSEFaultHandlerTest, NegativeLastEventIdFallsBackToFullReplay) {
@@ -559,7 +786,7 @@ TEST_F(SSEFaultHandlerTest, NegativeLastEventIdFallsBackToFullReplay) {
   handler_->handle_stream(req, res);
 
   auto output = read_stream_once(res, 1);
-  EXPECT_NE(output.find("id: 1\n"), std::string::npos);
+  EXPECT_NE(output.find(id_line(1)), std::string::npos);
   EXPECT_EQ(parse_sse_payload(output)["fault"]["fault_code"], "FAULT_NEG");
 
   release_stream(res);
@@ -908,6 +1135,72 @@ TEST_F(SSEFaultHandlerTest, RelayedPeerEventNamesTheEntityAsItIsServedHere) {
   EXPECT_EQ(payload["fault"]["fault_code"], "RELAYED") << payload.dump();
   EXPECT_EQ(payload["x-medkit"]["entity_type"], "apps") << payload.dump();
   EXPECT_EQ(payload["x-medkit"]["entity_id"], "peer_a__shared") << payload.dump();
+  EXPECT_EQ(payload["x-medkit"]["peer"], "peer_a") << payload.dump();
+
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    closing = true;
+  }
+  stream_cv.notify_all();
+  release_stream(res);
+  ctx_->set_aggregation_manager(nullptr);
+  peer.stop();
+  peer_thread.join();
+}
+
+TEST_F(SSEFaultHandlerTest, RelayedPeerStreamResetReachesTheClientWithThePeer) {
+  // A restarted peer answers the relay's old cursor with stream_reset. The
+  // client of this gateway lost that peer's events too, so it must see it.
+  std::mutex stream_mutex;
+  std::condition_variable stream_cv;
+  bool closing = false;
+  httplib::Server peer;
+  peer.Get("/api/v1/health", [](const httplib::Request &, httplib::Response & res) {
+    res.set_content(R"({"status":"healthy"})", "application/json");
+  });
+  peer.Get("/api/v1/faults/stream", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("text/event-stream", [&](size_t offset, httplib::DataSink & sink) {
+      if (offset == 0) {
+        const std::string frame =
+            "id: 41\nevent: stream_reset\ndata: "
+            R"({"event_type":"stream_reset","fault":{},"timestamp":1.0,"reason":"id_unknown"})"
+            "\n\n";
+        sink.write(frame.data(), frame.size());
+      }
+      std::unique_lock<std::mutex> lock(stream_mutex);
+      stream_cv.wait(lock, [&closing] {
+        return closing;
+      });
+      return false;
+    });
+  });
+  const int peer_port = peer.bind_to_any_port("127.0.0.1");
+  std::thread peer_thread([&peer]() {
+    peer.listen_after_bind();
+  });
+  peer.wait_until_ready();
+
+  ros2_medkit_gateway::AggregationConfig agg_config;
+  agg_config.enabled = true;
+  agg_config.timeout_ms = 2000;
+  ros2_medkit_gateway::AggregationConfig::PeerConfig peer_config;
+  peer_config.url = "http://127.0.0.1:" + std::to_string(peer_port);
+  peer_config.name = "peer_a";
+  agg_config.peers.push_back(peer_config);
+  ros2_medkit_gateway::AggregationManager aggregation(agg_config);
+  aggregation.check_all_health();
+  ASSERT_EQ(aggregation.healthy_peer_endpoints().size(), 1u);
+  ctx_->set_aggregation_manager(&aggregation);
+
+  auto req = make_stream_request("127.0.0.1");
+  httplib::Response res;
+  handler_->handle_stream(req, res);
+  auto output = read_stream_once(res, 1);
+  auto payload = parse_sse_payload(output);
+
+  EXPECT_NE(output.find("event: stream_reset\n"), std::string::npos) << output;
+  EXPECT_NE(output.find(id_line(1)), std::string::npos) << "relayed under this gateway's id:\n" << output;
+  EXPECT_EQ(payload["reason"], "id_unknown") << payload.dump();
   EXPECT_EQ(payload["x-medkit"]["peer"], "peer_a") << payload.dump();
 
   {

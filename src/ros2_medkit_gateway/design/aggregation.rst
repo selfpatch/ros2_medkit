@@ -1493,6 +1493,12 @@ merge dropped, or the peer never declared, is taken out of the attribution. **Re
 ids only.** Two peers number their events independently, so a ``Last-Event-ID``
 cannot address a position in a merged stream; a reconnecting client resumes
 from what the aggregator has buffered, not from each peer's own history.
+A ``stream_reset`` a peer sends (it restarted, so the relay's cursor was
+unknown to it) is relayed and buffered like its fault events, with
+``x-medkit.peer``. It can reach a client mid-stream or in a later replay, and
+its ``reason`` describes the peer's stream: that peer's events were lost, so
+re-read ``GET /faults``. Buffering it means a client that reconnects later
+still learns of the loss; a stale reset costs one extra re-read.
 
 Deployment Topologies
 ---------------------

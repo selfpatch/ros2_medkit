@@ -2280,7 +2280,10 @@ void RESTServer::setup_routes() {
       .description(
           "Server-Sent Events stream for real-time fault notifications. Each frame's `data:` field is a "
           "FaultStreamEvent, and the frame also carries `id:` (a monotonic event id) and `event:` (the "
-          "event type), so a client can resume after a drop rather than restart.")
+          "event type), so a client can resume after a drop rather than restart. Ids are unique across "
+          "gateway restarts. When the stream cannot resume from `Last-Event-ID` (a restart, or the events "
+          "after it were evicted), the first frame is `stream_reset`: events were lost, so re-read "
+          "`GET /faults`. What is still buffered after the loss is replayed after it.")
       // SSEFaultHandler::format_sse_event's shape - a third one, with no
       // `payload` key at all.
       .success_schema<dto::FaultStreamEvent>()
@@ -2290,7 +2293,8 @@ void RESTServer::setup_routes() {
       // gaps or duplicates - it is the only reason the `id:` field is there.
       .header_param("Last-Event-ID",
                     "Id of the last frame the client received. The stream resumes after it, replaying "
-                    "whatever is still buffered. Omit to start from the next new event.",
+                    "whatever is still buffered. Omit to replay the whole buffer. An id the stream cannot "
+                    "resume from gets a `stream_reset` frame, then what is still buffered after the loss.",
                     /*required=*/false)
       .operation_id("streamFaults");
 

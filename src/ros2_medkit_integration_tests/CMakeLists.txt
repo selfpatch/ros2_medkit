@@ -395,6 +395,9 @@ if(BUILD_TESTING)
     test_peer_failure_reasons 300
     test_relay_peer_credential 300
     test_aggregator_fault_stream 420
+    # Two gateway starts (60 s each), two report-until-streamed loops (30 s
+    # each), a kill wait, a reconnect wait and the service wait: ~290 s worst case.
+    test_sse_fault_stream_restart 300
     test_auth_policy_contract 300
     # One gateway process per case, each waiting for its startup line or its exit.
     test_env_auth_contract 600
