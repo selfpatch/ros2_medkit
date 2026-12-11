@@ -30,41 +30,61 @@
 
 namespace ros2_medkit_fault_manager {
 
-/// Policy applied when the bounded pending queue is full.
+/// Victim of a full queue among the jobs that tie for the lowest priority.
 enum class QueueFullPolicy {
-  kRejectNewest,  ///< Drop the incoming job.
-  kDropOldest     ///< Evict the oldest pending job, queue the incoming one.
+  kRejectNewest,  ///< The newest: the incoming job when it ties.
+  kDropOldest     ///< The oldest.
 };
 
 /// Result of an enqueue attempt.
 enum class EnqueueResult {
   kAccepted,             ///< Queued; will run.
-  kDroppedNewest,        ///< Queue full (reject_newest): incoming dropped.
-  kEvictedOldest,        ///< Queue full (drop_oldest): oldest evicted, incoming queued.
+  kDroppedNewest,        ///< Queue full: the incoming job was the one to drop.
+  kEvictedOldest,        ///< Queue full: a pending job was dropped (evicted_code), the incoming one queued.
   kRejectedShuttingDown  ///< Pool is shutting down: not queued, will not run.
 };
 
 struct EnqueueOutcome {
   EnqueueResult result;
   std::optional<std::string> evicted_code;  ///< Set only for kEvictedOldest.
+  int64_t dropped_priority{0};              ///< kDroppedNewest, kEvictedOldest: priority the drop decided with.
 };
 
 /// Bounded worker pool that runs fault-capture jobs off the service thread.
 ///
 /// Caps concurrent in-flight captures at pool_size and bounds pending work at
-/// queue_depth with a configurable full-queue policy, giving peak memory and
-/// thread count a hard upper bound under a fault storm. See issue #441.
+/// queue_depth, giving peak memory and thread count a hard upper bound under a
+/// fault storm. See issue #441.
+///
+/// A worker runs the pending job with the highest priority, FIFO among equals. A full queue drops
+/// the job with the lowest priority, the incoming one included; full_policy breaks a tie.
+/// Priorities are read when a job is picked and when a victim is chosen, outside the queue mutex.
+/// A decision applies only if the pending jobs did not change during the read, else it reads
+/// again; after kMaxPriorityReads it is FIFO, logged at DEBUG.
+///
+/// enqueue() runs in the core's capture hook, so its reads run under the core mutex. A worker's
+/// reads run with no core lock. priority_of must never acquire the core mutex.
 class CaptureThreadPool {
  public:
+  /// Priorities of the captures of @p fault_codes, in order. Higher runs first and is dropped last.
+  /// One call per decision, with every code it compares: one policy generation per decision.
+  using PriorityFn = std::function<std::vector<int64_t>(const std::vector<std::string> & fault_codes)>;
+
+  /// Reads of one decision before it falls back to FIFO.
+  static constexpr int kMaxPriorityReads = 3;
+
   /// @param pool_size  Number of worker threads (clamped to >= 1).
   /// @param queue_depth  Max pending jobs (clamped to >= 1).
-  /// @param full_policy  Behavior when the pending queue is full.
+  /// @param full_policy  Victim among equal lowest priorities when the pending queue is full.
   /// @param log  Sink for worker-side capture failures. Must outlive the pool.
   /// @param capture_fn  Invoked per job on a worker thread. Must be thread-safe
   ///        for pool_size concurrent calls. Exceptions are caught and logged.
   /// @param logger_name  Logger name of the lines written to @p log.
+  /// @param priority_of  Thread-safe. A throw or a result of another size counts as every priority 0.
+  ///        Empty: every priority is 0 (FIFO).
   CaptureThreadPool(std::size_t pool_size, std::size_t queue_depth, QueueFullPolicy full_policy, core::LogSink & log,
-                    std::function<void(const std::string &)> capture_fn, std::string logger_name = "fault_manager");
+                    std::function<void(const std::string &)> capture_fn, std::string logger_name = "fault_manager",
+                    PriorityFn priority_of = {});
   ~CaptureThreadPool();
 
   CaptureThreadPool(const CaptureThreadPool &) = delete;
@@ -72,14 +92,15 @@ class CaptureThreadPool {
   CaptureThreadPool(CaptureThreadPool &&) = delete;
   CaptureThreadPool & operator=(CaptureThreadPool &&) = delete;
 
-  /// Enqueue a capture job. Non-blocking. Thread-safe.
+  /// Enqueue a capture job. Thread-safe. On a full queue it calls priority_of, which in the node
+  /// reads the storage under the core mutex; it waits for that read.
   EnqueueOutcome enqueue(const std::string & fault_code);
 
   /// Stop accepting work, let in-flight jobs finish, discard pending, join all
   /// workers. Idempotent and noexcept. Called by the destructor.
   void shutdown() noexcept;
 
-  /// Lifetime total of storm drops (kDroppedNewest + kEvictedOldest).
+  /// Lifetime total of full-queue drops (kDroppedNewest + kEvictedOldest).
   uint64_t dropped_captures() const {
     return dropped_captures_.load();
   }
@@ -88,17 +109,42 @@ class CaptureThreadPool {
   std::size_t pending_size() const;
 
  private:
+  struct Job {
+    uint64_t seq;  ///< Unique per enqueue: tells a job from a later one of the same code
+    std::string code;
+  };
+
   void worker_loop();
+
+  /// Wait for a pending job and move the code of the one with the highest priority into @p code.
+  /// Expects @p lock held; holds it again on return. False once the pool stops.
+  bool take_next(std::unique_lock<std::mutex> & lock, std::string & code);
+
+  /// Drop the lowest of the full queue and @p fault_code. @p priorities are those of queue_, in
+  /// order. Expects queue_mutex_ held.
+  EnqueueOutcome drop_lowest(const std::string & fault_code, const std::vector<int64_t> & priorities,
+                             int64_t incoming_priority);
+
+  /// Whether queue_ still holds exactly @p seen. Expects queue_mutex_ held.
+  bool unchanged(const std::vector<Job> & seen) const;
+
+  /// priority_of_ of the codes of @p jobs, then of @p incoming when given, in one call. Every
+  /// priority is 0 without a function, after a throw or for a result of another size. Called
+  /// without queue_mutex_.
+  std::vector<int64_t> priorities_of(const std::vector<Job> & jobs, const std::string * incoming) const;
 
   const std::size_t queue_depth_;
   const QueueFullPolicy full_policy_;
   core::LogSink & log_;
   std::string logger_name_;
   std::function<void(const std::string &)> capture_fn_;
+  /// Never reset: an enqueue() can be reading priorities while shutdown() runs.
+  const PriorityFn priority_of_;
 
   mutable std::mutex queue_mutex_;
   std::condition_variable cv_;
-  std::deque<std::string> queue_;
+  std::deque<Job> queue_;
+  uint64_t next_seq_{0};
   bool stop_{false};
 
   std::atomic<uint64_t> dropped_captures_{0};

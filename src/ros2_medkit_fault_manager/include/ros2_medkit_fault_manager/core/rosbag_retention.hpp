@@ -157,8 +157,10 @@ struct SweepOutcome {
 
 /// Every rosbag retention decision of the fault manager, on FaultStorage::apply_rosbag_changes().
 ///
-/// Each public method holds one mutex for its whole decision. Lock order: the caller's outer
-/// locks -> this mutex -> the storage's own lock. Under it only storage calls and logging run:
+/// Each public method holds one mutex for its whole decision, except set_policy(), which publishes
+/// the policy snapshot with std::atomic_store, and capture_priorities(), which reads it: neither
+/// takes the mutex. Lock order: the caller's outer locks -> this mutex -> the storage's own lock.
+/// Under it only storage calls and logging run:
 /// no other lock but the leaf lock of the delete generations, and no file system call. Nothing here unlinks a file or
 /// logs a removal. Each method returns the directories the caller removes, with the reason it logs after each removal.
 class RosbagRetention {
@@ -287,6 +289,12 @@ class RosbagRetention {
   /// Priority of the rule of @p fault_code as the storage holds the fault now, 0 unless kConfigured.
   /// @throws a storage failure
   int64_t fault_priority(const std::string & fault_code);
+
+  /// Priorities of captures of @p fault_codes in the capture queue, in order: the priority of the
+  /// rule of each fault as the storage holds it now, all from one policy snapshot. 0 unless
+  /// kConfigured, and for a fault that cannot be read or does not exist. Takes no mutex but the
+  /// storage's own and logs nothing. Empty only when the result cannot be allocated.
+  std::vector<int64_t> capture_priorities(const std::vector<std::string> & fault_codes) noexcept;
 
  private:
   struct Eviction {

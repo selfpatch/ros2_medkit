@@ -1147,6 +1147,29 @@ int64_t RosbagRetention::fault_priority(const std::string & fault_code) {
   return fault_facts(*state, fault_code, cache).priority;
 }
 
+std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<std::string> & fault_codes) noexcept {
+  try {
+    std::vector<int64_t> priorities(fault_codes.size(), 0);
+    const auto state = std::atomic_load(&state_);
+    if (state->mode != RetentionMode::kConfigured || !state->policy) {
+      return priorities;
+    }
+    for (std::size_t i = 0; i < fault_codes.size(); ++i) {
+      try {
+        const std::optional<fd::FaultRecord> fault = storage_.get_fault(fault_codes[i]);
+        if (fault) {
+          priorities[i] = state->policy->resolve(fault_codes[i], fault->severity).priority;
+        }
+      } catch (...) {
+        // A fault that cannot be read keeps priority 0.
+      }
+    }
+    return priorities;
+  } catch (...) {
+    return {};
+  }
+}
+
 bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,
                                     FactsCache & cache) {
   if (state.mode != RetentionMode::kConfigured) {

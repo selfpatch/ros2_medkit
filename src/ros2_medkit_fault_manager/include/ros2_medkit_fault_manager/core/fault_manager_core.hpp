@@ -58,7 +58,7 @@ enum class CaptureEnqueue {
   kNone,           ///< No capture is configured; nothing was queued.
   kAccepted,       ///< Queued.
   kDroppedNewest,  ///< Queue full: the request was dropped.
-  kEvictedOldest,  ///< Queue full: the oldest pending request was evicted and this one queued.
+  kEvictedOldest,  ///< Queue full: a pending request (evicted_code) was evicted and this one queued.
   kShuttingDown    ///< The capture pool is stopping; nothing was queued.
 };
 
