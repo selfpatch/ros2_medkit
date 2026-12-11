@@ -76,8 +76,21 @@ SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClient
 
 SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
                                  std::chrono::milliseconds keepalive_interval)
+  : SSEFaultHandler(ctx, std::move(client_tracker), keepalive_interval, std::chrono::system_clock::now()) {
+}
+
+uint64_t SSEFaultHandler::first_event_id_at(std::chrono::system_clock::time_point started_at) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(started_at.time_since_epoch()).count();
+  return us > 0 ? static_cast<uint64_t>(us) : 1;
+}
+
+SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
+                                 std::chrono::milliseconds keepalive_interval,
+                                 std::chrono::system_clock::time_point started_at)
   : ctx_(ctx)
   , client_tracker_(std::move(client_tracker))
+  , first_event_id_(first_event_id_at(started_at))
+  , next_event_id_(first_event_id_)
   , keepalive_interval_(keepalive_interval > std::chrono::milliseconds::zero()
                             ? keepalive_interval
                             : std::chrono::seconds(kKeepaliveIntervalSec)) {
@@ -223,6 +236,7 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
 
   while (event_queue_.size() > kMaxBufferedEvents) {
     if (!watermark || event_queue_.front().id <= *watermark) {
+      newest_lost_id_ = std::max(newest_lost_id_, event_queue_.front().id);
       event_queue_.pop_front();  // nobody attached, or every live client already has it
       continue;
     }
@@ -241,6 +255,7 @@ SSEFaultHandler::EvictionStats SSEFaultHandler::evict_to_capacity_locked() {
       victim = event_queue_.begin();
     }
     newest_lost = std::max(newest_lost, victim->id);
+    newest_lost_id_ = std::max(newest_lost_id_, victim->id);
     event_queue_.erase(victim);
     ++stats.dropped;
   }
@@ -421,17 +436,52 @@ void SSEFaultHandler::note_progress_locked(const std::shared_ptr<ClientCursor> &
 
 std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint64_t initial_last_event_id,
                                                                            bool relay_peers, int tls_fd) {
-  // Clamp to the newest id issued so far: a Last-Event-ID above it (any bogus
-  // value, e.g. "18446744073709551615") would otherwise leave collect_pending
-  // permanently empty (blind stream, no keepalives under steady traffic) and
-  // seed the delivery watermark with an id nobody was ever sent, evicting the
-  // whole buffer as "already delivered".
-  initial_last_event_id = std::min(initial_last_event_id, next_event_id_.load() - 1);
-
+  // A Last-Event-ID this run can resume from is 0 (no header: replay the
+  // buffer) or lies between the event just before the oldest one buffered and
+  // the newest issued. Any other id leaves the client with a view of the
+  // faults that the buffer cannot bring up to date:
+  // - above the newest id: not issued by this run. Kept as the cursor, it
+  //   would leave collect_pending permanently empty (a blind stream) and seed
+  //   the delivery watermark with an id nobody was ever sent.
+  // - below first_event_id_ - 1: issued by an earlier run. Everything since,
+  //   the downtime included, is gone.
+  // - below an event the buffer has removed for good (newest_lost_id_): the
+  //   client never got it. Not "below the oldest buffered event - 1": the
+  //   front may be gone only to coalescing (nothing lost), and a victim can be
+  //   dropped from the middle above an id that is still at the front.
+  // The client gets a stream_reset frame, then everything still buffered
+  // after the newest lost event. The reset tells it the events between
+  // its id and the first replayed one are gone, so it re-reads GET /faults;
+  // the replay still delivers every transition that is left, e.g. the faults
+  // that confirmed after a restart.
   auto cursor = std::make_shared<ClientCursor>();
-  cursor->last_delivered = initial_last_event_id;
+  std::string reset_frame;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    // Read under the lock that claims ids and appends, so newest and oldest
+    // belong to the same state of the buffer.
+    const uint64_t next_id = next_event_id_.load();
+    const uint64_t newest_id = next_id - 1;
+    const uint64_t oldest_id = event_queue_.empty() ? next_id : event_queue_.front().id;
+    const bool unresumable = initial_last_event_id > newest_id || initial_last_event_id + 1 < first_event_id_ ||
+                             initial_last_event_id < newest_lost_id_;
+    if (initial_last_event_id != 0 && unresumable) {
+      const bool from_this_run = initial_last_event_id + 1 >= first_event_id_ && initial_last_event_id <= newest_id;
+      // The frame's id is the cursor the client resumes from if it drops
+      // straight after the reset, so it must itself be resumable: just before
+      // the oldest buffered event, or at the newest lost one when a victim
+      // was dropped from the middle. Buffered events below a lost one are not
+      // replayed: the client re-reads GET /faults, which covers them, and a
+      // cursor below the loss would get this reset again on every reconnect.
+      const uint64_t resume_id = std::max(oldest_id - 1, newest_lost_id_);
+      reset_frame = format_reset_frame(resume_id, from_this_run ? "events_evicted" : "id_unknown");
+      MEDKIT_LOG_INFO(HandlerContext::logger(),
+                      "SSE fault client cannot resume from Last-Event-ID %" PRIu64 " (buffered %" PRIu64 "..%" PRIu64
+                      "); sending stream_reset",
+                      initial_last_event_id, oldest_id, newest_id);
+      initial_last_event_id = resume_id;
+    }
+    cursor->last_delivered = initial_last_event_id;
     clients_.push_back(cursor);
   }
 
@@ -461,7 +511,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
     peer_relay_->acquire();
   }
 
-  return [this, cursor, unregister, relay_peers, tls_fd,
+  return [this, cursor, unregister, relay_peers, tls_fd, reset_frame = std::move(reset_frame),
           last_event_id = initial_last_event_id](httplib::DataSink & sink) mutable -> bool {
     // Formatting happens under the lock, writing does not: the buffer now
     // erases from the middle to coalesce, so holding an iterator across a
@@ -508,6 +558,14 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       note_progress_locked(cursor, last_event_id);
       return true;
     };
+
+    // A client that cannot resume learns it before anything else.
+    if (!reset_frame.empty()) {
+      if (!sink.write(reset_frame.data(), reset_frame.size())) {
+        return false;
+      }
+      reset_frame.clear();
+    }
 
     // First, send any buffered events the client missed (for reconnection)
     {
@@ -706,9 +764,27 @@ std::size_t SSEFaultHandler::coalesced_events() const {
 }
 
 uint64_t SSEFaultHandler::events_received() const {
-  // next_event_id_ starts at 1 and is incremented once per received event in
-  // on_fault_event, so (next_event_id_ - 1) is the count consumed so far.
-  return next_event_id_.load(std::memory_order_relaxed) - 1;
+  // next_event_id_ starts at first_event_id_ and is incremented once per
+  // received event in enqueue, so the difference is the count consumed so far.
+  return next_event_id_.load(std::memory_order_relaxed) - first_event_id_;
+}
+
+std::string SSEFaultHandler::format_reset_frame(uint64_t resume_id, const std::string & reason) {
+  // The FaultStreamEvent shape, so a client parses it like any other frame:
+  // there is no fault, so `fault` is empty, and `reason` says why.
+  nlohmann::json json_event;
+  json_event["event_type"] = kStreamResetEvent;
+  json_event["fault"] = nlohmann::json::object();
+  const auto now =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch());
+  json_event["timestamp"] = static_cast<double>(now.count()) * 1e-9;
+  json_event["reason"] = reason;
+
+  std::ostringstream sse;
+  sse << "id: " << resume_id << "\n";
+  sse << "event: " << kStreamResetEvent << "\n";
+  sse << "data: " << json_event.dump() << "\n\n";
+  return sse.str();
 }
 
 std::string SSEFaultHandler::format_sse_event(const QueuedEvent & queued) {
