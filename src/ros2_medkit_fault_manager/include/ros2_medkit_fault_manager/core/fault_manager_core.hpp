@@ -248,6 +248,14 @@ class FaultManagerCore {
   void record_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                          int64_t occurred_at_ns);
 
+  /// Appends one rosbag_deleted event per code of @p fault_codes, all in one transaction: the fault's
+  /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
+  /// Recorded in every audit mode; no-op when the log is off.
+  /// @throws a storage failure of a fault read, or a missing fault; nothing is appended then
+  /// @throws the append failure when audit_log.fail_closed is set; nothing is appended then
+  void record_rosbag_deleted(const std::string & recording_id, const std::vector<std::string> & fault_codes,
+                             int64_t occurred_at_ns);
+
   /// Runs the periodic jobs that are due at @p wall_now_ns (ns since the epoch): time-based
   /// auto-confirmation every kAutoConfirmPeriodSec and correlation cleanup every
   /// correlation_cleanup_interval_sec. A job runs from half a period before its due time, because the
@@ -376,6 +384,10 @@ class FaultManagerCore {
                                            const DebounceConfig & resolved);
   void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                         int64_t occurred_at_ns);
+  /// Whether the audit mode records @p transition: every kind, or with confirmed_only the confirmations and
+  /// the rosbag deletes.
+  bool audit_records(const std::string & transition) const;
+
   /// Publishes one event. @p timestamp_ns is its time, ns since the epoch.
   void publish_event(const char * event_type, const fd::FaultRecord & fault, int64_t timestamp_ns,
                      const std::vector<std::string> & auto_cleared_codes = {});

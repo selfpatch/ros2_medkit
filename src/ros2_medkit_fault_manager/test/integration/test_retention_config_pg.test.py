@@ -627,3 +627,27 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.assertEqual(self.storage_fault_statuses(), ['CLEARED'],
                              'the pending report raised the cleared fault again:\n'
                              + fm.output()[-3000:])
+
+    def test_delete_refused_while_the_server_is_unreachable(self):
+        self.proxy.accept_connections()
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            path = self.record(fm, 'UNREACHABLE', 0.25)
+            self.assertTrue(self.client.clear('UNREACHABLE').success)
+            self.assertEqual(self.client.get_fault('UNREACHABLE').fault.status, 'CLEARED')
+            rows = self.stored_rows()
+            self.assertEqual(rows, [('UNREACHABLE', path)])
+            recording_id = os.path.basename(path)
+            self.proxy.refuse_connections()
+            refused = self.client.delete_rosbag(recording_id, ['UNREACHABLE'])
+            self.assertFalse(refused.success)
+            self.assertEqual(refused.error_code, 'storage_unavailable', refused.error_message)
+            self.proxy.accept_connections()
+            listings = []
+
+            def listed():
+                listings[:] = [self.client.list_rosbags(all_recordings=True)]
+                return listings[0].success
+            self.assertTrue(poll(listed, interval=0.5), listings[0].error_message)
+            self.assertEqual(list(listings[0].recording_ids), [recording_id])
+            self.assertEqual(self.stored_rows(), rows)
+            self.assertTrue(os.path.isdir(path), f'{path} was removed:\n' + fm.output()[-3000:])

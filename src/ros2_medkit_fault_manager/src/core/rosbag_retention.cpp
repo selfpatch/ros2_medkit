@@ -164,7 +164,9 @@ struct RosbagRetention::FaultFacts {
   StatusAction on_healed{StatusAction::kKeep};
   std::optional<StatusAction> on_cleared;  ///< Unset: the clear default applies
   int status{kStatusCleared};
+  bool stored{false};      ///< The storage holds the fault
   bool cleared{false};     ///< The storage holds the fault as CLEARED
+  bool closed{false};      ///< The storage holds the fault as CLEARED or HEALED, the states a delete accepts
   std::string read_error;  ///< Set when the read failed: the facts are not known
   bool warned{false};      ///< The store has logged the failed read
 };
@@ -683,7 +685,9 @@ RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicySt
   facts.on_healed = rule.on_healed;
   facts.on_cleared = rule.on_cleared;
   facts.status = status_rank(fault);
+  facts.stored = fault.has_value();
   facts.cleared = fault.has_value() && fault->status == fd::fault_status::kCleared;
+  facts.closed = facts.cleared || (fault.has_value() && fault->status == fd::fault_status::kHealed);
   cache.emplace(fault_code, facts);
   return facts;
 }
@@ -771,6 +775,153 @@ RosbagRetention::recording_priorities(const std::vector<std::string> & recording
     }
   }
   return priorities;
+}
+
+std::unordered_map<std::string, RecordingListFacts>
+RosbagRetention::recording_list_facts(const std::vector<std::string> & recording_ids) {
+  std::unordered_map<std::string, RecordingListFacts> facts;
+  for (const auto & id : recording_ids) {
+    facts.emplace(id, RecordingListFacts{});
+  }
+  if (facts.empty()) {
+    return facts;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
+  for (const auto & row : storage_.get_all_rosbag_files()) {
+    if (facts.count(row.recording_id) != 0) {
+      codes_by_recording[row.recording_id].push_back(row.fault_code);
+    }
+  }
+  FactsCache cache;
+  for (auto & entry : facts) {
+    const auto codes = codes_by_recording.find(entry.first);
+    if (codes == codes_by_recording.end()) {
+      continue;
+    }
+    if (state->mode == RetentionMode::kConfigured) {
+      entry.second.priority = rank_of(*state, codes->second, cache).priority;
+    }
+    entry.second.deletable =
+        std::all_of(codes->second.begin(), codes->second.end(), [this, &state, &cache](const std::string & code) {
+          return fault_facts(*state, code, cache).closed;
+        });
+  }
+  return facts;
+}
+
+DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
+                                              const std::vector<std::string> & scope_fault_codes) {
+  DeleteDecision decision;
+  // An empty id names rows whose backfill did not finish, not one recording.
+  if (recording_id.empty()) {
+    return decision;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  const auto refuse = [&decision]() {
+    decision = DeleteDecision{};
+    decision.result = DeleteDecision::Result::kStorageUnavailable;
+  };
+  try {
+    auto rows = storage_.get_rosbag_files_by_recording(recording_id);
+    std::vector<std::string> codes;
+    for (const auto & row : rows) {
+      if (std::find(codes.begin(), codes.end(), row.fault_code) == codes.end()) {
+        codes.push_back(row.fault_code);
+      }
+    }
+    // The scope the caller resolved: a link that went since does not count.
+    const bool in_scope =
+        std::any_of(scope_fault_codes.begin(), scope_fault_codes.end(), [&codes](const std::string & code) {
+          return std::find(codes.begin(), codes.end(), code) != codes.end();
+        });
+    if (!in_scope) {
+      return decision;
+    }
+    // Its directory is on a disk that is not mounted and would stay with no row.
+    if (is_protected(recording_id)) {
+      logf(log_sink_, LogLevel::kWarn, logger_name_,
+           "Not deleting recording '%s': it is a recording of the unavailable storage path", recording_id.c_str());
+      refuse();
+      return decision;
+    }
+    FactsCache cache;
+    for (const auto & code : codes) {
+      const FaultFacts fault = fault_facts(*state, code, cache);
+      if (!fault.stored) {
+        logf(log_sink_, LogLevel::kWarn, logger_name_,
+             "Not deleting recording '%s': its linked fault '%s' is not stored", recording_id.c_str(), code.c_str());
+        refuse();
+        return decision;
+      }
+      if (!fault.closed) {
+        decision.active_fault_codes.push_back(code);
+      }
+    }
+    decision.fault_codes = std::move(codes);
+    if (!decision.active_fault_codes.empty()) {
+      decision.result = DeleteDecision::Result::kFaultActive;
+      return decision;
+    }
+    decision.rows = std::move(rows);
+    decision.result = DeleteDecision::Result::kDelete;
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not read recording '%s' for its delete: %s",
+         recording_id.c_str(), e.what());
+    refuse();
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not read recording '%s' for its delete: unknown exception",
+         recording_id.c_str());
+    refuse();
+  }
+  return decision;
+}
+
+DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo> & rows) {
+  DeleteOutcome outcome;
+  if (rows.empty()) {
+    return outcome;
+  }
+  const std::string & recording_id = rows.front().recording_id;
+  std::lock_guard<std::mutex> lock(mutex_);
+  // The decided rows that are still stored: a sweep or a status change may have removed some since.
+  std::vector<RosbagFileInfo> stored;
+  RosbagChangeSet changes;
+  try {
+    for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
+      const bool decided = std::any_of(rows.begin(), rows.end(), [&row](const RosbagFileInfo & known) {
+        return known.fault_code == row.fault_code && known.file_path == row.file_path;
+      });
+      if (decided) {
+        changes.remove.push_back({row.fault_code, row.file_path});
+        stored.push_back(row);
+      }
+    }
+    if (stored.empty()) {
+      return outcome;
+    }
+    outcome.unlink_paths = remove(stored, changes, RemovalReason::kClientDelete).unlink_paths;
+  } catch (const RosbagCommitInDoubt & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Delete of recording '%s': the outcome of removing its rows is unknown; its directory stays: %s",
+         recording_id.c_str(), e.what());
+    outcome.result = DeleteOutcome::Result::kInDoubt;
+    return outcome;
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Delete of recording '%s' failed; its rows stay: %s",
+         recording_id.c_str(), e.what());
+    outcome.result = DeleteOutcome::Result::kStorageUnavailable;
+    return outcome;
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_, "Delete of recording '%s' failed; its rows stay: unknown exception",
+         recording_id.c_str());
+    outcome.result = DeleteOutcome::Result::kStorageUnavailable;
+    return outcome;
+  }
+  outcome.result = DeleteOutcome::Result::kDeleted;
+  return outcome;
 }
 
 bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_t reserve_bytes,

@@ -63,6 +63,8 @@ Service Definitions
      - Retrieve rosbag file path for download
    * - ``ListRosbags.srv``
      - List all available rosbag snapshots
+   * - ``DeleteRosbag.srv``
+     - Delete one rosbag recording once every linked fault is cleared or healed
    * - ``ListEntities.srv``
      - List entities with optional type filtering (for SOVD service interface)
    * - ``GetEntityData.srv``

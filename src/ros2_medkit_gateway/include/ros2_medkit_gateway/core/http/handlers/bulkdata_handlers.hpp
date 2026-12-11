@@ -72,7 +72,8 @@ class BulkDataHandlers {
   http::Result<std::pair<http::Created<dto::BulkDataDescriptor>, http::ResponseAttachments>>
   upload(const http::TypedRequest & req, const http::MultipartBody & body);
 
-  /// DELETE /{entity}/bulk-data/{category_id}/{file_id} - 204 No Content.
+  /// DELETE /{entity}/bulk-data/{category_id}/{file_id} - 204 No Content. For `rosbags`, one recording
+  /// through the fault manager: 409 while a linked fault is active, 503 when the fault manager cannot answer.
   http::Result<http::NoContent> remove(const http::TypedRequest & req);
 
   /// GET /{entity}/bulk-data/rosbags/{recording_id}/manifest - the recording's
@@ -139,6 +140,10 @@ class BulkDataHandlers {
    * to keep the handler's public surface unchanged.
    */
   std::vector<std::string> get_source_filters(const EntityInfo & entity) const;
+
+  /// The rosbags branch of remove(): resolve @p recording_id in the entity's scope, then delete it.
+  http::Result<http::NoContent> remove_recording(const EntityInfo & entity, const std::string & entity_id,
+                                                 const std::string & recording_id);
 };
 
 namespace detail {
