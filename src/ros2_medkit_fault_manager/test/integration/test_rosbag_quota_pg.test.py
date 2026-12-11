@@ -22,7 +22,9 @@ Each test creates its own database on it. An unreachable server fails the test.
 
 import os
 import pathlib
+import shutil
 import sys
+import threading
 import urllib.parse
 import uuid
 
@@ -35,6 +37,43 @@ import psycopg2
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import bag_dirs, RetentionCase  # noqa: E402
+
+REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
+LISTED = r'ListRosbags returned \d+ rosbags for entity'
+POLL_SEC = 0.05
+
+
+class LockWaiterKiller:
+    """Terminate each server backend of a database that waits on a lock, until the block ends."""
+
+    def __init__(self, admin_url, database):
+        self._admin_url = admin_url
+        self._database = database
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self.killed = 0
+
+    def _run(self):
+        conn = psycopg2.connect(self._admin_url)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                while not self._stop.is_set():
+                    cur.execute('SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+                                "WHERE datname = %s AND wait_event_type = 'Lock'",
+                                (self._database,))
+                    self.killed += sum(1 for (done,) in cur.fetchall() if done)
+                    self._stop.wait(POLL_SEC)
+        finally:
+            conn.close()
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=10)
 
 
 def generate_test_description():
@@ -83,7 +122,48 @@ class TestRosbagQuotaPostgres(RetentionCase):
         with self.fm_run() as fm:
             bag = self.record(fm, 'PG_A', 1)
             self.assert_recording_present('PG_A', bag)
+            mark = fm.mark()
             self.assertTrue(self.client.clear('PG_A').success)
-            self.assert_recording_gone('PG_A', bag)
             self.assertEqual(self.stored_rows(), [])
+            # The line is logged once the directory is removed.
+            self.assertIsNotNone(
+                fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'PG_A'", since=mark),
+                fm.output()[-3000:])
+            self.assert_recording_gone('PG_A', bag)
             self.assertEqual(bag_dirs(self.storage), [])
+
+    def test_stale_row_removal_loses_the_connection(self):
+        """A stale-row removal that loses the connection keeps the rows; the listing answers."""
+        with self.fm_run() as fm:
+            stale = [self.record(fm, code, 1) for code in ('LOCKED_A', 'LOCKED_B')]
+            healthy = self.record(fm, 'HEALTHY_A', 1)
+            for path in stale:
+                shutil.rmtree(path)
+            mark = fm.mark()
+            holder = psycopg2.connect(self.url)
+            try:
+                with holder.cursor() as cur:
+                    # Reads go on. The fault manager's DELETE of these rows waits on the lock,
+                    # and the killer then drops its connection.
+                    cur.execute('SELECT id FROM rosbag_files WHERE fault_code IN %s FOR UPDATE',
+                                (('LOCKED_A', 'LOCKED_B'),))
+                    with LockWaiterKiller(self.admin_url, self.database) as killer:
+                        answer = self.client.list_rosbags()
+                    cur.execute('SELECT fault_code, file_path FROM rosbag_files ORDER BY id')
+                    kept = cur.fetchall()
+            finally:
+                holder.rollback()
+                holder.close()
+            self.assertGreater(killer.killed, 0)
+            # A read does not fail because its cleanup lost the connection.
+            self.assertTrue(answer.success, answer.error_message)
+            self.assertEqual(list(zip(answer.fault_codes, answer.file_paths)),
+                             [('HEALTHY_A', healthy)])
+            self.assertIsNotNone(
+                fm.wait_line(REFUSED_REMOVAL + '.*failed to connect to PostgreSQL', since=mark),
+                fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(LISTED, since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(REFUSED_REMOVAL, since=mark), 1, fm.output()[-3000:])
+            self.assertEqual(kept, [('LOCKED_A', stale[0]), ('LOCKED_B', stale[1]),
+                                    ('HEALTHY_A', healthy)])
+            self.assertEqual(self.stored_rows(), kept)
