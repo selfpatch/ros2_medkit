@@ -422,12 +422,20 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
     // re-confirms faster than the cooldown keeps ONE recording however high the cap
     // is. That is the flapping fault the cap exists for, so say it out loud at
     // startup rather than leaving an operator to infer it from a short history.
+    // A rule's max_bags raises the cap for its faults just like max_bags_per_fault.
+    const auto rule_cap = retention_policy_ ? retention_policy_->max_bags_other_than(1) : std::nullopt;
     if (snapshot_config.rosbag.max_bags_per_fault != 1 && snapshot_recapture_cooldown_sec_ > 0.0) {
       RCLCPP_WARN(get_logger(),
                   "snapshots.rosbag.max_bags_per_fault is %zu but snapshots.recapture_cooldown_sec is %.1fs, so a "
                   "fault that returns sooner than that still keeps one recording. Lower the cooldown to collect a "
                   "history of fast-repeating faults.",
                   snapshot_config.rosbag.max_bags_per_fault, snapshot_recapture_cooldown_sec_);
+    } else if (rule_cap && snapshot_recapture_cooldown_sec_ > 0.0) {
+      RCLCPP_WARN(get_logger(),
+                  "%s%s is %lld but snapshots.recapture_cooldown_sec is %.1fs, so a fault that returns sooner than "
+                  "that still keeps one recording. Lower the cooldown to collect a history of fast-repeating faults.",
+                  kRetentionParamPrefix, rule_cap->first.c_str(), static_cast<long long>(rule_cap->second),
+                  snapshot_recapture_cooldown_sec_);
     }
   }
 

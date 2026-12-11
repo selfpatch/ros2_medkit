@@ -742,14 +742,16 @@ Capture continuous rosbag recordings around fault events.
        unlinked, so the default reproduces the historical behaviour exactly: a
        new recording replaces the previous one. ``0`` means unlimited, bounded
        only by ``max_total_storage_mb``. ``3`` is a reasonable value for a fault
-       that flaps - see the note below before raising it.
+       that flaps - see the note below before raising it. A retention rule's
+       ``max_bags`` replaces it for the fault codes the rule covers (see Rosbag
+       Retention Rules below).
    * - ``rosbag.auto_cleanup``
      - ``true``
      - Delete a fault's bags when the fault is cleared. A recording shared by a
-       burst survives until the last fault referencing it clears. Has no effect
-       once ``max_bags_per_fault`` is anything other than ``1``: a history someone
-       configured must not be what an acknowledgement takes away, so the cap
-       governs retention there instead.
+       burst survives until the last fault referencing it clears. Deletes only
+       for a fault whose cap is exactly ``1`` (its rule's ``max_bags``, else
+       ``max_bags_per_fault``): a history someone configured must not be what
+       an acknowledgement takes away, so the cap governs retention there instead.
 
 .. note::
 
@@ -771,7 +773,9 @@ Capture continuous rosbag recordings around fault events.
    a fault that returns sooner than the cooldown keeps ONE recording however high
    this cap is. That is the fast-flapping fault the cap exists for, so lower the
    cooldown when you raise the cap. The fault manager logs a warning at startup
-   when the two are configured against each other.
+   when the two are configured against each other: a cooldown above 0 with
+   ``max_bags_per_fault`` or, with a valid retention configuration, a rule's
+   ``max_bags`` other than 1 (the line names one such rule).
 
 .. _rosbag-recording-lifecycle:
 
@@ -874,8 +878,9 @@ arrival prunes the whole buffer by age.
 Rosbag Retention Rules
 ~~~~~~~~~~~~~~~~~~~~~~
 
-The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``priority`` and an
-``over_quota`` choice. They are read at startup, validated and logged. They are read only while
+The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``priority``, an
+``over_quota`` choice, a ``max_bags`` cap and ``keep_first``. They are read at startup, validated and
+logged. They are read only while
 rosbag capture is on (``snapshots.rosbag.enabled: true``); with it off, the fault manager warns once
 and ignores them. Without any ``snapshots.rosbag.retention.*`` parameter the fault manager behaves as
 before. An example file is ``config/rosbag_retention.example.yaml``.
@@ -895,6 +900,8 @@ before. An example file is ``config/rosbag_retention.example.yaml``.
              fault_codes:
                MOTOR-STALL:
                  priority: 900
+                 max_bags: 5
+                 keep_first: true
              patterns:
                gnss_fix:
                  match: 'GNSS\.FIX_LOST'
@@ -937,10 +944,34 @@ Fields:
    * - ``over_quota``
      - ``keep`` (default) or ``drop``
      - What happens to a new recording that cannot fit the storage quota.
+   * - ``max_bags``
+     - integer ``0`` or more, default ``rosbag.max_bags_per_fault``
+     - Recordings kept per fault code. ``0`` means no cap, only the quota applies.
+   * - ``keep_first``
+     - ``true`` or ``false`` (default)
+     - With a ``max_bags`` of 2 or more, keep the first recording plus the ``max_bags - 1`` newest.
+       Ignored with a warning when ``max_bags`` is below 2.
+
+**The cap per fault code.** When a recording is stored, each of its fault codes keeps at most its rule's
+``max_bags`` recordings, resolved with the fault's severity as it is stored now. Over the cap the
+oldest recording of the code is removed. With ``keep_first`` and a ``max_bags`` of 2 or more the first
+recording is never removed by the cap: the code keeps it plus the ``max_bags - 1`` newest, and the
+second oldest goes. "First" is the oldest recording of the fault code still stored: once the quota has
+removed it, the next oldest is first. ``keep_first`` with a ``max_bags`` of 0 or 1 is ignored, and each
+store of that fault code logs a warning. A fault that cannot be read when a recording is stored keeps
+all its recordings in that store, with a warning; the next store decides again. A fault that is
+reported again at a higher severity takes the cap of the higher severity.
+
+**The clear.** With ``rosbag.auto_cleanup: true`` a clear deletes the fault's recordings only when its
+``max_bags`` is 1. ``max_bags: 3`` on a rule keeps the history of that fault also when
+``max_bags_per_fault`` is 1, and ``max_bags: 1`` deletes it also when ``max_bags_per_fault`` is 3.
 
 **What the rules do.** A new recording evicts only recordings whose priority is less than or equal to
 its own, and evicts them in this order: lowest ``priority`` first, then the recordings whose faults are
-all cleared, then healed, then active (any fault PREFAILED, PREPASSED or CONFIRMED), then the oldest. A
+all cleared, then healed, then active (any fault PREFAILED, PREPASSED or CONFIRMED); inside one
+priority and status, a recording that ``keep_first`` protects goes after the others; then the oldest.
+A recording is protected when it is the first recording of at least one of its fault codes whose rule
+has ``keep_first`` with a ``max_bags`` of 2 or more. Priority and status still go before protection. A
 recording shared by several faults (a burst) ranks by its highest-priority fault, with each fault's
 severity as it is stored now, so a fault that was reported again at a higher severity moves its
 recordings up. The ranking reads the links as they are after the new recording and the per-fault cap
@@ -960,11 +991,12 @@ list is served. It is ``0`` without rules and while the configuration is invalid
 
 **Open-time check.** When a fault whose rule says ``over_quota: drop`` confirms, and the recording
 is predicted not to fit, the recording is not started. The prediction is the stored bytes, less what the
-per-fault cap frees for that fault and what the fault's priority allows to evict, plus the bytes of
-recordings that are closed but not stored yet, plus the buffered bytes the recording writes times
-``1 + duration_after_sec / duration_sec``. With ``topics: entity`` and a resolved scope those are the
-bytes of the faulting node's topics only, so a busy topic of another node does not refuse the fault.
-The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
+per-fault cap frees for that fault (with that fault code's ``max_bags`` and ``keep_first``; the codes
+that join the recording later are not known yet) and what the fault's priority allows to evict, plus
+the bytes of recordings that are closed but not stored yet, plus the buffered bytes the recording
+writes times ``1 + duration_after_sec / duration_sec``. With ``topics: entity`` and a resolved scope
+those are the bytes of the faulting node's topics only, so a busy topic of another node does not refuse
+the fault. The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
 are not included), counted only while no stored row names them; the store still decides with the
 measured size. A refused fault logs one INFO line and leaves
 the ring buffer in place for the next fault. The prediction is an estimate: a recording that grows past
@@ -973,7 +1005,8 @@ it in its post-fault window is dropped when it is stored.
 **Invalid configuration.** While the retention configuration is invalid, the quota is a hard stop for
 new recordings: a recording that does not fit after the per-fault cap is dropped, and nothing is
 evicted for the quota. The open-time check runs for every fault. The per-fault cap and the removal of
-a cleared fault's recording (``auto_cleanup``) work as without rules.
+a cleared fault's recording (``auto_cleanup``) work as without rules, with ``max_bags_per_fault`` for
+every fault code.
 
 A failed attempt to open a recording keeps the ring buffer, so the next fault within ``duration_sec``
 still gets its history.
@@ -1004,8 +1037,9 @@ A file the fault manager cannot read is reported with a warning and skipped.
 
 **Errors.** The fault manager reports every error it finds:
 
-- a value of the wrong type (``priority: 5.0`` is a double, not an integer), ``priority`` outside 0-1000,
-  ``over_quota`` other than ``keep`` or ``drop``;
+- a value of the wrong type (``priority: 5.0`` is a double, not an integer, ``max_bags: "3"`` is a
+  string, ``keep_first: "yes"`` is a string, not a boolean), ``priority`` outside 0-1000, ``max_bags``
+  below 0, ``over_quota`` other than ``keep`` or ``drop``;
 - an unknown severity name, an unknown field or an unknown key under the prefix;
 - ``match`` outside ``patterns``, a pattern without ``match``, a ``match`` that is not a valid regular expression;
 - a pattern missing from ``pattern_order``, a label in ``pattern_order`` that names no pattern, or twice.

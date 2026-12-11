@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_fault_detection/fault_types.hpp"
@@ -37,6 +39,13 @@ void expect_rule(const RetentionPolicy & policy, const std::string & code, uint8
   EXPECT_EQ(rule.priority, priority) << code << " severity " << static_cast<int>(sev);
   EXPECT_EQ(rule.over_quota == OverQuota::kDrop, over_quota == OverQuota::kDrop)
       << code << " severity " << static_cast<int>(sev);
+}
+
+void expect_history(const RetentionPolicy & policy, const std::string & code, uint8_t sev,
+                    std::optional<size_t> max_bags, bool keep_first) {
+  const ResolvedRule rule = policy.resolve(code, sev);
+  EXPECT_EQ(rule.max_bags, max_bags) << code << " severity " << static_cast<int>(sev);
+  EXPECT_EQ(rule.keep_first, keep_first) << code << " severity " << static_cast<int>(sev);
 }
 
 }  // namespace
@@ -61,6 +70,13 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
       {"patterns.shared.over_quota", std::string("keep")},
       {"fault_codes.SHARED_ONE.priority", int64_t{7}},
       {"pattern_order", std::vector<std::string>{"gnss", "any_gnss", "calm", "shared"}},
+      {"defaults.max_bags", int64_t{5}},
+      {"severity.ERROR.keep_first", true},
+      {"severity.WARN.max_bags", int64_t{2}},
+      {"fault_codes.MOTOR-STALL.max_bags", int64_t{0}},
+      {"fault_codes.LIDAR_LOST.keep_first", false},
+      {"patterns.gnss.max_bags", int64_t{7}},
+      {"patterns.any_gnss.keep_first", true},
   };
   const RetentionParse parsed = RetentionPolicy::parse(params);
   ASSERT_TRUE(parsed.errors.empty()) << parsed.errors.front();
@@ -89,11 +105,21 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
   expect_rule(policy, "OTHER", severity::kCritical, 1, OverQuota::kKeep);
   expect_rule(policy, "OTHER", severity::kInfo, 1, OverQuota::kDrop);
 
-  // Built-in defaults.
+  // max_bags and keep_first resolve each on its own: an explicit 0 or false beats a lower level.
+  expect_history(policy, "MOTOR-STALL", severity::kError, 0, true);
+  expect_history(policy, "LIDAR_LOST", severity::kError, 5, false);
+  expect_history(policy, "GNSS.FIX_LOST", severity::kError, 7, true);
+  expect_history(policy, "GNSS.FIX_LOST", severity::kWarn, 7, false);
+  expect_history(policy, "GNSS.OTHER", severity::kWarn, 2, true);
+  expect_history(policy, "OTHER", severity::kWarn, 2, false);
+  expect_history(policy, "OTHER", severity::kInfo, 5, false);
+
+  // Built-in defaults. No level sets max_bags: the caller uses max_bags_per_fault.
   const RetentionParse empty = RetentionPolicy::parse({});
   ASSERT_TRUE(empty.policy.has_value());
   EXPECT_FALSE(empty.policy->configured());
   expect_rule(*empty.policy, "ANY", severity::kError, 0, OverQuota::kKeep);
+  expect_history(*empty.policy, "ANY", severity::kError, std::nullopt, false);
 
   // Each severity name has its own rule.
   const RetentionParse severities = RetentionPolicy::parse({
@@ -121,25 +147,41 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
       {"defaults.priority", int64_t{-1}},
       {"severity.FATAL.priority", int64_t{1}},
       {"fault_codes.A.over_quota", std::string("maybe")},
+      {"defaults.max_bags", int64_t{-1}},
+      {"severity.ERROR.max_bags", std::string("3")},
+      {"fault_codes.B.max_bags", 2.5},
+      {"fault_codes.C.keep_first", std::string("yes")},
+      {"fault_codes.D.max_count", int64_t{1}},
   });
   EXPECT_FALSE(bad.policy.has_value());
-  ASSERT_EQ(bad.errors.size(), 3u);
+  ASSERT_EQ(bad.errors.size(), 8u);
   EXPECT_TRUE(bad.shifted_keys.empty());
-  for (const char * key : {"defaults.priority", "severity.FATAL.priority", "fault_codes.A.over_quota"}) {
+  const std::vector<std::pair<const char *, const char *>> named_errors{
+      {"defaults.priority", "-1"},
+      {"severity.FATAL.priority", "FATAL"},
+      {"fault_codes.A.over_quota", "maybe"},
+      {"defaults.max_bags", "-1"},
+      {"severity.ERROR.max_bags", "string"},
+      {"fault_codes.B.max_bags", "double"},
+      {"fault_codes.C.keep_first", "string"},
+      {"fault_codes.D.max_count", "known: priority, over_quota, max_bags, keep_first"},
+  };
+  for (const auto & [key, reason] : named_errors) {
     const auto named = std::count_if(bad.errors.begin(), bad.errors.end(), [&](const std::string & error) {
-      return error.rfind(std::string(key) + ":", 0) == 0;
+      return error.rfind(std::string(key) + ":", 0) == 0 && error.find(reason) != std::string::npos;
     });
-    EXPECT_EQ(named, 1) << key;
+    EXPECT_EQ(named, 1) << key << " with " << reason;
   }
 
   // describe() shows each level's fields next to its own name, and the order.
   const std::string text = policy.describe();
   for (const char * expected :
-       {"defaults{priority=1, over_quota=drop}", "severity.ERROR{priority=10}", "severity.CRITICAL{over_quota=keep}",
-        "fault_codes.MOTOR-STALL{priority=0}", "fault_codes.LIDAR_LOST{over_quota=keep}",
-        "patterns.gnss{match=GNSS\\.FIX_LOST, priority=20}",
-        "patterns.any_gnss{match=GNSS.*, priority=30, over_quota=keep}", "patterns.calm{match=CALM_.*, priority=0}",
-        "pattern_order=[gnss, any_gnss, calm, shared]"}) {
+       {"defaults{priority=1, over_quota=drop, max_bags=5}", "severity.WARN{max_bags=2}",
+        "severity.ERROR{priority=10, keep_first=true}", "severity.CRITICAL{over_quota=keep}",
+        "fault_codes.MOTOR-STALL{priority=0, max_bags=0}", "fault_codes.LIDAR_LOST{over_quota=keep, keep_first=false}",
+        "patterns.gnss{match=GNSS\\.FIX_LOST, priority=20, max_bags=7}",
+        "patterns.any_gnss{match=GNSS.*, priority=30, over_quota=keep, keep_first=true}",
+        "patterns.calm{match=CALM_.*, priority=0}", "pattern_order=[gnss, any_gnss, calm, shared]"}) {
     EXPECT_NE(text.find(expected), std::string::npos) << expected << " missing from: " << text;
   }
 }

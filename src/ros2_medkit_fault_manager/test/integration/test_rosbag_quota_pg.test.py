@@ -122,6 +122,9 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_critical_evicts_lower_priority(self):
         self.check_critical_evicts_lower_priority()
 
+    def test_keep_first_plus_newest(self):
+        self.check_keep_first_plus_newest()
+
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:
             bag = self.record(fm, 'PG_A', 1)
