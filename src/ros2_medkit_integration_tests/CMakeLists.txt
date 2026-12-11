@@ -417,6 +417,9 @@ if(BUILD_TESTING)
     # reports a timeout with no test name, which is the one answer that says
     # nothing about which rule broke.
     test_aggregator_only_configurations 300
+    # Gateway startup, discovery and one shared parameter-service budget can take
+    # up to 180s before the default contract's collection probes finish.
+    test_openapi_default_contract 300
     # Each case can spend one scaled wait of 30 s, after up to 90 s for the gateway
     # to start and discover its apps.
     test_procfs_domain_isolation 300
