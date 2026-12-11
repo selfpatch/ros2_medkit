@@ -17,6 +17,8 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "ros2_medkit_gateway/core/auth/caller_identity.hpp"
+
 namespace ros2_medkit_gateway {
 
 /// Thin read-only wrapper over an HTTP request.
@@ -26,6 +28,9 @@ class PluginRequest {
  public:
   /// Construct from opaque HTTP request pointer (gateway-internal).
   explicit PluginRequest(const void * impl);
+
+  /// Verified caller, if any. The returned pointer is valid during the handler call.
+  const CallerIdentity * caller() const;
 
   /// Extract a path parameter by regex capture group index.
   /// Index 0 is the full match; index 1 is the first capture group.

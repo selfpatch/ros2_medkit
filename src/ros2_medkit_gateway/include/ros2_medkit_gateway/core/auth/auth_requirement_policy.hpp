@@ -15,6 +15,8 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <regex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,16 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 
 namespace ros2_medkit_gateway {
+
+class AuthPathPattern {
+ public:
+  explicit AuthPathPattern(const std::string & pattern);
+  bool matches(const std::string & path) const;
+
+ private:
+  std::string pattern_;
+  std::optional<std::regex> wildcard_;
+};
 
 /**
  * @brief Interface for authentication requirement policies
@@ -118,6 +130,10 @@ class WriteOnlyAuthRequirementPolicy : public IAuthRequirementPolicy {
     }
 
     // Write operations require auth
+    return is_write_method(method);
+  }
+
+  static bool is_write_method(const std::string & method) {
     return method == "POST" || method == "PUT" || method == "DELETE" || method == "PATCH";
   }
 
@@ -162,9 +178,9 @@ class ConfigurableAuthRequirementPolicy : public IAuthRequirementPolicy {
   void add_public_path(const std::string & path);
 
  private:
+  static bool matches_path(const std::string & pattern, const std::string & path);
   bool is_public_path(const std::string & path) const;
   AuthRequirement get_path_requirement(const std::string & path) const;
-  static bool matches_path(const std::string & pattern, const std::string & path);
 
   std::vector<std::string> public_paths_;
   std::unordered_map<std::string, AuthRequirement> auth_requirements_;

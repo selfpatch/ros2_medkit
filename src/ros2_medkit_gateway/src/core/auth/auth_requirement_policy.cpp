@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 
 namespace ros2_medkit_gateway {
 
@@ -93,12 +92,16 @@ bool ConfigurableAuthRequirementPolicy::is_public_path(const std::string & path)
 }
 
 bool ConfigurableAuthRequirementPolicy::matches_path(const std::string & pattern, const std::string & path) {
-  // Exact match
   if (pattern == path) {
     return true;
   }
+  return pattern.find('*') != std::string::npos && AuthPathPattern(pattern).matches(path);
+}
 
-  // Convert pattern to regex
+AuthPathPattern::AuthPathPattern(const std::string & pattern) : pattern_(pattern) {
+  if (pattern.find('*') == std::string::npos) {
+    return;
+  }
   std::string regex_pattern;
   regex_pattern.reserve(pattern.size() * 2);
 
@@ -136,12 +139,19 @@ bool ConfigurableAuthRequirementPolicy::matches_path(const std::string & pattern
     }
   }
 
-  // Anchor the pattern
-  regex_pattern = "^" + regex_pattern + "$";
-
   try {
-    std::regex re(regex_pattern);
-    return std::regex_match(path, re);
+    wildcard_.emplace("^" + regex_pattern + "$");
+  } catch (const std::regex_error &) {
+    wildcard_.reset();
+  }
+}
+
+bool AuthPathPattern::matches(const std::string & path) const {
+  if (pattern_ == path) {
+    return true;
+  }
+  try {
+    return wildcard_ && std::regex_match(path, *wildcard_);
   } catch (const std::regex_error &) {
     return false;
   }

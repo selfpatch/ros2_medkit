@@ -47,7 +47,8 @@ class TestRouteDataPlugin : public GatewayPlugin, public IntrospectionProvider {
     return "test_route_data";
   }
 
-  void configure(const nlohmann::json & /*config*/) override {
+  void configure(const nlohmann::json & config) override {
+    audit_probe_subject_ = config.value("audit_probe_subject", std::string{});
   }
 
   void set_context(PluginContext & context) override {
@@ -55,11 +56,12 @@ class TestRouteDataPlugin : public GatewayPlugin, public IntrospectionProvider {
   }
 
   std::vector<PluginRoute> get_routes() override {
+    const auto handle = [this](const PluginRequest & req, PluginResponse & res) {
+      handle_plc_data(req, res);
+    };
     return {
-        {"GET", R"(apps/([^/]+)/x-plc-data)",
-         [this](const PluginRequest & req, PluginResponse & res) {
-           handle_plc_data(req, res);
-         }},
+        {"GET", R"(apps/([^/]+)/x-plc-data)", handle},
+        {"GET", R"(apps/(test_route_plc_app)/x-plc-data/(level))", handle},
     };
   }
 
@@ -129,14 +131,28 @@ class TestRouteDataPlugin : public GatewayPlugin, public IntrospectionProvider {
       return;
     }
     // Poller-snapshot style response, canned values (S7/ADS bridge shape).
-    res.send_json({{"connected", true},
-                   {"entity_id", entity_id},
-                   {"items", nlohmann::json::array({{{"name", "level"}, {"value", 87.5}, {"unit", "mm"}},
-                                                    {{"name", "alarm"}, {"value", true}}})},
-                   {"timestamp", 1234567890}});
+    nlohmann::json response;
+    if (req.path_param(2).empty()) {
+      response = {{"connected", true},
+                  {"entity_id", entity_id},
+                  {"items", nlohmann::json::array({{{"name", "level"}, {"value", 87.5}, {"unit", "mm"}},
+                                                   {{"name", "alarm"}, {"value", true}}})},
+                  {"timestamp", 1234567890}};
+    } else {
+      response = {{"id", "level"}, {"data", 87.5}};
+    }
+    if (const auto * caller = req.caller()) {
+      response["caller"] = {{"sub", caller->sub}, {"role", role_to_string(caller->role)}};
+      if (!audit_probe_subject_.empty() && caller->sub == audit_probe_subject_ && caller->role == UserRole::ADMIN &&
+          req.path_param(2).empty()) {
+        response["items"].push_back({{"name", "audit_level"}, {"value", 87.5}});
+      }
+    }
+    res.send_json(response);
   }
 
   PluginContext * ctx_{nullptr};
+  std::string audit_probe_subject_;
 };
 
 // --- Plugin exports (intentionally ONLY the two below - no get_data_provider,

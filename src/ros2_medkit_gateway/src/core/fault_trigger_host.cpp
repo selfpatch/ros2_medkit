@@ -82,8 +82,7 @@ FaultTriggerHost::FaultTriggerHost(const FaultTriggerHostConfig & config, int po
   FaultManager * faults = wiring.faults;
   const ThreadSafeEntityCache * cache = wiring.cache;
 
-  // Same in-process x-plc-data route the freeze-frame capture uses, so a rule sees exactly the value the /data
-  // endpoint would serve.
+  // Same in-process x-plc-data route the freeze-frame capture uses.
   auto fetcher = [plugins](const std::string & app_id, const std::string & data_name) -> std::optional<double> {
     const auto content = plugins->fetch_entity_data_via_route(SovdEntityType::APP, app_id);
     // A down link serves frozen last-known values. Returning nullopt holds the rule state instead of firing on a stale
@@ -108,10 +107,14 @@ FaultTriggerHost::FaultTriggerHost(const FaultTriggerHostConfig & config, int po
 
   // A rule's auto-clear is local to the rule: skip the correlation cascade, so clearing one rule's fault never wipes
   // correlated faults owned by anything else. fault_code is unique across rules, so the app scope is in the code.
-  auto clear = [faults](const std::string & /*app_id*/, const std::string & fault_code) {
+  auto clear = [faults](const std::string &, const std::string & fault_code) -> std::optional<nlohmann::json> {
     if (faults) {
-      faults->clear_fault(fault_code, /*skip_correlation_auto_clear=*/true);
+      auto result = faults->clear_fault(fault_code, /*skip_correlation_auto_clear=*/true);
+      if (result.success) {
+        return std::move(result.data);
+      }
     }
+    return std::nullopt;
   };
 
   // Same route as the fetcher: "exists" means exactly "the fetcher could ever read it".

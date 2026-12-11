@@ -68,7 +68,13 @@ class FaultTriggerEngine {
                                            const std::string & severity, const std::string & description)>;
 
   /// Report the PASSED (cleared) event for (``app_id``, ``fault_code``).
-  using FaultClearFn = std::function<void(const std::string & app_id, const std::string & fault_code)>;
+  using FaultClearFn =
+      std::function<std::optional<nlohmann::json>(const std::string & app_id, const std::string & fault_code)>;
+
+  struct ClearedFault {
+    std::string code;
+    nlohmann::json data;
+  };
 
   /// Neutral log sink (keeps this layer ROS-free); may be null.
   using LogFn = std::function<void(const std::string & message)>;
@@ -103,7 +109,8 @@ class FaultTriggerEngine {
 
   /// Delete the rule ``id`` under ``app_id``. Clears any fault it currently
   /// asserts. Returns false when no such rule exists.
-  bool remove(const std::string & app_id, const std::string & id);
+  bool remove(const std::string & app_id, const std::string & id,
+              std::optional<ClearedFault> * cleared_fault = nullptr);
 
   /// Evaluate every active rule once against the live value and fire/clear
   /// faults on threshold edges. Called from the gateway poll timer.

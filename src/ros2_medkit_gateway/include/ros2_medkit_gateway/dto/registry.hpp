@@ -94,8 +94,8 @@ using AllDtos =
                // Auth domain DTOs
                AuthCredentials, AuthTokenResponse, AuthRevokeRequest, AuthRevokeResponse, OAuth2Error,
                // Health / Root domain DTOs
-               HealthDiscoveryLinking, HealthDiscovery, HealthWarning, Health, VersionInfoVendor, VersionInfoEntry,
-               XMedkitVersionInfo, VersionInfo, RootCapabilities, RootAuth, RootTls, RootOverview,
+               HealthDiscoveryLinking, HealthDiscovery, HealthWarning, HealthAudit, Health, VersionInfoVendor,
+               VersionInfoEntry, XMedkitVersionInfo, VersionInfo, RootCapabilities, RootAuth, RootTls, RootOverview,
                // Lifecycle domain DTOs
                LifecycleStatusResponse>;
 

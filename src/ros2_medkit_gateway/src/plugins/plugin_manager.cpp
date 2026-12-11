@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -458,7 +459,8 @@ bool PluginManager::has_entity_data_route(SovdEntityType entity_type, const std:
 
 std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(SovdEntityType entity_type,
                                                                          const std::string & entity_id,
-                                                                         const std::string & item) {
+                                                                         const std::string & item,
+                                                                         const CallerIdentity * caller) {
   if (entity_type != SovdEntityType::APP) {
     return std::nullopt;  // the route is an App's
   }
@@ -516,6 +518,17 @@ std::optional<nlohmann::json> PluginManager::fetch_entity_data_via_route(SovdEnt
   res.status = 200;  // the server defaults handled routes to 200; send_error overrides
 
   try {
+    auto & context = http::detail::request_context;
+    struct RestoreRequest {
+      const httplib::Request *& binding;
+      const httplib::Request * original;
+      ~RestoreRequest() {
+        binding = original;
+      }
+    } restore_request{context.request, context.request};
+    if (caller && context.caller && caller == &*context.caller) {
+      context.request = &req;
+    }
     PluginRequest plugin_req(&req);
     PluginResponse plugin_res(&res);
     handler(plugin_req, plugin_res);
