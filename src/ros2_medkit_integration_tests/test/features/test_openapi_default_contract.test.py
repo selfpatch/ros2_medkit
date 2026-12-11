@@ -21,6 +21,7 @@ now answer a typed 404 and are omitted, whereas implemented routes can still
 answer 501 for unsupported requests.
 """
 
+import time
 import unittest
 from urllib.parse import unquote
 
@@ -28,7 +29,11 @@ import launch_testing
 import launch_testing.actions
 import requests
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.constants import (
+    ALLOWED_EXIT_CODES,
+    API_BASE_PATH,
+    PARAM_SERVICE_TIMEOUT,
+)
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
@@ -179,6 +184,7 @@ class TestOpenApiDefaultContract(GatewayTestCase):
 
     def test_every_advertised_collection_is_served(self):
         """Follow both capabilities and concrete GETs in each entity's document."""
+        configuration_deadline = None
         for entity_type in ENTITY_TYPES:
             items = self.get_json(f'/{entity_type}')['items']
             if entity_type != 'areas':
@@ -198,6 +204,16 @@ class TestOpenApiDefaultContract(GatewayTestCase):
                         self.assertTrue(href.startswith(f'{API_BASE_PATH}/'), href)
                         path = href[len(API_BASE_PATH):]
                         r = requests.get(f'{self.BASE_URL}{path}', timeout=10)
+                        # Discovery can precede parameter-service readiness.
+                        # Share one retry budget across all entity probes so
+                        # a dead service cannot multiply the CTest timeout.
+                        if path.endswith('/configurations') and r.status_code == 503:
+                            if configuration_deadline is None:
+                                configuration_deadline = time.monotonic() + PARAM_SERVICE_TIMEOUT
+                            remaining = configuration_deadline - time.monotonic()
+                            if remaining > 0:
+                                self.poll_endpoint_until(path, timeout=remaining)
+                                r = requests.get(f'{self.BASE_URL}{path}', timeout=10)
                         self.assertIn(r.status_code, (200, 501), f'{href}: {r.text}')
                         self.assertIn(path, paths, f'{href}: missing from entity document')
                         self.assertIn(str(r.status_code), paths[path]['get']['responses'])
