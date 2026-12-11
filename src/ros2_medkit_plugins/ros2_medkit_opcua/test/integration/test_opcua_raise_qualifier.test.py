@@ -26,11 +26,12 @@ Tank.Level of 42.0. The node map gives each a detection rule:
 
 The test writes the registers through the fixture's stdin and reads which
 faults are CONFIRMED from the fault manager over the gateway's /faults, so a
-fault only counts once its report has left the plugin. It runs once with
-polling and once with subscriptions, the transport where a steady value sends
-no further updates. Each leg has its own fault manager, and the plugin clears a
-fault through it, so a fault that was raised and cleared comes back with
-occurrence_count 2. Per leg:
+fault only counts once its report has left the plugin. The fixture times the
+blips itself, so a blip is as long as asked, however late the fixture answers.
+It runs once with polling and once with subscriptions, the transport where a
+steady value sends no further updates. Each leg has its own fault manager, and
+the plugin clears a fault through it, so a fault that was raised and cleared
+comes back with occurrence_count 2. Per leg:
 
   * a StatusWord blip shorter than the window, then a held StatusWord: the
     fault shows up no sooner than 3 s after the write, with occurrence_count
@@ -40,8 +41,8 @@ occurrence_count 2. Per leg:
     then 0), then a held FaultCode: the fault shows up after three samples' time,
     not on the first, with occurrence_count 1, so no blip raised it.
 
-The poll leg then freezes the server with SIGSTOP part way through a 3 s wait,
-and checks that after SIGCONT and the reconnect the wait starts over.
+The poll leg then has the fixture stop itself with SIGSTOP part way through a
+3 s wait, and checks that after SIGCONT and the reconnect the wait starts over.
 
 The subscription leg uses a subscription interval well below the poll
 interval, so data changes arrive between polls, as they do in the field. A
@@ -72,14 +73,14 @@ REPEATED = 'FAULT_CODE_REPEATED'
 HOLD_MS = 3000
 # Under a subscription this is a wait of (SAMPLES - 1) polls, 1 s. A blip
 # reaches the plugin up to about one publish and one pump step late, so the
-# wait has to be well above the longest blip (about 0.4 s with the writes).
+# wait has to be well above the longest blip (BLIP_MS).
 SAMPLES = 3
 POLL_MS = 500
 # Subscription leg: changes arrive between polls, every SUB_MS.
 SUB_MS = 50
 BLIPS = 10
-BLIP_S = 0.25
-BLIP_GAP_S = 0.8  # longer than one poll
+BLIP_MS = 250
+BLIP_GAP_MS = 800  # longer than one poll
 # Duration leg: a poll so slow that only the recheck between polls can end
 # raise_after_ms on time.
 SLOW_POLL_MS = 60000
@@ -204,6 +205,58 @@ def set_register(server, log_path, name, value):
     server.stdin.flush()
     for _ in range(int(40 * SCALE)):
         if Path(log_path).read_text(errors='replace').count(needle) > before:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def run_blips(server, log_path, name, count, step_ms, gap_ms, values):
+    """
+    Have the fixture write <values> step_ms apart, then wait gap_ms, <count> times.
+
+    The fixture times each blip on the thread that serves reads, so a read sees
+    it for the length the fixture reports, whatever the latency of the command.
+    Return those lengths in seconds, or None if the blips did not all run.
+    """
+    start = len(Path(log_path).read_text(errors='replace'))
+    server.stdin.write(f'blips {name} {count} {step_ms} {gap_ms} {" ".join(map(str, values))}\n')
+    server.stdin.flush()
+    run_s = count * ((len(values) - 1) * step_ms + gap_ms) / 1000.0
+    deadline = time.monotonic() + (run_s + 5.0) * SCALE
+    while time.monotonic() < deadline:
+        lines = Path(log_path).read_text(errors='replace')[start:].splitlines()
+        if any(line.startswith('ERR blips') for line in lines):
+            return None
+        if f'OK blips {name}' in lines:
+            lengths = [int(line.split()[3]) / 1e6 for line in lines
+                       if line.startswith(f'BLIP {name} ')]
+            return lengths if len(lengths) == count else None
+        time.sleep(0.05)
+    return None
+
+
+def stopped(pid):
+    """Return True when the kernel shows <pid> stopped by a signal."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+    except OSError:
+        return False
+    return stat.rsplit(')', 1)[1].split()[0] == 'T'
+
+
+def freeze_server(server, log_path, after_ms):
+    """
+    Have the fixture stop itself with SIGSTOP <after_ms> from now, on its own clock.
+
+    Return True once it has printed FROZEN and is stopped, or False.
+    """
+    start = len(Path(log_path).read_text(errors='replace'))
+    server.stdin.write(f'freeze {after_ms}\n')
+    server.stdin.flush()
+    deadline = time.monotonic() + (after_ms / 1000.0 + 5.0) * SCALE
+    while time.monotonic() < deadline:
+        lines = Path(log_path).read_text(errors='replace')[start:].splitlines()
+        if 'FROZEN' in lines and stopped(server.pid):
             return True
         time.sleep(0.05)
     return False
@@ -384,21 +437,16 @@ def run_leg(workdir, env, plugin, server, server_log, server_port, manifest, sub
         check(status.get('mode') == mode,
               f'{mode}: the plugin runs in {mode} mode (got {status.get("mode")!r})')
 
-        # 1. A blip shorter than the window. Its real length includes the time the
-        #    fixture takes to confirm each write, so it is measured, not assumed.
-        blip_start = time.monotonic()
-        check(set_register(server, server_log, 'StatusWord', 1),
-              f'{mode}: StatusWord set to 1 for the blip')
-        time.sleep(1.0)
-        check(set_register(server, server_log, 'StatusWord', 0),
-              f'{mode}: StatusWord back to 0 after the blip')
-        blip = time.monotonic() - blip_start
+        # 1. A 1 s blip, shorter than the window.
+        lengths = run_blips(server, server_log, 'StatusWord', 1, 1000, 0, [1, 0])
+        check(lengths is not None, f'{mode}: the fixture ran the StatusWord blip')
         # Step 2 sets 1 again, so the 0 has to reach the plugin first, or the
         # plugin sees one long 1 and step 2 measures from the wrong start.
         check(plugin_sees(status_word_url, 0, 5 * SCALE),
               f'{mode}: the plugin got the 0 that ends the blip')
-        check(blip < HOLD_MS / 1000.0,
-              f'{mode}: the blip lasted {blip:.2f} s, less than {HOLD_MS} ms')
+        if lengths is not None:
+            check(lengths[0] < HOLD_MS / 1000.0,
+                  f'{mode}: the blip lasted {lengths[0]:.2f} s, less than {HOLD_MS} ms')
 
         # 2. A held condition. The wait starts at the first sample, which is no
         #    earlier than the write, so the fault cannot show up sooner. A blip
@@ -433,23 +481,18 @@ def run_leg(workdir, env, plugin, server, server_log, server_port, manifest, sub
         #    than a poll, so a healthy read always lands in between: with a
         #    shorter gap, two reads in a row can each catch a different blip,
         #    and polling rightly raises.
-        longest = 0.0
-        for _ in range(BLIPS):
-            blip_start = time.monotonic()
-            set_register(server, server_log, 'FaultCode', 5)
-            time.sleep(BLIP_S / 2)
-            set_register(server, server_log, 'FaultCode', 6)
-            time.sleep(BLIP_S / 2)
-            set_register(server, server_log, 'FaultCode', 0)
-            longest = max(longest, time.monotonic() - blip_start)
-            time.sleep(BLIP_GAP_S)
+        lengths = run_blips(server, server_log, 'FaultCode', BLIPS, BLIP_MS // 2, BLIP_GAP_MS,
+                            [5, 6, 0])
+        check(lengths is not None, f'{mode}: the fixture ran {BLIPS} FaultCode blips')
         # Polling needs a blip shorter than a poll. A subscription needs it shorter
         # than the wait, less one publish and one pump step it can arrive late.
         limit = POLL_MS / 1000.0
         if subscriptions:
             limit = ((SAMPLES - 1) * POLL_MS - 2 * SUB_MS) / 1000.0
-        check(longest < limit,
-              f'{mode}: the longest FaultCode blip lasted {longest:.2f} s, under {limit:.1f} s')
+        if lengths is not None:
+            check(max(lengths) < limit,
+                  f'{mode}: the longest FaultCode blip lasted {max(lengths):.2f} s, '
+                  f'under {limit:.1f} s')
 
         # 5. Samples. Under a subscription the register sends one change, and
         #    the rule waits (SAMPLES - 1) polls from it. A blip that got through
@@ -493,11 +536,12 @@ def frozen_wait(server, server_log, status_url, faults_url, status_word_url):
     if not check(plugin_sees(status_word_url, 1, 5 * SCALE),
                  'poll: the plugin got the 1 before the freeze'):
         return
-    time.sleep(HOLD_MS / 2000.0)
-    os.kill(server.pid, signal.SIGSTOP)
+    down = None
     try:
-        down = plc_connected(status_url, False, 15 * SCALE)
-        check(down is not None, 'poll: the link is seen down while the server is frozen')
+        if check(freeze_server(server, server_log, HOLD_MS // 2),
+                 f'poll: the fixture stopped itself {HOLD_MS // 2} ms into the wait'):
+            down = plc_connected(status_url, False, 15 * SCALE)
+            check(down is not None, 'poll: the link is seen down while the server is frozen')
     finally:
         os.kill(server.pid, signal.SIGCONT)
     if down is None:

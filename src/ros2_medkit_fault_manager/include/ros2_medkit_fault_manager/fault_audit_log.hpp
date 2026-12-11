@@ -125,7 +125,8 @@ class FaultAuditLog {
   /// @param db_path SQLite path. Use ":memory:" for an in-memory log.
   /// @param retention_max_records Max records to retain before rotation seals
   ///        and prunes the oldest segment. 0 disables rotation (unlimited).
-  /// @throws std::runtime_error if the database cannot be opened or initialized.
+  /// @throws std::runtime_error if the database cannot be opened or initialized, or its chain head
+  ///         cannot be read.
   explicit FaultAuditLog(const std::string & db_path, int64_t retention_max_records = 0);
 
   ~FaultAuditLog();
@@ -144,17 +145,20 @@ class FaultAuditLog {
   int64_t append(const AuditEvent & event);
 
   /// Walk the persisted chain oldest-first and validate every link.
+  /// @throws std::runtime_error when a read fails; a failed read is never a verdict.
   AuditVerifyResult verify() const;
 
   /// Read records oldest-first.
   /// @param limit Max records to return (0 = all).
   /// @param after_seq Only return records with seq > after_seq (0 = from start).
+  /// @throws std::runtime_error when the read fails; a failed read never returns fewer records.
   std::vector<AuditRecord> read(int64_t limit = 0, int64_t after_seq = 0) const;
 
   /// Current persisted chain head.
   ChainHead head() const;
 
   /// Number of records currently retained (excludes pruned/sealed rows).
+  /// @throws std::runtime_error when the read fails.
   int64_t record_count() const;
 
   /// Number of best-effort rotation cycles that failed AFTER a durable append.
@@ -180,7 +184,7 @@ class FaultAuditLog {
  private:
   void initialize_schema();
   /// Read the persisted chain head row (audit_chain_head id=1) straight from the
-  /// DB. Returns nullopt when the row is absent. verify() relies on this so a
+  /// DB. Returns nullopt when the row is absent; a failed read throws. verify() relies on this so a
   /// deleted head row is treated as tampering rather than silently recovered.
   std::optional<ChainHead> read_head_row_locked() const;
   ChainHead load_head_locked() const;
