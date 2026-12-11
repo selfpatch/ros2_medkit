@@ -541,6 +541,14 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                 core_->global_debounce().healing_enabled ? "enabled" : "disabled",
                 core_->global_debounce().healing_threshold);
   }
+
+  // Last, so a constructor that throws leaves no job running on members being destroyed. Only a
+  // valid policy with a max age can remove anything by age.
+  if (retention_policy_ && retention_policy_->sweeps()) {
+    retention_worker_->set_periodic(std::chrono::seconds(retention_policy_->sweep_interval_sec()), [this]() {
+      sweep_expired_recordings();
+    });
+  }
 }
 
 FaultManagerNode::~FaultManagerNode() {
@@ -1015,6 +1023,16 @@ void FaultManagerNode::arm_retention_timer() {
     retention_timer_->reset();
     RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
   }
+}
+
+void FaultManagerNode::sweep_expired_recordings() {
+  // The line carries the time the pass decided with, not the time it logged.
+  const int64_t now_ns = wall_clock_.now_ns();
+  auto outcome = rosbag_retention_->sweep_expired(now_ns);
+  for (const auto & recording : outcome.unlink_paths) {
+    retention_worker_->remove_recording(recording);
+  }
+  RCLCPP_DEBUG(get_logger(), "retention sweep: now=%" PRId64 " removed=%zu", now_ns, outcome.removed_links);
 }
 
 void FaultManagerNode::on_confirmed(const std::string & fault_code,

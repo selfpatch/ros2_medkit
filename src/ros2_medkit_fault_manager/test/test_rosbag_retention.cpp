@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,7 @@
 #include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "ros2_medkit_fault_manager/retention_worker.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
 #include "test_log_sink.hpp"
 #include "test_rosbag_rows.hpp"
@@ -39,10 +41,12 @@ namespace {
 
 using ros2_medkit_fault_manager::DebounceConfig;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::RetentionWorker;
 using ros2_medkit_fault_manager::RosbagApplyResult;
 using ros2_medkit_fault_manager::RosbagChangeSet;
 using ros2_medkit_fault_manager::RosbagFileInfo;
 using ros2_medkit_fault_manager::SqliteFaultStorage;
+using ros2_medkit_fault_manager::core::age_exceeds;
 using ros2_medkit_fault_manager::core::RemovalReason;
 using ros2_medkit_fault_manager::core::RetentionMode;
 using ros2_medkit_fault_manager::core::RetentionPolicy;
@@ -722,6 +726,151 @@ TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
   const size_t fifty = reads_for(50);
   EXPECT_EQ(one, fifty) << "reads grow with the number of recordings";
   EXPECT_GT(one, 0u);
+}
+
+TEST(RetentionAge, SaturatesAndNeverNegative) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kSec = 1'000'000'000;
+  constexpr int64_t kNow = 1'800'000'000 * kSec;
+
+  // The limit counts whole seconds: an age of limit + 1 s is over it, one ns less is not.
+  EXPECT_FALSE(age_exceeds(kNow + 6 * kSec - 1, kNow, 5));
+  EXPECT_TRUE(age_exceeds(kNow + 6 * kSec, kNow, 5));
+  // A limit of 0 is no limit.
+  EXPECT_FALSE(age_exceeds(kMax, kMin, 0));
+  // A negative age never expires, also when the difference underflows.
+  EXPECT_FALSE(age_exceeds(kNow, kNow + 1, 1));
+  EXPECT_FALSE(age_exceeds(kNow, kNow + 3600 * kSec, 1));
+  EXPECT_FALSE(age_exceeds(0, kMax, 1));
+  EXPECT_FALSE(age_exceeds(kMin, kMax, 1));
+  EXPECT_FALSE(age_exceeds(kMin, 0, 1));
+  EXPECT_FALSE(age_exceeds(kMin, kMin, 1));
+  EXPECT_FALSE(age_exceeds(kMax, kMax, 1));
+  // A difference past the int64 bound saturates at the largest age instead of wrapping negative.
+  EXPECT_TRUE(age_exceeds(kMax, kMin, 1));
+  EXPECT_TRUE(age_exceeds(kMax, -1, 1));
+  EXPECT_TRUE(age_exceeds(kMax, 0, 1));
+  // The largest limit is never exceeded; the largest age is over the limit one second below it.
+  EXPECT_FALSE(age_exceeds(kMax, kMin, kMax));
+  EXPECT_FALSE(age_exceeds(kMax, kMin, kMax / kSec));
+  EXPECT_TRUE(age_exceeds(kMax, kMin, kMax / kSec - 1));
+}
+
+/// Counts the runs of a job and lets a test wait for the next one.
+class RunLog {
+ public:
+  void record() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      runs_.push_back(std::chrono::steady_clock::now());
+    }
+    cv_.notify_all();
+  }
+
+  /// True once the job ran @p count times, false at the deadline.
+  bool wait_for(size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(60), [&]() {
+      return runs_.size() >= count;
+    });
+  }
+
+  size_t count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runs_.size();
+  }
+
+  std::chrono::steady_clock::time_point at(size_t index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runs_.at(index);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<std::chrono::steady_clock::time_point> runs_;
+};
+
+/// Post a job to @p worker and return once it ran.
+void sync_with(RetentionWorker & worker) {
+  std::promise<void> ran;
+  auto done = ran.get_future();
+  worker.post("sync", [&ran]() {
+    ran.set_value();
+  });
+  ASSERT_EQ(done.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+}
+
+TEST(RetentionWorker, NoPeriodicJobNoWake) {
+  // The wakes of the worker thread are not observable from outside the process. A second
+  // worker's periodic job is the clock the test waits on. The logs outlive the workers.
+  RunLog ticks;
+  RunLog own;
+  RetentionWorker idle(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  clock.set_periodic(std::chrono::seconds(1), [&ticks]() {
+    ticks.record();
+  });
+
+  sync_with(idle);
+  const uint64_t woke = idle.wakes();
+  ASSERT_TRUE(ticks.wait_for(2));
+  EXPECT_EQ(idle.wakes(), woke) << "the worker woke with no job and no periodic job";
+
+  // After clear_periodic() the worker waits for jobs alone again.
+  idle.set_periodic(std::chrono::seconds(1), [&own]() {
+    own.record();
+  });
+  ASSERT_TRUE(own.wait_for(1));
+  idle.clear_periodic();
+  sync_with(idle);
+  const uint64_t cleared = idle.wakes();
+  const size_t runs = own.count();
+  ASSERT_TRUE(ticks.wait_for(ticks.count() + 2));
+  EXPECT_EQ(idle.wakes(), cleared) << "the worker woke after clear_periodic()";
+  EXPECT_EQ(own.count(), runs);
+}
+
+TEST(RetentionWorker, PeriodicJobCoalescesAndStops) {
+  RunLog periodic;
+  RunLog ticks;
+  RunLog last;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  worker.set_periodic(std::chrono::seconds(1), [&periodic]() {
+    periodic.record();
+  });
+
+  // A slow job holds the worker over three periods.
+  std::promise<void> started;
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  worker.post("slow", [&started, released]() {
+    started.set_value();
+    released.wait();
+  });
+  started.get_future().wait();
+  clock.set_periodic(std::chrono::seconds(1), [&ticks]() {
+    ticks.record();
+  });
+  ASSERT_TRUE(ticks.wait_for(3));
+  EXPECT_EQ(periodic.count(), 0u);
+  release.set_value();
+
+  // The missed periods run once; the next run waits a whole period after it.
+  ASSERT_TRUE(periodic.wait_for(2));
+  EXPECT_GE(periodic.at(1) - periodic.at(0), std::chrono::seconds(1));
+
+  // drain_and_stop() ends the wait for a far deadline and runs no periodic job.
+  worker.set_periodic(std::chrono::seconds(3600), [&last]() {
+    last.record();
+  });
+  auto stopped = std::async(std::launch::async, [&worker]() {
+    worker.drain_and_stop();
+  });
+  ASSERT_EQ(stopped.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+  EXPECT_EQ(last.count(), 0u);
 }
 
 }  // namespace

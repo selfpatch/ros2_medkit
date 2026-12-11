@@ -51,12 +51,20 @@ struct RetentionPolicyState {
 
 /// Why a recording's directory is no longer named by any row.
 enum class RemovalReason {
-  kCap,      ///< The per-fault cap (max_bags)
-  kQuota,    ///< The quota (max_total_storage_mb)
-  kCleared,  ///< The fault was cleared: its on_cleared, else auto_cleanup with a max_bags of 1
-  kHealed,   ///< The fault healed and its on_healed is delete
-  kStale,    ///< The directory was already missing
+  kCap,         ///< The per-fault cap (max_bags)
+  kQuota,       ///< The quota (max_total_storage_mb)
+  kCleared,     ///< The fault was cleared: its on_cleared, else auto_cleanup with a max_bags of 1
+  kHealed,      ///< The fault healed and its on_healed is delete
+  kStale,       ///< The directory was already missing
+  kAgeActive,   ///< max_age_sec.active: the fault is active and its last FAILED is too old
+  kAgeHealed,   ///< max_age_sec.healed
+  kAgeCleared,  ///< max_age_sec.cleared
 };
+
+/// Whether the age at @p now_ns of a fault whose last FAILED report was at @p last_failed_ns is
+/// over @p limit_sec whole seconds. The age saturates at the int64 bounds. A negative age and a
+/// limit of 0 or less are never over.
+bool age_exceeds(int64_t now_ns, int64_t last_failed_ns, int64_t limit_sec);
 
 /// Per fault code, the delete generation the code read at its latest confirmation into a recording.
 using DeleteGenerations = std::unordered_map<std::string, uint64_t>;
@@ -102,6 +110,11 @@ struct RemovalOutcome {
   size_t removed_rows{0};
   std::vector<FreedRecording> unlink_paths;  ///< Directories no row names any more, each path once
   bool deletes{false};                       ///< A status change decided to delete the fault's recordings
+};
+
+struct SweepOutcome {
+  size_t removed_links{0};                   ///< Rows the pass removed
+  std::vector<FreedRecording> unlink_paths;  ///< Directories no row names any more, each path once
 };
 
 /// Every rosbag retention decision of the fault manager, on FaultStorage::apply_rosbag_changes().
@@ -190,6 +203,15 @@ class RosbagRetention {
   /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
   ///         may be gone
   RemovalOutcome forget_recording(const std::string & recording_id);
+
+  /// The age sweep at @p now_ns. Removes, in one change set, every link whose fault's age from its
+  /// last FAILED report (last_occurred_ns) is over the max_age_sec of the fault's rule for its
+  /// status. Only that fault's link goes: a shared recording keeps its other links. A link whose
+  /// fault the storage does not hold is not aged. Returns at once with nothing unless kConfigured
+  /// and a level sets a max age above 0. Two reads per pass: the rosbag rows and the faults.
+  /// A storage failure: one WARN, nothing returned. RosbagCommitInDoubt: one WARN, nothing returned.
+  /// Never throws.
+  SweepOutcome sweep_expired(int64_t now_ns);
 
  private:
   struct Eviction {

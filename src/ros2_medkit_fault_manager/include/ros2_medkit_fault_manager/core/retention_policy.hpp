@@ -47,6 +47,10 @@ struct RetentionRule {
   std::optional<bool> keep_first;
   std::optional<StatusAction> on_healed;
   std::optional<StatusAction> on_cleared;
+  /// max_age_sec.<status> in seconds, 0 = no limit. Each key falls through on its own.
+  std::optional<int64_t> max_age_active;
+  std::optional<int64_t> max_age_healed;
+  std::optional<int64_t> max_age_cleared;
 };
 
 /// The rule of one fault.
@@ -57,6 +61,10 @@ struct ResolvedRule {
   bool keep_first{false};
   StatusAction on_healed{StatusAction::kKeep};
   std::optional<StatusAction> on_cleared;  ///< Unset when no level sets it: the caller applies the clear default
+  /// Age limits in seconds from the fault's last FAILED report, per status. 0 = no limit.
+  int64_t max_age_active{0};  ///< PREFAILED, PREPASSED or CONFIRMED
+  int64_t max_age_healed{0};
+  int64_t max_age_cleared{0};
 };
 
 struct RetentionParse;
@@ -79,8 +87,17 @@ class RetentionPolicy {
     return configured_;
   }
 
-  /// One line naming each level, its fields and the pattern order.
+  /// One line naming each level, its fields, the pattern order and the sweep (`sweep: off` or
+  /// `sweep: every <n> s`).
   std::string describe() const;
+
+  /// True when a level sets a max_age_sec key above 0: only then can the age sweep remove anything.
+  bool sweeps() const;
+
+  /// `sweep_interval_sec`, 1 to 86400, default 60.
+  int64_t sweep_interval_sec() const {
+    return sweep_interval_sec_;
+  }
 
   /// The first level that sets max_bags to a value other than @p value: its key relative to the
   /// retention prefix and the value. Levels in the order defaults, severity, fault_codes, patterns.
@@ -99,13 +116,15 @@ class RetentionPolicy {
   std::map<std::string, RetentionRule> codes_;
   std::map<std::string, Pattern> patterns_;
   std::vector<std::string> pattern_order_;
+  int64_t sweep_interval_sec_{60};
 };
 
 /// Outcome of RetentionPolicy::parse. `policy` is set only when there is no error and no shifted key.
 struct RetentionParse {
   std::optional<RetentionPolicy> policy;
   std::vector<std::string> errors;
-  std::vector<std::string> shifted_keys;  ///< Keys with more segments than the grammar allows.
+  /// Keys with more segments than the grammar allows. Only `max_age_sec` takes one more.
+  std::vector<std::string> shifted_keys;
 };
 
 }  // namespace ros2_medkit_fault_manager::core
