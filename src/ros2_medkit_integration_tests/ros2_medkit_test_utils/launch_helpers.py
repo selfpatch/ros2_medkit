@@ -76,6 +76,8 @@ DEMO_NODE_REGISTRY = {
     # Regression fixture (#531): parameter services are discoverable
     # (wait_for_service succeeds) but list_parameters never replies.
     'unresponsive_param': ('demo_unresponsive_param_node', 'unresponsive_param', ''),
+    # Array parameters declared with dynamic_typing.
+    'dynamic_params': ('demo_dynamic_param_node', 'dynamic_params', ''),
 }
 
 # Convenience groupings for callers that want subsets of demo nodes.

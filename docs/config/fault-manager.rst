@@ -736,13 +736,14 @@ Capture continuous rosbag recordings around fault events.
      - ``500``
      - Maximum total storage for all rosbags (MB). A recording shared by a
        burst of faults counts once towards the total, and eviction removes a
-       whole burst's bag at a time (oldest first). The recording that was just
-       stored is never evicted by its own sweep. If it alone is larger than the
-       limit it is kept, a warning is logged, and the storage stays over the
-       limit until a newer recording replaces it. This describes the behaviour
-       without retention rules. With rules, or while their configuration is
-       invalid, the order of eviction and the fate of a new recording that does
-       not fit differ: see :ref:`rosbag-retention-rules`.
+       whole burst's bag at a time. Without retention rules eviction goes
+       oldest first and the recording that was just stored is never evicted by
+       its own sweep: if it alone is larger than the limit it is kept, a
+       warning is logged, and the storage stays over the limit until a newer
+       recording replaces it. With retention rules eviction follows their
+       ranked order and ``over_quota: drop`` can drop the new recording. While
+       their configuration is invalid nothing is evicted and a new recording
+       that does not fit is dropped. See :ref:`rosbag-retention-rules`.
    * - ``rosbag.max_bags_per_fault``
      - ``1``
      - How many recordings one fault code keeps. Past the cap the oldest is
@@ -978,8 +979,8 @@ The parameters under ``snapshots.rosbag.retention.`` set a rule per fault: a ``p
 ``over_quota`` choice, a ``max_bags`` cap, ``keep_first``, what happens to the fault's recordings
 when it heals (``on_healed``) or is cleared (``on_cleared``), how long they are kept in each status
 (``max_age_sec``), and how much free space stays on the disk (``min_free_disk_mb``). They are read at
-startup, validated and
-logged. They are read only while
+startup, validated and logged, and each one given at startup can be changed while the node runs (see
+Changes While the Node Runs below). They are used only while
 rosbag capture is on (``snapshots.rosbag.enabled: true``); with it off, the fault manager warns once
 and ignores them. Without any ``snapshots.rosbag.retention.*`` parameter the fault manager behaves as
 before. An example file is ``config/rosbag_retention.example.yaml``.
@@ -1195,10 +1196,11 @@ floor also skips a recording whose directory, or the directory that holds it, th
 no write and search permission on (``access`` with ``W_OK | X_OK``): for example a directory another
 user owns after a change of the fault manager's user, or a read-only filesystem. Its rows stay, and
 it does not count as a recording the floor can delete. A recording whose directory does not exist
-(``lstat`` fails with ``ENOENT`` or ``ENOTDIR``) frees nothing either: a pass drops its rows without
-a measurement and goes on, and the open-time check below does not count it as a recording it can
-delete. A directory ``lstat`` cannot read for another reason (``EACCES`` on a parent that cannot be
-searched, ``ELOOP``, ``EIO``) may still exist: the floor skips that recording and keeps its rows.
+(``lstat`` fails with ``ENOENT`` or ``ENOTDIR``) frees nothing either: while the storage is available
+a pass drops its rows without a measurement and goes on, and the open-time check below does not
+count it as a recording it can delete. A directory ``lstat`` cannot read for another reason
+(``EACCES`` on a parent that cannot be searched, ``ELOOP``, ``EIO``) may still exist: the floor
+skips that recording and keeps its rows.
 
 The floor is enforced by measuring, never by estimating. A pass measures the free space; while it is
 below the floor, it deletes one whole recording in the eviction order above, removes its directory,
@@ -1221,7 +1223,7 @@ one DEBUG line ``floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|fa
 source=<filesystem|test-capacity>``. ``removed`` counts the recordings the pass deleted, the dropped
 rows of a directory that does not exist included.
 
-A pass runs at two moments, and one pass runs at a time, on the retention worker thread:
+A pass runs at three moments, and one pass runs at a time, on the retention worker thread:
 
 - after each store that kept the new recording, at its priority. A store whose per-fault cap removed
   every new row kept nothing and runs no pass. It never deletes a recording
@@ -1234,6 +1236,8 @@ A pass runs at two moments, and one pass runs at a time, on the retention worker
   which the free blocks did not go up, the new recording stays below the floor.
 - in the periodic job, after the age sweep, with no priority limit: other data that fills the disk
   can then delete any recording, the highest priority last.
+- once in the job of a change of ``min_free_disk_mb``, ``sweep_interval_sec`` or a max age while the
+  node runs, also with no priority limit (see Changes While the Node Runs below).
 
 The floor is a target, not a reservation: other writers can change the free space between two
 measurements. When PostgreSQL shares the disk (``storage_type: postgres``), ``min_free_disk_mb`` is
@@ -1368,9 +1372,70 @@ itself is announced late, after a PostgreSQL commit of unknown outcome. A start 
 every second until the storage accepts it. A later report that the storage refuses (for example a
 SQLite file another process holds locked) is logged and retried every second the same way.
 
-The retention parameters are read only: a ``SetParameters`` request for one is refused. At startup the
-fault manager also warns once, listing every parameter override that no declaration consumed, so a
-misspelled key does not pass unnoticed.
+At startup the fault manager also warns once, listing every parameter override that no declaration
+consumed, so a misspelled key does not pass unnoticed.
+
+**Changes While the Node Runs.** Each retention parameter given at startup can be changed while the
+fault manager runs, for example through the gateway:
+
+.. code-block:: bash
+
+   curl -X PUT \
+     http://localhost:8080/api/v1/apps/fault_manager/configurations/snapshots.rosbag.retention.fault_codes.MOTOR_OVERHEAT.priority \
+     -H 'Content-Type: application/json' -d '{"data": 900}'
+
+- Only the parameters given at startup exist. ``min_free_disk_mb`` (``0``) and ``sweep_interval_sec``
+  (``60``) always exist, so they can be changed also when not given; that declaration alone does not
+  configure the retention, the rules follow the parameters given at startup or changed since. A first
+  change on a fault manager started without retention parameters makes the retention configured
+  (every priority ``0``). Adding or removing a rule needs a restart: a key not given at startup answers
+  HTTP 400 with ``parameter '<name>' cannot be set because it was not declared``.
+- A change is validated as the whole configuration with the change applied, by the same parser as at
+  startup. It is refused when it adds an error the current configuration does not have: HTTP 400, the
+  reason names each new error with its full parameter name, and nothing changes. A retention parameter
+  cannot be unset: a ``PARAMETER_NOT_SET`` value is refused (the gateway sends a JSON ``null`` as the
+  string ``"null"``, which the parser refuses as the wrong type). A set that holds retention
+  parameters and other parameters at once (``set_parameters_atomically``) is refused: set the retention
+  parameters on their own. The gateway sets one parameter per request.
+- An accepted change of a valid configuration becomes the rules at once and logs one INFO line
+  ``Rosbag retention rules changed (configured): <rules>``. A job on the retention worker then applies
+  it to the stored recordings and ends with one INFO line ``Rosbag retention change applied: ...``:
+
+  - ``priority`` and ``over_quota``: the next decision and the next listing use them; nothing is
+    removed, and no age or floor pass runs.
+  - A lower ``max_bags`` for a fault code with stored recordings, also when a changed ``match`` or
+    ``pattern_order`` moves the code to another rule: the cap applies to its recordings at once, each
+    removal logged as ``Recording removed: <recording_id> (its max_bags)``.
+  - ``on_cleared`` or ``on_healed`` becoming ``delete`` (also through the clear default): the
+    recordings of faults already CLEARED or HEALED go, logged with ``(fault cleared)`` or
+    ``(fault healed)``. A fault that failed again before the job reached it keeps them.
+  - ``max_age_sec``, ``min_free_disk_mb`` and ``sweep_interval_sec``, and a ``match`` or
+    ``pattern_order`` change when a pattern sets a max age: the periodic job takes the new interval (its
+    next pass one interval after the change), and the age pass (when a max age is set) and the floor
+    pass (when the floor is above 0) run at once. With no max age and the floor at 0 the periodic job is
+    off and no pass runs. Only these changes run a pass. A floor pass that already runs reads
+    ``min_free_disk_mb`` again at each step: from its next step it stops at the new floor, at once
+    for ``0``. The INFO line ends with
+    ``passes run: <age sweep, floor pass, or none>; periodic job <every <n> s, off, or unchanged>``.
+
+- A failure in the job logs WARN lines: a failing age or floor pass logs its own WARN, as in the
+  periodic job, and the change then logs one summary WARN. A floor pass fails on a storage failure
+  or a failed measurement; a directory it could not remove, and a measurement that did not rise, end
+  it without a failure. The summary WARN reads ``Rosbag retention change not applied:
+  <caps, status actions, sweep, floor> failed: <error>``, the error of a failed storage read for the
+  caps and the status actions. The PostgreSQL storage logs its reconnection attempts under its own
+  logger, ``postgres_fault_storage``. The parameter keeps its new value. A set of any retention
+  parameter, the same value included, runs the job again: it compares the rules with the rules it last
+  applied in full.
+- In degrade each invalid value can be repaired on its own: a change that leaves only errors the
+  configuration already had is accepted, the node stays degraded and logs
+  ``Rosbag retention rules changed (degraded): ...``. The change that leaves no error ends degrade: the
+  rules apply as above and ``ROSBAG_RETENTION_CONFIG_INVALID`` is cleared.
+- With rosbag capture off a change is validated the same way and logs that the rules are not used.
+- A change is lost at restart: the parameters file wins.
+
+A refused change answers 400, not 403, also when the parameter name contains "read-only": the gateway
+decides 403 from the parameter's descriptor (see :doc:`/api/rest`).
 
 .. seealso::
 

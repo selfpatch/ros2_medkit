@@ -20,8 +20,10 @@ via the SOVD-compliant configurations endpoint.
 
 """
 
+import os
 import unittest
 
+from ament_index_python.packages import get_package_prefix
 import launch_testing
 import launch_testing.actions
 import requests
@@ -34,18 +36,32 @@ from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
 
+# A plugin declares the gateway's one read-only parameter, plugins.<name>.path.
+PLUGIN = 'minimal_plugin'
+PLUGIN_PATH_PARAM = f'plugins.{PLUGIN}.path'
+
+
+def _minimal_plugin_path():
+    return os.path.join(get_package_prefix('ros2_medkit_gateway'), 'lib',
+                        'ros2_medkit_gateway', 'libtest_minimal_plugin.so')
+
+
 def generate_test_description():
     return create_test_launch(
-        demo_nodes=['temp_sensor'],
+        demo_nodes=['temp_sensor', 'dynamic_params'],
         fault_manager=False,
+        gateway_params={
+            'plugins': [PLUGIN],
+            PLUGIN_PATH_PARAM: _minimal_plugin_path(),
+        },
     )
 
 
 class TestConfigurationApi(GatewayTestCase):
     """Configuration API tests for parameters."""
 
-    MIN_EXPECTED_APPS = 1
-    REQUIRED_APPS = {'temp_sensor'}
+    MIN_EXPECTED_APPS = 2
+    REQUIRED_APPS = {'temp_sensor', 'dynamic_params'}
 
     # Monotonic param-service readiness, cached across this class's tests.
     _param_service_ready = False
@@ -353,6 +369,22 @@ class TestConfigurationApi(GatewayTestCase):
         after = self.get_json('/apps/temp_sensor/configurations/publish_rate')
         self.assertEqual(after['x-medkit']['parameter']['value'], 2.0)
 
+    def test_07c_own_read_only_parameter_is_forbidden(self):
+        """A read-only parameter of the gateway itself answers 403, as a remote one does."""
+        url = (f'{self.BASE_URL}/apps/ros2_medkit_gateway/configurations/'
+               f'{PLUGIN_PATH_PARAM}')
+        before = requests.get(url, timeout=10)
+        self.assertEqual(before.status_code, 200, before.text)
+        self.assertEqual(before.json()['x-medkit']['parameter']['value'], _minimal_plugin_path())
+
+        response = requests.put(url, json={'data': '/tmp/other_plugin.so'}, timeout=10)
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(response.json()['error_code'], 'vendor-error')
+        self.assertEqual(response.json()['vendor_code'], 'x-medkit-ros2-parameter-read-only')
+
+        after = requests.get(url, timeout=10)
+        self.assertEqual(after.json()['x-medkit']['parameter']['value'], _minimal_plugin_path())
+
     def test_08_root_endpoint_includes_configurations(self):
         """Root endpoint lists configurations endpoints and capability.
 
@@ -369,6 +401,47 @@ class TestConfigurationApi(GatewayTestCase):
         self.assertIn('capabilities', data)
         self.assertIn('configurations', data['capabilities'])
         self.assertTrue(data['capabilities']['configurations'])
+
+    def test_09_empty_array_keeps_the_type_of_a_dynamic_array_parameter(self):
+        """An empty JSON array has no type: a dynamically typed array parameter keeps its own."""
+        self.poll_endpoint_until('/apps/dynamic_params/configurations',
+                                 timeout=PARAM_SERVICE_TIMEOUT)
+        base = f'{self.BASE_URL}/apps/dynamic_params/configurations'
+        for name, array_type in (('ints', 'int_array'), ('doubles', 'double_array'),
+                                 ('flags', 'bool_array'), ('names', 'string_array'),
+                                 ('bytes', 'byte_array')):
+            with self.subTest(name):
+                response = requests.put(f'{base}/{name}', json={'data': []}, timeout=10)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()['x-medkit']['parameter']['type'], array_type)
+                read = requests.get(f'{base}/{name}', timeout=10)
+                self.assertEqual(read.status_code, 200, read.text)
+                parameter = read.json()['x-medkit']['parameter']
+                self.assertEqual((parameter['type'], parameter['value']), (array_type, []))
+
+    def test_09b_empty_array_on_a_dynamic_scalar_parameter_is_an_empty_array(self):
+        """An empty JSON array on a dynamically typed string parameter is no string "[]"."""
+        self.poll_endpoint_until('/apps/dynamic_params/configurations',
+                                 timeout=PARAM_SERVICE_TIMEOUT)
+        url = f'{self.BASE_URL}/apps/dynamic_params/configurations/label'
+        self.addCleanup(lambda: requests.delete(url, timeout=10))
+        response = requests.put(url, json={'data': []}, timeout=10)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['x-medkit']['parameter']['type'], 'string_array')
+        read = requests.get(url, timeout=10)
+        self.assertEqual(read.status_code, 200, read.text)
+        parameter = read.json()['x-medkit']['parameter']
+        self.assertEqual((parameter['type'], parameter['value']), ('string_array', []))
+
+    def test_10_dynamic_array_parameter_takes_the_type_of_a_non_empty_value(self):
+        """A non-empty value still sets the type of a dynamically typed parameter."""
+        self.poll_endpoint_until('/apps/dynamic_params/configurations',
+                                 timeout=PARAM_SERVICE_TIMEOUT)
+        url = f'{self.BASE_URL}/apps/dynamic_params/configurations/ints'
+        self.addCleanup(lambda: requests.delete(url, timeout=10))
+        response = requests.put(url, json={'data': ['x', 'y']}, timeout=10)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['x-medkit']['parameter']['type'], 'string_array')
 
 
 @launch_testing.post_shutdown_test()

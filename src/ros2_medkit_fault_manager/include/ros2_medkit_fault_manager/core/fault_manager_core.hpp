@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -262,6 +263,10 @@ class FaultManagerCore {
 
   /// Whether writes wait in the queue for a read that decides them.
   bool has_queued_writes();
+
+  /// Run @p fn under the core mutex, so no report, clear or tick changes a fault status while it
+  /// runs. @p fn must not call back into the core. Lock order: core -> retention -> storage.
+  void run_locked(const std::function<void()> & fn);
 
   /// Number of times each tick job has run. For tests and observability.
   uint64_t auto_confirm_runs() const {

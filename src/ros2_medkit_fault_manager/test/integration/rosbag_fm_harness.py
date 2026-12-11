@@ -34,7 +34,9 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from rcl_interfaces.msg import ParameterType
-from rcl_interfaces.srv import DescribeParameters, GetParameters, SetParameters
+from rcl_interfaces.srv import (
+    DescribeParameters, GetParameters, SetParameters, SetParametersAtomically,
+)
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -314,6 +316,7 @@ class FaultManagerClient:
                                (GetParameters, 'get_parameters'),
                                (DescribeParameters, 'describe_parameters'),
                                (SetParameters, 'set_parameters'),
+                               (SetParametersAtomically, 'set_parameters_atomically'),
                                (ListFaultsForEntity, 'list_faults_for_entity')):
             client = self._client(srv_type, name)
             if not client.wait_for_service(timeout_sec=SERVICE_TIMEOUT_SEC):
