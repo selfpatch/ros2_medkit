@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ros2_medkit_fault_manager/topic_name.hpp"
+
 namespace ros2_medkit_fault_manager {
 
 PendingTopicWatcher::PendingTopicWatcher(rclcpp::Node * node, std::mutex & node_ops_mutex,
@@ -59,7 +61,7 @@ void PendingTopicWatcher::check() {
   std::vector<std::pair<std::string, std::string>> known;
   std::vector<std::string> still_pending;
   for (auto & topic : pending_) {
-    const auto it = names_and_types.find(topic);
+    const auto it = names_and_types.find(resolve_topic_name(*node_, topic));
     if (it != names_and_types.end() && !it->second.empty()) {
       known.emplace_back(std::move(topic), it->second.front());
     } else {
