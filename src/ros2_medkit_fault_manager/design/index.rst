@@ -731,6 +731,19 @@ Rosbag retention
   every recording that is on disk and without the stale ones. After one refused or in-doubt
   removal a listing tries no other, so it waits on a failing storage once. The next lookup tries
   again.
+- ``sweep_expired(now_ns)``: one pass of the age sweep. It returns at once unless ``kConfigured``
+  and ``RetentionPolicy::sweeps()`` (a level sets a ``max_age_sec`` key above 0). Otherwise it reads
+  ``get_all_rosbag_files`` and ``get_all_faults`` once each, and removes in one change set the link of
+  every row whose fault's age is over the limit of the fault's status in its rule (resolved with the
+  fault's current severity). The age is ``now_ns - last_occurred_ns``, saturated at the int64 bounds
+  and compared in whole seconds (``age_exceeds``), so a negative age never expires and no limit is
+  converted to ns. A row whose fault the storage does not hold is not aged. It returns the
+  directories the change orphaned, each with ``RemovalReason::kAgeActive``, ``kAgeHealed`` or
+  ``kAgeCleared`` (the reason of the path's first removed link), and the number of links removed. A
+  read or apply failure logs one WARN and returns nothing; ``RosbagCommitInDoubt`` logs one WARN that
+  the outcome is unknown and returns nothing, so a committed removal leaves the directory without a
+  row, as in the store path. It does not advance a delete generation: the age of a fault whose
+  recording is still in flight was just restarted by its FAILED report.
 
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then
@@ -763,8 +776,9 @@ one-second announce timer while the queue is not empty.
 ``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
 ``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
 prefix, and resolves the rule of a fault code and severity field by field: fault code, the first
-matching pattern of ``pattern_order``, severity, defaults, built-in. ``parse`` reports every error
-and every shifted key (a key with more segments than the grammar allows).
+matching pattern of ``pattern_order``, severity, defaults, built-in; each ``max_age_sec`` key
+resolves on its own. ``parse`` reports every error and every shifted key (a key with more segments
+than the grammar allows; only a ``max_age_sec`` key takes one more, for its status).
 
 At the start of the constructor the node reads each parameters file rcl lists for the process and the node
 twice: with ``rcl_parse_yaml_file``, the loader it used, and with ``core::read_params_file`` (yaml-cpp, no
@@ -835,6 +849,21 @@ depends on the path:
 - Clear, heal, startup reclassification and stale rows (the executor): the rows go inside the
   service call or the constructor. The node's ``RetentionWorker``, one thread with a FIFO queue,
   removes the directories, so the clear and report services return before a large bag is removed.
+- Age sweep (the retention worker): the periodic job calls ``sweep_expired`` with the system clock,
+  then removes the returned directories on the same thread once the retention mutex is released,
+  and logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG. ``now`` is the time the pass
+  decided with, read before ``sweep_expired``, not the time of the line.
+
+**The periodic job.** ``RetentionWorker::set_periodic(interval, job)`` gives the worker thread a
+deadline one interval ahead. The thread waits on its condition variable until a job is posted, a
+stop is asked, the periodic job changes, or the deadline passes. At the deadline, with the queue
+empty, it runs the periodic job once and sets the next deadline one interval after the run ends, so
+periods missed behind a long job give one run. Without a periodic job the wait has no deadline and
+the thread does not wake on its own; ``clear_periodic()`` returns it to that state.
+``drain_and_stop()`` ends the wait at once, runs the queued jobs and never the periodic job.
+``Mode::kInline`` stores no periodic job: it has no thread to wait. The node sets the job last in its
+constructor, only when the policy is valid and ``sweeps()``, with ``sweep_interval_sec``; the startup
+policy line ends with ``sweep: off`` or ``sweep: every <n> s`` from the same ``sweeps()``.
 
 Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
 removal after it succeeded. No line announces a removal that has not happened yet:
@@ -842,6 +871,8 @@ removal after it succeeded. No line announces a removal that has not happened ye
 - a cap victim: ``Recording removed: <recording_id> (its max_bags)``;
 - a recording of a cleared fault: ``Recording removed: <recording_id> (fault cleared)``;
 - a recording of a fault that healed: ``Recording removed: <recording_id> (fault healed)``;
+- a recording whose last link aged out: ``Recording removed: <recording_id> (max_age_sec.active)``,
+  ``(max_age_sec.healed)`` or ``(max_age_sec.cleared)``;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;
 - a removal that failed: a WARN with the path, the reason and the error.
@@ -854,7 +885,7 @@ the bag. A heal logs ``Heal cleanup: deleted the recordings of fault '<code>'`` 
 
 The node shuts down in this order: the capture pool, then ``RosbagCapture::stop()``, which
 finalizes an open post-fault window and stores it, then ``RetentionWorker::drain_and_stop()``,
-which runs the removals the clear and stale-row paths posted. A ``RosbagCapture`` constructed
+which runs the removals the clear and stale-row paths posted and lets a running sweep pass end. A ``RosbagCapture`` constructed
 without a retention builds its own, with an inline worker that removes on the clearing thread.
 
 All fault manager service callbacks run on one executor thread (``rclcpp::spin`` in

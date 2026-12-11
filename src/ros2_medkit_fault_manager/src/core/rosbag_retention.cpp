@@ -66,16 +66,28 @@ constexpr int kStatusCleared = 0;
 constexpr int kStatusHealed = 1;
 constexpr int kStatusActive = 2;
 
-int status_rank(const std::optional<fd::FaultRecord> & fault) {
-  if (!fault.has_value()) {
-    return kStatusCleared;
-  }
-  const std::string & status = fault->status;
+int status_rank(const std::string & status) {
   if (status == fd::fault_status::kPrefailed || status == fd::fault_status::kPrepassed ||
       status == fd::fault_status::kConfirmed) {
     return kStatusActive;
   }
   return status == fd::fault_status::kHealed ? kStatusHealed : kStatusCleared;
+}
+
+int status_rank(const std::optional<fd::FaultRecord> & fault) {
+  return fault.has_value() ? status_rank(fault->status) : kStatusCleared;
+}
+
+constexpr int64_t kNsPerSec = 1'000'000'000;
+
+int64_t sub_saturating(int64_t a, int64_t b) {
+  if (b > 0 && a < std::numeric_limits<int64_t>::min() + b) {
+    return std::numeric_limits<int64_t>::min();
+  }
+  if (b < 0 && a > std::numeric_limits<int64_t>::max() + b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return a - b;
 }
 
 /// The stored rows as they are after @p changes, ordered as the backends order them.
@@ -142,6 +154,15 @@ size_t total_bytes(const std::vector<RosbagFileInfo> & rows) {
 }
 
 }  // namespace
+
+bool age_exceeds(int64_t now_ns, int64_t last_failed_ns, int64_t limit_sec) {
+  if (limit_sec <= 0) {
+    return false;
+  }
+  const int64_t age_ns = sub_saturating(now_ns, last_failed_ns);
+  // In whole seconds, so no limit is converted to ns and none can overflow.
+  return age_ns >= 0 && age_ns / kNsPerSec > limit_sec;
+}
 
 struct RosbagRetention::FaultFacts {
   int64_t priority{0};
@@ -784,6 +805,92 @@ RemovalOutcome RosbagRetention::forget_recording(const std::string & recording_i
   RosbagChangeSet changes;
   changes.remove_recordings.push_back(recording_id);
   return remove(rows, changes, RemovalReason::kStale);
+}
+
+SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  if (state->mode != RetentionMode::kConfigured || !state->policy || !state->policy->sweeps()) {
+    return {};
+  }
+  RosbagChangeSet changes;
+  // The first removed link of each path names the recording and the reason.
+  std::unordered_map<std::string, FreedRecording> freed_by_path;
+  try {
+    const auto rows = storage_.get_all_rosbag_files();
+    if (rows.empty()) {
+      return {};
+    }
+    std::unordered_map<std::string, fd::FaultRecord> faults;
+    for (auto & fault : storage_.get_all_faults()) {
+      std::string code = fault.fault_code;
+      faults.emplace(std::move(code), std::move(fault));
+    }
+    for (const auto & row : rows) {
+      const auto fault = faults.find(row.fault_code);
+      if (fault == faults.end()) {
+        continue;
+      }
+      const ResolvedRule rule = state->policy->resolve(row.fault_code, fault->second.severity);
+      int64_t limit = rule.max_age_cleared;
+      RemovalReason reason = RemovalReason::kAgeCleared;
+      const int status = status_rank(fault->second.status);
+      if (status == kStatusActive) {
+        limit = rule.max_age_active;
+        reason = RemovalReason::kAgeActive;
+      } else if (status == kStatusHealed) {
+        limit = rule.max_age_healed;
+        reason = RemovalReason::kAgeHealed;
+      }
+      if (!age_exceeds(now_ns, fault->second.last_occurred_ns, limit)) {
+        continue;
+      }
+      changes.remove.push_back({row.fault_code, row.file_path});
+      const std::string id = row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id;
+      freed_by_path.emplace(row.file_path, FreedRecording{row.file_path, id, reason});
+    }
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag age sweep could not read the storage; nothing is removed until the next pass: %s", e.what());
+    return {};
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag age sweep could not read the storage; nothing is removed until the next pass: unknown exception");
+    return {};
+  }
+  if (changes.remove.empty()) {
+    return {};
+  }
+
+  std::vector<std::string> orphaned;
+  try {
+    orphaned = storage_.apply_rosbag_changes(changes).orphaned_paths;
+  } catch (const RosbagCommitInDoubt & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag age sweep: the outcome of removing %zu link(s) is unknown; their directories stay: %s",
+         changes.remove.size(), e.what());
+    return {};
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag age sweep failed to remove %zu link(s); the next pass tries again: %s", changes.remove.size(),
+         e.what());
+    return {};
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag age sweep failed to remove %zu link(s); the next pass tries again: unknown exception",
+         changes.remove.size());
+    return {};
+  }
+  SweepOutcome outcome;
+  outcome.removed_links = changes.remove.size();
+  // An orphaned path is the path of a link this pass removed.
+  for (const auto & path : orphaned) {
+    const auto freed_path = freed_by_path.find(path);
+    if (freed_path != freed_by_path.end()) {
+      outcome.unlink_paths.push_back(freed_path->second);
+    }
+  }
+  return outcome;
 }
 
 bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,
