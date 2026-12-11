@@ -65,7 +65,8 @@ The following diagram shows the relationships between the main components of the
            +shutdown()
            +dropped_captures() : uint64_t
            -workers_ : vector<thread>
-           -queue_ : deque<string>
+           -queue_ : deque<Job>
+           -priority_of_ : PriorityFn
        }
 
        enum QueueFullPolicy {
@@ -207,8 +208,21 @@ Main Components
 5. **CaptureThreadPool** - Bounded worker pool for snapshot capture
    Under a fault storm the node enqueues capture jobs into a bounded ``CaptureThreadPool``
    (``pool_size`` workers draining a ``queue_depth``-bounded queue) rather than spawning one
-   thread per fault. The full-queue policy (``reject_newest``/``drop_oldest``) bounds memory,
-   and the destructor joins the pool before rosbag teardown.
+   thread per fault. The bounded queue bounds memory, and the destructor joins the pool before
+   rosbag teardown.
+
+   Each job's priority comes from ``RosbagRetention::capture_priorities``, read when a worker picks
+   a job and when a full queue chooses its victim: one call per decision with every code it
+   compares, so one decision uses one policy snapshot. A worker runs the highest priority,
+   FIFO among equals. A full queue drops the lowest, the incoming job included; the full-queue policy
+   (``reject_newest``/``drop_oldest``) picks the newest or the oldest among equal lowest priorities.
+   ``EnqueueOutcome`` names the dropped code and the priority the decision used; the node logs one
+   WARN per drop, not throttled. The reads run outside the queue mutex on a copy of the pending
+   jobs. Each job carries a unique sequence number, and a decision applies only when the pending
+   jobs are unchanged after the read; else the read repeats, and after ``kMaxPriorityReads`` (3)
+   that decision is FIFO with one DEBUG line. ``enqueue`` runs in the core's capture hook, so its
+   reads run under the core mutex, like the storage writes of a report; a worker's reads hold no
+   core lock. Without valid rules every priority is 0: FIFO and the policy alone.
 
 6. **FaultManagerCore** - ROS-free report, clear, list, get and tick logic (``core/fault_manager_core.hpp``)
 
@@ -659,7 +673,8 @@ It is the only write of the rosbag rows. The retention below makes every decisio
 Rosbag retention
 """"""""""""""""
 
-``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex:
+``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex
+except ``capture_priorities``:
 
 - ``store``: drops the rows of codes whose delete generation moved since they joined the
   recording (see below) and of faults the storage holds as cleared with a deleting clear
@@ -765,6 +780,12 @@ Rosbag retention
   check, and a recording in ``missing_paths`` does not count: dropping its rows frees nothing. A
   failed read answers true and logs nothing.
 - ``fault_priority(fault_code)``: the priority of the fault's rule, 0 unless ``kConfigured``.
+- ``capture_priorities(fault_codes)``: the priorities of captures in the capture queue, without the
+  retention mutex, so a capture pick does not wait behind a store, a floor pass or a sweep that
+  holds it during its storage calls. It loads the policy snapshot once with ``std::atomic_load``,
+  reads each fault with one ``get_fault`` and resolves its rule with the fault's severity. 0 unless
+  ``kConfigured``, for a fault that cannot be read and for one that does not exist. It logs nothing
+  and never throws.
 
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then
