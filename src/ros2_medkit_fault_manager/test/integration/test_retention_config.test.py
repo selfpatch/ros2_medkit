@@ -109,7 +109,7 @@ INVALID_CASES = {
                                     ['defaults.over_quota', 'maybe']),
     'unknown severity': ({'severity': {'FATAL': {'priority': 1}}}, ['FATAL']),
     'unknown field': ({'defaults': {'max_count': 3}}, ['defaults.max_count', 'unknown field']),
-    'unknown key': ({'min_free_disk_mb': 100}, ['min_free_disk_mb', 'unknown key']),
+    'unknown key': ({'reserve_disk_mb': 100}, ['reserve_disk_mb', 'unknown key']),
     'match outside patterns': ({'defaults': {'match': 'A.*'}}, ['defaults.match', 'patterns']),
     'pattern without match': ({'patterns': {'p': {'priority': 1}}, 'pattern_order': ['p']},
                               ['patterns.p', 'no match']),

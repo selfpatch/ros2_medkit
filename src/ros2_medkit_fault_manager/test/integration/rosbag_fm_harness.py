@@ -58,6 +58,10 @@ OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
 ALL_STATUSES = ('PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED')
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
+PR_CAPBSET_DROP = 24
+_LINUX_CAPABILITY_VERSION_3 = 0x20080522
+# The capabilities that let root search, read or write where file permissions forbid it.
+PERMISSION_OVERRIDE_CAPS = (1, 2, 3)  # CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER
 
 
 def time_scale():
@@ -91,6 +95,37 @@ def _die_with_parent():
     ctypes.CDLL('libc.so.6', use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
+def _die_with_parent_without_permission_override():
+    """As _die_with_parent(); as root, also exec without PERMISSION_OVERRIDE_CAPS."""
+    _die_with_parent()
+    if os.geteuid() != 0:
+        return
+    libc = ctypes.CDLL('libc.so.6', use_errno=True)
+    # Root takes its bounding set and its inheritable set into the exec.
+    for cap in PERMISSION_OVERRIDE_CAPS:
+        if libc.prctl(PR_CAPBSET_DROP, ctypes.c_ulong(cap), ctypes.c_ulong(0),
+                      ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+            raise OSError(ctypes.get_errno(), 'PR_CAPBSET_DROP failed')
+    header = (ctypes.c_uint32 * 2)(_LINUX_CAPABILITY_VERSION_3, 0)
+    data = (ctypes.c_uint32 * 6)()
+    if libc.capget(header, data) != 0:
+        raise OSError(ctypes.get_errno(), 'capget failed')
+    for cap in PERMISSION_OVERRIDE_CAPS:
+        data[2] &= 0xFFFFFFFF ^ (1 << cap)  # the inheritable word of capabilities 0-31
+    if libc.capset(header, data) != 0:
+        raise OSError(ctypes.get_errno(), 'capset failed')
+
+
+def has_permission_override(pid):
+    """Return True when process `pid` has one of PERMISSION_OVERRIDE_CAPS in its effective set."""
+    with open(f'/proc/{pid}/status') as status:
+        for line in status:
+            if line.startswith('CapEff:'):
+                effective = int(line.split()[1], 16)
+                return any(effective & (1 << cap) for cap in PERMISSION_OVERRIDE_CAPS)
+    raise AssertionError(f'no CapEff line for process {pid}')
+
+
 def _fm_binary():
     return os.path.join(get_package_prefix('ros2_medkit_fault_manager'), 'lib',
                         'ros2_medkit_fault_manager', 'fault_manager_node')
@@ -108,8 +143,10 @@ class FaultManager:
     # The newest process, named in a failed call's message.
     latest = None
 
-    def __init__(self, params, params_file=None, namespace=None):
+    def __init__(self, params, params_file=None, namespace=None, env_extra=None,
+                 without_permission_override=False):
         env = os.environ.copy()
+        env.update(env_extra or {})
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
         # Each line carries the wall-clock time it was logged at (line_stamp_ns).
         env['RCUTILS_CONSOLE_OUTPUT_FORMAT'] = '[{severity}] [{time}] [{name}]: {message}'
@@ -126,9 +163,11 @@ class FaultManager:
             args += ['-r', f'__ns:={namespace}']
         for key, value in params.items():
             args += ['-p', f'{key}:={_ros_value(value)}']
+        preexec = (_die_with_parent_without_permission_override if without_permission_override
+                   else _die_with_parent)
         self.proc = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
-            preexec_fn=_die_with_parent)
+            preexec_fn=preexec)
         FaultManager.latest = self
         self.lines = []
         self._eof = False
@@ -208,14 +247,18 @@ class FaultManager:
 
 
 @contextlib.contextmanager
-def running_fault_manager(params, wait_for_subscription=True, params_file=None):
+def running_fault_manager(params, wait_for_subscription=True, params_file=None, env_extra=None,
+                          without_permission_override=False):
     """
     Start a fault manager, yield it once ready, end it with SIGTERM and assert exit code 0.
 
     A sanitizer report inside the process shows as a non-zero exit code. The body may end the
-    process itself (a SIGTERM inside it); the exit code is checked either way.
+    process itself (a SIGTERM inside it); the exit code is checked either way. `env_extra` adds
+    environment variables to the process. `without_permission_override` starts it, as root, without
+    the capabilities that bypass file permissions.
     """
-    fm = FaultManager(params, params_file=params_file)
+    fm = FaultManager(params, params_file=params_file, env_extra=env_extra,
+                      without_permission_override=without_permission_override)
     try:
         if fm.wait_line(r'FaultManager node started', timeout=STARTUP_TIMEOUT_SEC) is None:
             raise AssertionError('the fault manager never started:\n' + fm.output()[-4000:])
@@ -587,6 +630,9 @@ SWEEP_EVERY_SECOND = {'sweep_interval_sec': 1}
 # A pass logs this after its removal lines; `now` is the time it decided with.
 SWEEP_LINE = r'retention sweep: now=(\d+) removed=(\d+)'
 AGE_REMOVAL = r'Recording removed: (\S+) \(max_age_sec\.{}\)'
+# The DEBUG line that ends every min_free_disk_mb pass: removed, free, floor, met, source.
+FLOOR_PASS = (r'floor pass: removed=(\d+) free=(\d+|unknown) floor=(\d+) met=(true|false) '
+              r'source=(filesystem|test-capacity)')
 
 
 def expired_at(last_failed_ns, limit_sec=AGE_SEC):
@@ -629,13 +675,15 @@ class RetentionCase(unittest.TestCase):
         return [path for row_code, path in self.stored_rows() if row_code == code]
 
     @contextlib.contextmanager
-    def fm_run(self, params_file=None, **overrides):
+    def fm_run(self, params_file=None, env_extra=None, without_permission_override=False,
+               **overrides):
         """Start a fault manager on this case's storage and yield it ready for faults."""
         params = base_params(self.db, self.storage, **overrides)
         params.update(self.storage_params())
         self.client.reset_clients()
         self.client.wait_for_no_payload_subscriber()
-        with running_fault_manager(params, params_file=params_file) as fm:
+        with running_fault_manager(params, params_file=params_file, env_extra=env_extra,
+                                   without_permission_override=without_permission_override) as fm:
             self.client.wait_for_services()
             if params.get('snapshots.rosbag.enabled'):
                 self.client.wait_for_payload_subscriber()
@@ -789,6 +837,16 @@ class RetentionCase(unittest.TestCase):
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(bag_dirs(self.storage), [])
+
+    def wait_floor_pass(self, fm, since=0):
+        """
+        Wait for the end of a min_free_disk_mb pass from index `since` on; return match and index.
+
+        The pass runs on the retention worker, after the store's own lines.
+        """
+        line, at = fm.wait_line_at(FLOOR_PASS, since=since)
+        self.assertIsNotNone(line, 'no floor pass:\n' + fm.output()[-3000:])
+        return line, at
 
     def last_failed_ns(self, code):
         """Return the time of the last FAILED report of `code`."""

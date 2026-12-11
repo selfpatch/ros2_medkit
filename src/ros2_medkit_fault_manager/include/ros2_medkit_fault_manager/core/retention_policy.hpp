@@ -87,16 +87,24 @@ class RetentionPolicy {
     return configured_;
   }
 
-  /// One line naming each level, its fields, the pattern order and the sweep (`sweep: off` or
-  /// `sweep: every <n> s`).
+  /// One line naming each level, its fields, the pattern order, the periodic job (`sweep: off` or
+  /// `sweep: every <n> s`) and the floor (`floor: off` or `floor: <n> MB`).
   std::string describe() const;
 
   /// True when a level sets a max_age_sec key above 0: only then can the age sweep remove anything.
   bool sweeps() const;
 
+  /// True when the periodic job runs: sweeps(), or min_free_disk_mb above 0.
+  bool runs_periodic() const;
+
   /// `sweep_interval_sec`, 1 to 86400, default 60.
   int64_t sweep_interval_sec() const {
     return sweep_interval_sec_;
+  }
+
+  /// `min_free_disk_mb`: free space in MiB kept on the filesystem of the storage path. 0 = off.
+  int64_t min_free_disk_mb() const {
+    return min_free_disk_mb_;
   }
 
   /// The first level that sets max_bags to a value other than @p value: its key relative to the
@@ -117,6 +125,7 @@ class RetentionPolicy {
   std::map<std::string, Pattern> patterns_;
   std::vector<std::string> pattern_order_;
   int64_t sweep_interval_sec_{60};
+  int64_t min_free_disk_mb_{0};
 };
 
 /// Outcome of RetentionPolicy::parse. `policy` is set only when there is no error and no shifted key.

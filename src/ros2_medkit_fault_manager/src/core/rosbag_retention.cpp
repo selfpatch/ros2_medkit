@@ -183,6 +183,13 @@ struct RosbagRetention::RecordingRank {
   int status{kStatusCleared};
 };
 
+struct RosbagRetention::SpaceCandidate {
+  std::string path;
+  std::string recording_id;
+  int64_t created_at_ns{0};       ///< Of the recording's first row
+  std::vector<RosbagLink> links;  ///< Every row of the recording
+};
+
 struct RosbagRetention::QuotaDecision {
   bool drop{false};
   StoreOutcome::DropReason reason{StoreOutcome::DropReason::kNone};
@@ -330,6 +337,7 @@ bool RosbagRetention::apply_store(const std::vector<RosbagFileInfo> & rows, cons
   for (const auto & row : changes.insert) {
     inserted_paths.insert(row.file_path);
   }
+  outcome.new_rows_stored = !inserted_paths.empty();
   for (const auto & row : rows) {
     if (inserted_paths.count(row.file_path) == 0) {
       append_unique(outcome.unlink_paths, freed({row.file_path}, recording_ids, RemovalReason::kCap));
@@ -507,13 +515,7 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
     if (candidate.rank.priority > fresh.priority) {
       continue;
     }
-    for (const auto & code : codes) {
-      const auto first = first_path_by_code.find(code);
-      if (first != first_path_by_code.end() && first->second == candidate.path) {
-        const FaultFacts facts = fault_facts(state, code, cache);
-        candidate.kept_first = candidate.kept_first || (facts.keep_first && facts.cap >= 2);
-      }
-    }
+    candidate.kept_first = kept_first(state, candidate.path, codes, first_path_by_code, cache);
     allowed.push_back(candidate);
   }
   // Within one priority and one status, a recording keep_first protects goes after the others.
@@ -600,6 +602,20 @@ RosbagRetention::RecordingRank RosbagRetention::rank_of(const RetentionPolicySta
     }
   }
   return rank;
+}
+
+bool RosbagRetention::kept_first(const RetentionPolicyState & state, const std::string & path,
+                                 const std::vector<std::string> & fault_codes,
+                                 const std::map<std::string, std::string> & first_path_by_code, FactsCache & cache) {
+  bool kept = false;
+  for (const auto & code : fault_codes) {
+    const auto first = first_path_by_code.find(code);
+    if (first != first_path_by_code.end() && first->second == path) {
+      const FaultFacts facts = fault_facts(state, code, cache);
+      kept = kept || (facts.keep_first && facts.cap >= 2);
+    }
+  }
+  return kept;
 }
 
 int64_t RosbagRetention::recording_priority(const std::string & recording_id) {
@@ -891,6 +907,154 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
     }
   }
   return outcome;
+}
+
+std::vector<RosbagRetention::SpaceCandidate> RosbagRetention::space_candidates(const RetentionPolicyState & state,
+                                                                               const SpaceScope & scope) {
+  struct Ranked {
+    SpaceCandidate candidate;
+    std::vector<std::string> codes;
+    size_t age{0};
+    RecordingRank rank;
+    bool kept_first{false};
+  };
+  std::vector<Ranked> ranked;
+  std::map<std::string, size_t> index_by_path;
+  // The first recording of each fault code: the storage reads the rows oldest first.
+  std::map<std::string, std::string> first_path_by_code;
+  for (const auto & row : storage_.get_all_rosbag_files()) {
+    first_path_by_code.emplace(row.fault_code, row.file_path);
+    const auto known = index_by_path.emplace(row.file_path, ranked.size());
+    if (known.second) {
+      Ranked entry;
+      entry.candidate.path = row.file_path;
+      entry.candidate.recording_id = row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id;
+      entry.candidate.created_at_ns = row.created_at_ns;
+      entry.age = ranked.size();
+      ranked.push_back(std::move(entry));
+    }
+    auto & entry = ranked[known.first->second];
+    entry.candidate.links.push_back({row.fault_code, row.file_path});
+    entry.codes.push_back(row.fault_code);
+  }
+
+  FactsCache cache;
+  std::vector<Ranked> allowed;
+  for (auto & entry : ranked) {
+    if (scope.other_device_paths.count(entry.candidate.path) != 0 ||
+        scope.unremovable_paths.count(entry.candidate.path) != 0) {
+      continue;
+    }
+    entry.rank = rank_of(state, entry.codes, cache);
+    if (entry.rank.priority > scope.priority_limit) {
+      continue;
+    }
+    // A recording created at or after the pass's own one, at the pass's priority, is left to its own
+    // pass. One of a lower priority stays a candidate, so the own recording never goes before it.
+    const bool own = entry.candidate.recording_id == scope.own_recording_id;
+    const bool later =
+        !scope.own_recording_id.empty() && !own && entry.candidate.created_at_ns >= scope.own_created_at_ns;
+    if (later && entry.rank.priority >= scope.priority_limit) {
+      continue;
+    }
+    entry.kept_first = kept_first(state, entry.candidate.path, entry.codes, first_path_by_code, cache);
+    allowed.push_back(std::move(entry));
+  }
+  // The quota's order: within one priority and one status, a recording keep_first protects goes after the others.
+  std::sort(allowed.begin(), allowed.end(), [](const Ranked & a, const Ranked & b) {
+    return std::tie(a.rank.priority, a.rank.status, a.kept_first, a.age) <
+           std::tie(b.rank.priority, b.rank.status, b.kept_first, b.age);
+  });
+  std::vector<SpaceCandidate> candidates;
+  candidates.reserve(allowed.size());
+  for (auto & entry : allowed) {
+    candidates.push_back(std::move(entry.candidate));
+  }
+  return candidates;
+}
+
+SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  SpaceStep step;
+  std::vector<SpaceCandidate> candidates;
+  try {
+    candidates = space_candidates(*state, scope);
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: %s", e.what());
+    step.result = SpaceStep::Result::kFailed;
+    return step;
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: unknown "
+         "exception");
+    step.result = SpaceStep::Result::kFailed;
+    return step;
+  }
+  if (candidates.empty()) {
+    return step;
+  }
+  auto chosen = std::find_if(candidates.begin(), candidates.end(), [&scope](const auto & c) {
+    return c.recording_id != scope.own_recording_id;
+  });
+  if (chosen == candidates.end()) {
+    chosen = candidates.begin();  // the pass's own recording is the only candidate left
+  }
+
+  RosbagChangeSet changes;
+  changes.remove = chosen->links;
+  std::vector<std::string> orphaned;
+  try {
+    orphaned = storage_.apply_rosbag_changes(changes).orphaned_paths;
+  } catch (const RosbagCommitInDoubt & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag free-space pass: the outcome of removing recording '%s' is unknown; its directory stays: %s",
+         chosen->recording_id.c_str(), e.what());
+    step.result = SpaceStep::Result::kFailed;
+    return step;
+  } catch (const std::exception & e) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag free-space pass failed to remove recording '%s'; the next pass tries again: %s",
+         chosen->recording_id.c_str(), e.what());
+    step.result = SpaceStep::Result::kFailed;
+    return step;
+  } catch (...) {
+    logf(log_sink_, LogLevel::kWarn, logger_name_,
+         "Rosbag free-space pass failed to remove recording '%s'; the next pass tries again: unknown exception",
+         chosen->recording_id.c_str());
+    step.result = SpaceStep::Result::kFailed;
+    return step;
+  }
+  step.result = SpaceStep::Result::kRemoved;
+  // Every row of the path went in this change set, so no row names the directory any more.
+  if (std::find(orphaned.begin(), orphaned.end(), chosen->path) != orphaned.end()) {
+    step.recording = FreedRecording{chosen->path, chosen->recording_id, RemovalReason::kFreeSpace};
+  }
+  return step;
+}
+
+bool RosbagRetention::has_space_candidate(const SpaceScope & scope) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  try {
+    const auto candidates = space_candidates(*state, scope);
+    return std::any_of(candidates.begin(), candidates.end(), [&scope](const SpaceCandidate & candidate) {
+      return scope.missing_paths.count(candidate.path) == 0;
+    });
+  } catch (...) {
+    return true;
+  }
+}
+
+int64_t RosbagRetention::fault_priority(const std::string & fault_code) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto state = std::atomic_load(&state_);
+  if (state->mode != RetentionMode::kConfigured) {
+    return 0;
+  }
+  FactsCache cache;
+  return fault_facts(*state, fault_code, cache).priority;
 }
 
 bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,

@@ -16,8 +16,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -59,6 +63,7 @@ enum class RemovalReason {
   kAgeActive,   ///< max_age_sec.active: the fault is active and its last FAILED is too old
   kAgeHealed,   ///< max_age_sec.healed
   kAgeCleared,  ///< max_age_sec.cleared
+  kFreeSpace,   ///< min_free_disk_mb: the free space under the storage path is below the floor
 };
 
 /// Whether the age at @p now_ns of a fault whose last FAILED report was at @p last_failed_ns is
@@ -95,6 +100,8 @@ struct StoreOutcome {
 
   StoreResult result{StoreResult::kStored};
   DropReason drop_reason{DropReason::kNone};
+  /// kStored and at least one row of the new recording was inserted: the store kept it.
+  bool new_rows_stored{false};
   size_t recording_bytes{0};  ///< Set with kDroppedOverQuota: size of the dropped recording
   size_t limit_bytes{0};      ///< Set with kDroppedOverQuota: the quota
   /// The quota read or an eviction threw. The rows stay stored, and so do the evictions before it.
@@ -110,6 +117,35 @@ struct RemovalOutcome {
   size_t removed_rows{0};
   std::vector<FreedRecording> unlink_paths;  ///< Directories no row names any more, each path once
   bool deletes{false};                       ///< A status change decided to delete the fault's recordings
+};
+
+/// The recordings one removal step of the free-space floor may delete.
+struct SpaceScope {
+  int64_t priority_limit{std::numeric_limits<int64_t>::max()};  ///< The highest priority it may delete
+  /// The recording the pass runs for: deleted only when no other candidate is left. Empty: none.
+  std::string own_recording_id;
+  /// created_at_ns of own_recording_id. A recording created at or after it, of priority_limit or higher,
+  /// is left to its own pass.
+  int64_t own_created_at_ns{0};
+  /// Directories on another file system than the measured one: deleting them frees nothing measured.
+  std::set<std::string> other_device_paths;
+  /// Directories this process cannot remove: no write and search permission on them or their parent.
+  std::set<std::string> unremovable_paths;
+  /// Directories that do not exist (lstat: ENOENT, ENOTDIR): dropping their rows frees nothing.
+  std::set<std::string> missing_paths;
+};
+
+/// One removal step of the free-space floor.
+struct SpaceStep {
+  enum class Result {
+    kRemoved,      ///< The rows of one recording were removed
+    kNoCandidate,  ///< No recording the step may delete is left
+    kFailed,       ///< A storage failure or RosbagCommitInDoubt: one WARN, no directory freed
+  };
+
+  Result result{Result::kNoCandidate};
+  /// With kRemoved: the directory no row names any more, with RemovalReason::kFreeSpace.
+  std::optional<FreedRecording> recording;
 };
 
 struct SweepOutcome {
@@ -213,6 +249,25 @@ class RosbagRetention {
   /// Never throws.
   SweepOutcome sweep_expired(int64_t now_ns);
 
+  /// One removal step of the free-space floor. Picks the first recording in the quota's eviction
+  /// order (lowest priority, then cleared, healed, active, then unprotected before keep_first, then
+  /// oldest) that @p scope allows: priority at most its priority_limit, not in its
+  /// other_device_paths or unremovable_paths, created before its own recording unless its priority
+  /// is below priority_limit, and its own recording only when no other candidate is left. Removes
+  /// every row of it in one change set.
+  /// @return kRemoved with its directory, kNoCandidate when no candidate is left, or kFailed after
+  ///         a storage failure or RosbagCommitInDoubt, logged with one WARN, no directory freed.
+  /// Never throws.
+  SpaceStep evict_one_for_space(const SpaceScope & scope);
+
+  /// Whether evict_one_for_space(@p scope) has a candidate outside missing_paths, without removing
+  /// it. A failed read answers true and logs nothing. Never throws.
+  bool has_space_candidate(const SpaceScope & scope);
+
+  /// Priority of the rule of @p fault_code as the storage holds the fault now, 0 unless kConfigured.
+  /// @throws a storage failure
+  int64_t fault_priority(const std::string & fault_code);
+
  private:
   struct Eviction {
     std::vector<FreedRecording> unlink_paths;
@@ -221,6 +276,7 @@ class RosbagRetention {
   struct FaultFacts;
   struct RecordingRank;
   struct QuotaDecision;
+  struct SpaceCandidate;
   using FactsCache = std::unordered_map<std::string, FaultFacts>;
 
   /// A status change that may delete a fault's recordings.
@@ -253,6 +309,17 @@ class RosbagRetention {
   /// The rank of a recording from the faults its rows link.
   RecordingRank rank_of(const RetentionPolicyState & state, const std::vector<std::string> & fault_codes,
                         FactsCache & cache);
+
+  /// Whether @p path is the first recording of one of @p fault_codes whose rule keeps the first.
+  /// @p first_path_by_code holds the first path of each code, from the rows before the decision.
+  /// @throws a failure of a fault read
+  bool kept_first(const RetentionPolicyState & state, const std::string & path,
+                  const std::vector<std::string> & fault_codes,
+                  const std::map<std::string, std::string> & first_path_by_code, FactsCache & cache);
+
+  /// The recordings the floor may delete within @p scope, in eviction order. Expects mutex_ held.
+  /// @throws a failure of a read
+  std::vector<SpaceCandidate> space_candidates(const RetentionPolicyState & state, const SpaceScope & scope);
 
   /// Whether a clear of @p fault_code deletes its recordings (on_fault_cleared). Expects mutex_ held.
   /// @throws a failure of the fault read
