@@ -140,6 +140,12 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_active_ages_out(self):
         self.check_active_ages_out()
 
+    def test_unavailable_at_startup(self):
+        self.check_unavailable_at_startup()
+
+    def test_bare_mount_point_recording_is_not_the_disk(self):
+        self.check_bare_mount_point_is_not_the_disk()
+
     def test_heal_removal_fails_then_confirms_again(self):
         """
         A heal with delete whose removal fails, then a new confirmation inside the same window.

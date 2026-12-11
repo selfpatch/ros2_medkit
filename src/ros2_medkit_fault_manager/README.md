@@ -141,6 +141,38 @@ dependencies of this package, so a normal install pulls in both backends. See
 `docs/config/fault-manager.rst` and `docs/tutorials/snapshots.rst` for the full
 parameter list and recording lifecycle.
 
+At startup, also with capture off, the fault manager reads the rosbag rows and the saved store id once and looks for
+the directory of each recording. With capture off the check reads `storage_path` from the parameter overrides. A set
+`storage_path` holds the store marker, an empty file `.ros2_medkit_rosbag_store.<id>`, and the fault database saves
+the same id (table `rosbag_store`). When the storage is available without the marker (an empty store, or a
+store from before the marker), the fault manager creates both: at the start when it found a recorded directory,
+otherwise with the first recording stored, next to it, as a path with no recorded directory can be a bare mount point;
+never while the storage is unavailable. A `storage_path` belongs to one fault manager: two fault managers on one path
+remove each other's marker. The
+storage is available with an empty `storage_path` (the system temp directory, which a reboot usually empties; it
+gets no marker), with no rows, when the marker of the saved id exists, or, for a store from before the marker, when
+a recorded directory exists; a directory found without the marker does not count. A start of a store from before
+the marker with no recorded directory saves a new id, writes no marker and is unavailable, on any filesystem (in a
+container a bind mount is another filesystem even over a bare host mount point), until the marker the ERROR names
+exists (`touch <storage_path>/.ros2_medkit_rosbag_store.<id>`) or, in the same run, `GetRosbag` or `ListRosbags`
+finds one of its recorded directories; a recording on a bare mount point never counts as the disk. An available
+start removes the
+rows of the recordings whose directory is gone. Otherwise (for example a disk that is not mounted, or another disk
+at the path) nothing is removed, one ERROR names `storage_path`, the reason and the row count, and the fault
+`ROSBAG_STORAGE_UNAVAILABLE` is reported. While it is unavailable, `GetRosbag`, `ListRosbags` and every rule (status
+actions, cap, quota eviction, age, floor) keep the recordings it could not find, `max_total_storage_mb` leaves them
+out (they are not on the filesystem new recordings go to; the next store after the disk is found counts them again),
+and recording goes on into the path as it is, with new recordings managed as usual. Mount the disk: the first `GetRosbag` or `ListRosbags` call that
+finds the marker clears the fault (a recording made since never does) and removes the rows of every recording whose
+directory is missing, also of the recordings made while the disk was not mounted, which the mount hides. A start that finds the storage available clears the fault too. To take a replaced disk, create the marker
+file the ERROR names in `storage_path`. A `storage_path` set to the temp directory itself (for example `/tmp`) is a
+set path: after a reboot that emptied it, the storage is unavailable. A failed read at startup logs one WARN; until
+the storage answers and the check runs (the next own-fault pass, every second, or the next `GetRosbag` or
+`ListRosbags` call), no rule removes a recording and missing rows are kept; a recording made while the check waits
+is left out of it and never counts as finding the store. With capture off, a `storage_path`
+override that is not a string stops the start with exit code 1, as with capture on. A disk that is not mounted
+while no recording is stored is not detected.
+
 #### Rosbag Retention Rules
 
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a

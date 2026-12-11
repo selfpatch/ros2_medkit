@@ -537,14 +537,16 @@ class TestRosbagQuota(RetentionCase):
         with self.subTest('rosbag off on the next run'):
             self.new_scratch()
             with self.fm_run() as fm:
+                kept = self.record(fm, 'KEPT', 1)
                 bag = self.record(fm, 'STALE_A', 1)
-            shutil.rmtree(bag)
-            self.assertEqual(self.row_paths('STALE_A'), [bag])
             with self.fm_run(**{'snapshots.rosbag.enabled': False}):
+                # Removed after the startup check, which found both directories.
+                shutil.rmtree(bag)
+                self.assertEqual(self.row_paths('STALE_A'), [bag])
                 listed = self.client.list_rosbags()
                 self.assertTrue(listed.success, listed.error_message)
-                self.assertEqual(list(listed.fault_codes), [])
-                self.assertEqual(self.stored_rows(), [])
+                self.assertEqual(list(listed.fault_codes), ['KEPT'])
+                self.assertEqual(self.stored_rows(), [('KEPT', kept)])
 
         with self.subTest('rosbag on, directory removed while running'):
             self.new_scratch()
