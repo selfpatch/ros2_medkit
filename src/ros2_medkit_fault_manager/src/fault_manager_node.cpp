@@ -24,11 +24,19 @@
 #include <fstream>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
+#include "rclcpp/parameter_map.hpp"
 #include "rclcpp/version.h"
+#include "rcl/arguments.h"
+#include "rcl/context.h"
+#include "rcl/node.h"
+#include "rcl_yaml_param_parser/parser.h"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
+#include "ros2_medkit_fault_manager/core/params_file_scan.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_served_size.hpp"
 #include "ros2_medkit_fault_manager/ros2/fault_msg_conversions.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
@@ -45,6 +53,96 @@ namespace {
 
 using core::storage_unavailable;
 using core::validate_fault_code;
+
+constexpr const char * kRetentionParamPrefix = "snapshots.rosbag.retention.";
+constexpr const char * kRetentionConfigFaultCode = "ROSBAG_RETENTION_CONFIG_INVALID";
+
+std::string join(const std::vector<std::string> & items, const char * separator) {
+  std::string text;
+  for (const auto & item : items) {
+    text += (text.empty() ? "" : separator) + item;
+  }
+  return text;
+}
+
+/// Parameters files named in @p args, as rcl listed them.
+void add_param_files(const rcl_arguments_t & args, std::vector<std::string> & files) {
+  if (rcl_arguments_get_param_files_count(&args) <= 0) {
+    return;
+  }
+  rcl_allocator_t allocator = rcl_get_default_allocator();
+  char ** names = nullptr;
+  if (rcl_arguments_get_param_files(&args, allocator, &names) != RCL_RET_OK || names == nullptr) {
+    return;
+  }
+  const int count = rcl_arguments_get_param_files_count(&args);
+  for (int i = 0; i < count; ++i) {
+    if (std::find(files.begin(), files.end(), names[i]) == files.end()) {
+      files.emplace_back(names[i]);
+    }
+    allocator.deallocate(names[i], allocator.state);
+  }
+  allocator.deallocate(names, allocator.state);
+}
+
+/// The parameter names per node section as the rcl loader reads @p file, and the sections rclcpp applies to
+/// @p node_fqn. Each section is offered to rclcpp::parameter_map_from alone, so a section is mapped back exactly.
+bool read_with_rcl(const std::string & file, const std::string & node_fqn, core::RclSections & names,
+                   std::set<std::string> & applying) {
+  rcl_params_t * params = rcl_yaml_node_struct_init(rcutils_get_default_allocator());
+  if (params == nullptr) {
+    return false;
+  }
+  const bool ok = rcl_parse_yaml_file(file.c_str(), params);
+  if (ok) {
+    for (size_t i = 0; i < params->num_nodes; ++i) {
+      auto & section = names[params->node_names[i]];
+      for (size_t j = 0; j < params->params[i].num_params; ++j) {
+        section.push_back(params->params[i].parameter_names[j]);
+      }
+      rcl_params_t single = *params;
+      single.num_nodes = 1;
+      single.node_names = &params->node_names[i];
+      single.params = &params->params[i];
+      try {
+        if (!rclcpp::parameter_map_from(&single, node_fqn.c_str()).empty()) {
+          applying.insert(params->node_names[i]);
+        }
+      } catch (const std::exception &) {
+        // The value conversion runs only for a section that applies.
+        applying.insert(params->node_names[i]);
+      }
+    }
+  }
+  rcl_yaml_node_struct_fini(params);
+  return ok;
+}
+
+core::ParamValue to_param_value(const rclcpp::ParameterValue & value) {
+  switch (value.get_type()) {
+    case rclcpp::PARAMETER_BOOL:
+      return value.get<bool>();
+    case rclcpp::PARAMETER_INTEGER:
+      return value.get<int64_t>();
+    case rclcpp::PARAMETER_DOUBLE:
+      return value.get<double>();
+    case rclcpp::PARAMETER_STRING:
+      return value.get<std::string>();
+    case rclcpp::PARAMETER_BYTE_ARRAY:
+      return value.get<std::vector<uint8_t>>();
+    case rclcpp::PARAMETER_BOOL_ARRAY:
+      return value.get<std::vector<bool>>();
+    case rclcpp::PARAMETER_INTEGER_ARRAY:
+      return value.get<std::vector<int64_t>>();
+    case rclcpp::PARAMETER_DOUBLE_ARRAY:
+      return value.get<std::vector<double>>();
+    case rclcpp::PARAMETER_STRING_ARRAY:
+      return value.get<std::vector<std::string>>();
+    case rclcpp::PARAMETER_NOT_SET:
+      break;
+  }
+  return std::string{};
+}
 
 /// Validate a recording id (the bag directory basename, `fault_<CODE>_<millis>`).
 ///
@@ -137,8 +235,12 @@ void fail_with_error_message(Response & response, const std::string & message) {
 }  // namespace
 
 FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("fault_manager", options) {
+  reject_moved_keys();
   config_ = declare_config();
   config_.logger_name = get_logger().get_name();
+  const core::FlatParams retention_params = declare_retention_params();
+  warn_on_unused_overrides();
+  configure_retention(retention_params);
   for (const auto & notice : config_.validate()) {
     log_sink_.log(notice.level, notice.logger, notice.text);
   }
@@ -176,6 +278,18 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       [this](const std::string & code) {
         if (rosbag_capture_) {
           rosbag_capture_->on_fault_cleared(code);
+        }
+      },
+      [this](const std::string & code, std::chrono::steady_clock::time_point committed_at) {
+        on_confirmed(code, committed_at);
+      },
+      [this](const std::string & code) {
+        on_confirm_candidate(code);
+      },
+      [this](const std::string & code, const std::vector<std::string> & auto_cleared,
+             std::chrono::steady_clock::time_point cleared_at) {
+        if (clears_retention_config_fault(code, auto_cleared)) {
+          retention_config_fault_cleared(cleared_at);
         }
       });
   core_ = std::make_unique<core::FaultManagerCore>(config_, std::move(parts), *event_sink_, *capture_hooks_,
@@ -345,6 +459,29 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                       }));
   announce_timer_->cancel();
 
+  // Created cancelled: it runs only while an own-fault action is pending.
+  retention_timer_ =
+      create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "retention_config", [this]() {
+                          bool again = true;
+                          try {
+                            again = retention_pass();
+                          } catch (const core::AuditFailClosedError &) {
+                            throw;
+                          } catch (const std::exception & e) {
+                            // What was pending stays pending: the timer stays armed and the next pass retries it.
+                            RCLCPP_WARN(get_logger(), "Retention config fault pass failed, retrying: %s", e.what());
+                          }
+                          if (!again) {
+                            retention_timer_->cancel();
+                            RCLCPP_DEBUG(get_logger(), "Retention config fault timer cancelled");
+                          }
+                        }));
+  retention_timer_->cancel();
+  if (retention_pass()) {
+    retention_timer_->reset();
+    RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
+  }
+
   // Both jobs run inside the core; the timers only deliver the wall clock. A tick the storage
   // refuses is logged, and the timer keeps running.
   if (core_->correlation()) {
@@ -412,6 +549,10 @@ FaultManagerNode::~FaultManagerNode() {
 }
 
 core::CaptureResult FaultManagerNode::enqueue_capture(const std::string & fault_code) {
+  // The retention configuration fault records nothing.
+  if (fault_code == kRetentionConfigFaultCode) {
+    return {};
+  }
   if (!capture_pool_) {
     return {};
   }
@@ -511,6 +652,11 @@ void FaultManagerNode::handle_clear_fault(
     const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
     const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response) {
   auto outcome = core_->clear(request->fault_code, request->skip_correlation_auto_clear);
+  // A confirmation before a successful clear of the own fault, or of a root cause that auto-clears it, must not bring
+  // it back. A clear announced late does the same through CaptureHooks::on_cleared_late.
+  if (outcome.success && clears_retention_config_fault(request->fault_code, outcome.auto_cleared_codes)) {
+    retention_config_fault_cleared(std::chrono::steady_clock::now());
+  }
   response->success = outcome.success;
   response->message = std::move(outcome.message);
   response->auto_cleared_codes = std::move(outcome.auto_cleared_codes);
@@ -641,6 +787,228 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
         declare_parameter<bool>("snapshots.rosbag.auto_cleanup", c.snapshots_rosbag_auto_cleanup);
   }
   return c;
+}
+
+core::FlatParams FaultManagerNode::declare_retention_params() {
+  core::FlatParams flat;
+  rcl_interfaces::msg::ParameterDescriptor descriptor;
+  descriptor.read_only = true;
+  descriptor.dynamic_typing = true;
+  const std::string prefix = kRetentionParamPrefix;
+  for (const auto & [name, value] : get_node_parameters_interface()->get_parameter_overrides()) {
+    if (name.compare(0, prefix.size(), prefix) != 0 || value.get_type() == rclcpp::PARAMETER_NOT_SET) {
+      continue;
+    }
+    declare_parameter(name, value, descriptor);
+    flat[name.substr(prefix.size())] = to_param_value(value);
+  }
+  return flat;
+}
+
+void FaultManagerNode::configure_retention(const core::FlatParams & params) {
+  if (params.empty()) {
+    return;
+  }
+  if (!config_.snapshots_rosbag_enabled) {
+    RCLCPP_WARN(get_logger(),
+                "Rosbag retention parameters are set but snapshots.rosbag.enabled is false. They are not used.");
+    return;
+  }
+  auto parsed = core::RetentionPolicy::parse(params);
+  if (!parsed.errors.empty()) {
+    retention_degraded_ = true;
+    retention_fault_description_ =
+        "Invalid rosbag retention configuration, the rules are not used: " + join(parsed.errors, "; ");
+    RCLCPP_ERROR(get_logger(), "%s", retention_fault_description_.c_str());
+    return;
+  }
+  retention_policy_ = std::make_shared<const core::RetentionPolicy>(std::move(*parsed.policy));
+  RCLCPP_INFO(get_logger(), "Rosbag retention rules: %s", retention_policy_->describe().c_str());
+}
+
+void FaultManagerNode::reject_moved_keys() {
+  // The shipped executable builds the node without arguments; a program that embeds the node with NodeOptions
+  // can give it its own.
+  std::vector<std::string> files;
+  add_param_files(get_node_base_interface()->get_context()->get_rcl_context()->global_arguments, files);
+  if (const rcl_node_options_t * options = rcl_node_get_options(get_node_base_interface()->get_rcl_node_handle())) {
+    add_param_files(options->arguments, files);
+  }
+
+  std::vector<std::string> moved;
+  for (const auto & file : files) {
+    const auto reading = core::read_params_file(file);
+    core::RclSections loader;
+    std::set<std::string> applying;
+    if (!reading.readable || !read_with_rcl(file, get_fully_qualified_name(), loader, applying)) {
+      RCLCPP_WARN(get_logger(), "Could not compare the parameters file %s with the loader's reading: %s", file.c_str(),
+                  reading.readable ? "rcl could not read it" : reading.error.c_str());
+      continue;
+    }
+    for (const auto & difference : core::find_differences(reading, loader, applying)) {
+      std::string text = file + ": parameter '" + difference.name + "' is read " +
+                         std::to_string(difference.loader_count) + " time(s) by the loader and written " +
+                         std::to_string(difference.file_count) + " time(s)";
+      if (!difference.key.empty()) {
+        text += ", probably after key '" + difference.key + "' at line " + std::to_string(difference.line);
+      }
+      moved.push_back(std::move(text));
+    }
+  }
+  std::vector<std::string> shifted;
+  for (const auto & key : core::RetentionPolicy::parse(read_retention_overrides()).shifted_keys) {
+    shifted.push_back(kRetentionParamPrefix + key);
+  }
+  if (moved.empty() && shifted.empty()) {
+    return;
+  }
+
+  std::string message;
+  if (!moved.empty()) {
+    message +=
+        "The ROS YAML loader read a parameters file differently from what it says, so no parameter can be "
+        "trusted. " +
+        join(moved, "; ") + ". ";
+  }
+  if (!shifted.empty()) {
+    message += "Retention parameters with too many key segments: " + join(shifted, ", ") + ". ";
+  }
+  message +=
+      "Configure a dotted fault code through a pattern whose match escapes the dot, for example "
+      "patterns.<label>.match: 'GNSS\\.FIX_LOST'.";
+  throw std::runtime_error(message);
+}
+
+core::FlatParams FaultManagerNode::read_retention_overrides() {
+  core::FlatParams flat;
+  const std::string prefix = kRetentionParamPrefix;
+  for (const auto & [name, value] : get_node_parameters_interface()->get_parameter_overrides()) {
+    if (name.compare(0, prefix.size(), prefix) == 0 && value.get_type() != rclcpp::PARAMETER_NOT_SET) {
+      flat[name.substr(prefix.size())] = to_param_value(value);
+    }
+  }
+  return flat;
+}
+
+void FaultManagerNode::warn_on_unused_overrides() {
+  std::vector<std::string> unused;
+  for (const auto & entry : get_node_parameters_interface()->get_parameter_overrides()) {
+    if (!has_parameter(entry.first)) {
+      unused.push_back(entry.first);
+    }
+  }
+  if (!unused.empty()) {
+    RCLCPP_WARN(get_logger(), "Parameter overrides not used by any declaration, ignored: %s",
+                join(unused, ", ").c_str());
+  }
+}
+
+bool FaultManagerNode::report_retention_config_fault() {
+  fd::FaultReport report;
+  report.fault_code = kRetentionConfigFaultCode;
+  report.kind = fd::ReportKind::kFailed;
+  report.severity = fd::severity::kCritical;
+  report.description = retention_fault_description_;
+  report.source_id = get_fully_qualified_name();
+  const bool accepted = core_->report(report).accepted;
+  arm_announce_timer();
+  return accepted;
+}
+
+bool FaultManagerNode::ensure_retention_config_fault() {
+  const auto detail = core_->get(kRetentionConfigFaultCode);
+  if (detail.success) {
+    return detail.fault.status == fd::fault_status::kConfirmed || report_retention_config_fault();
+  }
+  return detail.not_found && report_retention_config_fault();
+}
+
+bool FaultManagerNode::clear_retention_config_fault() {
+  const auto detail = core_->get(kRetentionConfigFaultCode);
+  if (!detail.success) {
+    return detail.not_found;
+  }
+  if (detail.fault.status == fd::fault_status::kCleared) {
+    return true;
+  }
+  const auto outcome = core_->clear(kRetentionConfigFaultCode, true);
+  arm_announce_timer();
+  return outcome.success || outcome.not_found;
+}
+
+bool FaultManagerNode::clears_retention_config_fault(const std::string & code,
+                                                     const std::vector<std::string> & auto_cleared) {
+  return code == kRetentionConfigFaultCode ||
+         std::find(auto_cleared.begin(), auto_cleared.end(), kRetentionConfigFaultCode) != auto_cleared.end();
+}
+
+void FaultManagerNode::retention_config_fault_cleared(std::chrono::steady_clock::time_point cleared_at) {
+  retention_candidates_.clear();
+  retention_reraise_ = false;
+  retention_cleared_at_ = std::max(retention_cleared_at_, cleared_at);
+}
+
+bool FaultManagerNode::retention_pass() {
+  // A queued clear of the own fault drops what this pass would act on, so the queue is decided first.
+  if (core_->announce_queued_writes()) {
+    RCLCPP_DEBUG(get_logger(), "Retention config fault pass: writes still queued, retrying");
+    return true;
+  }
+  RCLCPP_DEBUG(get_logger(), "Retention config fault pass: startup=%d candidates=%zu",
+               static_cast<int>(retention_startup_pending_), retention_candidates_.size());
+  bool again = false;
+  if (retention_startup_pending_) {
+    retention_startup_pending_ =
+        !(retention_degraded_ ? report_retention_config_fault() : clear_retention_config_fault());
+    again = retention_startup_pending_;
+  }
+  for (auto it = retention_candidates_.begin(); it != retention_candidates_.end();) {
+    const auto detail = core_->get(*it);
+    if (!detail.success && !detail.not_found) {
+      again = true;  // Unreadable: look again on the next pass.
+      ++it;
+      continue;
+    }
+    retention_reraise_ = retention_reraise_ || (detail.success && detail.fault.status == fd::fault_status::kConfirmed);
+    it = retention_candidates_.erase(it);
+  }
+  if (retention_reraise_) {
+    retention_reraise_ = !ensure_retention_config_fault();
+    again = again || retention_reraise_;
+  }
+  RCLCPP_DEBUG(get_logger(), "Retention config fault pass: %s", again ? "retrying" : "nothing pending");
+  return again;
+}
+
+void FaultManagerNode::arm_retention_timer() {
+  if (retention_timer_ && retention_timer_->is_canceled()) {
+    retention_timer_->reset();
+    RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
+  }
+}
+
+void FaultManagerNode::on_confirmed(const std::string & fault_code,
+                                    std::chrono::steady_clock::time_point committed_at) {
+  if (!retention_degraded_ || fault_code == kRetentionConfigFaultCode) {
+    return;
+  }
+  if (committed_at <= retention_cleared_at_) {
+    RCLCPP_DEBUG(get_logger(),
+                 "Retention config fault stays cleared: the confirmation of '%s' was committed before "
+                 "its clear",
+                 fault_code.c_str());
+    return;
+  }
+  retention_reraise_ = true;
+  arm_retention_timer();
+}
+
+void FaultManagerNode::on_confirm_candidate(const std::string & fault_code) {
+  if (!retention_degraded_ || fault_code == kRetentionConfigFaultCode) {
+    return;
+  }
+  retention_candidates_.insert(fault_code);
+  arm_retention_timer();
 }
 
 SnapshotConfig FaultManagerNode::create_snapshot_config() {

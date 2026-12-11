@@ -668,6 +668,40 @@ Rosbag retention
   one refused removal a listing tries no other, so it waits on a failing storage once. The next
   lookup tries again.
 
+``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
+``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
+prefix, and resolves the rule of a fault code and severity field by field: fault code, the first
+matching pattern of ``pattern_order``, severity, defaults, built-in. ``parse`` reports every error
+and every shifted key (a key with more segments than the grammar allows).
+
+At the start of the constructor the node reads each parameters file rcl lists for the process and the node
+twice: with ``rcl_parse_yaml_file``, the loader it used, and with ``core::read_params_file`` (yaml-cpp, no
+ROS types), which produces the parameter names of each node section the way a correct loader does. The
+sections that apply come from ``rclcpp::parameter_map_from`` with the node's full name, each section offered
+alone. ``core::find_differences`` compares, per applying section, the loader's names with the file's as
+sets, and counts a name the loader produced twice as moved. Any difference, or a shifted retention key, makes the constructor throw, so the process exits
+with code 1, also with rosbag capture off.
+
+The node declares each retention override as a read-only parameter with its own value. An invalid
+retention configuration degrades the node: the policy stays unset and the node reports
+``ROSBAG_RETENTION_CONFIG_INVALID`` through ``FaultManagerCore::report``. The core calls
+``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report after its re-read, or the tick), not
+gated by muting or the capture cooldown: the node records the request and arms a wall timer, which
+re-reports. When the re-read of a FAILED report fails, with any error, the core calls ``on_confirm_candidate``
+instead and the timer reads that fault's status first; a report whose commit outcome is unknown counts as such a
+candidate too. A successful clear of the own fault, or of a root cause that auto-clears it,
+drops both and records the clear's steady-clock time. A clear of unknown commit outcome does the same
+when the queue announces it, through ``CaptureHooks::on_cleared_late``, with the time of the clear. Each
+timer pass first decides the queued writes (``announce_queued_writes``) and retries while some stay
+queued, so a queued clear drops the flag and the candidates before the pass reads them.
+``on_confirmed`` carries the steady-clock time of the
+commit that confirmed the fault, also when the core announces it later; a confirmation committed at or before
+the last clear does not set the flag. The timer is created cancelled and runs on the
+executor thread only while something is pending: the flag, or the startup report or clear that the core
+has not accepted yet. A pass that a storage error stops logs a warning and leaves the timer armed: what
+was pending stays pending, and the next pass tries again. The node's own report of the fault starts the
+announce timer, as a ``ReportFault`` call does, and so does its own clear. Nothing reads the policy yet.
+
 Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path, the core
 mutex on the clear path), then the retention mutex, then the storage's own lock. Under the
 retention mutex only storage calls and logging run. No other lock is taken and no file system
