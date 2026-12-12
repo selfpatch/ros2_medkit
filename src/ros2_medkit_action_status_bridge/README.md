@@ -153,6 +153,9 @@ normalized at load (out-of-range severity clamps to ERROR, a non-snake-case
 `code_prefix` is upper-snake-cased, a non-positive `dedup_capacity` falls back to
 the default), with a warning.
 
+`rescan_period_sec` and `retry_period_sec` must be finite, positive and at most
+`9e9`. Any other value, NaN included, falls back to the default, with a warning.
+
 ## Limitations
 
 - **Flapping**: a retry loop that issues a fresh `goal_id` each attempt does not

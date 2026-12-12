@@ -19,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <limits>
@@ -58,6 +59,17 @@ void strip_trailing_underscore(std::string & s) {
   while (!s.empty() && s.back() == '_') {
     s.pop_back();
   }
+}
+
+// Longest period a timer is given: rclcpp keeps a period in nanoseconds and
+// throws on one that does not fit.
+constexpr double kMaxPeriodSec = 9.0e9;
+
+// True when a timer can run at `seconds`. A positive range test: every
+// comparison against NaN is false, so "refuse what is <= 0.0" lets NaN through
+// to create_wall_timer, which throws on it.
+bool timer_can_run_at(double seconds) {
+  return std::isfinite(seconds) && seconds > 0.0 && seconds <= kMaxPeriodSec;
 }
 
 // True when the failing state is caused solely by CANCELED goals (no ABORTED),
@@ -147,8 +159,9 @@ void ActionStatusBridgeNode::load_parameters() {
   canceled_is_fault_ = declare_parameter<bool>("canceled_is_fault", false);
   heal_on_succeeded_ = declare_parameter<bool>("heal_on_succeeded", true);
   rescan_period_sec_ = declare_parameter<double>("rescan_period_sec", 2.0);
-  if (rescan_period_sec_ <= 0.0) {
-    RCLCPP_WARN(get_logger(), "rescan_period_sec %.3f not positive; using 2.0", rescan_period_sec_);
+  if (!timer_can_run_at(rescan_period_sec_)) {
+    RCLCPP_WARN(get_logger(), "rescan_period_sec %.3f must be a finite value in (0, %.1e]; using 2.0",
+                rescan_period_sec_, kMaxPeriodSec);
     rescan_period_sec_ = 2.0;
   }
 
@@ -157,8 +170,9 @@ void ActionStatusBridgeNode::load_parameters() {
   // freeze-frame snapshot is taken as close to the event as the discovery floor
   // allows; the timer is armed only while a delivery is pending.
   retry_period_sec_ = declare_parameter<double>("retry_period_sec", 0.05);
-  if (retry_period_sec_ <= 0.0) {
-    RCLCPP_WARN(get_logger(), "retry_period_sec %.3f not positive; using 0.05", retry_period_sec_);
+  if (!timer_can_run_at(retry_period_sec_)) {
+    RCLCPP_WARN(get_logger(), "retry_period_sec %.3f must be a finite value in (0, %.1e]; using 0.05",
+                retry_period_sec_, kMaxPeriodSec);
     retry_period_sec_ = 0.05;
   }
 
@@ -818,6 +832,14 @@ ActionStatusBridgeTestAccess::reconcile_deliverable(const std::string & action_n
 
 const void * ActionStatusBridgeTestAccess::reporter_identity(const std::string & action_name) {
   return node_->reporter_for(action_name);
+}
+
+double ActionStatusBridgeTestAccess::rescan_period_sec() const {
+  return node_->rescan_period_sec_;
+}
+
+double ActionStatusBridgeTestAccess::retry_period_sec() const {
+  return node_->retry_period_sec_;
 }
 
 }  // namespace ros2_medkit_action_status_bridge
