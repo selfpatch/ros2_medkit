@@ -47,7 +47,8 @@ def read_log(path):
 
 
 def spawn(command, log_path, *, env=None, stdin=False, name=None, stop_timeout=10):
-    """Start command in its own process group, its output written to log_path.
+    """
+    Start command in its own process group, its output written to log_path.
 
     Return the started ManagedProcess; its stop() ends the whole group. With
     stdin, the child's stdin is a pipe for write_stdin(), closed by stop().
