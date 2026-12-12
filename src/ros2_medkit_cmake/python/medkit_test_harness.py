@@ -39,6 +39,8 @@ Seen = collections.namedtuple('Seen', 'at line match')
 _POLL_SEC = 0.05
 # After SIGKILL the group is gone within milliseconds; this only bounds a stuck kernel.
 _KILL_WAIT_SEC = 5.0
+# After its stdin pipe is closed, a child gets this long to end on EOF before the signal.
+_STDIN_EOF_WAIT_SEC = 1.0
 _READER_JOIN_SEC = 5.0
 _PR_SET_PDEATHSIG = 1
 _LIBC = ctypes.CDLL(None, use_errno=True)
@@ -183,12 +185,15 @@ class ManagedProcess:
         stop_signal (SIGTERM unless set) to the group; then wait until no process
         of the group is left, not only the child, because the child may be a
         wrapper whose own child still runs; SIGKILL to the group once
-        stop_timeout has passed. A stdin pipe is closed first, so a child that
-        reads it to its end can finish on its own.
+        stop_timeout has passed. A stdin pipe is closed first and the group gets
+        up to 1 s to end on that EOF before the signal.
         """
         if self._proc is None:
             return None
-        self.close_stdin()
+        if self.stdin == subprocess.PIPE:
+            self.close_stdin()
+            if self._wait_group_gone(_STDIN_EOF_WAIT_SEC):
+                return self._reap()
         self._signal_group(self.stop_signal)
         if not self._wait_group_gone(self.stop_timeout):
             _write_stderr(f'[{self.name}] still running {self.stop_timeout:.0f} s after '

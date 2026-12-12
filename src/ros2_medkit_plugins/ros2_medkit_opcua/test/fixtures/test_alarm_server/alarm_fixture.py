@@ -71,7 +71,8 @@ def _launch(server_bin, port, log_path, args, deadline):
     seen, rc = proc.wait_for_line_or_exit('READY ', deadline)
     if seen is not None:
         return proc
-    proc.stop()
+    stopped_rc = proc.stop()
+    rc = stopped_rc if rc is None else rc
     print(f'test_alarm_server on port {port} printed no READY (rc={rc}):\n'
           + read_log(log_path), file=sys.stderr)
     return None

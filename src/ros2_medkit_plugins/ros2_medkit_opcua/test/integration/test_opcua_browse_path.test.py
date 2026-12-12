@@ -133,7 +133,7 @@ class RobotServer:
         self.log_path = self.workdir / f'robot_server_{self.starts}.log'
         self.proc = alarm_fixture.spawn(
             [sys.executable, str(self.script), '--port', str(self.port), *args],
-            self.log_path, stdin=True)
+            self.log_path, stdin=True, name='robot_server')
         return helpers.wait_log(self.log_path, 'READY ', 30 * helpers.SCALE, period=0.05)
 
     def stop(self):
@@ -266,7 +266,7 @@ def main():
         gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            gateway_log, env=env)
+            gateway_log, env=env, name='gateway_node')
 
         # --- 1. No server yet: the first connect fails -------------------------
         got, ok = wait_for(plc_status,

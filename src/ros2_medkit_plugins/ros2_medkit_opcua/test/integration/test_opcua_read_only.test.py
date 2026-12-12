@@ -194,7 +194,7 @@ def start_gateway(params_file, log_path, env):
     proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params_file)],
-        log_path, env=env)
+        log_path, env=env, name='gateway_node')
     return proc
 
 

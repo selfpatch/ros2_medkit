@@ -189,7 +189,7 @@ def start_fault_manager(log_path, env):
     proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
          '--ros-args', '-p', 'storage_type:=memory'],
-        log_path, env=env)
+        log_path, env=env, name='fault_manager_node')
     # Logged at the end of the constructor, after the services exist.
     started = wait_log(log_path, 'FaultManager node started (', 30 * SCALE)
     if not started or proc.returncode is not None:
@@ -258,7 +258,7 @@ def main():
         gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            gateway_log, env=env)
+            gateway_log, env=env, name='gateway_node')
 
         base = f'http://127.0.0.1:{gateway_port}/api/v1'
         status_url = f'{base}/components/{COMPONENT}/x-plc-status'
