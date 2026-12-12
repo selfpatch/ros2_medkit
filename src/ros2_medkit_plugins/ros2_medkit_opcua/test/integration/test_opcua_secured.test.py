@@ -67,7 +67,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -257,14 +256,10 @@ def write_gateway_params(path, *, port, plugin, server_port, node_map, manifest,
 
 def start_gateway(params_file, log_path, env):
     """Launch a gateway_node bound to the given params file."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    return alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params_file)],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    )
-    proc._log = log  # keep handle alive for close on teardown
-    return proc
+        log_path, env=env, name='gateway_node')
 
 
 def send_cmd(server, cmd):
@@ -282,79 +277,18 @@ def send_cmd(server, cmd):
         print(f'FAIL: alarm server gone (rc={rc}) before {cmd!r}', file=sys.stderr)
         return False
 
-    if server.poll() is not None:
+    if server.returncode is not None:
         return report()
     try:
-        server.stdin.write(cmd + '\n')
-        server.stdin.flush()
+        server.write_stdin(cmd + '\n')
     except (BrokenPipeError, ValueError):
-        # The poll() above is a point-in-time check: the server can still exit
+        # The returncode check above is a point-in-time check: the server can still exit
         # between it and the flush. Report the same way instead of letting the
         # exception escape, which is the failure mode this helper exists to
         # remove. ValueError covers a stdin already closed on teardown.
-        try:
-            server.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        server.wait_exit(5)
         return report()
     return True
-
-
-def terminate(proc):
-    """
-    Best-effort SIGTERM then SIGKILL of a child process *group*.
-
-    The node processes are launched through ``ros2 run``, so the direct child
-    is the CLI wrapper and the node itself is a grandchild. Signalling only the
-    wrapper leaves the node reparented to init, still holding the DDS domain
-    CTest assigned this run from the ros2_medkit_opcua pool, so the leaked
-    node then joins a later run's graph. Every process *passed to this
-    function* is started with
-    ``start_new_session=True``, which puts it in its own process group, so the
-    whole group can be signalled.
-
-    That guarantee does not extend to processes this function never sees. A
-    plain ``subprocess.run(['ros2', ...])`` call outside this function is not
-    started with ``start_new_session=True`` and is not tracked here, so if it
-    spawns a ros2cli daemon for itself, the daemon lands in this test script's
-    own process group and terminate() cannot reach it. Such call sites need
-    ``--no-daemon`` (or their own cleanup) instead of relying on this function.
-    """
-    if proc is None:
-        return
-    if proc.returncode is not None:
-        # Already reaped by an earlier proc.poll() in the readiness loop. The OS can have
-        # recycled this PID since then, so looking up and signalling a process group for it
-        # would risk hitting an unrelated process instead of a no-op - skip both.
-        pgid = None
-    else:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            pgid = None
-
-    def signal_group(sig):
-        if pgid is None:
-            return
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
-
-    signal_group(signal.SIGTERM)
-    proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        signal_group(signal.SIGKILL)
-        proc.kill()
-        proc.wait()
-    # The wrapper can exit before the node it spawned does. SIGKILL the group
-    # unconditionally afterwards so nothing outlives this call.
-    signal_group(signal.SIGKILL)
-    log = getattr(proc, '_log', None)
-    if log is not None:
-        log.close()
 
 
 def main():
@@ -436,18 +370,16 @@ def main():
         # uncaught filesystem_error and the run fails much later, at the alarm
         # assertion, naming the wrong component.
         fault_mgr_log = workdir / 'fault_manager.log'
-        fault_mgr = subprocess.Popen(
+        fault_mgr = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
              '--ros-args', '-p', 'storage_type:=memory'],
-            stdout=open(fault_mgr_log, 'w'),
-            stderr=subprocess.STDOUT, env=env, start_new_session=True,
-        )
+            fault_mgr_log, env=env, name='fault_manager_node')
         # Poll for the service the opcua plugin calls. Falling through without
         # it is not recoverable: every fault assertion below would then fail on
         # its own deadline and blame the alarm path instead of this node.
         fault_mgr_ready = False
         for _ in range(40):
-            if fault_mgr.poll() is not None:
+            if fault_mgr.returncode is not None:
                 break
             out = subprocess.run(['ros2', 'service', 'list', '--no-daemon'], capture_output=True,
                                  text=True, env=env, timeout=15, check=False)
@@ -461,8 +393,9 @@ def main():
         # liveness after a settle.
         if fault_mgr_ready:
             time.sleep(2)
-        if not fault_mgr_ready or fault_mgr.poll() is not None:
-            reason = ('exited with code %r' % fault_mgr.poll() if fault_mgr.poll() is not None
+        if not fault_mgr_ready or fault_mgr.returncode is not None:
+            rc = fault_mgr.returncode
+            reason = ('exited with code %r' % rc if rc is not None
                       else 'never offered /fault_manager/report_fault')
             print(f'FAIL: fault_manager_node {reason}', file=sys.stderr)
             print('fault_manager log:\n'
@@ -531,7 +464,7 @@ def main():
             return 1
         print('  OK secured A&C: PLC_OVERPRESSURE CONFIRMED via encrypted event subscription')
 
-        terminate(gw_good)
+        alarm_fixture.stop(gw_good)
         gw_good = None
 
         # === NON-CONDITION GUARD: explicit event_alarms catch-all on i=2253 =
@@ -596,7 +529,7 @@ def main():
             return 1
         print('  OK catch-all: real condition surfaced as PLC_ALARM CONFIRMED')
 
-        terminate(gw_catch)
+        alarm_fixture.stop(gw_catch)
         gw_catch = None
 
         # === NEGATIVE: wrong password must fail closed =====================
@@ -646,7 +579,7 @@ def main():
                   + bad_log.read_text(errors='replace')[-3000:], file=sys.stderr)
             return 1
         print('  OK x-plc-status connected == false, last_error == BadUserAccessDenied')
-        terminate(gw_bad)
+        alarm_fixture.stop(gw_bad)
         gw_bad = None
 
         # === NEGATIVE: the server's certificate is not trusted ===============
@@ -679,7 +612,7 @@ def main():
             return 1
         print('  OK untrusted server certificate: connected == false, '
               'last_error == BadCertificateUntrusted')
-        terminate(gw_untrusted)
+        alarm_fixture.stop(gw_untrusted)
         gw_untrusted = None
 
         # === NEGATIVE: the server does not trust the gateway's certificate ===
@@ -719,7 +652,7 @@ def main():
             return 1
         print('  OK refused gateway certificate: connected == false, '
               'last_error == BadSecurityChecksFailed')
-        terminate(gw_refused)
+        alarm_fixture.stop(gw_refused)
         gw_refused = None
 
         # === NEGATIVE: anonymous, and the server wants a user ================
@@ -750,13 +683,13 @@ def main():
         passed = True
         return 0
     finally:
-        terminate(gw_good)
-        terminate(gw_catch)
-        terminate(gw_bad)
-        terminate(gw_untrusted)
-        terminate(gw_refused)
-        terminate(gw_anonymous)
-        terminate(fault_mgr)
+        alarm_fixture.stop(gw_good)
+        alarm_fixture.stop(gw_catch)
+        alarm_fixture.stop(gw_bad)
+        alarm_fixture.stop(gw_untrusted)
+        alarm_fixture.stop(gw_refused)
+        alarm_fixture.stop(gw_anonymous)
+        alarm_fixture.stop(fault_mgr)
         if strict_server is not None:
             alarm_fixture.stop(strict_server)
         if server is not None:

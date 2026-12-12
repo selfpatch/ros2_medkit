@@ -20,12 +20,11 @@ when the bind fails. A port from reserve_port() is released before the fixture
 binds it, so another process can take it first.
 """
 
-import os
-import signal
 import socket
 import subprocess
 import sys
-import time
+
+from medkit_test_harness import ManagedProcess
 
 # Starts on newly reserved ports before start_fixture gives up.
 ATTEMPTS = 3
@@ -47,48 +46,33 @@ def read_log(path):
         return ''
 
 
+def spawn(command, log_path, *, env=None, stdin=False, name=None, stop_timeout=10):
+    """Start command in its own process group, its output written to log_path.
+
+    Return the started ManagedProcess; its stop() ends the whole group. With
+    stdin, the child's stdin is a pipe for write_stdin(), closed by stop().
+    """
+    return ManagedProcess(
+        command, env=env, name=name, echo=False, stop_timeout=stop_timeout, log_path=log_path,
+        stdin=subprocess.PIPE if stdin else subprocess.DEVNULL).start()
+
+
 def stop(proc):
-    """Close the fixture's stdin, SIGTERM its process group, SIGKILL after 10 s."""
-    # The fixture's stdin reader ends only on EOF.
-    if proc.stdin is not None:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        except ProcessLookupError:
-            proc.wait()
-    log = getattr(proc, '_log', None)
-    if log is not None:
-        log.close()
+    """Stop a process from spawn() and its group; None (a start that failed) is skipped."""
+    if proc is not None:
+        proc.stop()
 
 
 def _launch(server_bin, port, log_path, args, deadline):
     """Start one fixture. Return it once READY is logged, or None once it is stopped."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
-        [str(server_bin), '--port', str(port), *args],
-        stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True,
-    )
-    proc._log = log
-    end = time.monotonic() + deadline
-    while time.monotonic() < end:
-        # Read the exit first: output written before the exit is then in the log.
-        exited = proc.poll() is not None
-        if 'READY ' in read_log(log_path):
-            return proc
-        if exited:
-            break
-        time.sleep(0.05)
-    stop(proc)
-    print(f'test_alarm_server on port {port} printed no READY (rc={proc.returncode}):\n'
+    # The fixture's stdin reader ends only on EOF, which stop() gives it.
+    proc = spawn([str(server_bin), '--port', str(port), *args], log_path, stdin=True,
+                 name=f'test_alarm_server:{port}')
+    seen, rc = proc.wait_for_line_or_exit('READY ', deadline)
+    if seen is not None:
+        return proc
+    proc.stop()
+    print(f'test_alarm_server on port {port} printed no READY (rc={rc}):\n'
           + read_log(log_path), file=sys.stderr)
     return None
 
@@ -101,7 +85,7 @@ def start_fixture(server_bin, log_path, *args, port=None, deadline=25,
     Without port, each attempt runs on a port from reserve(). With port, one
     attempt runs on that port, so a restart that must keep it fails when the
     port was taken. Every failed attempt's output goes to stderr. The log file
-    holds the output of the last attempt; proc._log is its open handle.
+    holds the output of the last attempt.
     """
     if port is not None:
         return _launch(server_bin, port, log_path, args, deadline), port

@@ -481,7 +481,10 @@ the last output lines are printed. A subclass puts its start-up checks in `on_st
 when one raises, the group is stopped before the error leaves the `with` statement.
 `die_with_parent=True` (the default) makes the kernel SIGKILL the child when the thread
 that started it ends, so a test killed by its runner leaves no child behind; a grandchild
-(the node under `ros2 run`) is not covered. It lives here, not in `ros2_medkit_test_utils`, so every
+(the node under `ros2 run`) is not covered. `log_path` also writes each output line to a
+file, for tests that read a log. The child's stdin is `/dev/null` unless `stdin` is
+`subprocess.PIPE`: then `write_stdin()` writes to it, and `stop()` closes it before the
+signal, so a child that reads its stdin to the end can finish on its own. It lives here, not in `ros2_medkit_test_utils`, so every
 package's tests can use it without a dependency cycle.
 
 ## Usage
