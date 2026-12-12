@@ -45,7 +45,10 @@ _LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def _write_stderr(text):
-    # sys.__stderr__, not sys.stderr: pytest's capture would hide the lines of a hang.
+    # sys.__stderr__, not sys.stderr: a test that replaces sys.stderr (capsys,
+    # --capture=sys) would hide these lines. Under pytest's default --capture=fd
+    # fd 2 itself is redirected, so they are captured too, and lost when the
+    # runner kills a hung pytest.
     stream = sys.__stderr__
     if stream is None:
         return
@@ -82,7 +85,8 @@ class ManagedProcess:
     """
 
     def __init__(self, command, *, env=None, name=None, echo=True, stop_timeout=20.0,
-                 stop_signal=signal.SIGTERM, tail_lines=60, die_with_parent=True):
+                 stop_signal=signal.SIGTERM, tail_lines=60, die_with_parent=True,
+                 stdin=subprocess.DEVNULL, log_path=None):
         self.command = [str(part) for part in command]
         self.env = env
         self.name = name or os.path.basename(self.command[0])
@@ -91,6 +95,9 @@ class ManagedProcess:
         self.stop_signal = stop_signal
         self.tail_lines = tail_lines
         self.die_with_parent = die_with_parent
+        self.stdin = stdin  # subprocess.PIPE: write with write_stdin(), stop() closes it
+        self.log_path = log_path  # the output is also written there, line by line
+        self._log = None
         self.eof_at = None  # time.monotonic() when the output reached its end
         self._proc = None
         self._lines = []
@@ -110,10 +117,17 @@ class ManagedProcess:
             if os.getppid() != parent:  # the parent died before prctl
                 os.kill(os.getpid(), signal.SIGKILL)
 
-        self._proc = subprocess.Popen(
-            self.command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, env=self.env, start_new_session=True,
-            preexec_fn=die_with_parent if self.die_with_parent else None)
+        if self.log_path is not None:
+            self._log = open(self.log_path, 'w', errors='replace')
+        try:
+            self._proc = subprocess.Popen(
+                self.command, stdin=self.stdin, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=self.env, start_new_session=True,
+                preexec_fn=die_with_parent if self.die_with_parent else None)
+        except BaseException:
+            if self._log is not None:
+                self._log.close()
+            raise
         self._reader = threading.Thread(
             target=self._read, name=f'output of {self.name}', daemon=True)
         self._reader.start()
@@ -150,10 +164,15 @@ class ManagedProcess:
                 line = raw.decode(errors='replace')
                 if self.echo:
                     _write_stderr(f'[{self.name}] {line.rstrip()}\n')
+                if self._log is not None:
+                    self._log.write(line)
+                    self._log.flush()
                 with self._seen:
                     self._lines.append((at, line))
                     self._seen.notify_all()
         finally:
+            if self._log is not None:
+                self._log.close()
             with self._seen:
                 self.eof_at = time.monotonic()
                 self._seen.notify_all()
@@ -164,10 +183,12 @@ class ManagedProcess:
         stop_signal (SIGTERM unless set) to the group; then wait until no process
         of the group is left, not only the child, because the child may be a
         wrapper whose own child still runs; SIGKILL to the group once
-        stop_timeout has passed.
+        stop_timeout has passed. A stdin pipe is closed first, so a child that
+        reads it to its end can finish on its own.
         """
         if self._proc is None:
             return None
+        self.close_stdin()
         self._signal_group(self.stop_signal)
         if not self._wait_group_gone(self.stop_timeout):
             _write_stderr(f'[{self.name}] still running {self.stop_timeout:.0f} s after '
@@ -190,11 +211,12 @@ class ManagedProcess:
             rc = self._proc.wait(timeout=_KILL_WAIT_SEC)
         except subprocess.TimeoutExpired:
             rc = None
+        self.close_stdin()
         self._reader.join(timeout=_READER_JOIN_SEC)
         if self._reader.is_alive():
             # Only a process that left the group (setsid, a daemon) can still hold the pipe.
             _write_stderr(f'[{self.name}] a process outside its group still holds the '
-                          f'output pipe; its output is no longer read\n')
+                          f'output pipe; its reader thread is left running\n')
         return rc
 
     def _signal_group(self, signum):
@@ -240,6 +262,19 @@ class ManagedProcess:
     def returncode(self):
         """Return the child's exit code, or None while it runs."""
         return self._proc.poll()
+
+    def write_stdin(self, text):
+        """Write text to the child's stdin; needs stdin=subprocess.PIPE."""
+        self._proc.stdin.write(text.encode())
+        self._proc.stdin.flush()
+
+    def close_stdin(self):
+        """Close the child's stdin pipe, so a child that reads it sees its end."""
+        if self._proc.stdin is not None and not self._proc.stdin.closed:
+            try:
+                self._proc.stdin.close()
+            except OSError:  # BrokenPipeError when the child has gone
+                pass
 
     def send_signal(self, signum):
         """Signal the child alone (not its group), as a supervisor would."""
@@ -312,7 +347,9 @@ class ManagedProcess:
 
     def tail(self, count=None):
         with self._seen:
-            lines = self._lines[-(count or self.tail_lines):]
+            if count is None:
+                count = self.tail_lines
+            lines = self._lines[-count:] if count > 0 else []
         return ''.join(line for _, line in lines)
 
     def tail_report(self):

@@ -20,6 +20,7 @@ is left, and the output is all there.
 
 import os
 import signal
+import subprocess
 import sys
 import textwrap
 import time
@@ -289,11 +290,64 @@ def test_the_child_dies_with_the_test_process(tmp_path, die_with_parent):
     with test_process:
         child = int(_wait_file(str(pid_file)))
         os.kill(test_process.pid, signal.SIGKILL)
-        deadline = time.monotonic() + 2.0
-        while _alive(child) and time.monotonic() < deadline:
-            time.sleep(0.05)
+        # The kernel sends the death signal while the test process exits.
+        assert test_process.wait_exit(BOUND_SEC) == -signal.SIGKILL
         try:
+            if die_with_parent:
+                deadline = time.monotonic() + BOUND_SEC
+                while _alive(child) and time.monotonic() < deadline:
+                    time.sleep(0.05)
             assert _alive(child) is (not die_with_parent)
         finally:
             if _alive(child):
                 os.kill(child, signal.SIGKILL)
+
+
+def test_tail_zero_returns_no_lines():
+    with _child('print("a"); print("b")', echo=False) as child:
+        assert child.wait_exit(BOUND_SEC) == 0
+        assert child.tail(0) == ''
+        assert child.tail(1) == 'b\n'
+        assert child.tail() == 'a\nb\n'
+    no_tail = ManagedProcess([sys.executable, '-c', 'print("a")'], echo=False, tail_lines=0)
+    with no_tail:
+        assert no_tail.wait_exit(BOUND_SEC) == 0
+        assert no_tail.tail() == ''
+
+
+def test_stdin_pipe_feeds_the_child_and_its_end_stops_it():
+    code = 'import sys; print(sys.stdin.readline().strip(), flush=True); sys.stdin.read()'
+    with ManagedProcess([sys.executable, '-c', code], echo=False,
+                        stdin=subprocess.PIPE) as child:
+        child.write_stdin('hello\n')
+        assert child.wait_for_line('^hello$', BOUND_SEC) is not None
+        assert child.returncode is None
+        child.close_stdin()
+        assert child.wait_exit(BOUND_SEC) == 0
+
+
+def test_stdin_is_devnull_by_default():
+    code = 'import sys; print(repr(sys.stdin.read()), flush=True)'
+    with _child(code, echo=False) as child:
+        assert child.wait_exit(BOUND_SEC) == 0
+        assert child.output == "''\n"
+
+
+def test_log_path_gets_every_output_line(tmp_path):
+    log = tmp_path / 'child.log'
+    with _child('print("one"); print("two")', echo=False, log_path=log) as child:
+        assert child.wait_exit(BOUND_SEC) == 0
+    assert log.read_text() == 'one\ntwo\n'
+
+
+def test_stop_closes_stdin_before_the_signal():
+    # The child ignores SIGTERM and ends only on the end of its stdin.
+    code = ('import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            'print("ready", flush=True); sys.stdin.read(); sys.exit(7)')
+    child = ManagedProcess([sys.executable, '-c', code], echo=False, stop_timeout=BOUND_SEC,
+                           stdin=subprocess.PIPE)
+    with child:
+        assert child.wait_for_line('^ready$', BOUND_SEC) is not None
+        started = time.monotonic()
+    assert child.returncode == 7
+    assert time.monotonic() - started < BOUND_SEC / 2

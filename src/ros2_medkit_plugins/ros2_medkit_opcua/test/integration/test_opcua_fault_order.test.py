@@ -34,7 +34,6 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -138,24 +137,20 @@ def main():
         if server is None:
             print('FAIL: fixture server did not start', file=sys.stderr)
             return 1
-        out = open(stub_output, 'w')
-        stub = subprocess.Popen(
+        stub = alarm_fixture.spawn(
             [sys.executable, str(HERE / 'fault_service_stub.py'), str(stub_log),
              '--late', LATE, '--never', NEVER, '--late-seconds', str(LATE_SECONDS)],
-            stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
-        stub._log = out
+            stub_output, env=env)
         if not check(helpers.wait_log(stub_log, ' ready ', 30 * scale, period=0.1),
                      'the fault service stub offers its services'):
             print(stub_output.read_text(errors='replace'), file=sys.stderr)
             return 1
 
         params = write_files(workdir, plugin, gateway_port, server_port)
-        log = open(gateway_log, 'w')
-        gateway = subprocess.Popen(
+        gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
-        gateway._log = log
+            gateway_log, env=env)
         base = f'http://127.0.0.1:{gateway_port}/api/v1'
 
         def plc_status():
@@ -216,8 +211,8 @@ def main():
         passed = True
         return 0
     finally:
-        helpers.terminate(gateway)
-        helpers.terminate(stub)
+        alarm_fixture.stop(gateway)
+        alarm_fixture.stop(stub)
         if server is not None:
             alarm_fixture.stop(server)
             if not passed:

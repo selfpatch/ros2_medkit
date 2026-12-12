@@ -354,48 +354,39 @@ if hold:
 """
 
 
-class _StandIn:
+class _StandIn(ManagedProcess):
     """A process that holds a port with SO_REUSEPORT, serves one connection and closes it first.
 
-    With `hold` it then keeps listening until the block ends; without, it exits.
+    With `hold` it then keeps listening, reading its stdin, until the block
+    ends; without, it exits.
     """
 
     def __init__(self, testcase, port, hold):
+        super().__init__(
+            ['python3', '-c', STAND_IN, str(port), 'hold' if hold else 'exit'],
+            name='stand-in', stop_timeout=15, stdin=subprocess.PIPE)
         self.testcase = testcase
         self.port = port
-        self.hold = hold
-        self._process = None
 
-    @property
-    def pid(self):
-        return self._process.pid
-
-    def __enter__(self):
-        self._process = subprocess.Popen(
-            ['python3', '-c', STAND_IN, str(self.port), 'hold' if self.hold else 'exit'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'listening')
+    def on_started(self):
+        self.testcase.assertIsNotNone(self.wait_for_line('^listening$', 15), self.tail())
         client = socket.create_connection(('127.0.0.1', self.port), timeout=15)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'closed')
-        self.testcase.assertEqual(client.recv(1), b'')
-        client.close()
-        return self
+        try:
+            self.testcase.assertIsNotNone(self.wait_for_line('^closed$', 15), self.tail())
+            self.testcase.assertEqual(client.recv(1), b'')
+        finally:
+            client.close()
 
-    def wait_exit(self):
-        self._process.wait(timeout=30)
-
-    def __exit__(self, exc_type, exc, tb):
-        if self._process.poll() is None:
-            self._process.stdin.close()
-            try:
-                self._process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-        return False
+    def wait_exit(self, timeout=30):
+        """Wait for the stand-in without `hold` to exit; return its exit code, or None."""
+        return super().wait_exit(timeout)
 
 
-class _Listener:
-    """A process listening on 127.0.0.1:`port` with SO_REUSEPORT only, like a released gateway."""
+class _Listener(ManagedProcess):
+    """A process listening on 127.0.0.1:`port` with SO_REUSEPORT only, like a released gateway.
+
+    It reads its stdin, so it keeps listening until the block ends.
+    """
 
     SCRIPT = r"""
 import socket, sys
@@ -408,23 +399,12 @@ sys.stdin.read()
 """
 
     def __init__(self, testcase, port):
+        super().__init__(['python3', '-c', self.SCRIPT, str(port)], name='listener',
+                         stop_timeout=15, stdin=subprocess.PIPE)
         self.testcase = testcase
-        self.port = port
 
-    def __enter__(self):
-        self._process = subprocess.Popen(['python3', '-c', self.SCRIPT, str(self.port)],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.testcase.assertEqual(self._process.stdout.readline().strip(), 'listening')
-        return self
-
-    @property
-    def pid(self):
-        return self._process.pid
-
-    def __exit__(self, exc_type, exc, tb):
-        self._process.stdin.close()
-        self._process.wait(timeout=15)
-        return False
+    def on_started(self):
+        self.testcase.assertIsNotNone(self.wait_for_line('^listening$', 15), self.tail())
 
 
 class _Process(ManagedProcess):
@@ -753,7 +733,7 @@ class TestBindFailure(unittest.TestCase):
 def _leave_time_wait(testcase, port):
     """Have a stand-in for a released gateway leave a TIME_WAIT entry on 127.0.0.1:`port`."""
     with _StandIn(testcase, port, hold=False) as old:
-        old.wait_exit()
+        testcase.assertEqual(old.wait_exit(), 0, old.tail())
     _wait_for_time_wait(testcase, port, 'no TIME_WAIT entry, so a clean port proves nothing')
 
 
