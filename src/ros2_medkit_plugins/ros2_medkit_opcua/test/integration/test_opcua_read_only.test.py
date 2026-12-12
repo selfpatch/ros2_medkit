@@ -43,9 +43,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -154,47 +152,12 @@ def wait_log(path, needle, deadline=30, period=0.5):
     return False
 
 
-def terminate(proc):
-    """SIGTERM then SIGKILL a child process group started with start_new_session."""
-    if proc is None:
-        return
-    if proc.returncode is not None:
-        pgid = None
-    else:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            pgid = None
-
-    def signal_group(sig):
-        if pgid is None:
-            return
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
-
-    signal_group(signal.SIGTERM)
-    proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        signal_group(signal.SIGKILL)
-        proc.kill()
-        proc.wait()
-    signal_group(signal.SIGKILL)
-    log = getattr(proc, '_log', None)
-    if log is not None:
-        log.close()
-
-
 def send_cmd(server, cmd):
     """Write one alarm-CLI command to the fixture; False when it is already gone."""
-    if server.poll() is not None or server.stdin is None:
+    if server.returncode is not None:
         return False
     try:
-        server.stdin.write(cmd + '\n')
-        server.stdin.flush()
+        server.write_stdin(cmd + '\n')
     except (BrokenPipeError, ValueError):
         return False
     return True
@@ -228,13 +191,10 @@ def write_params(path, *, port, plugin, server_port, node_map, manifest, auto_br
 
 def start_gateway(params_file, log_path, env):
     """Launch a gateway_node bound to the given params file."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params_file)],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    )
-    proc._log = log
+        log_path, env=env, name='gateway_node')
     return proc
 
 
@@ -389,7 +349,7 @@ def run_node_map_leg(workdir, env, plugin, server_port, manifest, read_only):
               f'x-plc-status reports write_capable={not read_only} '
               f'(got {(plc_status or {}).get("write_capable")!r})')
     finally:
-        terminate(gw)
+        alarm_fixture.stop(gw)
 
 
 def alarm_map_text():
@@ -462,7 +422,7 @@ def run_alarm_leg(workdir, env, plugin, server, server_port, manifest, read_only
                 check(got.get('status') == 'ok' and got.get('fault_code') == ALARM_CODE,
                       f'the acknowledge reached the server ({got!r})')
     finally:
-        terminate(gw)
+        alarm_fixture.stop(gw)
 
 
 def auto_browse_writable(base, deadline=90):
@@ -531,7 +491,7 @@ def run_auto_browse_leg(workdir, env, plugin, server_bin, server, server_port,
             check(writable is expected,
                   f'{label}: after the re-walk, writable={expected} (got {writable!r})')
     finally:
-        terminate(gw)
+        alarm_fixture.stop(gw)
 
 
 def main():

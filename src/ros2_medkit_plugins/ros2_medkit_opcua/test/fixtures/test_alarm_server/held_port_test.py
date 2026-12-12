@@ -30,7 +30,6 @@ from pathlib import Path
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -73,17 +72,10 @@ def run_on_held_port(server_bin, held, workdir):
     """Start the fixture on the held port with its stdin kept open."""
     print(f'--- the fixture on held port {held} ---')
     log_path = workdir / 'held.log'
-    with open(log_path, 'w') as log:
-        proc = subprocess.Popen(
-            [str(server_bin), '--port', str(held)],
-            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    try:
-        rc = proc.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        rc = None
-    alarm_fixture.stop(proc)
+    proc = alarm_fixture.spawn([str(server_bin), '--port', str(held)], log_path, stdin=True,
+                               name='test_alarm_server')
+    rc = proc.wait_exit(20)
+    proc.stop()
     text = alarm_fixture.read_log(log_path)
     print(text)
     check('READY ' not in text, 'no READY line')
@@ -111,8 +103,7 @@ def run_start_fixture(server_bin, held, workdir):
               'the failed attempt and its EXIT line are reported')
         check(opcua_hello(port) == b'ACKF', f'the fixture on port {port} answers an OPC UA Hello')
     finally:
-        if proc is not None:
-            alarm_fixture.stop(proc)
+        alarm_fixture.stop(proc)
 
 
 def run_give_up(server_bin, held, workdir):
@@ -129,8 +120,7 @@ def run_give_up(server_bin, held, workdir):
         proc, _port = alarm_fixture.start_fixture(server_bin, workdir / 'given_up.log',
                                                   reserve=reserve, deadline=20)
     print(err.getvalue())
-    if proc is not None:
-        alarm_fixture.stop(proc)
+    alarm_fixture.stop(proc)
     check(proc is None, 'start_fixture gives up')
     check(len(calls) == alarm_fixture.ATTEMPTS,
           f'after {alarm_fixture.ATTEMPTS} attempts (got {len(calls)})')

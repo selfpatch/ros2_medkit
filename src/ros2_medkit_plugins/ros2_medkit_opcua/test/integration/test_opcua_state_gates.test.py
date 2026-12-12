@@ -39,7 +39,6 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -160,12 +159,10 @@ def write_params(workdir, name, plugin, gateway_port, server_port, node_map, ext
 
 
 def start_gateway(params, log_path, env):
-    log = open(log_path, 'w')
-    gateway = subprocess.Popen(
+    gateway = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params)],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
-    gateway._log = log
+        log_path, env=env, name='gateway_node')
     return gateway
 
 
@@ -222,8 +219,7 @@ class SubscriptionLeg(Leg):
         log = Path(self.server_log)
         needles = [f'OK {name}={value}' for name, value in pairs]
         before = [log.read_text(errors='replace').count(n) for n in needles]
-        self.server.stdin.write('set ' + ' '.join(f'{n} {v}' for n, v in pairs) + '\n')
-        self.server.stdin.flush()
+        self.server.write_stdin('set ' + ' '.join(f'{n} {v}' for n, v in pairs) + '\n')
         _, ok = helpers.wait_for(
             lambda: [log.read_text(errors='replace').count(n) for n in needles],
             lambda counts: all(c > b for c, b in zip(counts, before)),
@@ -279,7 +275,7 @@ def poll_leg(leg, gateway):
         points += [i.get('node_id') for i in data.get('items', [])]
     helpers.check('ns=2;s=StatusWord' in points and 'ns=2;s=Recipe.Steps' not in points,
                   f'auto_browse maps the scalars and skips the array (got {sorted(points)})')
-    helpers.check(gateway.poll() is None, 'the gateway is still running after the walk')
+    helpers.check(gateway.returncode is None, 'the gateway is still running after the walk')
 
     put, expect = leg.put, leg.expect
     put('UnitMode', PRODUCTION)
@@ -369,7 +365,7 @@ def main():
             return 1
         poll_leg(leg, gateway)
 
-        helpers.terminate(gateway)
+        alarm_fixture.stop(gateway)
         gateway_log = workdir / 'gateway_subscription.log'
         gateway = start_gateway(
             write_subscription_files(workdir, plugin, gateway_port, server_port), gateway_log, env)
@@ -390,8 +386,8 @@ def main():
         passed = True
         return 0
     finally:
-        helpers.terminate(gateway)
-        helpers.terminate(fault_manager)
+        alarm_fixture.stop(gateway)
+        alarm_fixture.stop(fault_manager)
         if server is not None:
             alarm_fixture.stop(server)
             if not passed:

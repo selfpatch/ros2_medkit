@@ -57,12 +57,14 @@ from pathlib import Path
 import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'fixtures' / 'test_alarm_server'))
+import alarm_fixture  # noqa: E402
 
 COMPONENT = 'qualifier_runtime'
 ENTITY = 'plc_app'
@@ -148,50 +150,13 @@ def wait_log(path, needle, deadline=30, period=0.5):
     return False
 
 
-def terminate(proc):
-    """SIGTERM then SIGKILL a child process group started with start_new_session."""
-    if proc is None:
-        return
-    pgid = None
-    if proc.returncode is None:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            pgid = None
-
-    def signal_group(sig):
-        if pgid is None:
-            return
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            pass
-
-    signal_group(signal.SIGTERM)
-    proc.terminate()
-    try:
-        proc.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        signal_group(signal.SIGKILL)
-        proc.kill()
-        proc.wait()
-    signal_group(signal.SIGKILL)
-    log = getattr(proc, '_log', None)
-    if log is not None:
-        log.close()
-
-
 def start_server(server_bin, port, log_path):
     """Start the fixture server and wait for its READY line."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    proc = alarm_fixture.spawn(
         [str(server_bin), '--port', str(port)],
-        stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True,
-    )
-    proc._log = log
+        log_path, stdin=True, name='test_alarm_server')
     if not wait_log(log_path, 'READY ', deadline=25 * SCALE):
-        terminate(proc)
+        alarm_fixture.stop(proc)
         return None
     return proc
 
@@ -200,8 +165,7 @@ def set_register(server, log_path, name, value):
     """Write one Int32 register through the fixture and wait for its OK line."""
     needle = f'OK {name}={value}'
     before = Path(log_path).read_text(errors='replace').count(needle)
-    server.stdin.write(f'set {name} {value}\n')
-    server.stdin.flush()
+    server.write_stdin(f'set {name} {value}\n')
     for _ in range(int(40 * SCALE)):
         if Path(log_path).read_text(errors='replace').count(needle) > before:
             return True
@@ -265,29 +229,23 @@ def write_params(path, *, port, plugin, server_port, node_map, manifest, subscri
 
 def start_gateway(params_file, log_path, env):
     """Launch a gateway_node bound to the given params file."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params_file)],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    )
-    proc._log = log
+        log_path, env=env, name='gateway_node')
     return proc
 
 
 def start_fault_manager(log_path, env):
     """Start fault_manager_node with memory storage and wait until its services exist."""
-    log = open(log_path, 'w')
-    proc = subprocess.Popen(
+    proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
          '--ros-args', '-p', 'storage_type:=memory'],
-        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-    )
-    proc._log = log
+        log_path, env=env, name='fault_manager_node')
     # Logged at the end of the constructor, after the services exist.
     started = wait_log(log_path, 'FaultManager node started (', 30 * SCALE)
-    if not started or proc.poll() is not None:
-        terminate(proc)
+    if not started or proc.returncode is not None:
+        alarm_fixture.stop(proc)
         return None
     return proc
 
@@ -473,8 +431,8 @@ def run_leg(workdir, env, plugin, server, server_log, server_port, manifest, sub
         check(first_active(faults_url, CONTROL, 5 * SCALE) is not None,
               f'{mode}: {CONTROL} still active at the end of the leg')
     finally:
-        terminate(gw)
-        terminate(fm)
+        alarm_fixture.stop(gw)
+        alarm_fixture.stop(fm)
         # Leave the registers at 0 for the next leg; a server that is already
         # gone is reported by the next leg's own checks.
         try:
@@ -554,8 +512,8 @@ def run_duration_leg(workdir, env, plugin, server, server_log, server_port, mani
                   f'duration: {HELD} shows up just after {HOLD_MS} ms, not at the next '
                   f'60 s poll (after {elapsed:.2f} s)')
     finally:
-        terminate(gw)
-        terminate(fm)
+        alarm_fixture.stop(gw)
+        alarm_fixture.stop(fm)
         try:
             set_register(server, server_log, 'StatusWord', 0)
         except (BrokenPipeError, ValueError, OSError):
@@ -609,7 +567,7 @@ def main():
         print('PASS: raise qualifiers hold back a raise on both transports')
         return 0
     finally:
-        terminate(server)
+        alarm_fixture.stop(server)
         shutil.rmtree(workdir, ignore_errors=True)
 
 

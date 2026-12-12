@@ -51,7 +51,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -62,6 +61,7 @@ _spec = importlib.util.spec_from_file_location(
     'values_test', HERE / 'test_opcua_subscription_values.test.py')
 helpers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(helpers)
+alarm_fixture = helpers.alarm_fixture
 
 COMPONENT = 'cell'
 ENTITY = 'robot'
@@ -131,25 +131,21 @@ class RobotServer:
         self.stop()
         self.starts += 1
         self.log_path = self.workdir / f'robot_server_{self.starts}.log'
-        log = open(self.log_path, 'w')
-        self.proc = subprocess.Popen(
+        self.proc = alarm_fixture.spawn(
             [sys.executable, str(self.script), '--port', str(self.port), *args],
-            stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True,
-            start_new_session=True)
-        self.proc._log = log
+            self.log_path, stdin=True, name='robot_server')
         return helpers.wait_log(self.log_path, 'READY ', 30 * helpers.SCALE, period=0.05)
 
     def stop(self):
         if self.proc is not None:
-            helpers.terminate(self.proc)
+            alarm_fixture.stop(self.proc)
             self.proc = None
 
     def command(self, line, answer):
         """Send one command and wait for the answer that starts with <answer>."""
         log = Path(self.log_path)
         before = log.read_text(errors='replace').count(answer)
-        self.proc.stdin.write(line + '\n')
-        self.proc.stdin.flush()
+        self.proc.write_stdin(line + '\n')
         _, ok = helpers.wait_for(lambda: log.read_text(errors='replace').count(answer),
                                  lambda n: n > before, 10 * helpers.SCALE, period=0.05)
         return ok
@@ -267,12 +263,10 @@ def main():
             print('FAIL: fault_manager_node did not start', file=sys.stderr)
             return 1
         params = write_files(workdir, plugin, gateway_port, server.port)
-        log = open(gateway_log, 'w')
-        gateway = subprocess.Popen(
+        gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
-        gateway._log = log
+            gateway_log, env=env, name='gateway_node')
 
         # --- 1. No server yet: the first connect fails -------------------------
         got, ok = wait_for(plc_status,
@@ -424,7 +418,7 @@ def main():
               f'{ESTOP} is not raised from the spare variable (got {status!r})')
         check(point('emergency_stop').get('value') is None,
               'the unresolved entry is served with no value')
-        check(gateway.poll() is None, 'the gateway is still running')
+        check(gateway.returncode is None, 'the gateway is still running')
 
         if helpers.failures:
             print(f'FAIL: {len(helpers.failures)} expectation(s) not met', file=sys.stderr)
@@ -434,8 +428,8 @@ def main():
         passed = True
         return 0
     finally:
-        helpers.terminate(gateway)
-        helpers.terminate(fault_manager)
+        alarm_fixture.stop(gateway)
+        alarm_fixture.stop(fault_manager)
         if not passed:
             print('robot server log:\n' + server.log(), file=sys.stderr)
         server.stop()
