@@ -154,7 +154,7 @@ def start_server(server_bin, port, log_path):
     """Start the fixture server and wait for its READY line."""
     proc = alarm_fixture.spawn(
         [str(server_bin), '--port', str(port)],
-        log_path, stdin=True)
+        log_path, stdin=True, name='test_alarm_server')
     if not wait_log(log_path, 'READY ', deadline=25 * SCALE):
         alarm_fixture.stop(proc)
         return None
@@ -232,7 +232,7 @@ def start_gateway(params_file, log_path, env):
     proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
          '--ros-args', '--params-file', str(params_file)],
-        log_path, env=env)
+        log_path, env=env, name='gateway_node')
     return proc
 
 
@@ -241,7 +241,7 @@ def start_fault_manager(log_path, env):
     proc = alarm_fixture.spawn(
         ['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
          '--ros-args', '-p', 'storage_type:=memory'],
-        log_path, env=env)
+        log_path, env=env, name='fault_manager_node')
     # Logged at the end of the constructor, after the services exist.
     started = wait_log(log_path, 'FaultManager node started (', 30 * SCALE)
     if not started or proc.returncode is not None:

@@ -140,7 +140,7 @@ def main():
         stub = alarm_fixture.spawn(
             [sys.executable, str(HERE / 'fault_service_stub.py'), str(stub_log),
              '--late', LATE, '--never', NEVER, '--late-seconds', str(LATE_SECONDS)],
-            stub_output, env=env)
+            stub_output, env=env, name='fault_service_stub')
         if not check(helpers.wait_log(stub_log, ' ready ', 30 * scale, period=0.1),
                      'the fault service stub offers its services'):
             print(stub_output.read_text(errors='replace'), file=sys.stderr)
@@ -150,7 +150,7 @@ def main():
         gateway = alarm_fixture.spawn(
             ['ros2', 'run', 'ros2_medkit_gateway', 'gateway_node',
              '--ros-args', '--params-file', str(params)],
-            gateway_log, env=env)
+            gateway_log, env=env, name='gateway_node')
         base = f'http://127.0.0.1:{gateway_port}/api/v1'
 
         def plc_status():

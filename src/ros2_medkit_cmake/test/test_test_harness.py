@@ -340,10 +340,9 @@ def test_log_path_gets_every_output_line(tmp_path):
     assert log.read_text() == 'one\ntwo\n'
 
 
-def test_stop_closes_stdin_before_the_signal():
-    # The child ignores SIGTERM and ends only on the end of its stdin.
-    code = ('import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
-            'print("ready", flush=True); sys.stdin.read(); sys.exit(7)')
+def test_stop_lets_the_child_end_on_stdin_eof_before_the_signal():
+    # Default SIGTERM handling: exit code 7 shows it ended on EOF, not on the signal.
+    code = 'import sys; print("ready", flush=True); sys.stdin.read(); sys.exit(7)'
     child = ManagedProcess([sys.executable, '-c', code], echo=False, stop_timeout=BOUND_SEC,
                            stdin=subprocess.PIPE)
     with child:

@@ -72,7 +72,8 @@ def run_on_held_port(server_bin, held, workdir):
     """Start the fixture on the held port with its stdin kept open."""
     print(f'--- the fixture on held port {held} ---')
     log_path = workdir / 'held.log'
-    proc = alarm_fixture.spawn([str(server_bin), '--port', str(held)], log_path, stdin=True)
+    proc = alarm_fixture.spawn([str(server_bin), '--port', str(held)], log_path, stdin=True,
+                               name='test_alarm_server')
     rc = proc.wait_exit(20)
     proc.stop()
     text = alarm_fixture.read_log(log_path)

@@ -134,7 +134,8 @@ class Run:
     def _start(self, cmd, log_path, env=None):
         # A node killed during its shutdown leaves its Fast DDS files in /dev/shm,
         # so SIGKILL comes only after a scaled grace period.
-        proc = alarm_fixture.spawn(cmd, log_path, env=env, stop_timeout=15 * SCALE)
+        proc = alarm_fixture.spawn(cmd, log_path, env=env, name=Path(log_path).stem,
+                                   stop_timeout=15 * SCALE)
         self.procs.append(proc)
         return proc
 
