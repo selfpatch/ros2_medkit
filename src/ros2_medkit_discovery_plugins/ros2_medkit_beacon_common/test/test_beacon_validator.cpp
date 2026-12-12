@@ -14,13 +14,38 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 
+#include "ros2_medkit_beacon_common/beacon_hint_store.hpp"
+#include "ros2_medkit_beacon_common/beacon_response_builder.hpp"
 #include "ros2_medkit_beacon_common/beacon_validator.hpp"
 
 using ros2_medkit_beacon::BeaconHint;
+using ros2_medkit_beacon::BeaconHintStore;
+using ros2_medkit_beacon::build_beacon_response;
 using ros2_medkit_beacon::validate_beacon_hint;
 using ros2_medkit_beacon::ValidationLimits;
+
+namespace {
+
+/// `pad` ASCII bytes, then `wide` repeated far past every limit. With `pad`
+/// from 0 to 3 a limit lands on each byte of a `wide` of up to four bytes.
+std::string padded_run_of(const std::string & wide, size_t pad) {
+  std::string text(pad, 'p');
+  for (int i = 0; i < 600; ++i) {
+    text += wide;
+  }
+  return text;
+}
+
+/// The start of padded_run_of(wide, pad): every whole character that fits in `limit` bytes.
+std::string whole_characters_within(size_t limit, const std::string & wide, size_t pad) {
+  const size_t fitting = (limit - pad) / wide.size();
+  return padded_run_of(wide, pad).substr(0, pad + fitting * wide.size());
+}
+
+}  // namespace
 
 class TestBeaconValidator : public ::testing::Test {
  protected:
@@ -158,4 +183,76 @@ TEST_F(TestBeaconValidator, CustomMaxStringLength) {
   auto result = validate_beacon_hint(hint, custom);
   EXPECT_TRUE(result.valid);
   EXPECT_EQ(hint.hostname.size(), 10u);
+}
+
+// A cut inside a character leaves text that is not UTF-8, and the JSON writer
+// that serves the hint throws on it. U+00E9 is two bytes, U+1F600 four.
+TEST_F(TestBeaconValidator, OversizedStringFieldsCutAtACharacterBoundary) {
+  for (size_t pad = 0; pad < 4; ++pad) {
+    for (const std::string & wide : {std::string("\xc3\xa9"), std::string("\xf0\x9f\x98\x80")}) {
+      SCOPED_TRACE(std::to_string(wide.size()) + "-byte character after " + std::to_string(pad) + " ASCII bytes");
+      auto hint = make_valid_hint();
+      const std::string text = padded_run_of(wide, pad);
+      hint.hostname = text;
+      hint.display_name = text;
+      hint.process_name = text;
+      hint.transport_type = text;
+      hint.negotiated_format = text;
+      auto result = validate_beacon_hint(hint, limits_);
+      EXPECT_TRUE(result.valid);
+      const std::string kept = whole_characters_within(limits_.max_string_length, wide, pad);
+      EXPECT_EQ(hint.hostname, kept);
+      EXPECT_EQ(hint.display_name, kept);
+      EXPECT_EQ(hint.process_name, kept);
+      EXPECT_EQ(hint.transport_type, kept);
+      EXPECT_EQ(hint.negotiated_format, kept);
+    }
+  }
+}
+
+TEST_F(TestBeaconValidator, OversizedMetadataValueCutAtACharacterBoundary) {
+  for (size_t pad = 0; pad < 4; ++pad) {
+    for (const std::string & wide : {std::string("\xc3\xa9"), std::string("\xf0\x9f\x98\x80")}) {
+      SCOPED_TRACE(std::to_string(wide.size()) + "-byte character after " + std::to_string(pad) + " ASCII bytes");
+      auto hint = make_valid_hint();
+      hint.metadata["note"] = padded_run_of(wide, pad);
+      auto result = validate_beacon_hint(hint, limits_);
+      EXPECT_TRUE(result.valid);
+      EXPECT_EQ(hint.metadata["note"], whole_characters_within(limits_.max_metadata_value_length, wide, pad));
+    }
+  }
+}
+
+TEST_F(TestBeaconValidator, CutOfTextWithNoCharacterStartStopsAtItsBeginning) {
+  // Not UTF-8: every byte continues a character and none starts one. The cut
+  // finds no boundary to back off to and must stop at the first byte.
+  ValidationLimits custom;
+  custom.max_string_length = 8;
+  custom.max_metadata_value_length = 8;
+  auto hint = make_valid_hint();
+  hint.hostname = std::string(20, '\x80');
+  hint.metadata["note"] = std::string(20, '\x80');
+  auto result = validate_beacon_hint(hint, custom);
+  EXPECT_TRUE(result.valid);
+  EXPECT_TRUE(hint.hostname.empty());
+  EXPECT_TRUE(hint.metadata["note"].empty());
+}
+
+TEST_F(TestBeaconValidator, HintCutInMultiByteTextIsServedAsJson) {
+  // With a four-byte character, three of the four paddings put a limit inside one.
+  for (size_t pad = 0; pad < 4; ++pad) {
+    SCOPED_TRACE(pad);
+    auto hint = make_valid_hint();
+    const std::string text = padded_run_of("\xf0\x9f\x98\x80", pad);
+    hint.hostname = text;
+    hint.display_name = text;
+    hint.process_name = text;
+    hint.transport_type = text;
+    hint.negotiated_format = text;
+    hint.metadata["note"] = text;
+    ASSERT_TRUE(validate_beacon_hint(hint, limits_).valid);
+    const BeaconHintStore::StoredHint stored{hint, BeaconHintStore::HintStatus::ACTIVE,
+                                             std::chrono::steady_clock::now()};
+    EXPECT_NO_THROW(static_cast<void>(build_beacon_response(hint.entity_id, stored).dump()));
+  }
 }
