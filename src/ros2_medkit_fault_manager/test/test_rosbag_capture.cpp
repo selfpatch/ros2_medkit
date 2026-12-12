@@ -2384,6 +2384,159 @@ TEST_F(RosbagCaptureIntegrationTest, PostFaultOnlyBagContainsThePostFaultWindow)
   capture.stop();
 }
 
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, SubscribesToARelativeTopicName) {
+  node_ = std::make_shared<rclcpp::Node>("test_rosbag_capture_node", "/robot");
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/robot/relative_probe", 10);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {"relative_probe"};
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (node_->count_subscribers("/robot/relative_probe") == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(100));
+  }
+  EXPECT_EQ(node_->count_subscribers("/robot/relative_probe"), 1u)
+      << "the rosbag capture never subscribed to a relative topic name that is on the graph";
+
+  capture.stop();
+}
+
+// With a swap rule, a name remapped twice lands back on the topic it started from.
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, SubscribesToARemappedTopicNameOnce) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_rosbag_capture_node",
+      rclcpp::NodeOptions().arguments({"--ros-args", "-r", "/config_a:=/config_b", "-r", "/config_b:=/config_a", "-r",
+                                       "/list_a:=/list_b", "-r", "/list_b:=/list_a", "-r", "/include_a:=/include_b",
+                                       "-r", "/include_b:=/include_a"}));
+  auto pub_node = std::make_shared<rclcpp::Node>("swap_publisher");
+
+  // Each way a topic name is configured: the snapshot config, the topic list, include_topics.
+  struct Source {
+    std::string topics;
+    std::string configured;
+    std::string remapped;
+  };
+  for (const Source & source : {Source{"config", "/config_a", "/config_b"}, Source{"/list_a", "/list_a", "/list_b"},
+                                Source{"explicit", "/include_a", "/include_b"}}) {
+    SCOPED_TRACE(source.topics);
+    auto pub = pub_node->create_publisher<std_msgs::msg::String>(source.remapped, 10);
+
+    auto rosbag_config = create_rosbag_config();
+    rosbag_config.topics = source.topics;
+    auto snapshot_config = create_snapshot_config();
+    if (source.topics == "config") {
+      snapshot_config.default_topics = {source.configured};
+    } else if (source.topics == "explicit") {
+      rosbag_config.include_topics = {source.configured};
+    }
+    RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config);
+    capture.start();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pub_node->count_subscribers(source.remapped) == 0 && std::chrono::steady_clock::now() < deadline) {
+      spin_for(std::chrono::milliseconds(100));
+    }
+    EXPECT_EQ(pub_node->count_subscribers(source.remapped), 1u) << "nothing subscribed to the topic the name remaps to";
+    EXPECT_EQ(pub_node->count_subscribers(source.configured), 0u) << "the configured name was remapped twice";
+
+    capture.stop();
+  }
+}
+
+// In a broad mode the graph lists /broad_b, and the configured /broad_a resolves to
+// it too: the configured name has to win, or /broad_b is remapped back to /broad_a.
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, AnIncludedNameWinsOverTheGraphNameItResolvesTo) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_rosbag_capture_node",
+      rclcpp::NodeOptions().arguments({"--ros-args", "-r", "/broad_a:=/broad_b", "-r", "/broad_b:=/broad_a"}));
+  auto pub_node = std::make_shared<rclcpp::Node>("broad_publisher");
+  auto pub = pub_node->create_publisher<std_msgs::msg::String>("/broad_b", 10);
+  const auto listed = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (node_->get_topic_names_and_types().count("/broad_b") == 0 && std::chrono::steady_clock::now() < listed) {
+    spin_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_EQ(node_->get_topic_names_and_types().count("/broad_b"), 1u);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "all";
+  rosbag_config.include_topics = {"/broad_a"};
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub_node->count_subscribers("/broad_b") == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(100));
+  }
+  EXPECT_EQ(pub_node->count_subscribers("/broad_b"), 1u) << "/broad_a remaps to /broad_b, but nothing subscribed there";
+  EXPECT_EQ(pub_node->count_subscribers("/broad_a"), 0u) << "the graph name won and was remapped";
+
+  capture.stop();
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, ExcludesARelativeTopicName) {
+  node_ = std::make_shared<rclcpp::Node>("test_rosbag_capture_node", "/robot");
+  auto pub_node = std::make_shared<rclcpp::Node>("exclude_publisher");
+  auto keep = pub_node->create_publisher<std_msgs::msg::String>("/robot/exclude_keep", 10);
+  auto drop = pub_node->create_publisher<std_msgs::msg::String>("/robot/exclude_drop", 10);
+  const auto listed = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((node_->get_topic_names_and_types().count("/robot/exclude_keep") == 0 ||
+          node_->get_topic_names_and_types().count("/robot/exclude_drop") == 0) &&
+         std::chrono::steady_clock::now() < listed) {
+    spin_for(std::chrono::milliseconds(50));
+  }
+  ASSERT_EQ(node_->get_topic_names_and_types().count("/robot/exclude_keep"), 1u);
+  ASSERT_EQ(node_->get_topic_names_and_types().count("/robot/exclude_drop"), 1u);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "all";
+  rosbag_config.exclude_topics = {"exclude_drop"};
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub_node->count_subscribers("/robot/exclude_keep") == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(100));
+  }
+  ASSERT_EQ(pub_node->count_subscribers("/robot/exclude_keep"), 1u);
+  EXPECT_EQ(pub_node->count_subscribers("/robot/exclude_drop"), 0u) << "a relative exclude_topics entry was ignored";
+
+  capture.stop();
+}
+
+// The discovery timer subscribes a topic that appears after start(), with the same name.
+// @verifies REQ_INTEROP_088
+TEST_F(RosbagCaptureIntegrationTest, SubscribesToALateRemappedTopicNameOnce) {
+  node_ = std::make_shared<rclcpp::Node>(
+      "test_rosbag_capture_node",
+      rclcpp::NodeOptions().arguments({"--ros-args", "-r", "/late_a:=/late_b", "-r", "/late_b:=/late_a"}));
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {"/late_a"};
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  spin_for(std::chrono::milliseconds(200));
+
+  auto pub_node = std::make_shared<rclcpp::Node>("late_publisher");
+  auto pub = pub_node->create_publisher<std_msgs::msg::String>("/late_b", 10);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pub_node->count_subscribers("/late_b") == 0 && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(100));
+  }
+  EXPECT_EQ(pub_node->count_subscribers("/late_b"), 1u) << "/late_a remaps to /late_b, but nothing subscribed there";
+  EXPECT_EQ(pub_node->count_subscribers("/late_a"), 0u) << "the configured name was remapped twice";
+
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureIntegrationTest, EntityScopedPostFaultOnlyBagCarriesOnlyTheFaultingNodesTopics) {
   // "entity" is the DEFAULT topic mode, and every other test of the boundary path
   // runs in a manual mode, so the scoping half of it was never driven. A

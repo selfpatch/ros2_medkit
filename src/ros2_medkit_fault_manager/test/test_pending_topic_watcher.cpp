@@ -27,6 +27,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_fault_manager/pending_topic_watcher.hpp"
+#include "ros2_medkit_fault_manager/topic_name.hpp"
 
 using ros2_medkit_fault_manager::PendingTopicWatcher;
 using namespace std::chrono_literals;
@@ -123,6 +124,26 @@ TEST_F(PendingTopicWatcherTest, KeepsWatchingTheTopicsThatAreStillMissing) {
   })) << "stopped watching the second topic once the first was handed over";
   EXPECT_EQ(handed_over_["/watcher/first"].size(), 1u);
   EXPECT_EQ(handed_over_["/watcher/second"].size(), 1u);
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(PendingTopicWatcherTest, ResolveTopicNameLeavesAnInvalidNameAsGiven) {
+  EXPECT_EQ(ros2_medkit_fault_manager::resolve_topic_name(*node_, "not a topic"), "not a topic");
+}
+
+// @verifies REQ_INTEROP_088
+TEST_F(PendingTopicWatcherTest, ResolvesARelativeNameAndHandsItOverAsGiven) {
+  executor_->remove_node(node_);
+  node_ = std::make_shared<rclcpp::Node>("test_pending_topic_watcher_node", "/robot");
+  executor_->add_node(node_);
+
+  auto watcher = make_watcher({"watcher/relative"});
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>("/robot/watcher/relative", rclcpp::QoS(10));
+
+  ASSERT_TRUE(spin_until([this] {
+    return handed_over_.count("watcher/relative") > 0;
+  })) << "the watcher never matched a relative name against the graph's fully qualified one";
+  EXPECT_EQ(handed_over_["watcher/relative"].front(), "std_msgs/msg/Float64");
 }
 
 int main(int argc, char ** argv) {

@@ -244,8 +244,8 @@ class RosbagCapture {
   /// Prune old messages from buffer based on duration_sec
   void prune_buffer();
 
-  /// Resolve which topics to record based on config
-  std::vector<std::string> resolve_topics() const;
+  /// Resolve which topics to record based on config: graph name -> name to subscribe with
+  std::map<std::string, std::string> resolve_topics() const;
 
   /// Resolve the publisher-offered QoS for a topic so capture is faithful
   /// (falls back to SensorDataQoS when no publisher is known or qos_match is off)
@@ -542,6 +542,9 @@ class RosbagCapture {
   rclcpp::TimerBase::SharedPtr discovery_retry_timer_;
   std::vector<std::string> pending_topics_;
   int discovery_retry_count_{0};
+
+  /// resolve_topics() as of init_subscriptions(), the only writer.
+  std::map<std::string, std::string> subscribe_names_;
 
   /// Topics already subscribed (guards against duplicate subscriptions when the
   /// broad-mode discovery timer re-resolves the topic set).
