@@ -2304,20 +2304,22 @@ TEST_F(RosbagCaptureIntegrationTest, WriterOpenFailureNeverOpensAPostRollAndReco
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config);
 
   capture.start();
-  fill_buffer("/rosbag_io_error_probe");
 
-  // Buffered flush hits the I/O error.
-  capture.on_fault_confirmed("IO_FAIL_FULL");
+  // Empty buffer + broken path: the post-fault-only writer open fails. Never
+  // open a post-roll after an I/O failure. This runs before anything is
+  // published, because a failed buffered flush puts its messages back and the
+  // buffer would no longer be empty.
+  capture.on_fault_confirmed("IO_FAIL_EMPTY");
   // Wait past duration_after_sec: a wrongly-opened post-roll would finalise
   // and store a row for the fault.
   spin_for(std::chrono::milliseconds(900));
-  EXPECT_FALSE(storage_->get_rosbag_file("IO_FAIL_FULL").has_value());
-
-  // Empty buffer at the boundary + broken path: the post-fault-only writer
-  // open fails. Never open a post-roll after an I/O failure.
-  capture.on_fault_confirmed("IO_FAIL_EMPTY");
-  spin_for(std::chrono::milliseconds(900));
   EXPECT_FALSE(storage_->get_rosbag_file("IO_FAIL_EMPTY").has_value());
+
+  // Buffered flush hits the I/O error.
+  fill_buffer("/rosbag_io_error_probe");
+  capture.on_fault_confirmed("IO_FAIL_FULL");
+  spin_for(std::chrono::milliseconds(900));
+  EXPECT_FALSE(storage_->get_rosbag_file("IO_FAIL_FULL").has_value());
 
   // Repair the path (now a directory) - later faults must capture normally.
   std::filesystem::remove(blocked);

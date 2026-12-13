@@ -21,12 +21,14 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
@@ -42,6 +44,8 @@ using ros2_medkit_fault_manager::RosbagChangeSet;
 using ros2_medkit_fault_manager::RosbagFileInfo;
 using ros2_medkit_fault_manager::SqliteFaultStorage;
 using ros2_medkit_fault_manager::core::RemovalReason;
+using ros2_medkit_fault_manager::core::RetentionMode;
+using ros2_medkit_fault_manager::core::RetentionPolicy;
 using ros2_medkit_fault_manager::core::RosbagRetention;
 using ros2_medkit_fault_manager::core::RosbagRetentionLimits;
 using ros2_medkit_fault_manager::core::StoreResult;
@@ -152,6 +156,74 @@ class FailingEvictionStorage : public InMemoryFaultStorage {
  private:
   std::string failing_recording_;
 };
+
+/// Storage whose reads the quota decision needs fail on demand.
+class FailingPolicyReadStorage : public InMemoryFaultStorage {
+ public:
+  enum class Fail { kNone, kFault, kAllRows, kTotal };
+
+  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override {
+    if (fail == Fail::kFault) {
+      throw std::runtime_error("fault read failed");
+    }
+    return InMemoryFaultStorage::get_fault(fault_code);
+  }
+
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+    if (fail == Fail::kAllRows) {
+      throw std::runtime_error("all rows read failed");
+    }
+    return InMemoryFaultStorage::get_all_rosbag_files();
+  }
+
+  size_t get_total_rosbag_storage_bytes() const override {
+    if (fail == Fail::kTotal) {
+      throw std::runtime_error("total read failed");
+    }
+    return InMemoryFaultStorage::get_total_rosbag_storage_bytes();
+  }
+
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (fail_apply) {
+      throw std::runtime_error("apply failed");
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  Fail fail{Fail::kNone};
+  bool fail_apply{false};
+};
+
+/// Keeps every line it is given.
+class CapturingLogSink : public ros2_medkit_fault_manager::core::LogSink {
+ public:
+  void log(ros2_medkit_fault_manager::core::LogLevel /*level*/, const std::string & /*logger*/,
+           const std::string & message) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lines.push_back(message);
+  }
+
+  bool has(const std::string & text) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(lines.begin(), lines.end(), [&text](const std::string & line) {
+      return line.find(text) != std::string::npos;
+    });
+  }
+
+  std::vector<std::string> lines;
+
+ private:
+  std::mutex mutex_;
+};
+
+std::shared_ptr<const RetentionPolicy> policy_with_over_quota(const std::string & over_quota) {
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.priority"] = int64_t{10};
+  params["defaults.over_quota"] = over_quota;
+  auto parsed = RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  return std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+}
 
 class RosbagRetentionStore : public ::testing::Test {
  protected:
@@ -371,6 +443,141 @@ TEST_F(RosbagRetentionStore, AutoCleanupCountsRemovedRows) {
   const auto none = retention.on_fault_cleared("NEVER_RECORDED");
   EXPECT_EQ(none.removed_rows, 0u);
   EXPECT_TRUE(none.unlink_paths.empty());
+}
+
+TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
+  // The oldest recording Z is the only one the quota may evict. At a limit equal to the total the
+  // store leaves it alone; one byte lower, the prediction is over and Z goes. Either way the
+  // storage then holds exactly the total worked out by hand.
+  struct Case {
+    const char * name;
+    size_t cap;
+    std::vector<RosbagFileInfo> seeded;
+    std::vector<RosbagFileInfo> incoming;
+    size_t total;
+  };
+  const auto z = row("Z", "fault_Z_1000", 1000, 400);
+  const std::vector<Case> cases{
+      {"plain new recording", 0, {z}, {row("N", "fault_N_5000", 5000, 300)}, 700},
+      {"upserted link that grows",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 300)},
+       {row("U", "fault_U_2000", 6000, 500)},
+       900},
+      {"upserted link that shrinks under a larger sibling row",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 500), row("V", "fault_U_2000", 2500, 500)},
+       {row("U", "fault_U_2000", 6000, 300)},
+       900},
+      {"upserted link that shrinks",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 500)},
+       {row("U", "fault_U_2000", 6000, 300)},
+       700},
+      {"the cap removes a path's last link",
+       1,
+       {z, row("O", "fault_O_2000", 2000, 300)},
+       {row("O", "fault_O_6000", 6000, 200)},
+       600},
+      {"the cap removes the largest row of a path another fault links",
+       1,
+       {z, row("O", "fault_S_2000", 2000, 500), row("P", "fault_S_2000", 2500, 300)},
+       {row("O", "fault_O_6000", 6000, 200)},
+       900},
+  };
+  for (const auto & c : cases) {
+    for (const bool at_limit : {true, false}) {
+      SCOPED_TRACE(std::string(c.name) + (at_limit ? ": limit equals the total" : ": limit is one byte lower"));
+      InMemoryFaultStorage storage;
+      seed_rosbag_rows(storage, c.seeded);
+      RosbagRetention retention(storage, limits(c.cap, at_limit ? c.total : c.total - 1), test_log_sink(), kLogger);
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+
+      const auto outcome = retention.store(c.incoming);
+
+      EXPECT_EQ(outcome.result, StoreResult::kStored);
+      EXPECT_FALSE(outcome.quota_failed) << outcome.error;
+      EXPECT_EQ(listed(outcome.unlink_paths, z.file_path), !at_limit);
+      EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), at_limit ? c.total : c.total - z.size_bytes);
+    }
+  }
+
+  // An upserted link is never dropped, also under drop and over the quota.
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {z, row("U", "fault_U_2000", 2000, 300)});
+  RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+  const auto outcome = retention.store({row("U", "fault_U_2000", 6000, 900)});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
+  EXPECT_TRUE(listed(outcome.unlink_paths, z.file_path));
+}
+
+TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {
+  using Fail = FailingPolicyReadStorage::Fail;
+  for (const auto fail : {Fail::kFault, Fail::kAllRows, Fail::kTotal}) {
+    SCOPED_TRACE(static_cast<int>(fail));
+    FailingPolicyReadStorage storage;
+    const auto stored = row("Z", "fault_Z_1000", 1000, 500);
+    seed_rosbag_rows(storage, {stored});
+    RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+    storage.fail = fail;
+    const auto fresh = row("N", "fault_N_2000", 2000, 500);
+
+    const auto outcome = retention.store({fresh});
+
+    EXPECT_EQ(outcome.result, StoreResult::kStored);
+    EXPECT_TRUE(outcome.quota_failed);
+    EXPECT_NE(outcome.error.find("read failed"), std::string::npos) << outcome.error;
+    EXPECT_TRUE(outcome.unlink_paths.empty());
+    storage.fail = Fail::kNone;
+    EXPECT_EQ(storage.get_rosbag_files("N").size(), 1u) << "the rows were not stored";
+    EXPECT_EQ(storage.get_rosbag_files("Z").size(), 1u) << "a recording was evicted without a decision";
+  }
+
+  // The fallback applies the cap with the insert: the stored row of the same fault goes. The cap
+  // leaves the total under the quota, so only the total and the all-rows read are needed.
+  {
+    for (const auto fail : {Fail::kAllRows, Fail::kTotal}) {
+      SCOPED_TRACE(static_cast<int>(fail));
+      FailingPolicyReadStorage storage;
+      const auto old_row = row("Z", "fault_Z_1000", 1000, 500);
+      seed_rosbag_rows(storage, {old_row});
+      RosbagRetention retention(storage, limits(1, 600), test_log_sink(), kLogger);
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+      storage.fail = fail;
+      const auto fresh = row("Z", "fault_Z_2000", 2000, 500);
+
+      const auto outcome = retention.store({fresh});
+
+      EXPECT_EQ(outcome.result, StoreResult::kStored);
+      EXPECT_TRUE(outcome.quota_failed);
+      EXPECT_TRUE(listed(outcome.unlink_paths, old_row.file_path)) << "the cap did not free the old recording";
+      storage.fail = Fail::kNone;
+      const auto rows = storage.get_rosbag_files("Z");
+      ASSERT_EQ(rows.size(), 1u);
+      EXPECT_EQ(rows[0].file_path, fresh.file_path);
+    }
+  }
+
+  // A failing apply is a store failure, and only that is logged.
+  {
+    FailingPolicyReadStorage storage;
+    seed_rosbag_rows(storage, {row("Z", "fault_Z_1000", 1000, 500)});
+    CapturingLogSink sink;
+    RosbagRetention retention(storage, limits(0, 600), sink, kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+    storage.fail = FailingPolicyReadStorage::Fail::kTotal;
+    storage.fail_apply = true;
+
+    const auto outcome = retention.store({row("N", "fault_N_2000", 2000, 500)});
+
+    EXPECT_EQ(outcome.result, StoreResult::kStoreFailed);
+    EXPECT_FALSE(outcome.quota_failed);
+    EXPECT_NE(outcome.error.find("apply failed"), std::string::npos) << outcome.error;
+    EXPECT_FALSE(sink.has("Failed to enforce the rosbag storage limit")) << "a store that failed claimed a fallback";
+  }
 }
 
 }  // namespace

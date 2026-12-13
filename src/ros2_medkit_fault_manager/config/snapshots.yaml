@@ -172,7 +172,10 @@ rosbag:
   # Oldest bags are deleted when this limit is exceeded. This is the real disk bound;
   # max_bags_per_fault below only decides how the budget is shared out.
   # The recording just written is never deleted by this limit, even when it alone
-  # is larger: it is kept and a warning is logged.
+  # is larger: it is kept and a warning is logged. This holds without retention
+  # rules (snapshots.rosbag.retention.*, see docs/config/fault-manager.rst); with
+  # rules, or while their configuration is invalid, a new recording that does not
+  # fit can be dropped.
   max_total_storage_mb: 500
 
   # Recordings kept per fault code (default: 1, 0 = unlimited)

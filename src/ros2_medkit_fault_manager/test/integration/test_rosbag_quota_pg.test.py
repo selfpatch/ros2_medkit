@@ -38,7 +38,7 @@ import psycopg2
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from rosbag_fm_harness import bag_dirs, MESSAGE_SIZE, MIB, RetentionCase  # noqa: E402
+from rosbag_fm_harness import bag_dirs, MESSAGE_SIZE, MIB, RetentionCase, rules  # noqa: E402
 
 REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
 LISTED = r'ListRosbags returned \d+ rosbags for entity'
@@ -195,6 +195,9 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_quota_evicts_oldest_first(self):
         self.check_quota_evicts_oldest_first()
 
+    def test_critical_evicts_lower_priority(self):
+        self.check_critical_evicts_lower_priority()
+
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:
             bag = self.record(fm, 'PG_A', 1)
@@ -249,6 +252,12 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_clear_during_a_sweep_stops_it_at_the_quota(self):
         """A ClearFault that frees the excess during a quota sweep ends the sweep's evictions."""
         self.check_clear_during_a_sweep()
+
+    def test_clear_during_ranked_evictions_stops_them_at_the_quota(self):
+        """With rules, a ClearFault that frees the excess ends the evictions the store picked."""
+        self.check_clear_during_a_sweep(**rules({'severity.WARN.priority': 10,
+                                                 'severity.ERROR.priority': 50,
+                                                 'severity.CRITICAL.priority': 100}))
 
     def check_clear_during_a_sweep(self, **params):
         """Clear a recording that covers the excess once a slowed sweep has started evicting."""
