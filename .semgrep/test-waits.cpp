@@ -1,76 +1,61 @@
 // Fixtures for test-waits.yml.
+#include <time.h>
+#include <unistd.h>
+
 #include <chrono>
 #include <thread>
+
+#include <medkit_test/wait_until.hpp>
 
 using namespace std::chrono_literals;
 
 void fixed_wait() {
-  // ruleid: medkit-test-sleep-for-outside-loop
+  // ruleid: medkit-test-sleep-cpp
   std::this_thread::sleep_for(500ms);
-}
-
-bool polling(bool (*ready)()) {
-  while (!ready()) {
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  do {
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  } while (!ready());
-  return true;
-}
-
-bool state_checked(bool (*ready)(), int (*count)(), std::chrono::steady_clock::time_point deadline) {
-  while (!ready() && std::chrono::steady_clock::now() < deadline) {
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  bool done = false;
-  for (int i = 0; i < 150 && !done; ++i) {
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-    done = ready();
-  }
-  while (count() == 0) {
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  return done;
-}
-
-bool early_exit(bool (*ready)()) {
-  for (int i = 0; i < 30; ++i) {
-    if (ready()) break;
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  while (true) {
-    if (ready()) return true;
-    // ok: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-}
-
-void fixed_loops() {
-  int i = 0;
-  while (i++ < 3) {
-    // ruleid: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  for (int i = 0; i < 3; ++i) {
-    // ruleid: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  const auto end = std::chrono::steady_clock::now() + 1s;
-  while (std::chrono::steady_clock::now() < end) {
-    // ruleid: medkit-test-sleep-for-outside-loop
-    std::this_thread::sleep_for(10ms);
-  }
-  // ruleid: medkit-test-sleep-for-outside-loop
+  // ruleid: medkit-test-sleep-cpp
   std::this_thread::sleep_until(std::chrono::steady_clock::now() + 1s);
-  // ruleid: medkit-test-sleep-for-outside-loop
+  // ruleid: medkit-test-sleep-cpp
   rclcpp::sleep_for(100ms);
-  // ruleid: medkit-test-sleep-for-outside-loop
+  // ruleid: medkit-test-sleep-cpp
   usleep(1000);
+  // ruleid: medkit-test-sleep-cpp
+  sleep(1);
+  // ruleid: medkit-test-sleep-cpp
+  ::usleep(1000);
+  // ruleid: medkit-test-sleep-cpp
+  ::sleep(1);
+  timespec ts{0, 1000};
+  // ruleid: medkit-test-sleep-cpp
+  ::nanosleep(&ts, nullptr);
+  // ruleid: medkit-test-sleep-cpp
+  nanosleep(&ts, nullptr);
+}
+
+// Every sleep fails, whatever the loop around it: a poll goes through wait_until.
+bool polls_by_hand(bool (*ready)(), std::chrono::steady_clock::time_point deadline) {
+  bool found = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (ready()) {
+      found = true;
+      break;
+    }
+    // ruleid: medkit-test-sleep-cpp
+    std::this_thread::sleep_for(10ms);
+  }
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < end) {
+    // ruleid: medkit-test-sleep-cpp
+    std::this_thread::sleep_for(10ms);
+  }
+  return found;
+}
+
+bool polls(bool (*ready)()) {
+  // ok: medkit-test-sleep-cpp
+  return medkit_test::wait_until([&] { return ready(); }, 5s);
+}
+
+void pacing() {
+  // nosemgrep: medkit-test-sleep-cpp -- paces the fake publisher at 10 Hz
+  std::this_thread::sleep_for(100ms);
 }

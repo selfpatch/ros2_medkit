@@ -97,9 +97,11 @@ jobs:
             exit 0
           fi
           rc=0
-          semgrep scan --metrics=off --error --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
+          # --strict: a file Semgrep parses only in part gives no findings for
+          # the rest of it, and without --strict the scan still exits 0.
+          semgrep scan --metrics=off --error --strict --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
           # nosem hides every rule on its line, so the reason check runs without it.
-          semgrep scan --metrics=off --error --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          semgrep scan --metrics=off --error --strict --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
           exit $rc
 
   # Runs on docs-only changes too: some linter-labelled tests read docs/api and

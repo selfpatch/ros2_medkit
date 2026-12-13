@@ -1,62 +1,75 @@
 # Fixtures for test-waits.yml: each `ruleid:` line must match, each `ok:` must not.
 # The rules include test paths only; --test runs them on this file regardless.
+import asyncio
 import socket
 import subprocess
 import time
+from time import sleep
 
+import launch
+import launch.actions
 from launch.actions import TimerAction
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 def fixed_wait():
-    # ruleid: medkit-test-sleep-outside-loop
+    # ruleid: medkit-test-sleep
     time.sleep(2.0)
+    # ruleid: medkit-test-sleep
+    sleep(2.0)
 
 
-def polling(ready, proc_alive, requests_get, deadline):
+async def fixed_async_wait():
+    # ruleid: medkit-test-sleep
+    await asyncio.sleep(1.0)
+
+
+# Every sleep fails, whatever the loop around it: a poll goes through wait_until.
+def polls_by_hand(ready, procs, deadline):
     while not ready():
-        # ok: medkit-test-sleep-outside-loop
+        # ruleid: medkit-test-sleep
         time.sleep(0.1)
-    while not ready() and time.monotonic() < deadline:
-        # ok: medkit-test-sleep-outside-loop
-        time.sleep(0.1)
-    while requests_get() != 200:
-        # ok: medkit-test-sleep-outside-loop
-        time.sleep(0.1)
-    while proc_alive() is None:
-        # ok: medkit-test-sleep-outside-loop
-        time.sleep(0.1)
-    for _ in range(30):
-        if ready():
-            break
-        # ok: medkit-test-sleep-outside-loop
-        time.sleep(0.1)
+    for _ in procs:
+        while not ready():
+            # ruleid: medkit-test-sleep
+            time.sleep(0.1)
     while time.monotonic() < deadline:
-        if ready():
-            return True
-        # ok: medkit-test-sleep-outside-loop
+        try:
+            if ready():
+                return True
+        except OSError:
+            pass
+        # ruleid: medkit-test-sleep
         time.sleep(0.1)
     return False
 
 
-def fixed_loops(procs):
-    for _ in range(3):
-        # ruleid: medkit-test-sleep-outside-loop
-        time.sleep(0.1)
-    while True:
-        # ruleid: medkit-test-sleep-outside-loop
-        time.sleep(6)
-        break
-    for _p in procs:
-        # ruleid: medkit-test-sleep-outside-loop
-        time.sleep(7)
+def fixed_loops(n=0):
     end = time.monotonic() + 5
-    while time.monotonic() < end:
-        # ruleid: medkit-test-sleep-outside-loop
-        time.sleep(0.4)
+    while time.monotonic() < end and n < 3:
+        # ruleid: medkit-test-sleep
+        time.sleep(1)
+        n += 1
+
+
+def event_waits(stop, done):
+    # ruleid: medkit-test-sleep
+    stop.wait(0.02)
+    # ok: medkit-test-sleep
+    done.wait(timeout=deadline_left())
+
+
+def deadline_left():
+    return 1.0
+
+
+def polls(ready):
+    # ok: medkit-test-sleep
+    return wait_until(lambda: ready(), timeout=10.0)
 
 
 def pacing():
-    # nosemgrep: medkit-test-sleep-outside-loop -- paces the fake publisher at 10 Hz
+    # nosemgrep: medkit-test-sleep -- paces the fake publisher at 10 Hz
     time.sleep(0.1)
 
 
@@ -85,10 +98,14 @@ def killed(proc):
     proc.wait()
 
 
-def launch(nodes, gateway):
+def launch_nodes(nodes, gateway):
     # ruleid: medkit-test-timer-action-start-delay
     delayed = TimerAction(period=2.0, actions=nodes)
-    return [gateway, delayed]
+    # ruleid: medkit-test-timer-action-start-delay
+    qualified = launch.actions.TimerAction(period=2.0, actions=nodes)
+    # ok: medkit-test-timer-action-start-delay
+    started = launch.LaunchDescription(nodes)
+    return [gateway, delayed, qualified, started]
 
 
 def free_port():
@@ -113,4 +130,3 @@ def listening_socket():
     srv.bind(('127.0.0.1', 0))
     srv.listen()
     return srv
-

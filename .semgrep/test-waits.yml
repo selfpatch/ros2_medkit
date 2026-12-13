@@ -3,153 +3,65 @@
 # CI runs these on the lines a pull request adds (quality.yml passes
 # --baseline-commit). Semgrep matches a finding to the base by its text, so a
 # sleep that is moved to another file or copied counts as new. A line that is
-# not a wait, such as a slow fake or pacing, carries
+# not a wait, such as a slow fake or a publish rate, carries
 # `nosemgrep: <rule-id> -- <reason>`; exemptions.yml refuses one without a
 # reason.
 rules:
-  - id: medkit-test-sleep-outside-loop
+  # A plain ban: a rule that tries to tell a poll from a fixed wait by the shape
+  # of its loop passes some fixed waits and fails some polls. A poll goes
+  # through a shared helper, whose sleep is exempt with a reason like any other.
+  - id: medkit-test-sleep
     languages: [python]
     severity: ERROR
     paths:
+      # The sleep of the shared poll, ros_graph.wait_until, carries a nosemgrep.
       include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
     message: >-
-      A sleep that is not in a polling loop waits a guessed time, which is too
-      short under load and too long everywhere else. Wait for the condition
-      instead: ros2_medkit_test_utils.ros_graph.wait_until (time-scaled),
+      A sleep in a test waits a guessed time, which is too short under load and
+      too long everywhere else. Wait for the condition instead:
+      ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...),
       wait_for_publishers, probe_service, or entity_cache.wait_refresh_passes.
-    patterns:
+      A sleep that is not a wait, such as a slow fake or a publish rate, carries
+      `# nosemgrep: medkit-test-sleep -- <reason>`.
+    pattern-either:
       - pattern: time.sleep(...)
-      # A polling loop ends when the state is reached: its condition reads the
-      # state, or an `if` in it breaks or returns.
-      - pattern-not-inside: |
-          while not $C:
-            ...
-      - pattern-not-inside: |
-          while $A and $B:
-            ...
-      - pattern-not-inside: |
-          while $A or $B:
-            ...
-      - pattern-not-inside: |
-          while $C is None:
-            ...
-      - pattern-not-inside: |
-          while $C:
-            ...
-            if $X:
-              ...
-              break
-            ...
-      - pattern-not-inside: |
-          while $C:
-            ...
-            if $X:
-              ...
-              return ...
-            ...
-      - pattern-not-inside: |
-          for $V in $Y:
-            ...
-            if $X:
-              ...
-              break
-            ...
-      - pattern-not-inside: |
-          for $V in $Y:
-            ...
-            if $X:
-              ...
-              return ...
-            ...
-      - pattern-either:
-          # Not in a loop.
-          - patterns:
-              - pattern: $F(...)
-              - pattern-not-inside: |
-                  while $C:
-                    ...
-              - pattern-not-inside: |
-                  for $V in $Y:
-                    ...
-          # N rounds.
-          - pattern-inside: |
-              for $V in $Y:
-                ...
-          # A loop on a clock or a counter only: no call but the clock.
-          - patterns:
-              - pattern-inside: |
-                  while $C:
-                    ...
-              - metavariable-regex:
-                  metavariable: $C
-                  regex: '^[^()]*((time\.)?(monotonic|time|perf_counter)\(\)[^()]*)*$'
+      - pattern: asyncio.sleep(...)
+      # An event waited on with a fixed timeout and no setter in sight, as in
+      # `threading.Event().wait(1)` or `self._stop.wait(0.02)`.
+      - patterns:
+          - pattern: $E.wait($N)
+          - metavariable-regex:
+              metavariable: $N
+              regex: '^[0-9.]+$'
 
-  - id: medkit-test-sleep-for-outside-loop
+  - id: medkit-test-sleep-cpp
     languages: [cpp]
     severity: ERROR
     paths:
+      # The shared poll, medkit_test/wait_until.hpp, lives in ros2_medkit_cmake
+      # outside these paths.
       include: ['**/test/**', '**/tests/**']
     message: >-
-      A sleep that is not in a polling loop waits a guessed time, which is too
-      short under load and too long everywhere else. Poll the condition with a
-      deadline and assert after the loop.
-    patterns:
-      - pattern-either:
-          - pattern: std::this_thread::sleep_for(...)
-          - pattern: std::this_thread::sleep_until(...)
-          - pattern: this_thread::sleep_for(...)
-          - pattern: this_thread::sleep_until(...)
-          - pattern: rclcpp::sleep_for(...)
-          - pattern: usleep(...)
-      # A polling loop ends when the state is reached: its condition reads the
-      # state, or an `if` in it breaks or returns.
-      - pattern-not-inside: |
-          while (!$C) { ... }
-      - pattern-not-inside: |
-          do { ... } while (!$C);
-      - pattern-not-inside: |
-          while ($A && $B) { ... }
-      - pattern-not-inside: |
-          while ($A || $B) { ... }
-      - pattern-not-inside: |
-          for (...; $A && $B; ...) { ... }
-      - pattern-not-inside: |
-          for (...; !$C; ...) { ... }
-      - pattern-not-inside: |
-          do { ... } while ($A && $B);
-      - pattern-not-inside: |
-          while ($C) { ... if ($X) break; ... }
-      - pattern-not-inside: |
-          while ($C) { ... if ($X) return ...; ... }
-      - pattern-not-inside: |
-          for (...) { ... if ($X) break; ... }
-      - pattern-not-inside: |
-          for (...; $COND; ...) { ... if ($X) return ...; ... }
-      - pattern-not-inside: |
-          do { ... if ($X) break; ... } while ($C);
-      - pattern-either:
-          # Not in a loop.
-          - patterns:
-              - pattern: $F(...)
-              - pattern-not-inside: |
-                  while ($C) { ... }
-              - pattern-not-inside: |
-                  for (...) { ... }
-              - pattern-not-inside: |
-                  do { ... } while ($C);
-          # N rounds.
-          - pattern-inside: |
-              for (...) { ... }
-          # A loop on a clock or a counter only: no call but the clock.
-          - patterns:
-              - pattern-either:
-                  - pattern-inside: |
-                      while ($C) { ... }
-                  - pattern-inside: |
-                      do { ... } while ($C);
-              - metavariable-regex:
-                  metavariable: $C
-                  regex: '^[^()]*([\w:]*now\(\)[^()]*)*$'
+      A sleep in a test waits a guessed time, which is too short under load and
+      too long everywhere else. Poll the condition with
+      medkit_test::wait_until([&] { return ...; }, timeout) from
+      <medkit_test/wait_until.hpp> (medkit_add_gtest and medkit_add_gmock add
+      it to the include path, medkit_test_use_helpers(<target>) for any other
+      target) and assert on its result. A sleep that is not a
+      wait, such as a slow fake or a publish rate, carries
+      `// nosemgrep: medkit-test-sleep-cpp -- <reason>`.
+    pattern-either:
+      - pattern: std::this_thread::sleep_for(...)
+      - pattern: std::this_thread::sleep_until(...)
+      - pattern: this_thread::sleep_for(...)
+      - pattern: this_thread::sleep_until(...)
+      - pattern: rclcpp::sleep_for(...)
+      - pattern: usleep(...)
+      - pattern: nanosleep(...)
+      - pattern: sleep(...)
+      - pattern: ::usleep(...)
+      - pattern: ::nanosleep(...)
+      - pattern: ::sleep(...)
 
   - id: medkit-test-wait-without-timeout
     languages: [python]
@@ -183,13 +95,15 @@ rules:
     languages: [python]
     severity: ERROR
     paths:
-      include: ['**/test/**', '**/tests/**']
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
     message: >-
       A TimerAction start delay guesses when the earlier processes are ready. Start
       everything with the launch and wait in the test for what it needs: the
       gateway's /health, wait_for_publishers, probe_service, or for greenwave
       launch_helpers.add_greenwave_topics.
-    pattern: TimerAction(period=$P, ...)
+    pattern-either:
+      - pattern: TimerAction(period=$P, ...)
+      - pattern: launch.actions.TimerAction(period=$P, ...)
 
   - id: medkit-test-port-picked-and-released
     languages: [python]
