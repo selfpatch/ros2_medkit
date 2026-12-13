@@ -663,29 +663,39 @@ Rosbag retention
 except the quota sweep:
 
 - ``store``: drops the rows of faults the storage holds as cleared (``auto_cleanup`` with a
-  ``max_bags_per_fault`` of 1), applies the per-fault cap in the same change set as the insert,
+  ``max_bags`` of 1), applies the per-fault cap in the same change set as the insert,
   then the quota. One hold covers the check, the cap and the insert, so a clear finds the store
-  either before its check or after its insert. A new row that loses the cap is not inserted, and
-  its directory is removed like any other the cap frees. The quota runs after the hold: each
-  eviction is one atomic apply, and a clear may land between two. A clear on the core mutex so
-  waits for one store's hold, never for a sweep; on PostgreSQL each of its storage calls waits for at
-  most the sweep's current call. With PostgreSQL that hold is one fault read and
-  one rosbag read per fault code of the recording, plus one apply. Without rules
-  (``RetentionMode::kUnconfigured``) the quota evicts the oldest recordings first. With rules
-  (``kConfigured``) the hold decides everything before it applies anything: it predicts the total
-  after the insert and the cap (the sum per path of the largest row, the storage's own rule), picks
-  the recordings the new one may evict, and applies the insert and the cap only when it fits; the
-  evictions it picked run after the hold. Both modes read the total again before each eviction,
-  so the space a clear freed meanwhile saves recordings: one more total read per eviction, and
-  one that ends the evictions. With rules the hold also reads the rows and the faults
-  the decision ranks. A recording that does not fit
+  either before its check or after its insert. One store reads each distinct fault once (``fault_facts``, a cache per
+  decision) and uses that read for the clear default, the cap and the rank.
+  The cap of a fault code is its rule's ``max_bags`` in ``kConfigured``, resolved with the fault's
+  current severity, and ``max_bags_per_fault`` in ``kUnconfigured``. ``0`` means no cap. In
+  ``kDegraded`` no cap is applied and a clear drops no row: a cap or a delete taken from the defaults
+  could remove history that a rule keeps. With ``keep_first``
+  and a cap of 2 or more the first link of the code (the oldest stored link, in the backends' order
+  ``created_at_ns`` then insertion, read before the change) is never a cap loser, so an incoming row
+  that upserts it does not make another link first. ``keep_first`` with a cap below 2 is ignored, with
+  one warning per fault code and store. A fault that cannot be read is not capped in that store and
+  keeps its row, with one warning per fault and store, also when the clear default read it first. A
+  new row that loses the cap is not inserted, and its directory is removed like any other the cap
+  frees. The quota runs after the hold: each eviction is one atomic apply, and a clear may land
+  between two. A clear on the core mutex so waits for one store's hold, never for a sweep; on
+  PostgreSQL each of its storage calls waits for at most the sweep's current call. With
+  PostgreSQL that hold is one fault read and one rosbag read per fault code of the recording, plus
+  one apply. Without rules (``RetentionMode::kUnconfigured``) the quota evicts the oldest
+  recordings first. With rules (``kConfigured``) the hold decides everything before it applies
+  anything: it predicts the total after the insert and the cap (the sum per path of the largest
+  row, the storage's own rule), picks the recordings the new one may evict, and applies the insert
+  and the cap only when it fits; the evictions it picked run after the hold. Both modes read the
+  total again before each eviction, so the space a clear freed meanwhile saves recordings: one
+  more total read per eviction, and one that ends the evictions. With rules the hold
+  also reads the rows and the faults the decision ranks. A recording that does not fit
   after every allowed eviction follows ``over_quota``: ``keep`` stores it over the limit,
   ``drop`` returns ``kDroppedOverQuota`` with nothing applied and the caller removes the bag.
   The quota is enforced when a new recording is stored: if the per-fault cap removes every new
   row (only when the new recording is older than the stored ones, after a backward clock step),
   nothing is evicted in that store.
   In degrade (``kDegraded``) there is no eviction for the quota: a new recording that does not
-  fit after the cap is dropped. A path the storage already holds (an upserted link) is never
+  fit is dropped. A path the storage already holds (an upserted link) is never
   dropped.
 - ``admits_new_recording``: the open-time check. ``RosbagCapture`` asks it where a new recording
   is about to start, before the ring buffer is flushed. It runs in degrade and for a fault whose
@@ -698,14 +708,20 @@ except the quota sweep:
   term is an estimate of the payload without container and metadata overhead, and the retention
   counts a pending recording only while no stored row names its path. The store still decides
   with the measured size. A refusal leaves the ring buffer in place. The size is an estimate: a recording that grows past it in its post-roll is
-  dropped at the store.
+  dropped at the store. What the cap frees is computed with the triggering fault code's ``max_bags``
+  and ``keep_first``: the codes that join the recording later are not known when it opens.
+- ``deletes_recordings_on_clear``: whether a clear deletes a fault's recordings, ``auto_cleanup`` and a
+  ``max_bags`` of 1 (the fault's rule in ``kConfigured``, else ``max_bags_per_fault``). The private
+  ``clear_deletes`` decides it with the retention mutex held, for the store's ``row_still_wanted`` and
+  for this locked call, which ``RosbagCapture::on_fault_cleared`` makes. A fault that cannot be read
+  keeps its recordings.
 - ``recording_priority``: the priority of a stored recording.
 - ``recording_priorities``: the priority of each of several recordings, for ``ListRosbags``. One
   read of the rosbag rows and one read per distinct fault code, however many recordings.
   ``ListRosbags`` reads them before its stale-row cleanup, so a cleanup that loses the connection
   does not fail the listing. A failure of this read still does.
-- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` decides whether a
-  clear removes recordings at all.
+- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` calls it only when
+  ``deletes_recordings_on_clear`` says so.
 - ``forget_recording``: removes the rows of a recording whose directory is gone, for
   ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
   so this cleanup runs then too. When the storage refuses the removal or loses the connection, the
@@ -761,7 +777,11 @@ The rank of a recording is read from the rows as they will be after the insert a
 - status: active when any linked fault is PREFAILED, PREPASSED or CONFIRMED, else healed when any is
   HEALED, else cleared.
 
-The eviction order is priority ascending, then cleared, healed, active, then oldest first. The
+The eviction order is priority ascending, then cleared, healed, active, then unprotected before
+protected, then oldest first. A recording is protected when it is the first stored recording of at
+least one of its fault codes whose rule has ``keep_first`` with a cap of 2 or more. Protection is
+computed once per store from the rows before that store's changes: a recording that becomes first
+because an earlier victim of the same store was removed is protected from the next store on. The
 candidates are every stored recording except the new one and the paths the cap removes in the same
 store, limited to a priority less than or equal to the new recording's. A read that only the rank
 needs and that fails makes the store fall back to the insert and the cap alone, with ``quota_failed``.
@@ -788,7 +808,7 @@ depends on the path:
 Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
 removal after it succeeded. No line announces a removal that has not happened yet:
 
-- a cap victim: ``Recording removed: <recording_id> (max_bags_per_fault)``;
+- a cap victim: ``Recording removed: <recording_id> (its max_bags)``;
 - a recording of a cleared fault: ``Recording removed: <recording_id> (fault cleared)``;
 - a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
 - a stale row: no line, because its directory was already missing;

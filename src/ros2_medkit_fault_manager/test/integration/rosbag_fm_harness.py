@@ -54,6 +54,8 @@ SEVERITY_CRITICAL = 3
 SOURCE_ID = '/pin_node'
 FM_NODE = 'fault_manager'
 QOS_MATCH_PARAM = 'snapshots.rosbag.qos_match'
+OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
+ALL_STATUSES = ('PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED')
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
 
@@ -679,6 +681,51 @@ class RetentionCase(unittest.TestCase):
     def assert_recording_gone(self, code, path):
         self.assertFalse(os.path.exists(path), f'{path} is still on disk')
         self.assertNotIn(path, self.row_paths(code), f'{code} still has a row for {path}')
+
+    def own_faults(self):
+        return [fault for fault in self.client.list_faults(ALL_STATUSES, include_muted=True)
+                if fault.fault_code == OWN_CODE]
+
+    def assert_rules_valid(self, fm):
+        """
+        Fail unless the fault manager took the retention rules: a policy line, no own fault.
+
+        The node logs the policy line before it logs that it started, so it has been read here.
+        """
+        self.assertEqual(fm.count_lines(r'Rosbag retention rules: '), 1, fm.output()[-3000:])
+        self.assertNotIn('Invalid rosbag retention configuration', fm.output())
+        self.assertEqual(self.own_faults(), [])
+
+    def record_cycle(self, fm, code, count, severity=SEVERITY_ERROR, mib=0.25):
+        """
+        Record `code` `count` times and return the paths, oldest first.
+
+        A new recording needs a new confirmation, so the fault is cleared before each one after the
+        first. Each recording is stored before the next one starts.
+        """
+        paths = []
+        for index in range(count):
+            if index:
+                self.assertTrue(self.client.clear(code).success)
+            paths.append(self.record(fm, code, mib, severities={code: severity}))
+        return paths
+
+    def assert_kept(self, code, kept, recorded):
+        """Check that of the `recorded` paths of `code` only `kept` have a row and a directory."""
+        self.assertEqual(sorted(self.row_paths(code)), sorted(kept), self.stored_rows())
+        for path in recorded:
+            self.assertEqual(os.path.isdir(path), path in kept, path)
+
+    def check_keep_first_plus_newest(self):
+        """max_bags 4 with keep_first: of seven recordings the first and the three newest stay."""
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
+                            'snapshots.rosbag.auto_cleanup': False,
+                            **rules({'fault_codes.KEEP_FIRST.max_bags': 4,
+                                     'fault_codes.KEEP_FIRST.keep_first': True})}) as fm:
+            self.assert_rules_valid(fm)
+            paths = self.record_cycle(fm, 'KEEP_FIRST', 7)
+            self.assert_kept('KEEP_FIRST', [paths[0]] + paths[4:], paths)
+            self.assertTrue(self.client.get_rosbag('KEEP_FIRST').success)
 
     def check_quota_evicts_oldest_first(self):
         """Five recordings fit a quota for three: the two oldest go, by time and not by name."""

@@ -14,11 +14,13 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <regex>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -38,12 +40,16 @@ enum class OverQuota { kKeep, kDrop };
 struct RetentionRule {
   std::optional<int64_t> priority;
   std::optional<OverQuota> over_quota;
+  std::optional<int64_t> max_bags;
+  std::optional<bool> keep_first;
 };
 
-/// The rule of one fault, every field set.
+/// The rule of one fault.
 struct ResolvedRule {
   int64_t priority{0};
   OverQuota over_quota{OverQuota::kKeep};
+  std::optional<size_t> max_bags;  ///< Unset when no level sets it: the caller uses max_bags_per_fault
+  bool keep_first{false};
 };
 
 struct RetentionParse;
@@ -68,6 +74,10 @@ class RetentionPolicy {
 
   /// One line naming each level, its fields and the pattern order.
   std::string describe() const;
+
+  /// The first level that sets max_bags to a value other than @p value: its key relative to the
+  /// retention prefix and the value. Levels in the order defaults, severity, fault_codes, patterns.
+  std::optional<std::pair<std::string, int64_t>> max_bags_other_than(int64_t value) const;
 
  private:
   struct Pattern {

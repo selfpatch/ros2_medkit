@@ -436,8 +436,7 @@ class TestRosbagQuota(RetentionCase):
                 self.assertTrue(self.client.clear('LOG_CAP').success)
                 make_slow_to_remove(first)
                 mark = self.start_store(fm, 'LOG_CAP', 1)
-                removed = (f'Recording removed: {os.path.basename(first)} '
-                           f'(max_bags_per_fault)')
+                removed = f'Recording removed: {os.path.basename(first)} (its max_bags)'
                 self.assertIsNotNone(fm.wait_line(re.escape(removed), since=mark),
                                      fm.output()[-3000:])
                 self.assertFalse(os.path.exists(first), f'{first} is still on disk')
@@ -1150,7 +1149,7 @@ class TestRosbagQuota(RetentionCase):
                 'snapshots.rosbag.max_total_storage_mb': 7,
                 'snapshots.rosbag.duration_after_sec': 3.0, **invalid}
 
-        with self.subTest('the quota drops a new recording, the cap frees a repeating fault'):
+        with self.subTest('the quota drops a new recording, the cap frees nothing'):
             with self.fm_run(**base, **{'snapshots.rosbag.auto_cleanup': False}) as fm:
                 self.assertIsNotNone(fm.wait_line(r'Invalid rosbag retention configuration'))
                 stored = {code: self.record(fm, code, 2) for code in ('DEG_A', 'DEG_B', 'DEG_C')}
@@ -1165,14 +1164,18 @@ class TestRosbagQuota(RetentionCase):
                     self.assert_recording_present(code, bag)
                 self.assertEqual(fm.count_lines(r'Deleted old bag'), 0)
 
+                # max_bags_per_fault is 1, yet the cap does not free the old recording of DEG_A.
                 self.assertTrue(self.client.clear('DEG_A').success)
-                again = self.record(fm, 'DEG_A', 2)
-                self.assert_recording_gone('DEG_A', stored['DEG_A'])
-                self.assert_recording_present('DEG_A', again)
-                self.assert_recording_present('DEG_B', stored['DEG_B'])
-                self.assert_recording_present('DEG_C', stored['DEG_C'])
+                mark = fm.mark()
+                self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+                self.assertTrue(self.client.report('DEG_A').accepted)
+                self.assertIsNotNone(fm.wait_line(r"Not recording fault 'DEG_A'", since=mark),
+                                     fm.output()[-3000:])
+                for code, bag in stored.items():
+                    self.assert_recording_present(code, bag)
+                self.assertEqual(fm.count_lines(r'Deleted old bag'), 0)
 
-        with self.subTest('a clear removes the recording, the open-time check refuses'):
+        with self.subTest('a clear removes nothing, the open-time check refuses'):
             self.new_scratch()
             with self.fm_run(**base, **{'snapshots.rosbag.auto_cleanup': True}) as fm:
                 stored = {code: self.record(fm, code, 2) for code in ('DEG_A', 'DEG_B', 'DEG_C')}
@@ -1188,10 +1191,11 @@ class TestRosbagQuota(RetentionCase):
                 mark = fm.mark()
                 self.assertTrue(self.client.clear('DEG_B').success)
                 self.assertIsNotNone(
-                    fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'DEG_B'", since=mark),
+                    fm.wait_line(r"Fault 'DEG_B' cleared; keeping its recordings", since=mark),
                     fm.output()[-3000:])
-                self.assert_recording_gone('DEG_B', stored['DEG_B'])
-                self.assert_recording_present('DEG_A', stored['DEG_A'])
+                self.assertEqual(fm.count_lines(r'Auto-cleanup: deleted bag file', since=mark), 0)
+                for code, bag in stored.items():
+                    self.assert_recording_present(code, bag)
 
     @staticmethod
     def message_times_ns(bag_path):

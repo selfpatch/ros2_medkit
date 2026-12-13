@@ -319,6 +319,7 @@ class FaultStorage {
   /// Get a single fault by fault_code
   /// @param fault_code The fault code to look up
   /// @return The fault, or nullopt when the storage holds no fault with this code
+  /// @throws std::exception when the read fails; a failed read never returns nullopt
   virtual std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const = 0;
 
   /// Clear a fault by fault_code (manual acknowledgment). Drops the fault's per-topic snapshots;
