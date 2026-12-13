@@ -255,7 +255,11 @@ void count_create_failures(const rcutils_log_location_t * location, int severity
     char buf[512];
     va_list copy;
     va_copy(copy, *args);
+    // The format comes from the logging call site. clang reports -Wformat-nonliteral here, GCC does not.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
     std::vsnprintf(buf, sizeof(buf), format, copy);
+#pragma GCC diagnostic pop
     va_end(copy);
     const std::string line(buf);
     const auto start = line.find("subscription for '");
@@ -280,6 +284,10 @@ struct CreateFailureLogCapture {
   ~CreateFailureLogCapture() {
     rcutils_logging_set_output_handler(g_previous_handler);
   }
+  CreateFailureLogCapture(const CreateFailureLogCapture &) = delete;
+  CreateFailureLogCapture & operator=(const CreateFailureLogCapture &) = delete;
+  CreateFailureLogCapture(CreateFailureLogCapture &&) = delete;
+  CreateFailureLogCapture & operator=(CreateFailureLogCapture &&) = delete;
   std::map<std::string, int> counts() const {
     std::lock_guard<std::mutex> lock(g_create_failure_mutex);
     return g_create_failure_errors;
