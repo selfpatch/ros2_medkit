@@ -144,18 +144,24 @@ parameter list and recording lifecycle.
 #### Rosbag Retention Rules
 
 `snapshots.rosbag.retention.*` sets a `priority` (0-1000), an `over_quota` choice (`keep` or `drop`), a
-`max_bags` cap and `keep_first` per fault, from four levels: fault code, the first matching pattern of
+`max_bags` cap, `keep_first`, `on_healed` and `on_cleared` (`keep` or `delete`) per fault, from four levels: fault code, the first matching pattern of
 `pattern_order`, severity, defaults. They are read at startup and validated. Each fault code keeps at most its
 rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
 `max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
-the fault code still stored. With `auto_cleanup`, a clear deletes a fault's recordings only when its `max_bags`
-is 1. A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
+the fault code still stored. A heal deletes a fault's recordings with `on_healed: delete` (default `keep`; HEALED
+needs `healing_enabled: true`) and then ends its recapture cooldown, so the next confirmation records again. A
+clear deletes them with `on_cleared: delete` and keeps them with `on_cleared: keep`; without `on_cleared`, a clear
+with `auto_cleanup` deletes them only when the fault's `max_bags` is 1. A fault the startup turns from HEALED into
+CLEARED, because healing is now disabled, loses its recordings only with an explicit `on_cleared: delete`. A
+recording made before such a delete never survives it, also when the fault fails again before the recording is
+stored; a burst's shared recording loses only that fault's link. If the removal fails, the stored recordings stay until a space limit or a later status change removes them.
+A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
 before healed before active, then a recording `keep_first` protects after the others, then oldest. A recording
 that still does not fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and
 deletes nothing.
 A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
 the next fault). With an invalid configuration the quota is a hard stop for new recordings, nothing is
-evicted for it, no per-fault cap is applied and a clear removes no recording. Without any retention parameter the quota evicts the oldest recordings first.
+evicted for it, no per-fault cap is applied, a clear removes no recording. Without any retention parameter the quota evicts the oldest recordings first.
 A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
 running without the rules, with the quota as a hard stop for new recordings, and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
 `config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
@@ -604,11 +610,12 @@ and some of them build an `rclcpp::Clock`.
   the clamps and fallbacks and returns the lines to log as `ConfigNotice` values;
 - `core::build_core_parts()`: opens the storage and the audit log, loads the threshold and
   correlation files. It throws when the storage or the audit log cannot be opened.
-  `core::reclassify_stale_healed()` is the startup pass for stale HEALED rows;
+  `core::reclassify_stale_healed()` is the startup pass for stale HEALED rows and returns the codes it changed;
 - `core::FaultManagerCore`: `report`, `clear`, `list`, `get`, `list_for_entity`, `record_transition`
   and `tick`. These calls run under one internal mutex.
 - `core::RosbagRetention`: every rosbag retention decision (the per-fault cap, the storage quota with
-  the retention rules, the open-time quota check, the clear and the stale-row cleanup) on top of `FaultStorage::apply_rosbag_changes`. It returns
+  the retention rules, the open-time quota check, the clear, the heal, the startup reclassification and the
+  stale-row cleanup) on top of `FaultStorage::apply_rosbag_changes`. It returns
   the directories to remove and never removes one itself.
 
 The core reaches the outside through four interfaces. The ROS adapter implements them.
@@ -616,7 +623,7 @@ The core reaches the outside through four interfaces. The ROS adapter implements
 | Interface | Role |
 | --- | --- |
 | `core::EventSink` | `publish()` receives every fault event the core emits. |
-| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()` and `on_cleared()` notify the capture side. |
+| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()`, `on_cleared()` and `on_healed()` notify the capture side; `on_healed()` returns whether the heal deletes the fault's recordings, and then the core ends the fault's recapture cooldown. |
 | `core::WallClock` | `now_ns()` returns nanoseconds since the Unix epoch. |
 | `core::LogSink` | `log()` receives the log lines. |
 

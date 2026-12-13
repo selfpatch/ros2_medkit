@@ -82,6 +82,25 @@ const char * over_quota_name(OverQuota value) {
   return value == OverQuota::kDrop ? "drop" : "keep";
 }
 
+const char * status_action_name(StatusAction value) {
+  return value == StatusAction::kDelete ? "delete" : "keep";
+}
+
+/// Applies a keep or delete value to @p slot, or adds the reason it is invalid to @p errors.
+void set_status_action(const std::string & key, const std::string & field, const ParamValue & value,
+                       std::optional<StatusAction> & slot, std::vector<std::string> & errors) {
+  const auto * text = std::get_if<std::string>(&value);
+  if (text == nullptr) {
+    errors.push_back(key + ": " + field + " must be a string (keep or delete), got " + type_name(value));
+  } else if (*text == "keep") {
+    slot = StatusAction::kKeep;
+  } else if (*text == "delete") {
+    slot = StatusAction::kDelete;
+  } else {
+    errors.push_back(key + ": " + field + " must be keep or delete, got '" + *text + "'");
+  }
+}
+
 /// Applies a field value to @p rule, or adds the reason it is invalid to @p errors.
 void set_field(const std::string & key, const std::string & field, const ParamValue & value, RetentionRule & rule,
                std::vector<std::string> & errors) {
@@ -122,15 +141,20 @@ void set_field(const std::string & key, const std::string & field, const ParamVa
     } else {
       rule.keep_first = *flag;
     }
+  } else if (field == "on_healed") {
+    set_status_action(key, field, value, rule.on_healed, errors);
+  } else if (field == "on_cleared") {
+    set_status_action(key, field, value, rule.on_cleared, errors);
   } else if (field == "match") {
     errors.push_back(key + ": match is only valid under patterns.<label>");
   } else {
-    errors.push_back(key + ": unknown field '" + field + "' (known: priority, over_quota, max_bags, keep_first)");
+    errors.push_back(key + ": unknown field '" + field +
+                     "' (known: priority, over_quota, max_bags, keep_first, on_healed, on_cleared)");
   }
 }
 
 bool sets_any(const RetentionRule & rule) {
-  return rule.priority || rule.over_quota || rule.max_bags || rule.keep_first;
+  return rule.priority || rule.over_quota || rule.max_bags || rule.keep_first || rule.on_healed || rule.on_cleared;
 }
 
 void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
@@ -156,6 +180,14 @@ void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
   if (rule.keep_first) {
     sep();
     out << "keep_first=" << (*rule.keep_first ? "true" : "false");
+  }
+  if (rule.on_healed) {
+    sep();
+    out << "on_healed=" << status_action_name(*rule.on_healed);
+  }
+  if (rule.on_cleared) {
+    sep();
+    out << "on_cleared=" << status_action_name(*rule.on_cleared);
   }
 }
 
@@ -313,6 +345,18 @@ ResolvedRule RetentionPolicy::resolve(const std::string & fault_code, uint8_t se
   for (const RetentionRule * level : levels) {
     if (level->keep_first) {
       rule.keep_first = *level->keep_first;
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->on_healed) {
+      rule.on_healed = *level->on_healed;
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->on_cleared) {
+      rule.on_cleared = level->on_cleared;
       break;
     }
   }
