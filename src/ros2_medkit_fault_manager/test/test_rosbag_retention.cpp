@@ -194,6 +194,54 @@ class FailingPolicyReadStorage : public InMemoryFaultStorage {
   bool fail_apply{false};
 };
 
+/// Counts every fault and rosbag read the retention can make.
+class CountingReadStorage : public InMemoryFaultStorage {
+ public:
+  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_fault(fault_code);
+  }
+  bool contains(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::contains(fault_code);
+  }
+  std::vector<fd::FaultRecord> list_faults(bool filter_by_severity, uint8_t severity,
+                                           const std::vector<std::string> & statuses) const override {
+    ++reads;
+    return InMemoryFaultStorage::list_faults(filter_by_severity, severity, statuses);
+  }
+  std::vector<fd::FaultRecord> get_all_faults() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_all_faults();
+  }
+  std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_file(fault_code);
+  }
+  std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_files(fault_code);
+  }
+  std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_files_by_recording(recording_id);
+  }
+  size_t get_total_rosbag_storage_bytes() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_total_rosbag_storage_bytes();
+  }
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_all_rosbag_files();
+  }
+  std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override {
+    ++reads;
+    return InMemoryFaultStorage::list_rosbags_for_entity(entity_fqn);
+  }
+
+  mutable size_t reads = 0;
+};
+
 /// Keeps every line it is given.
 class CapturingLogSink : public ros2_medkit_fault_manager::core::LogSink {
  public:
@@ -578,6 +626,69 @@ TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {
     EXPECT_NE(outcome.error.find("apply failed"), std::string::npos) << outcome.error;
     EXPECT_FALSE(sink.has("Failed to enforce the rosbag storage limit")) << "a store that failed claimed a fallback";
   }
+}
+
+TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
+  // The read count is not observable outside the process: one list call must not cost one
+  // storage transaction per recording.
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.priority"] = int64_t{10};
+  params["severity.ERROR.priority"] = int64_t{50};
+  params["severity.CRITICAL.priority"] = int64_t{900};
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  const auto policy = std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+  const std::vector<std::pair<std::string, uint8_t>> faults = {
+      {"F_WARN", fd::severity::kWarn}, {"F_ERROR", fd::severity::kError}, {"F_CRITICAL", fd::severity::kCritical}};
+
+  // Every fault code is linked in both runs: recording 0 links all of them, the others one each.
+  const auto reads_for = [&](size_t recordings) {
+    CountingReadStorage storage;
+    for (const auto & fault : faults) {
+      storage.report_fault_event(fault.first, fd::ReportKind::kFailed, fault.second, "reads", "/node", 1000,
+                                 DebounceConfig{});
+    }
+    std::vector<RosbagFileInfo> rows;
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < recordings; ++i) {
+      const std::string id = "fault_rec_" + std::to_string(i);
+      ids.push_back(id);
+      for (size_t f = 0; f < faults.size(); ++f) {
+        if (i == 0 || i % faults.size() == f) {
+          RosbagFileInfo row;
+          row.fault_code = faults[f].first;
+          row.file_path = "/bags/" + id;
+          row.recording_id = id;
+          row.format = "mcap";
+          row.size_bytes = 1024;
+          row.created_at_ns = static_cast<int64_t>(1000 + i);
+          rows.push_back(row);
+        }
+      }
+    }
+    seed_rosbag_rows(storage, rows);
+    RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy);
+
+    storage.reads = 0;
+    const auto priorities = retention.recording_priorities(ids);
+    const size_t reads = storage.reads;
+
+    EXPECT_EQ(priorities.size(), ids.size());
+    for (const auto & id : ids) {
+      const auto found = priorities.find(id);
+      EXPECT_NE(found, priorities.end()) << id;
+      if (found != priorities.end()) {
+        EXPECT_EQ(found->second, retention.recording_priority(id)) << id;
+      }
+    }
+    return reads;
+  };
+
+  const size_t one = reads_for(1);
+  const size_t fifty = reads_for(50);
+  EXPECT_EQ(one, fifty) << "reads grow with the number of recordings";
+  EXPECT_GT(one, 0u);
 }
 
 }  // namespace

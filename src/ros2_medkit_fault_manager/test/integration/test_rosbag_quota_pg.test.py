@@ -43,6 +43,7 @@ from rosbag_fm_harness import bag_dirs, MESSAGE_SIZE, MIB, RetentionCase, rules 
 REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
 LISTED = r'ListRosbags returned \d+ rosbags for entity'
 POLL_SEC = 0.05
+RULE_PRIORITY = 42
 # The statement of a quota eviction; its parameter, sent in the same write, names the recording.
 EVICTION = b'DELETE FROM rosbag_files WHERE recording_id'
 # Server delay per reply while the proxy is slow. A sweep of SWEEP_RECORDINGS evictions then lasts
@@ -306,7 +307,18 @@ class TestRosbagQuotaPostgres(RetentionCase):
 
     def test_stale_row_removal_loses_the_connection(self):
         """A stale-row removal that loses the connection keeps the rows; the listing answers."""
-        with self.fm_run() as fm:
+        answer = self.check_stale_row_removal_loses_the_connection()
+        self.assertEqual(list(answer.priorities), [0])
+
+    def test_stale_row_removal_loses_the_connection_with_rules(self):
+        """With retention rules the listing reads priorities; a lost cleanup does not fail it."""
+        answer = self.check_stale_row_removal_loses_the_connection(
+            **rules({'defaults.priority': RULE_PRIORITY}))
+        self.assertEqual(list(answer.priorities), [RULE_PRIORITY])
+
+    def check_stale_row_removal_loses_the_connection(self, **overrides):
+        """List two stale recordings and a healthy one while the cleanup loses the connection."""
+        with self.fm_run(**overrides) as fm:
             stale = [self.record(fm, code, 1) for code in ('LOCKED_A', 'LOCKED_B')]
             healthy = self.record(fm, 'HEALTHY_A', 1)
             for path in stale:
@@ -339,3 +351,4 @@ class TestRosbagQuotaPostgres(RetentionCase):
             self.assertEqual(kept, [('LOCKED_A', stale[0]), ('LOCKED_B', stale[1]),
                                     ('HEALTHY_A', healthy)])
             self.assertEqual(self.stored_rows(), kept)
+        return answer

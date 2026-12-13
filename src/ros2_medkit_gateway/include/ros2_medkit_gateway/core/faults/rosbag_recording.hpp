@@ -17,8 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
+
+#include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -47,8 +50,30 @@ std::optional<std::size_t> parse_recording_file_index(const std::string & text);
 std::optional<std::string> recording_file_path(const std::string & recording_path, const std::string & manifest_text,
                                                std::size_t index);
 
+/// Whether @p scope holds the fault manager's own FQN. That entity lists and downloads every recording.
+bool scope_holds_fault_manager(const FaultManager & fault_manager, const std::set<std::string> & scope);
+
+enum class RecordingScope {
+  kInScope,
+  kNotInScope,
+  /// No attached fault matched, and at least one fault read got no answer.
+  kUnavailable,
+};
+
+/// Whether a recording attached to @p fault_codes downloads under an entity whose fault sources are
+/// @p scope. In scope when the scope holds the fault manager's FQN, or when an attached fault passes the
+/// list's rule (fault_reported_by_any()) or the fault route's rule (fault_in_source_scope()): every URL
+/// the list or a fault route shows downloads, and nothing else. Every rosbag download route uses it.
+RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
+                               const std::set<std::string> & scope);
+
+/// The rosbag rows of an entity whose fault sources are @p source_filters, as `{"rosbags": [...]}`.
+/// One list call with all_recordings when the filters hold the fault manager's FQN, else one call per
+/// filter. The first failed call is returned as it is.
+FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<std::string> & source_filters);
+
 enum class RecordingLookupStatus {
-  /// The recording exists and one of its faults is in the entity's scope.
+  /// The recording exists and recording_scope() puts it in the entity's scope.
   kFound,
   /// The fault manager answered and holds no recording with this id.
   kNotFound,

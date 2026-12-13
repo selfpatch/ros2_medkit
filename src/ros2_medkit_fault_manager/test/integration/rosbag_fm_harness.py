@@ -366,9 +366,10 @@ class FaultManagerClient:
         request.recording_id = recording_id
         return self._call(GetRosbag, 'get_rosbag', request)
 
-    def list_rosbags(self, entity=SOURCE_ID):
+    def list_rosbags(self, entity=SOURCE_ID, all_recordings=False):
         request = ListRosbags.Request()
         request.entity_fqn = entity
+        request.all_recordings = all_recordings
         return self._call(ListRosbags, 'list_rosbags', request)
 
     def _wait_for_subscription_count(self, reached, what):

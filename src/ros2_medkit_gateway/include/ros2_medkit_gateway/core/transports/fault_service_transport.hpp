@@ -58,7 +58,12 @@ class FaultServiceTransport {
 
   virtual FaultResult get_rosbag(const std::string & fault_code) = 0;
 
-  virtual FaultResult list_rosbags(const std::string & entity_fqn) = 0;
+  /// The rosbag rows of faults that @p entity_fqn reported, each with its recording's `priority`.
+  /// With @p all_recordings, every stored row; @p entity_fqn is then ignored.
+  virtual FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings) = 0;
+
+  /// FQN of the fault manager node these services belong to, for example `/fault_manager`.
+  virtual std::string fault_manager_fqn() const = 0;
 
   virtual bool wait_for_services(std::chrono::duration<double> timeout) = 0;
 
