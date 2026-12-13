@@ -134,7 +134,7 @@ PgFaultStorage::PgFaultStorage(const std::string & conn_info, const int max_retr
   // later connection round succeeds. An SQL error while creating the schema is a wrong
   // configuration and propagates.
   try {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<FifoMutex> lock(mutex_);
     run_in_transaction("initialize_schema", [](pqxx::work &) {});
   } catch (const IgnorableConnectionException & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, "postgres_fault_storage",
@@ -189,7 +189,7 @@ void PgFaultStorage::fail_round(const std::string & error) const {
 }
 
 bool PgFaultStorage::connected() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   return db_conn_ && db_conn_->is_open();
 }
 
@@ -307,12 +307,12 @@ auto PgFaultStorage::run_in_transaction(const char * what, Fn && fn,
 }
 
 void PgFaultStorage::set_debounce_config(const DebounceConfig & config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   config_ = config;
 }
 
 DebounceConfig PgFaultStorage::get_debounce_config() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   return config_;
 }
 
@@ -584,7 +584,7 @@ std::string PgFaultStorage::serialize_json_array(const std::vector<std::string> 
 bool PgFaultStorage::report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
                                         const std::string & description, const std::string & source_id,
                                         int64_t timestamp_ns, const DebounceConfig & config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   // Only a FAILED report can write two rows (fault row and near-miss row) and
   // both have to land together: written separately, a failure on the second would
@@ -749,7 +749,7 @@ bool PgFaultStorage::report_fault_event_locked(const std::string & fault_code, f
 
 std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity, uint8_t severity,
                                                          const std::vector<std::string> & statuses) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   // Determine which statuses to include
   std::set<std::string> status_filter;
@@ -800,7 +800,7 @@ std::vector<fd::FaultRecord> PgFaultStorage::list_faults(bool filter_by_severity
 }
 
 std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_fault", [&](pqxx::work & tx) -> std::optional<fd::FaultRecord> {
     auto res = execute(tx,
@@ -828,7 +828,7 @@ std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const std::string & fau
 }
 
 bool PgFaultStorage::clear_fault(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   std::optional<int64_t> transaction_id;
   try {
@@ -860,7 +860,7 @@ bool PgFaultStorage::clear_fault(const std::string & fault_code) {
 }
 
 FaultStorage::CommitStatus PgFaultStorage::commit_status(int64_t transaction_id) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("commit_status", [&](pqxx::work & tx) {
     const auto res = execute(tx, "SELECT txid_status($1)", transaction_id);
@@ -879,7 +879,7 @@ FaultStorage::CommitStatus PgFaultStorage::commit_status(int64_t transaction_id)
 }
 
 std::vector<std::string> PgFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("reclassify_healed_as_cleared", [&](pqxx::work & tx) {
     // Collect the codes that will flip first so the caller can audit each one. Codes the
@@ -909,7 +909,7 @@ std::vector<std::string> PgFaultStorage::reclassify_healed_as_cleared(const Keep
 }
 
 size_t PgFaultStorage::size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("size", [&](pqxx::work & tx) {
     auto res = execute(tx, "SELECT COUNT(*) AS sz FROM faults");
@@ -918,7 +918,7 @@ size_t PgFaultStorage::size() const {
 }
 
 bool PgFaultStorage::contains(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("contains", [&](pqxx::work & tx) {
     auto res = execute(tx, "SELECT 1 FROM faults WHERE fault_code = $1 LIMIT 1", fault_code);
@@ -927,7 +927,7 @@ bool PgFaultStorage::contains(const std::string & fault_code) const {
 }
 
 std::vector<std::string> PgFaultStorage::check_time_based_confirmation(int64_t now_ns) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   if (config_.auto_confirm_after_sec <= 0.0) {
     return {};  // Time-based confirmation disabled
@@ -958,17 +958,17 @@ std::vector<std::string> PgFaultStorage::check_time_based_confirmation(int64_t n
 }
 
 void PgFaultStorage::set_max_snapshots_per_fault(size_t max_count) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   max_snapshots_per_fault_ = max_count;
 }
 
 void PgFaultStorage::set_retain_snapshots_on_clear(bool retain) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   retain_snapshots_on_clear_ = retain;
 }
 
 bool PgFaultStorage::retains_snapshots_on_clear() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   return retain_snapshots_on_clear_;
 }
 
@@ -980,7 +980,7 @@ void PgFaultStorage::store_snapshots(const std::vector<SnapshotData> & snapshots
   if (snapshots.empty()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   const std::string & fault_code = snapshots.front().fault_code;
 
@@ -1031,7 +1031,7 @@ void PgFaultStorage::store_snapshots(const std::vector<SnapshotData> & snapshots
 
 std::vector<SnapshotData> PgFaultStorage::get_snapshots(const std::string & fault_code,
                                                         const std::string & topic_filter) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   std::string sql =
       "SELECT fault_code, topic, message_type, data, captured_at_ns, capture_id FROM snapshots WHERE fault_code = $1";
@@ -1062,7 +1062,7 @@ std::vector<SnapshotData> PgFaultStorage::get_snapshots(const std::string & faul
 }
 
 int64_t PgFaultStorage::get_max_capture_id() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_max_capture_id", [&](pqxx::work & tx) {
     // Global, not per fault: the counter that mints these is global, and seeding it
@@ -1074,7 +1074,7 @@ int64_t PgFaultStorage::get_max_capture_id() const {
 }
 
 void PgFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   run_in_transaction("store_freeze_frame", [&](pqxx::work & tx) {
     // Keyed by fault_code (PRIMARY KEY): a re-confirm replaces the previous frame.
@@ -1087,7 +1087,7 @@ void PgFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
 }
 
 std::optional<FreezeFrameData> PgFaultStorage::get_freeze_frame(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_freeze_frame", [&](pqxx::work & tx) -> std::optional<FreezeFrameData> {
     auto res =
@@ -1104,7 +1104,7 @@ std::optional<FreezeFrameData> PgFaultStorage::get_freeze_frame(const std::strin
 }
 
 size_t PgFaultStorage::set_max_near_misses_per_fault(size_t max_count) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
   max_near_misses_per_fault_ = max_count;
 
   // 0 and any bound past what PostgreSQL can hold both mean "keep everything". Binding SIZE_MAX
@@ -1160,7 +1160,7 @@ void PgFaultStorage::record_near_miss_locked(const std::string & fault_code, int
 }
 
 std::vector<NearMissRecord> PgFaultStorage::get_near_misses(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_near_misses", [&](pqxx::work & tx) {
     auto res = execute(tx,
@@ -1185,60 +1185,9 @@ std::vector<NearMissRecord> PgFaultStorage::get_near_misses(const std::string & 
   });
 }
 
-void PgFaultStorage::set_max_rosbags_per_fault(size_t max_count) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  max_rosbags_per_fault_ = max_count;
-}
-
-void PgFaultStorage::store_rosbag_file(const RosbagFileInfo & info) {
-  // Routed through the batch path deliberately: with a per-fault cap a single
-  // store is insert + trim, i.e. several statements that must share one
-  // transaction and one post-commit unlink pass.
-  store_rosbag_files({info});
-}
-
-void PgFaultStorage::store_rosbag_files(const std::vector<RosbagFileInfo> & infos) {
-  if (infos.empty()) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  // One transaction for the whole burst: a crash mid-store must not leave some
-  // faults of the shared recording without their lookup row. Evicted bags are
-  // unlinked only after COMMIT - a ROLLBACK (PostgreSQL transaction abort) resurrects the rows, which must keep
-  // pointing at bags that still exist.
-  const std::vector<std::string> evicted = run_in_transaction("store_rosbag_files", [&](pqxx::work & tx) {
-    std::vector<std::string> paths;
-    for (const auto & info : infos) {
-      auto evicted_paths = store_rosbag_file_locked(info, tx);
-      paths.insert(paths.end(), std::make_move_iterator(evicted_paths.begin()),
-                   std::make_move_iterator(evicted_paths.end()));
-    }
-    return paths;
-  });
-
-  // Referencing is re-checked on the committed state, not on the state each
-  // eviction saw: two faults of one burst can link the same bag, and a row-by-row
-  // check inside the loop would find it still held by a sibling that a later
-  // iteration then evicts, leaking the directory.
-  const std::set<std::string> unique_paths(evicted.begin(), evicted.end());
-  for (const auto & path : unique_paths) {
-    try {
-      if (path_referenced(path)) {
-        continue;
-      }
-    } catch (const std::exception & e) {
-      continue;  // The rows are already committed, so keep the directory.
-    }
-
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-}
-
 RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & changes) {
   check_rosbag_change_set(changes);
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   RosbagApplyResult result;
   result.orphaned_paths = run_in_transaction("apply_rosbag_changes", [&](pqxx::work & tx) {
@@ -1283,50 +1232,6 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
   return result;
 }
 
-std::vector<std::string> PgFaultStorage::store_rosbag_file_locked(const RosbagFileInfo & info, pqxx::work & tx) {
-  RosbagFileInfo row = info;
-  if (row.recording_id.empty()) {
-    row.recording_id = rosbag_recording_id(row.file_path);
-  }
-
-  // Upserts on idx_rosbag_files_fault_path, i.e. on the (fault, recording) link.
-  // Re-storing the SAME link refreshes it; a link to a DIFFERENT recording is a new
-  // row now, which is the feature. Nothing is unlinked here - byte lifetime is the
-  // cap's business below, and the caller's, after the commit.
-  //
-  // ON CONFLICT DO UPDATE keeps the row's identity, so a refresh does not move the
-  // link to the end of the id order. Every read below breaks created_at_ns ties by
-  // id, and the in-memory backend keeps its sequence number across a refresh, so a
-  // delete-and-reinsert would put the two backends in a different order for a
-  // re-stored row inside a tie group.
-  execute(tx,
-          "INSERT INTO rosbag_files "
-          "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
-          "VALUES ($1, $2, $3, $4, $5, $6, $7) "
-          "ON CONFLICT (fault_code, file_path) DO UPDATE SET "
-          "recording_id = EXCLUDED.recording_id, format = EXCLUDED.format, "
-          "duration_sec = EXCLUDED.duration_sec, size_bytes = EXCLUDED.size_bytes, "
-          "created_at_ns = EXCLUDED.created_at_ns",
-          row.fault_code, row.recording_id, row.file_path, row.format, row.duration_sec,
-          static_cast<int64_t>(row.size_bytes), row.created_at_ns);
-
-  if (max_rosbags_per_fault_ == 0) {
-    return {};  // unlimited per fault; only the global byte quota bounds this
-  }
-
-  auto res =
-      execute(tx,
-              "DELETE FROM rosbag_files WHERE fault_code = $1 AND id NOT IN "
-              "(SELECT id FROM rosbag_files WHERE fault_code = $1 ORDER BY created_at_ns DESC, id DESC LIMIT $2) "
-              "RETURNING file_path",
-              row.fault_code, static_cast<int64_t>(max_rosbags_per_fault_));
-
-  std::set<std::string> evicted;
-  for (const auto & r : res) {
-    evicted.insert(r["file_path"].as<std::string>());
-  }
-  return {evicted.begin(), evicted.end()};
-}
 namespace {
 
 /// Shared projection so every rosbag read decodes the same column order.
@@ -1348,7 +1253,7 @@ constexpr const char * kRosbagColumns =
 }  // namespace
 
 std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_files", [&](pqxx::work & tx) {
     auto res = execute(tx,
@@ -1365,7 +1270,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files(const std::string &
 }
 
 std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files_by_recording(const std::string & recording_id) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_files_by_recording", [&](pqxx::work & tx) {
     auto res = execute(tx,
@@ -1381,44 +1286,8 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files_by_recording(const 
   });
 }
 
-size_t PgFaultStorage::delete_rosbag_recording(const std::string & recording_id) {
-  // An empty id is not a recording that happens to be unnamed, it is a row whose
-  // backfill did not finish. Matching on it would take every such row of every
-  // fault with one DELETE, and evict_bags_over_quota calls this with whatever the
-  // row held.
-  if (recording_id.empty()) {
-    return 0;
-  }
-
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  auto outcome =
-      run_in_transaction("delete_rosbag_recording", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
-        // DELETE ... RETURNING reads and deletes the rows in one statement.
-        auto res = execute(tx, "DELETE FROM rosbag_files WHERE recording_id = $1 RETURNING file_path", recording_id);
-        std::set<std::string> paths;
-        for (const auto & r : res) {
-          paths.insert(r["file_path"].as<std::string>());
-        }
-        return {paths, static_cast<size_t>(res.affected_rows())};
-      });
-
-  for (const auto & path : outcome.first) {
-    try {
-      if (path_referenced(path)) {
-        continue;  // another recording writes into the same directory - leave it
-      }
-    } catch (const std::exception & e) {
-      continue;  // The rows are already committed, so keep the directory.
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  return outcome.second;
-}
-
 std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string & fault_code) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_file", [&](pqxx::work & tx) -> std::optional<RosbagFileInfo> {
     // ORDER BY is load-bearing now that a fault can hold several recordings. Without
@@ -1437,94 +1306,8 @@ std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string 
   });
 }
 
-bool PgFaultStorage::delete_rosbag_file(const std::string & fault_code) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  auto outcome =
-      run_in_transaction("delete_rosbag_file", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, bool> {
-        // Row first, file after. Deleting the bag before its row would, on a failed
-        // DELETE, leave a surviving row pointing at a directory that is gone -
-        // unreadable for good, and still charged against the storage quota, which sums
-        // rows. This way the worst case is an orphaned directory instead.
-        auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 RETURNING file_path", fault_code);
-        // Every path, not the first one: a fault holds as many recordings as its cap
-        // allows, and reading one row would unlink one bag and leak the rest - rows gone,
-        // directories left behind, uncounted by a quota that sums rows.
-        std::set<std::string> paths;
-        for (const auto & r : res) {
-          paths.insert(r["file_path"].as<std::string>());
-        }
-        return {paths, res.affected_rows() > 0};
-      });
-
-  for (const auto & path : outcome.first) {
-    try {
-      if (path_referenced(path)) {
-        continue;
-      }
-    } catch (const std::exception & e) {
-      continue;  // The rows are already committed, so keep the directory.
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    // Ignore errors - file may already be deleted
-  }
-
-  return outcome.second;
-}
-
-size_t PgFaultStorage::delete_rosbag_files(const std::vector<std::string> & fault_codes) {
-  if (fault_codes.empty()) {
-    return 0;
-  }
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  // Rows go first, in one transaction, and the files only after the commit: a
-  // crash mid-delete leaves at worst an orphaned directory, never a row whose
-  // bag is already gone.
-  auto outcome =
-      run_in_transaction("delete_rosbag_files", [&](pqxx::work & tx) -> std::pair<std::set<std::string>, size_t> {
-        std::set<std::string> paths;
-        size_t deleted = 0;
-        for (const auto & code : fault_codes) {
-          // RETURNING gives every path this code held, not just the first: one fault
-          // code can name several recordings now, and the sweep must be able to
-          // reclaim every one of their bags.
-          auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 RETURNING file_path", code);
-          for (const auto & r : res) {
-            paths.insert(r["file_path"].as<std::string>());
-          }
-          if (res.affected_rows() > 0) {
-            ++deleted;
-          }
-        }
-        return {paths, deleted};
-      });
-
-  for (const auto & path : outcome.first) {
-    try {
-      if (path_referenced(path)) {
-        continue;
-      }
-    } catch (const std::exception & e) {
-      continue;  // The rows are already committed, so keep the directory.
-    }
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    // Ignore errors - file may already be deleted
-  }
-  return outcome.second;
-}
-
-bool PgFaultStorage::path_referenced(const std::string & file_path) const {
-  return run_in_transaction("path_referenced", [&](pqxx::work & tx) {
-    auto res = execute(tx, "SELECT COUNT(*) AS n FROM rosbag_files WHERE file_path = $1", file_path);
-    return !res.empty() && res[0]["n"].as<int64_t>() > 0;
-  });
-}
-
 size_t PgFaultStorage::get_total_rosbag_storage_bytes() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   // Sum per bag, not per fault: one recording can back a burst of correlated
   // faults, and double-counting it would evict bags that still fit the quota.
@@ -1538,7 +1321,7 @@ size_t PgFaultStorage::get_total_rosbag_storage_bytes() const {
 }
 
 std::vector<RosbagFileInfo> PgFaultStorage::get_all_rosbag_files() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_all_rosbag_files", [&](pqxx::work & tx) {
     auto res = execute(tx,
@@ -1562,7 +1345,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_all_rosbag_files() const {
 }
 
 std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("list_rosbags_for_entity", [&](pqxx::work & tx) {
     auto res = execute(
@@ -1591,7 +1374,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
 }
 
 std::vector<fd::FaultRecord> PgFaultStorage::get_all_faults() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_all_faults", [&](pqxx::work & tx) {
     auto res = execute(tx,

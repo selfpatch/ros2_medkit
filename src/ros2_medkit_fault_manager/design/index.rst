@@ -305,12 +305,13 @@ statement, or one that a read decides, in ``BEGIN IMMEDIATE`` ... ``COMMIT`` and
 throw; a call that will not write (a heal heartbeat for a fault that is not stored or is cleared,
 a confirmation pass with nothing due) takes no write lock. The SQLite schema setup and its
 migrations are one transaction too, so a startup that fails part way leaves the file as it was.
-PostgreSQL runs each method in one ``run_in_transaction``. The in-memory storage changes its state
+PostgreSQL runs each method in one ``run_in_transaction``, on one connection that a ``FifoMutex``
+grants in the order the calls ask for it: a thread that calls in a loop, such as a quota sweep, cannot
+keep a waiting call out for more than its current call. The in-memory storage changes its state
 only in steps that cannot throw, or puts it back. A read that fails throws too: an empty result
 or ``nullopt`` means that nothing matches, never that the read failed. In SQLite,
 ``SqliteStatement::step_row()`` makes every read tell ``SQLITE_DONE`` from an error. A failed
-check whether a bag is still referenced throws too; a mutator that unlinks after its commit keeps
-the directory then. The audit log follows the same rule with ``Stmt::step_row()``: a failed read
+check whether a bag is still referenced throws too, and the change set rolls back. The audit log follows the same rule with ``Stmt::step_row()``: a failed read
 of the chain head stops the start, a failed read in the rotation counts as a rotation failure, and
 ``read()``, ``record_count()`` and ``verify()`` throw instead of answering.
 
@@ -381,7 +382,8 @@ the reason, ``accepted=false`` for ``ReportFault``, an empty list for ``ListFaul
 wrapper logs it; the timer keeps running and its next tick runs the job again. So a storage error
 never leaves an executor callback, and the process keeps serving. ``AuditFailClosedError``, thrown
 when ``audit_log.fail_closed`` is set and an audit append fails, passes both wrappers and ends the
-process. The capture pool and the rosbag store thread catch every exception in their own loops.
+process. The capture pool, the rosbag store thread and the retention worker catch every exception in
+their own loops.
 
 Fault Aggregation
 ~~~~~~~~~~~~~~~~~
@@ -638,12 +640,81 @@ in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`
 unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
 removed, once, so the caller decides what happens to the directory. A throw leaves every row as
 it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
-under the mutex in memory. A failed reference check keeps the directory: here it throws, and in
-the mutators that unlink after their commit the directory stays (SQLite logs a warning).
+under the mutex in memory. A failed reference check throws, so no path is reported orphaned and the
+directory stays.
 
 A set must not insert and remove the same link, directly or through ``remove_recordings`` of an
 inserted row's recording id. The call throws ``std::invalid_argument`` before it changes a row.
 With that rule, applying a set twice leaves the same rows and the second call returns no
 orphaned paths.
 
-Production code does not call it yet. The six existing rosbag mutators keep serving the node.
+It is the only write of the rosbag rows. The retention below makes every decision on top of it.
+
+Rosbag retention
+""""""""""""""""
+
+``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex
+except the quota sweep:
+
+- ``store``: drops the rows of faults the storage holds as cleared (``auto_cleanup`` with a
+  ``max_bags_per_fault`` of 1), applies the per-fault cap in the same change set as the insert,
+  then the quota. One hold covers the check, the cap and the insert, so a clear finds the store
+  either before its check or after its insert. A new row that loses the cap is not inserted, and
+  its directory is removed like any other the cap frees. The quota runs after the hold: each
+  eviction is one atomic apply, and a clear may land between two. A clear on the core mutex so
+  waits for one store's hold, never for a sweep; on PostgreSQL each of its storage calls waits for at
+  most the sweep's current call. With PostgreSQL that hold is one fault read and
+  one rosbag read per fault code of the recording, plus one apply. The sweep reads the total
+  again before each eviction, so the space a clear freed meanwhile saves recordings: one more
+  total read per eviction, and one that ends the sweep.
+- ``on_fault_cleared``: removes every row of a cleared fault. ``RosbagCapture`` decides whether a
+  clear removes recordings at all.
+- ``forget_recording``: removes the rows of a recording whose directory is gone, for
+  ``GetRosbag`` and ``ListRosbags``. The node builds the retention also with rosbag capture off,
+  so this cleanup runs then too. When the storage refuses the removal or loses the connection, the
+  rows stay and the node logs a warning: ``GetRosbag`` still answers that the file is missing, and
+  ``ListRosbags`` answers with every recording that is on disk and without the stale ones. After
+  one refused removal a listing tries no other, so it waits on a failing storage once. The next
+  lookup tries again.
+
+Lock order: the caller's outer locks (the node's rosbag mutex on the inline store path, the core
+mutex on the clear path), then the retention mutex, then the storage's own lock. Under the
+retention mutex only storage calls and logging run. No other lock is taken and no file system
+call runs.
+
+The retention never unlinks and logs no removal. Each call returns the directories no row names
+any more, each with its recording id and the reason it was freed. Which thread removes them
+depends on the path:
+
+- Store (the store worker, or the capture pool when there is no post-fault window): the store's
+  own thread removes the cap victims, a new recording that lost the cap and the quota evictions,
+  once the retention mutex is released and before "Bag file created" or "Bag file completed" is
+  logged. The executor never runs a store. A bag that never got a row is discarded on the same
+  thread.
+- Clear and stale rows (the executor): the rows go inside the service call. The node's
+  ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear service
+  returns before a large bag is removed.
+
+Every path removes a directory through ``RetentionWorker::remove_recording()``, which logs the
+removal after it succeeded. No line announces a removal that has not happened yet:
+
+- a cap victim: ``Recording removed: <recording_id> (max_bags_per_fault)``;
+- a recording of a cleared fault: ``Recording removed: <recording_id> (fault cleared)``;
+- a quota eviction: ``Deleted old bag '<path>' to enforce storage limit``;
+- a stale row: no line, because its directory was already missing;
+- a removal that failed: a WARN with the path, the reason and the error.
+
+A removal that found no directory removed nothing and logs no line.
+
+A clear logs ``Auto-cleanup: deleted bag file for fault '<code>'`` once, after the lines of its
+recordings, when all of them are gone. It logs it at once when a sibling of the burst still holds
+the bag.
+
+The node shuts down in this order: the capture pool, then ``RosbagCapture::stop()``, which
+finalizes an open post-fault window and stores it, then ``RetentionWorker::drain_and_stop()``,
+which runs the removals the clear and stale-row paths posted. A ``RosbagCapture`` constructed
+without a retention builds its own, with an inline worker that removes on the clearing thread.
+
+All fault manager service callbacks run on one executor thread (``rclcpp::spin`` in
+``main.cpp``). A change to a multi-threaded executor must revisit which retention decisions need
+the core mutex.
