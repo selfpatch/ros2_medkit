@@ -98,7 +98,7 @@ class CorrelationEngine {
   /// Process an incoming fault
   /// @param fault_code The fault code
   /// @param severity The fault severity (for representative selection)
-  /// @param timestamp When the fault occurred
+  /// @param timestamp When the fault occurred. Root causes whose window ended before it are dropped.
   /// @return Processing result indicating whether to mute, correlations, etc.
   ProcessFaultResult process_fault(const std::string & fault_code, const std::string & severity,
                                    std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now());
@@ -127,9 +127,9 @@ class CorrelationEngine {
   /// Get count of active clusters
   uint32_t get_cluster_count() const;
 
-  /// Clean up expired pending root causes and clusters
+  /// Drop the pending root causes and clusters whose window ended before @p now.
   /// Called periodically to remove old state
-  void cleanup_expired();
+  void cleanup_expired(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
  private:
   /// Check if fault matches a root cause pattern in any hierarchical rule
