@@ -16,7 +16,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstddef>
+#include <cstdio>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -240,34 +243,65 @@ TEST_F(TriggerTopicSubscriberTest, RejectsNonPositiveIntervalOrTimeout) {
 }
 
 namespace {
-std::atomic<int> g_create_failure_errors{0};
+// Create-failure errors per topic, read from the formatted log line.
+std::mutex g_create_failure_mutex;
+std::map<std::string, int> g_create_failure_errors;
 rcutils_logging_output_handler_t g_previous_handler = nullptr;
 
 void count_create_failures(const rcutils_log_location_t * location, int severity, const char * name,
                            rcutils_time_point_value_t timestamp, const char * format, va_list * args) {
   if (severity == RCUTILS_LOG_SEVERITY_ERROR && format != nullptr &&
       std::string(format).find("failed to create subscription") != std::string::npos) {
-    g_create_failure_errors.fetch_add(1);
+    char buf[512];
+    va_list copy;
+    va_copy(copy, *args);
+    std::vsnprintf(buf, sizeof(buf), format, copy);
+    va_end(copy);
+    const std::string line(buf);
+    const auto start = line.find("subscription for '");
+    const auto key_start = start == std::string::npos ? start : start + 18;
+    const auto key_end = key_start == std::string::npos ? key_start : line.find('\'', key_start);
+    std::lock_guard<std::mutex> lock(g_create_failure_mutex);
+    ++g_create_failure_errors[key_end == std::string::npos ? line : line.substr(key_start, key_end - key_start)];
   }
   if (g_previous_handler != nullptr) {
     g_previous_handler(location, severity, name, timestamp, format, args);
   }
 }
+
+// Installs count_create_failures for the scope of a test.
+struct CreateFailureLogCapture {
+  CreateFailureLogCapture() {
+    std::lock_guard<std::mutex> lock(g_create_failure_mutex);
+    g_create_failure_errors.clear();
+    g_previous_handler = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(count_create_failures);
+  }
+  ~CreateFailureLogCapture() {
+    rcutils_logging_set_output_handler(g_previous_handler);
+  }
+  std::map<std::string, int> counts() const {
+    std::lock_guard<std::mutex> lock(g_create_failure_mutex);
+    return g_create_failure_errors;
+  }
+};
+
+constexpr const char * kBadType = "medkit_no_such_pkg/msg/Missing";
 }  // namespace
 
 // A topic whose type cannot be loaded fails on every attempt. The trigger
-// manager retries it on every tick, and the tick can be 100 ms, so the error
-// is throttled: 25 failures in well under 5 s log one line per call site.
-TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerFiveSeconds) {
-  const std::string bad_type = "medkit_no_such_pkg/msg/Missing";
-  g_create_failure_errors.store(0);
-  g_previous_handler = rcutils_logging_get_output_handler();
-  rcutils_logging_set_output_handler(count_create_failures);
+// manager retries it on every tick, with a new handle each time, and the tick
+// can be 100 ms, so the error is throttled per topic: many failures in well
+// under 5 s log one line for EACH failing topic, so a second failing trigger
+// is not hidden by the first, and a new handle per attempt is not a new line.
+TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerTopicPerFiveSeconds) {
+  CreateFailureLogCapture capture;
 
-  // Retry path: three handles queued before the executor is wired, then five ticks.
+  // Retry path: three handles on three topics queued before the executor is
+  // wired, then five ticks.
   for (int i = 0; i < 3; ++i) {
-    ASSERT_NO_THROW(subscriber_->subscribe("/no_such_type_" + std::to_string(i), bad_type,
-                                           "pending_" + std::to_string(i), [](const nlohmann::json &) {}));
+    ASSERT_NO_THROW(subscriber_->subscribe("/pending_" + std::to_string(i), kBadType, "pending_" + std::to_string(i),
+                                           [](const nlohmann::json &) {}));
   }
   subscriber_->set_subscription_executor(sub_exec_.get());
   for (int tick = 0; tick < 5; ++tick) {
@@ -275,13 +309,38 @@ TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerFiveSeconds) {
   }
   EXPECT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 3u);
 
-  // subscribe() path: ten direct attempts, each rejected.
+  // subscribe() path, as the transport calls it: two topics, ten attempts each,
+  // a new handle on every attempt, each rejected.
+  int next_handle = 0;
   for (int i = 0; i < 10; ++i) {
-    EXPECT_THROW(subscriber_->subscribe("/no_such_type_direct", bad_type, "direct_" + std::to_string(i),
-                                        [](const nlohmann::json &) {}),
-                 std::runtime_error);
+    for (const std::string topic : {"/direct_a", "/direct_b"}) {
+      EXPECT_THROW(subscriber_->subscribe(topic, kBadType, "trig_handle_" + std::to_string(next_handle++),
+                                          [](const nlohmann::json &) {}),
+                   std::runtime_error);
+    }
   }
 
-  rcutils_logging_set_output_handler(g_previous_handler);
-  EXPECT_EQ(g_create_failure_errors.load(), 2);
+  const std::map<std::string, int> expected{
+      {"/pending_0", 1}, {"/pending_1", 1}, {"/pending_2", 1}, {"/direct_a", 1}, {"/direct_b", 1}};
+  EXPECT_EQ(capture.counts(), expected);
+}
+
+// The throttle runs on the steady clock: under use_sim_time with no /clock the
+// node clock stays at 0, and a node-clock throttle would never log.
+TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedUnderSimTimeWithoutClock) {
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({rclcpp::Parameter("use_sim_time", true)});
+  auto sim_node = std::make_shared<rclcpp::Node>("trigger_sub_test_sim_time", options);
+  ASSERT_EQ(sim_node->get_clock()->now().nanoseconds(), 0);
+  Ros2SubscriptionExecutor sim_exec(sim_node);
+  TriggerTopicSubscriber sim_subscriber(sim_node.get());
+  sim_subscriber.set_subscription_executor(&sim_exec);
+
+  CreateFailureLogCapture capture;
+  EXPECT_THROW(sim_subscriber.subscribe("/no_such_type_sim", kBadType, "sim", [](const nlohmann::json &) {}),
+               std::runtime_error);
+  sim_subscriber.shutdown();
+
+  const std::map<std::string, int> expected{{"/no_such_type_sim", 1}};
+  EXPECT_EQ(capture.counts(), expected);
 }

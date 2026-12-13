@@ -204,6 +204,14 @@ class TriggerTopicSubscriber {
   /// Retry callback for pending subscriptions. Called by retry_timer_.
   void retry_pending_subscriptions();
 
+  /// True when a "failed to create subscription" error for @p topic_name may be
+  /// logged now: at most one line per topic per 5 s, timed on the steady clock
+  /// (the node clock stays at 0 under use_sim_time with no /clock). Keyed by
+  /// topic, not handle: the transport gives a new handle on every retry tick.
+  /// A trigger deleted and created again on the same topic within 5 s logs its
+  /// first failure only after the window ends. Takes mutex_.
+  bool should_log_create_failure(const std::string & topic_name);
+
   rclcpp::Node * node_;
   /// Time a pending subscription waits for its topic type before giving up.
   std::chrono::seconds pending_timeout_;
@@ -218,6 +226,11 @@ class TriggerTopicSubscriber {
   std::mutex mutex_;
   std::unordered_map<std::string, LiveEntry> live_;
   std::unordered_map<std::string, PendingEntry> pending_;
+  /// Steady time of the last create-failure error per topic (guarded by
+  /// mutex_). Expired entries are swept at most once per log period, so the
+  /// map holds only topics that failed in the last 10 s at most.
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_create_failure_log_;
+  std::chrono::steady_clock::time_point last_create_failure_sweep_{};
   rclcpp::TimerBase::SharedPtr retry_timer_;
   RetryCallback retry_callback_;
   std::atomic<bool> shutdown_flag_{false};
