@@ -304,6 +304,11 @@ endif()
   medkit_add_launch_test(test_rosbag_status_actions test/integration/test_rosbag_status_actions.test.py
     TIMEOUT 600 LABELS "integration")
 
+  # max_age_sec per retention rule and the age sweep: each status, a new FAILED report, a shared
+  # recording, a time in the future, the invalid values.
+  medkit_add_launch_test(test_rosbag_max_age test/integration/test_rosbag_max_age.test.py
+    TIMEOUT 600 LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")

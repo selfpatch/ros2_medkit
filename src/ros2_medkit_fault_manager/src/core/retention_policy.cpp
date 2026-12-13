@@ -29,6 +29,8 @@ namespace {
 namespace fd_severity = ros2_medkit::fault_detection::severity;
 
 constexpr int64_t kMaxPriority = 1000;
+constexpr int64_t kMinSweepIntervalSec = 1;
+constexpr int64_t kMaxSweepIntervalSec = 86400;
 
 const std::pair<const char *, uint8_t> kSeverityNames[] = {
     {"INFO", fd_severity::kInfo},
@@ -101,9 +103,39 @@ void set_status_action(const std::string & key, const std::string & field, const
   }
 }
 
-/// Applies a field value to @p rule, or adds the reason it is invalid to @p errors.
-void set_field(const std::string & key, const std::string & field, const ParamValue & value, RetentionRule & rule,
-               std::vector<std::string> & errors) {
+/// Applies a max_age_sec.<status> value to @p rule, or adds the reason it is invalid to @p errors.
+/// @p status is null for a max_age_sec key without a status.
+void set_max_age(const std::string & key, const std::string * status, const ParamValue & value, RetentionRule & rule,
+                 std::vector<std::string> & errors) {
+  if (status == nullptr) {
+    errors.push_back(key + ": max_age_sec takes the keys active, healed and cleared, got " + type_name(value));
+    return;
+  }
+  std::optional<int64_t> * slot = nullptr;
+  if (*status == "active") {
+    slot = &rule.max_age_active;
+  } else if (*status == "healed") {
+    slot = &rule.max_age_healed;
+  } else if (*status == "cleared") {
+    slot = &rule.max_age_cleared;
+  } else {
+    errors.push_back(key + ": unknown max_age_sec key '" + *status + "' (known: active, healed, cleared)");
+    return;
+  }
+  const auto * seconds = std::get_if<int64_t>(&value);
+  if (seconds == nullptr) {
+    errors.push_back(key + ": max_age_sec." + *status + " must be an integer, got " + type_name(value));
+  } else if (*seconds < 0) {
+    errors.push_back(key + ": max_age_sec." + *status + " must be 0 or more, got " + std::to_string(*seconds));
+  } else {
+    *slot = *seconds;
+  }
+}
+
+/// Applies a field value to @p rule, or adds the reason it is invalid to @p errors. @p sub is the
+/// segment after the field, null when there is none; only max_age_sec has one.
+void set_field(const std::string & key, const std::string & field, const std::string * sub, const ParamValue & value,
+               RetentionRule & rule, std::vector<std::string> & errors) {
   if (field == "priority") {
     const auto * number = std::get_if<int64_t>(&value);
     if (number == nullptr) {
@@ -145,16 +177,29 @@ void set_field(const std::string & key, const std::string & field, const ParamVa
     set_status_action(key, field, value, rule.on_healed, errors);
   } else if (field == "on_cleared") {
     set_status_action(key, field, value, rule.on_cleared, errors);
+  } else if (field == "max_age_sec") {
+    set_max_age(key, sub, value, rule, errors);
   } else if (field == "match") {
     errors.push_back(key + ": match is only valid under patterns.<label>");
   } else {
     errors.push_back(key + ": unknown field '" + field +
-                     "' (known: priority, over_quota, max_bags, keep_first, on_healed, on_cleared)");
+                     "' (known: priority, over_quota, max_bags, keep_first, on_healed, on_cleared, max_age_sec)");
   }
 }
 
 bool sets_any(const RetentionRule & rule) {
-  return rule.priority || rule.over_quota || rule.max_bags || rule.keep_first || rule.on_healed || rule.on_cleared;
+  return rule.priority || rule.over_quota || rule.max_bags || rule.keep_first || rule.on_healed || rule.on_cleared ||
+         rule.max_age_active || rule.max_age_healed || rule.max_age_cleared;
+}
+
+bool sets_max_age(const RetentionRule & rule) {
+  return rule.max_age_active.value_or(0) > 0 || rule.max_age_healed.value_or(0) > 0 ||
+         rule.max_age_cleared.value_or(0) > 0;
+}
+
+/// The segment at @p index, null past the end.
+const std::string * segment(const std::vector<std::string> & parts, size_t index) {
+  return index < parts.size() ? &parts[index] : nullptr;
 }
 
 void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
@@ -189,6 +234,18 @@ void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
     sep();
     out << "on_cleared=" << status_action_name(*rule.on_cleared);
   }
+  if (rule.max_age_active) {
+    sep();
+    out << "max_age_sec.active=" << *rule.max_age_active;
+  }
+  if (rule.max_age_healed) {
+    sep();
+    out << "max_age_sec.healed=" << *rule.max_age_healed;
+  }
+  if (rule.max_age_cleared) {
+    sep();
+    out << "max_age_sec.cleared=" << *rule.max_age_cleared;
+  }
 }
 
 }  // namespace
@@ -210,11 +267,15 @@ RetentionParse RetentionPolicy::parse(const FlatParams & params) {
       max_segments = 2;
     } else if (root == "severity" || root == "fault_codes" || root == "patterns") {
       max_segments = 3;
-    } else if (root == "pattern_order") {
+    } else if (root == "pattern_order" || root == "sweep_interval_sec") {
       max_segments = 1;
     } else {
       errors.push_back(key + ": unknown key");
       continue;
+    }
+    // max_age_sec takes one more segment for its status; every other deeper key is shifted.
+    if (max_segments > 1 && parts.size() == max_segments + 1 && parts[max_segments - 1] == "max_age_sec") {
+      ++max_segments;
     }
     if (parts.size() > max_segments) {
       result.shifted_keys.push_back(key);
@@ -234,13 +295,23 @@ RetentionParse RetentionPolicy::parse(const FlatParams & params) {
       } else {
         order = *labels;
       }
+    } else if (root == "sweep_interval_sec") {
+      const auto * seconds = std::get_if<int64_t>(&value);
+      if (seconds == nullptr) {
+        errors.push_back(key + ": must be an integer, got " + type_name(value));
+      } else if (*seconds < kMinSweepIntervalSec || *seconds > kMaxSweepIntervalSec) {
+        errors.push_back(key + ": must be between " + std::to_string(kMinSweepIntervalSec) + " and " +
+                         std::to_string(kMaxSweepIntervalSec) + ", got " + std::to_string(*seconds));
+      } else {
+        policy.sweep_interval_sec_ = *seconds;
+      }
     } else if (root == "defaults") {
-      if (parts.size() != 2) {
+      if (parts.size() < 2) {
         errors.push_back(key + ": expected defaults.<field>");
       } else {
-        set_field(key, parts[1], value, policy.defaults_, errors);
+        set_field(key, parts[1], segment(parts, 2), value, policy.defaults_, errors);
       }
-    } else if (parts.size() != 3) {
+    } else if (parts.size() < 3) {
       std::string message = key;
       message += ": expected ";
       message += root;
@@ -253,15 +324,15 @@ RetentionParse RetentionPolicy::parse(const FlatParams & params) {
       if (named == std::end(kSeverityNames)) {
         errors.push_back(key + ": unknown severity '" + parts[1] + "' (known: INFO, WARN, ERROR, CRITICAL)");
       } else {
-        set_field(key, parts[2], value, policy.severities_[named->second], errors);
+        set_field(key, parts[2], segment(parts, 3), value, policy.severities_[named->second], errors);
       }
     } else if (root == "fault_codes") {
-      set_field(key, parts[2], value, policy.codes_[parts[1]], errors);
+      set_field(key, parts[2], segment(parts, 3), value, policy.codes_[parts[1]], errors);
     } else {
       pattern_labels.insert(parts[1]);
       Pattern & pattern = policy.patterns_[parts[1]];
       if (parts[2] != "match") {
-        set_field(key, parts[2], value, pattern.rule, errors);
+        set_field(key, parts[2], segment(parts, 3), value, pattern.rule, errors);
         continue;
       }
       const auto * text = std::get_if<std::string>(&value);
@@ -360,7 +431,40 @@ ResolvedRule RetentionPolicy::resolve(const std::string & fault_code, uint8_t se
       break;
     }
   }
+  for (const RetentionRule * level : levels) {
+    if (level->max_age_active) {
+      rule.max_age_active = *level->max_age_active;
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->max_age_healed) {
+      rule.max_age_healed = *level->max_age_healed;
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->max_age_cleared) {
+      rule.max_age_cleared = *level->max_age_cleared;
+      break;
+    }
+  }
   return rule;
+}
+
+bool RetentionPolicy::sweeps() const {
+  return sets_max_age(defaults_) ||
+         std::any_of(severities_.begin(), severities_.end(),
+                     [](const auto & entry) {
+                       return sets_max_age(entry.second);
+                     }) ||
+         std::any_of(codes_.begin(), codes_.end(),
+                     [](const auto & entry) {
+                       return sets_max_age(entry.second);
+                     }) ||
+         std::any_of(patterns_.begin(), patterns_.end(), [](const auto & entry) {
+           return sets_max_age(entry.second.rule);
+         });
 }
 
 std::optional<std::pair<std::string, int64_t>> RetentionPolicy::max_bags_other_than(int64_t value) const {
@@ -422,6 +526,11 @@ std::string RetentionPolicy::describe() const {
     out << (i == 0 ? "" : ", ") << pattern_order_[i];
   }
   out << "]";
+  if (sweeps()) {
+    out << "; sweep: every " << sweep_interval_sec_ << " s";
+  } else {
+    out << "; sweep: off";
+  }
   return out.str();
 }
 
