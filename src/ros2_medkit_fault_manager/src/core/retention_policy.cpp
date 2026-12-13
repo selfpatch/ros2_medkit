@@ -1,0 +1,316 @@
+// Copyright 2026 bburda
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
+
+#include <algorithm>
+#include <set>
+#include <sstream>
+#include <type_traits>
+#include <utility>
+
+#include "ros2_medkit_fault_detection/fault_types.hpp"
+
+namespace ros2_medkit_fault_manager::core {
+
+namespace {
+
+namespace fd_severity = ros2_medkit::fault_detection::severity;
+
+constexpr int64_t kMaxPriority = 1000;
+
+const std::pair<const char *, uint8_t> kSeverityNames[] = {
+    {"INFO", fd_severity::kInfo},
+    {"WARN", fd_severity::kWarn},
+    {"ERROR", fd_severity::kError},
+    {"CRITICAL", fd_severity::kCritical},
+};
+
+std::vector<std::string> split(const std::string & key) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (true) {
+    const size_t dot = key.find('.', start);
+    if (dot == std::string::npos) {
+      parts.push_back(key.substr(start));
+      return parts;
+    }
+    parts.push_back(key.substr(start, dot - start));
+    start = dot + 1;
+  }
+}
+
+const char * type_name(const ParamValue & value) {
+  return std::visit(
+      [](const auto & v) -> const char * {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, bool>) {
+          return "bool";
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+          return "integer";
+        } else if constexpr (std::is_same_v<T, double>) {
+          return "double";
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          return "string";
+        } else if constexpr (std::is_same_v<T, std::vector<uint8_t>>) {
+          return "byte array";
+        } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
+          return "bool array";
+        } else if constexpr (std::is_same_v<T, std::vector<int64_t>>) {
+          return "integer array";
+        } else if constexpr (std::is_same_v<T, std::vector<double>>) {
+          return "double array";
+        } else {
+          return "string array";
+        }
+      },
+      value);
+}
+
+const char * over_quota_name(OverQuota value) {
+  return value == OverQuota::kDrop ? "drop" : "keep";
+}
+
+/// Applies a priority or over_quota value to @p rule, or adds the reason it is invalid to @p errors.
+void set_field(const std::string & key, const std::string & field, const ParamValue & value, RetentionRule & rule,
+               std::vector<std::string> & errors) {
+  if (field == "priority") {
+    const auto * number = std::get_if<int64_t>(&value);
+    if (number == nullptr) {
+      errors.push_back(key + ": priority must be an integer, got " + type_name(value));
+    } else if (*number < 0 || *number > kMaxPriority) {
+      errors.push_back(key + ": priority must be between 0 and " + std::to_string(kMaxPriority) + ", got " +
+                       std::to_string(*number));
+    } else {
+      rule.priority = *number;
+    }
+  } else if (field == "over_quota") {
+    const auto * text = std::get_if<std::string>(&value);
+    if (text == nullptr) {
+      errors.push_back(key + ": over_quota must be a string (keep or drop), got " + type_name(value));
+    } else if (*text == "keep") {
+      rule.over_quota = OverQuota::kKeep;
+    } else if (*text == "drop") {
+      rule.over_quota = OverQuota::kDrop;
+    } else {
+      errors.push_back(key + ": over_quota must be keep or drop, got '" + *text + "'");
+    }
+  } else if (field == "match") {
+    errors.push_back(key + ": match is only valid under patterns.<label>");
+  } else {
+    errors.push_back(key + ": unknown field '" + field + "' (known: priority, over_quota)");
+  }
+}
+
+void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
+  bool first = true;
+  const auto sep = [&]() {
+    if (!first) {
+      out << ", ";
+    }
+    first = false;
+  };
+  if (rule.priority) {
+    sep();
+    out << "priority=" << *rule.priority;
+  }
+  if (rule.over_quota) {
+    sep();
+    out << "over_quota=" << over_quota_name(*rule.over_quota);
+  }
+}
+
+}  // namespace
+
+RetentionParse RetentionPolicy::parse(const FlatParams & params) {
+  RetentionParse result;
+  RetentionPolicy policy;
+  policy.configured_ = !params.empty();
+  std::vector<std::string> & errors = result.errors;
+  std::set<std::string> pattern_labels;
+  std::set<std::string> matched_labels;
+  std::vector<std::string> order;
+
+  for (const auto & [key, value] : params) {
+    const std::vector<std::string> parts = split(key);
+    const std::string & root = parts[0];
+    size_t max_segments = 0;
+    if (root == "defaults") {
+      max_segments = 2;
+    } else if (root == "severity" || root == "fault_codes" || root == "patterns") {
+      max_segments = 3;
+    } else if (root == "pattern_order") {
+      max_segments = 1;
+    } else {
+      errors.push_back(key + ": unknown key");
+      continue;
+    }
+    if (parts.size() > max_segments) {
+      result.shifted_keys.push_back(key);
+      continue;
+    }
+    if (std::any_of(parts.begin(), parts.end(), [](const std::string & part) {
+          return part.empty();
+        })) {
+      errors.push_back(key + ": empty key segment");
+      continue;
+    }
+
+    if (root == "pattern_order") {
+      const auto * labels = std::get_if<std::vector<std::string>>(&value);
+      if (labels == nullptr) {
+        errors.push_back(key + ": must be a list of strings, got " + type_name(value));
+      } else {
+        order = *labels;
+      }
+    } else if (root == "defaults") {
+      if (parts.size() != 2) {
+        errors.push_back(key + ": expected defaults.<field>");
+      } else {
+        set_field(key, parts[1], value, policy.defaults_, errors);
+      }
+    } else if (parts.size() != 3) {
+      std::string message = key;
+      message += ": expected ";
+      message += root;
+      message += root == "severity" ? ".<SEVERITY>.<field>" : ".<NAME>.<field>";
+      errors.push_back(std::move(message));
+    } else if (root == "severity") {
+      const auto named = std::find_if(std::begin(kSeverityNames), std::end(kSeverityNames), [&](const auto & entry) {
+        return parts[1] == entry.first;
+      });
+      if (named == std::end(kSeverityNames)) {
+        errors.push_back(key + ": unknown severity '" + parts[1] + "' (known: INFO, WARN, ERROR, CRITICAL)");
+      } else {
+        set_field(key, parts[2], value, policy.severities_[named->second], errors);
+      }
+    } else if (root == "fault_codes") {
+      set_field(key, parts[2], value, policy.codes_[parts[1]], errors);
+    } else {
+      pattern_labels.insert(parts[1]);
+      Pattern & pattern = policy.patterns_[parts[1]];
+      if (parts[2] != "match") {
+        set_field(key, parts[2], value, pattern.rule, errors);
+        continue;
+      }
+      const auto * text = std::get_if<std::string>(&value);
+      if (text == nullptr) {
+        errors.push_back(key + ": match must be a string, got " + type_name(value));
+        matched_labels.insert(parts[1]);
+        continue;
+      }
+      try {
+        pattern.regex = std::regex(*text);
+        pattern.match = *text;
+      } catch (const std::regex_error & e) {
+        errors.push_back(key + ": match is not a valid regular expression: " + e.what());
+      }
+      matched_labels.insert(parts[1]);
+    }
+  }
+
+  for (const auto & label : pattern_labels) {
+    if (matched_labels.count(label) == 0) {
+      errors.push_back("patterns." + label + ": has no match");
+    }
+    if (std::find(order.begin(), order.end(), label) == order.end()) {
+      errors.push_back("patterns." + label + ": missing from pattern_order");
+    }
+  }
+  std::set<std::string> seen;
+  for (const auto & label : order) {
+    if (!seen.insert(label).second) {
+      errors.push_back("pattern_order: '" + label + "' appears twice");
+    } else if (pattern_labels.count(label) == 0) {
+      errors.push_back("pattern_order: '" + label + "' names no pattern");
+    }
+  }
+
+  policy.pattern_order_ = order;
+  if (errors.empty() && result.shifted_keys.empty()) {
+    result.policy = std::move(policy);
+  }
+  return result;
+}
+
+ResolvedRule RetentionPolicy::resolve(const std::string & fault_code, uint8_t severity) const {
+  std::vector<const RetentionRule *> levels;
+  const auto code = codes_.find(fault_code);
+  if (code != codes_.end()) {
+    levels.push_back(&code->second);
+  }
+  for (const auto & label : pattern_order_) {
+    const auto pattern = patterns_.find(label);
+    if (pattern != patterns_.end() && std::regex_match(fault_code, pattern->second.regex)) {
+      levels.push_back(&pattern->second.rule);
+      break;
+    }
+  }
+  const auto sev = severities_.find(severity);
+  if (sev != severities_.end()) {
+    levels.push_back(&sev->second);
+  }
+  levels.push_back(&defaults_);
+
+  ResolvedRule rule;
+  for (const RetentionRule * level : levels) {
+    if (level->priority) {
+      rule.priority = *level->priority;
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->over_quota) {
+      rule.over_quota = *level->over_quota;
+      break;
+    }
+  }
+  return rule;
+}
+
+std::string RetentionPolicy::describe() const {
+  std::ostringstream out;
+  out << "defaults{";
+  describe_rule(out, defaults_);
+  out << "}";
+  for (const auto & [name_severity, rule] : severities_) {
+    const auto named = std::find_if(std::begin(kSeverityNames), std::end(kSeverityNames), [&](const auto & entry) {
+      return entry.second == name_severity;
+    });
+    out << "; severity." << named->first << "{";
+    describe_rule(out, rule);
+    out << "}";
+  }
+  for (const auto & [code, rule] : codes_) {
+    out << "; fault_codes." << code << "{";
+    describe_rule(out, rule);
+    out << "}";
+  }
+  for (const auto & [label, pattern] : patterns_) {
+    out << "; patterns." << label << "{match=" << pattern.match;
+    if (pattern.rule.priority || pattern.rule.over_quota) {
+      out << ", ";
+      describe_rule(out, pattern.rule);
+    }
+    out << "}";
+  }
+  out << "; pattern_order=[";
+  for (size_t i = 0; i < pattern_order_.size(); ++i) {
+    out << (i == 0 ? "" : ", ") << pattern_order_[i];
+  }
+  out << "]";
+  return out.str();
+}
+
+}  // namespace ros2_medkit_fault_manager::core

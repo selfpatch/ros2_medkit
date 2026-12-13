@@ -34,13 +34,13 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from rcl_interfaces.msg import ParameterType
-from rcl_interfaces.srv import GetParameters
+from rcl_interfaces.srv import DescribeParameters, GetParameters, SetParameters
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from ros2_medkit_msgs.srv import (
-    ClearFault, GetRosbag, ListFaults, ListFaultsForEntity, ListRosbags, ReportFault,
+    ClearFault, GetFault, GetRosbag, ListFaults, ListFaultsForEntity, ListRosbags, ReportFault,
 )
 from std_msgs.msg import UInt8MultiArray
 
@@ -75,7 +75,10 @@ PROBE_TRY_SEC = 2.0 * SCALE
 FAILURE_TAIL_LINES = 60
 # Services whose handler changes no state: a call is sent again until answered. Any other request
 # is sent once.
-READ_ONLY_SERVICES = frozenset(('list_faults', 'get_parameters'))
+READ_ONLY_SERVICES = frozenset((
+    'list_faults', 'get_fault',
+    'get_parameters', 'describe_parameters', 'list_parameters', 'get_parameter_types',
+))
 
 
 def _die_with_parent():
@@ -99,7 +102,7 @@ class FaultManager:
     # The newest process, named in a failed call's message.
     latest = None
 
-    def __init__(self, params):
+    def __init__(self, params, params_file=None, namespace=None):
         env = os.environ.copy()
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
         env['ROS_LOCALHOST_ONLY'] = '1'
@@ -109,6 +112,10 @@ class FaultManager:
         except ImportError:
             pass
         args = [_fm_binary(), '--ros-args', '--log-level', f'{FM_NODE}:=debug']
+        if params_file is not None:
+            args += ['--params-file', params_file]
+        if namespace is not None:
+            args += ['-r', f'__ns:={namespace}']
         for key, value in params.items():
             args += ['-p', f'{key}:={_ros_value(value)}']
         self.proc = subprocess.Popen(
@@ -184,14 +191,14 @@ class FaultManager:
 
 
 @contextlib.contextmanager
-def running_fault_manager(params, wait_for_subscription=True):
+def running_fault_manager(params, wait_for_subscription=True, params_file=None):
     """
     Start a fault manager, yield it once ready, end it with SIGTERM and assert exit code 0.
 
     A sanitizer report inside the process shows as a non-zero exit code. The body may end the
     process itself (a SIGTERM inside it); the exit code is checked either way.
     """
-    fm = FaultManager(params)
+    fm = FaultManager(params, params_file=params_file)
     try:
         if fm.wait_line(r'FaultManager node started', timeout=STARTUP_TIMEOUT_SEC) is None:
             raise AssertionError('the fault manager never started:\n' + fm.output()[-4000:])
@@ -242,7 +249,10 @@ class FaultManagerClient:
         """
         for srv_type, name in ((ReportFault, 'report_fault'), (ClearFault, 'clear_fault'),
                                (GetRosbag, 'get_rosbag'), (ListRosbags, 'list_rosbags'),
-                               (ListFaults, 'list_faults'), (GetParameters, 'get_parameters'),
+                               (GetFault, 'get_fault'), (ListFaults, 'list_faults'),
+                               (GetParameters, 'get_parameters'),
+                               (DescribeParameters, 'describe_parameters'),
+                               (SetParameters, 'set_parameters'),
                                (ListFaultsForEntity, 'list_faults_for_entity')):
             client = self._client(srv_type, name)
             if not client.wait_for_service(timeout_sec=SERVICE_TIMEOUT_SEC):
@@ -301,10 +311,50 @@ class FaultManagerClient:
         request.source_id = SOURCE_ID
         return self._call(ReportFault, 'report_fault', request)
 
+    def report_async(self, code):
+        """Send one FAILED report for `code` and return its future."""
+        request = ReportFault.Request()
+        request.fault_code = code
+        request.event_type = ReportFault.Request.EVENT_FAILED
+        request.severity = 2
+        request.description = 'pin'
+        request.source_id = SOURCE_ID
+        return self._client(ReportFault, 'report_fault').call_async(request)
+
+    def report_passed(self, code):
+        request = ReportFault.Request()
+        request.fault_code = code
+        request.event_type = ReportFault.Request.EVENT_PASSED
+        request.severity = 2
+        request.description = 'pin'
+        request.source_id = SOURCE_ID
+        return self._call(ReportFault, 'report_fault', request)
+
     def clear(self, code):
         request = ClearFault.Request()
         request.fault_code = code
         return self._call(ClearFault, 'clear_fault', request)
+
+    def clear_async(self, code):
+        """Send one ClearFault for `code` and return its future."""
+        request = ClearFault.Request()
+        request.fault_code = code
+        return self._client(ClearFault, 'clear_fault').call_async(request)
+
+    def list_faults(self, statuses=(), include_muted=False):
+        request = ListFaults.Request()
+        request.statuses = list(statuses)
+        request.include_muted = include_muted
+        return self._call(ListFaults, 'list_faults', request).faults
+
+    def get_fault(self, code):
+        request = GetFault.Request()
+        request.fault_code = code
+        return self._call(GetFault, 'get_fault', request)
+
+    def call_node_service(self, srv_type, name, request):
+        """Call a service of the fault manager node itself, for example `describe_parameters`."""
+        return self._call(srv_type, name, request)
 
     def get_rosbag(self, code='', recording_id=''):
         request = GetRosbag.Request()
@@ -522,13 +572,13 @@ class RetentionCase(unittest.TestCase):
         return [path for row_code, path in self.stored_rows() if row_code == code]
 
     @contextlib.contextmanager
-    def fm_run(self, **overrides):
+    def fm_run(self, params_file=None, **overrides):
         """Start a fault manager on this case's storage and yield it ready for faults."""
         params = base_params(self.db, self.storage, **overrides)
         params.update(self.storage_params())
         self.client.reset_clients()
         self.client.wait_for_no_payload_subscriber()
-        with running_fault_manager(params) as fm:
+        with running_fault_manager(params, params_file=params_file) as fm:
             self.client.wait_for_services()
             if params.get('snapshots.rosbag.enabled'):
                 self.client.wait_for_payload_subscriber()

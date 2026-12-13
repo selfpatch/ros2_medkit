@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
 
@@ -28,9 +30,18 @@ class RosCaptureHooks : public core::CaptureHooks {
  public:
   using CaptureFn = std::function<core::CaptureResult(const std::string &)>;
   using CodeFn = std::function<void(const std::string &)>;
+  using ConfirmedFn = std::function<void(const std::string &, std::chrono::steady_clock::time_point)>;
+  using ClearedLateFn =
+      std::function<void(const std::string &, const std::vector<std::string> &, std::chrono::steady_clock::time_point)>;
 
-  RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared)
-    : capture_now_(std::move(capture_now)), on_prefailed_(std::move(on_prefailed)), on_cleared_(std::move(on_cleared)) {
+  RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared, ConfirmedFn on_confirmed,
+                  CodeFn on_confirm_candidate, ClearedLateFn on_cleared_late)
+    : capture_now_(std::move(capture_now))
+    , on_prefailed_(std::move(on_prefailed))
+    , on_cleared_(std::move(on_cleared))
+    , on_confirmed_(std::move(on_confirmed))
+    , on_confirm_candidate_(std::move(on_confirm_candidate))
+    , on_cleared_late_(std::move(on_cleared_late)) {
   }
 
   core::CaptureResult capture_now(const std::string & code) override {
@@ -42,11 +53,24 @@ class RosCaptureHooks : public core::CaptureHooks {
   void on_cleared(const std::string & code) override {
     on_cleared_(code);
   }
+  void on_confirmed(const std::string & code, std::chrono::steady_clock::time_point committed_at) override {
+    on_confirmed_(code, committed_at);
+  }
+  void on_confirm_candidate(const std::string & code) override {
+    on_confirm_candidate_(code);
+  }
+  void on_cleared_late(const std::string & code, const std::vector<std::string> & auto_cleared_codes,
+                       std::chrono::steady_clock::time_point cleared_at) override {
+    on_cleared_late_(code, auto_cleared_codes, cleared_at);
+  }
 
  private:
   CaptureFn capture_now_;
   CodeFn on_prefailed_;
   CodeFn on_cleared_;
+  ConfirmedFn on_confirmed_;
+  CodeFn on_confirm_candidate_;
+  ClearedLateFn on_cleared_late_;
 };
 
 }  // namespace ros2_medkit_fault_manager::ros2

@@ -12,9 +12,11 @@
   <buildtool_depend>ros2_medkit_cmake</buildtool_depend>
 
   <depend>rclcpp</depend>
+  <depend>rcl_yaml_param_parser</depend>
   <depend>ros2_medkit_fault_detection</depend>
   <depend>ros2_medkit_msgs</depend>
   <depend>ros2_medkit_serialization</depend>
+  <depend>yaml_cpp_vendor</depend>
   <depend>libsqlite3-dev</depend>
   <depend>nlohmann-json-dev</depend>
   <depend>libssl-dev</depend>

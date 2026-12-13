@@ -140,6 +140,15 @@ dependencies of this package, so a normal install pulls in both backends. See
 `docs/config/fault-manager.rst` and `docs/tutorials/snapshots.rst` for the full
 parameter list and recording lifecycle.
 
+#### Rosbag Retention Rules
+
+`snapshots.rosbag.retention.*` sets a `priority` (0-1000) and an `over_quota` choice (`keep` or `drop`)
+per fault, from four levels: fault code, the first matching pattern of `pattern_order`, severity, defaults.
+They are read at startup and validated; this release does not yet use them to choose which recordings go.
+A parameter the ROS YAML loader moved (found by reading each parameters file a second time) or that has too many key segments stops the node with exit code 1. Any other error keeps the node
+recording as before and reports the fault `ROSBAG_RETENTION_CONFIG_INVALID`. See
+`config/rosbag_retention.example.yaml` and `docs/config/fault-manager.rst`.
+
 ### Storage Backends
 
 This is the persisted fault store (`storage_type`), separate from the rosbag storage
