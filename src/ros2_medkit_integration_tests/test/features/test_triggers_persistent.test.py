@@ -36,7 +36,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
+from launch.actions import ExecuteProcess, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 import launch_testing
 import launch_testing.actions
@@ -106,12 +106,6 @@ def generate_test_description():
     # Demo nodes are shared by both gateways (same ROS 2 graph).
     demo = create_demo_nodes(['temp_sensor'], lidar_faulty=False)
 
-    # Demo nodes start after 2s so gateway discovers them.
-    delayed_demo = TimerAction(
-        period=2.0,
-        actions=demo + [launch_testing.actions.ReadyToTest()],
-    )
-
     # The secondary starts when the gate file appears, never on a clock: it
     # simulates a gateway restart, and a restart that happens before the
     # trigger is created restores nothing.
@@ -125,7 +119,9 @@ def generate_test_description():
     )
 
     return (
-        LaunchDescription([primary, gate, gated_secondary, delayed_demo]),
+        LaunchDescription([
+            primary, gate, gated_secondary, *demo, launch_testing.actions.ReadyToTest(),
+        ]),
         {'primary': primary, 'secondary': secondary},
     )
 

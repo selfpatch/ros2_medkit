@@ -49,7 +49,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 
@@ -142,15 +141,10 @@ def generate_test_description():
         lidar_faulty=False,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=initial_demos,
-    )
-
     return (
         LaunchDescription([
             gateway_node,
-            delayed,
+            *initial_demos,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway_node},
@@ -241,9 +235,9 @@ class TestGraphEventDiscovery(GatewayTestCase):
     def test_initial_discovery_picks_up_startup_nodes(self):
         """Both startup demo nodes must be visible in /apps.
 
-        The nodes come up after the gateway's own initial discovery, so a
-        refresh has to pick them up. The window check is what makes this a
-        statement about the graph-event path.
+        The nodes start with the gateway, so its initial discovery may
+        already list them. The graph-event path is covered by the node this
+        test spawns mid-run.
         """
         for key in INITIAL_NODES:
             _, ros_name, _ = DEMO_NODE_REGISTRY[key]

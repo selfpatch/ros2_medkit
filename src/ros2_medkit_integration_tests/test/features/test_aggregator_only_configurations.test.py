@@ -69,7 +69,7 @@ import unittest
 from urllib.parse import quote
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing.actions
 import rclpy
@@ -271,16 +271,13 @@ def generate_test_description():
         additional_env=peer_domain_env,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=[local_calibration, peer_calibration, peer_pressure],
-    )
-
     launch_description = LaunchDescription([
         SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
         primary_gateway,
         peer_gateway,
-        delayed,
+        local_calibration,
+        peer_calibration,
+        peer_pressure,
         launch_testing.actions.ReadyToTest(),
     ])
 

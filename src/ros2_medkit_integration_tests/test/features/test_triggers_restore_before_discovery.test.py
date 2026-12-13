@@ -53,7 +53,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
+from launch.actions import ExecuteProcess, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 import launch_testing
 import launch_testing.actions
@@ -180,11 +180,6 @@ def generate_test_description():
         extra_env={'ROS_DOMAIN_ID': str(RESTARTED_DOMAIN)},
     )
 
-    delayed_primary_demo = TimerAction(
-        period=2.0,
-        actions=primary_demo + [launch_testing.actions.ReadyToTest()],
-    )
-
     # The restarted gateway's fault manager: the unheld-id fault goes through it.
     restarted_fault_manager = create_fault_manager_node(
         rosbag_enabled=False,
@@ -206,7 +201,8 @@ def generate_test_description():
             RegisterEventHandler(
                 OnProcessExit(target_action=entity_gate, on_exit=restarted_demo),
             ),
-            delayed_primary_demo,
+            *primary_demo,
+            launch_testing.actions.ReadyToTest(),
         ]),
         {'primary': primary, 'restarted': restarted},
     )

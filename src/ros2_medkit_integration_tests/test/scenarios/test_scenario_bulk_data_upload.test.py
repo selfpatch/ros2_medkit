@@ -26,7 +26,6 @@ import tempfile
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -56,12 +55,10 @@ def generate_test_description():
     # A single demo node so we have at least one app entity to test with
     demo_nodes = create_demo_nodes(['temp_sensor'])
 
-    delayed = TimerAction(period=2.0, actions=demo_nodes)
-
     return (
         LaunchDescription([
             gateway_node,
-            delayed,
+            *demo_nodes,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway_node},

@@ -44,6 +44,35 @@ from ros2_medkit_test_utils.constants import (
     ROSBAG_TIMEOUT,
     SNAPSHOT_TIMEOUT,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
+
+
+def wait_for_gateway(base_url, *, timeout=GATEWAY_STARTUP_TIMEOUT, **request_kwargs):
+    """Wait until the gateway at ``base_url`` answers ``GET /health`` at all.
+
+    A 401 or 403 counts as up: the process is listening and has decided on the
+    request. A gateway with ``require_auth_for: all`` never answers 200.
+
+    Start the test with the gateway, not after a fixed delay, and call this
+    first. ``request_kwargs`` go to ``requests.get``, for example
+    ``verify=False`` for a gateway with a self-signed certificate.
+    ``timeout`` is the overall deadline; each request gets 2 s.
+
+    Raises
+    ------
+    AssertionError
+        If the gateway does not answer within ``timeout`` seconds.
+
+    """
+    def answers():
+        try:
+            response = requests.get(f'{base_url}/health', timeout=2, **request_kwargs)
+        except requests.exceptions.RequestException:
+            return False
+        return response.status_code in (200, 401, 403)
+
+    if not wait_until(answers, timeout=timeout, interval=GATEWAY_STARTUP_INTERVAL):
+        raise AssertionError(f'Gateway at {base_url} not responding after {timeout}s')
 
 
 class GatewayTestCase(unittest.TestCase):
@@ -93,32 +122,8 @@ class GatewayTestCase(unittest.TestCase):
 
     @classmethod
     def _wait_for_gateway_health(cls):
-        """Poll GET /health until the gateway answers at all.
-
-        A 401 or 403 counts as up: the process is listening and has decided on
-        the request. A gateway with ``require_auth_for: all`` never answers 200.
-
-        Uses ``time.monotonic()`` for a reliable, monotonic clock.
-
-        Raises
-        ------
-        AssertionError
-            If the gateway does not respond within
-            ``GATEWAY_STARTUP_TIMEOUT`` seconds.
-
-        """
-        deadline = time.monotonic() + GATEWAY_STARTUP_TIMEOUT
-        while time.monotonic() < deadline:
-            try:
-                response = requests.get(f'{cls.BASE_URL}/health', timeout=2)
-                if response.status_code in (200, 401, 403):
-                    return
-            except requests.exceptions.RequestException:
-                pass
-            time.sleep(GATEWAY_STARTUP_INTERVAL)
-        raise AssertionError(
-            f'Gateway not responding after {GATEWAY_STARTUP_TIMEOUT}s'
-        )
+        """Wait until the gateway at ``BASE_URL`` answers; see :func:`wait_for_gateway`."""
+        wait_for_gateway(cls.BASE_URL)
 
     @classmethod
     def _wait_for_discovery(cls):
