@@ -18,13 +18,16 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_fault_manager/capture_thread_pool.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/correlation/correlation_engine.hpp"
 #include "ros2_medkit_fault_manager/fault_audit_log.hpp"
@@ -169,6 +172,49 @@ class FaultManagerNode : public rclcpp::Node {
   /// Declare every startup parameter and read it into a config, unvalidated.
   core::FaultManagerConfig declare_config();
 
+  /// Declare every \`snapshots.rosbag.retention.*\` override as a read-only parameter holding its own value.
+  /// Returns the values keyed relative to that prefix.
+  core::FlatParams declare_retention_params();
+
+  /// Validate the retention parameters and keep the policy, or degrade. Throws on a shifted key.
+  void configure_retention(const core::FlatParams & params);
+
+  /// Warn once about every parameter override that no declaration consumed.
+  void warn_on_unused_overrides();
+
+  /// Stop the process when a parameters file or an override holds a key the rcl loader reads wrongly.
+  void reject_moved_keys();
+
+  /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
+  core::FlatParams read_retention_overrides();
+
+  /// Report the retention configuration fault through the core. True when the core accepted it.
+  bool report_retention_config_fault();
+
+  /// Report the fault unless it is CONFIRMED. True when nothing is left to do.
+  bool ensure_retention_config_fault();
+
+  /// Clear the fault if it is stored. True when nothing is left to do.
+  bool clear_retention_config_fault();
+
+  /// One pass of the own-fault work. True while something stays pending.
+  bool retention_pass();
+
+  /// A fault moved to CONFIRMED: the own fault is reported again, unless the confirmation was committed before its
+  /// last clear. Runs under the core mutex: it only records the request and arms the timer.
+  void on_confirmed(const std::string & fault_code, std::chrono::steady_clock::time_point committed_at);
+
+  /// The core could not read the result of a report: the timer reads the status of this fault before it reports.
+  void on_confirm_candidate(const std::string & fault_code);
+
+  /// Whether a clear of @p code that auto-cleared @p auto_cleared clears the own fault.
+  static bool clears_retention_config_fault(const std::string & code, const std::vector<std::string> & auto_cleared);
+
+  /// The own fault was cleared at @p cleared_at: confirmations committed before it do not raise it again.
+  void retention_config_fault_cleared(std::chrono::steady_clock::time_point cleared_at);
+
+  void arm_retention_timer();
+
   /// Create snapshot configuration from the validated config
   SnapshotConfig create_snapshot_config();
 
@@ -195,6 +241,22 @@ class FaultManagerNode : public rclcpp::Node {
                         int64_t occurred_at_ns);
 
   core::FaultManagerConfig config_;  ///< Validated startup configuration
+
+  /// Parsed retention rules. Null when none are configured, when rosbag is off or when degraded.
+  std::shared_ptr<const core::RetentionPolicy> retention_policy_;
+  bool retention_degraded_{false};  ///< The retention parameters are invalid: the rules are not used.
+  std::string retention_fault_description_;
+  /// The startup report (degraded) or clear (valid or no rules) of the own fault is not done yet.
+  bool retention_startup_pending_{true};
+  /// Codes recorded under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
+  std::set<std::string> retention_candidates_;
+  /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
+  bool retention_reraise_{false};
+  /// Steady-clock time of the last successful clear of the own fault, directly or with its root cause, also when
+  /// that clear is announced late.
+  std::chrono::steady_clock::time_point retention_cleared_at_{};
+  /// Armed while an own-fault action is pending, cancelled otherwise.
+  rclcpp::TimerBase::SharedPtr retention_timer_;
   std::string storage_type_;
   int32_t confirmation_threshold_{-1};
   bool healing_enabled_{false};

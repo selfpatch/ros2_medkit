@@ -81,6 +81,27 @@ class CaptureHooks {
   virtual CaptureResult capture_now(const std::string & code) = 0;
   virtual void on_prefailed(const std::string & code) = 0;
   virtual void on_cleared(const std::string & code) = 0;
+  /// A fault that just moved to CONFIRMED, muted or not and inside the recapture cooldown or not. Not gated by
+  /// either. @p committed_at is the steady-clock time of the commit that confirmed it, also when it is announced
+  /// later.
+  virtual void on_confirmed(const std::string & code, std::chrono::steady_clock::time_point committed_at) {
+    (void)code;
+    (void)committed_at;
+  }
+  /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The
+  /// receiver checks the status itself.
+  virtual void on_confirm_candidate(const std::string & code) {
+    (void)code;
+  }
+  /// A clear of unknown commit outcome that the storage later reported committed was announced, with
+  /// @p auto_cleared_codes. @p cleared_at is the steady-clock time of the clear. Not called when its symptom
+  /// clears failed: the direct clear answers success=false then.
+  virtual void on_cleared_late(const std::string & code, const std::vector<std::string> & auto_cleared_codes,
+                               std::chrono::steady_clock::time_point cleared_at) {
+    (void)code;
+    (void)auto_cleared_codes;
+    (void)cleared_at;
+  }
 };
 
 /// Wall-clock source, nanoseconds since the Unix epoch.
@@ -119,6 +140,7 @@ struct ReportOutcome {
 
 struct ClearOutcome {
   bool success{false};
+  bool not_found{false};  ///< No such fault is stored.
   std::string message;
   std::vector<std::string> auto_cleared_codes;
 };
@@ -183,6 +205,7 @@ inline constexpr const char * kSnapshotRosbag = "rosbag";
 /// GetFault.srv response field for field.
 struct FaultDetail {
   bool success{false};
+  bool not_found{false};  ///< No such fault is stored; set only with success false.
   std::string error_message;
   fd::FaultRecord fault;
   int64_t first_occurrence_ns{0};
