@@ -1549,7 +1549,7 @@ endpoints (areas, components, apps, functions) use the default
 ``XMedkitCollection`` x-medkit; the domain collection endpoints specialise
 ``XMedkitT`` to their richer per-domain shape (``FaultListXMedkit``,
 ``FaultListAggXMedkit``, ``ConfigListXMedkit``, ``DataListXMedkit``,
-``LogListXMedkit``). For the config and log list routes the published schema
+``LogListXMedkit``, ``BulkDataListXMedkit``). For the config and log list routes the published schema
 references the actual collection x-medkit struct directly, so generated clients
 see the exact aggregation, peer-provenance, and ``peer_dropped_items`` fields
 that appear on the wire.

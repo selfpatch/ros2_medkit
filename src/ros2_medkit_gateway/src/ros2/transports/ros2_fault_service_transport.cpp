@@ -500,7 +500,7 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
                          {"priority", response->priorities[i]},
                          {"created_at_ns", response->created_at_ns[i]}});
     }
-    result.data = {{"rosbags", rosbags}};
+    result.data = {{"rosbags", rosbags}, {"unavailable_recording_ids", response->unavailable_recording_ids}};
   } else {
     result.error_message = response->error_message;
   }

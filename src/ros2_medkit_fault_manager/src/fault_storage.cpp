@@ -804,6 +804,16 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::get_all_faults() const {
   return result;
 }
 
+std::optional<std::string> InMemoryFaultStorage::get_rosbag_store_id() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return rosbag_store_id_;
+}
+
+void InMemoryFaultStorage::set_rosbag_store_id(const std::string & store_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  rosbag_store_id_ = store_id;
+}
+
 std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
   std::lock_guard<std::mutex> lock(mutex_);
   // The codes are picked before anything changes, so a throwing keep_healed flips nothing.

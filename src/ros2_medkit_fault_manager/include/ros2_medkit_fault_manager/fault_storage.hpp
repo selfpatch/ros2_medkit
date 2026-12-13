@@ -484,6 +484,14 @@ class FaultStorage {
   /// @return Vector of all faults in storage
   virtual std::vector<fd::FaultRecord> get_all_faults() const = 0;
 
+  /// The id of the rosbag store: what the store marker in storage_path must hold. nullopt while none is saved.
+  /// @throws a storage failure
+  virtual std::optional<std::string> get_rosbag_store_id() const = 0;
+
+  /// Save @p store_id as the id of the rosbag store, replacing the one saved before.
+  /// @throws a storage failure
+  virtual void set_rosbag_store_id(const std::string & store_id) = 0;
+
   /// Predicate for reclassify_healed_as_cleared: true keeps that fault code HEALED.
   using KeepHealedFn = std::function<bool(const std::string & fault_code)>;
 
@@ -555,6 +563,8 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
+  std::optional<std::string> get_rosbag_store_id() const override;
+  void set_rosbag_store_id(const std::string & store_id) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
  private:
@@ -596,6 +606,7 @@ class InMemoryFaultStorage : public FaultStorage {
   size_t max_snapshots_per_fault_{0};  ///< 0 = unlimited
   bool retain_snapshots_on_clear_{false};
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
+  std::optional<std::string> rosbag_store_id_;
 };
 
 }  // namespace ros2_medkit_fault_manager

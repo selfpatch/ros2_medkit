@@ -14,6 +14,7 @@
 
 #include "ros2_medkit_gateway/core/faults/rosbag_recording.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -84,6 +85,7 @@ FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<
     return fault_manager.list_rosbags("", true);
   }
   nlohmann::json rows = nlohmann::json::array();
+  nlohmann::json unavailable = nlohmann::json::array();
   for (const auto & source_filter : source_filters) {
     auto listed = fault_manager.list_rosbags(source_filter, false);
     if (!listed.success) {
@@ -94,11 +96,29 @@ FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<
         rows.push_back(std::move(row));
       }
     }
+    if (listed.data.contains(kUnavailableRecordingIds) && listed.data[kUnavailableRecordingIds].is_array()) {
+      for (auto & id : listed.data[kUnavailableRecordingIds]) {
+        unavailable.push_back(std::move(id));
+      }
+    }
   }
   FaultResult merged;
   merged.success = true;
-  merged.data = {{"rosbags", std::move(rows)}};
+  merged.data = {{"rosbags", std::move(rows)}, {kUnavailableRecordingIds, std::move(unavailable)}};
   return merged;
+}
+
+std::vector<std::string> unavailable_recordings(const FaultResult & listed) {
+  std::vector<std::string> ids;
+  if (listed.data.contains(kUnavailableRecordingIds) && listed.data[kUnavailableRecordingIds].is_array()) {
+    std::set<std::string> seen;
+    for (const auto & id : listed.data[kUnavailableRecordingIds]) {
+      if (id.is_string() && seen.insert(id.get<std::string>()).second) {
+        ids.push_back(id.get<std::string>());
+      }
+    }
+  }
+  return ids;
 }
 
 bool recording_has_manifest(const std::string & recording_path) {
@@ -221,6 +241,11 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
   }
   const auto listed = list_entity_rosbags(fault_manager, source_filters);
   if (!listed.success) {
+    return lookup;
+  }
+  // Stored, but its directory cannot be looked up now: the listing does not settle it.
+  const auto unavailable = unavailable_recordings(listed);
+  if (std::find(unavailable.begin(), unavailable.end(), recording_id) != unavailable.end()) {
     return lookup;
   }
   if (listed.data.contains("rosbags") && listed.data["rosbags"].is_array()) {

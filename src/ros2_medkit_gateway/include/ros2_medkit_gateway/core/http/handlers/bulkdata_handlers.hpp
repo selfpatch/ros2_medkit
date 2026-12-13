@@ -63,7 +63,7 @@ class BulkDataHandlers {
   http::Result<dto::BulkDataCategoryList> list_categories(const http::TypedRequest & req);
 
   /// GET /{entity}/bulk-data/{category_id} - list bulk-data descriptors.
-  http::Result<dto::Collection<dto::BulkDataDescriptor>> list_descriptors(const http::TypedRequest & req);
+  http::Result<dto::BulkDataDescriptorList> list_descriptors(const http::TypedRequest & req);
 
   /// GET /{entity}/bulk-data/{category_id}/{file_id} - binary download.
   http::Result<http::BinaryResponse> download(const http::TypedRequest & req);

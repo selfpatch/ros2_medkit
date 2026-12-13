@@ -158,7 +158,9 @@ rosbag:
   format: "mcap"
 
   # Storage path for bag files (default: "" = system temp directory)
-  # Empty string uses /tmp/rosbag_snapshots/
+  # Empty string writes the bags directly into the system temp directory (TMPDIR, else /tmp),
+  # which a reboot usually empties; that directory gets no store marker.
+  # A set path gets an empty store marker file .ros2_medkit_rosbag_store.<id>.
   # Bag files are named: fault_{fault_code}_{timestamp}/ and that directory name is
   # the recording's public id - the last segment of its bulk-data URL.
   storage_path: ""

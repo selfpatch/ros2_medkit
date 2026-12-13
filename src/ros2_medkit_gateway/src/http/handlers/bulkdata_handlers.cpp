@@ -468,8 +468,7 @@ http::Result<dto::BulkDataCategoryList> BulkDataHandlers::list_categories(const 
 // GET /{entity}/bulk-data/{category_id} - list descriptors
 // ---------------------------------------------------------------------------
 
-http::Result<dto::Collection<dto::BulkDataDescriptor>>
-BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
+http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
   auto path_info = parse_path(req);
   if (!path_info) {
     return tl::unexpected(path_info.error());
@@ -513,8 +512,8 @@ BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
     }
 
     // Collect rosbags across all source filters, or every recording for the fault manager's own
-    // entity. A listing that could not read every one of them is refused rather than served
-    // short: a 200 here is a complete list.
+    // entity. A listing that could not read every source is refused rather than served short: a
+    // 200 here names every recording, in items or in x-medkit.errors.
     std::vector<json> all_rosbags;
     auto rosbags_result = faults::list_entity_rosbags(*fault_mgr, source_filters);
     if (!rosbags_result.success) {
@@ -528,8 +527,23 @@ BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
       }
     }
 
-    dto::Collection<dto::BulkDataDescriptor> rosbag_response;
+    dto::BulkDataDescriptorList rosbag_response;
     rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map);
+    // Stored, but its directory cannot be looked up now: a SOVD DataError, not an item.
+    const auto unavailable = faults::unavailable_recordings(rosbags_result);
+    if (!unavailable.empty()) {
+      dto::BulkDataListXMedkit x_medkit;
+      x_medkit.errors.emplace();
+      for (const auto & recording_id : unavailable) {
+        dto::GenericError error;
+        error.error_code = ERR_VENDOR_ERROR;
+        error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;
+        error.message = "Recording " + recording_id + " is stored, but its directory cannot be looked up now";
+        error.parameters = json{{"recording_id", recording_id}};
+        x_medkit.errors->push_back(dto::DataError{"/items", std::move(error)});
+      }
+      rosbag_response.x_medkit = std::move(x_medkit);
+    }
     return rosbag_response;
   }
 
@@ -540,7 +554,7 @@ BulkDataHandlers::list_descriptors(const http::TypedRequest & req) {
   }
 
   auto items_list = store->list_items(path_info->entity_id, category);
-  dto::Collection<dto::BulkDataDescriptor> response;
+  dto::BulkDataDescriptorList response;
   for (const auto & item : items_list) {
     dto::BulkDataDescriptor desc;
     desc.id = item.id;
