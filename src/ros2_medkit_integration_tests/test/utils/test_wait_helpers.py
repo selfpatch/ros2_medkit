@@ -21,6 +21,7 @@ import time
 
 import pytest
 
+from ros2_medkit_test_utils import ros_graph
 from ros2_medkit_test_utils.ros_graph import probe_service, wait_for_publishers, wait_until
 
 
@@ -202,3 +203,47 @@ def test_probe_service_failure_names_the_time_really_spent(no_scale):
     assert 'budget 0.1 s' in message
     spent = float(message.split(' after ')[1].split(' s')[0])
     assert spent >= 0.3
+
+
+class _FakeClock:
+    """Monotonic time that moves only when something sleeps on it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _SlowClient(_Client):
+    """A listed service that takes the whole wait to show and never answers."""
+
+    def __init__(self, clock):
+        super().__init__([None])
+        self.clock = clock
+
+    def wait_for_service(self, timeout_sec):
+        self.clock.sleep(timeout_sec)
+        return True
+
+
+def test_probe_service_overrun_is_bounded_by_interval_plus_two_attempt_budgets(
+        no_scale, monkeypatch):
+    # On a fake clock: attempt 1 runs 0.0-0.2 s, the 0.4 s pause ends at 0.6 s,
+    # past the 0.5 s deadline, and attempt 2 waits 0.1 s for the service and
+    # 0.1 s for the answer: it ends at 0.8 s, 0.3 s past the budget. That is
+    # more than one attempt_timeout and at most interval + 2 * attempt_timeout.
+    clock = _FakeClock()
+    monkeypatch.setattr(ros_graph, 'time', clock)
+    monkeypatch.setattr(ros_graph.threading.Event, 'wait',
+                        lambda self, timeout=None: clock.sleep(timeout) or self.is_set())
+    timeout, attempt, interval = 0.5, 0.1, 0.4
+    with pytest.raises(AssertionError):
+        probe_service(_SlowClient(clock), 'req', timeout=timeout, attempt_timeout=attempt,
+                      interval=interval)
+    overrun = clock.now - timeout
+    assert overrun == pytest.approx(0.3)
+    assert attempt < overrun <= interval + 2 * attempt

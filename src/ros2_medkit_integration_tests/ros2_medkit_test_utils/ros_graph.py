@@ -57,7 +57,8 @@ def wait_until(condition, *, timeout=30.0, interval=0.1, message=None):
 
     ``timeout`` is the budget at normal speed. It is multiplied by
     ``get_time_scale()`` here, so callers pass plain seconds and never scale by
-    hand. ``condition`` runs at least once, and once more at the deadline.
+    hand. ``condition`` runs at least once, and once more after the deadline is
+    seen, which can be up to ``interval`` past it.
 
     At the deadline this returns None. With ``message`` it raises
     AssertionError instead, naming the message, the budget and the last value
@@ -110,8 +111,13 @@ def probe_service(client, request, *, timeout=30.0, attempt_timeout=2.0, accept=
     ``spinning_node``. Both budgets are scaled like ``wait_until``'s.
     ``interval`` is the pause between attempts: a server that logs every
     rejected request (greenwave logs an ERROR) logs about once a second.
-    The last attempt can end up to ``attempt_timeout`` past ``timeout``;
-    the failure names the time really spent.
+    So the wait can overrun ``timeout``: the last attempt can start up to
+    ``interval`` after the deadline and wait ``attempt_timeout`` for the
+    service and the same again for the answer, so it can end up to
+    ``interval + 2 * attempt_timeout`` (both timeouts scaled) past ``timeout``,
+    plus up to 0.25 s with rclpy, whose ``wait_for_service`` sleeps in 0.25 s
+    steps.
+    The failure names the time really spent.
     """
     attempt_budget = attempt_timeout * get_time_scale()
     start = time.monotonic()

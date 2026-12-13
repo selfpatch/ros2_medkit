@@ -302,7 +302,8 @@ def create_greenwave_node(
 
     ``greenwave_monitor`` resolves the topics of ``monitored_topics`` and
     ``frequency_monitored_topics`` ONCE, at startup: a topic with no
-    publisher yet is dropped for good. So pass no topics, start the node with
+    publisher yet is skipped (it can be added later through greenwave's
+    ``manage_topic`` service). So pass no topics, start the node with
     the rest of the launch, and add the topics from the test with
     ``add_greenwave_topics``. It returns only once greenwave has found each
     topic, so there is no start delay to guess.
