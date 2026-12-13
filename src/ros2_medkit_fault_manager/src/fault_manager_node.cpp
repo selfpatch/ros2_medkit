@@ -182,6 +182,14 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                                    wall_clock_, log_sink_);
   storage_ = &core_->storage();
 
+  retention_worker_ = std::make_shared<RetentionWorker>(log_sink_, config_.logger_name, RetentionWorker::Mode::kThread);
+  core::RosbagRetentionLimits retention_limits;
+  retention_limits.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
+  retention_limits.max_total_bytes = static_cast<size_t>(config_.snapshots_rosbag_max_total_storage_mb) * 1024 * 1024;
+  retention_limits.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
+  rosbag_retention_ =
+      std::make_shared<core::RosbagRetention>(*storage_, retention_limits, log_sink_, config_.logger_name);
+
   // Runs after the override files are loaded, so a code with its own healing_enabled: true keeps
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
   core::reclassify_stale_healed(*storage_, core_->fault_code_resolver(), core_->global_debounce(),
@@ -288,7 +296,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   // Initialize rosbag capture if enabled
   if (snapshot_config.rosbag.enabled) {
-    rosbag_capture_ = std::make_shared<RosbagCapture>(this, storage_, snapshot_config.rosbag, snapshot_config);
+    rosbag_capture_ = std::make_shared<RosbagCapture>(this, storage_, snapshot_config.rosbag, snapshot_config,
+                                                      rosbag_retention_, retention_worker_);
 
     // The recapture cooldown gates the capture job as a whole, bags included, so it
     // puts a floor under how often a history can actually grow: a fault that
@@ -377,6 +386,10 @@ FaultManagerNode::~FaultManagerNode() {
   }
   if (rosbag_capture_) {
     rosbag_capture_->stop();
+  }
+  // Last: runs the directory removals the clear and stale-row paths posted before exit.
+  if (retention_worker_) {
+    retention_worker_->drain_and_stop();
   }
 
   // Close the chain with a "logging deactivated" marker. Best-effort and appended
@@ -969,9 +982,15 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     // Clean up the stale record BY RECORDING. Deleting by fault code would take the
     // fault's other, healthy recordings with it because one of them vanished.
     try {
-      storage_->delete_rosbag_recording(rosbag_info->recording_id);
+      auto removal = rosbag_retention_->forget_recording(rosbag_info->recording_id);
+      retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
+      return;
+    } catch (const std::exception & e) {
+      // The rows stay. The next lookup tries again.
+      RCLCPP_WARN(get_logger(), "Failed to remove the stale rows of recording '%s': %s",
+                  rosbag_info->recording_id.c_str(), e.what());
       return;
     }
     return;
@@ -1011,20 +1030,25 @@ void FaultManagerNode::handle_list_rosbags(
   }
 
   std::set<std::string> reaped;  // one cleanup per recording, not per row
+  // After one refused removal the listing tries no other, so it waits on a failing storage once.
+  bool removal_refused = false;
   for (const auto & info : rosbags) {
     // Skip rosbags whose files no longer exist on disk
     if (!std::filesystem::exists(info.file_path)) {
       // BY RECORDING: the bytes are gone for every fault that referenced them, so
       // leaving the sibling rows would keep charging the quota for nothing. Deleting
       // by fault code would instead take that fault's healthy recordings with it.
-      if (reaped.insert(info.recording_id).second) {
+      if (!removal_refused && reaped.insert(info.recording_id).second) {
         try {
-          storage_->delete_rosbag_recording(info.recording_id);
-        } catch (const FaultStorage::IgnorableConnectionException & e) {
-          RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
-          response->success = false;
-          response->error_message = storage_unavailable(e);
-          return;
+          auto removal = rosbag_retention_->forget_recording(info.recording_id);
+          retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
+        } catch (const std::exception & e) {
+          // A read does not fail for its cleanup, a lost connection included: the rows stay.
+          RCLCPP_WARN(get_logger(),
+                      "Failed to remove the stale rows of recording '%s'; the remaining stale rows wait for the "
+                      "next lookup: %s",
+                      info.recording_id.c_str(), e.what());
+          removal_refused = true;
         }
       }
       continue;
