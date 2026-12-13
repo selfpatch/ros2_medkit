@@ -1437,7 +1437,7 @@ The gateway can be configured via parameters in `config/gateway_params.yaml` or 
 | ---------------------------- | ------ | ----------- | -------------------------------------------------------------------------------------- |
 | `server.host`                | string | `127.0.0.1` | Host to bind the REST server (`127.0.0.1` for localhost, `0.0.0.0` for all interfaces) |
 | `server.allow_unauthenticated_remote` | bool | `false` | Let a gateway without authentication bind a non-loopback host. Without it (and without `MEDKIT_JWT_SECRET`) such a gateway exits at start; `MEDKIT_AUTH_DISABLED=1` implies it |
-| `server.port`                | int    | `8080`      | Port for the REST API (range: 1024-65535)                                              |
+| `server.port`                | int    | `8080`      | Port for the REST API (0 or 1024-65535). `0` = a free port the kernel picks at bind time; the gateway names it in its `ready on` log line |
 | `refresh_interval_ms`        | int    | `30000`     | Safety-backstop refresh interval in milliseconds. Primary refresh is graph-event driven; this controls only the periodic forced refresh (range: 100-60000) |
 | `data_provider.max_parallel_samples` | int | `8` | Max concurrent topic samples when fetching data (range: 1-256)                                |
 | `topic_sample_timeout_sec`   | float  | `2.0`       | Timeout for sampling topics with active publishers (range: 0.1-30.0)                   |

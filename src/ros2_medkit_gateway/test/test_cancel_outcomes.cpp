@@ -32,24 +32,18 @@
 
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <action_msgs/srv/cancel_goal.hpp>
-#include <arpa/inet.h>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <regex>
@@ -102,36 +96,6 @@ double test_time_scale() {
 /// Scale a wall-clock budget by `test_time_scale()`.
 std::chrono::seconds scaled(std::chrono::seconds base) {
   return std::chrono::seconds{static_cast<std::int64_t>(static_cast<double>(base.count()) * test_time_scale())};
-}
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "Failed to create socket for test port reservation: " << std::strerror(errno);
-    return 0;
-  }
-
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ADD_FAILURE() << "Failed to bind socket for test port reservation: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    ADD_FAILURE() << "Failed to inspect reserved test port: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
 }
 
 httplib::Request make_request_with_match(const std::string & path, const std::string & pattern) {
@@ -247,19 +211,14 @@ class CancelOutcomesFixtureTest : public ::testing::Test {
   static constexpr const char * kGoalIdHex = "00112233445566778899aabbccddeeff";
   static constexpr const char * kCancelServiceName = "/powertrain/engine/phantom_calibration/_action/cancel_goal";
 
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0);
-
     // service_call_timeout_sec:=1 keeps the blocking-cancel tests fast: the
     // cancel budget must follow the configured timeout (no hidden floor).
     // Refresh + debounce are pinned high so discovery churn cannot interfere.
     std::vector<std::string> args = {"test_cancel_outcomes",
                                      "--ros-args",
                                      "-p",
-                                     "server.port:=" + std::to_string(suite_server_port_),
+                                     "server.port:=0",
                                      "-p",
                                      "refresh_interval_ms:=60000",
                                      "-p",

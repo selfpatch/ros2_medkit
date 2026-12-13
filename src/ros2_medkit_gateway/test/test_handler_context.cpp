@@ -15,18 +15,13 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 
-#include <arpa/inet.h>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <netinet/in.h>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -342,34 +337,6 @@ TEST(CorsConfigBuilderTest, DefaultMaxAge) {
 
 namespace {
 
-// Reserve an ephemeral port for test isolation. There is an inherent TOCTOU
-// between closing this socket and the server binding: another process could
-// grab the port in between. In practice this is astronomically unlikely with
-// ephemeral ports (kernel assigns from a large range) and retrying would add
-// complexity for negligible benefit.
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
-
 /// Build a request with regex matches populated (simulates cpp-httplib routing)
 httplib::Request make_request_with_path(const std::string & path) {
   httplib::Request req;
@@ -403,14 +370,10 @@ class RclcppEnvironment : public ::testing::Environment {
 class HandlerContextForwardingTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
 
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0) << "Failed to reserve a port for test";
-
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", suite_server_port_);
+    options.append_parameter_override("server.port", 0);
     options.append_parameter_override("refresh_interval_ms", 60000);
     suite_node_ = std::make_shared<GatewayNode>(options);
     ASSERT_NE(suite_node_, nullptr);
@@ -960,6 +923,11 @@ struct RecordingPeer {
       thread.join();
     }
   }
+
+  RecordingPeer(const RecordingPeer &) = delete;
+  RecordingPeer & operator=(const RecordingPeer &) = delete;
+  RecordingPeer(RecordingPeer &&) = delete;
+  RecordingPeer & operator=(RecordingPeer &&) = delete;
 
   std::string seen_path() {
     std::lock_guard<std::mutex> lock(mutex);
@@ -1577,14 +1545,9 @@ TEST(KeepServedFunctionHostsTest, KeepsAFunctionAnythingElseContributedToWithout
 class AreaAggregationTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0) << "Failed to reserve a port for test";
-
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", suite_server_port_);
+    options.append_parameter_override("server.port", 0);
     options.append_parameter_override("server.host", std::string("127.0.0.1"));
     options.append_parameter_override("refresh_interval_ms", 60000);
     suite_node_ = std::make_shared<GatewayNode>(options);
@@ -1627,7 +1590,7 @@ class AreaAggregationTest : public ::testing::Test {
     auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
     cache.update_all({area}, {comp}, {app1, app2}, {});
 
-    client_ = std::make_unique<httplib::Client>("127.0.0.1", suite_server_port_);
+    client_ = std::make_unique<httplib::Client>("127.0.0.1", suite_node_->bound_port());
     client_->set_connection_timeout(5);
     client_->set_read_timeout(5);
 

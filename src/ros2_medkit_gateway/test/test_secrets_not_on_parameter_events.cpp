@@ -19,9 +19,6 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <ament_index_cpp/get_package_prefix.hpp>
@@ -51,24 +48,6 @@ constexpr const char * kPluginNestedSecret = "canary_plugin_nested_token_zz";
 constexpr const char * kJwtSentinel = "<set at start>";
 constexpr const char * kNodeName = "ros2_medkit_gateway";
 constexpr const char * kMarker = "zz_events_flushed_marker";
-
-int reserve_local_port() {
-  const int sock = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  socklen_t len = sizeof(addr);
-  if (sock < 0 || bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
-      getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-    if (sock >= 0) {
-      close(sock);
-    }
-    return 0;
-  }
-  close(sock);
-  return ntohs(addr.sin_port);
-}
 
 class ScopedFile {
  public:
@@ -118,17 +97,12 @@ std::string event_strings(const rcl_interfaces::msg::ParameterEvent & event) {
 TEST(SecretsNotOnParameterEvents, NoSecretValueIsPublished) {
   const std::string plugin_so =
       ament_index_cpp::get_package_prefix("ros2_medkit_gateway") + "/lib/ros2_medkit_gateway/libtest_gateway_plugin.so";
-  const int port = reserve_local_port();
-  ASSERT_NE(port, 0);
-
   ScopedFile params("/tmp/test_secrets_not_on_parameter_events_" + std::to_string(getpid()) + ".yaml",
                     std::string(kNodeName) +
                         ":\n"
                         "  ros__parameters:\n"
                         "    server.host: \"127.0.0.1\"\n"
-                        "    server.port: " +
-                        std::to_string(port) +
-                        "\n"
+                        "    server.port: 0\n"
                         "    refresh_interval_ms: 60000\n"
                         "    auth.enabled: true\n"
                         "    auth.jwt_secret: \"" +

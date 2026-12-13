@@ -26,7 +26,6 @@
 #include "../src/openapi/capability_generator.hpp"
 #include "../src/openapi/route_registry.hpp"
 #include "null_gateway_services.hpp"
-#include "reserve_local_port.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
@@ -196,10 +195,8 @@ class CapabilityGeneratorTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    const int port = test_support::reserve_local_port();
-    ASSERT_NE(port, 0);
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", port);
+    options.append_parameter_override("server.port", 0);
     node_ = std::make_shared<GatewayNode>(options);
 
     CorsConfig cors_config;
@@ -212,9 +209,9 @@ class CapabilityGeneratorTest : public ::testing::Test {
     route_registry_ = std::make_unique<RouteRegistry>();
     populate_test_routes(*route_registry_);
 
-    generator_ = std::make_unique<CapabilityGenerator>(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                                                       node_->get_parameter("server.host").as_string(),
-                                                       node_->get_parameter("server.port").as_int());
+    generator_ =
+        std::make_unique<CapabilityGenerator>(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                              node_->get_parameter("server.host").as_string(), node_->bound_port());
   }
 
   void TearDown() override {
@@ -465,8 +462,7 @@ TEST_F(CapabilityGeneratorTest, EntityDocumentOffersAPerEntityPluginCollectionOn
   // asks a new generator.
   const auto fresh_document = [this, &entity_path]() {
     CapabilityGenerator generator(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                                  node_->get_parameter("server.host").as_string(),
-                                  node_->get_parameter("server.port").as_int());
+                                  node_->get_parameter("server.host").as_string(), node_->bound_port());
     return generator.generate(entity_path);
   };
 
@@ -866,8 +862,7 @@ TEST_F(CapabilityGeneratorTest, ByteBudgetEvictsBeforeTheEntryCountWould) {
   openapi::DocsCacheBounds bounds;
   bounds.max_bytes = first->size() + 64;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   ASSERT_TRUE(bounded.generate_serialized("/areas").has_value());
   ASSERT_EQ(bounded.cache_entry_count(), 1u);
@@ -884,8 +879,7 @@ TEST_F(CapabilityGeneratorTest, DocumentLargerThanTheBudgetIsServedUncached) {
   openapi::DocsCacheBounds bounds;
   bounds.max_bytes = 16;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   auto document = bounded.generate_serialized("/areas");
   ASSERT_TRUE(document.has_value());
@@ -899,8 +893,7 @@ TEST_F(CapabilityGeneratorTest, EntryCountEvictsWhenTheByteBudgetIsSlack) {
   openapi::DocsCacheBounds bounds;
   bounds.max_entries = 2;
   CapabilityGenerator bounded(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
-                              node_->get_parameter("server.host").as_string(),
-                              node_->get_parameter("server.port").as_int(), bounds);
+                              node_->get_parameter("server.host").as_string(), node_->bound_port(), bounds);
 
   ASSERT_TRUE(bounded.generate_serialized("/areas").has_value());
   ASSERT_TRUE(bounded.generate_serialized("/apps").has_value());
