@@ -111,6 +111,8 @@ class FaultManager:
     def __init__(self, params, params_file=None, namespace=None):
         env = os.environ.copy()
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
+        # Each line carries the wall-clock time it was logged at (line_stamp_ns).
+        env['RCUTILS_CONSOLE_OUTPUT_FORMAT'] = '[{severity}] [{time}] [{name}]: {message}'
         env['ROS_LOCALHOST_ONLY'] = '1'
         try:
             from ros2_medkit_test_utils.coverage import get_coverage_env
@@ -150,6 +152,10 @@ class FaultManager:
 
     def wait_line(self, pattern, since=0, timeout=None):
         """Return the match of the first line from index `since` on, or None at the deadline."""
+        return self.wait_line_at(pattern, since, timeout)[0]
+
+    def wait_line_at(self, pattern, since=0, timeout=None):
+        """Return the match and the index of the first line from `since` on, or (None, None)."""
         regex = re.compile(pattern)
         deadline = time.monotonic() + (EVENT_TIMEOUT_SEC if timeout is None else timeout)
         index = since
@@ -159,10 +165,10 @@ class FaultManager:
                     match = regex.search(self.lines[index])
                     index += 1
                     if match:
-                        return match
+                        return match, index - 1
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or self._eof:
-                    return None
+                    return None, None
                 self._seen.wait(remaining)
 
     def count_lines(self, pattern, since=0):
@@ -173,6 +179,11 @@ class FaultManager:
     def tail(self, count):
         with self._seen:
             return ''.join(self.lines[-count:])
+
+    def lines_between(self, since, until):
+        """Return a copy of the lines from index `since` up to `until`, excluded."""
+        with self._seen:
+            return list(self.lines[since:until])
 
     def output(self):
         with self._seen:
@@ -483,6 +494,23 @@ def poll(predicate, timeout=None, interval=0.05):
         waiter.wait(interval)
 
 
+NS_PER_SEC = 1_000_000_000
+_STAMP = re.compile(r'^\[\w+\] \[(\d+)\.(\d{9})\] ')
+
+
+def line_stamp_ns(line):
+    """Return the wall-clock ns a fault manager line was logged at."""
+    stamp = _STAMP.match(line)
+    if stamp is None:
+        raise AssertionError(f'no time stamp in line: {line!r}')
+    return int(stamp.group(1)) * NS_PER_SEC + int(stamp.group(2))
+
+
+def time_ns(stamp):
+    """Return a builtin_interfaces/Time as ns."""
+    return stamp.sec * NS_PER_SEC + stamp.nanosec
+
+
 def dir_size(path):
     total = 0
     for root, _, files in os.walk(path):
@@ -553,6 +581,17 @@ SIZE_SLACK = 0.1 * MIB
 HEALING = {'healing_enabled': True, 'healing_threshold': 0}
 HEALED_REMOVAL = r'Recording removed: (\S+) \(fault healed\)'
 HEAL_CLEANUP = "Heal cleanup: deleted the recordings of fault '{}'"
+# The max_age_sec limit of the age tests; they sweep every second.
+AGE_SEC = 5
+SWEEP_EVERY_SECOND = {'sweep_interval_sec': 1}
+# A pass logs this after its removal lines; `now` is the time it decided with.
+SWEEP_LINE = r'retention sweep: now=(\d+) removed=(\d+)'
+AGE_REMOVAL = r'Recording removed: (\S+) \(max_age_sec\.{}\)'
+
+
+def expired_at(last_failed_ns, limit_sec=AGE_SEC):
+    """Return the first wall-clock ns at which the age from `last_failed_ns` exceeds the limit."""
+    return last_failed_ns + (limit_sec + 1) * NS_PER_SEC
 
 
 class RetentionCase(unittest.TestCase):
@@ -750,6 +789,33 @@ class RetentionCase(unittest.TestCase):
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(bag_dirs(self.storage), [])
+
+    def last_failed_ns(self, code):
+        """Return the time of the last FAILED report of `code`."""
+        return time_ns(self.client.get_fault(code).fault.last_occurred)
+
+    def removing_pass(self, fm, index):
+        """Return the pass line that ends the pass whose removal line is at `index`."""
+        swept = fm.wait_line(SWEEP_LINE, since=index + 1)
+        self.assertIsNotNone(swept, 'no pass line after the removal:\n' + fm.output()[-3000:])
+        self.assertGreaterEqual(int(swept.group(2)), 1, swept.string)
+        return swept
+
+    def check_active_ages_out(self):
+        """max_age_sec.active: a fault reported once loses its recording once the age passed."""
+        with self.fm_run(**rules({'defaults.max_age_sec.active': AGE_SEC,
+                                  **SWEEP_EVERY_SECOND})) as fm:
+            self.assert_rules_valid(fm)
+            mark = fm.mark()
+            path = self.record(fm, 'AGES', 0.25)
+            expiry = expired_at(self.last_failed_ns('AGES'))
+            removed, index = fm.wait_line_at(AGE_REMOVAL.format('active'), since=mark)
+            self.assertIsNotNone(removed, fm.output()[-3000:])
+            self.assertEqual(removed.group(1), os.path.basename(path))
+            swept = self.removing_pass(fm, index)
+            self.assertGreaterEqual(int(swept.group(1)), expiry, swept.string)
+            self.assert_recording_gone('AGES', path)
+            self.assertEqual(self.client.get_fault('AGES').fault.status, 'CONFIRMED')
 
     def check_quota_evicts_oldest_first(self):
         """Five recordings fit a quota for three: the two oldest go, by time and not by name."""

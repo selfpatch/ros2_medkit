@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -31,10 +33,11 @@ namespace ros2_medkit_fault_manager {
 /// Runs the file system work that follows a rosbag row change, such as removing a directory
 /// no row names any more.
 ///
-/// kThread: one thread runs the posted jobs in FIFO order. kInline: post() runs the job at once
-/// on the calling thread. In both modes a job that throws is logged as an ERROR, and every job
-/// ends with the DEBUG line `retention job done: <kind>`. post() after drain_and_stop() logs a
-/// WARN and drops the job.
+/// kThread: one thread runs the posted jobs in FIFO order, and a periodic job when one is set.
+/// kInline: post() runs the job at once on the calling thread; there is no periodic job. In both
+/// modes a job that throws is logged as an ERROR, and every job ends with the DEBUG line
+/// `retention job done: <kind>` (`periodic` for the periodic job). post() after drain_and_stop()
+/// logs a WARN and drops the job.
 class RetentionWorker {
  public:
   enum class Mode { kThread, kInline };
@@ -50,8 +53,22 @@ class RetentionWorker {
 
   void post(std::string kind, std::function<void()> job);
 
+  /// Run @p job every @p interval on the worker thread, the first time one interval from now. It
+  /// runs only while no posted job waits, and the next interval starts when it ends, so periods
+  /// missed behind a long job give one run. Replaces an earlier periodic job. kInline stores
+  /// nothing: it has no thread that could wait for the deadline.
+  void set_periodic(std::chrono::seconds interval, std::function<void()> job);
+
+  /// Remove the periodic job. Without one the thread waits for posted jobs alone, with no deadline.
+  void clear_periodic();
+
+  /// How often the thread came out of its wait: for a job, a stop, a periodic deadline or a change
+  /// of the periodic job. For tests: a wake is not observable from outside the process.
+  uint64_t wakes() const;
+
   /// Remove the directory of @p recording on the calling thread, then log the removal with its
-  /// reason: `Recording removed: <id> (its max_bags)`, `(fault cleared)` or `(fault healed)`, or main's
+  /// reason: `Recording removed: <id> (its max_bags)`, `(fault cleared)`, `(fault healed)` or
+  /// `(max_age_sec.active)`, `.healed`, `.cleared`, or main's
   /// `Deleted old bag '<path>' to enforce storage limit` for the quota. No line when nothing was
   /// removed, and none for a stale row. A failure logs a WARN with the path, the reason and the
   /// error.
@@ -62,7 +79,8 @@ class RetentionWorker {
   /// @p recordings is empty.
   void post_removals(std::string kind, std::vector<core::FreedRecording> recordings);
 
-  /// Run every job posted so far, then stop the thread. Idempotent.
+  /// Run every job posted so far, then stop the thread. Does not wait for the periodic job's
+  /// deadline and does not run the periodic job again. Idempotent.
   void drain_and_stop();
 
  private:
@@ -76,11 +94,19 @@ class RetentionWorker {
 
   core::LogSink & log_sink_;
   const std::string logger_name_;
+  using Clock = std::chrono::steady_clock;
+
   const Mode mode_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<Job> queue_;
   bool stopping_{false};
+  std::function<void()> periodic_;  ///< Empty: no periodic job and no deadline
+  std::chrono::seconds periodic_interval_{0};
+  Clock::time_point periodic_due_;
+  uint64_t periodic_version_{0};  ///< Advanced by each set_periodic() and clear_periodic()
+  bool periodic_changed_{false};  ///< Wakes the thread to take the new deadline
+  uint64_t wakes_{0};
   std::thread thread_;
 };
 

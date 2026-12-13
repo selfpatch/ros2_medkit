@@ -56,6 +56,14 @@ void expect_status_actions(const RetentionPolicy & policy, const std::string & c
   EXPECT_EQ(rule.on_cleared, on_cleared) << code << " severity " << static_cast<int>(sev);
 }
 
+void expect_max_age(const RetentionPolicy & policy, const std::string & code, uint8_t sev, int64_t active,
+                    int64_t healed, int64_t cleared) {
+  const ResolvedRule rule = policy.resolve(code, sev);
+  EXPECT_EQ(rule.max_age_active, active) << code << " severity " << static_cast<int>(sev);
+  EXPECT_EQ(rule.max_age_healed, healed) << code << " severity " << static_cast<int>(sev);
+  EXPECT_EQ(rule.max_age_cleared, cleared) << code << " severity " << static_cast<int>(sev);
+}
+
 }  // namespace
 
 TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
@@ -89,6 +97,12 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
       {"severity.WARN.on_healed", std::string("delete")},
       {"fault_codes.LIDAR_LOST.on_healed", std::string("keep")},
       {"patterns.gnss.on_cleared", std::string("delete")},
+      {"defaults.max_age_sec.active", int64_t{5}},
+      {"defaults.max_age_sec.healed", int64_t{600}},
+      {"severity.WARN.max_age_sec.healed", int64_t{0}},
+      {"fault_codes.LIDAR_LOST.max_age_sec.cleared", int64_t{7}},
+      {"patterns.gnss.max_age_sec.active", int64_t{0}},
+      {"sweep_interval_sec", int64_t{30}},
   };
   const RetentionParse parsed = RetentionPolicy::parse(params);
   ASSERT_TRUE(parsed.errors.empty()) << parsed.errors.front();
@@ -132,6 +146,15 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
   expect_status_actions(policy, "LIDAR_LOST", severity::kWarn, StatusAction::kKeep, StatusAction::kKeep);
   expect_status_actions(policy, "GNSS.FIX_LOST", severity::kWarn, StatusAction::kDelete, StatusAction::kDelete);
 
+  // Each max_age_sec key resolves on its own: an explicit 0 beats a lower level's limit.
+  expect_max_age(policy, "OTHER", severity::kError, 5, 600, 0);
+  expect_max_age(policy, "OTHER", severity::kWarn, 5, 0, 0);
+  expect_max_age(policy, "LIDAR_LOST", severity::kError, 5, 600, 7);
+  expect_max_age(policy, "GNSS.FIX_LOST", severity::kWarn, 0, 0, 0);
+  expect_max_age(policy, "GNSS.FIX_LOST", severity::kError, 0, 600, 0);
+  EXPECT_TRUE(policy.sweeps());
+  EXPECT_EQ(policy.sweep_interval_sec(), 30);
+
   // Built-in defaults. No level sets max_bags: the caller uses max_bags_per_fault.
   const RetentionParse empty = RetentionPolicy::parse({});
   ASSERT_TRUE(empty.policy.has_value());
@@ -140,6 +163,52 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
   expect_history(*empty.policy, "ANY", severity::kError, std::nullopt, false);
   // No level sets on_cleared: the caller applies the clear default.
   expect_status_actions(*empty.policy, "ANY", severity::kError, StatusAction::kKeep, std::nullopt);
+  // No max age, no sweep, the default interval.
+  expect_max_age(*empty.policy, "ANY", severity::kError, 0, 0, 0);
+  EXPECT_FALSE(empty.policy->sweeps());
+  EXPECT_EQ(empty.policy->sweep_interval_sec(), 60);
+  EXPECT_NE(empty.policy->describe().find("sweep: off"), std::string::npos) << empty.policy->describe();
+
+  // max_age_sec.<status> is accepted at every level; explicit zeros alone start no sweep.
+  const RetentionParse zeros = RetentionPolicy::parse({
+      {"defaults.max_age_sec.active", int64_t{0}},
+      {"severity.CRITICAL.max_age_sec.healed", int64_t{0}},
+      {"fault_codes.Z.max_age_sec.cleared", int64_t{0}},
+      {"patterns.z.match", std::string("Z_.*")},
+      {"patterns.z.max_age_sec.active", int64_t{0}},
+      {"pattern_order", std::vector<std::string>{"z"}},
+      {"sweep_interval_sec", int64_t{1}},
+  });
+  ASSERT_TRUE(zeros.errors.empty()) << zeros.errors.front();
+  ASSERT_TRUE(zeros.shifted_keys.empty()) << zeros.shifted_keys.front();
+  ASSERT_TRUE(zeros.policy.has_value());
+  EXPECT_FALSE(zeros.policy->sweeps());
+  EXPECT_NE(zeros.policy->describe().find("sweep: off"), std::string::npos) << zeros.policy->describe();
+
+  // sweep_interval_sec: an integer from 1 to 86400.
+  for (const int64_t interval : {int64_t{1}, int64_t{86400}}) {
+    const RetentionParse valid = RetentionPolicy::parse({{"sweep_interval_sec", interval},
+                                                         {"patterns.p.match", std::string("P")},
+                                                         {"patterns.p.max_age_sec.healed", int64_t{1}},
+                                                         {"pattern_order", std::vector<std::string>{"p"}}});
+    ASSERT_TRUE(valid.policy.has_value()) << interval;
+    EXPECT_EQ(valid.policy->sweep_interval_sec(), interval);
+    EXPECT_NE(valid.policy->describe().find("sweep: every " + std::to_string(interval) + " s"), std::string::npos)
+        << valid.policy->describe();
+  }
+  const std::vector<std::pair<ros2_medkit_fault_manager::core::ParamValue, const char *>> bad_intervals{
+      {int64_t{0}, "got 0"},
+      {int64_t{86401}, "got 86401"},
+      {int64_t{-1}, "got -1"},
+      {60.0, "double"},
+      {std::string("60"), "string"}};
+  for (const auto & [value, reason] : bad_intervals) {
+    const RetentionParse invalid = RetentionPolicy::parse({{"sweep_interval_sec", value}});
+    EXPECT_FALSE(invalid.policy.has_value()) << reason;
+    ASSERT_EQ(invalid.errors.size(), 1u) << reason;
+    EXPECT_EQ(invalid.errors.front().rfind("sweep_interval_sec:", 0), 0u) << invalid.errors.front();
+    EXPECT_NE(invalid.errors.front().find(reason), std::string::npos) << invalid.errors.front();
+  }
 
   // Each severity name has its own rule.
   const RetentionParse severities = RetentionPolicy::parse({
@@ -156,8 +225,11 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
   expect_status_actions(*severities.policy, "ANY", severity::kWarn, StatusAction::kKeep, std::nullopt);
 
   // A key one segment past the grammar is shifted, whichever root it is under.
+  // A max_age_sec key takes one more segment, and only that key.
   for (const char * key :
-       {"defaults.priority.x", "severity.ERROR.priority.x", "fault_codes.A.priority.x", "patterns.p.match.x"}) {
+       {"defaults.priority.x", "severity.ERROR.priority.x", "fault_codes.A.priority.x", "patterns.p.match.x",
+        "fault_codes.A.B.max_age_sec", "fault_codes.A.B.max_age_sec.active", "defaults.max_age_sec.active.x",
+        "severity.ERROR.max_age_sec.healed.x", "patterns.p.max_age_sec.cleared.x", "sweep_interval_sec.x"}) {
     const RetentionParse shifted = RetentionPolicy::parse({{key, int64_t{1}}});
     EXPECT_EQ(shifted.shifted_keys, std::vector<std::string>{key});
     EXPECT_FALSE(shifted.policy.has_value()) << key;
@@ -175,9 +247,13 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
       {"fault_codes.D.max_count", int64_t{1}},
       {"defaults.on_healed", std::string("remove")},
       {"fault_codes.E.on_cleared", int64_t{1}},
+      {"defaults.max_age_sec", int64_t{5}},
+      {"severity.ERROR.max_age_sec.paused", int64_t{5}},
+      {"fault_codes.F.max_age_sec.active", int64_t{-1}},
+      {"fault_codes.G.max_age_sec.cleared", 5.0},
   });
   EXPECT_FALSE(bad.policy.has_value());
-  ASSERT_EQ(bad.errors.size(), 10u);
+  ASSERT_EQ(bad.errors.size(), 14u);
   EXPECT_TRUE(bad.shifted_keys.empty());
   const std::vector<std::pair<const char *, const char *>> named_errors{
       {"defaults.priority", "-1"},
@@ -187,9 +263,14 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
       {"severity.ERROR.max_bags", "string"},
       {"fault_codes.B.max_bags", "double"},
       {"fault_codes.C.keep_first", "string"},
-      {"fault_codes.D.max_count", "known: priority, over_quota, max_bags, keep_first, on_healed, on_cleared"},
+      {"fault_codes.D.max_count",
+       "known: priority, over_quota, max_bags, keep_first, on_healed, on_cleared, max_age_sec"},
       {"defaults.on_healed", "remove"},
       {"fault_codes.E.on_cleared", "integer"},
+      {"defaults.max_age_sec", "active, healed and cleared"},
+      {"severity.ERROR.max_age_sec.paused", "'paused'"},
+      {"fault_codes.F.max_age_sec.active", "got -1"},
+      {"fault_codes.G.max_age_sec.cleared", "double"},
   };
   for (const auto & [key, reason] : named_errors) {
     const auto named = std::count_if(bad.errors.begin(), bad.errors.end(), [&](const std::string & error) {
@@ -201,13 +282,16 @@ TEST(RetentionRuleResolution, EachFieldFromFirstLevelThatSetsIt) {
   // describe() shows each level's fields next to its own name, and the order.
   const std::string text = policy.describe();
   for (const char * expected :
-       {"defaults{priority=1, over_quota=drop, max_bags=5, on_cleared=keep}",
-        "severity.WARN{max_bags=2, on_healed=delete}", "severity.ERROR{priority=10, keep_first=true}",
-        "severity.CRITICAL{over_quota=keep}", "fault_codes.MOTOR-STALL{priority=0, max_bags=0}",
-        "fault_codes.LIDAR_LOST{over_quota=keep, keep_first=false, on_healed=keep}",
-        "patterns.gnss{match=GNSS\\.FIX_LOST, priority=20, max_bags=7, on_cleared=delete}",
+       {"defaults{priority=1, over_quota=drop, max_bags=5, on_cleared=keep, max_age_sec.active=5, "
+        "max_age_sec.healed=600}",
+        "severity.WARN{max_bags=2, on_healed=delete, max_age_sec.healed=0}",
+        "severity.ERROR{priority=10, keep_first=true}", "severity.CRITICAL{over_quota=keep}",
+        "fault_codes.MOTOR-STALL{priority=0, max_bags=0}",
+        "fault_codes.LIDAR_LOST{over_quota=keep, keep_first=false, on_healed=keep, max_age_sec.cleared=7}",
+        "patterns.gnss{match=GNSS\\.FIX_LOST, priority=20, max_bags=7, on_cleared=delete, max_age_sec.active=0}",
         "patterns.any_gnss{match=GNSS.*, priority=30, over_quota=keep, keep_first=true}",
-        "patterns.calm{match=CALM_.*, priority=0}", "pattern_order=[gnss, any_gnss, calm, shared]"}) {
+        "patterns.calm{match=CALM_.*, priority=0}", "pattern_order=[gnss, any_gnss, calm, shared]",
+        "sweep: every 30 s"}) {
     EXPECT_NE(text.find(expected), std::string::npos) << expected << " missing from: " << text;
   }
 }
