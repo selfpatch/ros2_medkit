@@ -35,12 +35,14 @@ import launch_testing
 import launch_testing.actions
 import launch_testing.util
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import DescribeParameters, GetParameters, SetParameters
+from rcl_interfaces.srv import (
+    DescribeParameters, GetParameters, SetParameters, SetParametersAtomically,
+)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    base_params, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase,
+    base_params, FaultManager, PAYLOAD_TOPIC, poll, RetentionCase, rules,
     running_fault_manager, sqlite_exec, sqlite_rows, Ticker,
 )
 import yaml  # noqa: E402
@@ -98,6 +100,9 @@ COOLDOWN_WARN = (r'\[WARN\].*snapshots\.rosbag\.retention\.defaults\.max_bags is
                  r'snapshots\.recapture_cooldown_sec is 5\.0s')
 HEAD = 'fault_manager:\n  ros__parameters:\n'
 SEVERITY_CRITICAL = 3
+CHANGE_APPLIED = r'\[INFO\].*Rosbag retention change applied: .*'
+REPAIR_COUNTS = (r'caps lowered for 2 fault code\(s\), 2 recording\(s\) removed; '
+                 r'status actions for 1 fault\(s\), 1 recording\(s\) removed')
 
 # One configuration per error class; each lists texts the own fault's description must hold.
 INVALID_CASES = {
@@ -704,7 +709,8 @@ class TestRetentionConfig(RetentionCase):
             self.assertEqual(self.own_faults(), [])
             self.assertEqual(fm.count_lines(POLICY_LINE), 0)
 
-    def test_retention_params_read_only(self):
+    def test_retention_params_writable(self):
+        """Retention parameters are dynamically typed and writable; an invalid value is refused."""
         retention = {'patterns': {'p': {'match': 'A.*'}}, 'pattern_order': ['p']}
         scalar = 'snapshots.rosbag.retention.defaults.priority'
         order = 'snapshots.rosbag.retention.pattern_order'
@@ -718,7 +724,7 @@ class TestRetentionConfig(RetentionCase):
                 DescribeParameters, 'describe_parameters', request).descriptors
             self.assertEqual([d.name for d in described], [scalar, order])
             for descriptor in described:
-                self.assertTrue(descriptor.read_only, descriptor.name)
+                self.assertFalse(descriptor.read_only, descriptor.name)
                 self.assertTrue(descriptor.dynamic_typing, descriptor.name)
             self.assertEqual(described[0].type, ParameterType.PARAMETER_INTEGER)
             self.assertEqual(described[1].type, ParameterType.PARAMETER_STRING_ARRAY)
@@ -733,4 +739,82 @@ class TestRetentionConfig(RetentionCase):
             put.parameters = [Parameter(name=scalar, value=ParameterValue(
                 type=ParameterType.PARAMETER_INTEGER, integer_value=8))]
             result = self.client.call_node_service(SetParameters, 'set_parameters', put)
+            self.assertTrue(result.results[0].successful, result.results[0].reason)
+
+            put.parameters = [Parameter(name=scalar, value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=-1))]
+            result = self.client.call_node_service(SetParameters, 'set_parameters', put)
             self.assertFalse(result.results[0].successful)
+            self.assertIn(scalar, result.results[0].reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual(values[0].integer_value, 8)
+
+    def test_mixed_set_is_refused(self):
+        """An atomic set mixing retention and other names is refused; a retention set applies."""
+        priority = 'snapshots.rosbag.retention.defaults.priority'
+        interval = 'snapshots.rosbag.retention.sweep_interval_sec'
+
+        def integer(name, value):
+            return Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=value))
+
+        get = GetParameters.Request()
+        get.names = [priority, interval]
+        with self.fm_run(**rules({'defaults.priority': 7, 'sweep_interval_sec': 60})) as fm:
+            self.assert_rules_valid(fm)
+            mark = fm.mark()
+            mixed = SetParametersAtomically.Request()
+            mixed.parameters = [
+                Parameter(name='use_sim_time', value=ParameterValue(
+                    type=ParameterType.PARAMETER_BOOL, bool_value=False)),
+                integer(priority, 9)]
+            result = self.client.call_node_service(
+                SetParametersAtomically, 'set_parameters_atomically', mixed).result
+            self.assertFalse(result.successful, 'a mixed set was applied')
+            self.assertIn('set the retention parameters on their own', result.reason)
+            self.assertNotIn('read-only', result.reason)
+            self.assertNotIn('read only', result.reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual([values[0].integer_value, values[1].integer_value], [7, 60])
+
+            alone = SetParametersAtomically.Request()
+            alone.parameters = [integer(priority, 9), integer(interval, 30)]
+            result = self.client.call_node_service(
+                SetParametersAtomically, 'set_parameters_atomically', alone).result
+            self.assertTrue(result.successful, result.reason)
+            values = self.client.call_node_service(GetParameters, 'get_parameters', get).values
+            self.assertEqual([values[0].integer_value, values[1].integer_value], [9, 30])
+            changed = fm.wait_line(r'Rosbag retention rules changed \(configured\)', since=mark)
+            self.assertIsNotNone(changed, fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(r'Rosbag retention rules changed', since=mark), 1,
+                             fm.output()[-3000:])
+
+    def test_repair_that_ends_degrade_applies_caps_and_clear_deletes(self):
+        """Degrade skips the cap and the delete on clear; the repair that ends it applies both."""
+        invalid = self.write_params({'defaults': {'priority': -1}})
+        # max_bags_per_fault 1 with auto_cleanup: once configured, a cap of 1 and a deleting clear.
+        with self.fm_run(params_file=invalid) as fm:
+            self.wait_own_fault()
+            capped = self.record_cycle(fm, 'CAPPED', 3)
+            gone = self.record(fm, 'GONE', 0.25)
+            self.assertTrue(self.client.clear('GONE').success)
+            self.assertEqual(sorted(self.row_paths('CAPPED')), sorted(capped))
+            self.assertEqual(self.row_paths('GONE'), [gone])
+
+            mark = fm.mark()
+            request = SetParameters.Request()
+            request.parameters = [Parameter(
+                name='snapshots.rosbag.retention.defaults.priority',
+                value=ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=1))]
+            result = self.client.call_node_service(SetParameters, 'set_parameters',
+                                                   request).results[0]
+            self.assertTrue(result.successful, result.reason)
+            applied = fm.wait_line(CHANGE_APPLIED, since=mark)
+            self.assertIsNotNone(applied, fm.output()[-3000:])
+            self.assertRegex(applied.group(0), REPAIR_COUNTS)
+            self.assertEqual(sorted(self.row_paths('CAPPED')), [capped[-1]])
+            self.assertEqual(self.row_paths('GONE'), [])
+            removed = capped[:-1] + [gone]
+            self.assertTrue(poll(lambda: not any(os.path.exists(path) for path in removed)),
+                            f'{removed} are still on disk')
+            self.assertTrue(os.path.isdir(capped[-1]), capped[-1])

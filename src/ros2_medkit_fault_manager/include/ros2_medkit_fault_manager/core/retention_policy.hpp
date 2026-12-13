@@ -97,6 +97,10 @@ class RetentionPolicy {
   /// True when the periodic job runs: sweeps(), or min_free_disk_mb above 0.
   bool runs_periodic() const;
 
+  /// True when the age sweep and the floor pass decide the same under @p other: the same max_age_sec keys at each
+  /// level that sets one, the same patterns and pattern_order when a pattern sets one, the same interval and floor.
+  bool same_passes(const RetentionPolicy & other) const;
+
   /// `sweep_interval_sec`, 1 to 86400, default 60.
   int64_t sweep_interval_sec() const {
     return sweep_interval_sec_;

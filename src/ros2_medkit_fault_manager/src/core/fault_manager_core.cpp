@@ -169,6 +169,13 @@ void FaultManagerCore::record_transition(const char * transition, const fd::Faul
   audit_transition(transition, fault, source_id, occurred_at_ns);
 }
 
+void FaultManagerCore::run_status_action(const std::string & code, const std::function<bool()> & action) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (action()) {
+    last_capture_times_.erase(code);
+  }
+}
+
 void FaultManagerCore::tick(int64_t wall_now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
   announce_queued_writes_locked();

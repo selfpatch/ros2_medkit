@@ -345,6 +345,11 @@ endif()
     # A full capture queue decides its drop without reading the queued faults, at any queue depth.
     medkit_add_launch_test(test_capture_queue_priority_pg test/integration/test_capture_queue_priority_pg.test.py
       TIMEOUT 300 LABELS "integration")
+
+    # A runtime retention change whose apply fails while the server is unreachable, and the same value set
+    # again once it answers.
+    medkit_add_launch_test(test_retention_runtime_pg test/integration/test_retention_runtime_pg.test.py
+      TIMEOUT 300 LABELS "integration")
   endif()
 
   # Launches without snapshots.rosbag.format, so the parameter default (mcap)

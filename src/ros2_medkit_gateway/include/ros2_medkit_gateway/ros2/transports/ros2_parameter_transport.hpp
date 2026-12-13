@@ -188,7 +188,8 @@ class Ros2ParameterTransport : public ParameterTransport {
   /// Whether this parameter's value is a credential and must never be shown.
   static bool is_secret_parameter(const std::string & name);
 
-  /// Convert JSON value to ROS 2 ParameterValue.
+  /// Convert JSON value to ROS 2 ParameterValue. With no hint, numbers with a float among them are a double array.
+  /// @throws std::invalid_argument for a JSON null, and nlohmann's type_error for a value the type cannot take
   rclcpp::ParameterValue json_to_parameter_value(const json & value, rclcpp::ParameterType hint_type) const;
 
   /// Get the service timeout as a chrono duration.

@@ -29,6 +29,8 @@ from launch import LaunchDescription
 import launch_testing
 import launch_testing.actions
 import launch_testing.util
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -57,6 +59,8 @@ COOLDOWN_SEC = 60.0
 GATE_TOPIC = '/pin/gate'
 # A post-fault window that outlasts the few service calls a test makes inside it.
 WINDOW_SEC = 5.0
+HEAL_ACTION_APPLIED = (r'\[INFO\].*Rosbag retention change applied: .*'
+                       r'status actions for 1 fault\(s\), 1 recording\(s\) removed')
 
 # Each invalid value, the texts the own fault's description must hold.
 INVALID_CASES = {
@@ -446,6 +450,32 @@ class TestRosbagStatusActions(RetentionCase):
                 self.assertIsNone(self.reconfirm(fm, 'FLAPS'), fm.output()[-3000:])
                 self.assertEqual(self.row_paths('FLAPS'), [path])
                 self.assertTrue(os.path.isdir(path), f'{path} is gone')
+
+    def test_runtime_heal_delete_lifts_the_cooldown(self):
+        """on_healed set to delete removes a healed fault's recording and lifts its cooldown."""
+        with self.fm_run(**HEALING, **{'snapshots.recapture_cooldown_sec': COOLDOWN_SEC,
+                                       **rules({'defaults.on_healed': 'keep'})}) as fm:
+            self.assert_rules_valid(fm)
+            path = self.record(fm, 'FLAPS', 0.25)
+            mark = fm.mark()
+            self.heal('FLAPS')
+            self.assertIsNotNone(fm.wait_line(HEAL_KEEPS.format('FLAPS'), since=mark),
+                                 fm.output()[-3000:])
+            request = SetParameters.Request()
+            request.parameters = [Parameter(
+                name='snapshots.rosbag.retention.defaults.on_healed',
+                value=ParameterValue(type=ParameterType.PARAMETER_STRING, string_value='delete'))]
+            result = self.client.call_node_service(SetParameters, 'set_parameters',
+                                                   request).results[0]
+            self.assertTrue(result.successful, result.reason)
+            self.assertIsNotNone(fm.wait_line(HEAL_ACTION_APPLIED, since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(self.row_paths('FLAPS'), [])
+            self.assertTrue(poll(lambda: not os.path.exists(path)), f'{path} is still on disk')
+            fresh = self.reconfirm(fm, 'FLAPS')
+            self.assertIsNotNone(fresh,
+                                 'the next episode has no recording:\n' + fm.output()[-3000:])
+            self.assertEqual(self.row_paths('FLAPS'), [fresh])
 
     def restart_after_heal(self, run2):
         """

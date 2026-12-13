@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -268,6 +269,12 @@ class FaultManagerCore {
 
   /// Whether writes wait in the queue for a read that decides them.
   bool has_queued_writes();
+
+  /// Run the status action @p action of @p code under the core mutex, so no report, clear or tick
+  /// changes a fault status while it runs. When it returns true it deleted the recordings of @p code:
+  /// the recapture cooldown of @p code ends, as after a deleting heal. @p action must not call back
+  /// into the core. Lock order: core -> retention -> storage.
+  void run_status_action(const std::string & code, const std::function<bool()> & action);
 
   /// Number of times each tick job has run. For tests and observability.
   uint64_t auto_confirm_runs() const {
