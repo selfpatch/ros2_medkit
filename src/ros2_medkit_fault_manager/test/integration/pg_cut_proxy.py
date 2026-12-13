@@ -24,6 +24,9 @@ COMMIT = b'Q\x00\x00\x00\x0bCOMMIT\x00'
 CUT_BEFORE_COMMIT = 'before_commit'      # the server never sees the COMMIT
 CUT_COMMIT_REPLY = 'commit_reply'        # the server commits, its reply never reaches the client
 CUT_NEXT_STATEMENT = 'next_statement'    # the client gets the reply; its next message is cut
+# The COMMIT is held and the client's connection closed; the server's stays open, so the server
+# still runs the transaction until release_held_commit().
+CUT_HOLD_COMMIT = 'hold_commit'
 # Relative to the first client message after the mark that holds the `at` text of arm().
 CUT_AT_STATEMENT = 'at_statement'        # the server never sees that message
 HOLD_AT_STATEMENT = 'hold_statement'     # that message waits until release(), then goes on
@@ -37,7 +40,8 @@ class CommitCutProxy:
     mark matches client data that holds every part of it.
 
     A cut closes every connection and refuses new ones until accept_connections(), or, armed with
-    keep_accepting, closes only the connection it cut. The client
+    keep_accepting, closes only the connection it cut. A held COMMIT closes only the client's
+    connection and keeps accepting new ones. The client
     side is synchronous: it sends the COMMIT only after the reply to its last statement, so the
     first server data after the COMMIT is the reply to it.
     """
@@ -56,6 +60,9 @@ class CommitCutProxy:
         self.cut = threading.Event()
         self.held = threading.Event()
         self._release = threading.Event()
+        self._held_commit = None
+        # The client port the server sees for the connection of the held COMMIT.
+        self.held_commit_port = None
         probe = socket.socket()
         probe.bind(('127.0.0.1', 0))
         self.port = probe.getsockname()[1]
@@ -77,6 +84,17 @@ class CommitCutProxy:
     def release(self):
         """Forward the held message."""
         self._release.set()
+
+    def release_held_commit(self):
+        """Send the held COMMIT to the server; return False when its connection is closed."""
+        with self._lock:
+            held, self._held_commit = self._held_commit, None
+        upstream, commit = held
+        try:
+            upstream.sendall(commit)
+        except OSError:
+            return False
+        return True
 
     def accept_connections(self):
         listener = socket.socket()
@@ -119,7 +137,7 @@ class CommitCutProxy:
                              daemon=True).start()
 
     def _client_action(self, data):
-        """Advance the armed stages on client data; return 'cut', 'cut_one', 'hold' or None."""
+        """Advance the armed stages on client data; return the action of this data, or None."""
         with self._lock:
             marks = self._mark if isinstance(self._mark, tuple) else (self._mark,)
             if self._stage == 'mark' and all(mark in data for mark in marks):
@@ -136,6 +154,9 @@ class CommitCutProxy:
                 if self._cut_at == CUT_BEFORE_COMMIT:
                     self._stage = None
                     return 'cut'
+                if self._cut_at == CUT_HOLD_COMMIT:
+                    self._stage = None
+                    return 'hold_commit'
                 # Set before the COMMIT is forwarded, so its reply finds it.
                 self._stage = 'reply' if self._cut_at == CUT_COMMIT_REPLY else 'next'
             elif self._stage == 'next':
@@ -172,6 +193,18 @@ class CommitCutProxy:
                 if action == 'hold':
                     self.held.set()
                     self._release.wait()
+                if action == 'hold_commit':
+                    with self._lock:
+                        self._held_commit = (sink, data)
+                        self.held_commit_port = sink.getsockname()[1]
+                    # Set first: the client sees the close only after it.
+                    self.cut.set()
+                    for call in (lambda: source.shutdown(socket.SHUT_RDWR), source.close):
+                        try:
+                            call()
+                        except OSError:
+                            pass
+                    return
                 sink.sendall(data)
         except OSError:
             pass

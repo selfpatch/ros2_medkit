@@ -85,8 +85,12 @@ outcome is unknown, described below for ``ReportFault`` and ``ClearFault``, and 
   written, the occurrence and the confirmation, and nothing is announced. A report that the server
   did not commit is written again by the node, once, with its own fields and arrival time, and
   then announced like a stored one; it gets no second answer. When that write is in doubt too, it
-  waits again for its new transaction. A report whose outcome the server cannot tell is lost: the
-  node logs ``ReportFault of '<code>' may be lost`` as a warning. Until a queued write is decided,
+  waits again for its new transaction. While the server says the transaction still runs, the node
+  ends that session (``pg_terminate_backend``): a delayed ``COMMIT`` can then no longer apply it,
+  and the transaction rolls back unless its commit had already started. The node logs
+  ``ReportFault of '<code>' still runs on the server; it is asked about again`` and asks at the
+  next pass, when the server answers for good. A report whose outcome the server cannot tell is
+  lost: the node logs ``ReportFault of '<code>' may be lost`` as a warning. Until a queued write is decided,
   the later reports and clears of its code wait, as in an outage, so the events of one code are
   applied in arrival order; a ``PASSED`` goes through the writer while any write is queued. The
   first failed read is logged as a warning, each retry at debug level, and the node logs
@@ -114,8 +118,9 @@ outcome is unknown, described below for ``ReportFault`` and ``ClearFault``, and 
   with its event, audit record and the auto-clear of its correlated symptoms. The event and the
   audit record of the cleared fault carry the time of the clear; the symptoms are cleared at that
   moment, also when they changed in between. Not committed: nothing is announced, and the node
-  logs ``ClearFault of '<code>' is not announced: it was not committed``. When the server cannot
-  tell, nothing is announced either, and the node logs a warning. A restart of the node in
+  logs ``ClearFault of '<code>' is not announced: it was not committed``. While the server says
+  the transaction still runs, the node ends that session and asks again, as for a report. When
+  the server cannot tell, nothing is announced either, and the node logs a warning. A restart of the node in
   between loses the queued clear.
 - The same holds for a correlated symptom whose clear commit has an unknown outcome while
   ``ClearFault`` clears its root cause. The root cause stays cleared, with its event and audit
