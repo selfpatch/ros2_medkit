@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_fault_detection/fault_types.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
@@ -50,8 +51,11 @@ using ReclassifyAuditFn =
 /// Turns stale HEALED rows into CLEARED for codes whose healing is now disabled. Calls @p audit for
 /// each flipped fault when @p audit_enabled, with the fault as read before the commit and status
 /// CLEARED. Storage that is unreachable skips it with a warning.
-void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
-                             const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
-                             const std::string & logger, const ReclassifyAuditFn & audit);
+/// @return The codes turned into CLEARED; empty when it was skipped
+std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
+                                                 const FaultCodeThresholdResolver * fault_code_resolver,
+                                                 const DebounceConfig & global_debounce, bool audit_enabled,
+                                                 LogSink & sink, const std::string & logger,
+                                                 const ReclassifyAuditFn & audit);
 
 }  // namespace ros2_medkit_fault_manager::core

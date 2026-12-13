@@ -65,6 +65,7 @@ package "ros2_medkit_fault_manager" {
             + capture_now(code): CaptureResult
             + on_prefailed(code): void
             + on_cleared(code): void
+            + on_healed(code): void
         }
 
         class WallClock <<interface>> {
