@@ -120,7 +120,11 @@ class MockFaultServiceTransport : public FaultServiceTransport {
     return r;
   }
 
-  FaultResult list_rosbags(const std::string & entity_fqn) override {
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
+  }
+
+  FaultResult list_rosbags(const std::string & entity_fqn, bool /*all_recordings*/) override {
     last_list_rosbags_entity_ = entity_fqn;
     ++list_rosbags_calls_;
     FaultResult r;
@@ -407,7 +411,7 @@ TEST(FaultManagerRoutingTest, ListRosbagsForwardsEntityFqn) {
   auto mock = std::make_shared<MockFaultServiceTransport>();
   FaultManager mgr(mock);
 
-  auto r = mgr.list_rosbags("/sensors/lidar");
+  auto r = mgr.list_rosbags("/sensors/lidar", false);
 
   EXPECT_TRUE(r.success);
   EXPECT_EQ(mock->last_list_rosbags_entity_, "/sensors/lidar");

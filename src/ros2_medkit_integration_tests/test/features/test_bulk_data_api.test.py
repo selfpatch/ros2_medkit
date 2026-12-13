@@ -157,6 +157,9 @@ class TestBulkDataApi(GatewayTestCase):
             f'recording_id should be the bag directory name, '
             f'got: {x_medkit["recording_id"]}',
         )
+        # This fault manager runs without retention rules, so every recording ranks 0.
+        for item in data['items']:
+            self.assertEqual(item['x-medkit'].get('priority'), 0, item)
 
     def test_bulk_data_list_descriptors_empty_result(self):
         """Bulk-data returns empty or non-empty array for component rosbags.

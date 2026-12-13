@@ -80,7 +80,9 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
 
   FaultResult get_rosbag(const std::string & fault_code) override;
 
-  FaultResult list_rosbags(const std::string & entity_fqn) override;
+  FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings) override;
+
+  std::string fault_manager_fqn() const override;
 
   bool wait_for_services(std::chrono::duration<double> timeout) override;
 
