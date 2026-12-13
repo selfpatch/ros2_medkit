@@ -111,7 +111,10 @@ if(BUILD_TESTING)
   add_executable(delivery_probe_node test/delivery_probe_node.cpp)
   target_link_libraries(delivery_probe_node fault_reporter_lib)
   medkit_target_dependencies(delivery_probe_node rclcpp ros2_medkit_msgs)
-  install(TARGETS delivery_probe_node DESTINATION lib/${PROJECT_NAME})
+  # A report_fault server that never answers.
+  add_executable(silent_manager_node test/silent_manager_node.cpp)
+  medkit_target_dependencies(silent_manager_node rclcpp ros2_medkit_msgs)
+  install(TARGETS delivery_probe_node silent_manager_node DESTINATION lib/${PROJECT_NAME})
 
   # Integration tests
   install(DIRECTORY test

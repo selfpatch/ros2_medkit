@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <shared_mutex>
@@ -75,6 +76,12 @@ class CapabilityGenerator {
   CapabilityGenerator(handlers::HandlerContext & ctx, PluginManager * plugin_mgr, const RouteRegistry * route_registry,
                       std::string server_host, int64_t server_port, DocsCacheBounds bounds = DocsCacheBounds{},
                       ServerIdentity identity = {});
+
+  /// The port the server URL names. Call before the first document is built: a cached document keeps the port it
+  /// was built with.
+  void set_server_port(int64_t server_port) {
+    server_port_ = server_port;
+  }
 
   /// Number of documents currently cached.
   size_t cache_entry_count() const;
@@ -257,7 +264,7 @@ class CapabilityGenerator {
   const RouteRegistry * route_registry_;
   SchemaBuilder schema_builder_;
   std::string server_host_;
-  int64_t server_port_;
+  std::atomic<int64_t> server_port_;
   DocsCacheBounds bounds_;
   ServerIdentity identity_;
 

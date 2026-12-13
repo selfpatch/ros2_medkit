@@ -69,6 +69,10 @@ DocsHandlers::DocsHandlers(HandlerContext & ctx, PluginManager * plugin_mgr,
 
 DocsHandlers::~DocsHandlers() = default;
 
+void DocsHandlers::set_server_port(int64_t server_port) {
+  generator_->set_server_port(server_port);
+}
+
 http::Result<std::string> DocsHandlers::handle_docs_root(http::TypedRequest /*req*/) {
   if (!docs_enabled_) {
     return tl::unexpected(make_docs_error(501, ERR_NOT_IMPLEMENTED, "Capability description is disabled"));

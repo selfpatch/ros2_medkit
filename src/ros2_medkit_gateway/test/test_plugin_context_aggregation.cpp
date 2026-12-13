@@ -17,11 +17,8 @@
 //   - list_all_faults (peers queried via /api/v1/faults)
 //   - get_entity_snapshot (peer entities already in cache from discovery refresh)
 
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <httplib.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -67,30 +64,8 @@ bool peer_contributes_braking(const GatewayNode & node, const std::string & peer
 }
 
 // ---------------------------------------------------------------------------
-// Port / temp manifest helpers (same pattern as test_plugin_notify_integration)
+// Temp manifest helper
 // ---------------------------------------------------------------------------
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    ADD_FAILURE() << "socket() failed: " << std::strerror(errno);
-    return 0;
-  }
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ADD_FAILURE() << "bind() failed: " << std::strerror(errno);
-    close(sock);
-    return 0;
-  }
-  socklen_t len = sizeof(addr);
-  getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &len);
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
 
 // Write a temp manifest file; returns the path.
 std::string write_temp_manifest(const std::string & contents) {
@@ -287,9 +262,6 @@ class PluginContextNoAggTest : public ::testing::Test {
     manifest_path_ = write_temp_manifest(kManifest);
     ASSERT_FALSE(manifest_path_.empty());
 
-    const int port = reserve_local_port();
-    ASSERT_GT(port, 0);
-
     rclcpp::NodeOptions opts;
     opts.parameter_overrides({
         {"discovery.mode", "manifest_only"},
@@ -298,7 +270,7 @@ class PluginContextNoAggTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", port},
+        {"server.port", 0},
         // No aggregation.enabled -> get_aggregation_manager() returns nullptr
     });
     node_ = std::make_shared<GatewayNode>(opts);
@@ -380,9 +352,6 @@ class PluginContextWithPeerTest : public ::testing::Test {
     ASSERT_GT(peer_port, 0);
     peer_url_ = mock_.url();
 
-    const int gw_port = reserve_local_port();
-    ASSERT_GT(gw_port, 0);
-
     // Configure the GatewayNode with aggregation pointing at the mock peer.
     // Static peers use parallel arrays: aggregation.peer_urls / aggregation.peer_names.
     rclcpp::NodeOptions opts;
@@ -393,7 +362,7 @@ class PluginContextWithPeerTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", gw_port},
+        {"server.port", 0},
         {"aggregation.enabled", true},
         {"aggregation.timeout_ms", static_cast<int64_t>(5000)},
         {"aggregation.peer_urls", std::vector<std::string>{peer_url_}},
@@ -478,9 +447,6 @@ class PluginContextFailingPeerTest : public ::testing::Test {
     ASSERT_GT(peer_port, 0);
     peer_url_ = mock_.url();
 
-    const int gw_port = reserve_local_port();
-    ASSERT_GT(gw_port, 0);
-
     rclcpp::NodeOptions opts;
     opts.parameter_overrides({
         {"discovery.mode", "manifest_only"},
@@ -489,7 +455,7 @@ class PluginContextFailingPeerTest : public ::testing::Test {
         {"discovery.runtime.enabled", false},
         {"discovery.runtime.default_component.enabled", false},
         {"server.host", std::string("127.0.0.1")},
-        {"server.port", gw_port},
+        {"server.port", 0},
         {"aggregation.enabled", true},
         {"aggregation.timeout_ms", static_cast<int64_t>(5000)},
         {"aggregation.peer_urls", std::vector<std::string>{peer_url_}},

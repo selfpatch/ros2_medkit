@@ -320,7 +320,8 @@ if(BUILD_TESTING)
   set(_MDNS_PORT_TESTS
     test_discovered_peer_expiry
     test_discovered_peer_read_failure_expiry
-    test_discovered_peer_slots)
+    test_discovered_peer_slots
+    test_server_port_zero)
 
   # One gateway, plus a node of the same name in a second domain of the test's own.
   set(_SECOND_DOMAIN_TESTS
