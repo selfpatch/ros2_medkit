@@ -26,7 +26,7 @@ namespace {
 const char * removal_reason_name(core::RemovalReason reason) {
   switch (reason) {
     case core::RemovalReason::kCap:
-      return "max_bags_per_fault";
+      return "its max_bags";
     case core::RemovalReason::kQuota:
       return "max_total_storage_mb";
     case core::RemovalReason::kCleared:

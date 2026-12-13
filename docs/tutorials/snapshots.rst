@@ -55,8 +55,9 @@ configuration always overrides the zero-config fallback when present.
    across all of it, and only those. The rosbag recording is not covered by that
    setting. A clear deletes the recording under
    ``snapshots.rosbag.auto_cleanup``, unless that is off or
-   ``snapshots.rosbag.max_bags_per_fault`` keeps a history. The cap then governs
-   retention, except at ``0`` (unlimited), where only
+   ``snapshots.rosbag.max_bags_per_fault`` keeps a history. A retention rule's
+   ``max_bags`` replaces ``max_bags_per_fault`` for the faults it covers. The cap
+   then governs retention, except at ``0`` (unlimited), where only
    ``snapshots.rosbag.max_total_storage_mb`` bounds it.
 
 Quick Start
@@ -553,7 +554,8 @@ style recording. This continuously buffers messages in memory and flushes them
 to a bag file when a fault is confirmed. The recording is deleted when the fault
 is cleared, unless ``snapshots.rosbag.auto_cleanup`` is off or
 ``snapshots.rosbag.max_bags_per_fault`` keeps a history, which takes over the
-retention decision.
+retention decision. A retention rule's ``max_bags`` replaces
+``max_bags_per_fault`` for the faults it covers.
 
 **Key differences from JSON snapshots:**
 
@@ -694,9 +696,10 @@ Rosbag Configuration Options
      - Automatically delete a fault's bag when it is cleared. A recording
        shared by a burst of faults is deleted when the last fault referencing
        it clears. Set to ``false`` to retain bags for manual analysis. Has no
-       effect once ``max_bags_per_fault`` is anything other than ``1``: a
-       history someone configured must not be what an acknowledgement takes
-       away, so the cap governs retention there instead.
+       effect for a fault whose cap is anything other than ``1`` (its retention
+       rule's ``max_bags``, else ``max_bags_per_fault``): a history someone
+       configured must not be what an acknowledgement takes away, so the cap
+       governs retention there instead.
    * - ``snapshots.rosbag.lazy_start``
      - ``false``
      - Controls when the ring buffer starts recording. See diagram below.
@@ -725,7 +728,8 @@ Rosbag Configuration Options
        chasing. This is a fairness knob rather than a depth knob:
        ``max_total_storage_mb`` is the real disk bound, and a high value lets
        one flapping fault consume the budget and evict every other fault's
-       recording.
+       recording. A retention rule's ``max_bags`` replaces it for the faults
+       the rule covers.
 
 Bursts and the Window Boundary
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -628,6 +628,39 @@ TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {
   }
 }
 
+TEST_F(RosbagRetentionStore, KeepFirstSurvivesAnUpsertOfTheFirstLink) {
+  // In-process: the real process never re-stores a stored link, so only a direct store can upsert one.
+  InMemoryFaultStorage storage;
+  storage.report_fault_event("KF", fd::ReportKind::kFailed, kSeverityError, "keep first", "/node", 1000,
+                             DebounceConfig{});
+  const auto first = row("KF", "fault_KF_1000", 1000);
+  const auto middle = row("KF", "fault_KF_2000", 2000);
+  const auto newest = row("KF", "fault_KF_3000", 3000);
+  seed_rosbag_rows(storage, {first, middle, newest});
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["fault_codes.KF.max_bags"] = int64_t{2};
+  params["fault_codes.KF.keep_first"] = true;
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty()) << parsed.errors.front();
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+
+  // The upsert makes the first link the newest by time. It stays the first: the cap loser is the middle one.
+  auto upsert = first;
+  upsert.created_at_ns = 4000;
+  const auto outcome = retention.store({upsert});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored) << outcome.error;
+  std::vector<std::string> kept;
+  for (const auto & stored : storage.get_rosbag_files("KF")) {
+    kept.push_back(stored.file_path);
+  }
+  std::sort(kept.begin(), kept.end());
+  EXPECT_EQ(kept, (std::vector<std::string>{first.file_path, newest.file_path}));
+  expect_unlinkable(outcome.unlink_paths);
+  EXPECT_EQ(paths_of(outcome.unlink_paths), std::vector<std::string>{middle.file_path});
+}
+
 TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
   // The read count is not observable outside the process: one list call must not cost one
   // storage transaction per recording.

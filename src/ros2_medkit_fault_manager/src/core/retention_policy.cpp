@@ -82,7 +82,7 @@ const char * over_quota_name(OverQuota value) {
   return value == OverQuota::kDrop ? "drop" : "keep";
 }
 
-/// Applies a priority or over_quota value to @p rule, or adds the reason it is invalid to @p errors.
+/// Applies a field value to @p rule, or adds the reason it is invalid to @p errors.
 void set_field(const std::string & key, const std::string & field, const ParamValue & value, RetentionRule & rule,
                std::vector<std::string> & errors) {
   if (field == "priority") {
@@ -106,11 +106,31 @@ void set_field(const std::string & key, const std::string & field, const ParamVa
     } else {
       errors.push_back(key + ": over_quota must be keep or drop, got '" + *text + "'");
     }
+  } else if (field == "max_bags") {
+    const auto * number = std::get_if<int64_t>(&value);
+    if (number == nullptr) {
+      errors.push_back(key + ": max_bags must be an integer, got " + type_name(value));
+    } else if (*number < 0) {
+      errors.push_back(key + ": max_bags must be 0 or more, got " + std::to_string(*number));
+    } else {
+      rule.max_bags = *number;
+    }
+  } else if (field == "keep_first") {
+    const auto * flag = std::get_if<bool>(&value);
+    if (flag == nullptr) {
+      errors.push_back(key + ": keep_first must be true or false, got " + type_name(value));
+    } else {
+      rule.keep_first = *flag;
+    }
   } else if (field == "match") {
     errors.push_back(key + ": match is only valid under patterns.<label>");
   } else {
-    errors.push_back(key + ": unknown field '" + field + "' (known: priority, over_quota)");
+    errors.push_back(key + ": unknown field '" + field + "' (known: priority, over_quota, max_bags, keep_first)");
   }
+}
+
+bool sets_any(const RetentionRule & rule) {
+  return rule.priority || rule.over_quota || rule.max_bags || rule.keep_first;
 }
 
 void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
@@ -128,6 +148,14 @@ void describe_rule(std::ostringstream & out, const RetentionRule & rule) {
   if (rule.over_quota) {
     sep();
     out << "over_quota=" << over_quota_name(*rule.over_quota);
+  }
+  if (rule.max_bags) {
+    sep();
+    out << "max_bags=" << *rule.max_bags;
+  }
+  if (rule.keep_first) {
+    sep();
+    out << "keep_first=" << (*rule.keep_first ? "true" : "false");
   }
 }
 
@@ -276,7 +304,47 @@ ResolvedRule RetentionPolicy::resolve(const std::string & fault_code, uint8_t se
       break;
     }
   }
+  for (const RetentionRule * level : levels) {
+    if (level->max_bags) {
+      rule.max_bags = static_cast<size_t>(*level->max_bags);
+      break;
+    }
+  }
+  for (const RetentionRule * level : levels) {
+    if (level->keep_first) {
+      rule.keep_first = *level->keep_first;
+      break;
+    }
+  }
   return rule;
+}
+
+std::optional<std::pair<std::string, int64_t>> RetentionPolicy::max_bags_other_than(int64_t value) const {
+  const auto differs = [value](const RetentionRule & rule) {
+    return rule.max_bags && *rule.max_bags != value;
+  };
+  if (differs(defaults_)) {
+    return std::make_pair(std::string("defaults.max_bags"), *defaults_.max_bags);
+  }
+  for (const auto & [level_severity, rule] : severities_) {
+    if (differs(rule)) {
+      const auto named = std::find_if(std::begin(kSeverityNames), std::end(kSeverityNames), [&](const auto & entry) {
+        return entry.second == level_severity;
+      });
+      return std::make_pair("severity." + std::string(named->first) + ".max_bags", *rule.max_bags);
+    }
+  }
+  for (const auto & [code, rule] : codes_) {
+    if (differs(rule)) {
+      return std::make_pair("fault_codes." + code + ".max_bags", *rule.max_bags);
+    }
+  }
+  for (const auto & [label, pattern] : patterns_) {
+    if (differs(pattern.rule)) {
+      return std::make_pair("patterns." + label + ".max_bags", *pattern.rule.max_bags);
+    }
+  }
+  return std::nullopt;
 }
 
 std::string RetentionPolicy::describe() const {
@@ -299,7 +367,7 @@ std::string RetentionPolicy::describe() const {
   }
   for (const auto & [label, pattern] : patterns_) {
     out << "; patterns." << label << "{match=" << pattern.match;
-    if (pattern.rule.priority || pattern.rule.over_quota) {
+    if (sets_any(pattern.rule)) {
       out << ", ";
       describe_rule(out, pattern.rule);
     }
