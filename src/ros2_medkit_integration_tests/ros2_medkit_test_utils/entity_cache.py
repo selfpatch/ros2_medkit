@@ -52,7 +52,8 @@ def refresh_status(base_url, timeout=10, headers=None):
     return body['discovery']['refresh']
 
 
-def wait_refresh_passes(base_url, count=1, *, timeout=30.0, headers=None):
+def wait_refresh_passes(base_url, count=2, *, timeout=30.0, headers=None, check=None,
+                        interval=0.1):
     """Wait until `count` refresh passes end after this call and none is pending.
 
     Use it after a change to the ROS graph, before checking what the gateway
@@ -61,24 +62,32 @@ def wait_refresh_passes(base_url, count=1, *, timeout=30.0, headers=None):
     proves that passes ran, not that the gateway saw the change.
 
     A pass counts once it ends: one that started before this call and ended
-    after it counts too, so ask for 2 to be sure one started after the call.
+    after it counts too, so the default `count` of 2 makes sure one started
+    after the call. Pass 1 only when any pass that ends later will do.
     Failed passes count too. On a quiet graph a pass comes only from the
     backstop timer, so this can take up to ``refresh_interval_ms``.
     `timeout` is multiplied by get_time_scale(). Return the last status;
     raise AssertionError at the deadline, with the status it last saw.
+
+    `check`, if given, is called after every status read, every `interval`
+    seconds, and so also after the read that ends the wait: a claim that
+    something is *not* listed is sampled across the passes rather than
+    over a fixed time. It fails the test by raising.
     """
     start = refresh_status(base_url, headers=headers)['passes']
     budget = timeout * get_time_scale()
     deadline = time.monotonic() + budget
     while True:
         status = refresh_status(base_url, headers=headers)
+        if check is not None:
+            check()
         if status['passes'] >= start + count and not status['pending']:
             return status
         if time.monotonic() >= deadline:
             raise AssertionError(
                 f'wanted {count} refresh pass(es) after {start} with none pending; '
                 f'last saw {status} after {budget:.1f} s')
-        time.sleep(0.1)
+        time.sleep(interval)
 
 
 def run_while_cache_unchanged(base_url, phase, reset, attempts=5):

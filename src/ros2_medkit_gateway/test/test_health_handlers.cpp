@@ -1117,7 +1117,8 @@ TEST(HealthSchemaSurface, DiscoveryCarriesTheRefreshStatus) {
 
 class HealthRefreshStatusTest : public ::testing::Test {
  protected:
-  // Long enough that a sample inside the window is certain; the backstop is out of the way.
+  // Long enough that a sample inside the window is certain. refresh_interval_ms 60000 (the
+  // clamp maximum) keeps the backstop out of the way.
   static constexpr int kDebounceMs = 2000;
 
   void SetUp() override {
@@ -1125,7 +1126,7 @@ class HealthRefreshStatusTest : public ::testing::Test {
     ASSERT_NE(port_, 0);
     rclcpp::NodeOptions options;
     options.parameter_overrides({rclcpp::Parameter("server.port", port_),
-                                 rclcpp::Parameter("refresh_interval_ms", 600000),
+                                 rclcpp::Parameter("refresh_interval_ms", 60000),
                                  rclcpp::Parameter("discovery.refresh_debounce_ms", kDebounceMs)});
     node_ = std::make_shared<ros2_medkit_gateway::GatewayNode>(options);
     executor_.add_node(node_);

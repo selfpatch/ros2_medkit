@@ -1484,7 +1484,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     // most one refresh per `refresh_debounce_ms` (default 1000 ms) - the ROS
     // graph rarely changes faster than that in practice, and coalescing
     // bounds the per-event allocation churn (issue #442). A pending event is
-    // always serviced within refresh_debounce_ms + one 100 ms tick.
+    // serviced within refresh_debounce_ms + one 100 ms tick, plus the length of
+    // a backstop pass that runs meanwhile: both timers are in the default
+    // (mutually exclusive) callback group.
     const bool event_fired = graph_event_->check_and_clear();
     const auto now = std::chrono::steady_clock::now();
     const auto elapsed_ms =
