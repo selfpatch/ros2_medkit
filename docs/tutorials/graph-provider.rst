@@ -126,11 +126,25 @@ Reference producer: ``greenwave_monitor``
 
 ``greenwave_monitor`` (package and executable both named ``greenwave_monitor``) is
 the reference ``/diagnostics`` producer used by this project's own integration
-tests. It resolves its monitored-topic list **once, at startup**, and never
-re-resolves it - a topic with no live publisher yet when it starts is silently
-skipped for the rest of its lifetime. Always start it strictly after the
-publishers of every topic it should monitor are already advertised in the ROS
-graph.
+tests. It resolves its monitored-topic list **once, at startup**, and does not
+re-resolve it on its own - a topic with no live publisher yet when it starts is
+skipped. There are two ways to get such a topic monitored:
+
+- start ``greenwave_monitor`` after the publishers of every topic it should
+  monitor are advertised in the ROS graph, or
+- add the topic at runtime, once its publisher exists, through the
+  ``manage_topic`` service (this project's integration tests do this):
+
+  .. code-block:: bash
+
+     ros2 service call /greenwave_monitor/manage_topic \
+       greenwave_monitor_interfaces/srv/ManageTopic \
+       "{topic_name: /powertrain/engine/temperature, add_topic: true}"
+
+  The service rejects a topic that has no publisher yet, so retry it until it
+  is accepted.
+
+Start it like this:
 
 .. code-block:: bash
 
