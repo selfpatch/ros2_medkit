@@ -285,9 +285,9 @@ class FaultManagerNode : public rclcpp::Node {
   /// @param fault The fault data associated with this event
   void publish_fault_event(const std::string & event_type, const fd::FaultRecord & fault);
 
-  /// Queue the snapshot and rosbag capture of a confirmed fault on the capture pool. The core calls it
-  /// through the capture hooks after its cooldown check.
-  core::CaptureResult enqueue_capture(const std::string & fault_code);
+  /// Queue the snapshot and rosbag capture of a confirmed fault with its severity on the capture pool. The core
+  /// calls it through the capture hooks after its cooldown check.
+  core::CaptureResult enqueue_capture(const std::string & fault_code, uint8_t severity);
 
   /// Append a fault state-transition to the audit log through the core.
   /// @param transition One of the kTransition* constants.

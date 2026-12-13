@@ -625,7 +625,11 @@ Basic Snapshot Settings
        the range is clamped to the nearest end with a warning).
    * - ``snapshots.capture_queue_full_policy``
      - ``reject_newest``
-     - Policy when the queue is full: ``reject_newest`` or ``drop_oldest``.
+     - Which capture a full queue drops among the captures with the lowest priority, the new one
+       included: ``reject_newest`` the newest (the new capture when it ties), ``drop_oldest`` the
+       oldest. Each drop logs one WARN with the fault code and the priority. Without valid retention
+       rules every priority is ``0``, so ``reject_newest`` drops the new capture and ``drop_oldest``
+       the oldest waiting one. See the capture queue under Rosbag Retention Rules.
 
 A capture subscribes to a latched (reliable, transient-local) topic with the
 QoS its publishers offer, so a topic that was published once is captured too.
@@ -1069,7 +1073,7 @@ Fields:
      - Meaning
    * - ``priority``
      - integer 0-1000, default ``0``
-     - Rank of the fault's recordings.
+     - Rank of the fault's recordings and of its captures waiting in the capture queue.
    * - ``over_quota``
      - ``keep`` (default) or ``drop``
      - What happens to a new recording that cannot fit the storage quota.
@@ -1284,6 +1288,24 @@ place of the free blocks a pass compares the same value not floored at 0. A miss
 or unreadable file is a failed measurement. The fault manager logs one WARN at startup, and each pass
 line ends with ``source=test-capacity`` instead of ``source=filesystem``. It is not a parameter and
 cannot be set over the API. Never set it on a robot.
+
+**The capture queue.** A capture waits in the queue (``snapshots.capture_queue_depth``) until a capture
+worker is free. Its priority is the ``priority`` of its fault's rule, resolved with the fault's severity
+when a worker picks a capture and when a full queue drops one. The capture keeps the severity its fault
+had when it confirmed, and a report that changes the stored severity changes it: a fault reported again,
+while its capture waits, at a severity whose rule has a higher priority moves up (a priority need not
+follow the severity). These decisions read no storage. A free worker runs the waiting capture with the
+highest priority, the oldest first among equal priorities. The order is strict and has no aging: a
+low-priority capture can wait as long as captures of a higher priority keep arriving. A full queue drops
+the capture with the lowest priority, the new one included; among equal lowest priorities
+``capture_queue_full_policy`` decides: ``reject_newest`` drops the newest (the new capture when it ties),
+``drop_oldest`` the oldest. When the waiting captures keep changing while their priorities are read
+(three reads in a row), a pick takes the capture with the highest priority of the last read among the
+captures it read that still wait, and the oldest capture when none does; a drop uses arrival order and
+``capture_queue_full_policy`` alone. Each logs a DEBUG line. Each dropped capture logs one WARN, not
+throttled: ``Capture queue full (<policy>): dropped the [pending ]capture of '<code>' (priority <n>)``.
+Without valid rules (none, or an invalid configuration) every priority is ``0``: the queue runs oldest
+first and the policy alone decides the drop.
 
 **The priority in the list.** ``~/list_rosbags`` and the gateway's ``GET .../bulk-data/rosbags``
 show each recording's priority (``priorities``, ``x-medkit.priority``): the rank above, read when the

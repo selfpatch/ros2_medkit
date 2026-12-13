@@ -264,7 +264,7 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     if (!correlation_ || !correlation_->is_muted(fault_code)) {
       publish_event(fd::fault_event_type::kConfirmed, *fault, clock_.now_ns());
     }
-    capture_on_confirm(fault_code);
+    capture_on_confirm(fault_code, fault->severity);
     ++announced;
   }
   if (announced > 0) {
@@ -272,7 +272,7 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
   }
 }
 
-void FaultManagerCore::capture_on_confirm(const std::string & code) {
+void FaultManagerCore::capture_on_confirm(const std::string & code, uint8_t severity) {
   const double cooldown_sec = config_.snapshots_recapture_cooldown_sec;
   const bool cooldown_enabled = cooldown_sec > 0.0;
   const auto cooldown = std::chrono::duration<double>(cooldown_sec);
@@ -293,7 +293,7 @@ void FaultManagerCore::capture_on_confirm(const std::string & code) {
     }
   }
 
-  const CaptureResult outcome = hooks_.capture_now(code);
+  const CaptureResult outcome = hooks_.capture_now(code, severity);
   if (!cooldown_enabled) {
     return;
   }
@@ -530,9 +530,12 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
       audit_transition(kTransitionHealed, *fault_after, "auto_heal", event_time_ns);
     }
 
+    if (committed.before && committed.before->severity != fault_after->severity) {
+      hooks_.on_severity_changed(report.fault_code, fault_after->severity);
+    }
     if (just_confirmed) {
       hooks_.on_confirmed(report.fault_code, committed.committed_at_steady);
-      capture_on_confirm(report.fault_code);
+      capture_on_confirm(report.fault_code, fault_after->severity);
     }
     // A heal that deletes the recordings lifts the cooldown as a clear does, or the next episode records nothing.
     if (just_healed && hooks_.on_healed(report.fault_code)) {

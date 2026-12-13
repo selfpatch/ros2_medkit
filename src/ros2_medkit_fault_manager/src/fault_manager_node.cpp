@@ -344,8 +344,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   event_publisher_ = create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
   event_sink_ = std::make_unique<ros2::RosEventSink>(event_publisher_);
   capture_hooks_ = std::make_unique<ros2::RosCaptureHooks>(
-      [this](const std::string & code) {
-        return enqueue_capture(code);
+      [this](const std::string & code, uint8_t severity) {
+        return enqueue_capture(code, severity);
       },
       [this](const std::string & code) {
         if (rosbag_capture_) {
@@ -374,6 +374,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       },
       [this](const std::string & code) {
         return rosbag_capture_ && rosbag_capture_->on_fault_healed(code);
+      },
+      [this](const std::string & code, uint8_t severity) {
+        if (capture_pool_) {
+          capture_pool_->update_severity(code, severity);
+        }
       });
   core_ = std::make_unique<core::FaultManagerCore>(config_, std::move(parts), *event_sink_, *capture_hooks_,
                                                    wall_clock_, log_sink_);
@@ -548,6 +553,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
     // pool_size concurrent calls the pool contract allows. Serialize just the rosbag
     // leg under this mutex; snapshot capture is independent and stays parallel.
     auto rosbag_mutex = std::make_shared<std::mutex>();
+    auto retention = rosbag_retention_;
     capture_pool_ = std::make_unique<CaptureThreadPool>(
         static_cast<std::size_t>(capture_pool_size_), static_cast<std::size_t>(capture_queue_depth_),
         capture_queue_full_policy_, log_sink_,
@@ -560,7 +566,10 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
             bag->on_fault_confirmed(fault_code);
           }
         },
-        config_.logger_name);
+        config_.logger_name,
+        [retention](const std::vector<std::string> & fault_codes, const std::vector<uint8_t> & severities) {
+          return retention->capture_priorities(fault_codes, severities);
+        });
   }
 
   // Created cancelled: it runs only while queued writes wait to be announced. It runs no tick job.
@@ -678,7 +687,7 @@ FaultManagerNode::~FaultManagerNode() {
   }
 }
 
-core::CaptureResult FaultManagerNode::enqueue_capture(const std::string & fault_code) {
+core::CaptureResult FaultManagerNode::enqueue_capture(const std::string & fault_code, uint8_t severity) {
   // The own faults record nothing.
   if (fault_code == kRetentionConfigFaultCode || fault_code == kStorageUnavailableFaultCode) {
     return {};
@@ -686,28 +695,26 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const std::string & fault_
   if (!capture_pool_) {
     return {};
   }
-  const EnqueueOutcome outcome = capture_pool_->enqueue(fault_code);
-  // RCLCPP_WARN_THROTTLE needs a non-const Clock lvalue (Humble/Lyrical compat); mirror
-  // rosbag_capture.cpp's local-copy pattern. The counter is cast to unsigned long long for %llu
-  // to avoid -Wuseless-cast (uint64_t == unsigned long on LP64).
-  rclcpp::Clock throttle_clock(*get_clock());
+  const EnqueueOutcome outcome = capture_pool_->enqueue(fault_code, severity);
+  // Every drop is a lost recording: one WARN each, not throttled.
+  const char * policy = capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest";
   switch (outcome.result) {
     case EnqueueResult::kAccepted:
       return {core::CaptureEnqueue::kAccepted, {}};
     case EnqueueResult::kEvictedOldest:
-      RCLCPP_WARN_THROTTLE(get_logger(), throttle_clock, 2000,
-                           "Capture queue full (drop_oldest): evicted pending '%s' for '%s' "
-                           "(pool=%d, queue=%d, total_dropped=%llu)",
-                           outcome.evicted_code ? outcome.evicted_code->c_str() : "?", fault_code.c_str(),
-                           capture_pool_size_, capture_queue_depth_,
-                           static_cast<unsigned long long>(capture_pool_->dropped_captures()));
+      RCLCPP_WARN(get_logger(),
+                  "Capture queue full (%s): dropped the pending capture of '%s' (priority %lld) for '%s' "
+                  "(pool=%d, queue=%d, total_dropped=%llu)",
+                  policy, outcome.evicted_code ? outcome.evicted_code->c_str() : "?",
+                  static_cast<long long>(outcome.dropped_priority), fault_code.c_str(), capture_pool_size_,
+                  capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
       return {core::CaptureEnqueue::kEvictedOldest, outcome.evicted_code.value_or(std::string{})};
     case EnqueueResult::kDroppedNewest:
-      RCLCPP_WARN_THROTTLE(get_logger(), throttle_clock, 2000,
-                           "Capture queue full (reject_newest): dropped capture for '%s' "
-                           "(pool=%d, queue=%d, total_dropped=%llu)",
-                           fault_code.c_str(), capture_pool_size_, capture_queue_depth_,
-                           static_cast<unsigned long long>(capture_pool_->dropped_captures()));
+      RCLCPP_WARN(get_logger(),
+                  "Capture queue full (%s): dropped the capture of '%s' (priority %lld) "
+                  "(pool=%d, queue=%d, total_dropped=%llu)",
+                  policy, fault_code.c_str(), static_cast<long long>(outcome.dropped_priority), capture_pool_size_,
+                  capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
       return {core::CaptureEnqueue::kDroppedNewest, {}};
     case EnqueueResult::kRejectedShuttingDown:
       RCLCPP_DEBUG(get_logger(), "Capture pool shutting down; skipped capture for '%s'", fault_code.c_str());
