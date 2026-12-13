@@ -157,7 +157,9 @@ Configure snapshot capture via fault manager parameters:
      - Max pending captures before the full-queue policy applies (>= 1).
    * - ``snapshots.capture_queue_full_policy``
      - ``reject_newest``
-     - Policy when the queue is full: ``reject_newest`` or ``drop_oldest``.
+     - Which capture a full queue drops among those with the lowest retention priority:
+       ``reject_newest`` (the newest) or ``drop_oldest`` (the oldest). Without retention rules
+       every priority is equal.
 
 .. _snapshot-subscription-qos:
 

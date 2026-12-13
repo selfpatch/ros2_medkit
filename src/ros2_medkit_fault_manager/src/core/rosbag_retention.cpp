@@ -1194,6 +1194,23 @@ int64_t RosbagRetention::fault_priority(const std::string & fault_code) {
   return fault_facts(*state, fault_code, cache).priority;
 }
 
+std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<std::string> & fault_codes,
+                                                         const std::vector<uint8_t> & severities) noexcept {
+  try {
+    std::vector<int64_t> priorities(fault_codes.size(), 0);
+    const auto state = std::atomic_load(&state_);
+    if (state->mode != RetentionMode::kConfigured || !state->policy || severities.size() != fault_codes.size()) {
+      return priorities;
+    }
+    for (std::size_t i = 0; i < fault_codes.size(); ++i) {
+      priorities[i] = state->policy->resolve(fault_codes[i], severities[i]).priority;
+    }
+    return priorities;
+  } catch (...) {
+    return {};
+  }
+}
+
 bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,
                                     FactsCache & cache) {
   if (state.mode == RetentionMode::kDegraded) {

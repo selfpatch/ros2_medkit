@@ -58,7 +58,7 @@ enum class CaptureEnqueue {
   kNone,           ///< No capture is configured; nothing was queued.
   kAccepted,       ///< Queued.
   kDroppedNewest,  ///< Queue full: the request was dropped.
-  kEvictedOldest,  ///< Queue full: the oldest pending request was evicted and this one queued.
+  kEvictedOldest,  ///< Queue full: a pending request (evicted_code) was evicted and this one queued.
   kShuttingDown    ///< The capture pool is stopping; nothing was queued.
 };
 
@@ -77,8 +77,14 @@ class CaptureHooks {
   CaptureHooks & operator=(CaptureHooks &&) = delete;
   virtual ~CaptureHooks() = default;
 
-  /// Queue the snapshot and rosbag capture of @p code now. The core has already applied the recapture cooldown.
-  virtual CaptureResult capture_now(const std::string & code) = 0;
+  /// Queue the snapshot and rosbag capture of @p code, whose fault has @p severity now. The core has already applied
+  /// the recapture cooldown.
+  virtual CaptureResult capture_now(const std::string & code, uint8_t severity) = 0;
+  /// A report changed the stored severity of @p code to @p severity. A queued capture of @p code ranks by it.
+  virtual void on_severity_changed(const std::string & code, uint8_t severity) {
+    (void)code;
+    (void)severity;
+  }
   virtual void on_prefailed(const std::string & code) = 0;
   virtual void on_cleared(const std::string & code) = 0;
   /// A fault that just moved to CONFIRMED, muted or not and inside the recapture cooldown or not. Not gated by
@@ -363,8 +369,8 @@ class FaultManagerCore {
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
   FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, std::string>> & rosbag_paths);
   void run_auto_confirm(int64_t wall_now_ns);
-  /// Queues a capture unless @p code is inside its recapture cooldown.
-  void capture_on_confirm(const std::string & code);
+  /// Queues a capture of @p code with @p severity unless @p code is inside its recapture cooldown.
+  void capture_on_confirm(const std::string & code, uint8_t severity);
 
   DebounceConfig resolve_config(const std::string & source_id, const std::string & fault_code) const;
   void warn_on_conflicting_debounce_policy(const std::string & fault_code, const std::string & source_id,

@@ -65,7 +65,8 @@ The following diagram shows the relationships between the main components of the
            +shutdown()
            +dropped_captures() : uint64_t
            -workers_ : vector<thread>
-           -queue_ : deque<string>
+           -queue_ : deque<Job>
+           -priority_of_ : PriorityFn
        }
 
        enum QueueFullPolicy {
@@ -207,8 +208,27 @@ Main Components
 5. **CaptureThreadPool** - Bounded worker pool for snapshot capture
    Under a fault storm the node enqueues capture jobs into a bounded ``CaptureThreadPool``
    (``pool_size`` workers draining a ``queue_depth``-bounded queue) rather than spawning one
-   thread per fault. The full-queue policy (``reject_newest``/``drop_oldest``) bounds memory,
-   and the destructor joins the pool before rosbag teardown.
+   thread per fault. The bounded queue bounds memory, and the destructor joins the pool before
+   rosbag teardown.
+
+   Each job keeps its fault's severity: ``capture_now`` passes the severity of the confirmation, and
+   ``CaptureHooks::on_severity_changed`` updates every queued job of a code whose stored severity a
+   report changed (``CaptureThreadPool::update_severity``). A job's priority comes from
+   ``RosbagRetention::capture_priorities``, which resolves each code with its job's severity from the
+   policy snapshot, with no storage call. It runs when a worker picks a job and when a full queue
+   chooses its victim: one call per decision with every job it compares, so one decision uses one
+   policy snapshot, and a rule changed later applies to the next decision. A worker runs the highest
+   priority, FIFO among equals. A full queue drops the lowest, the incoming job included; the
+   full-queue policy (``reject_newest``/``drop_oldest``) picks the newest or the oldest among equal
+   lowest priorities. ``EnqueueOutcome`` names the dropped code and the priority the decision used;
+   the node logs one WARN per drop, not throttled. The reads run outside the queue mutex on a copy of
+   the pending jobs. Each job carries a unique sequence number, and a decision applies only when the
+   pending jobs and their severities are unchanged after the read; else the read repeats. After
+   ``kMaxPriorityReads`` (3) a pick takes the job with the highest priority of the last read among
+   the jobs it read that are still pending, the oldest when none is; a drop is FIFO; each logs one
+   DEBUG line. ``enqueue`` and ``update_severity`` run in the core's capture hooks, under the core
+   mutex; a worker's reads hold no core lock. Without valid rules every priority is 0: FIFO and the
+   policy alone.
 
 6. **FaultManagerCore** - ROS-free report, clear, list, get and tick logic (``core/fault_manager_core.hpp``)
 
@@ -662,7 +682,7 @@ Rosbag retention
 """"""""""""""""
 
 ``core::RosbagRetention`` holds every rosbag retention decision, each under one retention mutex
-except the quota sweep:
+except the quota sweep and ``capture_priorities``:
 
 - ``store``: drops the rows of codes whose delete generation moved since they joined the
   recording (see below) and of faults the storage holds as cleared with a deleting clear
@@ -777,6 +797,12 @@ except the quota sweep:
   check, and a recording in ``missing_paths`` does not count: dropping its rows frees nothing. A
   failed read answers true and logs nothing.
 - ``fault_priority(fault_code)``: the priority of the fault's rule, 0 unless ``kConfigured``.
+- ``capture_priorities(fault_codes, severities)``: the priorities of captures in the capture queue,
+  without the retention mutex, so a capture pick does not wait behind a store, a floor pass or a
+  sweep that holds it during its storage calls. It loads the policy snapshot once with
+  ``std::atomic_load`` and resolves each code's rule with the severity its queued job holds. It reads
+  no storage, so a full-queue drop under the core mutex costs no round trip at any queue depth. 0
+  unless ``kConfigured``. It logs nothing and never throws.
 
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then

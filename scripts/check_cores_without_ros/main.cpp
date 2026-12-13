@@ -109,7 +109,7 @@ class RecordingEventSink : public ros2_medkit_fault_manager::core::EventSink {
 
 class IgnoreCaptureHooks : public ros2_medkit_fault_manager::core::CaptureHooks {
  public:
-  ros2_medkit_fault_manager::core::CaptureResult capture_now(const std::string & code) override {
+  ros2_medkit_fault_manager::core::CaptureResult capture_now(const std::string & code, uint8_t /*severity*/) override {
     captured.push_back(code);
     return {ros2_medkit_fault_manager::core::CaptureEnqueue::kAccepted, {}};
   }

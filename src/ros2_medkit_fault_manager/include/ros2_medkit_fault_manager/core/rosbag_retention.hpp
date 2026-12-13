@@ -157,12 +157,12 @@ struct SweepOutcome {
 
 /// Every rosbag retention decision of the fault manager, on FaultStorage::apply_rosbag_changes().
 ///
-/// Each public method holds one mutex for its whole decision, except the quota sweep: it holds
-/// it only to copy the protection, and each eviction is one atomic apply. Lock order: the caller's outer locks -> this
-/// mutex -> the storage's own lock. Under it only storage calls and logging run: no other lock but
-/// the leaf lock of the delete generations, and no file system call. Nothing here unlinks a file or
-/// logs a removal. Each method returns the directories the caller removes, with the reason it logs
-/// after each removal.
+/// Each public method holds one mutex for its whole decision, except three. The quota sweep holds it only to copy
+/// the protection, and each eviction is one atomic apply. set_policy() publishes the policy snapshot with
+/// std::atomic_store, and capture_priorities() reads it: neither takes the mutex. Lock order: the caller's outer locks
+/// -> this mutex -> the storage's own lock. Under it only storage calls and logging run: no other lock but the leaf
+/// lock of the delete generations, and no file system call. Nothing here unlinks a file or logs a removal. Each method
+/// returns the directories the caller removes, with the reason it logs after each removal.
 class RosbagRetention {
  public:
   RosbagRetention(FaultStorage & storage, RosbagRetentionLimits limits, LogSink & log_sink, std::string logger_name);
@@ -299,6 +299,12 @@ class RosbagRetention {
   /// Priority of the rule of @p fault_code as the storage holds the fault now, 0 unless kConfigured.
   /// @throws a storage failure
   int64_t fault_priority(const std::string & fault_code);
+
+  /// Priorities of captures of @p fault_codes with @p severities in the capture queue, in order: the
+  /// priority of each one's rule, all from one policy snapshot. 0 unless kConfigured. No storage
+  /// call, no mutex, no log. Empty only when the result cannot be allocated.
+  std::vector<int64_t> capture_priorities(const std::vector<std::string> & fault_codes,
+                                          const std::vector<uint8_t> & severities) noexcept;
 
  private:
   struct Eviction {

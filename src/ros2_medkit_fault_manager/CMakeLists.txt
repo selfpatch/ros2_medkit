@@ -320,6 +320,11 @@ endif()
   medkit_add_launch_test(test_rosbag_storage_availability test/integration/test_rosbag_storage_availability.test.py
     TIMEOUT 300 LABELS "integration")
 
+  # The capture queue by retention priority: the pick order, the full-queue drop and its WARN, without
+  # rules and with an invalid configuration.
+  medkit_add_launch_test(test_capture_queue_priority test/integration/test_capture_queue_priority.test.py
+    TIMEOUT 300 LABELS "integration")
+
   if(POSTGRES_SUPPORT)
     medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
       LABELS "integration")
@@ -335,6 +340,10 @@ endif()
 
     # A heal whose read after the commit loses the connection deletes its recordings at the next report.
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+
+    # A full capture queue decides its drop without reading the queued faults, at any queue depth.
+    medkit_add_launch_test(test_capture_queue_priority_pg test/integration/test_capture_queue_priority_pg.test.py
       TIMEOUT 300 LABELS "integration")
   endif()
 
