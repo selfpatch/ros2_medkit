@@ -20,9 +20,11 @@
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/transports/fault_service_transport.hpp"
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
+#include "ros2_medkit_msgs/srv/delete_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_fault.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
@@ -82,6 +84,9 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
 
   FaultResult list_rosbags(const std::string & entity_fqn, bool all_recordings) override;
 
+  RosbagDeleteResult delete_rosbag(const std::string & recording_id,
+                                   const std::vector<std::string> & scope_fault_codes) override;
+
   std::string fault_manager_fqn() const override;
 
   bool wait_for_services(std::chrono::duration<double> timeout) override;
@@ -107,6 +112,7 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
   rclcpp::Client<ros2_medkit_msgs::srv::GetSnapshots>::SharedPtr get_snapshots_client_;
   rclcpp::Client<ros2_medkit_msgs::srv::GetRosbag>::SharedPtr get_rosbag_client_;
   rclcpp::Client<ros2_medkit_msgs::srv::ListRosbags>::SharedPtr list_rosbags_client_;
+  rclcpp::Client<ros2_medkit_msgs::srv::DeleteRosbag>::SharedPtr delete_rosbag_client_;
 
   double service_timeout_sec_{5.0};
   std::string fault_manager_base_path_{"/fault_manager"};

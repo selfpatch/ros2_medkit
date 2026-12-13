@@ -16,7 +16,8 @@
 """Scenario: Bulk data upload — full CRUD lifecycle for file uploads.
 
 Launches the gateway with bulk_data categories configured (calibration,
-firmware) on a unique port, plus a single demo node for entity targets.
+firmware) on a unique port, plus a single demo node for entity targets and a
+fault manager that answers for the rosbags category.
 Tests upload (POST), list, download, delete, and error handling.
 
 """
@@ -33,7 +34,9 @@ import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_test_port
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
-from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
+from ros2_medkit_test_utils.launch_helpers import (
+    create_demo_nodes, create_fault_manager_node, create_gateway_node,
+)
 
 TEST_PORT = get_test_port()
 BULK_DATA_BASE_URL = f'http://localhost:{TEST_PORT}{API_BASE_PATH}'
@@ -55,6 +58,8 @@ def generate_test_description():
 
     # A single demo node so we have at least one app entity to test with
     demo_nodes = create_demo_nodes(['temp_sensor'])
+    # Answers that a rosbag id names no recording.
+    demo_nodes.append(create_fault_manager_node())
 
     delayed = TimerAction(period=2.0, actions=demo_nodes)
 
@@ -88,7 +93,7 @@ class TestScenarioBulkDataUpload(GatewayTestCase):
     10. Upload to functions — 405
     11. Delete uploaded item — 204
     12. Delete nonexistent item — 404
-    13. Delete rosbags category — 400
+    13. Delete an unknown rosbag recording — 404
     14. Delete on areas — 405
     15. List categories includes configured ones
     16. List descriptors after upload
@@ -99,8 +104,8 @@ class TestScenarioBulkDataUpload(GatewayTestCase):
     """
 
     BASE_URL = BULK_DATA_BASE_URL
-    MIN_EXPECTED_APPS = 1
-    REQUIRED_APPS = {'temp_sensor'}
+    MIN_EXPECTED_APPS = 2
+    REQUIRED_APPS = {'temp_sensor', 'fault_manager'}
 
     test_app_id = 'temp_sensor'
     test_component_id = None
@@ -282,14 +287,14 @@ class TestScenarioBulkDataUpload(GatewayTestCase):
         r = requests.delete(url, timeout=10)
         self.assertEqual(r.status_code, 404)
 
-    def test_13_delete_rosbags_rejected(self):
-        """DELETE rosbags category returns 400.
+    def test_13_delete_unknown_rosbag_not_found(self):
+        """DELETE of an id that names no recording returns 404.
 
-        @verifies REQ_INTEROP_074
+        @verifies REQ_INTEROP_075
         """
         url = f'{self.BASE_URL}/apps/{self.test_app_id}/bulk-data/rosbags/some_id'
-        r = requests.delete(url, timeout=10)
-        self.assertEqual(r.status_code, 400)
+        r = requests.delete(url, timeout=30)
+        self.assertEqual(r.status_code, 404, r.text)
 
     def test_14_delete_to_areas_405(self):
         """DELETE on areas returns 405.
