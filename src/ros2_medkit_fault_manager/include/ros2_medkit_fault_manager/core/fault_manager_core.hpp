@@ -436,7 +436,7 @@ class FaultManagerCore {
   void announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after);
   /// Decides the queued writes, oldest first: a report from a new read of its fault, else from
   /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). A report that was not committed is
-  /// written again, once. Stops at the first read or write that fails.
+  /// written again, once. Stops at the first read or write that fails, and at a transaction that still runs.
   /// Runs only inside report_batch, clear and tick, so on the writer thread of the node.
   void announce_queued_writes_locked();
   /// Announces one queued report that is stored, from @p fault, its record as read now.

@@ -79,7 +79,8 @@ class PgFaultStorage : public FaultStorage {
 
   bool clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before = nullptr) override;
 
-  /// Asks the server for the status of the transaction (txid_status). NULL or "in progress" is kUnknown.
+  /// Asks the server for the status of the transaction (txid_status). NULL is kUnknown. "in progress" ends the
+  /// session that runs it (pg_terminate_backend) and is kInProgress; kUnknown when no session can be ended.
   CommitStatus commit_status(int64_t transaction_id) const override;
 
   size_t size() const override;

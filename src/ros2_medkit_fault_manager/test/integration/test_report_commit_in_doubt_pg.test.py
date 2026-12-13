@@ -22,6 +22,9 @@ and the server commits it before the cut, so its reply never reaches the fault m
 second case the fault was cleared first, the report would reopen it, and the server never sees
 the COMMIT. The report is answered accepted=false either way. A later read decides: a committed
 report is announced, and the fault manager writes one that was not committed again itself, once.
+In the third case the proxy holds the COMMIT and keeps the server's connection open, so the server
+still runs the transaction when the fault manager asks. The test then sends the held COMMIT: the
+report must be stored, and announced once.
 
 The retention rules are invalid, so a confirmation raises ROSBAG_RETENTION_CONFIG_INVALID again.
 In the third case a per_source code has two active records, and the cut report confirms one of
@@ -62,10 +65,12 @@ from sensor_msgs.msg import Temperature
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 # pg_cut_proxy is importable only after the sys.path line above.
-from pg_cut_proxy import CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY  # noqa: E402, I100
+from pg_cut_proxy import (  # noqa: E402, I100
+    CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY, CUT_HOLD_COMMIT)
 
 REPLY_LOST_CODE = 'COMMIT_REPLY_LOST'
 COMMIT_LOST_CODE = 'COMMIT_LOST'
+HELD_CODE = 'COMMIT_HELD'
 # A CRITICAL report of this code confirms at once; the test sends it once the server answers again.
 SIGN_CODE = 'COMMIT_IN_DOUBT_SIGN'
 SOURCE = '/commit_in_doubt_test'
@@ -89,6 +94,10 @@ def _audited_not_announced(code):
 
 def _written_again(code):
     return re.compile(r"ReportFault of '" + code + r"' was not committed, writing it again")
+
+
+def _decided(code):
+    return re.compile(r"ReportFault of '" + code + r"' (was not committed|may be lost)")
 
 
 _case = {}
@@ -392,6 +401,43 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         self.assertEqual(self._confirmed_events(CANDIDATE_CODE), [])
         self._poll(lambda: self._direct_status(OWN_CODE) == 'CONFIRMED',
                    f'{OWN_CODE} to be raised again for the unannounced confirmation')
+
+    def _session_on_port(self, port):
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT count(*) FROM pg_stat_activity WHERE client_port = %s',
+                            (port,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_3_commit_the_server_still_runs_is_written_again(self, proc_output,
+                                                             fault_manager_node):
+        self._accepted_once(self._failed_report(HELD_CODE))
+        proxy = _case['proxy']
+        proxy.arm((FAILED_UPDATE, HELD_CODE.encode()), CUT_HOLD_COMMIT)
+        response = self._answered(self._failed_report(HELD_CODE))
+        self.assertIsNotNone(response, 'the held report got no answer')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never held the COMMIT')
+        self.assertFalse(response.accepted)
+
+        # No request follows: the fault manager asks on its own.
+        proc_output.assertWaitFor(expected_output=_decided(HELD_CODE), process=fault_manager_node,
+                                  timeout=WAIT_SEC)
+        proxy.release_held_commit()
+        self._poll(lambda: self._session_on_port(proxy.held_commit_port) == 0,
+                   'the session of the held COMMIT to end')
+        self._poll(lambda: self._confirmed_events(HELD_CODE),
+                   f'the CONFIRMED event of {HELD_CODE}')
+        self.assertEqual(self._direct_status(HELD_CODE), 'CONFIRMED')
+        # The audit append follows the event.
+        self._poll(lambda: self._audited(HELD_CODE, 'confirmed'),
+                   'the audit record of the confirmation')
+        self.assertEqual(self._audited(HELD_CODE, 'confirmed'), [(SOURCE, 'CONFIRMED')])
+        self.assertEqual(len(self._confirmed_events(HELD_CODE)), 1)
+        proc_output.assertWaitFor(expected_output=_written_again(HELD_CODE),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
 
 
 @launch_testing.post_shutdown_test()
