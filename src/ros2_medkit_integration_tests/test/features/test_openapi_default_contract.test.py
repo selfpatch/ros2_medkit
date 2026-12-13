@@ -147,24 +147,36 @@ class TestOpenApiDefaultContract(GatewayTestCase):
 
         # Exercise the unsupported branches that are reachable with defaults.
         # No lifecycle provider is loaded and the updates collection is off.
-        app = '/apps/temp_sensor'
-        for action in TRANSITIONS:
-            response = requests.put(f'{self.BASE_URL}{app}/status/{action}', timeout=10)
-            self.assertEqual(response.status_code, 501, response.text)
-        for collection in STUB_COLLECTIONS:
-            response = requests.get(f'{self.BASE_URL}{app}/{collection}', timeout=10)
-            self.assertEqual(response.status_code, 501, response.text)
-        response = requests.post(f'{self.BASE_URL}{app}/triggers', json={
-            'resource': f'{API_BASE_PATH}{app}/updates',
-            'trigger_condition': {'condition_type': 'OnChange'},
-        }, timeout=10)
-        self.assertEqual(response.status_code, 501, response.text)
-        response = requests.post(f'{self.BASE_URL}{app}/cyclic-subscriptions', json={
-            'resource': f'{API_BASE_PATH}/updates/contract_probe/status',
-            'interval': 'normal',
-            'duration': 10,
-        }, timeout=10)
-        self.assertEqual(response.status_code, 501, response.text)
+        app = '/apps/{app_id}'
+        probes = [('put', f'{app}/status/{action}', None) for action in TRANSITIONS]
+        probes.extend(('get', f'{app}/{collection}', None) for collection in STUB_COLLECTIONS)
+        probes.extend([
+            ('post', f'{app}/triggers', {
+                'resource': f'{API_BASE_PATH}/apps/temp_sensor/updates',
+                'trigger_condition': {'condition_type': 'OnChange'},
+            }),
+            ('post', f'{app}/cyclic-subscriptions', {
+                'resource': f'{API_BASE_PATH}/updates/contract_probe/status',
+                'interval': 'normal',
+                'duration': 10,
+            }),
+        ])
+        for method, template, body in probes:
+            with self.subTest(method=method, path=template):
+                path = template.format(app_id='temp_sensor')
+                response = requests.request(method, f'{self.BASE_URL}{path}', json=body, timeout=10)
+                self.assertEqual(response.status_code, 501, response.text)
+
+        observed = self.recorded_statuses()
+        for method, template, _ in probes:
+            with self.subTest(method=method, path=template, status=501):
+                self.assertIn((method, template, 501), observed)
+
+    def recorded_statuses(self):
+        """Return the method, route template and status recorded by this gateway."""
+        report = self.get_json('/x-medkit-status-coverage')
+        return {(entry['method'].lower(), entry['path'], entry['status'])
+                for entry in report['emitted']}
 
     def test_unavailable_resources_are_not_advertised(self):
         """Features without a default backend are hidden, not phantom successes."""
@@ -175,12 +187,23 @@ class TestOpenApiDefaultContract(GatewayTestCase):
         for endpoint in root['endpoints']:
             with self.subTest(endpoint=endpoint):
                 self.assertFalse(DISABLED_RESOURCES.intersection(endpoint.split('/')))
-        for path in ('/updates', '/apps/temp_sensor/scripts', '/apps/temp_sensor/fault-triggers'):
+        hidden = ('/updates', '/apps/{app_id}/scripts', '/apps/{app_id}/fault-triggers')
+        for template in hidden:
+            path = template.format(app_id='temp_sensor')
             with self.subTest(path=path):
                 r = requests.get(f'{self.BASE_URL}{path}', timeout=10)
                 self.assertEqual(r.status_code, 404, r.text)
                 self.assertEqual(r.json()['vendor_code'], 'x-medkit-resource-not-supported')
                 self.assertEqual(r.json()['parameters']['resource'], path.rsplit('/', 1)[-1])
+
+        # Disabled collections are omitted from OpenAPI. Their typed 404s
+        # still reach the recorder because the registry mounts their stubs.
+        observed = self.recorded_statuses()
+        # Scripts have no registered handler without a backend, so the
+        # registry recorder does not see their HTTP fallback response.
+        for template in ('/updates', '/apps/{app_id}/fault-triggers'):
+            with self.subTest(path=template, status=404):
+                self.assertIn(('get', template, 404), observed)
 
     def test_every_advertised_collection_is_served(self):
         """Follow both capabilities and concrete GETs in each entity's document."""
