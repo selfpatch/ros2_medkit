@@ -40,6 +40,7 @@ to become ``active`` once real ``/diagnostics`` data has arrived.
 """
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -72,6 +73,11 @@ PRIMARY_SOURCE_ID = 'engine-temp-sensor'
 PRIMARY_TARGET_ID = 'engine-temp-monitor'
 
 GREENWAVE_NODE_NAME = 'greenwave_monitor'
+
+# Budgets of test_01's waits at normal speed (scaled where they are used).
+PENDING_WAIT_SEC = 30.0
+GREENWAVE_ADD_WAIT_SEC = 60.0
+ACTIVE_WAIT_SEC = 30.0
 
 # Aligns the graph provider's expected frequency with temp_sensor's own 2 Hz
 # default - see test_graph_provider_greenwave.test.py's module docstring for
@@ -234,7 +240,12 @@ class TestGraphProviderSse(GatewayTestCase):
 
         @verifies REQ_INTEROP_003
         """
-        r = self._create_subscription(interval='normal', duration=90)
+        # The stream must outlive every wait below, scaled like them: when the
+        # subscription ends the gateway closes the stream, and the test would
+        # blame greenwave. The 30 s margin covers probe_service's overrun.
+        waits = PENDING_WAIT_SEC + GREENWAVE_ADD_WAIT_SEC + ACTIVE_WAIT_SEC
+        duration = math.ceil((waits + 30.0) * get_time_scale())
+        r = self._create_subscription(interval='normal', duration=duration)
         self.assertEqual(r.status_code, 201, f'Create failed: {r.text}')
 
         data = r.json()
@@ -295,7 +306,8 @@ class TestGraphProviderSse(GatewayTestCase):
         thread.start()
 
         # stop_event also ends this wait when the stream fails early.
-        wait_until(lambda: seen_pending.is_set() or stop_event.is_set(), timeout=30.0)
+        wait_until(lambda: seen_pending.is_set() or stop_event.is_set(),
+                   timeout=PENDING_WAIT_SEC)
         if not seen_pending.is_set():
             stop_event.set()
             thread.join(timeout=5)
@@ -303,8 +315,9 @@ class TestGraphProviderSse(GatewayTestCase):
         # Returns once greenwave monitors the topic; the first useful
         # greenwave sample still takes a few seconds (~1 Hz /diagnostics).
         try:
-            add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME)
-            transitioned = stop_event.wait(timeout=30.0 * get_time_scale())
+            add_greenwave_topics([PRIMARY_TOPIC], node_name=GREENWAVE_NODE_NAME,
+                                 timeout=GREENWAVE_ADD_WAIT_SEC)
+            transitioned = stop_event.wait(timeout=ACTIVE_WAIT_SEC * get_time_scale())
         finally:
             stop_event.set()
             thread.join(timeout=5)
@@ -358,7 +371,8 @@ class TestGraphProviderSse(GatewayTestCase):
 
         thread = threading.Thread(target=collect_events, daemon=True)
         thread.start()
-        self.assertTrue(connected.wait(timeout=10), 'SSE stream never connected')
+        self.assertTrue(connected.wait(timeout=10 * get_time_scale()),
+                        'SSE stream never connected')
 
         # Give the stream a brief moment to have emitted at least one frame
         # before we delete out from under it.
