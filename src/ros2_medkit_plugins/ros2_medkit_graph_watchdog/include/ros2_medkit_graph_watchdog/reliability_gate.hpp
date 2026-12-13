@@ -104,7 +104,7 @@ class ReliabilityGate {
   /// plugin-internal seam for LifecycleShutdownSuppressor.
   std::optional<DepartedLifecycle> departed_lifecycle_state_of(const std::string & fqn) const;
 
-  /// SOVD `x-medkit-watchdog` extension payload: schema_version, warmup_cycles, global_state,
+  /// SOVD `x-medkit-watchdog` extension payload: schema_version, warmup_cycles, tick, global_state,
   /// and per entity id/first_seen_tick/armed/state/lifecycle/measurement_pending. The last two
   /// are a pair on purpose: `lifecycle` is null for a node with no managed record and "" for
   /// one whose GetState has not answered, and `measurement_pending` says whether that second

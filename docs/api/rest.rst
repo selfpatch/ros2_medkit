@@ -592,7 +592,9 @@ Functions
    lifecycle state of any managed lifecycle nodes. Served by the
    ``ros2_medkit_graph_watchdog`` plugin. Read-only; it raises nothing and changes nothing.
 
-   The payload carries ``schema_version``, the configured ``warmup_cycles``, a global state,
+   The payload carries ``schema_version``, the configured ``warmup_cycles``, the ``tick`` of the
+   last successful gate update (0 at each gateway start, then only grows, so a client can wait
+   for N watchdog cycles), a global state,
    and a per-entity map. An entity that is present but not yet armed is normal during
    bringup: the watchdog holds every raise until an entity has been continuously present for
    ``warmup_cycles`` ticks, so a joining node does not read as a failure.

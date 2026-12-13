@@ -1833,8 +1833,9 @@ apart from a dead watchdog (503 if the gate was never initialized):
 ```json
 {
   "x-medkit-watchdog": {
-    "schema_version": "1.0.0",
+    "schema_version": "1.1.0",
     "warmup_cycles": 5,
+    "tick": 412,
     "global_state": "armed",
     "entities": [
       {
@@ -1859,6 +1860,11 @@ apart from a dead watchdog (503 if the gate was never initialized):
 `state` is `"armed"` only when both warmup is done and lifecycle (if managed)
 is `active`; otherwise it is `"warming_up"`. `lifecycle` is the raw lifecycle
 state label, or `null` for entities with no tracked lifecycle state.
+
+`tick` is the tick of the last successful gate update. It starts at 0 on each gateway
+start and only grows after that, so a client (or a test) can wait for N detector cycles to
+pass, rather than for a fixed time that a slow machine may not fill with N ticks. A tick
+whose gate update fails (logged as an error) does not move it. Added in schema 1.1.0.
 
 `detectors` carries one block per detector that has something of its own to report, and is
 omitted entirely when none does - for a condition that belongs to a single detector and
