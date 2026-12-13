@@ -355,7 +355,18 @@ Possible causes:
 4. **Producer started before its publishers existed** - a producer that
    resolves its monitored topics once at startup (see cause 2) must be
    started strictly after the topics it monitors already have live
-   publishers in the ROS graph.
+   publishers in the ROS graph. ``greenwave_monitor`` also takes a topic
+   while it runs, through its ``~/manage_topic`` service; the call answers
+   ``success: false`` with "Failed to find type for topic" until greenwave
+   has discovered a publisher, so repeat it until it succeeds. The answer
+   "Topic already being monitored" (also ``success: false``) means an earlier
+   call already added the topic:
+
+   .. code-block:: bash
+
+      ros2 service call /greenwave_monitor/manage_topic \
+        greenwave_monitor_interfaces/srv/ManageTopic \
+        "{topic_name: /powertrain/engine/temperature, add_topic: true}"
 
 Check what is actually being published:
 
