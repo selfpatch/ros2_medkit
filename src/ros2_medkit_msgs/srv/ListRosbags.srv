@@ -59,6 +59,11 @@ uint64[] sizes_bytes
 # severity. 0 unless the retention configuration is valid.
 int64[] priorities
 
+# Per row, whether every fault linked to the recording is CLEARED or HEALED, also the
+# faults this entity did not report: the status a DeleteRosbag of the recording needs.
+# Parallel to fault_codes; rows of one recording repeat the same value.
+bool[] deletable
+
 # When each recording was made, nanoseconds since the epoch.
 # One fault keeps several recordings, so this is what separates one occurrence from
 # another; the fault's own first_occurred dates them all the same, and dates them

@@ -50,6 +50,9 @@ from rosbag_fm_harness import (  # noqa: E402
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
 # The transaction that forgets a recording whose directory is gone.
 FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE recording_id'
+# The transaction that removes links one by one, as DeleteRosbag does.
+LINK_DELETE_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code'
+DELETE_REMOVAL = r'Recording removed: {} \(DELETE\)'
 IN_DOUBT_WARN = r"Recording '{path}' kept: the commit outcome of its rosbag metadata is unknown"
 STALE_CLEANUP_WARN = r"(Stale rows|Failed to remove the stale rows) of recording '"
 LISTED = r'ListRosbags returned \d+ rosbags for entity'
@@ -456,3 +459,42 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertTrue(self.answer(fm, self.client.list_rosbags).success)
             self.assertEqual(self.rows_of(path), [])
             self.assertEqual(self.rows_of(older), [])
+
+    def record_cleared(self, fm, code):
+        """Record `code`, clear it, and return the bag path of the recording it alone links."""
+        path = self.record(fm, code, 1)
+        self.assertTrue(self.client.clear(code).success)
+        self.assertEqual(self.client.get_fault(code).fault.status, 'CLEARED')
+        self.assertEqual(self.rows_of(path), [(code,)])
+        return path
+
+    def test_delete_cut_at_commit_keeps_the_directory(self):
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            path = self.record_cleared(fm, 'DOUBT_DELETE')
+            other = self.record_cleared(fm, 'DOUBT_DELETE_OTHER')
+            self.proxy.arm(PgCutProxy.COMMITTED, LINK_DELETE_STATEMENT)
+            mark = fm.mark()
+            answer = self.answer(fm, lambda: self.client.delete_rosbag(
+                os.path.basename(path), ['DOUBT_DELETE']))
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC),
+                            'the proxy never cut the delete')
+            self.assertFalse(answer.success)
+            self.assertEqual(answer.error_code, 'storage_unavailable', answer.error_message)
+            self.assertIn('the commit outcome is unknown', answer.error_message)
+            self.assertIsNone(fm.proc.poll(), 'the fault manager exited')
+            # The server committed: the rows are gone, the directory stays with no row.
+            self.assertEqual(self.rows_of(path), [])
+            self.assertTrue(poll(lambda: self.answer(
+                fm, lambda: self.client.get_fault('DOUBT_DELETE')).success),
+                'the fault manager never reached the server again')
+            # A later removal runs on the same worker, after anything the cut delete queued.
+            deleted = self.answer(fm, lambda: self.client.delete_rosbag(
+                os.path.basename(other), ['DOUBT_DELETE_OTHER']))
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertIsNotNone(
+                fm.wait_line(DELETE_REMOVAL.format(re.escape(os.path.basename(other))),
+                             since=mark), fm.output()[-3000:])
+            self.assertTrue(os.path.isdir(path), f'{path} was removed:\n' + fm.output()[-3000:])
+            self.assertEqual(
+                fm.count_lines(DELETE_REMOVAL.format(re.escape(os.path.basename(path))),
+                               since=mark), 0, fm.output()[-3000:])
