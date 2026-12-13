@@ -11,11 +11,9 @@ on:
     types: [checks_requested]
 
 concurrency:
-  # A new push to a pull request cancels that pull request's run for the older
-  # commit. Without it, the old run keeps its runners while the new one queues
-  # behind it: in the 7 days to 2026-12-10, 72 of 300 pull request runs of this
-  # workflow were still running after a newer push to the same branch. Runs on
-  # main and in the merge queue are grouped by commit, so they never cancel.
+  # A new push to a pull request cancels the run for its older commit, so the
+  # old run does not keep runners while the new run waits for them. Runs on main
+  # and in the merge queue are grouped by commit and never cancel.
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
