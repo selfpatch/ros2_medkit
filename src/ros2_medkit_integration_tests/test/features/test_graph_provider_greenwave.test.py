@@ -108,7 +108,7 @@ EXPECTED_FREQUENCY_HZ = 2.0
 # against greenwave's own measurement noise.
 DEGRADED_PUBLISH_RATE_HZ = 0.3
 
-# Demo nodes start on this timer (matches create_test_launch's default).
+# Demo nodes start on this timer.
 DEMO_DELAY_SEC = 2.0
 
 

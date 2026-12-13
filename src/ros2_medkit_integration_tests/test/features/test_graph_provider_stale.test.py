@@ -107,7 +107,7 @@ HEALTHY_PUBLISH_RATE_HZ = 2.0
 # greenwave_monitor binary - see the module docstring).
 STALE_PUBLISH_RATE_HZ = 0.1
 
-# Demo nodes start on this timer (matches create_test_launch's default).
+# Demo nodes start on this timer.
 DEMO_DELAY_SEC = 2.0
 
 

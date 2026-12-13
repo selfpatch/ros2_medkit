@@ -33,7 +33,6 @@ Tests verify:
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -106,12 +105,7 @@ def generate_test_description():
         [
             gateway_node,
             *demo_nodes,
-            TimerAction(
-                period=5.0,
-                actions=[
-                    launch_testing.actions.ReadyToTest(),
-                ],
-            ),
+            launch_testing.actions.ReadyToTest(),
         ]
     ), {
         'gateway_node': gateway_node,
@@ -121,7 +115,8 @@ def generate_test_description():
 class TestHeuristicAppsDiscovery(GatewayTestCase):
     """Integration tests for heuristic runtime discovery of Apps."""
 
-    MIN_EXPECTED_APPS = 3
+    MIN_EXPECTED_APPS = 4
+    REQUIRED_APPS = {'root_ns_demo'}
     REQUIRED_FUNCTIONS = {'powertrain', 'chassis'}
 
     def test_apps_have_heuristic_source(self):

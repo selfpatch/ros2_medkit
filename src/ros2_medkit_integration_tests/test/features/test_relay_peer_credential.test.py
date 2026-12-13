@@ -51,7 +51,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import rclpy
@@ -207,7 +206,8 @@ def generate_test_description():
         LaunchDescription([
             peer_gateway,
             peer_fault_manager,
-            TimerAction(period=1.0, actions=[authed_aggregator, bare_aggregator]),
+            authed_aggregator,
+            bare_aggregator,
             launch_testing.actions.ReadyToTest(),
         ]),
         {
