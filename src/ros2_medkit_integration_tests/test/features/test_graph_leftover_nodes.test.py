@@ -42,6 +42,7 @@ from ros2_medkit_test_utils.constants import (
     DEFAULT_DOMAIN_ID,
     get_time_scale,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.graph_fixtures import (
     fixture_path,
     GhostInjection,
@@ -55,11 +56,12 @@ from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_cover
 
 TIME_SCALE = get_time_scale()
 
-# Backstop refresh, so the observation windows below count refreshes that ran.
+# Backstop refresh, so a quiet graph still gets the passes the observations below count.
 REFRESH_INTERVAL_MS = 500
 REFRESH_DEBOUNCE_MS = 500
-# How long a claim is watched: three refreshes. A window, not a give-up bound, so not scaled.
-OBSERVE_SEC = 3 * REFRESH_INTERVAL_MS / 1000.0
+# A claim that something is not listed is watched until this many refresh passes ended
+# after the watch began, none pending (GET /health discovery.refresh), not for a fixed time.
+OBSERVE_PASSES = 3
 # Give-up bounds for the fixture (30 s of its own), DDS discovery and process start or exit.
 INJECTION_TIMEOUT_SEC = 45.0 * TIME_SCALE
 APPEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
@@ -244,11 +246,8 @@ class TestGraphLeftoverNodes(unittest.TestCase):
 
     @staticmethod
     def _observe(check):
-        """Run `check` every 250 ms for OBSERVE_SEC; it fails the test on the first bad sample."""
-        deadline = time.monotonic() + OBSERVE_SEC
-        while time.monotonic() < deadline:
-            check()
-            time.sleep(0.25)
+        """Run `check` every 250 ms until OBSERVE_PASSES refresh passes end; it fails the test."""
+        wait_refresh_passes(DEFAULT_BASE_URL, OBSERVE_PASSES, check=check, interval=0.25)
 
     # ---- cases --------------------------------------------------------------------------
 

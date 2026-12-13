@@ -39,6 +39,7 @@ import requests
 from ros2_medkit_msgs.msg import MedkitDiscoveryHint
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, DEFAULT_BASE_URL, get_time_scale
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 TIME_SCALE = get_time_scale()
@@ -234,8 +235,9 @@ class TestTopicBeaconBounds(unittest.TestCase):
         deadline = time.monotonic() + APPEAR_TIMEOUT_SEC
         while not burst_seen() and time.monotonic() < deadline:
             time.sleep(0.1)
-        # Late hints of a rate-limited instance would show within a refresh.
-        time.sleep(1.0 * TIME_SCALE)
+        # Late hints of a rate-limited instance would show within a refresh: wait for two
+        # passes that end after the burst was seen, the second one started after it.
+        wait_refresh_passes(DEFAULT_BASE_URL)
         stored = stored_from_burst(self._output(proc_output, gateway_node))
         for instance, points in INSTANCES.items():
             rate_point = points['max_messages_per_second']

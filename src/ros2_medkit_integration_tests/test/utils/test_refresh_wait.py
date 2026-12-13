@@ -48,6 +48,29 @@ def test_returns_once_the_passes_ran_and_nothing_is_pending(statuses):
     assert entity_cache.wait_refresh_passes('http://gw', 2) == {'passes': 7, 'pending': False}
 
 
+def test_waits_for_two_passes_by_default(statuses):
+    served = statuses((5, False), (6, False), (7, False))
+    assert entity_cache.wait_refresh_passes('http://gw') == {'passes': 7, 'pending': False}
+    assert (6, False) in served
+
+
+def test_check_runs_after_every_read_including_the_last(statuses):
+    served = statuses((5, False), (6, False), (7, False))
+    seen = []
+    entity_cache.wait_refresh_passes('http://gw', check=lambda: seen.append(served[-1]))
+    assert seen == [(6, False), (7, False)]
+
+
+def test_a_failing_check_ends_the_wait(statuses):
+    statuses((5, False), (6, False), (7, False))
+
+    def check():
+        raise AssertionError('listed')
+
+    with pytest.raises(AssertionError, match='listed'):
+        entity_cache.wait_refresh_passes('http://gw', check=check)
+
+
 def test_keeps_waiting_while_a_change_is_pending(statuses):
     served = statuses((5, False), (6, True), (7, True), (7, False))
     assert entity_cache.wait_refresh_passes('http://gw', 1) == {'passes': 7, 'pending': False}

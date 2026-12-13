@@ -599,24 +599,29 @@ passes completed since start, and ``pending``, true while a graph change the gat
 has seen waits for its pass: inside the debounce window, while the pass runs, and after
 it when another change came in during the pass.
 A client that changed the graph and wants the entity cache to include the change
-reads ``passes`` after the change, then waits until ``passes`` has grown and
-``pending`` is false. Each pass counts, whatever started it: a graph event, the
+reads ``passes`` after the change, then waits until ``passes`` has grown by two
+and ``pending`` is false. Each pass counts, whatever started it: a graph event, the
 backstop timer, a plugin, a manifest reload. ``x-medkit-entity-cache.generation``
 moves only when a pass changes what the cache holds; ``passes`` grows on every pass, so
 a check that something does *not* appear can wait for a pass instead of a fixed time.
 
 ``pending`` covers only changes the gateway has seen. A change that DDS discovery has
-not yet brought to the gateway, or that came less than one 100 ms poll ago, is not
-pending yet. So "grown and not pending" means a pass ended after the read, not that the
-gateway's graph matches the client's. That pass may have started before the read: wait
-for the count to grow by two to be sure one started after it. Passes that fail count too.
+not yet brought to the gateway, or that the 100 ms graph poll has not yet read, is not
+pending yet. The graph poll and the backstop timer share the node's default callback
+group, which runs one callback at a time, so while a backstop pass runs the poll waits
+for it: a change can come up to one pass duration plus 100 ms late. So "grown and not
+pending" means a pass ended after the read, not that the gateway's graph matches the
+client's. A pass that started before the read counts too, which is why the count must
+grow by two: then one pass surely started after the read. Passes that fail count too.
 
 How long a departed node keeps being listed
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Once a node has actually left the ROS graph, ``GET /apps`` stops listing it within
 roughly one refresh: at most ``discovery.refresh_debounce_ms`` plus the 100 ms graph
-poll, or ``refresh_interval_ms``, whichever comes first. Every refresh rebuilds the
+poll, or ``refresh_interval_ms``, whichever comes first. While a backstop pass runs the
+graph poll waits for it (both timers share the node's default callback group), so add
+up to one pass duration to the first bound. Every refresh rebuilds the
 entity set from a live read of the graph, so this is the whole of the gateway's share,
 and it is the only part of a departure the gateway can be held to. What the gateway
 remembers between reads - the names it saw running, described below - decides only

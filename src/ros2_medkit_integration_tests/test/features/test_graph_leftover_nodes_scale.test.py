@@ -37,6 +37,7 @@ from ros2_medkit_test_utils.constants import (
     DEFAULT_DOMAIN_ID,
     get_time_scale,
 )
+from ros2_medkit_test_utils.entity_cache import wait_refresh_passes
 from ros2_medkit_test_utils.graph_fixtures import (
     fixture_path,
     LeftoverNode,
@@ -51,8 +52,9 @@ TIME_SCALE = get_time_scale()
 
 REFRESH_INTERVAL_MS = 500
 REFRESH_DEBOUNCE_MS = 500
-# How long a claim is watched: three refreshes. An observation window, so not scaled.
-OBSERVE_SEC = 3 * REFRESH_INTERVAL_MS / 1000.0
+# A claim is watched until this many refresh passes ended after the watch began, none
+# pending (GET /health discovery.refresh), not for a fixed time.
+OBSERVE_PASSES = 3
 INJECTION_TIMEOUT_SEC = 45.0 * TIME_SCALE
 APPEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
 PROCESS_EXIT_TIMEOUT_SEC = 30.0 * TIME_SCALE
@@ -143,10 +145,8 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
         return None
 
     def _observe(self, check, interval=0.5):
-        deadline = time.monotonic() + OBSERVE_SEC
-        while time.monotonic() < deadline:
-            check(self._app_ids())
-            time.sleep(interval)
+        wait_refresh_passes(DEFAULT_BASE_URL, OBSERVE_PASSES, interval=interval,
+                            check=lambda: check(self._app_ids()))
 
     def _leftover(self, fqn, delay_sec, announce=0):
         leftover = LeftoverNode(fqn, delay_sec, announce=announce, env=_fixture_env())

@@ -192,6 +192,7 @@ class TestTriggersPersistent(GatewayTestCase):
 
     # Shared state across tests (sequential by name).
     _trigger_id: str = ''
+    _ephemeral_id: str = ''
 
     @classmethod
     def setUpClass(cls):
@@ -241,7 +242,19 @@ class TestTriggersPersistent(GatewayTestCase):
         # Stash the ID for subsequent tests.
         TestTriggersPersistent._trigger_id = trig['id']
 
-        # The persistent trigger is now a row in the shared store, which is the
+        # A non-persistent trigger, created while the secondary has not started:
+        # had it been stored, the secondary's one-time restore would load it,
+        # and test_05 would see it.
+        ephemeral = requests.post(
+            f'{BASE_URL_PRIMARY}/apps/{APP_ID}/triggers',
+            json={**body, 'persistent': False},
+            timeout=5,
+        )
+        self.assertEqual(ephemeral.status_code, 201, f'Create failed: {ephemeral.text}')
+        self.assertFalse(ephemeral.json().get('persistent'), 'trigger must not be persistent')
+        TestTriggersPersistent._ephemeral_id = ephemeral.json()['id']
+
+        # Both triggers now exist before the secondary starts, which is the
         # precondition the secondary's restore path needs. Opening the gate
         # starts it.
         with open(GATE_PATH, 'w', encoding='utf-8') as gate:
@@ -350,26 +363,13 @@ class TestTriggersPersistent(GatewayTestCase):
     # ------------------------------------------------------------------
 
     def test_05_non_persistent_trigger_not_restored(self):
-        """A trigger created with persistent=false on primary is absent on secondary."""
-        # Create a non-persistent trigger on the primary gateway.
-        body = {
-            'resource': RESOURCE_URI,
-            'trigger_condition': {'condition_type': 'OnChange'},
-            'multishot': True,
-            'persistent': False,
-            'lifetime': 3600,
-        }
-        r = requests.post(
-            f'{BASE_URL_PRIMARY}/apps/{APP_ID}/triggers',
-            json=body,
-            timeout=5,
-        )
-        self.assertEqual(r.status_code, 201, f'Create failed: {r.text}')
-        ephemeral_id = r.json()['id']
+        """A trigger created with persistent=false on primary is absent on secondary.
 
-        # Give secondary a moment to sync if it were to (it should not).
-        time.sleep(1.0)
-
+        test_01 created it before the secondary started, and test_03 waited for
+        the secondary, so its restore has run.
+        """
+        ephemeral_id = self._ephemeral_id
+        self.assertTrue(ephemeral_id, 'test_01 must set _ephemeral_id before test_05 runs')
         r = requests.get(
             f'{BASE_URL_SECONDARY}/apps/{APP_ID}/triggers/{ephemeral_id}',
             timeout=5,
