@@ -996,18 +996,33 @@ FaultStorage::CommitStatus PgFaultStorage::commit_status(int64_t transaction_id)
   std::lock_guard<std::mutex> lock(mutex_);
 
   return run_in_transaction("commit_status", [&](pqxx::work & tx) {
-    const auto res = execute(tx, "SELECT txid_status($1)", transaction_id);
-    if (res.empty() || res[0][0].is_null()) {
-      return CommitStatus::kUnknown;  // the id is too old for the server to tell
+    const auto read_status = [&]() -> std::string {
+      const auto res = execute(tx, "SELECT txid_status($1)", transaction_id);
+      // NULL: the id is too old for the server to tell.
+      return res.empty() || res[0][0].is_null() ? std::string{} : res[0][0].as<std::string>();
+    };
+    auto status = read_status();
+    if (status == "in progress") {
+      // The session of a connection this node lost. A delayed COMMIT could still reach it, so it is ended: the
+      // transaction then rolls back, or commits when its commit already started.
+      const auto ended = execute(tx,
+                                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() "
+                                 "AND backend_xid IS NOT NULL AND backend_xid::text::bigint = $1",
+                                 transaction_id & 0xFFFFFFFFLL);
+      for (const auto & row : ended) {
+        if (row[0].as<bool>()) {
+          return CommitStatus::kInProgress;
+        }
+      }
+      status = read_status();  // it can end between the two reads
     }
-    const auto status = res[0][0].as<std::string>();
     if (status == "committed") {
       return CommitStatus::kCommitted;
     }
     if (status == "aborted") {
       return CommitStatus::kNotCommitted;
     }
-    return CommitStatus::kUnknown;  // "in progress"
+    return CommitStatus::kUnknown;
   });
 }
 

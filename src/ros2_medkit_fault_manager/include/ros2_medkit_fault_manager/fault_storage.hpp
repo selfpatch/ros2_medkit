@@ -316,6 +316,7 @@ class FaultStorage {
   enum class CommitStatus {
     kCommitted,     ///< The transaction committed.
     kNotCommitted,  ///< The transaction did not commit, and never will.
+    kInProgress,    ///< The transaction still runs. The storage ended its session, so a later call is final.
     kUnknown,       ///< The storage cannot tell.
   };
 

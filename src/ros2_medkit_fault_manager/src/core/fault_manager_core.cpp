@@ -620,6 +620,13 @@ void FaultManagerCore::announce_queued_writes_locked() {
                queued->report.fault_code.c_str(), e.what());
         }
       }
+      if (status == FaultStorage::CommitStatus::kInProgress) {
+        // The storage ended the transaction's session: the next pass gets its outcome.
+        logf(log_, LogLevel::kInfo, logger, "ReportFault of '%s' still runs on the server; it is asked about again",
+             queued->report.fault_code.c_str());
+        queue_waiting_ = true;
+        return;
+      }
       if (!(fault && shows_commit(*queued, *fault)) && status != FaultStorage::CommitStatus::kCommitted) {
         if (status != FaultStorage::CommitStatus::kNotCommitted) {
           logf(log_, LogLevel::kWarn, logger,
@@ -695,6 +702,13 @@ void FaultManagerCore::announce_queued_writes_locked() {
       } catch (const std::exception & e) {
         unknown_reason = std::string("asking whether it was committed failed: ") + e.what();
       }
+    }
+    if (status == FaultStorage::CommitStatus::kInProgress) {
+      // The storage ended the transaction's session: the next pass gets its outcome.
+      logf(log_, LogLevel::kInfo, logger, "ClearFault of '%s' still runs on the server; it is asked about again",
+           queued.code.c_str());
+      queue_waiting_ = true;
+      return;
     }
     const InDoubtClear clear = std::move(queued);
     queued_writes_.pop_front();

@@ -22,12 +22,17 @@ symptom, and the server commits it before the cut, so its reply never reaches th
 In the second case the server never sees the COMMIT. The clear is answered success=false either
 way. Once the server answers again, the fault manager asks it whether the clear committed: a
 committed clear is announced with its symptoms, one that was not committed announces nothing.
-No request follows the clear: the fault manager asks on its own. The last two cases cut the
-clear of the auto-cleared symptom instead, after the root cause's clear committed.
+No request follows the clear: the fault manager asks on its own. Two cases cut the clear of the
+auto-cleared symptom instead, after the root cause's clear committed.
 
-The last case cuts the connection while another session holds an open write on the snapshots
+The fifth case cuts the connection while another session holds an open write on the snapshots
 table, as a clear whose connection was lost can. The fault manager must answer over its new
 connection: it creates no index that exists, so it does not wait for that write.
+
+In the last case the proxy holds the COMMIT and keeps the server's connection open, so the server
+still runs the clear, with its write on the snapshots table, when the fault manager asks over a new
+connection. The test then sends the held COMMIT: what the fault manager announced must match what
+the server stored.
 
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
@@ -61,12 +66,14 @@ from ros2_medkit_msgs.srv import ClearFault, ListFaults, ReportFault
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 # pg_cut_proxy is importable only after the sys.path line above.
-from pg_cut_proxy import CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY  # noqa: E402, I100
+from pg_cut_proxy import (  # noqa: E402, I100
+    CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY, CUT_HOLD_COMMIT)
 
 ROOT_CODE = 'CLEAR_IN_DOUBT_ROOT'
 SYMPTOM_CODE = 'CLEAR_IN_DOUBT_SYMPTOM'
 LOST_CODE = 'CLEAR_COMMIT_LOST'
 RECONNECT_CODE = 'RECONNECT_UNDER_WRITE'
+HELD_CODE = 'CLEAR_COMMIT_HELD'
 RULE_ID = 'clear_in_doubt_cascade'
 # Root cause and symptom pairs whose symptom clear is cut, each under a rule of its own. The cut
 # finds the symptom's clear by its code, so no other code may contain it.
@@ -117,6 +124,10 @@ correlation:
 
 def _not_announced(code):
     return re.compile(r"ClearFault of '" + code + r"' is not announced")
+
+
+def _not_committed(code):
+    return re.compile(r"ClearFault of '" + code + r"' is not announced: it was not committed")
 
 
 _case = {}
@@ -448,6 +459,38 @@ class TestClearCommitInDoubtPostgres(unittest.TestCase):
                             'the fault manager answered without a new connection')
         finally:
             writer.rollback()
+
+    def _session_on_port(self, port):
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT count(*) FROM pg_stat_activity WHERE client_port = %s',
+                            (port,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_6_clear_the_server_still_runs_is_decided_by_its_outcome(self, proc_output,
+                                                                     fault_manager_node):
+        self._accepted_once(HELD_CODE)
+        proxy = _case['proxy']
+        proxy.arm((CLEAR_UPDATE, HELD_CODE.encode()), CUT_HOLD_COMMIT)
+        response = self._answered(self.clear_client, ClearFault.Request(fault_code=HELD_CODE))
+        self.assertIsNotNone(response, 'the held clear got no answer')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never held the COMMIT')
+        self.assertFalse(response.success)
+
+        proc_output.assertWaitFor(expected_output=_not_announced(HELD_CODE),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
+        proxy.release_held_commit()
+        self._poll(lambda: self._session_on_port(proxy.held_commit_port) == 0,
+                   'the session of the held COMMIT to end')
+        self.assertEqual(self._direct_status(HELD_CODE), 'CONFIRMED',
+                         'the server committed a clear that was not announced')
+        self.assertEqual(self._cleared_events(HELD_CODE), [])
+        self.assertEqual(self._audited_clears(HELD_CODE), [])
+        proc_output.assertWaitFor(expected_output=_not_committed(HELD_CODE),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
 
 
 @launch_testing.post_shutdown_test()

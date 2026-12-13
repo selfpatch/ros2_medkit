@@ -190,8 +190,9 @@ Main Components
    - ``apply_report_batch``, ``clear_fault``, ``check_time_based_confirmation`` and
    ``reclassify_healed_as_cleared`` hand back the faults as their own transaction read them
    - ``commit_status(transaction_id)`` answers whether a transaction committed: committed, not
-   committed or unknown. The id comes from a ``CommitInDoubtException``. The default answers
-   unknown, so a backend that never throws that exception needs no implementation
+   committed, in progress or unknown. In progress means the storage ended the transaction's
+   session, so a later call is final. The id comes from a ``CommitInDoubtException``. The default
+   answers unknown, so a backend that never throws that exception needs no implementation
    - Future implementations can be added in Issue #8: Fault Persistence Options
 
 3. **InMemoryFaultStorage** - Thread-safe in-memory implementation of FaultStorage
@@ -475,8 +476,14 @@ behind the reports, with the fault as its transaction read it, the transaction i
 the clear. The queue asks ``FaultStorage::commit_status`` for it; ``PgFaultStorage`` answers from
 ``txid_status()``. Committed: ``announce_clear`` runs as for a direct clear. The event and the
 audit record of the cleared fault carry the time of the clear; the correlation auto-clear of its
-symptoms runs then, as new writes. Not committed, unknown (``NULL``, ``in progress``, or any
-error but a lost connection) or no id: nothing is announced, and one line is logged. A lost
+symptoms runs then, as new writes. Not committed, unknown (``NULL``, or any error but a lost
+connection) or no id: nothing is announced, and one line is logged. ``in progress`` is the
+session of the lost connection, which a delayed ``COMMIT`` could still reach: ``commit_status``
+ends it with ``pg_terminate_backend`` (the node's own role may end its own sessions) and answers
+``kInProgress``, and the queue stops there, for a queued report too, until the next pass reads
+the final status. A transaction whose commit had started still commits; any other rolls back.
+When no session with that transaction can be ended, the status is read again and an ``in
+progress`` that remains is unknown. A lost
 connection keeps the clear queued, as a failed read keeps a report. ``announce_clear`` queues an
 auto-cleared symptom whose clear throws ``CommitInDoubtException`` the same way, with
 ``skip_correlation_auto_clear`` set, and stops its symptom loop. The root cause's event leaves that
