@@ -270,12 +270,6 @@ class TestRosbagHistory(unittest.TestCase):
             time.sleep(0.2)
         assert not missing, 'fault_manager not ready: ' + ', '.join(missing)
 
-        deadline = time.time() + 15.0
-        while (not cls.node.get_publishers_info_by_topic('/test/temperature')
-               and time.time() < deadline):
-            time.sleep(0.2)
-        time.sleep(3.0)
-
     @classmethod
     def tearDownClass(cls):
         cls.node.destroy_node()
