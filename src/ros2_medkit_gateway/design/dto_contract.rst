@@ -939,6 +939,13 @@ tomorrow, and its companion assertions stop the rule passing vacuously: the only
 operations allowed to go unreached are state-changing verbs on parameterless
 paths, and at least one observed status must be outside the blanket set.
 
+The document-derived sweep uses a gateway with optional backends enabled.
+A focused second pass in ``test_openapi_default_contract.test.py`` runs against
+the default gateway. It checks recorded 501s from the probed operations against
+that gateway's own OpenAPI document. It also checks that selected disabled
+collections record typed 404s and are omitted from that document. Together
+these passes cover the statuses they exercise in those two configurations.
+
 What the recorder cannot see has to be declared by hand, and that is the whole
 list:
 
