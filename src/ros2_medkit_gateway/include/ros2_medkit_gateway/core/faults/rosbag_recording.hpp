@@ -67,10 +67,17 @@ enum class RecordingScope {
 RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
                                const std::set<std::string> & scope);
 
-/// The rosbag rows of an entity whose fault sources are @p source_filters, as `{"rosbags": [...]}`.
-/// One list call with all_recordings when the filters hold the fault manager's FQN, else one call per
-/// filter. The first failed call is returned as it is.
+/// Key of the ids of the recordings a listing left out although their rows are stored.
+inline constexpr const char * kUnavailableRecordingIds = "unavailable_recording_ids";
+
+/// The rosbag rows of an entity whose fault sources are @p source_filters, as
+/// `{"rosbags": [...], "unavailable_recording_ids": [...]}`. The second array names the recordings the fault
+/// manager left out because their directory cannot be looked up now. One list call with all_recordings when the
+/// filters hold the fault manager's FQN, else one call per filter. The first failed call is returned as it is.
 FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<std::string> & source_filters);
+
+/// The ids of a list_entity_rosbags() result's `unavailable_recording_ids`, each once, in list order.
+std::vector<std::string> unavailable_recordings(const FaultResult & listed);
 
 enum class RecordingLookupStatus {
   /// The recording exists and recording_scope() puts it in the entity's scope.
@@ -93,8 +100,8 @@ struct RecordingLookup {
 ///
 /// The id names a recording only, never a fault code. kNotFound is returned only on
 /// positive evidence: the fault manager resolved the id to no recording, or it
-/// declined the id and a complete listing of the entity's recordings does not carry
-/// it. Anything short of that is kUnavailable.
+/// declined the id and a complete listing of the entity's recordings neither carries it
+/// nor names it as left out. Anything short of that is kUnavailable.
 RecordingLookup find_recording(FaultManager & fault_manager, const std::string & recording_id,
                                const std::vector<std::string> & source_filters);
 

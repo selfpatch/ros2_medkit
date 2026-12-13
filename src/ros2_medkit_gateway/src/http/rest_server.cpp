@@ -1421,11 +1421,10 @@ void RESTServer::setup_routes() {
         .description(std::string("Lists bulk-data categories (e.g., rosbag snapshots) for this ") + et.singular + ".")
         .operation_id(std::string("list") + capitalize(et.singular) + "BulkDataCategories");
 
-    reg.get<dto::Collection<dto::BulkDataDescriptor>>(
-           entity_path + "/bulk-data/{category_id}",
-           [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
-             return bulkdata_handlers_->list_descriptors(req);
-           })
+    reg.get<dto::BulkDataDescriptorList>(entity_path + "/bulk-data/{category_id}",
+                                         [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
+                                           return bulkdata_handlers_->list_descriptors(req);
+                                         })
         .tag("Bulk Data")
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List bulk-data descriptors for ") + et.singular)
@@ -2194,11 +2193,10 @@ void RESTServer::setup_routes() {
       .description("Lists bulk-data categories for a subarea.")
       .operation_id("listSubareaBulkDataCategories");
 
-  reg.get<dto::Collection<dto::BulkDataDescriptor>>(
-         "/areas/{area_id}/subareas/{subarea_id}/bulk-data/{category_id}",
-         [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
-           return bulkdata_handlers_->list_descriptors(req);
-         })
+  reg.get<dto::BulkDataDescriptorList>("/areas/{area_id}/subareas/{subarea_id}/bulk-data/{category_id}",
+                                       [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
+                                         return bulkdata_handlers_->list_descriptors(req);
+                                       })
       .tag("Bulk Data")
       .requires_role(UserRole::VIEWER)
       .summary("List bulk-data descriptors for subarea")
@@ -2231,9 +2229,9 @@ void RESTServer::setup_routes() {
       .description("Lists bulk-data categories for a subcomponent.")
       .operation_id("listSubcomponentBulkDataCategories");
 
-  reg.get<dto::Collection<dto::BulkDataDescriptor>>(
+  reg.get<dto::BulkDataDescriptorList>(
          "/components/{component_id}/subcomponents/{subcomponent_id}/bulk-data/{category_id}",
-         [this](http::TypedRequest req) -> http::Result<dto::Collection<dto::BulkDataDescriptor>> {
+         [this](http::TypedRequest req) -> http::Result<dto::BulkDataDescriptorList> {
            return bulkdata_handlers_->list_descriptors(req);
          })
       .tag("Bulk Data")

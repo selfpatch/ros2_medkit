@@ -65,5 +65,11 @@ int64[] priorities
 # 1970 once the fault is acknowledged and drops out of the default fault listing.
 int64[] created_at_ns
 
+# Recordings left out of the arrays above although their rows are stored: their
+# directory could not be looked up (a permission or I/O error, a link loop), or it
+# is missing while the rosbag storage is unavailable. Each id once. Their absence
+# from the arrays does not mean that they do not exist.
+string[] unavailable_recording_ids
+
 # Error message if success is false.
 string error_message

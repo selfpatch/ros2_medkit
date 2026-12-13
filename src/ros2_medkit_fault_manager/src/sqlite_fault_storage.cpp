@@ -419,6 +419,14 @@ void SqliteFaultStorage::initialize_schema() {
     sqlite3_free(err_msg);
     throw std::runtime_error("Failed to create rosbag_files unique index: " + error);
   }
+
+  // One row, id 1: the id the store marker in storage_path holds.
+  if (sqlite3_exec(db_, "CREATE TABLE IF NOT EXISTS rosbag_store (id INTEGER PRIMARY KEY, store_id TEXT NOT NULL)",
+                   nullptr, nullptr, &err_msg) != SQLITE_OK) {
+    std::string error = err_msg ? err_msg : "Unknown error";
+    sqlite3_free(err_msg);
+    throw std::runtime_error("Failed to create rosbag_store table: " + error);
+  }
 }
 
 bool SqliteFaultStorage::rosbag_files_has_unique_constraint() const {
@@ -1712,6 +1720,26 @@ std::vector<fd::FaultRecord> SqliteFaultStorage::get_all_faults() const {
   }
 
   return result;
+}
+
+std::optional<std::string> SqliteFaultStorage::get_rosbag_store_id() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement stmt(db_, "SELECT store_id FROM rosbag_store WHERE id = 1");
+  if (!stmt.step_row()) {
+    return std::nullopt;
+  }
+  return stmt.column_text(0);
+}
+
+void SqliteFaultStorage::set_rosbag_store_id(const std::string & store_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement stmt(db_,
+                       "INSERT INTO rosbag_store (id, store_id) VALUES (1, ?) "
+                       "ON CONFLICT(id) DO UPDATE SET store_id = excluded.store_id");
+  stmt.bind_text(1, store_id);
+  if (stmt.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("Failed to save the rosbag store id: ") + sqlite3_errmsg(db_));
+  }
 }
 
 }  // namespace ros2_medkit_fault_manager

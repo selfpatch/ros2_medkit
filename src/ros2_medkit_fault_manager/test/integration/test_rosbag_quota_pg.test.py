@@ -40,7 +40,7 @@ import psycopg2
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    bag_dirs, EVENT_TIMEOUT_SEC, HEALING, MESSAGE_SIZE, MIB, RetentionCase, rules,
+    bag_dirs, EVENT_TIMEOUT_SEC, HEALING, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
 )
 
 REFUSED_REMOVAL = r"Failed to remove the stale rows of recording '([^']+)'"
@@ -53,6 +53,9 @@ HEAL_FAILED = "Heal cleanup of the recordings of fault '{}' failed"
 ATTACHED = "Fault '{}' confirmed during post-fault recording"
 WINDOW_OPEN = r'Recording [\d.]+s more after fault confirmation'
 WINDOW_CLOSED = "Post-fault window of '{}' closed"
+FOUND_AGAIN = r"Rosbag storage path '[^']+' is available again"
+MISSING_NOT_REMOVED = (r'Failed to remove the (?:stale rows of recording|rows of \d+ recordings '
+                       r'whose directories are missing)')
 # The statement of a quota eviction; its parameter, sent in the same write, names the recording.
 EVICTION = b'DELETE FROM rosbag_files WHERE recording_id'
 # Server delay per reply while the proxy is slow. A sweep of SWEEP_RECORDINGS evictions then lasts
@@ -217,6 +220,12 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def test_active_ages_out(self):
         self.check_active_ages_out()
 
+    def test_unavailable_at_startup(self):
+        self.check_unavailable_at_startup()
+
+    def test_bare_mount_point_recording_is_not_the_disk(self):
+        self.check_bare_mount_point_is_not_the_disk()
+
     def test_heal_removal_fails_then_confirms_again(self):
         """
         A heal with delete whose removal fails, then a new confirmation inside the same window.
@@ -305,6 +314,49 @@ class TestRosbagQuotaPostgres(RetentionCase):
         self.assertIsNotNone(
             fm.wait_line(r'Bag file completed: ' + re.escape(path), since=mark),
             fm.output()[-3000:])
+
+    def test_missing_rows_not_removed_when_the_disk_is_back_keep_the_protection(self):
+        """
+        The disk is found again while the rows of HIDDEN cannot be removed: OLD stays protected.
+
+        HIDDEN is recorded onto the bare mount point, which the mount then hides. The test locks
+        its rows, so their removal fails at the lock timeout while reads and stores go on. A store
+        then counts OLD only once HIDDEN's rows are gone.
+        """
+        quota = {'snapshots.rosbag.max_total_storage_mb': 3}
+        with self.fm_run(**quota) as fm:
+            old = self.record(fm, 'OLD', 1.5)
+        self.unmount()
+        rows = self.stored_rows()
+        self._admin(f"ALTER DATABASE {self.database} SET lock_timeout = '{LOCK_TIMEOUT_MS}ms'")
+        with self.fm_run(**quota) as fm:
+            self.assert_started_unavailable(fm, rows)
+            hidden = self.record(fm, 'HIDDEN', 1)
+            os.rename(self.storage, self.storage + '.hidden')
+            self.mount()
+            mark = fm.mark()
+            holder = psycopg2.connect(self.url)
+            try:
+                with holder.cursor() as cur:
+                    cur.execute('SET LOCAL lock_timeout = 0')
+                    cur.execute('SELECT id FROM rosbag_files WHERE fault_code = %s FOR UPDATE',
+                                ('HIDDEN',))
+                    self.client.list_rosbags()
+                    for line in (FOUND_AGAIN, MISSING_NOT_REMOVED):
+                        self.assertIsNotNone(fm.wait_line(line, since=mark), fm.output()[-3000:])
+                    self.wait_storage_fault('CLEARED')
+                    new = self.record(fm, 'NEW', 1)
+                    self.assertIn(('OLD', old), self.stored_rows())
+                    self.assertTrue(os.path.isdir(old), f'{old} was removed')
+            finally:
+                holder.rollback()
+                holder.close()
+            # A later pass removes HIDDEN's rows; its directory stays under the mount.
+            expected = [('NEW', new), ('OLD', old)]
+            self.assertTrue(poll(lambda: sorted(self.stored_rows()) == expected),
+                            self.stored_rows())
+            self.assertTrue(os.path.isdir(os.path.join(self.storage + '.hidden',
+                                                       os.path.basename(hidden))))
 
     def test_clear_removes_the_row_and_the_directory(self):
         with self.fm_run() as fm:

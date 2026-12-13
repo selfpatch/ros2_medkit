@@ -2454,18 +2454,49 @@ the file, and that answer carries ``Content-Range: bytes */<size>``.
   whether the recording exists.
 - **416 Range Not Satisfiable**: no range starts inside the file.
   ``Content-Range: bytes */<size>`` and ``parameters.size`` carry the file size.
-- **503 Service Unavailable**: the fault manager did not answer. Try again
-  later.
+- **503 Service Unavailable**: the fault manager did not answer, or it holds the
+  recording but cannot look up its directory now (a permission or I/O error, or
+  the rosbag storage is unavailable). Try again later.
 
 **The listing is complete or refused.** ``GET
 /api/v1/{entity-path}/bulk-data/rosbags`` answers ``503`` when the fault manager
 cannot be read for any of the sources the entity covers, or for every recording
-on the fault manager's own App. A ``200`` is a complete list, so an empty
-``items`` means there are no recordings. A recording downloads under an entity,
-also through the manifest and file routes, when the entity's sources include the
-fault manager's node, which lists and downloads every recording, or when one of
-its faults has a reporting source equal to one of the entity's sources, or has
-every reporting source at or below the entity's sources at a ``/`` boundary.
+on the fault manager's own App. A ``200`` names every recording of the entity:
+``items`` holds the readable ones, and ``x-medkit.errors`` holds one SOVD
+``DataError`` for each recording the fault manager stores but whose directory
+it cannot look up now (a permission or I/O error, or the rosbag storage is
+unavailable). Such a recording is not in ``items``, and its manifest and file
+routes answer ``503``. An empty ``items`` with no ``x-medkit.errors`` means
+there are no recordings.
+
+.. code-block:: json
+
+   {
+     "items": [],
+     "x-medkit": {
+       "errors": [
+         {
+           "path": "/items",
+           "error": {
+             "error_code": "vendor-error",
+             "vendor_code": "x-medkit-recording-unavailable",
+             "message": "Recording fault_LIDAR_DEGRADED_1794246561043 is stored, but its directory cannot be looked up now",
+             "parameters": {"recording_id": "fault_LIDAR_DEGRADED_1794246561043"}
+           }
+         }
+       ]
+     }
+   }
+
+``path`` points at ``items``, the list the recording is missing from.
+``parameters.recording_id`` names the recording; it is the descriptor ``id``
+the recording has once its directory can be looked up again.
+
+A recording downloads under an entity, also through the manifest and file
+routes, when the entity's sources include the fault manager's node, which lists
+and downloads every recording, or when one of its faults has a reporting source
+equal to one of the entity's sources, or has every reporting source at or below
+the entity's sources at a ``/`` boundary.
 
 Software Updates
 ----------------
@@ -4134,6 +4165,11 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
      - 404
      - The fault manager answered and holds no recording with that id. Sent by
        the recording manifest and file routes only, and only in that case
+   * - ``x-medkit-recording-unavailable``
+     - n/a
+     - The fault manager stores the recording but cannot look up its directory
+       now. Sent in the ``x-medkit.errors`` entries of the rosbag listing,
+       never as an HTTP status
    * - ``x-medkit-update-already-exists``
      - 400
      - An update package with that id is already registered
