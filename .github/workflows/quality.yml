@@ -82,12 +82,15 @@ jobs:
       - name: Check the lines this change adds
         env:
           EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
-            pull_request) base=$(git merge-base "$PR_BASE" HEAD) ;;
+            # HEAD is the test merge commit, so its first parent is the base it
+            # was merged onto. pull_request.base.sha is not that: it stays at the
+            # base the event recorded, and once main moves on the diff would take
+            # in every commit main gained since.
+            pull_request) base=$(git rev-parse HEAD^1) ;;
             merge_group) base="$QUEUE_BASE" ;;
             *) base="$PUSH_BEFORE" ;;
           esac
