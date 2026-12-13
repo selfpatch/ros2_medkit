@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <set>
 #include <tuple>
 
@@ -83,6 +84,17 @@ bool sanitize_debounce_config(DebounceConfig & config) {
   return valid;
 }
 
+namespace {
+
+/// Records the time of a transition into CONFIRMED. A fault that was CONFIRMED already keeps its time.
+void note_confirmation(FaultState & state, const std::string & status_before, int64_t timestamp_ns) {
+  if (state.status == fd::fault_status::kConfirmed && status_before != fd::fault_status::kConfirmed) {
+    state.confirmed_at_ns = timestamp_ns;
+  }
+}
+
+}  // namespace
+
 fd::FaultRecord FaultState::to_record() const {
   fd::FaultRecord record;
   record.fault_code = fault_code;
@@ -94,6 +106,7 @@ fd::FaultRecord FaultState::to_record() const {
   record.occurrence_count = occurrence_count;
   record.status = status;
   record.reporting_sources.assign(reporting_sources.begin(), reporting_sources.end());
+  record.confirmed_at_ns = confirmed_at_ns;
   return record;
 }
 
@@ -146,17 +159,35 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
       update_status(state, config);
     }
 
-    if (is_near_miss(true, state.status)) {
-      record_near_miss(state, config, severity, source_id, timestamp_ns);
+    note_confirmation(state, "", timestamp_ns);
+    const bool near_miss = is_near_miss(true, state.status);
+    const auto stored = faults_.emplace(fault_code, std::move(state)).first;
+    if (near_miss) {
+      try {
+        record_near_miss(stored->second, config, severity, source_id, timestamp_ns);
+      } catch (...) {
+        faults_.erase(stored);
+        throw;
+      }
     }
-
-    faults_.emplace(fault_code, std::move(state));
     return true;
   }
 
-  // Existing fault - update
+  // Existing fault: a throw puts the state back, so the report changes all or nothing.
   auto & state = it->second;
+  FaultState before = state;
+  try {
+    return update_fault_state(state, before.status, is_failed, severity, description, source_id, timestamp_ns, config);
+  } catch (...) {
+    state = std::move(before);
+    throw;
+  }
+}
 
+bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::string & status_before, bool is_failed,
+                                              uint8_t severity, const std::string & description,
+                                              const std::string & source_id, int64_t timestamp_ns,
+                                              const DebounceConfig & config) {
   // CLEARED faults can be reactivated by FAILED events
   if (state.status == fd::fault_status::kCleared) {
     if (!is_failed) {
@@ -185,6 +216,7 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
     } else {
       update_status(state, config);
     }
+    note_confirmation(state, status_before, timestamp_ns);
     if (is_near_miss(true, state.status)) {
       record_near_miss(state, config, severity, source_id, timestamp_ns);
     }
@@ -231,6 +263,7 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
     if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
       state.debounce_counter = std::min(state.debounce_counter, -1);
       state.status = fd::fault_status::kConfirmed;
+      note_confirmation(state, status_before, timestamp_ns);
       return false;
     }
   } else {
@@ -244,6 +277,7 @@ bool InMemoryFaultStorage::report_fault_event(const std::string & fault_code, fd
 
   // Update status based on debounce counter
   update_status(state, config);
+  note_confirmation(state, status_before, timestamp_ns);
 
   if (is_near_miss(is_failed, state.status)) {
     record_near_miss(state, config, severity, source_id, timestamp_ns);
@@ -314,6 +348,9 @@ bool InMemoryFaultStorage::clear_fault(const std::string & fault_code) {
     return false;
   }
 
+  // The status first: erasing the snapshots after it cannot throw, so the clear is all or nothing.
+  it->second.status = fd::fault_status::kCleared;
+
   // Acknowledging a fault drops its value snapshots, unless a history was asked
   // for: with recordings retained past a clear, deleting the readings that go with
   // them leaves a fault holding bags whose matching values are gone.
@@ -324,8 +361,6 @@ bool InMemoryFaultStorage::clear_fault(const std::string & fault_code) {
                                     }),
                      snapshots_.end());
   }
-
-  it->second.status = fd::fault_status::kCleared;
   return true;
 }
 
@@ -349,14 +384,16 @@ std::vector<std::string> InMemoryFaultStorage::check_time_based_confirmation(int
 
   const int64_t threshold_ns = std::llround(config_.auto_confirm_after_sec * 1e9);
 
-  for (auto & [code, state] : faults_) {
-    if (state.status == fd::fault_status::kPrefailed) {
-      const int64_t age_ns = now_ns - state.last_failed_ns;
-      if (age_ns >= threshold_ns) {
-        state.status = fd::fault_status::kConfirmed;
-        confirmed.push_back(code);
-      }
+  // The codes are picked before anything changes, so the list returned is every fault confirmed.
+  for (const auto & [code, state] : faults_) {
+    if (state.status == fd::fault_status::kPrefailed && now_ns - state.last_failed_ns >= threshold_ns) {
+      confirmed.push_back(code);
     }
+  }
+  for (const auto & code : confirmed) {
+    auto & state = faults_.at(code);
+    state.status = fd::fault_status::kConfirmed;
+    state.confirmed_at_ns = now_ns;
   }
 
   return confirmed;
@@ -477,7 +514,9 @@ int64_t InMemoryFaultStorage::get_max_capture_id() const {
 
 void InMemoryFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
   std::lock_guard<std::mutex> lock(mutex_);
-  freeze_frames_[frame.fault_code] = frame;
+  // Copied first: moving the copy in cannot throw, so a stored frame is never half replaced.
+  FreezeFrameData copy = frame;
+  freeze_frames_[copy.fault_code] = std::move(copy);
 }
 
 std::optional<FreezeFrameData> InMemoryFaultStorage::get_freeze_frame(const std::string & fault_code) const {
@@ -697,19 +736,21 @@ bool InMemoryFaultStorage::delete_rosbag_file(const std::string & fault_code) {
 
   // ALL recordings of this fault. Used by auto_cleanup on clear, where dropping the
   // fault's whole black-box history is the intent.
+  // The paths are collected before any row goes; removing the rows after it cannot throw.
   std::set<std::string> touched;
-  const size_t before = rosbag_files_.size();
-  for (auto it = rosbag_files_.begin(); it != rosbag_files_.end();) {
-    if (it->info.fault_code == fault_code) {
-      touched.insert(it->info.file_path);
-      it = rosbag_files_.erase(it);
-    } else {
-      ++it;
+  for (const auto & row : rosbag_files_) {
+    if (row.info.fault_code == fault_code) {
+      touched.insert(row.info.file_path);
     }
   }
-  if (rosbag_files_.size() == before) {
+  if (touched.empty()) {
     return false;
   }
+  rosbag_files_.erase(std::remove_if(rosbag_files_.begin(), rosbag_files_.end(),
+                                     [&fault_code](const RosbagRow & row) {
+                                       return row.info.fault_code == fault_code;
+                                     }),
+                      rosbag_files_.end());
 
   for (const auto & path : touched) {
     if (path_referenced(path)) {
@@ -730,17 +771,19 @@ size_t InMemoryFaultStorage::delete_rosbag_recording(const std::string & recordi
 
   std::lock_guard<std::mutex> lock(mutex_);
 
+  // The paths are collected before any row goes; removing the rows after it cannot throw.
   std::set<std::string> touched;
-  size_t removed = 0;
-  for (auto it = rosbag_files_.begin(); it != rosbag_files_.end();) {
-    if (it->info.recording_id == recording_id) {
-      touched.insert(it->info.file_path);
-      it = rosbag_files_.erase(it);
-      ++removed;
-    } else {
-      ++it;
+  for (const auto & row : rosbag_files_) {
+    if (row.info.recording_id == recording_id) {
+      touched.insert(row.info.file_path);
     }
   }
+  const auto kept_end =
+      std::remove_if(rosbag_files_.begin(), rosbag_files_.end(), [&recording_id](const RosbagRow & row) {
+        return row.info.recording_id == recording_id;
+      });
+  const auto removed = static_cast<size_t>(std::distance(kept_end, rosbag_files_.end()));
+  rosbag_files_.erase(kept_end, rosbag_files_.end());
 
   for (const auto & path : touched) {
     if (path_referenced(path)) {
@@ -845,19 +888,22 @@ std::vector<fd::FaultRecord> InMemoryFaultStorage::get_all_faults() const {
 
 std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // The codes are picked before anything changes, so a throwing keep_healed flips nothing.
   std::vector<std::string> reclassified;
-  for (auto & [code, state] : faults_) {
+  for (const auto & [code, state] : faults_) {
     if (state.status == fd::fault_status::kHealed && !(keep_healed && keep_healed(code))) {
-      state.status = fd::fault_status::kCleared;
       reclassified.push_back(code);
     }
+  }
+  const std::set<std::string> affected(reclassified.begin(), reclassified.end());
+  for (const auto & code : reclassified) {
+    faults_.at(code).status = fd::fault_status::kCleared;
   }
 
   // Reclassified rows must match CLEARED semantics, snapshots included - the SQLite backend drops
   // them here, and a backend that kept them would answer a snapshot query differently for the
   // same sequence of calls. The near-miss series is retained, as it is on clear_fault.
   if (!retain_snapshots_on_clear_ && !reclassified.empty()) {
-    const std::set<std::string> affected(reclassified.begin(), reclassified.end());
     snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
                                     [&affected](const SnapshotData & s) {
                                       return affected.count(s.fault_code) > 0;

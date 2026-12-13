@@ -116,6 +116,7 @@ def test_raises_when_the_pass_line_never_comes(statuses):
 
 
 class _Health:
+
     def __init__(self, body):
         self._body = body
 

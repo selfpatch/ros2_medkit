@@ -89,6 +89,18 @@ class Stmt {
     return sqlite3_step(stmt_);
   }
 
+  /// A read step: true on a row, false when the result has no more rows. A failed step throws.
+  bool step_row() {
+    const int rc = sqlite3_step(stmt_);
+    if (rc == SQLITE_ROW) {
+      return true;
+    }
+    if (rc == SQLITE_DONE) {
+      return false;
+    }
+    throw std::runtime_error(std::string("audit: failed to read: ") + sqlite3_errmsg(db_));
+  }
+
   std::string column_text(int index) {
     // sqlite3_column_text yields a NUL-terminated pointer, so std::string(text)
     // would truncate content at the first embedded NUL. bind_text stores the full
@@ -340,7 +352,7 @@ void FaultAuditLog::initialize_schema() {
 
 std::optional<ChainHead> FaultAuditLog::read_head_row_locked() const {
   Stmt stmt(db_.get(), "SELECT seq, record_hash FROM audit_chain_head WHERE id = 1");
-  if (stmt.step() == SQLITE_ROW) {
+  if (stmt.step_row()) {
     ChainHead head_record;
     head_record.seq = stmt.column_int64(0);
     head_record.record_hash = stmt.column_text(1);
@@ -432,7 +444,7 @@ void FaultAuditLog::rotate_if_needed_locked() {
   int64_t min_seq = 0;
   {
     Stmt stmt(db_.get(), "SELECT COUNT(*), COALESCE(MIN(seq), 0) FROM audit_log");
-    if (stmt.step() == SQLITE_ROW) {
+    if (stmt.step_row()) {
       count = stmt.column_int64(0);
       min_seq = stmt.column_int64(1);
     }
@@ -452,7 +464,7 @@ void FaultAuditLog::rotate_if_needed_locked() {
   {
     Stmt stmt(db_.get(), "SELECT record_hash, occurred_at_ns FROM audit_log WHERE seq = ?");
     stmt.bind_int64(1, boundary_seq);
-    if (stmt.step() != SQLITE_ROW) {
+    if (!stmt.step_row()) {
       // Should not happen given the count; leave the log intact rather than
       // prune without a valid anchor.
       return;
@@ -521,7 +533,7 @@ std::vector<AuditRecord> FaultAuditLog::read(int64_t limit, int64_t after_seq) c
   }
 
   std::vector<AuditRecord> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     AuditRecord rec;
     rec.seq = stmt.column_int64(0);
     rec.event.occurred_at_ns = stmt.column_int64(1);
@@ -546,7 +558,7 @@ ChainHead FaultAuditLog::head() const {
 int64_t FaultAuditLog::record_count() const {
   std::lock_guard<std::mutex> lock(mutex_);
   Stmt stmt(db_.get(), "SELECT COUNT(*) FROM audit_log");
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return 0;
   }
   return stmt.column_int64(0);
@@ -571,7 +583,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
   int64_t expected_seq = 0;
   std::string expected_prev;
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     AuditRecord rec;
     rec.seq = stmt.column_int64(0);
     rec.event.occurred_at_ns = stmt.column_int64(1);
@@ -598,7 +610,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
       } else {
         Stmt anchor(db_.get(), "SELECT last_hash FROM audit_anchors WHERE last_seq = ?");
         anchor.bind_int64(1, rec.seq - 1);
-        if (anchor.step() != SQLITE_ROW) {
+        if (!anchor.step_row()) {
           result.ok = false;
           result.bad_seq = rec.seq;
           result.error = "no sealed anchor for the oldest retained record (history truncated)";
@@ -669,7 +681,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
     // empty log is the never-written case and is fine.)
     Stmt anchor(db_.get(), "SELECT last_hash FROM audit_anchors WHERE last_seq = ?");
     anchor.bind_int64(1, persisted->seq);
-    if (anchor.step() != SQLITE_ROW || anchor.column_text(0) != persisted->record_hash) {
+    if (!anchor.step_row() || anchor.column_text(0) != persisted->record_hash) {
       result.ok = false;
       result.bad_seq = persisted->seq;
       result.error = "head references a record that is neither retained nor sealed";
