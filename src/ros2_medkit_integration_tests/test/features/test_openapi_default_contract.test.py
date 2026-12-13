@@ -164,7 +164,8 @@ class TestOpenApiDefaultContract(GatewayTestCase):
         for method, template, body in probes:
             with self.subTest(method=method, path=template):
                 path = template.format(app_id='temp_sensor')
-                response = requests.request(method, f'{self.BASE_URL}{path}', json=body, timeout=10)
+                response = requests.request(
+                    method, f'{self.BASE_URL}{path}', json=body, timeout=10)
                 self.assertEqual(response.status_code, 501, response.text)
 
         observed = self.recorded_statuses()
