@@ -19,9 +19,21 @@
 # on_cleared: delete. A recording shared by a burst loses only the link of that fault.
 # max_age_sec deletes a fault's recordings when the fault is in that status (active: PREFAILED,
 # PREPASSED or CONFIRMED) and its last FAILED report is older than the limit; a new FAILED report
-# starts the age again. A shared recording loses only that fault's link. The age sweep runs every
-# sweep_interval_sec (1-86400, default 60), only when a max_age_sec key is above 0. The age uses
-# the system clock: start the fault manager after time synchronisation.
+# starts the age again. A shared recording loses only that fault's link. The periodic job runs every
+# sweep_interval_sec (1-86400, default 60), only when a max_age_sec key or min_free_disk_mb is above
+# 0; the age sweep runs in it only with a max_age_sec key. The age uses the system clock: start the
+# fault manager after time synchronisation.
+# min_free_disk_mb (MiB, default 0 = off) is the free space kept on the filesystem of storage_path.
+# Below it, whole recordings are deleted one at a time in the eviction order below, and the free
+# space is measured again after each one. A recording on another filesystem is never deleted by it,
+# nor one whose directory the fault manager cannot write to or look up. A recording whose
+# directory does not exist loses its rows without a measurement. A pass ends after a removal that
+# failed or that did not raise the free blocks (root reserve included); the next pass carries on.
+# Keep it at 0 where removing a recording frees no space (snapshots that include storage_path,
+# hard links to its files): each pass removes a recording and gains nothing.
+# After a store the new recording deletes only recordings of a lower priority and older ones of its
+# priority, itself last (then it is dropped); the periodic job has no priority limit.
+# A recording below the floor with nothing of its priority or lower to delete is not started.
 # A new recording evicts only recordings of equal or lower priority: lowest priority first, then
 # cleared, healed, active; inside that, a recording kept by keep_first after the others, then
 # oldest first. If it still does not fit, keep stores it over the quota and drop discards it alone.
@@ -37,6 +49,7 @@ fault_manager:
     snapshots:
       rosbag:
         retention:
+          min_free_disk_mb: 1024
           sweep_interval_sec: 60
           defaults:
             priority: 10

@@ -67,8 +67,8 @@ class RetentionWorker {
   uint64_t wakes() const;
 
   /// Remove the directory of @p recording on the calling thread, then log the removal with its
-  /// reason: `Recording removed: <id> (its max_bags)`, `(fault cleared)`, `(fault healed)` or
-  /// `(max_age_sec.active)`, `.healed`, `.cleared`, or main's
+  /// reason: `Recording removed: <id> (its max_bags)`, `(fault cleared)`, `(fault healed)`,
+  /// `(max_age_sec.active)`, `.healed`, `.cleared` or `(min_free_disk_mb)`, or main's
   /// `Deleted old bag '<path>' to enforce storage limit` for the quota. No line when nothing was
   /// removed, and none for a stale row. A failure logs a WARN with the path, the reason and the
   /// error.
