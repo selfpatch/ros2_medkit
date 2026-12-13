@@ -211,7 +211,6 @@ class TestLogBridgeIntegration(unittest.TestCase):
         msg.name = node_name
         msg.msg = message
         self.rosout_pub.publish(msg)
-        time.sleep(0.4)
 
     def find_fault(self, faults, code_prefix):
         return next((f for f in faults if f.fault_code.startswith(code_prefix)), None)
@@ -246,7 +245,22 @@ class TestLogBridgeIntegration(unittest.TestCase):
             fault = self.find_fault(self.list_faults(), code_prefix)
             if fault is not None:
                 return fault
+            time.sleep(0.4)
         return fault
+
+    def pass_sentinel(self, node_name, tag, timeout=15.0):
+        """
+        Wait until an ERROR from node_name, published now, is a fault.
+
+        The bridge reads /rosout in one subscription, in order, and sends every
+        report of one node through that node's single ReportFault client. So
+        once this ERROR is a fault, any report for a line published earlier by
+        the same node was sent before it on the same client.
+        """
+        code_prefix = f'LOG_{node_name.upper()}_SENTINEL_{tag.upper()}_'
+        fault = self.publish_until(node_name, LOG_ERROR, code_prefix,
+                                   message=f'sentinel {tag}', timeout=timeout)
+        self.assertIsNotNone(fault, f'the {tag} sentinel of {node_name} never became a fault')
 
     def test_01_error_log_creates_attributed_fault(self):
         """An ERROR log becomes a CONFIRMED fault attributed to the node FQN."""
@@ -263,25 +277,30 @@ class TestLogBridgeIntegration(unittest.TestCase):
 
     def test_02_warn_log_needs_threshold(self):
         """A single WARN is held by the LocalFilter; repeats promote it."""
+        code_prefix = 'LOG_CONTROLLER_GOAL_TOLERANCE_EXCEEDED_'
+        # The first sentinel proves the client reaches fault_manager, so a wrongly
+        # forwarded WARN would not be lost to discovery; the second one is behind it.
+        self.pass_sentinel('controller', 'before')
         self.publish_log('controller', LOG_WARN, 'goal tolerance exceeded')
-        time.sleep(1.0)
+        self.pass_sentinel('controller', 'after', timeout=5.0)
         self.assertIsNone(
-            self.find_fault(self.list_faults(), 'LOG_CONTROLLER_'),
+            self.find_fault(self.list_faults(), code_prefix),
             'a single WARN should be held by the LocalFilter')
 
         # default_threshold is 3 within default_window_sec; send enough repeats.
         for _ in range(3):
             self.publish_log('controller', LOG_WARN, 'goal tolerance exceeded')
 
-        fault = self.wait_for_fault('LOG_CONTROLLER_')
+        fault = self.wait_for_fault(code_prefix)
         self.assertIsNotNone(fault, 'repeated WARN should promote to a fault')
         self.assertEqual(fault.severity, Fault.SEVERITY_WARN)
 
     def test_03_info_log_dropped(self):
         """INFO is below the floor and never becomes a fault."""
+        self.pass_sentinel('chatter', 'before')
         self.publish_log('chatter', LOG_INFO, 'all good')
-        time.sleep(1.5)  # settle; a promoted fault would have appeared by now
-        self.assertIsNone(self.find_fault(self.list_faults(), 'LOG_CHATTER_'))
+        self.pass_sentinel('chatter', 'after', timeout=5.0)
+        self.assertIsNone(self.find_fault(self.list_faults(), 'LOG_CHATTER_ALL_GOOD_'))
 
     def test_04_namespaced_node_resolved_from_graph(self):
         """With resolve_namespaced_nodes, a namespaced node is its own source."""

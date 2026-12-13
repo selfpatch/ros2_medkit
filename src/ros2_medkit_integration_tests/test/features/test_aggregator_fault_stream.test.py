@@ -459,9 +459,23 @@ class AggregatorFaultStreamTest(unittest.TestCase):
         frames = self._open_stream(
             f'{AGG_URL}/faults/stream', headers={'X-Medkit-No-Fan-Out': '1'})
 
-        # The peer must not be asked for anything. Given time to be wrong: the
-        # relay connects within a second or so when it is going to.
-        time.sleep(10)
+        # The peer must not be asked for anything. The relay is one stream shared
+        # by every client that takes a share, and the share is taken before the
+        # 200 above is sent. So a control client opens the relay and closes it:
+        # the peer gets its stream back only if the no-fan-out client holds no
+        # share, and keeps it (until the timeout) if it does.
+        response = requests.get(f'{AGG_URL}/faults/stream', stream=True, timeout=(10, 60))
+        self.assertEqual(response.status_code, 200)
+        try:
+            self._await_peer_sse(
+                lambda n: n == idle_before + 1, timeout=30 * get_time_scale(),
+                what='a control client on the aggregator never cost the peer its one stream')
+        finally:
+            response.close()
+        self._await_peer_sse(
+            lambda n: n <= idle_before, timeout=30 * get_time_scale(),
+            what=('the relay stayed open on the peer after the control client left, so the '
+                  'X-Medkit-No-Fan-Out client still holds a share of it'))
         self.assertEqual(
             self._peer_sse_clients(), idle_before,
             'a request carrying X-Medkit-No-Fan-Out cost the peer a stream, so it opened a '

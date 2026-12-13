@@ -305,6 +305,21 @@ class RelayPeerCredentialTest(unittest.TestCase):
                 return peer.get('status')
         return None
 
+    @staticmethod
+    def _peer_sse_clients():
+        """
+        How many SSE streams the peer holds, from its own /health.
+
+        Authenticated: an anonymous caller gets the reduced body, without x-medkit-sse.
+        """
+        resp = requests.get(f'{PEER_URL}/health', timeout=10,
+                            headers={'Authorization': PEER_CREDENTIAL})
+        sse = resp.json().get('x-medkit-sse') if resp.status_code == 200 else None
+        if not isinstance(sse, dict):
+            raise AssertionError(
+                f'peer /health has no x-medkit-sse ({resp.status_code}): {resp.text[:300]}')
+        return sse['connected_clients']
+
     def _wait_for_peer_status(self, agg_url, wanted):
         deadline = time.time() + TIMEOUT
         last = None
@@ -369,12 +384,25 @@ class RelayPeerCredentialTest(unittest.TestCase):
             self._wait_for_peer_status(AUTHED_AGG_URL, 'online'), True,
             'the credentialed aggregator never saw its peer come online')
 
+        peer_streams_before = self._peer_sse_clients()
         authed_res, authed_frames, authed_stop, authed_pump = self._open_stream(AUTHED_AGG_URL)
         bare_res, bare_frames, bare_stop, bare_pump = self._open_stream(BARE_AGG_URL)
         try:
-            # Relays are opened on the first attached client, so give them a
-            # moment to reach the peer before the fault exists.
-            time.sleep(2.0 * get_time_scale())
+            # Relays are opened on the first attached client. The fault event is
+            # volatile, so report it only once the credentialed relay holds its
+            # stream on the peer.
+            deadline = time.monotonic() + TIMEOUT
+            while (self._peer_sse_clients() <= peer_streams_before
+                   and time.monotonic() < deadline):
+                time.sleep(0.2)
+            self.assertGreater(
+                self._peer_sse_clients(), peer_streams_before,
+                'the credentialed aggregator never opened its relay stream on the peer')
+            # The control must not depend on timing: the bare relay is refused, so
+            # it never reaches 'online', whether or not it has tried yet.
+            self.assertNotEqual(
+                self._peer_status(BARE_AGG_URL), 'online',
+                'the bare aggregator reports its peer online without a credential')
             self._report(FAULT_CODE)
 
             deadline = time.time() + FAULT_TIMEOUT

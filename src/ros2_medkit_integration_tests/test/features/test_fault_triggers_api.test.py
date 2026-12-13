@@ -37,6 +37,7 @@ from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
     API_BASE_PATH,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
@@ -201,12 +202,26 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 201, resp.text)
         rule = resp.json()
 
-        # 42.0 >= 10 would fire within a few 200 ms polls if the stale value
-        # were fetched; give it ample polls and require silence.
-        time.sleep(3.0)
+        # A sentinel rule on the connected app, created after the rule above, fires on
+        # its first poll. One poll evaluates every active rule and reports in rule
+        # order, so once the sentinel fault exists, a poll has also evaluated the
+        # down app's rule, and would have reported it first if it fired.
+        sentinel = self._create({'data_name': 'level', 'operator': '>=',
+                                 'threshold': 80.0, 'fault_code': 'TEST_DOWN_SENTINEL',
+                                 'severity': 'ERROR'})
+        self.assertEqual(sentinel.status_code, 201, sentinel.text)
+        self.addCleanup(requests.delete, self._url(f"/{sentinel.json()['id']}"), timeout=10)
+        self.assertIsNotNone(self.poll_for_fault('TEST_DOWN_SENTINEL',
+                                                 timeout=15.0 * get_time_scale()),
+                             'the sentinel rule on the connected app never fired')
         self.assertIsNone(
-            self.poll_for_fault('TEST_DOWN_LEVEL_HIGH', timeout=1.0),
+            self.poll_for_fault('TEST_DOWN_LEVEL_HIGH', timeout=1.0 * get_time_scale()),
             'rule fired on a disconnected app serving last-known values')
+        resp = requests.delete(self._url(f"/{sentinel.json()['id']}"), timeout=10)
+        self.assertEqual(resp.status_code, 204)
+        self.assertTrue(self.poll_until_fault_cleared('TEST_DOWN_SENTINEL',
+                                                      timeout=15.0 * get_time_scale()),
+                        'TEST_DOWN_SENTINEL still active after its rule was deleted')
 
         resp = requests.delete(
             f'{self.BASE_URL}/apps/test_route_plc_down_app/fault-triggers'
