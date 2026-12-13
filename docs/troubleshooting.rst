@@ -364,6 +364,25 @@ Possible causes:
         greenwave_monitor_interfaces/srv/ManageTopic \
         "{topic_name: /my/topic, add_topic: true}"
 
+   The gateway serves the same service as an operation of the
+   ``greenwave_monitor`` app:
+
+   .. code-block:: bash
+
+      curl -X POST http://localhost:8080/api/v1/apps/greenwave_monitor/operations/manage_topic/executions \
+        -H "Content-Type: application/json" \
+        -d '{"parameters": {"topic_name": "/my/topic", "add_topic": true}}'
+
+   It answers ``{"parameters": {"message": "Successfully added topic",
+   "success": true}}``; while the topic has no publisher it answers
+   ``success: false`` with ``Failed to find type for topic``, so call it again
+   once the publisher is up. This is runtime discovery. In ``hybrid`` mode an
+   undeclared node is still served like this unless ``unmanifested_nodes:
+   ignore`` hides it (see :doc:`/config/manifest-schema`); then declare the
+   node as an app in the manifest and use that app's id in the URL. In
+   ``manifest_only`` mode the gateway does not serve live services, so use
+   ``ros2 service call``.
+
 Check what is actually being published:
 
 .. code-block:: bash
