@@ -23,13 +23,12 @@ Tests cover:
 - Error cases (missing header, invalid body)
 """
 
-import time
 import unittest
 
 import launch_testing
 import requests
 
-from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
+from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_time_scale
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
@@ -393,13 +392,10 @@ class TestLocking(GatewayTestCase):
         resp = self._get_locks('apps', 'temp_sensor')
         self.assertEqual(len(resp.json()['items']), 1)
 
-        # Wait for expiry + cleanup (TTL=2s, cleanup_interval=1s)
-        time.sleep(4)
-
-        # Lock should be gone
-        resp = self._get_locks('apps', 'temp_sensor')
-        self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(len(resp.json()['items']), 0)
+        # Expiry + cleanup (TTL=2s, cleanup_interval=1s) remove it within about 3 s.
+        self.poll_endpoint_until(
+            '/apps/temp_sensor/locks', lambda d: not d['items'],
+            timeout=(2 + 1 + 1) * get_time_scale())  # TTL + cleanup + margin
 
     # =================================================================
     # Error cases

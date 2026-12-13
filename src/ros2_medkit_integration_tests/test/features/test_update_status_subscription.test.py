@@ -36,9 +36,11 @@ from ros2_medkit_test_utils.constants import (
     ALLOWED_EXIT_CODES,
     API_BASE_PATH,
     get_test_port,
+    get_time_scale,
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT = get_test_port(0)
@@ -313,8 +315,15 @@ class TestUpdateStatusSubscription(GatewayTestCase):
                 break
             time.sleep(0.5)
 
-        # Give a bit more time for final SSE events
-        time.sleep(2.0)
+        # The subscription samples the status every interval; stop once one
+        # update status has arrived as a frame.
+        def status_frame_seen():
+            return any(
+                event.get('payload', {}).get('status') in {'pending', 'inProgress', 'completed'}
+                for event in list(events))
+
+        self.assertTrue(wait_until(status_frame_seen, timeout=30.0 * get_time_scale()),
+                        'no update status frame arrived on the SSE stream')
         stop_event.set()
         sse_thread.join(timeout=5)
 
