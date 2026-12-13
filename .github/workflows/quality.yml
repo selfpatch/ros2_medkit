@@ -100,11 +100,20 @@ jobs:
             exit 0
           fi
           rc=0
-          # --strict: a file Semgrep parses only in part gives no findings for
-          # the rest of it, and without --strict the scan still exits 0.
-          semgrep scan --metrics=off --error --strict --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
+          semgrep scan --metrics=off --error --config .semgrep/test-waits.yml --baseline-commit "$base" . || rc=1
           # nosem hides every rule on its line, so the reason check runs without it.
-          semgrep scan --metrics=off --error --strict --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          semgrep scan --metrics=off --error --disable-nosem --config .semgrep/exemptions.yml --baseline-commit "$base" . || rc=1
+          # A file Semgrep parses only in part gives no findings for the rest
+          # of it, and the scans above still exit 0. --strict catches that,
+          # but with --baseline-commit it also fails on the base side, so the
+          # parse check runs on its own over the changed files at HEAD. No
+          # --error: findings here are the scans' job, this one only parses.
+          mapfile -d '' changed < <(git diff -z --name-only --diff-filter=d "$base" HEAD)
+          if [ "${#changed[@]}" -gt 0 ]; then
+            semgrep scan --metrics=off --strict --json --output "$RUNNER_TEMP/parse.json" \
+              --config .semgrep/test-waits.yml --config .semgrep/exemptions.yml -- "${changed[@]}" \
+              || { rc=1; jq -r '.errors[] | "::error file=\(.path // "?"),line=\(.spans[0].start.line // 1)::\(.message | split("\n")[0])"' "$RUNNER_TEMP/parse.json"; }
+          fi
           exit $rc
 
   # Runs on docs-only changes too: some linter-labelled tests read docs/api and
