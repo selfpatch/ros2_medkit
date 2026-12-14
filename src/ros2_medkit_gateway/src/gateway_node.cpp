@@ -2270,9 +2270,12 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
 }
 
 void GatewayNode::refresh_cache() {
-  discovery_mgr_->refresh_tracker().run_pass([this] {
+  const auto passes = discovery_mgr_->refresh_tracker().run_pass([this] {
     refresh_cache_pass();
   });
+  // After the count moved, also for a failed pass: a test that sees this line
+  // reads the cache this pass wrote. Each pass prints its own number.
+  RCLCPP_DEBUG(refresh_logger_, "refresh pass %llu done", static_cast<unsigned long long>(passes));
 }
 
 void GatewayNode::refresh_cache_pass() {

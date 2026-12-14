@@ -91,6 +91,7 @@ def _make_gateway_node(port, *, on_restart_behavior):
     return create_gateway_node(
         name=f'ros2_medkit_gateway_{port}',
         port=port,
+        refresh_log=True,
         extra_params={
             'triggers.enabled': True,
             'triggers.storage.path': DB_PATH,
@@ -199,8 +200,8 @@ class TestTriggersPersistent(GatewayTestCase):
         """Wait for both gateways and the demo node."""
         _wait_for_health(BASE_URL_PRIMARY, timeout=60.0)
         _wait_for_app(BASE_URL_PRIMARY, APP_ID, timeout=60.0)
-        # Two refresh passes with the app listed, so the entity is stable
-        wait_refresh_passes(BASE_URL_PRIMARY, 2)
+        # test_01 waits for two refresh passes: launch_testing hands proc_output
+        # to test methods, not to setUpClass.
         # The secondary is not running yet: it starts once test_01 opens the
         # gate, and test_03 waits for it there. The gate file is dropped at the
         # end of the class so a rerun in the same temp directory cannot inherit
@@ -212,12 +213,14 @@ class TestTriggersPersistent(GatewayTestCase):
     # ------------------------------------------------------------------
 
     # @verifies REQ_INTEROP_029
-    def test_01_create_persistent_trigger(self):
+    def test_01_create_persistent_trigger(self, proc_output, primary):
         """POST persistent=true trigger on primary gateway returns 201.
 
         Creates the trigger that will later be verified on the secondary
         (restarted) gateway instance.
         """
+        # Two refresh passes with the app listed, so the entity is stable
+        wait_refresh_passes(proc_output, primary, BASE_URL_PRIMARY, 2)
         body = {
             'resource': RESOURCE_URI,
             'trigger_condition': {'condition_type': 'OnChange'},
@@ -286,7 +289,7 @@ class TestTriggersPersistent(GatewayTestCase):
     # Test 03: trigger is restored on the SECONDARY (restarted) gateway
     # ------------------------------------------------------------------
 
-    def test_03_trigger_restored_on_secondary(self):
+    def test_03_trigger_restored_on_secondary(self, proc_output, secondary):
         """Persistent trigger is restored on a gateway pointing to the same DB.
 
         The secondary gateway starts with ``on_restart_behavior=restore`` and
@@ -303,7 +306,7 @@ class TestTriggersPersistent(GatewayTestCase):
         _wait_for_health(BASE_URL_SECONDARY, timeout=60.0)
         _wait_for_app(BASE_URL_SECONDARY, APP_ID, timeout=30.0)
         # Two refresh passes with the app listed, so the entity is stable
-        wait_refresh_passes(BASE_URL_SECONDARY, 2)
+        wait_refresh_passes(proc_output, secondary, BASE_URL_SECONDARY, 2)
 
         deadline = time.monotonic() + 15.0
         found = False

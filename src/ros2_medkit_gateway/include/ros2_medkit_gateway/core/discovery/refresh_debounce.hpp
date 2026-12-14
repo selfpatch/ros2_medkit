@@ -14,8 +14,10 @@
 
 #pragma once
 
-#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 
 namespace ros2_medkit_gateway {
 
@@ -63,32 +65,40 @@ struct DiscoveryRefreshStatus {
 /// Keeps GET /health's discovery.refresh. Free of ROS so the order of its
 /// updates is unit-tested: a client waits on these two values, so an update
 /// one step early would let it read the cache before the pass wrote it.
+/// A client in the gateway's process (a gtest) can block on a change with
+/// wait_until() instead of polling.
 class RefreshTracker {
  public:
   DiscoveryRefreshStatus status() const {
-    DiscoveryRefreshStatus s;
-    s.passes = passes_.load();
-    s.pending = pending_.load();
-    return s;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return status_;
   }
 
   /// A graph change was seen; its pass waits for the debounce window.
   void set_pending(bool pending) {
-    pending_.store(pending);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (status_.pending == pending) {
+        return;  // called on every graph tick: wake waiters only on a change
+      }
+      status_.pending = pending;
+    }
+    changed_.notify_all();
   }
 
   /// Runs one refresh pass. `pass` writes the cache; the count moves only
   /// after it returns, also when it throws, so a client that sees the count
-  /// grow reads the cache that pass wrote.
+  /// grow reads the cache that pass wrote. Returns the count this pass set:
+  /// each pass gets its own number, also when two passes end together.
   template <class Pass>
-  void run_pass(Pass && pass) {
-    struct Count {
-      std::atomic<std::uint64_t> & passes;
-      ~Count() {
-        passes.fetch_add(1);
-      }
-    } count{passes_};
-    pass();
+  std::uint64_t run_pass(Pass && pass) {
+    try {
+      pass();
+    } catch (...) {
+      count_pass();
+      throw;
+    }
+    return count_pass();
   }
 
   /// The graph-event path: the change stays pending while its pass runs.
@@ -96,14 +106,35 @@ class RefreshTracker {
   /// during the pass and waits for the next one.
   template <class Pass, class StillPending>
   void run_graph_pass(Pass && pass, StillPending && still_pending) {
-    pending_.store(true);
+    set_pending(true);
     pass();
-    pending_.store(still_pending());
+    set_pending(still_pending());
+  }
+
+  /// Blocks until `done(status)` holds or `deadline` passes; returns the last
+  /// value of `done`. `done` runs under the tracker's lock: keep it short.
+  template <class Done>
+  bool wait_until(std::chrono::steady_clock::time_point deadline, Done && done) const {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return changed_.wait_until(lock, deadline, [&] {
+      return done(status_);
+    });
   }
 
  private:
-  std::atomic<std::uint64_t> passes_{0};
-  std::atomic<bool> pending_{false};
+  std::uint64_t count_pass() {
+    std::uint64_t passes = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      passes = ++status_.passes;
+    }
+    changed_.notify_all();
+    return passes;
+  }
+
+  mutable std::mutex mutex_;
+  mutable std::condition_variable changed_;
+  DiscoveryRefreshStatus status_;
 };
 
 }  // namespace ros2_medkit_gateway

@@ -52,8 +52,8 @@ def refresh_status(base_url, timeout=10, headers=None):
     return body['discovery']['refresh']
 
 
-def wait_refresh_passes(base_url, count=2, *, timeout=30.0, headers=None, check=None,
-                        interval=0.1):
+def wait_refresh_passes(proc_output, gateway, base_url, count=2, *, timeout=30.0,
+                        headers=None, check=None):
     """Wait until `count` refresh passes end after this call and none is pending.
 
     Use it after a change to the ROS graph, before checking what the gateway
@@ -61,33 +61,43 @@ def wait_refresh_passes(base_url, count=2, *, timeout=30.0, headers=None, check=
     listed. A change the gateway has not seen yet is not pending, so this
     proves that passes ran, not that the gateway saw the change.
 
+    `proc_output` is launch_testing's output handler and `gateway` the gateway's
+    launch action, started with ``create_gateway_node(refresh_log=True)``: the
+    gateway prints ``refresh pass <n> done`` after each pass, and this waits for
+    those lines (proc_output.waitFor blocks on the output, no polling). The pass
+    number is read once from /health at the start.
+
     A pass counts once it ends: one that started before this call and ended
     after it counts too, so the default `count` of 2 makes sure one started
     after the call. Pass 1 only when any pass that ends later will do.
-    Failed passes count too. On a quiet graph a pass comes only from the
-    backstop timer, so this can take up to ``refresh_interval_ms``.
-    `timeout` is multiplied by get_time_scale(). Return the last status;
-    raise AssertionError at the deadline, with the status it last saw.
+    Failed passes count too. If a change is pending after `count` passes, it
+    waits for more. On a quiet graph a pass comes only from the backstop timer,
+    so this can take up to ``refresh_interval_ms``. `timeout` is multiplied by
+    get_time_scale(). Return the last /health status; raise AssertionError at
+    the deadline.
 
-    `check`, if given, is called after every status read, every `interval`
-    seconds, and so also after the read that ends the wait: a claim that
-    something is *not* listed is sampled across the passes rather than
-    over a fixed time. It fails the test by raising.
+    `check`, if given, is called after each pass, the only time the cache
+    changes, so a claim that something is *not* listed is checked against
+    every pass. It fails the test by raising.
     """
     start = refresh_status(base_url, headers=headers)['passes']
     budget = timeout * get_time_scale()
     deadline = time.monotonic() + budget
+    passes = start
     while True:
-        status = refresh_status(base_url, headers=headers)
-        if check is not None:
-            check()
-        if status['passes'] >= start + count and not status['pending']:
-            return status
-        if time.monotonic() >= deadline:
+        passes += 1
+        line = f'refresh pass {passes} done'
+        remaining = max(deadline - time.monotonic(), 0.0)
+        if not proc_output.waitFor(line, process=gateway, timeout=remaining):
             raise AssertionError(
                 f'wanted {count} refresh pass(es) after {start} with none pending; '
-                f'last saw {status} after {budget:.1f} s')
-        time.sleep(interval)
+                f'no "{line}" line after {budget:.1f} s (gateway started with refresh_log=True?)')
+        if check is not None:
+            check()
+        if passes >= start + count:
+            status = refresh_status(base_url, headers=headers)
+            if not status['pending']:
+                return status
 
 
 def run_while_cache_unchanged(base_url, phase, reset, attempts=5):

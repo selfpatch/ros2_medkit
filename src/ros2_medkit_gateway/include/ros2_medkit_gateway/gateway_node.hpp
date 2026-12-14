@@ -590,6 +590,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::atomic<bool> graph_dirty_{false};
   // Explicit value: GCC 8 deletes the default constructor of std::atomic<time_point>.
   std::atomic<std::chrono::steady_clock::time_point> last_graph_refresh_{std::chrono::steady_clock::time_point{}};
+  // Logs one DEBUG line per refresh pass with its number. Tests enable only this
+  // logger (`--log-level <node>.refresh:=debug`) and wait for the line.
+  rclcpp::Logger refresh_logger_ = get_logger().get_child("refresh");
 
   // Serializes `refresh_cache()` across the refresh timer, plugin
   // `notify_entities_changed` calls and any other caller. Required because

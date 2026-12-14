@@ -141,7 +141,8 @@ PARAMETER_FILE = _parameter_file()
 def generate_test_description():
     # Frequent refreshes, so every stored hint is logged before a 1 s expiry removes it.
     gateway_node = create_gateway_node(
-        extra_params={'refresh_interval_ms': 200}, parameter_files=[PARAMETER_FILE])
+        extra_params={'refresh_interval_ms': 200}, parameter_files=[PARAMETER_FILE],
+        refresh_log=True)
     return (
         LaunchDescription([gateway_node, launch_testing.actions.ReadyToTest()]),
         {'gateway_node': gateway_node},
@@ -237,7 +238,7 @@ class TestTopicBeaconBounds(unittest.TestCase):
             time.sleep(0.1)
         # Late hints of a rate-limited instance would show within a refresh: wait for two
         # passes that end after the burst was seen, the second one started after it.
-        wait_refresh_passes(DEFAULT_BASE_URL)
+        wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL)
         stored = stored_from_burst(self._output(proc_output, gateway_node))
         for instance, points in INSTANCES.items():
             rate_point = points['max_messages_per_second']
