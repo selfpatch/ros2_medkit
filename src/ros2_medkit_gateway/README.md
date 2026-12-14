@@ -1443,6 +1443,7 @@ The gateway can be configured via parameters in `config/gateway_params.yaml` or 
 | `topic_sample_timeout_sec`   | float  | `2.0`       | Timeout for sampling topics with active publishers (range: 0.1-30.0)                   |
 | `fault_manager.namespace`    | string | `""`        | Optional namespace prefix for fault manager services and events (for example `robot1`)  |
 | `fault_manager.service_timeout_sec`  | float  | `5.0`       | Timeout for fault manager service calls such as `list_faults` and `get_snapshots`      |
+| `fault_manager.reply_queue_depth`    | int    | `10`        | Answers each fault manager service client holds until read (range: 1-65536)             |
 
 These defaults reflect the recommended values from `config/gateway_params.yaml`.
 If the gateway is run without those parameters, the `DataAccessManager` fallback

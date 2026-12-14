@@ -180,6 +180,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   declare_parameter("discovery.refresh_debounce_ms", 1000);
   declare_parameter("fault_manager.namespace", "");
   declare_parameter("fault_manager.service_timeout_sec", 5.0);
+  declare_parameter("fault_manager.reply_queue_depth", 10);
   declare_parameter("cors.allowed_origins", std::vector<std::string>{});
   declare_parameter("cors.allowed_methods", std::vector<std::string>{"GET", "PUT", "POST", "DELETE", "OPTIONS"});
   declare_parameter("cors.allowed_headers", std::vector<std::string>{"Content-Type", "Accept"});

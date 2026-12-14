@@ -32,6 +32,10 @@ struct DeliveryConfig {
   int max_attempts{10};
   /// Reports waiting for a response, all fault codes together. A newer report past this is dropped.
   int max_pending{1024};
+  /// Requests and responses the client holds. The responses include answers to the other clients of
+  /// the service, dropped when read. Past the depth the oldest is dropped, and its report waits for a
+  /// resend. Same as the FaultManager's default report_fault_queue_depth.
+  int reply_queue_depth{100};
 };
 
 inline constexpr double kMinAckTimeoutSec = 0.05;
@@ -40,6 +44,8 @@ inline constexpr int kMinMaxAttempts = 1;
 inline constexpr int kMaxMaxAttempts = 100;
 inline constexpr int kMinMaxPending = 1;
 inline constexpr int kMaxMaxPending = 100000;
+inline constexpr int kMinReplyQueueDepth = 1;
+inline constexpr int kMaxReplyQueueDepth = 65536;
 
 /// Receives each report that passed the filter. Returns true when the report was queued for
 /// delivery, false when it was dropped (no FaultManager service, or max_pending reports wait).
@@ -83,6 +89,6 @@ FilterConfig validate_filter_params(bool enabled, int64_t threshold, double wind
 /// timeout, an int64 beyond the range) is replaced by its default and a message is appended to warnings
 /// (when not null).
 DeliveryConfig validate_delivery_params(double ack_timeout_sec, int64_t max_attempts, int64_t max_pending,
-                                        std::vector<std::string> * warnings);
+                                        int64_t reply_queue_depth, std::vector<std::string> * warnings);
 
 }  // namespace ros2_medkit_fault_reporter::core

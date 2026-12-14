@@ -119,7 +119,8 @@ int run(int argc, char * argv[]) {
   if (mode == "config") {
     FaultReporter reporter(node, "/delivery_probe");
     const auto & c = reporter.delivery_config();
-    std::printf("CONFIG ack=%g attempts=%d pending=%d\n", c.ack_timeout_sec, c.max_attempts, c.max_pending);
+    std::printf("CONFIG ack=%g attempts=%d pending=%d reply=%d\n", c.ack_timeout_sec, c.max_attempts, c.max_pending,
+                c.reply_queue_depth);
   } else if (mode == "burst") {
     // Fresh reporters, each reporting the moment its client sees the service.
     for (int r = 0; r < rounds; ++r) {

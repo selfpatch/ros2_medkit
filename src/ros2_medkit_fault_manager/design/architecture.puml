@@ -49,12 +49,21 @@ package "ros2_medkit_fault_manager" {
 
     package "core (no ROS)" {
         class FaultManagerCore {
+            + validate(report): string
+            + report_batch(reports): vector<ReportOutcome>
             + report(report): ReportOutcome
             + clear(code, skip_correlation_auto_clear): ClearOutcome
             + list(query): ListOutcome
             + get(code): FaultDetail
             + record_transition(...): void
-            + tick(wall_now_ns): void
+            + tick(wall_now_ns): bool
+        }
+
+        class ReportWriter {
+            + submit_report(report, client, received_ns, done): Submit
+            + submit_clear(code, skip_correlation_auto_clear, done): void
+            + submit_tick(wall_now_ns): void
+            + stop(): void
         }
 
         class EventSink <<interface>> {
@@ -89,6 +98,7 @@ package "ros2_medkit_fault_manager" {
 
     abstract class FaultStorage <<interface>> {
         + {abstract} report_fault(): bool
+        + {abstract} apply_report_batch(batch): vector<BatchReportResult>
         + {abstract} list_faults(): vector<Fault>
         + {abstract} get_fault(): optional<Fault>
         + {abstract} clear_fault(): bool
@@ -98,6 +108,7 @@ package "ros2_medkit_fault_manager" {
 
     class InMemoryFaultStorage {
         + report_fault(): bool
+        + apply_report_batch(batch): vector<BatchReportResult>
         + list_faults(): vector<Fault>
         + get_fault(): optional<Fault>
         + clear_fault(): bool
@@ -118,6 +129,8 @@ InMemoryFaultStorage -up-|> FaultStorage : implements
 
 ' Composition
 FaultManagerNode *-down-> FaultManagerCore : owns
+FaultManagerNode *-down-> ReportWriter : owns, submits reports, clears, ticks
+ReportWriter --> FaultManagerCore : writes on its thread
 FaultManagerCore --> EventSink : publishes events
 FaultManagerCore --> CaptureHooks : requests captures
 FaultManagerCore --> WallClock : reads

@@ -17,14 +17,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_fault_manager/capture_thread_pool.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
+#include "ros2_medkit_fault_manager/core/report_writer.hpp"
 #include "ros2_medkit_fault_manager/correlation/correlation_engine.hpp"
 #include "ros2_medkit_fault_manager/fault_audit_log.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
@@ -128,9 +132,19 @@ class FaultManagerNode : public rclcpp::Node {
   }
 
  private:
-  /// Handle ReportFault service request
-  void handle_report_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
-                           const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response);
+  /// ReportFault: an invalid report answers accepted=false at once, and so does accepted=true a PASSED
+  /// that changes nothing. Any other report goes to the writer and answers after its commit. Past
+  /// report_fault_queue_depth waiting reports, or during the shutdown, it gets no answer. The client
+  /// is the request's writer GUID.
+  void on_report_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                       const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request);
+
+  /// True when the writer has no job of @p code, the core queues no write of unknown commit outcome, and the
+  /// store holds @p code as unknown or CLEARED: a PASSED then writes nothing. False when the read fails.
+  bool passed_changes_nothing(const std::string & code);
+
+  /// Start announce_timer_ when writes of unknown commit outcome wait in the core and it is not running.
+  void arm_announce_timer();
 
   /// Handle ListFaults service request
   void handle_list_faults(const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & request,
@@ -140,9 +154,20 @@ class FaultManagerNode : public rclcpp::Node {
   void handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response);
 
-  /// Handle ClearFault service request
-  void handle_clear_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
-                          const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response);
+  /// ClearFault: runs on the writer behind the reports received before it.
+  void on_clear_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                      const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request);
+
+  /// Sends the answers the writer has ready. Executor thread only.
+  void send_answers();
+
+  /// Before rcl shuts down: stops the writer and waits until the executor has sent its answers, also
+  /// those of the resends that merge meanwhile.
+  void on_pre_shutdown();
+
+  /// Deletes the rows of a recording whose bag file is gone. One write attempt: when the storage
+  /// is unavailable the rows stay for a later read. Executor thread.
+  void delete_stale_recording(const std::string & recording_id);
 
   /// Handle GetSnapshots service request
   void handle_get_snapshots(const std::shared_ptr<ros2_medkit_msgs::srv::GetSnapshots::Request> & request,
@@ -216,6 +241,10 @@ class FaultManagerNode : public rclcpp::Node {
   /// Timer for periodic cleanup of expired correlation data
   rclcpp::TimerBase::SharedPtr correlation_cleanup_timer_;
 
+  /// Queues a writer tick once a second while writes of unknown commit outcome wait in the core: the tick
+  /// decides them on the writer thread.
+  rclcpp::TimerBase::SharedPtr announce_timer_;
+
   /// Publisher for fault events (SSE streaming via gateway)
   rclcpp::Publisher<ros2_medkit_msgs::msg::FaultEvent>::SharedPtr event_publisher_;
 
@@ -236,6 +265,14 @@ class FaultManagerNode : public rclcpp::Node {
 
   /// Report, clear and query sequences. Declared after the sink and the hooks it calls.
   std::unique_ptr<core::FaultManagerCore> core_;
+
+  /// Sends the writer's answers on the executor thread; the writer resets it to wake it.
+  rclcpp::TimerBase::SharedPtr answer_timer_;
+
+  /// Runs every fault-state write. Declared after the core it calls and the timer that sends its answers.
+  std::unique_ptr<core::ReportWriter> writer_;
+
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_;
 };
 
 }  // namespace ros2_medkit_fault_manager

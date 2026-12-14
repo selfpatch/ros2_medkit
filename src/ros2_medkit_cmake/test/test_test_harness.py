@@ -232,6 +232,7 @@ def test_a_dead_grandchild_nobody_reaps_does_not_hold_up_stop(tmp_path):
 
 
 class _FailingStart(ManagedProcess):
+
     def on_started(self):
         assert self.wait_for_line('READY', BOUND_SEC)
         raise AssertionError('start-up check failed')
@@ -253,6 +254,7 @@ def test_a_failing_start_up_check_stops_the_group():
 
 
 class _OwnWaitExit(ManagedProcess):
+
     def wait_exit(self, timeout):
         raise AssertionError('the harness called the subclass wait_exit')
 

@@ -255,7 +255,17 @@ def _cli_waits_for_node(verb):
     return _CLI_WAITS[verb]
 
 
-def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+# Longest one `ros2 param` process may run, past its fixed spins, before it is sent again.
+PARAM_ATTEMPT_TIMEOUT_SEC = 30
+# Wall time the call may take beyond its discovery timeout, as attempts and their waits.
+PARAM_CALL_SLACK_SEC = 30
+# Participants a verb without `--timeout` opens before its request, each spinning the full
+# `--spin-time`. Counted in Humble's ros2param; Jazzy and Lyrical open no more.
+PARAM_SPIN_PARTICIPANTS = {'get': 2, 'set': 2, 'list': 3, 'load': 2}
+
+
+def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC,
+               attempt_timeout=PARAM_ATTEMPT_TIMEOUT_SEC):
     """Run ``ros2 param <verb> --no-daemon <args>`` and return (returncode, output).
 
     With discovery limited to localhost, a new CLI process can need several seconds to find
@@ -264,17 +274,37 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
     ``--spin-time`` first. ``get`` and ``set`` then discover the node again in a new
     participant and wait only 5 s for its parameter services. The call repeats while the
     node or its parameter services are missing.
+
+    The CLI waits for the service response without a limit, and a participant that has not
+    yet matched the server's writer can lose it. A process still waiting after
+    ``attempt_timeout`` is killed and the request is sent again, so every verb the callers
+    use (get, set, list, load) must be idempotent. With ``--spin-time`` an attempt also gets
+    its fixed spins, and the hard deadline gets them twice: one killed attempt and one full one.
+    ``subprocess.TimeoutExpired`` is raised when ``timeout + PARAM_CALL_SLACK_SEC`` and those
+    spins are used up.
     """
     if _cli_waits_for_node(verb):
         wait = ['--timeout', str(int(timeout))]
+        spin = 0
     else:
-        wait = ['--spin-time', str(min(PARAM_SPIN_TIME_SEC, timeout))]
-    deadline = time.monotonic() + timeout
+        spin_time = min(PARAM_SPIN_TIME_SEC, timeout)
+        wait = ['--spin-time', str(spin_time)]
+        spin = PARAM_SPIN_PARTICIPANTS[verb] * spin_time
+    start = time.monotonic()
+    deadline = start + timeout
+    hard_deadline = start + timeout + PARAM_CALL_SLACK_SEC + 2 * spin
+    command = ['ros2', 'param', verb, '--no-daemon', *wait, *args]
     while True:
-        completed = subprocess.run(
-            ['ros2', 'param', verb, '--no-daemon', *wait, *args],
-            capture_output=True, text=True, timeout=timeout + 30, check=False,
-        )
+        remaining = hard_deadline - time.monotonic()
+        try:
+            completed = subprocess.run(
+                command, capture_output=True, text=True,
+                timeout=min(attempt_timeout + spin, remaining), check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= hard_deadline:
+                raise
+            continue
         output = completed.stdout + completed.stderr
         missing = 'Node not found' in output or 'Wait for service timed out' in output
         if not missing or time.monotonic() >= deadline:

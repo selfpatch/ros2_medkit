@@ -25,7 +25,9 @@ nobody is told about and no recording is made for, so this pins both halves.
 
 import json
 import os
+import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -57,6 +59,15 @@ CONFIRM_WAIT_SEC = AUTO_CONFIRM_SEC + 12.0
 SNAPSHOT_FAULT_CODE = 'TEST_SNAPSHOT_FAULT'
 
 EVENT_TOPIC = '/fault_manager/events'
+
+# Read by SqliteFaultStorage::get_fault and not by the confirmation UPDATE.
+RENAMED_COLUMN = 'last_passed_ns'
+READ_FAILED = r'auto_confirm timer failed, the next tick retries: .*' + RENAMED_COLUMN
+# Logged by the capture worker when it starts the capture of a fault.
+CAPTURING = "Capturing snapshots for fault '{}'"
+# Any code without its own mapping captures the default topics of test_snapshots.yaml.
+DEFAULT_TOPIC = '/test/default_data'
+PUBLISH_PERIOD_SEC = 0.05
 
 
 def _seconds(stamp):
@@ -90,6 +101,11 @@ def generate_test_description():
             'snapshots.config_file': snapshot_config,
             'snapshots.timeout_sec': 3.0,
             'snapshots.background_capture': False,
+            # One worker takes the captures in order, so a later capture starting shows that
+            # an earlier one would have started.
+            'snapshots.capture_pool_size': 1,
+            # Written to fault_audit.db next to faults.db.
+            'audit_log.enabled': True,
             # Carries a hierarchical rule with mute_symptoms, so a symptom of
             # ESTOP_001 is muted while the timer still confirms it.
             'correlation.config_file': correlation_config,
@@ -123,6 +139,7 @@ class TestAutoConfirmVisibility(unittest.TestCase):
             )
             cls.list_client = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
             cls.temp_publisher = cls.node.create_publisher(Temperature, '/test/temperature', 10)
+            cls.default_publisher = cls.node.create_publisher(Temperature, DEFAULT_TOPIC, 10)
 
             cls.events = []
             cls.events_lock = threading.Lock()
@@ -353,6 +370,133 @@ class TestAutoConfirmVisibility(unittest.TestCase):
             'the symptom never confirmed, so this run does not show that muting is what '
             'suppressed the event'
         )
+
+    def test_05_a_confirmation_whose_read_fails_commits_nothing(
+            self, proc_output, fault_manager_node):
+        """
+        The timer reads each fault it confirms in the confirming transaction.
+
+        A renamed column that only that read uses fails the read, so nothing is committed.
+        Once the column is back, a later tick confirms the fault and announces it from its
+        own read: one audit record, the event and the capture, with no new report.
+        """
+        code = 'READ_FAILS_IN_CONFIRMATION'
+        faults_db = os.path.join(_temp_dirs[0], 'faults.db')
+        audit_db = os.path.join(_temp_dirs[0], 'fault_audit.db')
+        reading = Temperature()
+        reading.temperature = 21.5
+        # Publishes while the test spins, so the capture finds a message.
+        publish_timer = self.node.create_timer(
+            PUBLISH_PERIOD_SEC, lambda: self.default_publisher.publish(reading))
+        self.addCleanup(self.node.destroy_timer, publish_timer)
+
+        failures = self._count(proc_output, fault_manager_node, READ_FAILED)
+        self._report_failed(code)
+        conn = sqlite3.connect(faults_db, isolation_level=None, timeout=30.0)
+        self.addCleanup(conn.close)
+        conn.execute(f'ALTER TABLE faults RENAME COLUMN {RENAMED_COLUMN} TO renamed_by_test')
+        try:
+            self.assertTrue(
+                self._poll(lambda: self._count(proc_output, fault_manager_node,
+                                               READ_FAILED) > failures),
+                'the read in the confirming transaction did not fail')
+            self.assertEqual(
+                conn.execute('SELECT status FROM faults WHERE fault_code = ?', (code,)).fetchall(),
+                [(Fault.STATUS_PREFAILED,)],
+                'a confirmation whose read failed was committed')
+            self.assertEqual(self._audited(audit_db, code), [])
+        finally:
+            conn.execute(f'ALTER TABLE faults RENAME COLUMN renamed_by_test TO {RENAMED_COLUMN}')
+
+        event = self._wait_for_confirmed_event(code, CONFIRM_WAIT_SEC)
+        self.assertIsNotNone(event, 'the confirmation was never announced')
+        (confirmed_at_ns,) = conn.execute(
+            'SELECT confirmed_at_ns FROM faults WHERE fault_code = ?', (code,)).fetchone()
+        self.assertEqual(self._audited(audit_db, code),
+                         [('auto_confirm_timer', confirmed_at_ns, Fault.STATUS_CONFIRMED)])
+        self.assertEqual(len([e for e in self._events_for(code)
+                              if e.event_type == FaultEvent.EVENT_CONFIRMED]), 1)
+        snapshot = self._wait_for_snapshot(code, timeout_sec=20.0)
+        self.assertIsNotNone(snapshot, 'the confirmation captured no snapshot')
+        self.assertIn(DEFAULT_TOPIC, json.loads(snapshot)['topics'])
+
+    def test_06_a_fault_cleared_while_the_confirming_read_fails_is_not_confirmed(
+            self, proc_output, fault_manager_node):
+        """
+        The fault is cleared while the confirming read fails.
+
+        No confirmation was committed, so none is audited, announced or captured later.
+        """
+        code = 'CLEARED_WHILE_READ_FAILS'
+        faults_db = os.path.join(_temp_dirs[0], 'faults.db')
+        audit_db = os.path.join(_temp_dirs[0], 'fault_audit.db')
+        failures = self._count(proc_output, fault_manager_node, READ_FAILED)
+        self._report_failed(code)
+        conn = sqlite3.connect(faults_db, isolation_level=None, timeout=30.0)
+        self.addCleanup(conn.close)
+
+        def status():
+            return conn.execute('SELECT status FROM faults WHERE fault_code = ?',
+                                (code,)).fetchone()[0]
+
+        conn.execute(f'ALTER TABLE faults RENAME COLUMN {RENAMED_COLUMN} TO renamed_by_test')
+        try:
+            self.assertTrue(
+                self._poll(lambda: self._count(proc_output, fault_manager_node,
+                                               READ_FAILED) > failures),
+                'the read in the confirming transaction did not fail')
+            self.assertEqual(status(), Fault.STATUS_PREFAILED,
+                             'a confirmation whose read failed was committed')
+            # Cleared by the test itself: each service that changes a fault also reads the
+            # renamed column.
+            conn.execute("UPDATE faults SET status = 'CLEARED' WHERE fault_code = ?", (code,))
+        finally:
+            conn.execute(f'ALTER TABLE faults RENAME COLUMN renamed_by_test TO {RENAMED_COLUMN}')
+
+        # One publisher on one topic delivers in order: the sentinel's event comes after any
+        # event of the code.
+        sentinel = code + '_SENTINEL'
+        self._report_failed(sentinel)
+        self._report_failed(sentinel)
+        self.assertIsNotNone(self._wait_for_confirmed_event(sentinel, CONFIRM_WAIT_SEC),
+                             'the sentinel was never announced')
+        self.assertEqual(status(), Fault.STATUS_CLEARED)
+        self.assertNotIn(FaultEvent.EVENT_CONFIRMED,
+                         [e.event_type for e in self._events_for(code)],
+                         'a fault cleared before its confirmation committed was announced')
+        self.assertEqual(self._audited(audit_db, code), [])
+        proc_output.assertWaitFor(CAPTURING.format(sentinel), process=fault_manager_node,
+                                  timeout=CONFIRM_WAIT_SEC)
+        self.assertEqual(
+            self._count(proc_output, fault_manager_node, re.escape(CAPTURING.format(code))), 0,
+            'a fault cleared before its confirmation committed was captured')
+
+    def _poll(self, predicate, timeout_sec=CONFIRM_WAIT_SEC):
+        """Spin until `predicate()` is true; False at the deadline."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+        return bool(predicate())
+
+    @staticmethod
+    def _count(proc_output, process, pattern):
+        """Count the matches of `pattern` in the output of `process` so far."""
+        text = ''.join(io.text.decode(errors='replace') for io in proc_output[process])
+        return len(re.findall(pattern, text))
+
+    @staticmethod
+    def _audited(audit_db, fault_code):
+        """Return (source_id, occurred_at_ns, status) of each audited confirmation of the code."""
+        conn = sqlite3.connect(audit_db, timeout=30.0)
+        try:
+            return conn.execute(
+                'SELECT source_id, occurred_at_ns, status FROM audit_log '
+                "WHERE fault_code = ? AND transition = 'confirmed' ORDER BY seq",
+                (fault_code,)).fetchall()
+        finally:
+            conn.close()
 
     def _wait_for_snapshot(self, fault_code, timeout_sec):
         """Poll GetSnapshots until one exists for this fault, or give up."""
