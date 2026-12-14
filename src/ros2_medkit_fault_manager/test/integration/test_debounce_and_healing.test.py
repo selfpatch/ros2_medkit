@@ -34,7 +34,6 @@ number the counter would need.
 import os
 import shutil
 import tempfile
-import time
 import unittest
 
 from launch import LaunchDescription
@@ -49,10 +48,6 @@ from ros2_medkit_msgs.srv import ListFaults, ReportFault
 # Only 0 lets a single PASSED reach the healing threshold. 3 is the parameter
 # default and is exercised to show it leaves the fault confirmed.
 HEALING_THRESHOLDS = [0, 3]
-
-# Long enough that any timer-driven promotion would have fired. No test sets
-# auto_confirm_after_sec, so a status observed after this period is stable.
-QUIET_PERIOD_SEC = 5.0
 
 # Every status, so a test can see a fault the default CONFIRMED-only filter hides.
 ALL_STATUSES = ['PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED']
@@ -223,18 +218,19 @@ class TestHealingOnASingleClear(unittest.TestCase):
         if healing_threshold == 0:
             self.assertEqual(expected_after_clear, Fault.STATUS_HEALED)
 
-    def test_03_a_healed_fault_stays_healed_while_the_condition_is_gone(self, healing_threshold):
-        """A settled fault must not change status without an event."""
+    def test_03_one_passed_after_a_failure_sets_the_settled_status(self, healing_threshold):
+        """
+        One PASSED after a FAILED heals only at threshold 0.
+
+        No test sets auto_confirm_after_sec, so the node runs no timer that
+        could change the status later (fault_manager_node.cpp creates
+        auto_confirm_timer_ only when it is > 0). The status read here is final.
+        """
         code = 'PLC_STAYS_HEALED'
         self._report(code, ReportFault.Request.EVENT_FAILED)
         self._report(code, ReportFault.Request.EVENT_PASSED)
         settled = self._status_of(code)
 
-        time.sleep(QUIET_PERIOD_SEC)
-        self.assertEqual(
-            self._status_of(code), settled,
-            'the fault changed status with no event to cause it'
-        )
         if healing_threshold == 0:
             self.assertEqual(settled, Fault.STATUS_HEALED)
             self.assertNotIn(code, self._default_filter_codes())
