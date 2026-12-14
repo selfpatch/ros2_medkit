@@ -26,17 +26,23 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
 
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/core/thread_pool_config.hpp"
 #include "ros2_medkit_gateway/data/ros2_topic_data_provider.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -238,6 +244,123 @@ class ShutdownSignalThread {
   std::thread thread_;
 };
 
+// After a shutdown, executor.spin() returns once every executor thread is back from its callback.
+// When it has not returned `after` the shutdown began, this prints once which gateway timer
+// callbacks are still running and the state of every thread. It writes to stderr itself, not
+// through the ROS logger: a thread stuck while logging holds the logging mutex.
+class ShutdownStallReport {
+ public:
+  ShutdownStallReport(rclcpp::Context::SharedPtr context, const ros2_medkit_gateway::CallbackActivity & activity,
+                      std::chrono::seconds after)
+    : context_(std::move(context)), activity_(activity), after_(after) {
+    handle_ = context_->add_pre_shutdown_callback([this] {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shutdown_at_ = std::chrono::steady_clock::now();
+        shutdown_ = true;
+      }
+      cv_.notify_all();
+    });
+    thread_ = std::thread([this] {
+      run();
+    });
+  }
+
+  ~ShutdownStallReport() {
+    context_->remove_pre_shutdown_callback(handle_);
+    spin_returned();
+  }
+
+  /// Ends the wait; the report is not printed after this.
+  void spin_returned() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      returned_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  ShutdownStallReport(const ShutdownStallReport &) = delete;
+  ShutdownStallReport & operator=(const ShutdownStallReport &) = delete;
+  ShutdownStallReport(ShutdownStallReport &&) = delete;
+  ShutdownStallReport & operator=(ShutdownStallReport &&) = delete;
+
+ private:
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this] {
+      return shutdown_ || returned_;
+    });
+    if (cv_.wait_for(lock, after_, [this] {
+          return returned_;
+        })) {
+      return;
+    }
+    const auto shutdown_at = shutdown_at_;
+    lock.unlock();
+    try {
+      print(shutdown_at);
+    } catch (...) {
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: the stall report failed\n");
+    }
+  }
+
+  void print(std::chrono::steady_clock::time_point shutdown_at) const {
+    const auto now = std::chrono::steady_clock::now();
+    const auto seconds_since = [now](std::chrono::steady_clock::time_point t) {
+      return std::chrono::duration<double>(now - t).count();
+    };
+    fprintf(stderr, "[ros2_medkit_gateway] shutdown: executor.spin() has not returned %.1f s after the shutdown\n",
+            seconds_since(shutdown_at));
+    const auto running = activity_.running();
+    if (running.empty()) {
+      fprintf(stderr,
+              "[ros2_medkit_gateway] shutdown: no gateway timer callback is running; a subscription, service or "
+              "plugin callback may be\n");
+    }
+    for (const auto & entry : running) {
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: still running: %s on thread %ld for %.1f s\n", entry.name,
+              entry.tid, seconds_since(entry.since));
+    }
+#ifdef __linux__
+    std::error_code ec;
+    for (const auto & task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+      const auto dir = task.path();
+      std::string comm;
+      std::string state;
+      std::string wchan;
+      std::ifstream(dir / "comm") >> comm;
+      std::ifstream status(dir / "status");
+      for (std::string line; std::getline(status, line);) {
+        if (line.rfind("State:", 0) == 0) {
+          const auto start = line.find_first_not_of(" \t", 6);
+          state = start == std::string::npos ? "" : line.substr(start);
+          break;
+        }
+      }
+      std::ifstream(dir / "wchan") >> wchan;
+      fprintf(stderr, "[ros2_medkit_gateway] shutdown: thread %s %s: %s, wchan %s\n", dir.filename().c_str(),
+              comm.c_str(), state.c_str(), wchan.empty() ? "?" : wchan.c_str());
+    }
+#endif
+    fflush(stderr);
+  }
+
+  rclcpp::Context::SharedPtr context_;
+  const ros2_medkit_gateway::CallbackActivity & activity_;
+  const std::chrono::seconds after_;
+  rclcpp::PreShutdownCallbackHandle handle_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool shutdown_{false};
+  bool returned_{false};
+  std::chrono::steady_clock::time_point shutdown_at_;
+  std::thread thread_;
+};
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -354,6 +477,12 @@ int main(int argc, char ** argv) {
     // A signal that arrived during startup is delivered once signal_thread waits, and shuts the
     // context down, so spin returns at once and the teardown below runs. init() with None already
     // counts as installed. signal_thread is joined when this scope ends, on every path.
+    // Built before signal_thread, so a shutdown signal always finds it waiting. The delay must stay
+    // below the time a test waits after SIGINT before it escalates (launch_helpers.py sets
+    // sigterm_timeout to 30 s; launch's own default is 5 s + 5 s to SIGKILL).
+    constexpr std::chrono::seconds kShutdownStallReportAfter{10};
+    ShutdownStallReport stall_report(node->get_node_base_interface()->get_context(), node->callback_activity(),
+                                     kShutdownStallReportAfter);
     rclcpp::uninstall_signal_handlers();
     if (!rclcpp::install_signal_handlers()) {
       throw std::runtime_error("could not install the rclcpp signal handlers");
@@ -372,6 +501,7 @@ int main(int argc, char ** argv) {
     } catch (...) {
       RCLCPP_ERROR(node->get_logger(), "Executor.spin() threw an unknown exception. Falling through to teardown.");
     }
+    stall_report.spin_returned();
 
     // Teardown order (issue #375): stack-unwind destructs executor before node
     // which leaves ~GatewayNode running against a dead executor. Newer rclcpp

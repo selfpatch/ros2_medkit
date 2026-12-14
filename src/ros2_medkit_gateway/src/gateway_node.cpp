@@ -1498,6 +1498,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // a single atomic check per tick.
   graph_event_ = this->get_graph_event();
   graph_check_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "graph check timer");
     if (!graph_event_) {
       return;
     }
@@ -1550,6 +1551,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // also the only place we sweep orphan triggers, because by this cadence
   // the entity cache is guaranteed to reflect a settled DDS view.
   backstop_timer_ = create_wall_timer(std::chrono::milliseconds(refresh_interval_ms_), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "backstop refresh timer");
     refresh_cache();
 
     // Sweep triggers whose entities disappeared from discovery
@@ -1560,11 +1562,13 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
   // Setup periodic cleanup of old action goals (every 60 seconds, remove goals older than 5 minutes)
   cleanup_timer_ = create_wall_timer(60s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "goal cleanup timer");
     operation_mgr_->cleanup_old_goals(std::chrono::seconds(300));
   });
 
   // Setup periodic cleanup of expired cyclic subscriptions (every 30 seconds)
   subscription_cleanup_timer_ = create_wall_timer(30s, [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "subscription cleanup timer");
     size_t removed = subscription_mgr_->cleanup_expired();
     if (removed > 0) {
       RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired cyclic subscriptions", removed);
@@ -1606,6 +1610,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // Sweep expired refresh records every 5 minutes. Logins and refreshes also sweep; this covers a quiet gateway.
   if (rest_server_->auth_manager() != nullptr) {
     refresh_token_cleanup_timer_ = create_wall_timer(std::chrono::minutes(5), [this]() {
+      const CallbackActivity::Scope activity(callback_activity_, "refresh token cleanup timer");
       size_t removed = rest_server_->auth_manager()->cleanup_expired_tokens();
       if (removed > 0) {
         RCLCPP_DEBUG(get_logger(), "Cleaned up %zu expired refresh token records", removed);
@@ -1623,6 +1628,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   // discovery settle so the counts (and any empty-graph warning) reflect a
   // converged view rather than the cold-start moment.
   startup_summary_timer_ = create_wall_timer(std::chrono::seconds(5), [this]() {
+    const CallbackActivity::Scope activity(callback_activity_, "startup summary timer");
     startup_summary_timer_->cancel();
     startup_summary_timer_.reset();
     log_startup_summary();
@@ -1637,6 +1643,7 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   if (aggregation_host_) {
     peer_merge_enabled_.store(true);
     first_peer_merge_timer_ = create_wall_timer(std::chrono::milliseconds(0), [this](rclcpp::TimerBase & timer) {
+      const CallbackActivity::Scope activity(callback_activity_, "first peer merge timer");
       timer.cancel();
       refresh_cache();
     });
@@ -2293,6 +2300,8 @@ void GatewayNode::stop_discovery_refresh_for_testing() {
 }
 
 void GatewayNode::refresh_cache() {
+  // Also runs outside the timers (plugin notifications), so it marks itself too.
+  const CallbackActivity::Scope activity(callback_activity_, "refresh_cache");
   const auto passes = discovery_mgr_->refresh_tracker().run_pass([this] {
     refresh_cache_pass();
   });

@@ -632,6 +632,12 @@ if(BUILD_TESTING)
     target_include_directories(test_graph_node_list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   endif()
 
+  # Running-callback registry the shutdown stall report reads (header-only, no ROS node)
+  medkit_add_gtest(test_callback_activity test/test_callback_activity.cpp)
+  if(TARGET test_callback_activity)
+    target_link_libraries(test_callback_activity gateway_core)
+  endif()
+
   # SlotStore object pool (pure C++17, no ROS node)
   medkit_add_gtest(test_slot_store test/test_slot_store.cpp)
   if(TARGET test_slot_store)
