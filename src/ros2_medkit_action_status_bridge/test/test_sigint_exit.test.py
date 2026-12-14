@@ -19,6 +19,7 @@ import os
 import random
 import signal
 import subprocess
+import threading
 import unittest
 
 from ament_index_python.packages import get_package_prefix
@@ -26,7 +27,18 @@ import launch
 import launch_testing.actions
 
 RUNS = 40
+# Startup can take seconds on a cold, sanitizer-instrumented first run.
+STARTED_TIMEOUT_SEC = 30.0
+STARTED_LINE = 'ActionStatusBridge started'
 STARTUP_RUNS = 80
+
+
+def _read_lines(proc, lines, started):
+    """Collect the process output; set `started` at the node's start line."""
+    for line in proc.stdout:
+        lines.append(line)
+        if STARTED_LINE in line:
+            started.set()
 
 
 def generate_test_description():
@@ -52,18 +64,32 @@ class TestSigintExit(unittest.TestCase):
                 [exe, '--ros-args', '-p', 'rescan_period_sec:=0.001',
                  '-p', 'retry_period_sec:=0.001'],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            lines = []
+            started = threading.Event()
+            reader = threading.Thread(target=_read_lines, args=(proc, lines, started))
+            reader.start()
+            # A signal before the constructor ran would test the default SIGINT action,
+            # not a rescan: count the delay from the node's start line.
+            delay = 0.6 + rng.random() * 0.4
+            if not started.wait(STARTED_TIMEOUT_SEC):
+                proc.kill()
             try:
-                proc.wait(timeout=0.6 + rng.random() * 0.4)
+                proc.wait(timeout=delay)
             except subprocess.TimeoutExpired:
                 pass
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
             try:
-                out, _ = proc.communicate(timeout=30)
+                proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                out, _ = proc.communicate()
-            if proc.returncode != 0:
+                proc.wait()
+            reader.join()
+            out = ''.join(lines)
+            if not started.is_set():
+                failures.append((run, f'no {STARTED_LINE!r} line in {STARTED_TIMEOUT_SEC} s'))
+                print(f'--- run {run} never started ---\n{out}')
+            elif proc.returncode != 0:
                 failures.append((run, proc.returncode))
                 print(f'--- run {run} exited {proc.returncode} ---\n{out}')
         self.assertEqual(
