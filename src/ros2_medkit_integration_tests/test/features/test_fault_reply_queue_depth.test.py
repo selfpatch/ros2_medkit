@@ -20,6 +20,7 @@ logs the depth its fault service clients use. 0, -1 and 65537 are refused with
 a WARN that names the default 10, which is then used.
 """
 
+import re
 import unittest
 
 from launch import LaunchDescription
@@ -33,6 +34,8 @@ from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 CASES = [(None, 10), (1, 1), (65536, 65536), (0, 10), (-1, 10), (65537, 10)]
 MAX_DEPTH = 65536
 LOG_TIMEOUT_SEC = 30
+# The whole line up to its newline: a process can write a line in more than one piece.
+INITIALIZED_LINE = re.compile(r'Ros2FaultServiceTransport initialized \([^\n]*\)\n')
 
 
 def _refused(value):
@@ -60,8 +63,7 @@ class TestFaultReplyQueueDepth(unittest.TestCase):
 
     def _check(self, proc_output, process, index):
         value, depth = CASES[index]
-        proc_output.assertWaitFor('Ros2FaultServiceTransport initialized', process=process,
-                                  timeout=LOG_TIMEOUT_SEC)
+        proc_output.assertWaitFor(INITIALIZED_LINE, process=process, timeout=LOG_TIMEOUT_SEC)
         text = _text(proc_output, process)
         self.assertIn(f'reply_queue_depth={depth})', text)
         if value is not None and not 1 <= value <= MAX_DEPTH:
