@@ -544,21 +544,25 @@ fault manager writes its own context into the bag next to the captured topics, a
 ``std_msgs/msg/String`` messages with a JSON payload (decodable by any MCAP or rosbag2
 reader without medkit's message packages):
 
-- ``/medkit/config``: once per recording, written inside
+- ``/medkit/config``: once per recording (parameters whose name marks a credential,
+  ``database_url`` among them, written as ``***``), written inside
   ``open_bag_writer()`` under ``writer_mutex_`` right after the writer is published, so
   every path that opens a bag gets exactly one. Built before the plugin lock (it reads the
   node's parameters).
 - ``/medkit/fault_events``: raw reports. ``record_fault_report()`` is called from
-  ``handle_report_fault`` before ``core_->report()``, so the confirming report is held
+  ``handle_report_fault`` before ``core_->report()``, for a report that passes
+  ``core::validate_report()`` (the core's own checks), so the confirming report is held
   when the capture flushes. They live in their own per-code ring (``kMaxReportsPerCode``,
-  aged to ``duration_sec``), not the topic buffer: that buffer drops oldest first under
+  aged to ``duration_sec``, at most ``kMaxReportCodes`` codes, descriptions cut to
+  ``kMaxReportDescriptionBytes``), not the topic buffer: that buffer drops oldest first under
   ``max_buffer_mb`` and is empty until a lazy capture starts. Inside a window they are
   written straight to the bag. Reports alone are not history: an empty topic buffer is
   still ``kEmptyBuffer``, and reports do not move a recording's history start.
 - ``/medkit/freeze_frame`` and ``/medkit/topology`` (phase ``confirm``): one each per
   confirmation the recording serves, the owner's and each attached fault's, built from
   the store and the graph before any lock. A repeat confirmation of a fault the running
-  recording already serves adds neither.
+  recording already serves adds neither; that includes a fault past
+  ``kMaxAttachedFaults``, tracked in ``unattached_fault_codes_`` for exactly this.
 - ``/medkit/topology`` (phase ``window_end``): built in
   ``finalize_post_fault_recording()`` before the locks and written under
   ``writer_mutex_`` just before the writer changes hands. Written only if

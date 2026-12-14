@@ -70,6 +70,24 @@ std::string extract_topic_name(const std::string & topic_path) {
 
 }  // namespace
 
+std::optional<ReportRejection> validate_report(const fd::FaultReport & report) {
+  std::string code_error = validate_fault_code(report.fault_code);
+  if (!code_error.empty()) {
+    return ReportRejection{code_error, code_error};
+  }
+  if (report.kind != fd::ReportKind::kFailed && report.kind != fd::ReportKind::kPassed) {
+    return ReportRejection{"invalid event_type", "invalid event_type " + std::to_string(static_cast<int>(report.kind))};
+  }
+  if (report.kind == fd::ReportKind::kFailed && !is_valid_severity(report.severity)) {
+    return ReportRejection{"invalid severity",
+                           "invalid severity " + std::to_string(report.severity) + " for FAILED event"};
+  }
+  if (report.source_id.empty()) {
+    return ReportRejection{"source_id cannot be empty", "source_id cannot be empty"};
+  }
+  return std::nullopt;
+}
+
 std::string validate_fault_code(const std::string & fault_code) {
   if (fault_code.empty()) {
     return "fault_code cannot be empty";
@@ -296,27 +314,11 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     return outcome;
   };
 
-  std::string validation_error = validate_fault_code(report.fault_code);
-  if (!validation_error.empty()) {
-    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: %s", validation_error.c_str());
-    return reject(validation_error);
+  if (const auto rejection = validate_report(report)) {
+    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: %s", rejection->detail.c_str());
+    return reject(rejection->reason);
   }
-
-  if (report.kind != fd::ReportKind::kFailed && report.kind != fd::ReportKind::kPassed) {
-    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: invalid event_type %d", static_cast<int>(report.kind));
-    return reject("invalid event_type");
-  }
-
   const bool failed = report.kind == fd::ReportKind::kFailed;
-  if (failed && !is_valid_severity(report.severity)) {
-    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: invalid severity %d for FAILED event", report.severity);
-    return reject("invalid severity");
-  }
-
-  if (report.source_id.empty()) {
-    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: source_id cannot be empty");
-    return reject("source_id cannot be empty");
-  }
 
   const auto connection_lost = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());

@@ -148,6 +148,14 @@ class TestRosbagMedkitChannels(unittest.TestCase):
         for i in range(10):
             self.probe_pub.publish(Float32(data=float(i)))
             time.sleep(0.05)
+        # Rejected by the core (unknown event type): it must not reach the bag either.
+        bad = ReportFault.Request()
+        bad.fault_code = code
+        bad.event_type = 7
+        bad.severity = Fault.SEVERITY_ERROR
+        bad.description = 'rejected report'
+        bad.source_id = '/' + DRIVER_NODE
+        self.assertFalse(self._call(self.report_client, bad).accepted)
         self.assertTrue(self._report(code, 'first failure').accepted)
         self.assertTrue(self._report(code, 'confirming failure').accepted)
         rosbag = self._wait_for_rosbag(code)

@@ -167,6 +167,18 @@ class RosbagCapture {
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
 
+  /// Upper bound on how many extra faults one recording is registered for.
+  static constexpr size_t kMaxAttachedFaults = 32;
+
+  /// Most fault codes held in the pre-fault report window. A report for a new code
+  /// past it is not held (one warning per process). Together with
+  /// kMaxReportsPerCode and kMaxReportDescriptionBytes it bounds the report rings,
+  /// which live outside max_buffer_mb: about 128 x 64 x 1.2 KiB = 10 MiB at worst.
+  static constexpr size_t kMaxReportCodes = 128;
+
+  /// A report's description is cut to this many bytes in the bag.
+  static constexpr size_t kMaxReportDescriptionBytes = 1024;
+
   /// Record one raw report. Called for every report the node receives, before the
   /// fault manager acts on it, so the report that confirms a fault is already held
   /// when the capture flushes. Kept apart from the topic ring buffer: that buffer
@@ -487,6 +499,8 @@ class RosbagCapture {
   /// lock like buffer_mutex_: never held across another lock.
   mutable std::mutex reports_mutex_;
   std::map<std::string, std::deque<BufferedMessage>> report_rings_;
+  /// Set once a report was not held because of kMaxReportCodes (one warning).
+  std::atomic<bool> report_codes_capped_{false};
 
   /// Move every held report out, oldest first across all codes. Under reports_mutex_.
   std::deque<BufferedMessage> take_reports();
@@ -530,9 +544,6 @@ class RosbagCapture {
   /// Running state
   std::atomic<bool> running_{false};
 
-  /// Upper bound on how many extra faults one recording is registered for.
-  static constexpr size_t kMaxAttachedFaults = 32;
-
   /// Post-fault recording state
   std::string current_fault_code_;
   std::string current_bag_path_;
@@ -540,6 +551,10 @@ class RosbagCapture {
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
   std::set<std::string> attached_fault_codes_;
+  /// Faults confirmed inside the window past kMaxAttachedFaults: no row of their
+  /// own, but the recording has their records, so a repeat must not add more.
+  /// Same lock and lifetime as attached_fault_codes_.
+  std::set<std::string> unattached_fault_codes_;
   /// Protects post_fault_timer_, the recording_post_fault_ transitions and the
   /// state above against concurrent access from on_fault_confirmed() (capture-pool
   /// thread) and post_fault_timer_callback() / stop() (executor thread). The

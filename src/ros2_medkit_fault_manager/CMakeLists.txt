@@ -330,7 +330,9 @@ endif()
     LABELS "integration")
 
   # Reads the /medkit/* channels back out of a bag the node wrote after ReportFault calls.
-  medkit_add_launch_test(test_rosbag_medkit_channels test/integration/test_rosbag_medkit_channels.test.py TIMEOUT 120
+  # Worst case: 3 x 15 s service/discovery waits + 3 x 10 s report calls + 15 s rosbag
+  # poll + 10 s one call overrun + 30 s sigterm = 130 s, plus launch start-up.
+  medkit_add_launch_test(test_rosbag_medkit_channels test/integration/test_rosbag_medkit_channels.test.py TIMEOUT 160
     LABELS "integration")
 
   # Drives the DEFAULT "entity" topic mode, where a boundary recording carries a

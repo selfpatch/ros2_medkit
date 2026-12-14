@@ -709,13 +709,16 @@ every topic mode (the ``entity`` filter does not apply to them).
      - once, when the bag opens
      - ``fault_code``, ``node``, ``versions`` (``ros2_medkit_fault_manager``,
        ``ros_distro``, ``rmw``), ``rosbag`` (the effective capture settings) and
-       ``parameters`` (every parameter of the fault manager node).
+       ``parameters`` (every parameter of the fault manager node; a credential such as
+       ``database_url`` is written as ``***``).
    * - ``/medkit/fault_events``
-     - every report
-     - One per ``ReportFault`` call, for every fault code: ``fault_code``, ``event``
-       (``FAILED``/``PASSED``), ``severity``, ``description``, ``source_id``,
-       ``stamp_ns``. Reports from the ``duration_sec`` before the confirmation are
-       included (at most 64 per code), then every report during the window.
+     - every accepted report
+     - One per ``ReportFault`` call the fault manager accepts, for every fault code:
+       ``fault_code``, ``event`` (``FAILED``/``PASSED``), ``severity``, ``description``
+       (cut to 1024 bytes), ``source_id``, ``stamp_ns``. Reports from the
+       ``duration_sec`` before the confirmation are included (at most 64 per code and
+       128 codes, held outside ``max_buffer_mb``, about 10 MiB at worst), then every
+       report during the window.
    * - ``/medkit/freeze_frame``
      - each confirmation
      - The fault as stored at confirmation (``severity``, ``status``, occurrence times

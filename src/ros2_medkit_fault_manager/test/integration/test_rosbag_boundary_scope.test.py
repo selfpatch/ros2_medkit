@@ -262,7 +262,7 @@ class TestRosbagBoundaryScope(unittest.TestCase):
             rosbag2_py.StorageOptions(uri=bag_path, storage_id=STORAGE_FORMAT),
             rosbag2_py.ConverterOptions('', ''),
         )
-        # The /medkit/ channels (raw fault reports) are written into every
+        # The /medkit/ channels (reports, freeze-frame, topology, config) are written into every
         # recording; the claims here are about the captured topics only.
         topics = {t.name for t in reader.get_all_topics_and_types()
                   if not t.name.startswith('/medkit/')}

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -448,7 +449,8 @@ bool RosbagCapture::is_current_recording_primary(const std::string & fault_code)
 bool RosbagCapture::is_in_current_recording(const std::string & fault_code) const {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   return recording_post_fault_.load() &&
-         (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0);
+         (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0 ||
+          unattached_fault_codes_.count(fault_code) > 0);
 }
 
 bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
@@ -471,6 +473,9 @@ bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
     // learned this fault's topics and should_capture_topic() then dropped every one of
     // its messages. The bag is the burst's black box either way.
     widen_capture_filter_for(fault_code, entity_topics);
+    // Its records go into the bag below once; remembered so a repeat confirmation
+    // does not write them again.
+    unattached_fault_codes_.insert(fault_code);
     return true;
   }
   if (attached_fault_codes_.insert(fault_code).second) {
@@ -621,6 +626,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
       current_fault_code_ = fault_code;
       current_bag_path_ = bag_path;
       attached_fault_codes_.clear();
+      unattached_fault_codes_.clear();
       recording_post_fault_.store(true);
       arm_post_fault_timer();
     }
@@ -956,10 +962,11 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   const int64_t timestamp_ns = get_wall_clock_ns();
 
   std_msgs::msg::String text;
-  text.data = nlohmann::json{{"fault_code", fault_code}, {"event", failed ? "FAILED" : "PASSED"},
-                             {"severity", severity},     {"description", description},
-                             {"source_id", source_id},   {"stamp_ns", timestamp_ns}}
-                  .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  text.data =
+      nlohmann::json{{"fault_code", fault_code}, {"event", failed ? "FAILED" : "PASSED"},
+                     {"severity", severity},     {"description", description.substr(0, kMaxReportDescriptionBytes)},
+                     {"source_id", source_id},   {"stamp_ns", timestamp_ns}}
+          .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   auto serialized = std::make_shared<rclcpp::SerializedMessage>();
   static const rclcpp::Serialization<std_msgs::msg::String> serializer;
   serializer.serialize_message(&text, serialized.get());
@@ -980,7 +987,20 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
 
   const int64_t cutoff_ns = timestamp_ns - static_cast<int64_t>(config_.duration_sec * 1e9);
   std::lock_guard<std::mutex> lock(reports_mutex_);
-  auto & ring = report_rings_[fault_code];
+  auto found = report_rings_.find(fault_code);
+  if (found == report_rings_.end()) {
+    if (report_rings_.size() >= kMaxReportCodes) {
+      if (!report_codes_capped_.exchange(true)) {
+        RCLCPP_WARN(node_->get_logger(),
+                    "Reports of more than %zu fault codes in the last %.1fs: further codes' reports are not kept "
+                    "for the recording (warned once)",
+                    kMaxReportCodes, config_.duration_sec);
+      }
+      return;
+    }
+    found = report_rings_.emplace(fault_code, std::deque<BufferedMessage>{}).first;
+  }
+  auto & ring = found->second;
   ring.push_back(std::move(buffered));
   if (ring.size() > kMaxReportsPerCode) {
     ring.pop_front();
@@ -1106,6 +1126,18 @@ BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_c
 
 namespace {
 
+bool is_secret_parameter(std::string name) {
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  for (const char * marker : {"database_url", "password", "passwd", "secret", "token", "credential", "api_key"}) {
+    if (name.find(marker) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 nlohmann::json parameter_to_json(const rclcpp::ParameterValue & value) {
   switch (value.get_type()) {
     case rclcpp::ParameterType::PARAMETER_BOOL:
@@ -1161,7 +1193,11 @@ BufferedMessage RosbagCapture::make_config_message(const std::string & fault_cod
   try {
     const auto listed = node_->list_parameters({}, rcl_interfaces::srv::ListParameters::Request::DEPTH_RECURSIVE);
     for (const auto & param : node_->get_parameters(listed.names)) {
-      body["parameters"][param.get_name()] = parameter_to_json(param.get_parameter_value());
+      // The bag is the file that leaves the robot: a credential (database_url
+      // carries the storage password) is named, never written.
+      body["parameters"][param.get_name()] = is_secret_parameter(param.get_name())
+                                                 ? nlohmann::json("***")
+                                                 : parameter_to_json(param.get_parameter_value());
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Config record for '%s': parameter read failed: %s", fault_code.c_str(), e.what());
@@ -2073,6 +2109,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     }
     recording_post_fault_.store(false);
     attached.swap(attached_fault_codes_);
+    unattached_fault_codes_.clear();
     fault_code.swap(current_fault_code_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this

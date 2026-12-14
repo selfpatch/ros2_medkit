@@ -4063,3 +4063,81 @@ TEST_F(RosbagCaptureIntegrationTest, APostFaultOnlyBagAlsoGetsItsConfigRecord) {
   EXPECT_EQ(configs[0]["fault_code"], "EMPTY_CONF");
   capture.stop();
 }
+
+// ---------------------------------------------------------------------------
+// Bounds and secrets of the /medkit/* channels
+// ---------------------------------------------------------------------------
+
+TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongDescriptions) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  const std::string long_description(3000, 'x');
+  const size_t codes = RosbagCapture::kMaxReportCodes + 5;
+  for (size_t i = 0; i < codes; ++i) {
+    capture.record_fault_report("CODE_" + std::to_string(i), true, 1, long_description, "/many");
+  }
+  capture.on_fault_confirmed("CODE_0");
+  ASSERT_TRUE(wait_for_row("CODE_0", std::chrono::seconds(5)));
+
+  auto events = read_fault_events(storage_->get_rosbag_file("CODE_0")->file_path);
+  std::set<std::string> seen;
+  for (const auto & e : events) {
+    seen.insert(e.body["fault_code"].get<std::string>());
+    EXPECT_EQ(e.body["description"].get<std::string>().size(), RosbagCapture::kMaxReportDescriptionBytes);
+  }
+  EXPECT_EQ(seen.size(), RosbagCapture::kMaxReportCodes);
+  EXPECT_EQ(seen.count("CODE_" + std::to_string(codes - 1)), 0u) << "a code past the cap is not held";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AFaultPastTheAttachCapGetsItsRecordsOnceNotPerRepeat) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 2.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  capture.on_fault_confirmed("OWNER_CAP");
+  for (size_t i = 0; i < RosbagCapture::kMaxAttachedFaults; ++i) {
+    capture.on_fault_confirmed("ATT_" + std::to_string(i));
+  }
+  capture.on_fault_confirmed("OVER");
+  capture.on_fault_confirmed("OVER");
+  capture.on_fault_confirmed("OVER");
+  ASSERT_TRUE(wait_for_row("OWNER_CAP", std::chrono::seconds(10)));
+
+  const auto bag = storage_->get_rosbag_file("OWNER_CAP")->file_path;
+  size_t frames = 0;
+  for (const auto & f : read_freeze_frames(bag)) {
+    frames += f["fault_code"] == "OVER" ? 1 : 0;
+  }
+  size_t snaps = 0;
+  for (const auto & t : read_json_channel(bag, RosbagCapture::kTopologyTopic)) {
+    snaps += (t["fault_code"] == "OVER" && t["phase"] == "confirm") ? 1 : 0;
+  }
+  EXPECT_EQ(frames, 1u);
+  EXPECT_EQ(snaps, 1u);
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, TheConfigRecordNamesCredentialsButNeverWritesThem) {
+  node_->declare_parameter("database_url", std::string("postgresql://medkit:S3cretPW@db/medkit"));
+  node_->declare_parameter("probe.api_token", std::string("tok-S3cretPW"));
+  node_->declare_parameter("probe.plain", std::string("visible"));
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed("SECRET");
+  ASSERT_TRUE(wait_for_row("SECRET", std::chrono::seconds(5)));
+
+  auto configs = read_json_channel(storage_->get_rosbag_file("SECRET")->file_path, RosbagCapture::kConfigTopic);
+  ASSERT_EQ(configs.size(), 1u);
+  EXPECT_EQ(configs[0]["parameters"]["database_url"], "***");
+  EXPECT_EQ(configs[0]["parameters"]["probe.api_token"], "***");
+  EXPECT_EQ(configs[0]["parameters"]["probe.plain"], "visible");
+  EXPECT_EQ(configs[0].dump().find("S3cretPW"), std::string::npos);
+  capture.stop();
+}
