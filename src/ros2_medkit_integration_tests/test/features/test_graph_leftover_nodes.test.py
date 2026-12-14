@@ -84,6 +84,8 @@ MANY_LEFTOVERS = 50
 
 # Departs in setUpClass; the last case sends its late sample after the hold.
 AFTER_HOLD_FQN = '/leftover_hold_ns/leftover_after'
+# Departures for the last case; a departure that leaves an entry of its own is redone.
+AFTER_HOLD_ATTEMPTS = 3
 
 
 def generate_test_description():
@@ -150,20 +152,25 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         cls.hidden_leftovers = []
 
         # Departs now with no entry left; its late sample waits for the last case.
-        cls.after_hold = LeftoverNode(
-            AFTER_HOLD_FQN, PUBLISH_ON_COMMAND_DELAY_SEC, env=_fixture_env())
-        if not cls.after_hold.wait_ready(INJECTION_TIMEOUT_SEC):
-            raise AssertionError(
-                f'ghost_node_injector never got {AFTER_HOLD_FQN} running:\n'
-                f'{cls.after_hold.output()}')
-        if _poll_app_listed(_app_id(AFTER_HOLD_FQN), APPEAR_TIMEOUT_SEC) is None:
-            raise AssertionError(f'{AFTER_HOLD_FQN} runs but never appeared in GET /apps')
-        cls.after_hold.leave()
-        cls.after_hold_departed = _poll_app_listed(
-            _app_id(AFTER_HOLD_FQN), LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC,
-            listed=False)
-        if cls.after_hold_departed is None:
-            raise AssertionError(f'{AFTER_HOLD_FQN} left, but GET /apps kept listing it')
+        cls.after_hold, cls.after_hold_departed = cls._depart_with_no_entry(AFTER_HOLD_FQN)
+
+    @classmethod
+    def _depart_with_no_entry(cls, fqn):
+        """Start a node whose late sample waits for `publish()`; it departs once listed.
+
+        Return the fixture and when GET /apps stopped listing the node.
+        """
+        node = LeftoverNode(fqn, PUBLISH_ON_COMMAND_DELAY_SEC, env=_fixture_env())
+        if not node.wait_ready(INJECTION_TIMEOUT_SEC):
+            raise AssertionError(f'ghost_node_injector never got {fqn} running:\n{node.output()}')
+        if _poll_app_listed(_app_id(fqn), APPEAR_TIMEOUT_SEC) is None:
+            raise AssertionError(f'{fqn} runs but never appeared in GET /apps')
+        node.leave()
+        departed = _poll_app_listed(
+            _app_id(fqn), LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC, listed=False)
+        if departed is None:
+            raise AssertionError(f'{fqn} left, but GET /apps kept listing it')
+        return node, departed
 
     @classmethod
     def tearDownClass(cls):
@@ -544,25 +551,43 @@ class TestGraphLeftoverNodes(unittest.TestCase):
 
         # With no entry left, the first refresh past the hold forgets the name (refreshes run
         # every 0.5 s here), so a later late sample is listed like a node never seen running.
-        remaining = PAST_THE_HOLD_SEC - (time.monotonic() - self.after_hold_departed)
-        if remaining > 0:
-            time.sleep(remaining)
-        self.after_hold.publish()
-        self._wait_left_over(AFTER_HOLD_FQN, INJECTION_TIMEOUT_SEC)
-        after_id = _app_id(AFTER_HOLD_FQN)
+        # The node's own last discovery sample can still reach the gateway after its
+        # participant left: the gateway then warns about a leftover no test sent, and that
+        # entry keeps the name remembered. Depart again under a new name until one leaves
+        # no entry.
+        after_hold, after_fqn = self.after_hold, AFTER_HOLD_FQN
+        departed = self.after_hold_departed
+        for attempt in range(1, AFTER_HOLD_ATTEMPTS + 1):
+            remaining = PAST_THE_HOLD_SEC - (time.monotonic() - departed)
+            if remaining > 0:
+                time.sleep(remaining)
+            if self._warnings_for(proc_output, gateway_node, after_fqn) == 0:
+                break
+            self.assertLess(
+                attempt, AFTER_HOLD_ATTEMPTS,
+                f'each of {AFTER_HOLD_ATTEMPTS} nodes left an entry of its own in the gateway '
+                'graph when it departed, so none departed with no entry left')
+            print(f'{after_fqn} left an entry of its own in the gateway graph, departing again '
+                  f'({attempt}/{AFTER_HOLD_ATTEMPTS - 1})', flush=True)
+            after_fqn = f'{AFTER_HOLD_FQN}_{attempt}'
+            after_hold, departed = self._depart_with_no_entry(after_fqn)
+            self.addCleanup(after_hold.stop, PROCESS_EXIT_TIMEOUT_SEC)
+        after_hold.publish()
+        self._wait_left_over(after_fqn, INJECTION_TIMEOUT_SEC)
+        after_id = _app_id(after_fqn)
         self.assertTrue(
             self._wait_listed(after_id, LISTED_AFTER_OBSERVED_SEC),
-            f'the late sample for {AFTER_HOLD_FQN} arrived more than {PAST_THE_HOLD_SEC:.1f} s '
+            f'the late sample for {after_fqn} arrived more than {PAST_THE_HOLD_SEC:.1f} s '
             f'after it departed, past the {LEFTOVER_HOLD_SEC:.0f} s hold, so the gateway no '
             'longer remembers the node; it never appeared in GET /apps')
 
         def after_listed():
             self.assertIn(after_id, self._ids('apps'),
-                          f'the leftover of {AFTER_HOLD_FQN}, past the hold, dropped out of '
+                          f'the leftover of {after_fqn}, past the hold, dropped out of '
                           'GET /apps')
 
         self._observe(proc_output, gateway_node, after_listed)
-        self.assertEqual(self._warnings_for(proc_output, gateway_node, AFTER_HOLD_FQN), 0)
+        self.assertEqual(self._warnings_for(proc_output, gateway_node, after_fqn), 0)
 
 
 @launch_testing.post_shutdown_test()
