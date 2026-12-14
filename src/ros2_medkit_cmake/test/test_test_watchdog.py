@@ -21,6 +21,7 @@ report, the exit status, how long it took, and whether the processes are gone.
 """
 
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -79,23 +80,26 @@ def recorded_pids(tmp_path):
     return [int(line) for line in path.read_text().split()] if path.exists() else []
 
 
-def alive(pid):
-    """Return True if *pid* runs and is not a zombie."""
-    try:
-        with open(f'/proc/{pid}/stat', 'rb') as handle:
-            data = handle.read()
-    except OSError:
-        return False
-    return data[data.rfind(b')') + 2:].split()[0] != b'Z'
-
-
 def wait_until_gone(pids, timeout=10):
+    """
+    Block until every pid in *pids* exits, and return those still running.
+
+    A pidfd becomes readable when its process exits, also when it is not a
+    child of this test; a zombie counts as gone. One deadline covers all pids.
+    """
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not any(alive(pid) for pid in pids):
-            return []
-        time.sleep(0.1)
-    return [pid for pid in pids if alive(pid)]
+    left = []
+    for pid in pids:
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if not select.select([fd], [], [], max(0.0, deadline - time.monotonic()))[0]:
+                left.append(pid)
+        finally:
+            os.close(fd)
+    return left
 
 
 def output_of(completed):
