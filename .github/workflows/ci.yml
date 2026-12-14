@@ -863,12 +863,9 @@ jobs:
       - name: Build packages with coverage
         env:
           CCACHE_DIR: /root/.cache/ccache
-          # One cold Debug + coverage build fills 0.67 GiB (543 objects, measured
-          # uncapped). At 500M it evicted its own objects mid-build, so main ran
-          # at 14-19% hits and 17-26 min builds. A warm build from the same
-          # commit's cache measured 100% hits and 4 min - the upper bound; main
-          # restores the previous commit's. 1G (0.93 GiB) leaves about a quarter
-          # spare and no more, because the repo's 10 GB Actions cache is full.
+          # One cold Debug + coverage build needs about 0.67 GiB. The evict after
+          # the build keeps the saved cache at one build's set, so the cap only has
+          # to be larger than that set.
           CCACHE_MAXSIZE: 1G
           CCACHE_SLOPPINESS: pch_defines,time_macros
         run: |

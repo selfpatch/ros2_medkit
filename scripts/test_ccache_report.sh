@@ -26,8 +26,8 @@
 #   humble-old   the Jammy image ships ccache 4.5, which has no
 #                max_cache_size_kibibyte. Without the unit fallback the fill
 #                reads 0 and the eviction warning can never fire on that job.
-#   foreign      full and useless at once. This is what a restore-keys prefix
-#                matching another job's cache looks like from inside.
+#   outgrown     full and useless at once. This is what a build whose set is
+#                larger than the cap looks like: it evicts its own objects.
 #
 # ccache is stubbed on PATH, so the script under test runs unmodified.
 
@@ -61,7 +61,7 @@ chmod +x "$WORK/bin/ccache"
 export PATH="$WORK/bin:$PATH"
 
 # label|hits|miss|cleanups|size_kib|max_kib|max_human|expected|expected_fill
-# expected is one of: silent, evicted, hitrate, foreign
+# expected is one of: silent, evicted, hitrate, outgrown
 # expected_fill of "-" skips the fill assertion.
 CASES=(
   # Measured per build. 500M resolves to 488281 KiB, 1.5G to 1464843, 2G to 1953125.
@@ -70,7 +70,7 @@ CASES=(
   "jazzy-lint|553|1|0|104858|488281|500.0 MB|silent|21"
   "lyrical|384|0|0|136314|488281|500.0 MB|silent|27"
   "humble|272|139|2|91845|488281|500.0 MB|silent|18"
-  "foreign|42|369|219|482344|488281|500.0 MB|foreign|98"
+  "outgrown|42|369|219|482344|488281|500.0 MB|outgrown|98"
   # Same job, same numbers, on the ccache that omits the machine-readable max.
   "humble-old|272|139|2|91845||500.0M|silent|18"
   # Constructed. A full cache that is not evicting is doing its job; a step that
@@ -92,8 +92,8 @@ for row in "${CASES[@]}"; do
     "$SCRIPT" "$label"
   )
 
-  if grep -q "title=ccache is full of another build" <<<"$out"; then
-    actual=foreign
+  if grep -q "title=ccache is smaller than one build" <<<"$out"; then
+    actual=outgrown
   elif grep -q "title=ccache evicted during the build" <<<"$out"; then
     actual=evicted
   elif grep -q "title=ccache hit rate below" <<<"$out"; then
