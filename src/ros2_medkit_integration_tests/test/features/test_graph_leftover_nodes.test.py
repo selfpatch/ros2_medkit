@@ -50,6 +50,7 @@ from ros2_medkit_test_utils.graph_fixtures import (
     observed_enclaves,
     split_fqn,
     stop_process,
+    wait_departed,
     wait_observed,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
@@ -483,6 +484,10 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             ids & set(self._ids('apps')), set(),
             'the nodes left, but GET /apps kept listing some of them, so the gateway never read '
             'the graph without them')
+        still_listed = wait_departed(self.observer, fqns, PROCESS_EXIT_TIMEOUT_SEC)
+        self.assertEqual(
+            still_listed, [], 'the test process graph still lists these nodes after they left, '
+            'so a late sample sent now could be dropped with the departure')
         leftover.publish()
         self.assertTrue(leftover.wait_published(INJECTION_TIMEOUT_SEC), leftover.output())
         for fqn in fqns:

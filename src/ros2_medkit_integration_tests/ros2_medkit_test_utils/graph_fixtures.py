@@ -67,6 +67,19 @@ def wait_observed(node, fqn, predicate, timeout):
     return False
 
 
+def wait_departed(node, fqns, timeout):
+    """Wait until `node`'s graph lists none of `fqns`; return the ones it still lists.
+
+    A late discovery sample must reach a graph after the participant's departure did. One
+    that arrives first is filed under the participant that is still there, and the departure
+    then drops it with the rest, so that graph never shows the leftover.
+    """
+    deadline = time.monotonic() + timeout
+    for fqn in fqns:
+        wait_observed(node, fqn, lambda enclaves: not enclaves, deadline - time.monotonic())
+    return [fqn for fqn in fqns if observed_enclaves(node, fqn)]
+
+
 def stop_process(proc, timeout):
     """SIGTERM `proc` and wait for it, killing it if it outlives `timeout`."""
     if proc is None or proc.poll() is not None:
@@ -116,7 +129,27 @@ class _FixtureProcess:
         self.proc.stdin.flush()
 
     def output(self):
-        return ''.join(self._output)
+        """Return what the process printed, then whether it runs and where its threads wait."""
+        return f"{''.join(self._output) or '(no output)'}\n[ghost_node_injector {self.status()}]"
+
+    def status(self):
+        """Return the exit code, or each thread's name, state and kernel wait channel."""
+        code = self.proc.poll()
+        if code is not None:
+            return f'exited with code {code}'
+        threads = []
+        task_dir = f'/proc/{self.proc.pid}/task'
+        try:
+            for tid in sorted(os.listdir(task_dir), key=int):
+                with open(f'{task_dir}/{tid}/stat') as stat:
+                    name_end = stat.read().rpartition(')')
+                name = name_end[0].partition('(')[2]
+                state = name_end[2].split()[0]
+                with open(f'{task_dir}/{tid}/wchan') as wchan:
+                    threads.append(f'{name}:{state}:{wchan.read().strip() or "-"}')
+        except OSError as error:
+            threads.append(f'({error})')
+        return f'runs, pid {self.proc.pid}, threads {" ".join(threads)}'
 
     def stop(self, timeout=30.0):
         stop_process(self.proc, timeout)
