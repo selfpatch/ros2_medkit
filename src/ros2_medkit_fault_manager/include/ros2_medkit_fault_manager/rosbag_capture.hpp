@@ -214,6 +214,18 @@ class RosbagCapture {
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
 
+  /// Upper bound on how many extra faults one recording is registered for.
+  static constexpr size_t kMaxAttachedFaults = 32;
+
+  /// Most fault codes held in the pre-fault report window. A report for a new code
+  /// past it is not held (one warning per process). Together with
+  /// kMaxReportsPerCode and kMaxReportDescriptionBytes it bounds the report rings,
+  /// which live outside max_buffer_mb: about 128 x 64 x 1.2 KiB = 10 MiB at worst.
+  static constexpr size_t kMaxReportCodes = 128;
+
+  /// A report's description is cut to this many bytes in the bag.
+  static constexpr size_t kMaxReportDescriptionBytes = 1024;
+
   /// Record one raw report. Called for every report the node receives, before the
   /// fault manager acts on it, so the report that confirms a fault is already held
   /// when the capture flushes. Kept apart from the topic ring buffer: that buffer
@@ -562,6 +574,8 @@ class RosbagCapture {
   /// lock like buffer_mutex_: never held across another lock.
   mutable std::mutex reports_mutex_;
   std::map<std::string, std::deque<BufferedMessage>> report_rings_;
+  /// Set once a report was not held because of kMaxReportCodes (one warning).
+  std::atomic<bool> report_codes_capped_{false};
 
   /// Move every held report out, oldest first across all codes. Under reports_mutex_.
   std::deque<BufferedMessage> take_reports();
@@ -605,9 +619,6 @@ class RosbagCapture {
   /// Running state
   std::atomic<bool> running_{false};
 
-  /// Upper bound on how many extra faults one recording is registered for.
-  static constexpr size_t kMaxAttachedFaults = 32;
-
   /// Post-fault recording state
   FaultId current_fault_id_;
   std::string current_bag_path_;
@@ -615,6 +626,10 @@ class RosbagCapture {
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
   std::set<FaultId> attached_fault_ids_;
+  /// Faults confirmed inside the window past kMaxAttachedFaults: no row of their
+  /// own, but the recording has their records, so a repeat must not add more.
+  /// Same lock and lifetime as attached_fault_ids_.
+  std::set<FaultId> unattached_fault_ids_;
   /// Per code of the in-flight recording, primary and attached, the delete generation it read at
   /// its latest confirmation. Guarded by post_fault_timer_mutex_.
   core::DeleteGenerations recording_generations_;
