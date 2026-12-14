@@ -62,6 +62,13 @@ struct TriggerTopicSubscriberTestAccess {
   static Ros2SubscriptionExecutor * executor(TriggerTopicSubscriber & s) {
     return s.sub_exec_.load(std::memory_order_acquire);
   }
+  // Move the creation time of a pending handle back, so a test can put it on
+  // either side of the pending timeout without waiting.
+  static void age_pending(TriggerTopicSubscriber & s, const std::string & handle_key,
+                          std::chrono::steady_clock::duration by) {
+    std::lock_guard<std::mutex> lock(s.mutex_);
+    s.pending_.at(handle_key).created_at -= by;
+  }
 };
 
 }  // namespace ros2_medkit_gateway
@@ -209,30 +216,29 @@ TEST_F(TriggerTopicSubscriberTest, RetryTimerUsesTheGivenInterval) {
 }
 
 // A pending subscription whose topic never appears is dropped after the given
-// timeout, not after the 60 s default, and not before it.
+// timeout, not after the 60 s default, and not before it. The entry is aged by
+// hand, so the test does not wait. The timeout is 10 s, so the "not before"
+// check keeps a 1 s margin for a slow run between aging and the retry.
 TEST_F(TriggerTopicSubscriberTest, PendingGivesUpAfterTheGivenTimeout) {
   subscriber_->shutdown();
   subscriber_ =
-      std::make_unique<TriggerTopicSubscriber>(node_.get(), TriggerTopicSubscriber::kDefaultRetryInterval, 1s);
+      std::make_unique<TriggerTopicSubscriber>(node_.get(), TriggerTopicSubscriber::kDefaultRetryInterval, 10s);
   subscriber_->set_subscription_executor(sub_exec_.get());
 
-  const auto start = std::chrono::steady_clock::now();
   ASSERT_NO_THROW(subscriber_->subscribe("/trigger_sub_test_never_published", /*msg_type=*/"", "handle_never",
                                          [](const nlohmann::json & /*sample*/) {}));
   ASSERT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 1u);
 
-  // Drive the retry by hand until the handle is dropped. The deadline only
-  // catches a timeout that is not honoured (the 60 s default would never drop it).
-  const auto deadline = start + 10s;
-  while (TriggerTopicSubscriberTestAccess::pending_count(*subscriber_) != 0 &&
-         std::chrono::steady_clock::now() < deadline) {
-    TriggerTopicSubscriberTestAccess::run_retry(*subscriber_);
-    std::this_thread::sleep_for(50ms);
-  }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
+  // 9 s old: under the timeout, the retry keeps it pending.
+  TriggerTopicSubscriberTestAccess::age_pending(*subscriber_, "handle_never", 9s);
+  TriggerTopicSubscriberTestAccess::run_retry(*subscriber_);
+  EXPECT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 1u);
+
+  // Past 10 s (and far below the 60 s default): the retry drops it.
+  TriggerTopicSubscriberTestAccess::age_pending(*subscriber_, "handle_never", 1100ms);
+  TriggerTopicSubscriberTestAccess::run_retry(*subscriber_);
   EXPECT_EQ(TriggerTopicSubscriberTestAccess::pending_count(*subscriber_), 0u);
   EXPECT_EQ(TriggerTopicSubscriberTestAccess::live_count(*subscriber_), 0u);
-  EXPECT_GE(elapsed, std::chrono::nanoseconds(1s));
 }
 
 // A zero interval or timeout is refused at construction (the gateway clamps
