@@ -2335,7 +2335,8 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
       }
     }
     EXPECT_TRUE(inner_data_file) << "no finalized storage file inside the zero-message bag on " << format;
-    EXPECT_EQ(bag_message_count(row->file_path), 0) << "this bag is supposed to be the empty one on " << format;
+    // Empty of data: its only message is the /medkit/freeze_frame confirmation record.
+    EXPECT_EQ(bag_message_count(row->file_path), 1) << "this bag is supposed to be the empty one on " << format;
 
     // The row reports the span the RECORDING was open, not a span of content: a
     // window during which nothing was published is still a window that was
@@ -3780,5 +3781,131 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTime
   ASSERT_NE(report, order.end());
   EXPECT_NE(report, order.begin()) << "no probe message before the report";
   EXPECT_NE(std::next(report), order.end()) << "no probe message after the report";
+  capture.stop();
+}
+
+// ---------------------------------------------------------------------------
+// /medkit/freeze_frame: the confirmation record inside the recording
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
+  rosbag2_cpp::Reader reader;
+  reader.open(bag_path);
+  rclcpp::Serialization<std_msgs::msg::String> serializer;
+  std::vector<nlohmann::json> frames;
+  while (reader.has_next()) {
+    auto msg = reader.read_next();
+    if (msg->topic_name != RosbagCapture::kFreezeFrameTopic) {
+      continue;
+    }
+    rclcpp::SerializedMessage serialized(*msg->serialized_data);
+    std_msgs::msg::String text;
+    serializer.deserialize_message(&serialized, &text);
+    frames.push_back(nlohmann::json::parse(text.data));
+  }
+  return frames;
+}
+
+}  // namespace
+
+TEST_F(RosbagCaptureIntegrationTest, TheConfirmWritesTheFaultAndItsFreezeFrameIntoTheBag) {
+  // The snapshot capture of the same confirmation has stored the freeze-frame by the
+  // time the bag leg runs; the bag must carry it and the fault's state, so a copy
+  // taken off the robot needs no store to explain itself.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  rclcpp::Clock clock;
+  const int64_t reported_ns = clock.now().nanoseconds();
+  storage_->report_fault_event("FROZEN", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
+                               "motor overtemp", "/motor_driver", reported_ns,
+                               ros2_medkit_fault_manager::DebounceConfig{});
+  ros2_medkit_fault_manager::FreezeFrameData frame;
+  frame.fault_code = "FROZEN";
+  frame.data = R"({"/motor/temp":{"data":91.5}})";
+  frame.captured_at_ns = reported_ns + 1;
+  storage_->store_freeze_frame(frame);
+
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed("FROZEN");
+  ASSERT_TRUE(wait_for_row("FROZEN", std::chrono::seconds(5)));
+
+  auto frames = read_freeze_frames(storage_->get_rosbag_file("FROZEN")->file_path);
+  ASSERT_EQ(frames.size(), 1u);
+  const auto & f = frames[0];
+  EXPECT_EQ(f["fault_code"], "FROZEN");
+  EXPECT_GE(f["stamp_ns"].get<int64_t>(), reported_ns);
+  ASSERT_TRUE(f["fault"].is_object());
+  EXPECT_EQ(f["fault"]["severity"], ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR);
+  EXPECT_EQ(f["fault"]["description"], "motor overtemp");
+  EXPECT_EQ(f["fault"]["reporting_sources"], nlohmann::json::array({"/motor_driver"}));
+  EXPECT_EQ(f["freeze_frame"]["/motor/temp"]["data"], 91.5);
+  EXPECT_EQ(f["freeze_frame_captured_at_ns"], reported_ns + 1);
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AFaultWithoutStoredStateStillGetsItsRecordOnTheImmediatePath) {
+  // No store row, no freeze-frame, no post-roll: the record is written before the
+  // immediate path closes the writer, with the missing parts null.
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/freeze_probe", 10);
+  publish_for(pub, std::chrono::milliseconds(1200));
+  capture.on_fault_confirmed("BARE");
+  ASSERT_TRUE(wait_for_row("BARE", std::chrono::seconds(5)));
+
+  auto frames = read_freeze_frames(storage_->get_rosbag_file("BARE")->file_path);
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_EQ(frames[0]["fault_code"], "BARE");
+  EXPECT_TRUE(frames[0]["fault"].is_null());
+  EXPECT_TRUE(frames[0]["freeze_frame"].is_null());
+  EXPECT_TRUE(frames[0]["freeze_frame_captured_at_ns"].is_null());
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultGetsItsOwnRecordAndARepeatAddsNone) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.8;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  capture.on_fault_confirmed("FIRST");
+  capture.on_fault_confirmed("SECOND");
+  capture.on_fault_confirmed("FIRST");
+  capture.on_fault_confirmed("SECOND");
+  ASSERT_TRUE(wait_for_row("SECOND", std::chrono::seconds(5)));
+
+  auto frames = read_freeze_frames(storage_->get_rosbag_file("FIRST")->file_path);
+  ASSERT_EQ(frames.size(), 2u);
+  EXPECT_EQ(frames[0]["fault_code"], "FIRST");
+  EXPECT_EQ(frames[1]["fault_code"], "SECOND");
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AFailingFaultReadStillWritesTheRecord) {
+  auto failing = std::make_unique<RosbagFaultLookupFailingStorage>();
+  auto * failing_storage = failing.get();
+  storage_ = std::move(failing);
+  ros2_medkit_fault_manager::FreezeFrameData frame;
+  frame.fault_code = "UNREAD";
+  frame.data = R"({"/t":1})";
+  frame.captured_at_ns = 7;
+  failing_storage->store_freeze_frame(frame);
+
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), failing_storage, rosbag_config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed("UNREAD");
+  ASSERT_TRUE(wait_for_row("UNREAD", std::chrono::seconds(5)));
+
+  auto frames = read_freeze_frames(storage_->get_rosbag_file("UNREAD")->file_path);
+  ASSERT_EQ(frames.size(), 1u);
+  EXPECT_TRUE(frames[0]["fault"].is_null());
+  EXPECT_EQ(frames[0]["freeze_frame"]["/t"], 1);
   capture.stop();
 }

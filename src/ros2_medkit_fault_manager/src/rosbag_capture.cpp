@@ -444,6 +444,12 @@ bool RosbagCapture::is_current_recording_primary(const std::string & fault_code)
   return recording_post_fault_.load() && fault_code == current_fault_code_;
 }
 
+bool RosbagCapture::is_in_current_recording(const std::string & fault_code) const {
+  std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+  return recording_post_fault_.load() &&
+         (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0);
+}
+
 bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
                                                const std::set<std::string> & entity_topics) {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
@@ -517,12 +523,28 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   if (config_.topics == "entity" && !is_current_recording_primary(fault_code)) {
     entity_topics = compute_entity_topics(fault_code);
   }
+  // Same reason: it reads the store. A level-triggered reporter re-confirms a fault
+  // the running recording already serves for as long as it fails; that recording has
+  // its record, so a repeat costs no store read and adds no duplicate.
+  std::optional<BufferedMessage> freeze_frame;
+  if (!is_in_current_recording(fault_code)) {
+    freeze_frame = make_freeze_frame_message(fault_code);
+  }
+  auto write_freeze_frame = [this, &freeze_frame]() {
+    if (freeze_frame) {
+      write_to_active_writer(freeze_frame->topic, freeze_frame->message_type, freeze_frame->timestamp_ns,
+                             freeze_frame->serialized_data->get_rcl_serialized_message());
+    }
+  };
 
   // Faults arrive in bursts from one root cause, so a confirmation landing inside
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
   if (attach_to_active_recording(fault_code, entity_topics)) {
+    // Its confirmation record goes into the bag it now shares. If the window closed
+    // since, the write is a no-op and only this record is missing.
+    write_freeze_frame();
     return;
   }
 
@@ -578,6 +600,10 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
       RCLCPP_WARN(node_->get_logger(), "Failed to create bag file for fault '%s'", fault_code.c_str());
       return;
   }
+
+  // The writer is open on every path that reaches here. Written directly, not
+  // through the flush, so it is never history and never entity-filtered.
+  write_freeze_frame();
 
   // If duration_after_sec > 0, continue recording
   if (config_.duration_after_sec > 0.0) {
@@ -957,6 +983,54 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
     }
     it = r.empty() ? report_rings_.erase(it) : std::next(it);
   }
+}
+
+BufferedMessage RosbagCapture::make_freeze_frame_message(const std::string & fault_code) const {
+  const int64_t timestamp_ns = get_wall_clock_ns();
+  nlohmann::json body = {{"fault_code", fault_code},
+                         {"stamp_ns", timestamp_ns},
+                         {"fault", nullptr},
+                         {"freeze_frame", nullptr},
+                         {"freeze_frame_captured_at_ns", nullptr}};
+  // Each part on its own: a store that fails one read still leaves the other, and
+  // the record itself (code + confirm time) is worth writing either way.
+  try {
+    if (auto fault = storage_->get_fault(fault_code)) {
+      body["fault"] = {{"severity", fault->severity},
+                       {"description", fault->description},
+                       {"status", fault->status},
+                       {"first_occurred_ns", fault->first_occurred_ns},
+                       {"last_occurred_ns", fault->last_occurred_ns},
+                       {"last_passed_ns", fault->last_passed_ns},
+                       {"occurrence_count", fault->occurrence_count},
+                       {"reporting_sources", fault->reporting_sources}};
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Freeze-frame record for '%s': fault read failed: %s", fault_code.c_str(),
+                e.what());
+  }
+  try {
+    if (auto frame = storage_->get_freeze_frame(fault_code)) {
+      body["freeze_frame"] = nlohmann::json::parse(frame->data);
+      body["freeze_frame_captured_at_ns"] = frame->captured_at_ns;
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Freeze-frame record for '%s': freeze-frame read failed: %s", fault_code.c_str(),
+                e.what());
+  }
+
+  std_msgs::msg::String text;
+  text.data = body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  auto serialized = std::make_shared<rclcpp::SerializedMessage>();
+  static const rclcpp::Serialization<std_msgs::msg::String> serializer;
+  serializer.serialize_message(&text, serialized.get());
+
+  BufferedMessage msg;
+  msg.topic = kFreezeFrameTopic;
+  msg.message_type = "std_msgs/msg/String";
+  msg.serialized_data = std::move(serialized);
+  msg.timestamp_ns = timestamp_ns;
+  return msg;
 }
 
 std::deque<BufferedMessage> RosbagCapture::take_reports() {

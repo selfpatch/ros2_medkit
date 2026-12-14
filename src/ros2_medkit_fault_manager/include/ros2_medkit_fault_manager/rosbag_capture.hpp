@@ -140,6 +140,14 @@ class RosbagCapture {
   /// steady fault) survives, and it sits on the same timeline as the sensor data.
   static constexpr const char * kFaultEventsTopic = "/medkit/fault_events";
 
+  /// Topic of the confirmation record in every recording: one std_msgs/msg/String per
+  /// confirmation the recording serves (its own fault and each fault attached to it),
+  /// JSON {fault_code, stamp_ns, fault: {...} | null, freeze_frame: {topic: value} |
+  /// null, freeze_frame_captured_at_ns}. Read from the fault store at confirm time,
+  /// after the snapshot capture of the same confirmation wrote its freeze-frame, so a
+  /// bag copied off the robot carries the fault's state without the store.
+  static constexpr const char * kFreezeFrameTopic = "/medkit/freeze_frame";
+
   /// Most reports kept per fault code in the pre-fault window, so one flapping
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
@@ -467,6 +475,15 @@ class RosbagCapture {
 
   /// Move every held report out, oldest first across all codes. Under reports_mutex_.
   std::deque<BufferedMessage> take_reports();
+
+  /// Build the kFreezeFrameTopic message for @p fault_code from the fault store,
+  /// stamped now. Reads the store, so call it before taking any lock. A store
+  /// failure leaves the failing part null rather than dropping the message.
+  BufferedMessage make_freeze_frame_message(const std::string & fault_code) const;
+
+  /// Whether the running post-fault recording already serves @p fault_code, as its
+  /// own fault or an attached one. Takes post_fault_timer_mutex_.
+  bool is_in_current_recording(const std::string & fault_code) const;
 
   /// Write one message to active_writer_. Caller must not hold writer_mutex_. Used
   /// by the post-fault paths. @return false when no writer is open (the window
