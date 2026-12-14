@@ -63,7 +63,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 from rcl_interfaces.srv import SetParameters
@@ -106,9 +105,6 @@ HEALTHY_PUBLISH_RATE_HZ = 2.0
 # and ~5s "error"/"metrics_stale" (empirically confirmed against the real
 # greenwave_monitor binary - see the module docstring).
 STALE_PUBLISH_RATE_HZ = 0.1
-
-# Demo nodes start on this timer.
-DEMO_DELAY_SEC = 2.0
 
 
 def _get_graph_plugin_path():
@@ -176,8 +172,6 @@ def generate_test_description():
     plugin_path = _get_graph_plugin_path()
 
     demo_pair = create_demo_nodes(['temp_sensor', 'temp_monitor'])
-    demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_pair)
-
     # Starts with no topics; setUpClass adds PRIMARY_TOPIC once the demo
     # publisher exists (see create_greenwave_node's docstring).
     greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
@@ -199,7 +193,7 @@ def generate_test_description():
 
     launch_description = LaunchDescription([
         gateway_node,
-        demo_timer,
+        *demo_pair,
         greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])

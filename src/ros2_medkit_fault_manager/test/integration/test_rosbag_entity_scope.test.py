@@ -141,15 +141,12 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
-    delayed_fault_manager = launch.actions.TimerAction(
-        period=8.0,
-        actions=[fault_manager_node],
-    )
-
     return (
         LaunchDescription([
             publishers,
-            delayed_fault_manager,
+            # Starts with the publishers: in 'entity' mode the fault manager
+            # looks for new topics every 500 ms for as long as it runs.
+            fault_manager_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'fault_manager_node': fault_manager_node, 'publishers': publishers},
