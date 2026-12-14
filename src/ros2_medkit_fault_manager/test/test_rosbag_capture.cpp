@@ -2335,8 +2335,9 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
       }
     }
     EXPECT_TRUE(inner_data_file) << "no finalized storage file inside the zero-message bag on " << format;
-    // Empty of data: its only message is the /medkit/freeze_frame confirmation record.
-    EXPECT_EQ(bag_message_count(row->file_path), 1) << "this bag is supposed to be the empty one on " << format;
+    // Empty of data: its only messages are the /medkit/freeze_frame confirmation
+    // record and the /medkit/topology snapshots at confirm and at window end.
+    EXPECT_EQ(bag_message_count(row->file_path), 3) << "this bag is supposed to be the empty one on " << format;
 
     // The row reports the span the RECORDING was open, not a span of content: a
     // window during which nothing was published is still a window that was
@@ -3790,14 +3791,14 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTime
 
 namespace {
 
-std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
+std::vector<nlohmann::json> read_json_channel(const std::string & bag_path, const std::string & topic) {
   rosbag2_cpp::Reader reader;
   reader.open(bag_path);
   rclcpp::Serialization<std_msgs::msg::String> serializer;
   std::vector<nlohmann::json> frames;
   while (reader.has_next()) {
     auto msg = reader.read_next();
-    if (msg->topic_name != RosbagCapture::kFreezeFrameTopic) {
+    if (msg->topic_name != topic) {
       continue;
     }
     rclcpp::SerializedMessage serialized(*msg->serialized_data);
@@ -3806,6 +3807,10 @@ std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
     frames.push_back(nlohmann::json::parse(text.data));
   }
   return frames;
+}
+
+std::vector<nlohmann::json> read_freeze_frames(const std::string & bag_path) {
+  return read_json_channel(bag_path, RosbagCapture::kFreezeFrameTopic);
 }
 
 }  // namespace
@@ -3907,5 +3912,106 @@ TEST_F(RosbagCaptureIntegrationTest, AFailingFaultReadStillWritesTheRecord) {
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_TRUE(frames[0]["fault"].is_null());
   EXPECT_EQ(frames[0]["freeze_frame"]["/t"], 1);
+  capture.stop();
+}
+
+// ---------------------------------------------------------------------------
+// /medkit/topology: the graph at confirm time and at window end
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool topology_has_node(const nlohmann::json & topology, const std::string & fqn) {
+  for (const auto & node : topology["nodes"]) {
+    if (node["name"] == fqn) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeThatLeftBeforeTheWindowEnd) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 1.5;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/topo_probe_data", 10);
+  publish_for(pub, std::chrono::milliseconds(300));
+
+  auto probe = std::make_shared<rclcpp::Node>("topo_probe", "/robot");
+  auto probe_pub = probe->create_publisher<std_msgs::msg::String>("/robot/probe_out", 10);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto names = node_->get_node_names();
+  while (std::find(names.begin(), names.end(), "/robot/topo_probe") == names.end() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    names = node_->get_node_names();
+  }
+  ASSERT_NE(std::find(names.begin(), names.end(), "/robot/topo_probe"), names.end());
+
+  capture.on_fault_confirmed("TOPO");
+  probe_pub.reset();
+  probe.reset();
+  ASSERT_TRUE(wait_for_row("TOPO", std::chrono::seconds(10)));
+
+  auto snaps = read_json_channel(storage_->get_rosbag_file("TOPO")->file_path, RosbagCapture::kTopologyTopic);
+  ASSERT_EQ(snaps.size(), 2u);
+  EXPECT_EQ(snaps[0]["phase"], "confirm");
+  EXPECT_EQ(snaps[1]["phase"], "window_end");
+  EXPECT_EQ(snaps[0]["fault_code"], "TOPO");
+  EXPECT_EQ(snaps[1]["fault_code"], "TOPO");
+  EXPECT_LT(snaps[0]["stamp_ns"].get<int64_t>(), snaps[1]["stamp_ns"].get<int64_t>());
+
+  ASSERT_TRUE(topology_has_node(snaps[0], "/robot/topo_probe"));
+  for (const auto & node : snaps[0]["nodes"]) {
+    if (node["name"] == "/robot/topo_probe") {
+      EXPECT_NE(std::find(node["publishers"].begin(), node["publishers"].end(), "/robot/probe_out"),
+                node["publishers"].end());
+    }
+  }
+  EXPECT_EQ(snaps[0]["topics"]["/topo_probe_data"], nlohmann::json::array({"std_msgs/msg/String"}));
+  EXPECT_FALSE(topology_has_node(snaps[1], "/robot/topo_probe")) << "the node left during the window";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, TheImmediatePathWritesOnlyTheConfirmTopology) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/topo_now", 10);
+  publish_for(pub, std::chrono::milliseconds(1200));
+  capture.on_fault_confirmed("NOW");
+  ASSERT_TRUE(wait_for_row("NOW", std::chrono::seconds(5)));
+
+  auto snaps = read_json_channel(storage_->get_rosbag_file("NOW")->file_path, RosbagCapture::kTopologyTopic);
+  ASSERT_EQ(snaps.size(), 1u);
+  EXPECT_EQ(snaps[0]["phase"], "confirm");
+  EXPECT_TRUE(topology_has_node(snaps[0], node_->get_fully_qualified_name()));
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultAddsAConfirmTopologyAndTheWindowEndOneNamesTheOwner) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.8;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  capture.on_fault_confirmed("OWNER");
+  capture.on_fault_confirmed("JOINER");
+  capture.on_fault_confirmed("OWNER");
+  capture.on_fault_confirmed("JOINER");
+  ASSERT_TRUE(wait_for_row("JOINER", std::chrono::seconds(5)));
+
+  auto snaps = read_json_channel(storage_->get_rosbag_file("OWNER")->file_path, RosbagCapture::kTopologyTopic);
+  ASSERT_EQ(snaps.size(), 3u);
+  EXPECT_EQ(snaps[0]["fault_code"], "OWNER");
+  EXPECT_EQ(snaps[0]["phase"], "confirm");
+  EXPECT_EQ(snaps[1]["fault_code"], "JOINER");
+  EXPECT_EQ(snaps[1]["phase"], "confirm");
+  EXPECT_EQ(snaps[2]["fault_code"], "OWNER");
+  EXPECT_EQ(snaps[2]["phase"], "window_end");
   capture.stop();
 }

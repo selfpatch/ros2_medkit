@@ -148,6 +148,14 @@ class RosbagCapture {
   /// bag copied off the robot carries the fault's state without the store.
   static constexpr const char * kFreezeFrameTopic = "/medkit/freeze_frame";
 
+  /// Topic of the ROS graph snapshot in every recording: one std_msgs/msg/String
+  /// beside each confirmation record (phase "confirm") and one when the post-fault
+  /// window closes (phase "window_end"), JSON {fault_code, phase, stamp_ns, nodes:
+  /// [{name, publishers, subscribers, services}], topics: {name: [types]}}. Taken
+  /// from the fault manager's own graph view, so a bag read offline shows which
+  /// nodes were up, and which went away during the window.
+  static constexpr const char * kTopologyTopic = "/medkit/topology";
+
   /// Most reports kept per fault code in the pre-fault window, so one flapping
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
@@ -490,6 +498,15 @@ class RosbagCapture {
   /// closed between the caller's check and the write).
   bool write_to_active_writer(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
                               const rcl_serialized_message_t & msg);
+
+  /// write_to_active_writer() for a caller that already holds writer_mutex_.
+  bool write_to_active_writer_locked(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
+                                     const rcl_serialized_message_t & msg);
+
+  /// Build the kTopologyTopic message for @p fault_code, stamped now. Enumerates
+  /// the ROS graph, so call it before taking any lock. A node that leaves while it
+  /// is read is listed with what could be read of it.
+  BufferedMessage make_topology_message(const std::string & fault_code, const char * phase) const;
 
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).

@@ -526,14 +526,19 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   // Same reason: it reads the store. A level-triggered reporter re-confirms a fault
   // the running recording already serves for as long as it fails; that recording has
   // its record, so a repeat costs no store read and adds no duplicate.
+  // The graph snapshot goes with it, on the same terms (it enumerates the graph).
   std::optional<BufferedMessage> freeze_frame;
+  std::optional<BufferedMessage> topology;
   if (!is_in_current_recording(fault_code)) {
     freeze_frame = make_freeze_frame_message(fault_code);
+    topology = make_topology_message(fault_code, "confirm");
   }
-  auto write_freeze_frame = [this, &freeze_frame]() {
-    if (freeze_frame) {
-      write_to_active_writer(freeze_frame->topic, freeze_frame->message_type, freeze_frame->timestamp_ns,
-                             freeze_frame->serialized_data->get_rcl_serialized_message());
+  auto write_freeze_frame = [this, &freeze_frame, &topology]() {
+    for (const auto * record : {&freeze_frame, &topology}) {
+      if (*record) {
+        write_to_active_writer((*record)->topic, (*record)->message_type, (*record)->timestamp_ns,
+                               (*record)->serialized_data->get_rcl_serialized_message());
+      }
     }
   };
 
@@ -911,6 +916,11 @@ void RosbagCapture::message_callback(const std::string & topic, const std::strin
 bool RosbagCapture::write_to_active_writer(const std::string & topic, const std::string & msg_type,
                                            int64_t timestamp_ns, const rcl_serialized_message_t & msg) {
   std::lock_guard<std::mutex> wlock(writer_mutex_);
+  return write_to_active_writer_locked(topic, msg_type, timestamp_ns, msg);
+}
+
+bool RosbagCapture::write_to_active_writer_locked(const std::string & topic, const std::string & msg_type,
+                                                  int64_t timestamp_ns, const rcl_serialized_message_t & msg) {
   if (!active_writer_) {
     return false;
   }
@@ -1027,6 +1037,66 @@ BufferedMessage RosbagCapture::make_freeze_frame_message(const std::string & fau
 
   BufferedMessage msg;
   msg.topic = kFreezeFrameTopic;
+  msg.message_type = "std_msgs/msg/String";
+  msg.serialized_data = std::move(serialized);
+  msg.timestamp_ns = timestamp_ns;
+  return msg;
+}
+
+BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_code, const char * phase) const {
+  const int64_t timestamp_ns = get_wall_clock_ns();
+  auto graph = node_->get_node_graph_interface();
+  auto names_of = [](const std::map<std::string, std::vector<std::string>> & by_name) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto & entry : by_name) {
+      out.push_back(entry.first);
+    }
+    return out;
+  };
+  nlohmann::json nodes = nlohmann::json::array();
+  nlohmann::json topics = nlohmann::json::object();
+  // Each graph read on its own: a node can leave between the listing and the
+  // per-node reads, and rcl throws for a node it no longer knows.
+  try {
+    for (const auto & [name, ns] : graph->get_node_names_and_namespaces()) {
+      nlohmann::json node = {{"name", ns == "/" ? "/" + name : ns + "/" + name},
+                             {"publishers", nlohmann::json::array()},
+                             {"subscribers", nlohmann::json::array()},
+                             {"services", nlohmann::json::array()}};
+      try {
+        node["publishers"] = names_of(graph->get_publisher_names_and_types_by_node(name, ns));
+        node["subscribers"] = names_of(graph->get_subscriber_names_and_types_by_node(name, ns));
+        node["services"] = names_of(graph->get_service_names_and_types_by_node(name, ns));
+      } catch (const std::exception &) {
+        // Left with what was read before the node went away.
+      }
+      nodes.push_back(std::move(node));
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Topology record for '%s': node listing failed: %s", fault_code.c_str(), e.what());
+  }
+  try {
+    for (const auto & [topic, types] : graph->get_topic_names_and_types()) {
+      topics[topic] = types;
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Topology record for '%s': topic listing failed: %s", fault_code.c_str(),
+                e.what());
+  }
+  nlohmann::json body = {{"fault_code", fault_code},
+                         {"phase", phase},
+                         {"stamp_ns", timestamp_ns},
+                         {"nodes", std::move(nodes)},
+                         {"topics", std::move(topics)}};
+
+  std_msgs::msg::String text;
+  text.data = body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  auto serialized = std::make_shared<rclcpp::SerializedMessage>();
+  static const rclcpp::Serialization<std_msgs::msg::String> serializer;
+  serializer.serialize_message(&text, serialized.get());
+
+  BufferedMessage msg;
+  msg.topic = kTopologyTopic;
   msg.message_type = "std_msgs/msg/String";
   msg.serialized_data = std::move(serialized);
   msg.timestamp_ns = timestamp_ns;
@@ -1891,6 +1961,22 @@ void RosbagCapture::finalize_post_fault_recording() {
   int64_t started_at_ns = 0;
   double recording_span_sec = 0.0;
   std::unique_ptr<rosbag2_cpp::Writer> closing_writer;
+  // The window-end graph snapshot, built before the lock: enumerating the graph
+  // under post_fault_timer_mutex_ would hold off every confirmation meanwhile.
+  // Written below only if the recording it was built for is still the one being
+  // closed: stop() and the timer can both get here, and the loser may find the
+  // next recording in place by the time it takes the lock.
+  std::optional<BufferedMessage> window_end_topology;
+  std::string topology_bag_path;
+  if (recording_post_fault_.load()) {
+    std::string code;
+    {
+      std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+      code = current_fault_code_;
+      topology_bag_path = current_bag_path_;
+    }
+    window_end_topology = make_topology_message(code, "window_end");
+  }
   {
     std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
     if (!recording_post_fault_.load()) {
@@ -1918,6 +2004,13 @@ void RosbagCapture::finalize_post_fault_recording() {
       // row for the empty bag it produced. Which is #574 again, now as a race and
       // with a row that lies about it.
       std::lock_guard<std::mutex> wlock(writer_mutex_);
+      // Last message of the window, written while the writer is still this
+      // recording's and before the guard lets the next one in.
+      if (window_end_topology && topology_bag_path == bag_path) {
+        write_to_active_writer_locked(window_end_topology->topic, window_end_topology->message_type,
+                                      window_end_topology->timestamp_ns,
+                                      window_end_topology->serialized_data->get_rcl_serialized_message());
+      }
       closing_writer = std::move(active_writer_);
       created_topics_.clear();
       // Measured here, with the writer already out of reach of message_callback, and
