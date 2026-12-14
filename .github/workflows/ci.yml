@@ -818,12 +818,7 @@ jobs:
             select: >-
               --packages-skip ros2_medkit_opcua ros2_medkit_integration_tests
               ros2_medkit_graph_watchdog ros2_medkit_gateway ros2_medkit_fault_manager
-    # Left at 90 deliberately. Measured on the first sharded run: the worst shard
-    # (graph-watchdog) took 3046s, then integration 2663s, gateway 2041s and rest
-    # 1462s, against 86-90 minutes serial before. Those are with every shard's
-    # tests serial; since the two long shards run 4 at a time, their test steps
-    # measured 6.6 and 8.7 min against 28.1 and 31.6 serial, on one fork run.
-    # Lower the cap once a few main runs agree, not from one sample. Note the margin guard in
+    # Left at 90 until a few main runs show the new shard times. Note the margin guard in
     # build-and-test does NOT run here: this job caps the job rather than a step,
     # and a job-level kill stops every remaining step, `if: always()` included, so
     # there is nothing a guard could report.
