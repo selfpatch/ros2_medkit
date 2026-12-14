@@ -535,3 +535,36 @@ published, the writer is being created - directory creation plus a storage-backe
 Messages arriving in that interval take the buffering path rather than the new bag, so a
 post-fault-only recording can miss its first few milliseconds. They are not lost; they
 stay in the ring buffer and serve the next fault as pre-history.
+
+The ``/medkit/*`` channels
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A recording copied off the robot has to explain itself without the fault store, so the
+fault manager writes its own context into the bag next to the captured topics, as
+``std_msgs/msg/String`` messages with a JSON payload (decodable by any MCAP or rosbag2
+reader without medkit's message packages):
+
+- ``/medkit/config``: once per recording, written inside
+  ``open_bag_writer()`` under ``writer_mutex_`` right after the writer is published, so
+  every path that opens a bag gets exactly one. Built before the plugin lock (it reads the
+  node's parameters).
+- ``/medkit/fault_events``: raw reports. ``record_fault_report()`` is called from
+  ``handle_report_fault`` before ``core_->report()``, so the confirming report is held
+  when the capture flushes. They live in their own per-code ring (``kMaxReportsPerCode``,
+  aged to ``duration_sec``), not the topic buffer: that buffer drops oldest first under
+  ``max_buffer_mb`` and is empty until a lazy capture starts. Inside a window they are
+  written straight to the bag. Reports alone are not history: an empty topic buffer is
+  still ``kEmptyBuffer``, and reports do not move a recording's history start.
+- ``/medkit/freeze_frame`` and ``/medkit/topology`` (phase ``confirm``): one each per
+  confirmation the recording serves, the owner's and each attached fault's, built from
+  the store and the graph before any lock. A repeat confirmation of a fault the running
+  recording already serves adds neither.
+- ``/medkit/topology`` (phase ``window_end``): built in
+  ``finalize_post_fault_recording()`` before the locks and written under
+  ``writer_mutex_`` just before the writer changes hands. Written only if
+  ``current_bag_path_`` is still the bag it was built for: ``stop()`` and the timer can
+  both reach the finalise, and the loser may find the next recording in place.
+
+These channels bypass the entity topic filter: they are the fault's own context. Readers
+that reason about the captured topics only (the boundary launch tests) skip ``/medkit/``.
+

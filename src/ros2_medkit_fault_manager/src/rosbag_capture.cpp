@@ -32,6 +32,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <rclcpp/serialization.hpp>
+#include <rmw/rmw.h>
 #include <rosbag2_cpp/writer.hpp>
 #include <rosbag2_storage/storage_options.hpp>
 #include <set>
@@ -1103,6 +1104,83 @@ BufferedMessage RosbagCapture::make_topology_message(const std::string & fault_c
   return msg;
 }
 
+namespace {
+
+nlohmann::json parameter_to_json(const rclcpp::ParameterValue & value) {
+  switch (value.get_type()) {
+    case rclcpp::ParameterType::PARAMETER_BOOL:
+      return value.get<bool>();
+    case rclcpp::ParameterType::PARAMETER_INTEGER:
+      return value.get<int64_t>();
+    case rclcpp::ParameterType::PARAMETER_DOUBLE:
+      return value.get<double>();
+    case rclcpp::ParameterType::PARAMETER_STRING:
+      return value.get<std::string>();
+    case rclcpp::ParameterType::PARAMETER_BYTE_ARRAY:
+      return value.get<std::vector<uint8_t>>();
+    case rclcpp::ParameterType::PARAMETER_BOOL_ARRAY:
+      return value.get<std::vector<bool>>();
+    case rclcpp::ParameterType::PARAMETER_INTEGER_ARRAY:
+      return value.get<std::vector<int64_t>>();
+    case rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY:
+      return value.get<std::vector<double>>();
+    case rclcpp::ParameterType::PARAMETER_STRING_ARRAY:
+      return value.get<std::vector<std::string>>();
+    case rclcpp::ParameterType::PARAMETER_NOT_SET:
+    default:
+      return nullptr;
+  }
+}
+
+}  // namespace
+
+BufferedMessage RosbagCapture::make_config_message(const std::string & fault_code) const {
+  const int64_t timestamp_ns = get_wall_clock_ns();
+  const char * distro = std::getenv("ROS_DISTRO");
+  const char * rmw = rmw_get_implementation_identifier();
+  nlohmann::json body = {{"fault_code", fault_code},
+                         {"stamp_ns", timestamp_ns},
+                         {"node", node_->get_fully_qualified_name()},
+                         {"versions",
+                          {{"ros2_medkit_fault_manager", MEDKIT_FAULT_MANAGER_VERSION},
+                           {"ros_distro", distro ? nlohmann::json(distro) : nlohmann::json(nullptr)},
+                           {"rmw", rmw ? nlohmann::json(rmw) : nlohmann::json(nullptr)}}},
+                         {"rosbag",
+                          {{"duration_sec", config_.duration_sec},
+                           {"duration_after_sec", config_.duration_after_sec},
+                           {"topics", config_.topics},
+                           {"include_topics", config_.include_topics},
+                           {"exclude_topics", config_.exclude_topics},
+                           {"exclude_sensor_topics", config_.exclude_sensor_topics},
+                           {"lazy_start", config_.lazy_start},
+                           {"format", config_.format},
+                           {"max_buffer_mb", config_.max_buffer_mb},
+                           {"max_bag_size_mb", config_.max_bag_size_mb},
+                           {"max_total_storage_mb", config_.max_total_storage_mb}}},
+                         {"parameters", nlohmann::json::object()}};
+  try {
+    const auto listed = node_->list_parameters({}, rcl_interfaces::srv::ListParameters::Request::DEPTH_RECURSIVE);
+    for (const auto & param : node_->get_parameters(listed.names)) {
+      body["parameters"][param.get_name()] = parameter_to_json(param.get_parameter_value());
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Config record for '%s': parameter read failed: %s", fault_code.c_str(), e.what());
+  }
+
+  std_msgs::msg::String text;
+  text.data = body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  auto serialized = std::make_shared<rclcpp::SerializedMessage>();
+  static const rclcpp::Serialization<std_msgs::msg::String> serializer;
+  serializer.serialize_message(&text, serialized.get());
+
+  BufferedMessage msg;
+  msg.topic = kConfigTopic;
+  msg.message_type = "std_msgs/msg/String";
+  msg.serialized_data = std::move(serialized);
+  msg.timestamp_ns = timestamp_ns;
+  return msg;
+}
+
 std::deque<BufferedMessage> RosbagCapture::take_reports() {
   // The rings age out only when the next report arrives, so cut to the window here.
   const int64_t cutoff_ns = get_wall_clock_ns() - static_cast<int64_t>(config_.duration_sec * 1e9);
@@ -1419,6 +1497,9 @@ void RosbagCapture::discard_active_writer(const std::string & bag_path) {
 }
 
 std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fault_code) {
+  // Built first: it reads the node's parameters, which must not happen under the
+  // plugin lock or writer_mutex_ taken below.
+  const auto config_record = make_config_message(fault_code);
   auto claimed = generate_bag_path(fault_code);
   if (!claimed) {
     RCLCPP_ERROR(node_->get_logger(), "No free bag path for fault '%s'", fault_code.c_str());
@@ -1453,6 +1534,9 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     std::lock_guard<std::mutex> wlock(writer_mutex_);
     active_writer_ = std::move(writer);
     created_topics_.clear();
+    // Once per recording: every path that opens one comes through here.
+    write_to_active_writer_locked(config_record.topic, config_record.message_type, config_record.timestamp_ns,
+                                  config_record.serialized_data->get_rcl_serialized_message());
     return bag_path;
 
   } catch (const std::exception & e) {

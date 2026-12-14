@@ -2335,9 +2335,10 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
       }
     }
     EXPECT_TRUE(inner_data_file) << "no finalized storage file inside the zero-message bag on " << format;
-    // Empty of data: its only messages are the /medkit/freeze_frame confirmation
-    // record and the /medkit/topology snapshots at confirm and at window end.
-    EXPECT_EQ(bag_message_count(row->file_path), 3) << "this bag is supposed to be the empty one on " << format;
+    // Empty of data: its only messages are the /medkit/config record, the
+    // /medkit/freeze_frame confirmation record and the /medkit/topology snapshots
+    // at confirm and at window end.
+    EXPECT_EQ(bag_message_count(row->file_path), 4) << "this bag is supposed to be the empty one on " << format;
 
     // The row reports the span the RECORDING was open, not a span of content: a
     // window during which nothing was published is still a window that was
@@ -4013,5 +4014,52 @@ TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultAddsAConfirmTopologyAndTheWi
   EXPECT_EQ(snaps[1]["phase"], "confirm");
   EXPECT_EQ(snaps[2]["fault_code"], "OWNER");
   EXPECT_EQ(snaps[2]["phase"], "window_end");
+  capture.stop();
+}
+
+// ---------------------------------------------------------------------------
+// /medkit/config: how the recording was made, once per bag
+// ---------------------------------------------------------------------------
+
+TEST_F(RosbagCaptureIntegrationTest, EveryBagStartsWithOneConfigRecord) {
+  node_->declare_parameter("probe.window_sec", 2.5);
+  node_->declare_parameter("probe.names", std::vector<std::string>{"a", "b"});
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.5;
+  rosbag_config.topics = "all";
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  auto pub = node_->create_publisher<std_msgs::msg::String>("/config_probe", 10);
+  publish_for(pub, std::chrono::milliseconds(300));
+  capture.on_fault_confirmed("CONF");
+  capture.on_fault_confirmed("CONF_ATTACHED");
+  ASSERT_TRUE(wait_for_row("CONF_ATTACHED", std::chrono::seconds(5)));
+  const auto bag_path = storage_->get_rosbag_file("CONF")->file_path;
+
+  auto configs = read_json_channel(bag_path, RosbagCapture::kConfigTopic);
+  ASSERT_EQ(configs.size(), 1u) << "one per bag, not one per attached fault";
+  const auto & c = configs[0];
+  EXPECT_EQ(c["fault_code"], "CONF");
+  EXPECT_EQ(c["node"], node_->get_fully_qualified_name());
+  EXPECT_FALSE(c["versions"]["ros2_medkit_fault_manager"].get<std::string>().empty());
+  EXPECT_TRUE(c["versions"]["rmw"].is_string());
+  EXPECT_EQ(c["rosbag"]["topics"], "all");
+  EXPECT_EQ(c["rosbag"]["duration_after_sec"], 0.5);
+  EXPECT_EQ(c["parameters"]["probe.window_sec"], 2.5);
+  EXPECT_EQ(c["parameters"]["probe.names"], nlohmann::json::array({"a", "b"}));
+
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, APostFaultOnlyBagAlsoGetsItsConfigRecord) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed("EMPTY_CONF");
+  ASSERT_TRUE(wait_for_row("EMPTY_CONF", std::chrono::seconds(5)));
+  auto configs = read_json_channel(storage_->get_rosbag_file("EMPTY_CONF")->file_path, RosbagCapture::kConfigTopic);
+  ASSERT_EQ(configs.size(), 1u);
+  EXPECT_EQ(configs[0]["fault_code"], "EMPTY_CONF");
   capture.stop();
 }

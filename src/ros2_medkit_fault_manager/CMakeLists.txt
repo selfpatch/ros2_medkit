@@ -135,6 +135,11 @@ add_library(fault_manager_lib STATIC
   ${FAULT_MANAGER_FILES}
 )
 
+# The package version goes into every recording's /medkit/config record.
+ament_package_xml()
+target_compile_definitions(fault_manager_lib PRIVATE
+  MEDKIT_FAULT_MANAGER_VERSION="${ros2_medkit_fault_manager_VERSION}")
+
 target_include_directories(fault_manager_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -322,6 +327,10 @@ endif()
   # Parametrized over both storage formats (sqlite3 + mcap), so the launch
   # runs twice inside one ctest invocation.
   medkit_add_launch_test(test_rosbag_boundary test/integration/test_rosbag_boundary.test.py TIMEOUT 240
+    LABELS "integration")
+
+  # Reads the /medkit/* channels back out of a bag the node wrote after ReportFault calls.
+  medkit_add_launch_test(test_rosbag_medkit_channels test/integration/test_rosbag_medkit_channels.test.py TIMEOUT 120
     LABELS "integration")
 
   # Drives the DEFAULT "entity" topic mode, where a boundary recording carries a

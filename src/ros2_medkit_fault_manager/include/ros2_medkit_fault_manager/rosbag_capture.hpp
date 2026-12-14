@@ -156,6 +156,13 @@ class RosbagCapture {
   /// nodes were up, and which went away during the window.
   static constexpr const char * kTopologyTopic = "/medkit/topology";
 
+  /// Topic of the capture's settings in every recording: one std_msgs/msg/String
+  /// written when the bag opens, JSON {fault_code, stamp_ns, node, versions:
+  /// {ros2_medkit_fault_manager, ros_distro, rmw}, rosbag: {the effective capture
+  /// settings}, parameters: {name: value} of the fault manager node}. A bag read
+  /// offline then says how it was recorded (window, topic scope, format) and by what.
+  static constexpr const char * kConfigTopic = "/medkit/config";
+
   /// Most reports kept per fault code in the pre-fault window, so one flapping
   /// detector cannot push the other codes' reports out.
   static constexpr size_t kMaxReportsPerCode = 64;
@@ -507,6 +514,10 @@ class RosbagCapture {
   /// the ROS graph, so call it before taking any lock. A node that leaves while it
   /// is read is listed with what could be read of it.
   BufferedMessage make_topology_message(const std::string & fault_code, const char * phase) const;
+
+  /// Build the kConfigTopic message for the recording of @p fault_code, stamped now.
+  /// Reads the node's parameters, so call it before taking any lock.
+  BufferedMessage make_config_message(const std::string & fault_code) const;
 
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).
