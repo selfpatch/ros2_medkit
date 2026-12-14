@@ -45,8 +45,9 @@ rules:
           - pattern-not-inside: $X = ...
           - pattern-not-inside: return ...
           - pattern-not-inside: $F(..., $E.wait(...), ...)
+          # Only a wait in the condition is read; one in the body is not.
           - pattern-not-inside: |
-              if $C:
+              if <... $E.wait(...) ...>:
                 ...
           - pattern-not-inside: |
               while $C:
@@ -57,7 +58,9 @@ rules:
           # told to stop.
           - metavariable-regex:
               metavariable: $E
-              regex: '^(?!.*(?i:proc|popen)).*$'
+              # proc, process or popen as a whole part of the name, so
+              # `server_proc` and `self.process` pass but `processed` does not.
+              regex: '^(?!(?i:.*(?:^|[._])(?:proc|process|popen)(?:[._]|$))).*$'
           - pattern-not-inside: |
               $E = subprocess.Popen(...)
               ...

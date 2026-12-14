@@ -53,7 +53,7 @@ def fixed_loops(n=0):
         n += 1
 
 
-def event_waits(stop, done, connected):
+def event_waits(stop, done, connected, processed):
     # ruleid: medkit-test-sleep
     stop.wait(0.02)
     # ruleid: medkit-test-sleep
@@ -73,11 +73,18 @@ def event_waits(stop, done, connected):
     was_set = connected.wait(timeout=5)
     # ok: medkit-test-sleep
     return was_set and connected.wait(5)
+    if stop is not None:
+        # ruleid: medkit-test-sleep
+        stop.wait(timeout=1)
+    # ruleid: medkit-test-sleep
+    processed.wait(1)
 
 
-def process_waits(running, server_proc):
+def process_waits(running, server_proc, launcher):
     # ok: medkit-test-sleep
     server_proc.wait(5)
+    # ok: medkit-test-sleep
+    launcher.gateway_process.wait(timeout=5)
     proc = subprocess.Popen(['true'])
     # ok: medkit-test-sleep
     proc.wait(5)
