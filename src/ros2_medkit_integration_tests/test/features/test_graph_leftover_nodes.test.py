@@ -88,6 +88,7 @@ AFTER_HOLD_FQN = '/leftover_hold_ns/leftover_after'
 
 def generate_test_description():
     gateway_node = create_gateway_node(
+        refresh_log=True,
         extra_params={
             'refresh_interval_ms': REFRESH_INTERVAL_MS,
             'discovery.refresh_debounce_ms': REFRESH_DEBOUNCE_MS,
@@ -245,9 +246,10 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         return count
 
     @staticmethod
-    def _observe(check):
-        """Run `check` every 250 ms until OBSERVE_PASSES refresh passes end; it fails the test."""
-        wait_refresh_passes(DEFAULT_BASE_URL, OBSERVE_PASSES, check=check, interval=0.25)
+    def _observe(proc_output, gateway_node, check):
+        """Run `check` after each of OBSERVE_PASSES refresh passes; it fails the test."""
+        wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL, OBSERVE_PASSES,
+                            check=check)
 
     # ---- cases --------------------------------------------------------------------------
 
@@ -283,7 +285,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 f'a Function is still derived from the namespace only the leftover of {fqn} '
                 'occupies')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(
             observed_enclaves(self.observer, fqn), [''],
             f'the leftover of {fqn} left the test process graph during the observation, so the '
@@ -331,7 +333,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             self.assertEqual(ids - set(self._ids('apps')), set(),
                              'a node dropped out of GET /apps')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         for fqn in (far, twin, quiet):
             self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 0)
 
@@ -362,7 +364,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 app_ids.count('leftover_again'), 1,
                 f'{fqn} runs next to its leftover and must be listed exactly once: {app_ids}')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 1)
 
     def test_04_leftover_does_not_rename_a_live_node_sharing_its_bare_name(
@@ -401,7 +403,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 [app_id for app_id in app_ids if app_id.endswith('_leftover_collider')],
                 f'a namespace-prefixed id was derived for a collision with a leftover: {app_ids}')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         # Once the live node is gone, the leftover would take the un-prefixed id.
         type(self).hidden_leftovers.append((fqn, 'leftover_collider', hidden_at))
 
@@ -446,7 +448,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 'bridged', self._ids('apps'),
                 f'{fqn} was seen running and has an endpoint, but dropped out of GET /apps')
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, fqn), 0)
 
     def test_06_many_leftovers_next_to_live_nodes(self, proc_output, gateway_node):
@@ -493,7 +495,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             self.assertEqual(app_ids & ids, set(), 'leftovers are listed')
             self.assertNotIn('leftover_many_ns', self._ids('functions'))
 
-        self._observe(check)
+        self._observe(proc_output, gateway_node, check)
 
         late = '/leftover_many_live/late'
         self._start_node(late)
@@ -559,7 +561,7 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                           f'the leftover of {AFTER_HOLD_FQN}, past the hold, dropped out of '
                           'GET /apps')
 
-        self._observe(after_listed)
+        self._observe(proc_output, gateway_node, after_listed)
         self.assertEqual(self._warnings_for(proc_output, gateway_node, AFTER_HOLD_FQN), 0)
 
 

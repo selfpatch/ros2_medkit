@@ -74,6 +74,7 @@ MARKER = '/shadow_marker_ns/shadow_marker'
 
 def generate_test_description():
     gateway_node = create_gateway_node(
+        refresh_log=True,
         extra_params={
             'refresh_interval_ms': REFRESH_INTERVAL_MS,
             'discovery.refresh_debounce_ms': REFRESH_DEBOUNCE_MS,
@@ -129,7 +130,7 @@ class TestGraphShadowedNodeServices(unittest.TestCase):
         cls.observer.destroy_node()
         rclpy.shutdown()
 
-    def test_operations_survive_a_leftover_of_the_same_name(self):
+    def test_operations_survive_a_leftover_of_the_same_name(self, proc_output, gateway_node):
         before = {}
         deadline = time.monotonic() + APPEAR_TIMEOUT_SEC
         while time.monotonic() < deadline and len(before) < len(SHADOWED):
@@ -175,7 +176,8 @@ class TestGraphShadowedNodeServices(unittest.TestCase):
 
             # Checked after each pass: OBSERVE_PASSES x PASS_TIMEOUT_SEC = 9 s at most (x scale).
             for _ in range(OBSERVE_PASSES):
-                wait_refresh_passes(DEFAULT_BASE_URL, 1, timeout=PASS_TIMEOUT_SEC)
+                wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL, 1,
+                                    timeout=PASS_TIMEOUT_SEC)
                 self.assertEqual(
                     {app_id: _operation_ids(app_id) for app_id in before}, before,
                     'operations changed once a leftover of the node name was listed')

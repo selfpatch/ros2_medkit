@@ -79,6 +79,7 @@ LATE_FQN = '/leftover_cap_live/late'
 
 def generate_test_description():
     gateway_node = create_gateway_node(
+        refresh_log=True,
         extra_params={
             'refresh_interval_ms': REFRESH_INTERVAL_MS,
             'discovery.refresh_debounce_ms': REFRESH_DEBOUNCE_MS,
@@ -144,8 +145,8 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
             time.sleep(interval)
         return None
 
-    def _observe(self, check, interval=0.5):
-        wait_refresh_passes(DEFAULT_BASE_URL, OBSERVE_PASSES, interval=interval,
+    def _observe(self, proc_output, gateway_node, check):
+        wait_refresh_passes(proc_output, gateway_node, DEFAULT_BASE_URL, OBSERVE_PASSES,
                             check=lambda: check(self._app_ids()))
 
     def _leftover(self, fqn, delay_sec, announce=0):
@@ -234,7 +235,7 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
             self.assertEqual(len(ids & cap_ids), listed_count)
             self.assertNotIn(depart_id, ids, f'the leftover of {DEPART_FQN} is listed')
 
-        self._observe(cap_check)
+        self._observe(proc_output, gateway_node, cap_check)
         self.assertEqual(
             self._wait_warned(proc_output, gateway_node, cap_fqns, CAPACITY - 1), CAPACITY - 1)
 
@@ -269,7 +270,7 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
                 'an older leftover was listed in place of the name no entry listed')
             self.assertNotIn(depart_id, ids, f'the leftover of {DEPART_FQN} is listed')
 
-        self._observe(recent_check)
+        self._observe(proc_output, gateway_node, recent_check)
         self.assertEqual(self._warned(proc_output, gateway_node, [RECENT_FQN]), 0)
 
         name, namespace = split_fqn(LATE_FQN)

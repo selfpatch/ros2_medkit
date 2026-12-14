@@ -1178,66 +1178,46 @@ class HealthRefreshStatusTest : public ::testing::Test {
 };
 
 TEST_F(HealthRefreshStatusTest, APendingChangeIsReportedUntilItsPassHasRun) {
-  // Wait until the start-up refreshes are done and nothing is pending.
-  json before;
-  const auto settle_deadline = std::chrono::steady_clock::now() + 30s;
-  while (std::chrono::steady_clock::now() < settle_deadline) {
-    before = refresh();
-    if (!before.is_null() && !before["pending"].get<bool>() && before["passes"].get<int64_t>() >= 1) {
-      // An observation window, not a wait for an event: the test below needs a whole
-      // debounce window with no pass, so the next graph event is read at once.
-      std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs + 500));
-      if (refresh() == before) {
-        break;  // no pass ran for a whole debounce window: settled
-      }
-    }
-    std::this_thread::sleep_for(100ms);
-  }
-  ASSERT_FALSE(before.is_null());
-  ASSERT_FALSE(before["pending"].get<bool>()) << before.dump();
-  const auto passes_before = before["passes"].get<int64_t>();
+  // The gateway runs in this process: block on its refresh tracker instead of polling.
+  auto & tracker = node_->get_discovery_manager()->refresh_tracker();
+  using Status = ros2_medkit_gateway::DiscoveryRefreshStatus;
+  const auto within = [](std::chrono::milliseconds budget) {
+    return std::chrono::steady_clock::now() + budget;
+  };
 
-  // A first node: its graph event is read at once, since no graph-event pass ran in the
-  // last debounce window. That pass starts the window.
+  // The start-up refreshes are done and nothing is pending.
+  ASSERT_TRUE(tracker.wait_until(within(30s), [](const Status & s) {
+    return s.passes >= 1 && !s.pending;
+  })) << "start-up refresh never settled";
+  const auto passes_before = tracker.status().passes;
+
+  // A first node: its graph event gets a pass. Every graph-event pass sets the start of
+  // a debounce window (gateway_node.cpp, last_graph_refresh_), so a node created right
+  // after it is inside a window.
   auto first = std::make_shared<rclcpp::Node>("refresh_status_first");
-  int64_t passes_first = passes_before;
-  const auto first_deadline = std::chrono::steady_clock::now() + 10s;
-  while (std::chrono::steady_clock::now() < first_deadline && passes_first == passes_before) {
-    auto now = refresh();
-    if (!now.is_null()) {
-      passes_first = now["passes"].get<int64_t>();
-    }
-    std::this_thread::sleep_for(20ms);
-  }
-  ASSERT_GT(passes_first, passes_before) << "the first node's change was never refreshed";
+  ASSERT_TRUE(tracker.wait_until(within(10s), [&](const Status & s) {
+    return s.passes > passes_before;
+  })) << "the first node's change was never refreshed";
+  const auto passes_first = tracker.status().passes;
 
   // A second node inside that window: its change waits for the window to end, and is
-  // pending meanwhile, with no pass run for it and the cache not listing the node.
+  // pending meanwhile, with the cache not listing the node.
   auto probe = std::make_shared<rclcpp::Node>("refresh_status_probe");
-  bool saw_pending = false;
-  const auto pending_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kDebounceMs);
-  while (std::chrono::steady_clock::now() < pending_deadline && !saw_pending) {
-    auto now = refresh();
-    if (!now.is_null() && now["pending"].get<bool>()) {
-      saw_pending = true;
-      EXPECT_FALSE(apps_list("refresh_status_probe")) << "listed while its change was still pending";
-    } else {
-      std::this_thread::sleep_for(20ms);
-    }
-  }
-  EXPECT_TRUE(saw_pending) << "the second node was never reported as a pending change";
+  ASSERT_TRUE(tracker.wait_until(within(std::chrono::milliseconds(kDebounceMs)), [](const Status & s) {
+    return s.pending;
+  })) << "the second node was never reported as a pending change";
+  const auto pending = refresh();
+  ASSERT_FALSE(pending.is_null());
+  EXPECT_TRUE(pending["pending"].get<bool>()) << "GET /health does not report the pending change";
+  EXPECT_FALSE(apps_list("refresh_status_probe")) << "listed while its change was still pending";
 
   // Once a later pass has run and nothing is pending, GET /apps lists the node.
-  json after;
-  const auto deadline = std::chrono::steady_clock::now() + 30s;
-  while (std::chrono::steady_clock::now() < deadline) {
-    after = refresh();
-    if (!after.is_null() && !after["pending"].get<bool>() && after["passes"].get<int64_t>() > passes_first) {
-      break;
-    }
-    std::this_thread::sleep_for(50ms);
-  }
-  ASSERT_GT(after["passes"].get<int64_t>(), passes_first) << after.dump();
-  EXPECT_FALSE(after["pending"].get<bool>());
+  ASSERT_TRUE(tracker.wait_until(within(30s), [&](const Status & s) {
+    return s.passes > passes_first && !s.pending;
+  })) << "no later pass cleared the pending change";
+  const auto after = refresh();
+  ASSERT_FALSE(after.is_null());
+  EXPECT_GT(after["passes"].get<int64_t>(), static_cast<int64_t>(passes_first)) << after.dump();
+  EXPECT_FALSE(after["pending"].get<bool>()) << after.dump();
   EXPECT_TRUE(apps_list("refresh_status_probe"));
 }

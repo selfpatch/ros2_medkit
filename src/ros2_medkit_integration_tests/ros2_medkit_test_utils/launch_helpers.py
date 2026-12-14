@@ -101,10 +101,16 @@ LIDAR_FAULTY_PARAMS = {
 # Factory: gateway node
 # ---------------------------------------------------------------------------
 
+def refresh_logger_name(name='ros2_medkit_gateway', namespace=None):
+    """Return the name of the gateway's refresh-pass logger: ``<ns>.<node>.refresh``."""
+    parts = [p for p in (namespace or '').split('/') if p]
+    return '.'.join([*parts, name, 'refresh'])
+
+
 def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
                         extra_params=None, parameter_files=(), coverage=True, extra_env=None,
                         respawn=False, respawn_delay=1.0, namespace=None,
-                        remappings=None, ros_arguments=None):
+                        remappings=None, ros_arguments=None, refresh_log=False):
     """Create a ``gateway_node`` launch action with standard config.
 
     Parameters
@@ -146,6 +152,10 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
     ros_arguments : list of str or None
         Extra ``--ros-args`` arguments, for rules ``remappings`` cannot spell
         (a node-specific ``<node>:__ns:=<ns>``).
+    refresh_log : bool
+        Enable the gateway's ``<node>.refresh`` DEBUG logger, which prints
+        ``refresh pass <n> done`` after each refresh pass.
+        entity_cache.wait_refresh_passes waits for these lines.
 
     Returns
     -------
@@ -166,7 +176,10 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
         optional['namespace'] = namespace
     if remappings is not None:
         optional['remappings'] = remappings
-    if ros_arguments is not None:
+    ros_arguments = list(ros_arguments or [])
+    if refresh_log:
+        ros_arguments += ['--log-level', f'{refresh_logger_name(name, namespace)}:=debug']
+    if ros_arguments:
         optional['arguments'] = ['--ros-args', *ros_arguments]
 
     return launch_ros.actions.Node(
