@@ -229,7 +229,12 @@ class TestDelivery(unittest.TestCase):
                     return left
             time.sleep(0.2)
         if not seen:
-            self.fail(f'{node_name} never seen in the graph within {timeout} s')
+            nodes = self.node.get_node_names_and_namespaces_with_enclaves()
+            named = [(ns, enclave) for name, ns, enclave in nodes if name == node_name]
+            self.fail(
+                f'{node_name} never seen in the graph within {timeout} s; the graph lists '
+                f'{len(nodes)} nodes, {node_name} as (namespace, enclave) {named}; last probe '
+                f'lines {probe.lines()[-5:]}')
         return left
 
     def restart_case(self, prefix, name, count, **params):
