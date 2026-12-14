@@ -19,6 +19,7 @@ is left, and the output is all there.
 """
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -45,14 +46,16 @@ def _alive(pid):
         return False
 
 
-def _wait_file(path, timeout=BOUND_SEC):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if os.path.exists(path) and os.path.getsize(path):
-            with open(path) as f:
-                return f.read().strip()
-        time.sleep(0.05)
-    raise AssertionError(f'{path} was never written')
+def _wait_gone(pid, timeout=BOUND_SEC):
+    """Block until pid exits, also when it is not our child; a zombie is left unreaped."""
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    try:
+        return bool(select.select([fd], [], [], timeout)[0])
+    finally:
+        os.close(fd)
 
 
 def test_a_child_that_floods_its_output_after_the_ready_line_is_not_blocked():
@@ -90,14 +93,11 @@ def test_stop_waits_for_a_grandchild_that_holds_the_pipe(tmp_path):
     # The `ros2 run` shape: the child is a wrapper that exits on SIGTERM; its child,
     # the node, ignores SIGTERM and holds the output pipe. Waiting for the wrapper's
     # pid and then reading the pipe to its end, as the copies did, never returns.
-    pid_file = tmp_path / 'grandchild.pid'
     node = tmp_path / 'node.py'
-    node.write_text(textwrap.dedent(f"""
+    node.write_text(textwrap.dedent("""
         import os, signal, time
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        with open({str(pid_file)!r}, 'w') as f:
-            f.write(str(os.getpid()))
-        print('NODE UP', flush=True)
+        print('NODE UP', os.getpid(), flush=True)
         time.sleep(600)
     """))
     child = _child(f"""
@@ -106,8 +106,9 @@ def test_stop_waits_for_a_grandchild_that_holds_the_pipe(tmp_path):
         time.sleep(600)
     """, echo=False, stop_timeout=1.0)
     with child:
-        assert child.wait_for_line('NODE UP', BOUND_SEC)
-        grandchild = int(_wait_file(pid_file))
+        seen = child.wait_for_line(r'NODE UP (\d+)', BOUND_SEC)
+        assert seen
+        grandchild = int(seen.match.group(1))
         started = time.monotonic()
     assert time.monotonic() - started < 1.0 + BOUND_SEC
     assert not _alive(grandchild)
@@ -217,10 +218,8 @@ def test_a_dead_grandchild_nobody_reaps_does_not_hold_up_stop(tmp_path):
             seen = child.wait_for_line(r'NODE DONE (\d+)', BOUND_SEC)
             assert seen
             grandchild = int(seen.match.group(1))
-            deadline = time.monotonic() + BOUND_SEC
-            while _alive(grandchild):  # until it is a zombie, under this test process
-                assert time.monotonic() < deadline, 'the grandchild never exited'
-                time.sleep(0.05)
+            # Until it is a zombie, under this test process.
+            assert _wait_gone(grandchild), 'the grandchild never exited'
             started = time.monotonic()
         assert time.monotonic() - started < 5.0
     finally:
@@ -273,30 +272,29 @@ def test_stop_does_not_signal_a_reaped_child(monkeypatch):
 
 
 @pytest.mark.parametrize('die_with_parent', [True, False])
-def test_the_child_dies_with_the_test_process(tmp_path, die_with_parent):
+def test_the_child_dies_with_the_test_process(die_with_parent):
     # The test process killed by its runner: with die_with_parent the child goes too.
-    pid_file = tmp_path / 'pid'
     import medkit_test_harness
     env = dict(os.environ, PYTHONPATH=os.path.dirname(medkit_test_harness.__file__))
     test_process = ManagedProcess([sys.executable, '-c', textwrap.dedent(f"""
         import sys, time
         from medkit_test_harness import ManagedProcess
-        code = ('import os, sys, time; open(sys.argv[1], "w").write(str(os.getpid())); '
-                'time.sleep(600)')
-        ManagedProcess([sys.executable, '-c', code, {str(pid_file)!r}],
-                       echo=False, die_with_parent={die_with_parent}).start()
+        child = ManagedProcess([sys.executable, '-c', 'import time; time.sleep(600)'],
+                               echo=False, die_with_parent={die_with_parent})
+        child.start()
+        print('CHILD', child.pid, flush=True)
         time.sleep(600)
     """)], env=env, echo=False)
     with test_process:
-        child = int(_wait_file(str(pid_file)))
+        seen = test_process.wait_for_line(r'CHILD (\d+)', BOUND_SEC)
+        assert seen
+        child = int(seen.match.group(1))
         os.kill(test_process.pid, signal.SIGKILL)
         # The kernel sends the death signal while the test process exits.
         assert test_process.wait_exit(BOUND_SEC) == -signal.SIGKILL
         try:
             if die_with_parent:
-                deadline = time.monotonic() + BOUND_SEC
-                while _alive(child) and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                _wait_gone(child)
             assert _alive(child) is (not die_with_parent)
         finally:
             if _alive(child):
