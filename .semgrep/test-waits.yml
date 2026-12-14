@@ -18,7 +18,10 @@ rules:
       include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
     message: >-
       A sleep in a test waits a guessed time, which is too short under load and
-      too long everywhere else. Wait for the condition instead:
+      too long everywhere else. When something signals the state, block on the
+      signal: proc_output.waitFor or ManagedProcess.wait_for_line for a line a
+      process prints, `assert event.wait(timeout=...)` for an event a thread
+      sets. For a state nothing signals, poll it:
       ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...),
       wait_for_publishers, probe_service, or entity_cache.wait_refresh_passes.
       A sleep that is not a wait, such as a slow fake or a publish rate, carries
@@ -26,13 +29,58 @@ rules:
     pattern-either:
       - pattern: time.sleep(...)
       - pattern: asyncio.sleep(...)
-      # An event waited on with a fixed timeout and no setter in sight, as in
-      # `threading.Event().wait(1)` or `self._stop.wait(0.02)`.
+      # A wait on a fixed timeout whose result is dropped, as in
+      # `threading.Event().wait(timeout=1)` or `stop.wait(0.02)`: nothing reads
+      # whether the event was set, so it is a sleep. A wait the test reads
+      # (`assert connected.wait(timeout=5)`, `if not ev.wait(5):`) blocks on the
+      # signal and returns when it comes.
       - patterns:
-          - pattern: $E.wait($N)
+          - pattern-either:
+              - pattern: $E.wait($N)
+              - pattern: $E.wait(timeout=$N)
           - metavariable-regex:
               metavariable: $N
               regex: '^[0-9.]+$'
+          - pattern-not-inside: assert ...
+          - pattern-not-inside: $X = ...
+          - pattern-not-inside: return ...
+          - pattern-not-inside: $F(..., $E.wait(...), ...)
+          - pattern-not-inside: |
+              if $C:
+                ...
+          - pattern-not-inside: |
+              while $C:
+                ...
+          # A process wait raises TimeoutExpired rather than return early, so it
+          # never stands in for a sleep. Python has no types here: a process is
+          # one named like one, made by Popen in the same function, or one just
+          # told to stop.
+          - metavariable-regex:
+              metavariable: $E
+              regex: '^(?!.*(?i:proc|popen)).*$'
+          - pattern-not-inside: |
+              $E = subprocess.Popen(...)
+              ...
+          - pattern-not-inside: |
+              with subprocess.Popen(...) as $E:
+                ...
+          - pattern-not-inside: |
+              $E.kill()
+              ...
+          - pattern-not-inside: |
+              $E.terminate()
+              ...
+          - pattern-not-inside: |
+              $E.send_signal(...)
+              ...
+          - pattern-not-inside: |
+              $E.stdin.close()
+              ...
+          - pattern-not-inside: |
+              try:
+                ...
+              except subprocess.TimeoutExpired:
+                ...
 
   - id: medkit-test-sleep-cpp
     languages: [cpp]
@@ -43,11 +91,13 @@ rules:
       include: ['**/test/**', '**/tests/**']
     message: >-
       A sleep in a test waits a guessed time, which is too short under load and
-      too long everywhere else. Poll the condition with
+      too long everywhere else. When something signals the state, block on the
+      signal: a std::condition_variable wait_for with a predicate, or a
+      std::future wait_for. For a state nothing signals, poll it with
       medkit_test::wait_until([&] { return ...; }, timeout) from
       <medkit_test/wait_until.hpp> (medkit_add_gtest and medkit_add_gmock add
       it to the include path, medkit_test_use_helpers(<target>) for any other
-      target) and assert on its result. A sleep that is not a
+      target). Assert on the result of either. A sleep that is not a
       wait, such as a slow fake or a publish rate, carries
       `// nosemgrep: medkit-test-sleep-cpp -- <reason>`.
     pattern-either:

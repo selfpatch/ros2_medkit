@@ -3,6 +3,7 @@
 import asyncio
 import socket
 import subprocess
+import threading
 import time
 from time import sleep
 
@@ -52,11 +53,50 @@ def fixed_loops(n=0):
         n += 1
 
 
-def event_waits(stop, done):
+def event_waits(stop, done, connected):
     # ruleid: medkit-test-sleep
     stop.wait(0.02)
+    # ruleid: medkit-test-sleep
+    stop.wait(timeout=0.02)
+    # ruleid: medkit-test-sleep
+    threading.Event().wait(1)
+    # ruleid: medkit-test-sleep
+    threading.Event().wait(timeout=1)
     # ok: medkit-test-sleep
     done.wait(timeout=deadline_left())
+    # ok: medkit-test-sleep
+    assert connected.wait(timeout=5)
+    # ok: medkit-test-sleep
+    if not connected.wait(5):
+        raise AssertionError('never connected')
+    # ok: medkit-test-sleep
+    was_set = connected.wait(timeout=5)
+    # ok: medkit-test-sleep
+    return was_set and connected.wait(5)
+
+
+def process_waits(running, server_proc):
+    # ok: medkit-test-sleep
+    server_proc.wait(5)
+    proc = subprocess.Popen(['true'])
+    # ok: medkit-test-sleep
+    proc.wait(5)
+    # ok: medkit-test-sleep
+    proc.wait(timeout=5)
+    running.terminate()
+    # ok: medkit-test-sleep
+    running.wait(timeout=5)
+    running.kill()
+    # ok: medkit-test-sleep
+    running.wait(5)
+    running.send_signal(2)
+    # ok: medkit-test-sleep
+    running.wait(timeout=5)
+    try:
+        # ok: medkit-test-sleep
+        running.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def deadline_left():

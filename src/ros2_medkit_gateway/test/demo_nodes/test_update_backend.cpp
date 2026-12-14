@@ -148,6 +148,7 @@ class TestUpdateBackend : public GatewayPlugin, public UpdateProvider {
         sub.push_back({steps[static_cast<size_t>(i + 1)], 0});
       }
       reporter.set_sub_progress(std::move(sub));
+      // nosemgrep: medkit-test-sleep-cpp -- a slow fake: spaces the steps so a client sees each one
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     return {};
@@ -177,6 +178,7 @@ class TestUpdateBackend : public GatewayPlugin, public UpdateProvider {
         sub.push_back({steps[static_cast<size_t>(i + 1)], 0});
       }
       reporter.set_sub_progress(std::move(sub));
+      // nosemgrep: medkit-test-sleep-cpp -- a slow fake: spaces the steps so a client sees each one
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     return {};
@@ -197,15 +199,17 @@ class TestUpdateBackend : public GatewayPlugin, public UpdateProvider {
   std::unordered_map<std::string, json> packages_;
 };
 
-// Plugin framework exports
-extern "C" GATEWAY_PLUGIN_EXPORT int plugin_api_version() {
+// Plugin framework exports. No GATEWAY_PLUGIN_EXPORT: this target does not hide
+// symbols, so the macro changes nothing, and Semgrep's C++ parser stops at it,
+// which left the sleeps above unchecked.
+extern "C" int plugin_api_version() {
   return PLUGIN_API_VERSION;
 }
 
-extern "C" GATEWAY_PLUGIN_EXPORT GatewayPlugin * create_plugin() {
+extern "C" GatewayPlugin * create_plugin() {
   return new TestUpdateBackend();
 }
 
-extern "C" GATEWAY_PLUGIN_EXPORT UpdateProvider * get_update_provider(GatewayPlugin * plugin) {
+extern "C" UpdateProvider * get_update_provider(GatewayPlugin * plugin) {
   return static_cast<TestUpdateBackend *>(plugin);
 }
