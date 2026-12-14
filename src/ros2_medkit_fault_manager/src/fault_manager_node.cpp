@@ -345,6 +345,14 @@ void FaultManagerNode::handle_report_fault(
   report.severity = request->severity;
   report.description = request->description;
   report.source_id = request->source_id;
+  // Every raw report goes to the recording's /medkit/fault_events channel, before
+  // the core acts on it: the report that confirms a fault must already be held
+  // when the capture flushes the bag.
+  if (rosbag_capture_) {
+    rosbag_capture_->record_fault_report(
+        request->fault_code, request->event_type == ros2_medkit_msgs::srv::ReportFault::Request::EVENT_FAILED,
+        request->severity, request->description, request->source_id);
+  }
   response->accepted = core_->report(report).accepted;
 }
 

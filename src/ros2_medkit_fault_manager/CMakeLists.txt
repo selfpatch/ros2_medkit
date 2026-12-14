@@ -113,6 +113,7 @@ medkit_find_yaml_cpp()
 # rosbag2 for time-window snapshot recording
 find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_storage REQUIRED)
+find_package(std_msgs REQUIRED)
 
 medkit_detect_compat_defs()
 
@@ -145,6 +146,7 @@ medkit_target_dependencies(fault_manager_lib PUBLIC
   ros2_medkit_serialization
   rosbag2_cpp
   rosbag2_storage
+  std_msgs
 )
 
 target_link_libraries(fault_manager_lib PUBLIC
@@ -176,7 +178,6 @@ if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(launch_testing_ament_cmake REQUIRED)
-  find_package(std_msgs REQUIRED)
 
   medkit_lint_config(.clang-format ament_cmake_clang_format_CONFIG_FILE)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_uncrustify ament_cmake_cpplint ament_cmake_clang_tidy)

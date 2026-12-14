@@ -133,6 +133,26 @@ class RosbagCapture {
   /// @param fault_code The fault code that was cleared
   void on_fault_cleared(const std::string & fault_code);
 
+  /// Topic of the raw fault reports in every recording: one std_msgs/msg/String per
+  /// FAILED/PASSED report, JSON {fault_code, event, severity, description, source_id,
+  /// stamp_ns}. The fault manager stores only state transitions, so this is the only
+  /// place a debounce pattern (a loose connector's FAILED/PASSED/FAILED before a
+  /// steady fault) survives, and it sits on the same timeline as the sensor data.
+  static constexpr const char * kFaultEventsTopic = "/medkit/fault_events";
+
+  /// Most reports kept per fault code in the pre-fault window, so one flapping
+  /// detector cannot push the other codes' reports out.
+  static constexpr size_t kMaxReportsPerCode = 64;
+
+  /// Record one raw report. Called for every report the node receives, before the
+  /// fault manager acts on it, so the report that confirms a fault is already held
+  /// when the capture flushes. Kept apart from the topic ring buffer: that buffer
+  /// drops its oldest messages under max_buffer_mb and is empty until a lazy
+  /// capture starts, and neither may cost the reports. Inside a post-fault window
+  /// the report is written straight to the open bag. No-op when disabled.
+  void record_fault_report(const std::string & fault_code, bool failed, uint8_t severity,
+                           const std::string & description, const std::string & source_id);
+
   /// Get current configuration
   const RosbagConfig & config() const {
     return config_;
@@ -438,6 +458,21 @@ class RosbagCapture {
   std::deque<BufferedMessage> message_buffer_;
   /// Running byte size of message_buffer_ (guarded by buffer_mutex_), for the RAM cap
   size_t buffer_bytes_{0};
+
+  /// Raw fault reports of the last duration_sec, per fault code, at most
+  /// kMaxReportsPerCode each (see record_fault_report). reports_mutex_ is a leaf
+  /// lock like buffer_mutex_: never held across another lock.
+  mutable std::mutex reports_mutex_;
+  std::map<std::string, std::deque<BufferedMessage>> report_rings_;
+
+  /// Move every held report out, oldest first across all codes. Under reports_mutex_.
+  std::deque<BufferedMessage> take_reports();
+
+  /// Write one message to active_writer_. Caller must not hold writer_mutex_. Used
+  /// by the post-fault paths. @return false when no writer is open (the window
+  /// closed between the caller's check and the write).
+  bool write_to_active_writer(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
+                              const rcl_serialized_message_t & msg);
 
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).
