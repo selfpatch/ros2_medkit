@@ -688,6 +688,49 @@ Capture continuous rosbag recordings around fault events.
    cooldown when you raise the cap. The fault manager logs a warning at startup
    when the two are configured against each other.
 
+.. _rosbag-medkit-channels:
+
+What a Recording Carries Besides the Topics
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Every recording also holds the fault manager's own context, so a bag copied off the
+robot can be analysed without the fault store. Each channel is ``std_msgs/msg/String``
+with a JSON payload, on the same timeline as the captured topics. They are written in
+every topic mode (the ``entity`` filter does not apply to them).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 20 55
+
+   * - Topic
+     - When
+     - Content
+   * - ``/medkit/config``
+     - once, when the bag opens
+     - ``fault_code``, ``node``, ``versions`` (``ros2_medkit_fault_manager``,
+       ``ros_distro``, ``rmw``), ``rosbag`` (the effective capture settings) and
+       ``parameters`` (every parameter of the fault manager node).
+   * - ``/medkit/fault_events``
+     - every report
+     - One per ``ReportFault`` call, for every fault code: ``fault_code``, ``event``
+       (``FAILED``/``PASSED``), ``severity``, ``description``, ``source_id``,
+       ``stamp_ns``. Reports from the ``duration_sec`` before the confirmation are
+       included (at most 64 per code), then every report during the window.
+   * - ``/medkit/freeze_frame``
+     - each confirmation
+     - The fault as stored at confirmation (``severity``, ``status``, occurrence times
+       and count, ``reporting_sources``) and its freeze-frame snapshot. A part the store
+       could not return is ``null``. One per fault the recording serves, attached faults
+       included.
+   * - ``/medkit/topology``
+     - each confirmation, and window end
+     - ``phase`` (``confirm`` or ``window_end``), ``nodes`` (name, publishers,
+       subscribers, services) and ``topics`` (name to types), as the fault manager sees
+       the ROS graph. Comparing the two phases shows nodes that left during the window.
+
+The fault manager's view of the graph is what these record: SOVD apps and components
+are the gateway's model and are not part of the recording.
+
 .. _rosbag-recording-lifecycle:
 
 Recording Lifecycle and the Window Boundary
