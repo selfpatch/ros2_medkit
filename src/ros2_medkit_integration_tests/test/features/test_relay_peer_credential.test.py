@@ -72,6 +72,7 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_fault_manager_node,
     create_gateway_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 AUTHED_AGG_PORT = get_test_port(0)
 PEER_PORT = get_test_port(1)
@@ -391,13 +392,11 @@ class RelayPeerCredentialTest(unittest.TestCase):
             # Relays are opened on the first attached client. The fault event is
             # volatile, so report it only once the credentialed relay holds its
             # stream on the peer.
-            deadline = time.monotonic() + TIMEOUT
-            while (self._peer_sse_clients() <= peer_streams_before
-                   and time.monotonic() < deadline):
-                time.sleep(0.2)
-            self.assertGreater(
-                self._peer_sse_clients(), peer_streams_before,
-                'the credentialed aggregator never opened its relay stream on the peer')
+            # wait_until scales the budget itself, so pass the unscaled 60 s.
+            wait_until(
+                lambda: self._peer_sse_clients() > peer_streams_before,
+                timeout=60.0, interval=0.2,
+                message='the credentialed aggregator never opened its relay stream on the peer')
             # The control must not depend on timing: the bare relay is refused, so
             # it never reaches 'online', whether or not it has tried yet.
             self.assertNotEqual(

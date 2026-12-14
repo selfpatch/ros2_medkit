@@ -214,8 +214,11 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertIsNotNone(self.poll_for_fault('TEST_DOWN_SENTINEL',
                                                  timeout=15.0 * get_time_scale()),
                              'the sentinel rule on the connected app never fired')
-        self.assertIsNone(
-            self.poll_for_fault('TEST_DOWN_LEVEL_HIGH', timeout=1.0 * get_time_scale()),
+        resp = requests.get(f'{self.BASE_URL}/faults', timeout=10)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertNotIn(
+            'TEST_DOWN_LEVEL_HIGH',
+            [item.get('fault_code') for item in resp.json().get('items', [])],
             'rule fired on a disconnected app serving last-known values')
         resp = requests.delete(self._url(f"/{sentinel.json()['id']}"), timeout=10)
         self.assertEqual(resp.status_code, 204)

@@ -40,7 +40,6 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_demo_nodes, create_gateway_node
-from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT = get_test_port(0)
@@ -270,6 +269,7 @@ class TestUpdateStatusSubscription(GatewayTestCase):
         events = []
         stop_event = threading.Event()
         connected_event = threading.Event()
+        status_frame_event = threading.Event()
 
         def collect_sse():
             try:
@@ -287,6 +287,11 @@ class TestUpdateStatusSubscription(GatewayTestCase):
                             try:
                                 payload = json.loads(line[6:])
                                 events.append(payload)
+                                # The subscription samples the status every
+                                # interval; one update status frame is enough.
+                                if payload.get('payload', {}).get('status') in {
+                                        'pending', 'inProgress', 'completed'}:
+                                    status_frame_event.set()
                             except json.JSONDecodeError:
                                 pass
             except Exception:
@@ -315,14 +320,7 @@ class TestUpdateStatusSubscription(GatewayTestCase):
                 break
             time.sleep(0.5)
 
-        # The subscription samples the status every interval; stop once one
-        # update status has arrived as a frame.
-        def status_frame_seen():
-            return any(
-                event.get('payload', {}).get('status') in {'pending', 'inProgress', 'completed'}
-                for event in list(events))
-
-        self.assertTrue(wait_until(status_frame_seen, timeout=30.0 * get_time_scale()),
+        self.assertTrue(status_frame_event.wait(timeout=30.0 * get_time_scale()),
                         'no update status frame arrived on the SSE stream')
         stop_event.set()
         sse_thread.join(timeout=5)

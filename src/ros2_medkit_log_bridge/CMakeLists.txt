@@ -104,7 +104,12 @@ if(BUILD_TESTING)
   install(DIRECTORY test
     DESTINATION share/${PROJECT_NAME}
   )
-  medkit_add_launch_test(test_integration test/test_integration.test.py TIMEOUT 150)
+  # TIMEOUT is above the worst case, every wait in the file running out, so a
+  # stuck wait fails with its own message instead of a CTest kill: params check
+  # 2 x 30 s, setUpClass 10 + 15 s, test_01 25 s, test_02 15 + 5 + 12 s,
+  # test_03 15 + 5 s, test_04 25 s, test_05 25 s, one 5 s list_faults call past
+  # each deadline (8 x 5 s), shutdown 30 + 15 s: about 300 s.
+  medkit_add_launch_test(test_integration test/test_integration.test.py TIMEOUT 320)
   medkit_add_launch_test(test_heal_quiet test/test_heal_quiet.test.py TIMEOUT 150)
 
   ros2_medkit_relax_vendor_warnings()
