@@ -107,7 +107,6 @@ import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -197,8 +196,7 @@ RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
 SUSTAINED_WINDOW_SEC = 20.0
 # How long the "allowlist is inert" startup warning is waited for on the gateway's own stderr.
 # Config parsing happens at plugin set_context() time, at process start - well before the demo
-# node and fault_manager even come up (create_watchdog_test_launch's own demo_delay) - so this
-# only needs to be generous against process-startup jitter, not against anything downstream.
+# node and fault_manager are discovered - so this only needs to be generous against process-startup jitter, not against anything downstream.
 WARNING_TIMEOUT_SEC = 30.0 * TIME_SCALE
 
 # Matches a single stderr line that names BOTH "allowlist" and "suppress" - the two config
@@ -355,12 +353,12 @@ def generate_test_description():
     if SCENARIO in ('allowlist_suppresses', 'allowlist_not_named_is_inert',
                     'suppression_is_opt_in', 'prune_no_false_heal'):
         target = _target_node_action()
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'prune_no_false_heal':
         second = _second_node_action()
-        launch_description.add_action(TimerAction(period=2.0, actions=[second]))
+        launch_description.add_action(second)
         context['second_node'] = second
 
     if SCENARIO in ('lifecycle_clean_shutdown', 'lifecycle_clean_shutdown_unsuppressed'):
@@ -371,7 +369,8 @@ def generate_test_description():
         # detector's, then walk the whole way down to finalized.
         clean = _lifecycle_node_action(CLEAN_NODE, auto_activate=True)
         killed = _lifecycle_node_action(KILLED_NODE, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[clean, killed]))
+        launch_description.add_action(clean)
+        launch_description.add_action(killed)
         context['clean_node'] = clean
         context['killed_node'] = killed
 

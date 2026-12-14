@@ -102,7 +102,6 @@ import time
 import unittest
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -410,7 +409,7 @@ def generate_test_description():
         # the fault it left behind - a bounce back would defeat the departure each is
         # actually about.
         target = _target_node_action(respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO in ('clear_on_return', 'no_heal_standalone', 'restart_loop_occurrences'):
@@ -419,7 +418,7 @@ def generate_test_description():
         # restart_loop_occurrences - and create_demo_nodes() gives no PID handle to SIGTERM
         # by hand in the first place, so this fixture is built here regardless.
         target = _target_node_action(respawn=True, respawn_delay=RESPAWN_DELAY_SEC)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'bare_name_collision':
@@ -443,7 +442,8 @@ def generate_test_description():
             sigterm_timeout='30',
             sigkill_timeout='15',
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[node_a, node_b]))
+        launch_description.add_action(node_a)
+        launch_description.add_action(node_b)
         context['node_a'] = node_a
         context['node_b'] = node_b
 

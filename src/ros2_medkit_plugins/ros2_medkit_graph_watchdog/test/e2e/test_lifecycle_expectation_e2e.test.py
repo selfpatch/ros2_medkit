@@ -296,7 +296,7 @@ UNREADABLE_INACTIVE_SILENCE_SEC = 10.0
 # block happens INSIDE tick() itself, so it adds to the gap before the NEXT tick rather
 # than eating into UNREADABLE_TICK_INTERVAL_MS. Budget: 6.1 + 3 * 0.5 = 7.6 s of
 # tick-driven work, plus the same generous bringup margin (gateway/fault_manager start,
-# demo_delay, DDS discovery, entity-cache debounce) the sibling scenarios' 60 s "raise
+# node startup, DDS discovery, entity-cache debounce) the sibling scenarios' 60 s "raise
 # poll" budgets already carry for a MUCH smaller expected cost - kept here rather than
 # tightened, since CI slowness is the variable this margin exists for, not the tick math.
 UNREADABLE_RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
@@ -404,8 +404,8 @@ CAP_TRACKED_NODE = 'cap_droppable'
 CAP_REFUSED_NODE = 'cap_stuck'
 # One node, one slot.
 CAP_NODE_CAP = 1
-# When the REFUSED node is started, against the tracked one's own 2.0 s. The slot goes to
-# whichever required node is matched first, so the two must not race: eight seconds is 80
+# When the REFUSED node is started; the tracked one starts with the gateway. The slot goes to
+# whichever required node is matched first, so the two must not race: ten seconds is 100
 # ticks at this scenario's cadence, far longer than discovery plus the grace the tracked node
 # needs to be carrying evidence by the time the second node exists at all.
 CAP_REFUSED_NODE_DELAY_SEC = 10.0
@@ -618,7 +618,7 @@ def generate_test_description():
             respawn=True,
             respawn_delay=HEALING_RESPAWN_DELAY_SEC,
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'departure_keeps':
@@ -636,7 +636,7 @@ def generate_test_description():
             # fixture PERMANENTLY - the whole point is proving the clear that follows a
             # real, sustained departure, never a bounce back.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'not_managed':
@@ -653,7 +653,7 @@ def generate_test_description():
             # No respawn=True: same permanent-kill shape as "departure_keeps", proving the
             # fault survives a real, sustained departure rather than a bounce back.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'restart_loop':
@@ -673,7 +673,7 @@ def generate_test_description():
             respawn=True,
             respawn_delay=RESTART_LOOP_RESPAWN_DELAY_SEC,
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO in ('wide_grace', 'restart_departed'):
@@ -690,7 +690,7 @@ def generate_test_description():
             # No respawn: both scenarios kill it permanently and then measure what happens
             # to the fault it left behind.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'cap_pressure':
@@ -706,7 +706,7 @@ def generate_test_description():
         # before the second one exists to be refused.
         tracked = _droppable_node(CAP_TRACKED_NODE, 'unconfigured')
         refused = _droppable_node(CAP_REFUSED_NODE, 'unconfigured')
-        launch_description.add_action(TimerAction(period=2.0, actions=[tracked]))
+        launch_description.add_action(tracked)
         launch_description.add_action(
             TimerAction(period=CAP_REFUSED_NODE_DELAY_SEC, actions=[refused]))
         context['tracked_node'] = tracked
@@ -715,7 +715,8 @@ def generate_test_description():
     if SCENARIO == 'unsettled_departure':
         blink = _droppable_node(UNSETTLED_BLINK_NODE, 'active')
         settled = _droppable_node(UNSETTLED_SETTLED_NODE, 'active')
-        launch_description.add_action(TimerAction(period=2.0, actions=[blink, settled]))
+        launch_description.add_action(blink)
+        launch_description.add_action(settled)
         context['blink_node'] = blink
         context['settled_node'] = settled
 
@@ -901,8 +902,8 @@ def _poll_apps_absent(port, app_id, timeout=30.0 * TIME_SCALE, interval=0.5):
 def _poll_apps_present(port, app_id, timeout=30.0 * TIME_SCALE, interval=0.5):
     """Poll ``GET /apps`` until `app_id` IS listed. ``True`` once it appears.
 
-    The "not_managed" scenario's own gate: `calibration` is launched via a delayed
-    ``TimerAction`` (2 s) plus its own process startup and DDS discovery, so at the moment
+    The "not_managed" scenario's own gate: `calibration` needs its own process startup and
+    DDS discovery after the launch, so at the moment
     test_01 runs it may genuinely not have appeared yet. `_poll_apps_absent` above cannot
     stand in for this the other way round with a short timeout: it returns True on the
     FIRST poll that does not see the node, which on a fresh launch is every early poll
