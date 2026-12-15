@@ -86,6 +86,20 @@ class TestFaultTriggersApi(GatewayTestCase):
     MIN_EXPECTED_APPS = 1
     REQUIRED_APPS = {'temp_sensor'}
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # /health answers from inside the GatewayNode constructor, but main.cpp
+        # starts the fault-trigger engine afterwards. Until then the routes
+        # answer 503 "starting"; wait that out so every test sees the engine.
+        url = f'{cls.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers'
+        deadline = time.monotonic() + 30.0
+        status = requests.get(url, timeout=10).status_code
+        while status == 503 and time.monotonic() < deadline:
+            time.sleep(0.2)
+            status = requests.get(url, timeout=10).status_code
+        assert status != 503, 'fault-trigger engine still starting after 30 s'
+
     def _url(self, suffix=''):
         return f'{self.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers{suffix}'
 

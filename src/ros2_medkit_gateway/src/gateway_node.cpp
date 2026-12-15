@@ -1830,6 +1830,7 @@ GatewayNode::~GatewayNode() {
   // 5b. Stop the fault-trigger evaluation loop BEFORE plugin/fault shutdown:
   //     it resolves into plugin routes and the FaultManager, neither of which
   //     may be used once shutdown_all() has run.
+  fault_trigger_engine_.store(nullptr, std::memory_order_release);
   fault_trigger_host_.reset();
   // 6. Drop the entity freeze-frame capture BEFORE plugin shutdown: its
   //    capture thread (joined here) resolves into plugin DataProviders and
@@ -2112,10 +2113,14 @@ void GatewayNode::init_fault_trigger_engine() {
     RCLCPP_WARN(get_logger(), "%s", message.c_str());
   };
   fault_trigger_host_ = make_fault_trigger_host(config, wiring);
+  // Publish only once the host is fully built. Release pairs with the acquire
+  // in get_fault_trigger_engine(), read by HTTP worker threads.
+  fault_trigger_engine_.store(fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr,
+                              std::memory_order_release);
 }
 
 FaultTriggerEngine * GatewayNode::get_fault_trigger_engine() const {
-  return fault_trigger_host_ ? &fault_trigger_host_->engine() : nullptr;
+  return fault_trigger_engine_.load(std::memory_order_acquire);
 }
 
 ResourceSamplerRegistry * GatewayNode::get_sampler_registry() const {

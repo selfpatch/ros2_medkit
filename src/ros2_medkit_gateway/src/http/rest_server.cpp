@@ -617,18 +617,20 @@ void RESTServer::setup_routes() {
     };
 
     // The engine only exists when the feature is on and at least one plugin is
-    // loaded. Without it the resource is not supported: GatewayNode
-    // marks `fault-triggers` off by the same rule, so
-    // `RouteRegistry::turn_off_resources` answers these routes before they run.
-    // This guard only keeps a null engine from being read should the two rules
-    // ever disagree, and answers what the turned-off route would.
+    // loaded. Without it the resource is not supported: GatewayNode marks
+    // `fault-triggers` off by the same rule, so `RouteRegistry::turn_off_resources`
+    // answers these routes before they run. A handler that runs and finds no
+    // engine is therefore early: the REST server starts inside the GatewayNode
+    // constructor, and main.cpp starts the engine afterwards. Answer 503 with
+    // Retry-After, not the 404 "not supported" that would tell a client the
+    // feature is absent.
     auto ft_engine_absent = [](httplib::Response & res) {
       nlohmann::json err;
-      err["error_code"] = ERR_VENDOR_ERROR;
-      err["vendor_code"] = ERR_X_MEDKIT_RESOURCE_NOT_SUPPORTED;
-      err["message"] = "Resource 'fault-triggers' is not supported on this gateway";
+      err["error_code"] = ERR_SERVICE_UNAVAILABLE;
+      err["message"] = "The fault-trigger engine is still starting; retry shortly";
       err["parameters"] = nlohmann::json{{"resource", "fault-triggers"}};
-      res.status = 404;
+      res.status = 503;
+      res.set_header("Retry-After", "1");
       res.set_content(err.dump(2), "application/json");
     };
 
@@ -659,7 +661,9 @@ void RESTServer::setup_routes() {
         // `array of object` said nothing about a rule. The schema now comes
         // from the same descriptor the engine's rule_to_json() field names are
         // documented against.
-        .response<dto::FaultTriggerRuleList>(200, "Rule list");
+        .response<dto::FaultTriggerRuleList>(200, "Rule list")
+        // 503 while the engine is still starting (see ft_engine_absent).
+        .errors({503});
 
     route_registry_
         ->raw("post", "/apps/{app_id}/fault-triggers",
@@ -728,7 +732,9 @@ void RESTServer::setup_routes() {
         // 400/404 come from the registry's automatic response-level
         // GenericError $ref; only 409 needs a manual declaration.
         .response(409, "fault_code already used by another rule",
-                  nlohmann::json{{"$ref", "#/components/schemas/GenericError"}});
+                  nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
+        // 503 while the engine is still starting (see ft_engine_absent).
+        .errors({503});
 
     route_registry_
         ->raw("delete", "/apps/{app_id}/fault-triggers/{trigger_id}",
@@ -755,7 +761,9 @@ void RESTServer::setup_routes() {
         .operation_id("deleteFaultTrigger")
         .path_param("app_id", "App (entity) the rule is scoped to")
         .path_param("trigger_id", "Rule id as returned on create")
-        .response(204, "Deleted");
+        .response(204, "Deleted")
+        // 503 while the engine is still starting (see ft_engine_absent).
+        .errors({503});
   }
 
   auto & reg = *route_registry_;

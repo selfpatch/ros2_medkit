@@ -326,7 +326,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
 
   /**
    * @brief Get the config-less fault-trigger (threshold-rule) engine.
-   * @return Raw pointer, or nullptr when disabled / no plugins loaded
+   * @return Raw pointer, or nullptr when disabled / no plugins loaded, and
+   *         also before init_fault_trigger_engine() has run: the REST server
+   *         already serves requests from inside the constructor.
    */
   FaultTriggerEngine * get_fault_trigger_engine() const;
 
@@ -540,6 +542,10 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   // Threshold-rule engine and its evaluation loop. Reset in ~GatewayNode
   // BEFORE plugin/fault shutdown.
   std::unique_ptr<FaultTriggerHost> fault_trigger_host_;
+  // The engine as HTTP worker threads read it. init_fault_trigger_engine()
+  // runs on the main thread after the REST server is up, so the handlers read
+  // this atomic, never fault_trigger_host_ itself.
+  std::atomic<FaultTriggerEngine *> fault_trigger_engine_{nullptr};
   std::unique_ptr<TriggerTopicSubscriber> trigger_topic_subscriber_;
   // Adapter routing manager-side subscribe() calls onto trigger_topic_subscriber_.
   std::shared_ptr<ros2::Ros2TopicSubscriptionTransport> trigger_topic_transport_;
