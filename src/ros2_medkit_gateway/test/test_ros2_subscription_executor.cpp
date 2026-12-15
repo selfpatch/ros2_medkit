@@ -310,12 +310,14 @@ TEST_F(Ros2SubscriptionExecutorTest, WatchdogDetectsStuckTask) {
   // The watchdog thread sets and clears `degraded` on its own 50 ms tick, so
   // a loaded runner can see either change late. Wait for each state instead of
   // sleeping a fixed time (a fixed 150 ms missed the clear on Humble CI).
-  const auto stats_reach = [this](bool degraded) {
+  // watchdog_tick() sets `degraded` before it bumps `watchdog_trips`, and
+  // stats() reads them one by one, so the trip wait checks both fields.
+  const auto stats_reach = [this](auto done) {
     Ros2SubscriptionExecutor::Stats s;
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
       s = sub_exec_->stats();
-      if (s.degraded == degraded) {
+      if (done(s)) {
         break;
       }
       std::this_thread::sleep_for(5ms);
@@ -323,12 +325,16 @@ TEST_F(Ros2SubscriptionExecutorTest, WatchdogDetectsStuckTask) {
     return s;
   };
 
-  auto s = stats_reach(true);
+  auto s = stats_reach([](const Ros2SubscriptionExecutor::Stats & st) {
+    return st.degraded && st.watchdog_trips >= 1u;
+  });
   EXPECT_TRUE(s.degraded);
   EXPECT_GE(s.watchdog_trips, 1u);
 
   release.set_value();
-  auto s2 = stats_reach(false);
+  auto s2 = stats_reach([](const Ros2SubscriptionExecutor::Stats & st) {
+    return !st.degraded;
+  });
   EXPECT_FALSE(s2.degraded);
   EXPECT_EQ(s2.watchdog_trips, s.watchdog_trips) << "the clear must not count as a new trip";
 }
