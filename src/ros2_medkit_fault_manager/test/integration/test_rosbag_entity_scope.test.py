@@ -181,6 +181,55 @@ class TestRosbagEntityScope(unittest.TestCase):
                 if not any(info.node_name == 'fault_manager'
                            for info in cls.node.get_subscriptions_info_by_topic(topic))]
         assert not unsubscribed, f'fault_manager never subscribed to {unsubscribed}'
+        cls._wait_for_endpoint_owners()
+
+    @classmethod
+    def _wait_for_endpoint_owners(cls):
+        """
+        Wait until the fault manager knows which node publishes each topic.
+
+        Discovery reports a topic before it reports the node that owns the
+        topic's publisher (two separate DDS messages). In between, a fault
+        cannot be scoped to its source node and the whole buffer is written
+        on purpose. A subscription to the topic does not prove the owner is
+        known yet. Only a bag that comes out scoped does, so probe faults
+        from /robot_camera until one gives /telemetry without /plan. Both
+        test nodes share one participant, so this also covers
+        /robot_planner.
+        """
+        deadline = time.monotonic() + 20.0
+        attempt = 0
+        topics = set()
+        while time.monotonic() < deadline:
+            attempt += 1
+            code = f'ENTITY_SCOPE_PROBE_{attempt}'
+            report = ReportFault.Request()
+            report.fault_code = code
+            report.event_type = ReportFault.Request.EVENT_FAILED
+            report.severity = Fault.SEVERITY_ERROR
+            report.description = 'discovery probe'
+            report.source_id = '/robot_camera'
+            assert cls._call_cls(cls.report_fault_client, report).accepted
+            bag = GetRosbag.Request()
+            bag.fault_code = code
+            bag_deadline = time.monotonic() + 12.0
+            response = cls._call_cls(cls.get_rosbag_client, bag)
+            while not response.success and time.monotonic() < bag_deadline:
+                time.sleep(0.2)
+                response = cls._call_cls(cls.get_rosbag_client, bag)
+            assert response.success, f'probe {code} bag: {response.error_message}'
+            topics = cls._bag_topics(response.file_path)
+            if '/telemetry' in topics and '/plan' not in topics:
+                print(f'Endpoint owners known after {attempt} probe(s)')
+                return
+        raise AssertionError(f'no scoped probe bag in 20 s, last topics {sorted(topics)}')
+
+    @classmethod
+    def _call_cls(cls, client, request, timeout_sec=10.0):
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(cls.node, future, timeout_sec=timeout_sec)
+        assert future.result() is not None, 'service call timed out'
+        return future.result()
 
     @classmethod
     def tearDownClass(cls):
@@ -193,7 +242,8 @@ class TestRosbagEntityScope(unittest.TestCase):
         self.assertIsNotNone(future.result(), 'Service call timed out')
         return future.result()
 
-    def _bag_topics(self, bag_path):
+    @staticmethod
+    def _bag_topics(bag_path):
         import rosbag2_py
         reader = rosbag2_py.SequentialReader()
         reader.open(
