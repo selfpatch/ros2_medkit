@@ -506,6 +506,9 @@ file, for tests that read a log. The child's stdin is `/dev/null` unless `stdin`
 `subprocess.PIPE`: then `write_stdin()` writes to it, and `stop()` closes it and gives the
 group up to 1 s to end on that EOF before the signal. It lives here, not in
 `ros2_medkit_test_utils`, so every package's tests can use it without a dependency cycle.
+`pidfd_open(pid)` from the same module returns a pidfd that becomes readable when the process
+exits, also for a process that is not a child. It calls the syscall itself when `os.pidfd_open`
+is missing (conda-forge CPython, as in the Pixi environments).
 
 ## Usage
 

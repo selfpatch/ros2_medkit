@@ -25,6 +25,7 @@ Two hangs this removes, both of which look like a product hang in a test log:
 
 import collections
 import ctypes
+import errno
 import os
 import re
 import signal
@@ -44,6 +45,27 @@ _STDIN_EOF_WAIT_SEC = 1.0
 _READER_JOIN_SEC = 5.0
 _PR_SET_PDEATHSIG = 1
 _LIBC = ctypes.CDLL(None, use_errno=True)
+# Same number on every architecture that has the syscall (the unified table, Linux 5.3).
+_SYS_PIDFD_OPEN = 434
+
+
+def pidfd_open(pid):
+    """
+    Return a pidfd for pid; it becomes readable when the process exits.
+
+    os.pidfd_open is missing from a CPython built against old kernel headers (the
+    conda-forge builds), so the syscall is made directly then. Raises
+    ProcessLookupError when pid does not exist.
+    """
+    if hasattr(os, 'pidfd_open'):
+        return os.pidfd_open(pid)
+    fd = _LIBC.syscall(_SYS_PIDFD_OPEN, ctypes.c_int(pid), ctypes.c_uint(0))
+    if fd < 0:
+        err = ctypes.get_errno()
+        if err == errno.ESRCH:
+            raise ProcessLookupError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
+    return fd
 
 
 def _write_stderr(text):
