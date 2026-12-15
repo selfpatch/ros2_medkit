@@ -12,7 +12,7 @@ Changelog for package ros2_medkit_cmake
 * New ``MEDKIT_TEST_MDNS_EXCLUSIVE=1`` test environment variable. The wrapper holds an exclusive lock on ``/dev/shm/medkit_mdns_5353.lock`` while the test runs, so tests that bind UDP 5353 run one at a time, also across packages (`#872 <https://github.com/selfpatch/ros2_medkit/pull/872>`_)
 * Tests keep DDS discovery on the host: ``ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST``, or ``ROS_LOCALHOST_ONLY=1`` on Humble. The wrapper removes an inherited ``ROS_STATIC_PEERS``. On Humble it sets ``MaxAutoParticipantIndex`` to 120 in ``CYCLONEDDS_URI``, so a test can start more than ten processes (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
 * clang-tidy runs on a deduplicated copy of ``compile_commands.json``: a new CTest fixture ``clang_tidy_prepare`` keeps the first command for each source file. The original database stays unchanged (`#944 <https://github.com/selfpatch/ros2_medkit/pull/944>`_)
-* New macro ``medkit_link_std_filesystem(<target>)`` links ``stdc++fs`` for GCC older than 9.1 (Humble on RHEL 8). ``medkit_find_cpp_httplib()`` falls back to the vendored copy when the installed cmake config is older than 0.14 (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
+* New function ``medkit_link_std_filesystem(<target>)`` links ``stdc++fs`` for GCC older than 9.1 (Humble on RHEL 8). ``medkit_find_cpp_httplib()`` falls back to the vendored copy when the installed cmake config is older than 0.14 (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
 * ``medkit_target_dependencies()`` links MODULE plugins with ``-undefined dynamic_lookup`` on macOS (`#878 <https://github.com/selfpatch/ros2_medkit/pull/878>`_)
 * Contributors: @bburda, @ahmedsleem109, @foreverbeing, @idesign0
 

@@ -6,7 +6,7 @@ Changelog for package ros2_medkit_fault_reporter
 ------------------
 * New ``FaultReporter::report_passed_unfiltered(fault_code)`` sends one PASSED past the local filter and clears the filter's FAILED and PASSED counts for the code, so its next occurrence is counted from zero. It returns ``true`` when the PASSED was queued and ``false`` when it was dropped (no FaultManager service, or ``max_pending`` reports wait), so a caller can send it again later (`#916 <https://github.com/selfpatch/ros2_medkit/pull/916>`_)
 * **Breaking (C++ API):** ``ReportSink`` in ``core/reporter_core.hpp`` returns ``bool`` (true when the report was queued) and no longer ``void``. A sink handed to ``ReporterCore`` has to return it (`#916 <https://github.com/selfpatch/ros2_medkit/pull/916>`_)
-* Contributors: @ahmedsleem109
+* Contributors: @ahmedsleem109, @bburda
 
 0.7.2 (2026-11-19)
 ------------------
