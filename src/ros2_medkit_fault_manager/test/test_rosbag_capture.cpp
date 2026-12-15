@@ -4081,9 +4081,10 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
   capture.start();
 
   const std::string long_description(3000, 'x');
+  const std::string long_source(3000, 's');
   const size_t codes = RosbagCapture::kMaxReportCodes + 5;
   for (size_t i = 0; i < codes; ++i) {
-    capture.record_fault_report("CODE_" + std::to_string(i), true, 1, long_description, "/many");
+    capture.record_fault_report("CODE_" + std::to_string(i), true, 1, long_description, long_source);
   }
   capture.on_fault_confirmed("CODE_0");
   ASSERT_TRUE(wait_for_row("CODE_0", std::chrono::seconds(5)));
@@ -4093,9 +4094,37 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
   for (const auto & e : events) {
     seen.insert(e.body["fault_code"].get<std::string>());
     EXPECT_EQ(e.body["description"].get<std::string>().size(), RosbagCapture::kMaxReportDescriptionBytes);
+    EXPECT_EQ(e.body["source_id"].get<std::string>().size(), RosbagCapture::kMaxReportSourceIdBytes);
   }
   EXPECT_EQ(seen.size(), RosbagCapture::kMaxReportCodes);
   EXPECT_EQ(seen.count("CODE_" + std::to_string(codes - 1)), 0u) << "a code past the cap is not held";
+  capture.stop();
+}
+
+// Codes whose reports aged out of the window free their places under the cap: a
+// new code is held even though kMaxReportCodes codes reported before the window.
+TEST_F(RosbagCaptureIntegrationTest, AgedOutCodesDoNotBlockNewCodesAtTheCap) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 0.2;
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  for (size_t i = 0; i < RosbagCapture::kMaxReportCodes; ++i) {
+    capture.record_fault_report("OLD_" + std::to_string(i), true, 1, "old", "/old");
+  }
+  // Waits out the 0.2 s report window under test (aging reads the wall clock).
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  capture.record_fault_report("NEW", true, 1, "new", "/new");
+  capture.on_fault_confirmed("NEW");
+  ASSERT_TRUE(wait_for_row("NEW", std::chrono::seconds(5)));
+
+  std::set<std::string> seen;
+  for (const auto & e : read_fault_events(storage_->get_rosbag_file("NEW")->file_path)) {
+    seen.insert(e.body["fault_code"].get<std::string>());
+  }
+  EXPECT_EQ(seen.count("NEW"), 1u) << "aged-out codes kept the new code out of the report window";
+  EXPECT_EQ(seen.size(), 1u) << "aged-out reports were written to the bag";
   capture.stop();
 }
 

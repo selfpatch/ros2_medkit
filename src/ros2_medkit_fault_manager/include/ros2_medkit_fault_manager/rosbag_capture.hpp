@@ -172,12 +172,16 @@ class RosbagCapture {
 
   /// Most fault codes held in the pre-fault report window. A report for a new code
   /// past it is not held (one warning per process). Together with
-  /// kMaxReportsPerCode and kMaxReportDescriptionBytes it bounds the report rings,
-  /// which live outside max_buffer_mb: about 128 x 64 x 1.2 KiB = 10 MiB at worst.
+  /// kMaxReportsPerCode, kMaxReportDescriptionBytes and kMaxReportSourceIdBytes it
+  /// bounds the report rings, which live outside max_buffer_mb: about
+  /// 128 x 64 x 1.5 KiB = 12 MiB at worst.
   static constexpr size_t kMaxReportCodes = 128;
 
   /// A report's description is cut to this many bytes in the bag.
   static constexpr size_t kMaxReportDescriptionBytes = 1024;
+
+  /// A report's source_id is cut to this many bytes in the bag.
+  static constexpr size_t kMaxReportSourceIdBytes = 256;
 
   /// Record one raw report. Called for every report the node receives, before the
   /// fault manager acts on it, so the report that confirms a fault is already held
