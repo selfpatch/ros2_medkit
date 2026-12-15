@@ -107,15 +107,24 @@ class TriggerTopicSubscriberTest : public ::testing::Test {
     subscriber_ = std::make_unique<TriggerTopicSubscriber>(node_.get());
   }
 
+  // Stop spinning node_ before a test replaces the subscriber. Creating a timer
+  // makes the executor collect entities, and during that it holds a copy of
+  // the timer. If shutdown() resets our copy then, the executor frees the timer
+  // inside librclcpp, which TSan cannot see, and TSan reports a race on our
+  // reset(). The tests that rebuild the subscriber do not need the spin.
+  void stop_spin() {
+    executor_->cancel();
+    if (spin_thread_.joinable()) {
+      spin_thread_.join();
+    }
+  }
+
   void TearDown() override {
     // Drain the subscriber's slots on the still-live subscription worker before
     // the executor is destroyed (same order the gateway uses), then stop the
     // main executor and join, then tear down.
     subscriber_->shutdown();
-    executor_->cancel();
-    if (spin_thread_.joinable()) {
-      spin_thread_.join();
-    }
+    stop_spin();
     subscriber_.reset();
     sub_exec_.reset();
     executor_.reset();
@@ -205,6 +214,7 @@ TEST_F(TriggerTopicSubscriberTest, SetSubscriptionExecutorIsSetOnceAndIgnoresNul
 // The retry timer runs at the interval it is given, not at the 5 s default:
 // right after construction the next tick is at most one interval away.
 TEST_F(TriggerTopicSubscriberTest, RetryTimerUsesTheGivenInterval) {
+  stop_spin();
   subscriber_->shutdown();
   subscriber_ = std::make_unique<TriggerTopicSubscriber>(node_.get(), 200ms, 60s);
   const auto until = TriggerTopicSubscriberTestAccess::time_until_retry(*subscriber_);
@@ -220,6 +230,7 @@ TEST_F(TriggerTopicSubscriberTest, RetryTimerUsesTheGivenInterval) {
 // hand, so the test does not wait. The timeout is 10 s, so the "not before"
 // check keeps a 1 s margin for a slow run between aging and the retry.
 TEST_F(TriggerTopicSubscriberTest, PendingGivesUpAfterTheGivenTimeout) {
+  stop_spin();
   subscriber_->shutdown();
   subscriber_ =
       std::make_unique<TriggerTopicSubscriber>(node_.get(), TriggerTopicSubscriber::kDefaultRetryInterval, 10s);
