@@ -4,7 +4,7 @@ Changelog for package ros2_medkit_diagnostic_bridge
 
 0.8.0 (2026-12-15)
 ------------------
-* Test only: the integration tests wait on signals instead of fixed sleeps (`#954 <https://github.com/selfpatch/ros2_medkit/pull/954>`_)
+* Test only: the integration tests wait on signals and have no fixed sleeps (`#954 <https://github.com/selfpatch/ros2_medkit/pull/954>`_)
 * Contributors: @ahmedsleem109, @bburda
 
 0.7.2 (2026-11-19)
