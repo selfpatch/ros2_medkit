@@ -620,10 +620,11 @@ void RESTServer::setup_routes() {
     // loaded. Without it the resource is not supported: GatewayNode marks
     // `fault-triggers` off by the same rule, so `RouteRegistry::turn_off_resources`
     // answers these routes before they run. A handler that runs and finds no
-    // engine is therefore early: the REST server starts inside the GatewayNode
+    // engine is therefore early on GatewayNode: the REST server starts inside its
     // constructor, and main.cpp starts the engine afterwards. Answer 503 with
     // Retry-After, not the 404 "not supported" that would tell a client the
-    // feature is absent.
+    // feature is absent. (A library host that builds no engine must turn the
+    // resource off itself, see the gateway README, or it answers 503 for good.)
     auto ft_engine_absent = [](httplib::Response & res) {
       nlohmann::json err;
       err["error_code"] = ERR_SERVICE_UNAVAILABLE;
