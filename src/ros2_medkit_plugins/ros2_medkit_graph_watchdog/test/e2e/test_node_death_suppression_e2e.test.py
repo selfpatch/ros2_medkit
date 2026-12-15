@@ -196,7 +196,8 @@ RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
 SUSTAINED_WINDOW_SEC = 20.0
 # How long the "allowlist is inert" startup warning is waited for on the gateway's own stderr.
 # Config parsing happens at plugin set_context() time, at process start - well before the demo
-# node and fault_manager are discovered - so this only needs to be generous against process-startup jitter, not against anything downstream.
+# node and fault_manager are discovered - so this only needs to be generous against
+# process-startup jitter, not against anything downstream.
 WARNING_TIMEOUT_SEC = 30.0 * TIME_SCALE
 
 # Matches a single stderr line that names BOTH "allowlist" and "suppress" - the two config
