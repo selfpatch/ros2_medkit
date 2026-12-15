@@ -1278,8 +1278,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
       RCLCPP_WARN(get_logger(), "triggers.topic_resolve_timeout_sec %" PRId64 " clamped to %" PRId64, raw_resolve_sec,
                   resolve_sec);
     }
-    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(this, std::chrono::milliseconds(retry_ms),
-                                                                         std::chrono::seconds(resolve_sec));
+    trigger_topic_subscriber_ = std::make_unique<TriggerTopicSubscriber>(
+        this, std::chrono::milliseconds(retry_ms), std::chrono::seconds(resolve_sec), &callback_activity_);
     trigger_topic_transport_ = std::make_shared<ros2::Ros2TopicSubscriptionTransport>(trigger_topic_subscriber_.get());
 
     // The deferred-resolution budget must outlive at least one full discovery

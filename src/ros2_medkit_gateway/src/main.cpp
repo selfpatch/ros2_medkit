@@ -318,8 +318,8 @@ class ShutdownStallReport {
     const auto running = activity_.running();
     if (running.empty()) {
       fprintf(stderr,
-              "[ros2_medkit_gateway] shutdown: no gateway timer callback is running; a subscription, service or "
-              "plugin callback may be\n");
+              "[ros2_medkit_gateway] shutdown: no instrumented gateway timer is running; another timer, or a "
+              "subscription, service or plugin callback, may be\n");
     }
     for (const auto & entry : running) {
       fprintf(stderr, "[ros2_medkit_gateway] shutdown: still running: %s on thread %ld for %.1f s\n", entry.name,
