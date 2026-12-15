@@ -47,11 +47,13 @@ using json = nlohmann::json;
 class ConfigurationManager {
  public:
   /**
+   * @brief Configure access to local and remote node parameters.
    * @param transport Concrete ParameterTransport adapter. Manager takes
    *                  shared ownership.
    */
   explicit ConfigurationManager(std::shared_ptr<ParameterTransport> transport);
 
+  /// @brief Call shutdown() to release the transport's cached clients.
   ~ConfigurationManager();
 
   ConfigurationManager(const ConfigurationManager &) = delete;
@@ -59,39 +61,50 @@ class ConfigurationManager {
   ConfigurationManager(ConfigurationManager &&) = delete;
   ConfigurationManager & operator=(ConfigurationManager &&) = delete;
 
-  /// Idempotent teardown. Forwards to the transport's shutdown so cached
+  /// @brief Idempotent teardown.
+  ///
+  /// Forwards to the transport's shutdown so cached
   /// parameter clients drop their references before rclcpp::shutdown() runs.
   /// Must be called before rclcpp::shutdown() to prevent use-after-free of
   /// the parameter-client internal node held by the transport.
   void shutdown();
 
-  /// List all parameters for a node.
+  /// @brief List all parameters for a node.
   /// @param node_name Fully qualified node name (e.g., "/powertrain/engine/engine_temp_sensor").
   /// @return ParameterResult with array of {name, value, type} objects.
   ParameterResult list_parameters(const std::string & node_name);
 
-  /// Get a specific parameter value.
+  /// @brief Get a specific parameter value.
   /// @param node_name Fully qualified node name.
   /// @param param_name Parameter name.
-  /// @return ParameterResult with {name, value, type, description, read_only}.
+  /// @return On success, a ParameterResult with `name`, `value` and `type`.
+  ///         The transport adds `description` and `read_only` when a descriptor is available.
   ParameterResult get_parameter(const std::string & node_name, const std::string & param_name);
 
-  /// Set a parameter value.
+  /// @brief Set a parameter value.
   /// @param node_name Fully qualified node name.
   /// @param param_name Parameter name.
   /// @param value New value (JSON type will be converted to the appropriate ROS 2 type by the transport).
   /// @return ParameterResult with {name, value, type}.
   ParameterResult set_parameter(const std::string & node_name, const std::string & param_name, const json & value);
 
-  /// Reset a specific parameter to its default (initial) value.
+  /// @brief Reset a specific parameter to its cached default.
+  ///
+  /// Ros2ParameterTransport prefers the value recorded before the first successful
+  /// gateway write, then falls back to the first observed value. Either can differ
+  /// from the value at node startup.
   /// @param node_name Fully qualified node name.
   /// @param param_name Parameter name.
-  /// @return ParameterResult with reset parameter info.
+  /// @return The reset parameter details on success, or the lookup or write error.
   ParameterResult reset_parameter(const std::string & node_name, const std::string & param_name);
 
-  /// Reset all parameters of a node to their default (initial) values.
+  /// @brief Reset each parameter for which the transport returns a cached default.
+  ///
+  /// Each write is independent. If any write fails, `success` is false and
+  /// successful writes remain in effect.
   /// @param node_name Fully qualified node name.
-  /// @return ParameterResult with count of reset parameters.
+  /// @return A lookup error if the defaults cannot be listed. Otherwise the result
+  ///         includes `reset_count`, `failed_count` and, for failed writes, `failed_parameters`.
   ParameterResult reset_all_parameters(const std::string & node_name);
 
  private:

@@ -84,22 +84,53 @@ struct StartStopped : std::runtime_error {
   }
 };
 
+/**
+ * @brief Run the SOVD HTTP gateway as a ROS 2 node.
+ *
+ * Discovery keeps the entity cache in sync with the ROS graph, manifests and
+ * plugins. HTTP handlers use GatewayServices to query that cache and reach the
+ * managers for topic data, operations, configuration and faults. Raw pointers
+ * returned by this node are borrowed.
+ *
+ * After construction, the gateway executable attaches the topic provider and
+ * shared subscription executor before spinning the node. During teardown, stop
+ * the REST server, detach the provider and drain the trigger subscriber before
+ * releasing the subscription executor.
+ */
 class GatewayNode : public rclcpp::Node, public GatewayServices {
  public:
+  /// @brief Initialize discovery and the managers, bind the REST socket and launch the server thread.
+  ///
   /// The options must leave automatically_declare_parameters_from_overrides and
   /// allow_undeclared_parameters off; either would serve secrets as parameters. Throws before the node exists
   /// otherwise.
+  ///
+  /// After binding, the gateway logs any exceptions from the server thread.
+  /// If the server is still not ready after five seconds, the constructor
+  /// logs a timeout and continues.
+  ///
+  /// @param options ROS 2 node options, including gateway parameter overrides.
+  /// @throws std::invalid_argument If either of the parameter options above is enabled.
+  /// @throws StartStopped If shutdown is requested while waiting for the bind address.
+  /// @throws std::runtime_error If configuration validation, discovery initialization or the REST socket bind fails.
   explicit GatewayNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions{});
+
+  /// @brief Stop the REST server and shut down the managers before releasing their ROS 2 resources.
   ~GatewayNode() override;
 
-  /// Count application (peer) nodes from (name, namespace) pairs: excludes hidden
+  /// @brief Count application (peer) nodes from (name, namespace) pairs: excludes hidden
   /// nodes (the gateway's helper nodes are hidden) and the node at @p self_fqn.
   /// Static and public so the startup-summary counting logic is unit-testable.
+  /// @param nodes_and_namespaces Node name and namespace pairs from the ROS graph.
+  /// @param self_fqn Fully qualified name of this gateway node.
+  /// @return Number of visible nodes other than the gateway.
   static size_t count_peer_nodes(const std::vector<std::pair<std::string, std::string>> & nodes_and_namespaces,
                                  const std::string & self_fqn);
 
-  /// Translate a bind address into a connectable address for the sample curl
+  /// @brief Translate a bind address into a connectable address for the sample curl
   /// (bind-all "0.0.0.0"/"::"/"" -> loopback). Static and public for testing.
+  /// @param bind_host Configured REST bind address.
+  /// @return The host to use in the URL, with IPv6 literals enclosed in brackets.
   static std::string connectable_host(const std::string & bind_host);
   GatewayNode(const GatewayNode &) = delete;
   GatewayNode & operator=(const GatewayNode &) = delete;
@@ -107,72 +138,100 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   GatewayNode & operator=(GatewayNode &&) = delete;
 
   // GatewayServices: the HTTP layer reaches the managers through these.
+  /// @copydoc get_thread_safe_cache()
   const ThreadSafeEntityCache & entity_cache() const override {
     return get_thread_safe_cache();
   }
+  /// @copydoc get_plugin_manager()
   PluginManager * plugin_manager() override {
     return get_plugin_manager();
   }
+  /// @brief Access entity discovery through the HTTP layer's interface.
+  /// @return The node's discovery manager as an EntityDiscovery.
   EntityDiscovery * discovery() override {
     return get_discovery_manager();
   }
+  /// @copydoc get_script_manager()
   ScriptManager * script_manager() override {
     return get_script_manager();
   }
+  /// @copydoc get_fault_manager()
   FaultManager * fault_manager() override {
     return get_fault_manager();
   }
+  /// @copydoc get_lock_manager()
   LockManager * lock_manager() override {
     return get_lock_manager();
   }
+  /// @copydoc get_configuration_manager()
   ConfigurationManager * configuration_manager() override {
     return get_configuration_manager();
   }
+  /// @copydoc get_data_access_manager()
   DataAccessManager * data_access_manager() override {
     return get_data_access_manager();
   }
+  /// @copydoc get_operation_manager()
   OperationManager * operation_manager() override {
     return get_operation_manager();
   }
+  /// @copydoc get_update_manager()
   UpdateManager * update_manager() override {
     return get_update_manager();
   }
+  /// @copydoc get_log_manager()
   LogManager * log_manager() override {
     return get_log_manager();
   }
+  /// @copydoc get_bulk_data_store()
   BulkDataStore * bulk_data_store() override {
     return get_bulk_data_store();
   }
+  /// @copydoc get_fault_trigger_engine()
   FaultTriggerEngine * fault_trigger_engine() override {
     return get_fault_trigger_engine();
   }
+  /// @brief Access entity snapshots for confirmed faults.
+  /// @return The freeze-frame source, or nullptr if capture has not been initialized.
   FreezeFrameSource * freeze_frames() override {
     return get_entity_freeze_frame_capture();
   }
+  /// @brief Access the event stream used by fault subscriptions.
+  /// @return The node's ROS 2 fault event source.
   FaultEventSource * fault_events() override {
     return fault_event_source_.get();
   }
+  /// @copydoc get_topic_data_provider()
   TopicDataProvider * topic_data_provider() override {
     return get_topic_data_provider();
   }
+  /// @copydoc get_trigger_manager()
   TriggerManager * trigger_manager() override {
     return get_trigger_manager();
   }
+  /// @copydoc get_subscription_manager()
   SubscriptionManager * subscription_manager() override {
     return get_subscription_manager();
   }
+  /// @copydoc get_sampler_registry()
   ResourceSamplerRegistry * sampler_registry() override {
     return get_sampler_registry();
   }
+  /// @copydoc get_transport_registry()
   TransportRegistry * transport_registry() override {
     return get_transport_registry();
   }
+  /// @brief Access ROS 2 type introspection for schema generation.
+  /// @return The node's type schema provider.
   TypeSchemaProvider * type_schemas() override {
     return type_schemas_.get();
   }
+  /// @copydoc get_sse_client_tracker()
   std::shared_ptr<SSEClientTracker> sse_client_tracker() override {
     return get_sse_client_tracker();
   }
+  /// @brief Provide the ROS 2 node to subscription transports.
+  /// @return This gateway node.
   GatewayNode * ros_node() override {
     return this;
   }
@@ -195,15 +254,18 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    * @brief Attach a TopicDataProvider to route topic sampling through.
    *
    * Called by main() after the rclcpp::Executor is constructed and the gateway
-   * node added to it, so the provider can build its subscription node. Stores
-   * the shared_ptr to keep the provider alive for the gateway node's lifetime
-   * and forwards the raw pointer into DataAccessManager. The pool-backed
-   * provider is the single sampling path (issue #375 race fix).
+   * node added to it, so the provider can build its subscription node. The
+   * gateway shares ownership while the provider is attached and forwards the
+   * raw pointer to DataAccessManager, the topic transport and DiscoveryManager.
+   * The pool-backed provider is the single sampling path (issue #375 race fix).
+   * @param provider Shared sampling provider, or nullptr to detach it during teardown.
    */
   void set_topic_data_provider(std::shared_ptr<TopicDataProvider> provider);
 
+  /// @brief Access the shared topic sampling provider.
   /// @return Non-owning pointer to the currently attached TopicDataProvider,
-  ///         or nullptr when no provider has been wired up yet.
+  ///         or nullptr before attachment or after detachment. Do not retain
+  ///         the pointer across provider replacement or detachment.
   TopicDataProvider * get_topic_data_provider() const {
     return topic_data_provider_.get();
   }
@@ -278,6 +340,7 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    * @brief Wire the zero-config entity freeze-frame capture onto the shared
    *        subscription executor. Call once after the executor is built and
    *        plugins are loaded (main.cpp). No-op when disabled or no plugins.
+   * @param exec Shared executor for the fault event subscription.
    */
   void init_entity_freeze_frame_capture(ros2_common::Ros2SubscriptionExecutor & exec);
 
@@ -294,6 +357,7 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    *        thread, so callbacks drain before teardown instead of racing the
    *        main multi-threaded executor. Call once after the executor is built
    *        (main.cpp). No-op when triggers are disabled.
+   * @param exec Shared executor that must remain alive until shutdown_trigger_subscriber() completes.
    */
   void set_trigger_subscription_executor(ros2_common::Ros2SubscriptionExecutor & exec);
 
@@ -372,22 +436,26 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   AggregationManager * get_aggregation_manager() const;
 
-  /// The port the REST API listens on: server.port, or the port the kernel picked when server.port is 0.
+  /// @brief Get the bound REST port.
+  /// @return The port the REST API listens on: server.port, or the port the kernel picked when server.port is 0.
   int bound_port() const;
 
   /**
    * @brief Handle a plugin's `PluginContext::notify_entities_changed` request.
    *
-   * Runs a single `refresh_cache()` pass synchronously. The scope hint is
-   * accepted and logged but the current implementation ignores it and always
-   * does a full refresh - future work may limit the rediscovery to the
-   * indicated area / component. The entry point is safe to call from any
-   * thread: refresh passes triggered by plugin notifications, the periodic
-   * refresh timer, and startup are serialized by an internal mutex inside
+   * The gateway logs and ignores nested notifications during a refresh on
+   * the same thread. Otherwise it runs a single full `refresh_cache()` pass
+   * synchronously. The scope hint is logged but does not limit rediscovery
+   * to the indicated area or component.
+   *
+   * The entry point is safe to call from any thread. Refresh passes triggered
+   * by plugin notifications, the periodic refresh timer, and startup are
+   * serialized by an internal mutex inside
    * `refresh_cache()` because refresh touches discovery state (e.g., the
    * merge pipeline cached inside `DiscoveryManager`) that itself assumes
    * single-threaded execution - `ThreadSafeEntityCache`'s own mutex is not
    * sufficient.
+   * @param scope Area or component hint supplied by the plugin.
    */
   void handle_entity_change_notification(const EntityChangeScope & scope);
 
@@ -403,19 +471,21 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    * Exists purely to let unit tests exercise the reentrancy guard without
    * spinning up a full plugin with a real IntrospectionProvider. Do NOT
    * call this from production code.
+   * @param scope Hint passed to handle_entity_change_notification() during the simulated refresh.
    */
   void trigger_reentrant_notification_for_testing(const EntityChangeScope & scope);
 
   /**
-   * @brief Test hook: stop the gateway's own discovery refresh.
+   * @brief Test hook: stop automatic discovery refreshes.
    *
    * Cancels the graph-event, backstop and first-peer-merge refresh timers and
-   * drops the graph event so `refresh_cache()` never runs again after this
-   * call. Tests that
-   * inject a known entity-cache state directly (via `get_thread_safe_cache()`)
-   * must call this first, otherwise a graph-event-driven `refresh_cache()`
-   * reconciles the cache back to the live ROS graph and silently wipes the
-   * injected entities. Do NOT call this from production code.
+   * drops the graph event. Explicit plugin notifications can still trigger
+   * `refresh_cache()`.
+   *
+   * Tests that inject a known entity-cache state directly via
+   * `get_thread_safe_cache()` must call this first. Otherwise a graph event
+   * can reconcile the cache back to the live ROS graph and silently wipe
+   * the injected entities. Do NOT call this from production code.
    */
   void stop_discovery_refresh_for_testing();
 
