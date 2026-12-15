@@ -262,6 +262,12 @@ def _write(content):
     return path
 
 
+# A node that a gateway asks for its parameters before its parameter service is discoverable is
+# negative-cached. The default TTL (60 s) equals DISCOVERY_TIMEOUT, so a slow start (seen on
+# lyrical) hid colon_params for the whole poll. A short TTL lets the next poll ask again.
+PARAM_NEGATIVE_CACHE_SEC = 2.0
+
+
 def generate_test_description():
     peer_env = {'ROS_DOMAIN_ID': str(PEER_DOMAIN_ID)}
     primary = create_gateway_node(
@@ -271,6 +277,7 @@ def generate_test_description():
             'discovery.manifest_path': _write(PRIMARY_MANIFEST),
             'discovery.manifest_strict_validation': False,
             'refresh_interval_ms': 1000,
+            'parameter_service_negative_cache_sec': PARAM_NEGATIVE_CACHE_SEC,
             'aggregation.enabled': True,
             'aggregation.timeout_ms': 5000,
             'aggregation.announce': False,
@@ -287,6 +294,7 @@ def generate_test_description():
             'discovery.manifest_path': _write(PEER_MANIFEST),
             'discovery.manifest_strict_validation': False,
             'refresh_interval_ms': 1000,
+            'parameter_service_negative_cache_sec': PARAM_NEGATIVE_CACHE_SEC,
         },
         extra_env=peer_env,
     )
