@@ -187,3 +187,15 @@ race:ros2_medkit_gateway::ros2::Ros2ActionTransport::send_goal*
 # with the same stack. get_result takes its response the same way but has not
 # been reported, so it is not suppressed: a report there still fails the job.
 race:ros2_medkit_gateway::ros2::Ros2ActionTransport::cancel_goal*
+# A timer's last reference dropped by the executor. Our thread resets its
+# rclcpp::TimerBase shared_ptr while the executor thread still holds a copy
+# taken from the timer's weak_ptr when it collects entities (creating a timer
+# triggers that collection). The executor then drops the last reference and
+# frees the timer inside uninstrumented librclcpp, so TSan sees our atomic
+# refcount decrement but not the executor's, and pairs the free with our
+# decrement. Seen in test_trigger_topic_subscriber
+# (RetryTimerUsesTheGivenInterval, TriggerTopicSubscriber::shutdown() resetting
+# retry_timer_ while the fixture's executor spins). Anchored on reset() of a
+# TimerBase shared_ptr only: a timer freed through ~shared_ptr or operator=, or
+# a race on any other member in shutdown(), is still reported.
+race:std::__shared_ptr<rclcpp::TimerBase,*>::reset
