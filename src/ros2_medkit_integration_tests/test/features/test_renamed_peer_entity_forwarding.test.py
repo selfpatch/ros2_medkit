@@ -354,6 +354,16 @@ def _lists_reading_and_an_operation(app_url):
     return any(t.endswith('reading') for t in topics) and bool(operations.json().get('items'))
 
 
+def _lists_parameter(app_url, name):
+    try:
+        response = requests.get(f'{app_url}/configurations', timeout=5)
+    except requests.RequestException:
+        return False
+    if response.status_code != 200:
+        return False
+    return name in [item.get('name') for item in response.json().get('items', [])]
+
+
 def _ids(base_url):
     try:
         response = requests.get(f'{base_url}/apps', timeout=5)
@@ -383,6 +393,14 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         while not _lists_reading_and_an_operation(f'{PRIMARY_URL}/apps/{RENAMED}'):
             if time.monotonic() >= deadline:
                 raise AssertionError(f'{RENAMED} never listed its reading topic and an operation')
+            time.sleep(DISCOVERY_INTERVAL)
+        # The relay node is online before its parameter service answers. A read in that
+        # gap is negative-cached by the peer for PARAM_NEGATIVE_CACHE_SEC, and a test that
+        # reads once then gets 503 "(cached)". Wait until the peer reads it directly.
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while not _lists_parameter(f'{PEER_URL}/apps/{RELAY}', f'{RENAMED_SPARE}:gain'):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'the peer never read the parameters of {RELAY}')
             time.sleep(DISCOVERY_INTERVAL)
         # The merged Function lists the peer's parameter one fan-out after the merge.
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
