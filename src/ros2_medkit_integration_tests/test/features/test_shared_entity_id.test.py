@@ -396,7 +396,9 @@ class TestSharedEntityId(GatewayTestCase):
             untyped_marker = count('untyped', 'PLUGIN_MARKER')
             if untyped_marker == 0 or count('component', 'PLUGIN_MARKER') != untyped_marker:
                 return None
-            shared = {count(name, 'PLUGIN_SHARED_FAULT') for name in ('untyped', 'app', 'component')}
+            shared = {
+                count(name, 'PLUGIN_SHARED_FAULT') for name in ('untyped', 'app', 'component')
+            }
             return d['changes'] if len(shared) == 1 else None
 
         try:
