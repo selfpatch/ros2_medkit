@@ -722,6 +722,12 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
     write_freeze_frame();
     return;
   }
+  // The fault was in the running recording when checked above, but that window
+  // closed before the attach: this confirm opens a bag of its own, which needs both.
+  if (!freeze_frame) {
+    freeze_frame = make_freeze_frame_message(fault_code);
+    topology = make_topology_message(fault_code, "confirm");
+  }
 
   // A recording the store would drop anyway must not take the history the next fault needs.
   if (!quota_admits_recording(id, entity_topics) || !floor_admits_recording(id)) {
@@ -1183,7 +1189,8 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   text.data =
       nlohmann::json{{"fault_code", fault_code}, {"event", failed ? "FAILED" : "PASSED"},
                      {"severity", severity},     {"description", description.substr(0, kMaxReportDescriptionBytes)},
-                     {"source_id", source_id},   {"stamp_ns", timestamp_ns}}
+                     {"source_id", source_id.substr(0, kMaxReportSourceIdBytes)},
+                     {"stamp_ns", timestamp_ns}}
           .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   auto serialized = std::make_shared<rclcpp::SerializedMessage>();
   static const rclcpp::Serialization<std_msgs::msg::String> serializer;
@@ -1205,6 +1212,15 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
 
   const int64_t cutoff_ns = timestamp_ns - static_cast<int64_t>(config_.duration_sec * 1e9);
   std::lock_guard<std::mutex> lock(reports_mutex_);
+  // Age out every code first, so a code that stopped reporting does not hold its
+  // last reports (or its map entry, and so a place under kMaxReportCodes) forever.
+  for (auto it = report_rings_.begin(); it != report_rings_.end();) {
+    auto & r = it->second;
+    while (!r.empty() && r.front().timestamp_ns < cutoff_ns) {
+      r.pop_front();
+    }
+    it = r.empty() ? report_rings_.erase(it) : std::next(it);
+  }
   auto found = report_rings_.find(fault_code);
   if (found == report_rings_.end()) {
     if (report_rings_.size() >= kMaxReportCodes) {
@@ -1222,15 +1238,6 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   ring.push_back(std::move(buffered));
   if (ring.size() > kMaxReportsPerCode) {
     ring.pop_front();
-  }
-  // Age out every code, so a code that stopped reporting does not hold its last
-  // reports (or its map entry) forever.
-  for (auto it = report_rings_.begin(); it != report_rings_.end();) {
-    auto & r = it->second;
-    while (!r.empty() && r.front().timestamp_ns < cutoff_ns) {
-      r.pop_front();
-    }
-    it = r.empty() ? report_rings_.erase(it) : std::next(it);
   }
 }
 
