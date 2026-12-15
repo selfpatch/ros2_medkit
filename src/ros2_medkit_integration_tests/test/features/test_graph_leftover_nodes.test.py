@@ -50,6 +50,7 @@ from ros2_medkit_test_utils.graph_fixtures import (
     observed_enclaves,
     split_fqn,
     stop_process,
+    participant_listed,
     wait_departed,
     wait_observed,
 )
@@ -474,6 +475,9 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             ids - set(self._ids('apps')), set(),
             'the gateway never listed every announced node running, so it did not see them run')
 
+        # Else wait_departed() could not tell the participant left from never seen.
+        self.assertTrue(participant_listed(self.observer, leftover.participant_gid),
+                        'the test process graph never saw the fixture participant')
         leftover.leave()
         # This process's graph can show the leftovers before the late sample goes out, so it
         # does not show that the gateway read the departure. GET /apps does.
@@ -484,7 +488,8 @@ class TestGraphLeftoverNodes(unittest.TestCase):
             ids & set(self._ids('apps')), set(),
             'the nodes left, but GET /apps kept listing some of them, so the gateway never read '
             'the graph without them')
-        still_listed = wait_departed(self.observer, fqns, PROCESS_EXIT_TIMEOUT_SEC)
+        still_listed = wait_departed(self.observer, fqns, PROCESS_EXIT_TIMEOUT_SEC,
+                                     leftover.participant_gid)
         self.assertEqual(
             still_listed, [], 'the test process graph still lists these nodes after they left, '
             'so a late sample sent now could be dropped with the departure')

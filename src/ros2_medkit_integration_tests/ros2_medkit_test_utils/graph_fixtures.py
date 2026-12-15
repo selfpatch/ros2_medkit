@@ -67,17 +67,38 @@ def wait_observed(node, fqn, predicate, timeout):
     return False
 
 
-def wait_departed(node, fqns, timeout):
-    """Wait until `node`'s graph lists none of `fqns`; return the ones it still lists.
+def participant_listed(node, participant_gid):
+    """Whether `node`'s graph still has the participant with GID `participant_gid` (hex).
+
+    rclpy lists no participants, so this looks for the participant's own
+    ``ros_discovery_info`` writer: every participant has one, it lives until the
+    participant is destroyed, and its endpoint GID starts with the participant's
+    12-byte GUID prefix.
+    """
+    prefix = participant_gid[:24]
+    return any(
+        bytes(info.endpoint_gid[:12]).hex() == prefix
+        for info in node.get_publishers_info_by_topic('ros_discovery_info', no_mangle=True))
+
+
+def wait_departed(node, fqns, timeout, participant_gid):
+    """Wait until `node`'s graph lists neither `fqns` nor their participant; return what is left.
 
     A late discovery sample must reach a graph after the participant's departure did. One
     that arrives first is filed under the participant that is still there, and the departure
-    then drops it with the rest, so that graph never shows the leftover.
+    then drops it with the rest, so that graph never shows the leftover. The nodes going
+    missing is not enough: the fixture destroys its node before its context, so the node
+    removal can arrive while the participant is still known.
     """
     deadline = time.monotonic() + timeout
     for fqn in fqns:
         wait_observed(node, fqn, lambda enclaves: not enclaves, deadline - time.monotonic())
-    return [fqn for fqn in fqns if observed_enclaves(node, fqn)]
+    while participant_listed(node, participant_gid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    left = [fqn for fqn in fqns if observed_enclaves(node, fqn)]
+    if participant_listed(node, participant_gid):
+        left.append(f'participant {participant_gid}')
+    return left
 
 
 def stop_process(proc, timeout):
@@ -195,14 +216,19 @@ class LeftoverNode(_FixtureProcess):
         super().__init__(args, env)
         self.fqn = fqn
         self.announce = announce
+        self.participant_gid = None
 
     def announced_fqns(self):
         return [f'{self.fqn}_{index:05d}' for index in range(self.announce)]
 
     def wait_ready(self, timeout):
         """Whether the node runs and its participant's discovery message was captured."""
-        match = self.wait_line(r'ghost_node_injector: leftover_ready participant_gid=', timeout)
-        return match is not None
+        match = self.wait_line(r'ghost_node_injector: leftover_ready participant_gid=([0-9a-f]+)',
+                               timeout)
+        if match is None:
+            return False
+        self.participant_gid = match.group(1)
+        return True
 
     def announce_nodes(self, timeout):
         """Publish the announced nodes; whether every matched reader acknowledged them."""
