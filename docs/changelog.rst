@@ -40,6 +40,10 @@ This page aggregates changelogs from all ros2_medkit packages.
 
 .. include:: ../src/ros2_medkit_plugins/ros2_medkit_graph_watchdog/CHANGELOG.rst
 
+.. include:: ../src/ros2_medkit_plugins/ros2_medkit_husarion_ugv/CHANGELOG.rst
+
+.. include:: ../src/ros2_medkit_plugins/ros2_medkit_lerobot/CHANGELOG.rst
+
 .. include:: ../src/ros2_medkit_plugins/ros2_medkit_opcua/CHANGELOG.rst
 
 .. include:: ../src/ros2_medkit_plugins/ros2_medkit_sovd_service_interface/CHANGELOG.rst
