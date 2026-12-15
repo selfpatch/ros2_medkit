@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -88,7 +89,8 @@ class Ros2TopicTransport : public TopicTransport {
   mutable std::shared_mutex publishers_mutex_;
   std::unordered_map<std::string, rclcpp::GenericPublisher::SharedPtr> publishers_;
 
-  TopicDataProvider * data_provider_{nullptr};
+  // Set on the main thread after HTTP serves (see GatewayNode::set_topic_data_provider).
+  std::atomic<TopicDataProvider *> data_provider_{nullptr};
   double default_sample_timeout_sec_;
 };
 

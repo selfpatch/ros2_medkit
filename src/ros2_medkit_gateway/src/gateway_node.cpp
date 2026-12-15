@@ -1834,6 +1834,7 @@ GatewayNode::~GatewayNode() {
   // 6. Drop the entity freeze-frame capture BEFORE plugin shutdown: its
   //    capture thread (joined here) resolves into plugin DataProviders and
   //    routes, which must not be reachable once shutdown_all() has run.
+  entity_freeze_frame_capture_ptr_.store(nullptr, std::memory_order_release);
   entity_freeze_frame_capture_.reset();
   //    Shutdown plugins
   if (plugin_mgr_) {
@@ -2043,6 +2044,9 @@ void GatewayNode::init_entity_freeze_frame_capture(ros2_common::Ros2Subscription
       [this](const std::string & source_id) {
         return faults::hosted_entities_of(get_thread_safe_cache(), source_id);
       });
+  // Publish only once the capture is fully built. Release pairs with the acquire
+  // in get_entity_freeze_frame_capture(), read by HTTP worker threads.
+  entity_freeze_frame_capture_ptr_.store(entity_freeze_frame_capture_.get(), std::memory_order_release);
 }
 
 std::shared_ptr<EntityFreezeFrameStore> GatewayNode::open_entity_freeze_frame_store() {
@@ -2078,7 +2082,7 @@ std::shared_ptr<EntityFreezeFrameStore> GatewayNode::open_entity_freeze_frame_st
 }
 
 EntityFreezeFrameCapture * GatewayNode::get_entity_freeze_frame_capture() const {
-  return entity_freeze_frame_capture_.get();
+  return entity_freeze_frame_capture_ptr_.load(std::memory_order_acquire);
 }
 
 void GatewayNode::set_trigger_subscription_executor(ros2_common::Ros2SubscriptionExecutor & exec) {
