@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -25,11 +26,13 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rmw/rmw.h>
 
 #include "ros2_medkit_integration_tests/crash_backtrace.hpp"
 
@@ -41,12 +44,25 @@ namespace ros2_medkit_integration_tests {
  * Once the signal thread has taken SIGINT, nothing handles a second signal, so a
  * demo node stuck in teardown ignores launch's SIGTERM and dies only by SIGKILL,
  * silently. If teardown has not finished `after` the signal, this prints the step
- * it is in and each thread's state to stderr, then ends the process with status 0
- * (see watch() for why). A normal shutdown prints nothing.
+ * it is in and each thread's state to stderr, then ends the process: with status
+ * 0 on Fast DDS, 1 on any other RMW (see watch() for why). A normal shutdown
+ * prints nothing.
  */
 class TeardownReport {
  public:
-  explicit TeardownReport(std::chrono::seconds after) : after_(after) {
+  explicit TeardownReport(std::chrono::seconds after) : after_(after), exit_status_(fast_dds() ? 0 : 1) {
+  }
+
+  /// `base` times MEDKIT_TEST_TIME_SCALE (the factor the sanitizer jobs set);
+  /// unset, unparseable or below 1 means no scaling, as in the Python tests.
+  static std::chrono::seconds scaled(std::chrono::seconds base) {
+    const char * env = std::getenv("MEDKIT_TEST_TIME_SCALE");
+    char * end = nullptr;
+    const double scale = env ? std::strtod(env, &end) : 1.0;
+    if (!env || end == env || !(scale >= 1.0)) {
+      return base;
+    }
+    return std::chrono::seconds(static_cast<long long>(static_cast<double>(base.count()) * scale + 0.5));
   }
   ~TeardownReport() {
     finish();
@@ -106,9 +122,16 @@ class TeardownReport {
     // PDP mutex while it waits for the event thread, which waits for the PDP mutex), and
     // the node would then sit until launch's SIGKILL 75 s later, failing the test. Waiting
     // longer cannot help, so end the process here. The lines above stay in the log.
-    fprintf(stderr, "[demo_node] exiting without finishing teardown\n");
+    // Only that known Fast DDS hang ends with status 0: on any other RMW a stuck
+    // teardown is a hang of our own (or a new one) and must fail the test.
+    fprintf(stderr, "[demo_node] exiting without finishing teardown (status %d)\n", exit_status_);
     fflush(stderr);
-    _exit(0);
+    _exit(exit_status_);
+  }
+
+  static bool fast_dds() {
+    const char * id = rmw_get_implementation_identifier();
+    return id != nullptr && std::string_view(id).rfind("rmw_fastrtps", 0) == 0;
   }
 
   void print() const {
@@ -136,6 +159,7 @@ class TeardownReport {
   }
 
   const std::chrono::seconds after_;
+  const int exit_status_;
   std::atomic<const char *> step_{"spin"};
   std::mutex mutex_;
   std::condition_variable cv_;
@@ -208,7 +232,8 @@ inline int run_demo_node(int argc, char ** argv, const std::function<std::shared
 
   int exit_code = 0;
   // Below launch's SIGINT-to-SIGTERM wait (30 s in launch_helpers.py, 5 s by default).
-  TeardownReport teardown_report(std::chrono::seconds(4));
+  // Scaled for the sanitizer jobs (x3: 12 s), still below the 30 s of launch_helpers.
+  TeardownReport teardown_report(TeardownReport::scaled(std::chrono::seconds(4)));
   {
     auto node = node_factory();
     rclcpp::executors::SingleThreadedExecutor executor;
