@@ -60,7 +60,9 @@ above a severity floor to the FaultManager:
   match a log fault by its message: `*_COMM_*` matches
   `LOG_SERIAL_DRIVER_LOST_COMM_WITH_MOTOR_CONTROLLER_<HASH>`, so a hierarchical
   rule with `mute_symptoms` mutes it. `readable_codes: false` drops `<WORDS>` and
-  gives the codes of earlier releases.
+  gives the code of earlier releases for a message of ASCII characters; with
+  `resolve_namespaced_nodes: false` also for a namespaced node. A message with a
+  non-ASCII character gets a new code either way.
 
 ### Namespaced nodes
 
@@ -191,7 +193,7 @@ ros2 launch ros2_medkit_log_bridge log_bridge.launch.py
 | `rosout_topic` | `/rosout` | log topic to subscribe |
 | `severity_floor` | `30` (WARN) | minimum level promoted; raise to `40` on chatty / constrained targets. Clamped to `[0, 50]` at load (a value out of range is corrected with a warning) |
 | `code_prefix` | `LOG` | prefix for generated fault codes; normalized to `[A-Z0-9_]` at load |
-| `readable_codes` | `true` | put the leading words of the message in the fault code (`LOG_<NODE>_<WORDS>_<HASH>`); `false` keeps the `LOG_<NODE>_<HASH>` codes of earlier releases |
+| `readable_codes` | `true` | put the leading words of the message in the fault code (`LOG_<NODE>_<WORDS>_<HASH>`); `false` gives the `LOG_<NODE>_<HASH>` code of earlier releases for a message of ASCII characters (a namespaced node also needs `resolve_namespaced_nodes: false`) |
 | `exclude_nodes` | `[]` | node-FQN substrings to skip |
 | `include_only_nodes` | `[]` | if set, only promote nodes whose FQN matches |
 | `max_tracked_nodes` | `512` | cap on per-node reporters; least-recently-used nodes evicted past this |
