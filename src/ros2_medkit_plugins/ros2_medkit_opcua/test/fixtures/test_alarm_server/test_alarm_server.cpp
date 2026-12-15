@@ -41,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <netinet/in.h>
+#include <optional>
 #include <signal.h>
 #include <sstream>
 #include <string>
@@ -48,6 +49,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -88,6 +90,23 @@ std::atomic<bool> g_running{true};
 // The DI serial the ``nameplate`` command publishes. Server thread only.
 std::string g_nameplate_serial;
 bool g_nameplate_published = true;
+
+// The blips of one Int32 variable that the ``blips`` command runs, timed on
+// the server thread's clock. Server thread only.
+struct BlipTrain {
+  std::string name;
+  std::vector<UA_Int32> values;  // one blip: written ``step`` apart
+  std::chrono::milliseconds step{0};
+  std::chrono::milliseconds gap{0};  // after the last value of each blip
+  long count{0};
+  long done{0};
+  std::size_t next{0};
+  std::chrono::steady_clock::time_point due{};
+  std::chrono::steady_clock::time_point first_write{};
+};
+std::optional<BlipTrain> g_blips;
+// When the ``freeze`` command stops this process. Server thread only.
+std::optional<std::chrono::steady_clock::time_point> g_freeze_at;
 
 void stop_handler(int /*signum*/) {
   g_running = false;
@@ -645,6 +664,59 @@ void add_di_nameplate(UA_Server * server, const std::string & serial) {
                             UA_NODEID_NUMERIC(0, UA_NS0ID_PROPERTYTYPE), va_order, nullptr, nullptr);
 }
 
+// Writes the Int32 variable ``ns;s=<name>``. Server thread only.
+UA_StatusCode write_int32(UA_Server * server, UA_UInt16 ns, const std::string & name, UA_Int32 value) {
+  UA_Variant var;
+  UA_Variant_setScalar(&var, &value, &UA_TYPES[UA_TYPES_INT32]);
+  UA_NodeId target = UA_NODEID_STRING_ALLOC(ns, name.c_str());
+  UA_StatusCode rc = UA_Server_writeValue(server, target, var);
+  UA_NodeId_clear(&target);
+  return rc;
+}
+
+// Makes the writes of the running ``blips`` that are due. Called from the
+// server thread between iterations, so a read sees a blip exactly between
+// its first and last write.
+void run_blips(UA_Server * server, UA_UInt16 ns) {
+  while (g_blips && std::chrono::steady_clock::now() >= g_blips->due) {
+    BlipTrain & train = *g_blips;
+    if (train.done == train.count) {
+      std::cout << "OK blips " << train.name << '\n';
+      g_blips.reset();
+      return;
+    }
+    UA_StatusCode rc = write_int32(server, ns, train.name, train.values[train.next]);
+    const auto written = std::chrono::steady_clock::now();
+    if (rc != UA_STATUSCODE_GOOD) {
+      std::cout << "ERR blips " << train.name << ":" << UA_StatusCode_name(rc) << '\n';
+      g_blips.reset();
+      return;
+    }
+    if (train.next == 0) {
+      train.first_write = written;
+    }
+    if (++train.next < train.values.size()) {
+      train.due = written + train.step;
+      continue;
+    }
+    const auto length = std::chrono::duration_cast<std::chrono::microseconds>(written - train.first_write);
+    std::cout << "BLIP " << train.name << " " << train.done << " " << length.count() << '\n';
+    train.next = 0;
+    ++train.done;
+    train.due = written + train.gap;
+  }
+}
+
+// Stops this process once the ``freeze`` time has come. It prints ``FROZEN``
+// first; SIGCONT from the test resumes it here.
+void run_freeze() {
+  if (g_freeze_at && std::chrono::steady_clock::now() >= *g_freeze_at) {
+    g_freeze_at.reset();
+    std::cout << "FROZEN" << '\n';
+    raise(SIGSTOP);
+  }
+}
+
 // Reads command lines and queues them. Deliberately free of UA_Server_* calls:
 // this thread blocks in getline for most of the fixture's life and must not
 // reach into the server while it is iterating.
@@ -684,18 +756,57 @@ void execute_command(UA_Server * server, UA_UInt16 ns, const std::string & line)
           std::cout << "ERR set_missing_value:" << name << '\n';
           return;
         }
-        UA_Int32 v32 = static_cast<UA_Int32>(val);
-        UA_Variant var;
-        UA_Variant_setScalar(&var, &v32, &UA_TYPES[UA_TYPES_INT32]);
-        UA_NodeId target = UA_NODEID_STRING_ALLOC(ns, name.c_str());
-        UA_StatusCode rc = UA_Server_writeValue(server, target, var);
-        UA_NodeId_clear(&target);
+        UA_StatusCode rc = write_int32(server, ns, name, static_cast<UA_Int32>(val));
         if (rc == UA_STATUSCODE_GOOD) {
           std::cout << "OK " << name << "=" << val << '\n';
         } else {
           std::cout << "ERR " << name << ":" << UA_StatusCode_name(rc) << '\n';
         }
       } while (iss >> name);
+      return;
+    }
+    // ``blips <NodeName> <count> <step_ms> <gap_ms> <v1> ... <vk>`` writes
+    // v1..vk step_ms apart and then waits gap_ms, count times. This thread
+    // times it, so a blip is as long as asked, whatever the latency of the
+    // command. After each blip it prints ``BLIP <NodeName> <index> <us>``, the
+    // time from v1 to vk, and after the last gap ``OK blips <NodeName>``.
+    if (cmd == "blips") {
+      BlipTrain train;
+      train.name = name;
+      long step_ms = 0;
+      long gap_ms = 0;
+      long val = 0;
+      if (!(iss >> train.count >> step_ms >> gap_ms) || train.count < 1 || step_ms < 0 || gap_ms < 0) {
+        std::cout << "ERR blips_args:" << name << '\n';
+        return;
+      }
+      while (iss >> val) {
+        train.values.push_back(static_cast<UA_Int32>(val));
+      }
+      if (train.values.size() < 2) {
+        std::cout << "ERR blips_values:" << name << '\n';
+        return;
+      }
+      if (g_blips) {
+        std::cout << "ERR blips_running:" << g_blips->name << '\n';
+        return;
+      }
+      train.step = std::chrono::milliseconds(step_ms);
+      train.gap = std::chrono::milliseconds(gap_ms);
+      train.due = std::chrono::steady_clock::now();
+      g_blips = std::move(train);
+      return;
+    }
+    // ``freeze <ms>`` stops this process with SIGSTOP ms later, timed on this
+    // thread's clock, as a PLC that hangs. See run_freeze().
+    if (cmd == "freeze") {
+      long ms = -1;
+      std::istringstream(name) >> ms;
+      if (ms < 0) {
+        std::cout << "ERR freeze_args:" << name << '\n';
+        return;
+      }
+      g_freeze_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
       return;
     }
     // ``notconnected <NodeName>``: reads of the variable then return
@@ -998,6 +1109,8 @@ int main(int argc, char ** argv) {
       }
       execute_command(server, ns, line);
     }
+    run_blips(server, ns);
+    run_freeze();
     std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp<UA_UInt16>(idle_ms, 1, 2)));
   }
   rc = UA_Server_run_shutdown(server);

@@ -25,6 +25,7 @@
 
 #include "ros2_medkit_fault_manager/core/log_sink.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "ros2_medkit_fault_manager/fifo_mutex.hpp"
 
 namespace ros2_medkit_fault_manager {
 
@@ -73,6 +74,9 @@ class PgFaultStorage : public FaultStorage {
 
   bool clear_fault(const std::string & fault_code) override;
 
+  /// Asks the server for the status of the transaction (txid_status). NULL or "in progress" is kUnknown.
+  CommitStatus commit_status(int64_t transaction_id) const override;
+
   size_t size() const override;
 
   bool contains(const std::string & fault_code) const override;
@@ -82,8 +86,6 @@ class PgFaultStorage : public FaultStorage {
   void set_max_snapshots_per_fault(size_t max_count) override;
   void set_retain_snapshots_on_clear(bool retain) override;
   bool retains_snapshots_on_clear() const override;
-
-  void set_max_rosbags_per_fault(size_t max_count) override;
 
   void store_snapshot(const SnapshotData & snapshot) override;
   void store_snapshots(const std::vector<SnapshotData> & snapshots) override;
@@ -96,18 +98,16 @@ class PgFaultStorage : public FaultStorage {
   size_t set_max_near_misses_per_fault(size_t max_count) override;
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
-  void store_rosbag_file(const RosbagFileInfo & info) override;
-  void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) override;
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
-  bool delete_rosbag_file(const std::string & fault_code) override;
-  size_t delete_rosbag_recording(const std::string & recording_id) override;
-  size_t delete_rosbag_files(const std::vector<std::string> & fault_codes) override;
   size_t get_total_rosbag_storage_bytes() const override;
   std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
+  std::optional<std::string> get_rosbag_store_id() const override;
+  void set_rosbag_store_id(const std::string & store_id) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
   /// Get the connection info string used to initialize the database
@@ -130,25 +130,34 @@ class PgFaultStorage : public FaultStorage {
   /// Open a new connection unless the current one is open. Caller holds mutex_.
   void ensure_connection() const;
 
+  /// How run_in_transaction() reports a commit whose outcome libpqxx does not know (pqxx::in_doubt_error).
+  enum class InDoubt {
+    kAsFailure,  ///< Like any other failure
+    kReport,     ///< As FaultStorage::CommitInDoubtException, without a retry
+    kRosbag,     ///< As RosbagCommitInDoubt, without a retry
+  };
+
   /// Run @p fn in one transaction and commit. On a broken connection, reconnect and run it again. Caller holds mutex_.
   template <typename Fn>
-  auto run_in_transaction(const char * what, Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>()));
+  auto run_in_transaction(const char * what, Fn && fn,
+                          InDoubt in_doubt = InDoubt::kAsFailure) const -> decltype(fn(std::declval<pqxx::work &>()));
+
+  /// Throw the failure of a transaction: IgnorableConnectionException after fail_round() when the
+  /// connection is closed, std::runtime_error otherwise. Caller holds mutex_.
+  [[noreturn]] void throw_transaction_failure(const char * what, const std::string & error) const;
 
   /// Create the tables and indexes that do not exist yet, in @p tx, and check the columns of existing ones.
+  /// Runs no DDL when every table and index exists.
   void create_schema(pqxx::work & tx) const;
+
+  /// The CREATE ... IF NOT EXISTS statements of every table and index, in @p tx.
+  void create_schema_objects(pqxx::work & tx) const;
 
   /// @p text with every copy of the known password replaced by "***".
   std::string redact(std::string text) const;
 
   /// Drop the connection and start the backoff after a failed round. Caller holds mutex_.
   void fail_round(const std::string & error) const;
-
-  /// Whether any fault at all still references @p file_path. Caller holds mutex_.
-  bool path_referenced(const std::string & file_path) const;
-
-  /// store_rosbag_file body without taking mutex_. Caller holds mutex_ and
-  /// manages transaction scope. Returns replaced bag path if applicable.
-  std::vector<std::string> store_rosbag_file_locked(const RosbagFileInfo & info, pqxx::work & tx);
 
   /// report_fault_event body without taking mutex_ or opening a transaction. Caller holds mutex_
   /// and supplies the transaction, so the fault row and any near-miss row commit together.
@@ -192,14 +201,13 @@ class PgFaultStorage : public FaultStorage {
   mutable std::unique_ptr<pqxx::connection> db_conn_;
   /// Whether the schema was created on the current connection. Guarded by mutex_.
   mutable bool schema_ready_{false};
-  mutable std::mutex mutex_;
+  /// Serializes every call on the one connection. FIFO: a clear that asks during a quota sweep gets the
+  /// connection after the sweep's current call, not after the sweep.
+  mutable FifoMutex mutex_;
   DebounceConfig config_;
   size_t max_snapshots_per_fault_{0};    ///< 0 = unlimited
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
   bool retain_snapshots_on_clear_{false};
-  /// Defaults to 1, the pre-#620 behaviour: a new recording replaces the old one.
-  /// 0 = unlimited, bounded only by max_total_storage_mb.
-  size_t max_rosbags_per_fault_{1};
   int max_retries_{1};  ///< Attempts after the first one. Must be >= 0.
   unsigned reconnection_delay_{500};
 };

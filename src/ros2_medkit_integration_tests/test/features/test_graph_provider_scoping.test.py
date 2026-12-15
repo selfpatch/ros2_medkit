@@ -51,7 +51,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -93,8 +92,6 @@ NITROS_POS_TARGET_ID = 'nitros-pos-monitor'
 NITROS_POS_TOPIC = '/filterguard/probe/nitros_bridge/data'
 
 SYSTEM_TOPIC_NAMES = {'/parameter_events', '/rosout', '/diagnostics'}
-
-DEMO_DELAY_SEC = 2.0
 
 
 def _get_graph_plugin_path():
@@ -260,8 +257,6 @@ def generate_test_description():
         NITROS_POS_NAMESPACE, NITROS_POS_SOURCE_ID, NITROS_POS_TARGET_ID,
         NITROS_POS_TOPIC,
     )
-    demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_actions)
-
     gateway_node = create_gateway_node(
         extra_params={
             'discovery.mode': 'hybrid',
@@ -274,7 +269,7 @@ def generate_test_description():
 
     launch_description = LaunchDescription([
         gateway_node,
-        demo_timer,
+        *demo_actions,
         launch_testing.actions.ReadyToTest(),
     ])
 

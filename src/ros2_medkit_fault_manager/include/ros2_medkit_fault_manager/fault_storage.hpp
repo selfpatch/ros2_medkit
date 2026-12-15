@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,7 @@ struct FaultState {
   int32_t debounce_counter{0};  ///< FAILED decrements (-1), PASSED increments (+1)
   int64_t last_failed_ns{0};    ///< Wall-clock ns of last FAILED event (0 = never)
   int64_t last_passed_ns{0};    ///< Wall-clock ns of last PASSED event (0 = never)
+  int64_t confirmed_at_ns{0};   ///< Wall-clock ns of the last transition into CONFIRMED (0 = never)
 
   /// Convert to the neutral record.
   fd::FaultRecord to_record() const;
@@ -194,7 +196,44 @@ struct RosbagFileInfo {
   int64_t created_at_ns{0};  ///< Timestamp when bag was created
 };
 
+/// One link between a fault and a recording: the unit a rosbag row stores.
+struct RosbagLink {
+  std::string fault_code;
+  std::string file_path;
+};
+
+/// Rosbag row changes applied together by FaultStorage::apply_rosbag_changes().
+struct RosbagChangeSet {
+  std::vector<RosbagFileInfo> insert;          ///< Upsert on (fault_code, file_path)
+  std::vector<RosbagLink> remove;              ///< Remove these links
+  std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
+};
+
+/// What apply_rosbag_changes() reports back.
+struct RosbagApplyResult {
+  /// Each path whose last link the call removed, once, in ascending order. A path another link
+  /// still references is not listed. The caller decides what to do with the directory.
+  std::vector<std::string> orphaned_paths;
+};
+
+/// Thrown by FaultStorage::apply_rosbag_changes() when a commit was sent and the storage cannot tell
+/// whether it was applied: the rows may or may not have changed.
+class RosbagCommitInDoubt : public std::runtime_error {
+ public:
+  explicit RosbagCommitInDoubt(const std::string & detail)
+    : std::runtime_error("the commit outcome is unknown: " + detail) {
+  }
+};
+
+/// Check the precondition of FaultStorage::apply_rosbag_changes() the same way in every backend.
+/// @throws std::invalid_argument when @p changes inserts and removes the same link, directly or
+///         through remove_recordings of an inserted row's recording id
+void check_rosbag_change_set(const RosbagChangeSet & changes);
+
 /// Abstract interface for fault storage backends
+///
+/// A read that fails throws. An empty result, a nullopt, false or 0 from a read always means the
+/// storage holds nothing that matches, never that the read failed.
 class FaultStorage {
  public:
   /// Thrown by a backend that cannot reach its database server. The node keeps running and answers with an error.
@@ -210,10 +249,43 @@ class FaultStorage {
       return message.c_str();
     }
 
-    virtual ~IgnorableConnectionException() = default;
+    ~IgnorableConnectionException() override = default;
+  };
+
+  /// Thrown by report_fault_event() and clear_fault() when a commit was sent and the storage cannot tell whether it
+  /// was applied.
+  class CommitInDoubtException : public IgnorableConnectionException {
+   public:
+    explicit CommitInDoubtException(const std::string & msg, std::optional<int64_t> transaction_id = std::nullopt)
+      : IgnorableConnectionException(msg), transaction_id_(transaction_id) {
+    }
+
+    /// The id of the transaction, for commit_status(). Unset when the storage did not read one.
+    const std::optional<int64_t> & transaction_id() const {
+      return transaction_id_;
+    }
+
+   private:
+    std::optional<int64_t> transaction_id_;
+  };
+
+  /// Whether a transaction committed, as far as the storage knows.
+  enum class CommitStatus {
+    kCommitted,     ///< The transaction committed.
+    kNotCommitted,  ///< The transaction did not commit, and never will.
+    kUnknown,       ///< The storage cannot tell.
   };
 
   virtual ~FaultStorage() = default;
+
+  /// Whether the transaction @p transaction_id committed. The id comes from a CommitInDoubtException; the caller
+  /// asks only after one. The default answers kUnknown.
+  /// @throws IgnorableConnectionException when the storage cannot be reached; the caller asks again later.
+  ///         The caller takes any other exception as kUnknown.
+  virtual CommitStatus commit_status(int64_t transaction_id) const {
+    (void)transaction_id;
+    return CommitStatus::kUnknown;
+  }
 
   /// Set debounce configuration
   virtual void set_debounce_config(const DebounceConfig & config) = 0;
@@ -231,6 +303,7 @@ class FaultStorage {
   /// @param config Debounce configuration to apply for this event (resolved per-entity by the node)
   /// @return true if this is a new occurrence (new fault or reactivated CLEARED fault),
   ///         false if existing active fault was updated
+  /// @throws CommitInDoubtException when the outcome of the commit is unknown
   virtual bool report_fault_event(const std::string & fault_code, fd::ReportKind kind, uint8_t severity,
                                   const std::string & description, const std::string & source_id, int64_t timestamp_ns,
                                   const DebounceConfig & config) = 0;
@@ -245,7 +318,8 @@ class FaultStorage {
 
   /// Get a single fault by fault_code
   /// @param fault_code The fault code to look up
-  /// @return The fault if found, nullopt otherwise
+  /// @return The fault, or nullopt when the storage holds no fault with this code
+  /// @throws std::exception when the read fails; a failed read never returns nullopt
   virtual std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const = 0;
 
   /// Clear a fault by fault_code (manual acknowledgment). Drops the fault's per-topic snapshots;
@@ -253,6 +327,7 @@ class FaultStorage {
   /// cycle and cannot be reconstructed afterwards.
   /// @param fault_code The fault code to clear
   /// @return true if fault was found and cleared, false if not found
+  /// @throws CommitInDoubtException when the outcome of the commit is unknown
   virtual bool clear_fault(const std::string & fault_code) = 0;
 
   /// Get total number of stored faults
@@ -268,20 +343,6 @@ class FaultStorage {
 
   /// Set maximum snapshots per fault code (0 = unlimited)
   virtual void set_max_snapshots_per_fault(size_t /*max_count*/) {
-  }
-
-  /// Cap on RECORDINGS retained per fault code (0 = unlimited).
-  ///
-  /// Enforced inside store_rosbag_file(s), atomically with the insert: past the cap
-  /// the fault's OLDEST recordings lose their row, and a bag whose last referencing
-  /// row goes is unlinked once the store is durable.
-  ///
-  /// Keep-newest, the same direction as set_max_snapshots_per_fault. The two caps
-  /// differ in unit, not in policy: that one evicts whole capture SETS, this one
-  /// evicts RECORDINGS. A bag is evidence about a machine you are about to inspect,
-  /// so the recent one wins; and keep-newest at 1 is exactly the pre-#620
-  /// behaviour, which is what makes the default a no-op.
-  virtual void set_max_rosbags_per_fault(size_t /*max_count*/) {
   }
 
   /// Whether acknowledging a fault keeps the value snapshots it captured.
@@ -350,8 +411,8 @@ class FaultStorage {
 
   /// Get the freeze-frame captured for a fault, if any.
   /// @param fault_code The fault code to look up
-  /// @return The freeze-frame if one was captured, nullopt otherwise (including fault
-  ///         codes with no capture configured, which never get a row)
+  /// @return The freeze-frame, or nullopt when none was captured (including fault codes
+  ///         with no capture configured, which never get a row)
   virtual std::optional<FreezeFrameData> get_freeze_frame(const std::string & fault_code) const = 0;
 
   /// Set the maximum number of near-miss entries retained per fault code.
@@ -373,28 +434,19 @@ class FaultStorage {
   /// @return The retained near-miss entries in chronological order
   virtual std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const = 0;
 
-  /// Store rosbag file metadata for a fault
-  /// @param info The rosbag file info to store (replaces any existing entry for fault_code)
-  virtual void store_rosbag_file(const RosbagFileInfo & info) = 0;
-
-  /// Store one row per fault of a burst that shares a recording.
+  /// Apply a set of rosbag row changes in one transaction. The only write of the rosbag rows;
+  /// core::RosbagRetention makes every retention decision on top of it.
   ///
-  /// Implementations MUST be all-or-nothing. The caller treats a throw as "no row
-  /// was written" and discards the recording, so a batch that stored some rows and
-  /// then threw would leave those rows naming a bag that has just been removed:
-  /// unreadable for good, and still charged against the storage quota, which sums
-  /// rows. Both in-tree backends satisfy this - SQLite through a transaction, the
-  /// in-memory one by publishing the whole batch at once.
-  ///
-  /// The default below does NOT satisfy it and exists only so a backend that cannot
-  /// fail per row keeps compiling. Override it in anything that can.
-  ///
-  /// @param infos The rows to store (typically all pointing at one file_path)
-  virtual void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) {
-    for (const auto & info : infos) {
-      store_rosbag_file(info);
-    }
-  }
+  /// - All or nothing: when anything throws, no row has changed. Except RosbagCommitInDoubt: the rows
+  ///   may then be either way.
+  /// - Applies no per-fault cap.
+  /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
+  /// - Precondition: the set never inserts and removes the same link, directly or through
+  ///   remove_recordings of an inserted row's recording id. A violation throws
+  ///   std::invalid_argument before any row changes. With it, applying a set twice leaves the
+  ///   same rows and the second call returns no orphaned paths.
+  /// An empty recording id in remove_recordings matches nothing.
+  virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
 
   /// The MOST RECENT recording of a fault, or nullopt.
   ///
@@ -403,7 +455,7 @@ class FaultStorage {
   /// inspect. Implementations must order deterministically - an unordered pick
   /// serves an arbitrary recording, which no test catches reliably.
   /// @param fault_code The fault code to get rosbag for
-  /// @return Rosbag file info if exists, nullopt otherwise
+  /// @return Rosbag file info, or nullopt when the fault has no recording
   virtual std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const = 0;
 
   /// Every recording of a fault, newest first.
@@ -413,35 +465,6 @@ class FaultStorage {
   /// bulk-data download and the entity authorization scope check, both of which
   /// start from a recording id and need the faults behind it.
   virtual std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const = 0;
-
-  /// Delete one whole recording: every fault's link to it, and the bag. This is the
-  /// right unit for quota eviction and for a bag that has vanished from disk - both
-  /// are facts about the recording, not about one fault that happens to reference it.
-  /// @return number of rows removed
-  virtual size_t delete_rosbag_recording(const std::string & recording_id) = 0;
-
-  /// Delete rosbag file record and the actual file for a fault. Faults from one
-  /// burst can share a recording; the file is unlinked only with the last record
-  /// that references it.
-  /// @param fault_code The fault code to delete rosbag for
-  /// @return true if record was deleted, false if not found
-  virtual bool delete_rosbag_file(const std::string & fault_code) = 0;
-
-  /// Delete the records of several faults (typically the whole burst behind one
-  /// recording). Backends with real transactions (SQLite) remove the rows
-  /// atomically and unlink the file only after the commit, so a crash mid-delete
-  /// never leaves a row pointing at a removed bag. Default: plain loop.
-  /// @param fault_codes The fault codes to delete rosbag records for
-  /// @return Number of records actually deleted
-  virtual size_t delete_rosbag_files(const std::vector<std::string> & fault_codes) {
-    size_t deleted = 0;
-    for (const auto & code : fault_codes) {
-      if (delete_rosbag_file(code)) {
-        ++deleted;
-      }
-    }
-    return deleted;
-  }
 
   /// Get total size of all stored rosbag files in bytes, counting a shared
   /// recording once regardless of how many faults reference it
@@ -460,6 +483,14 @@ class FaultStorage {
   /// Get all stored faults regardless of status (for filtering)
   /// @return Vector of all faults in storage
   virtual std::vector<fd::FaultRecord> get_all_faults() const = 0;
+
+  /// The id of the rosbag store: what the store marker in storage_path must hold. nullopt while none is saved.
+  /// @throws a storage failure
+  virtual std::optional<std::string> get_rosbag_store_id() const = 0;
+
+  /// Save @p store_id as the id of the rosbag store, replacing the one saved before.
+  /// @throws a storage failure
+  virtual void set_rosbag_store_id(const std::string & store_id) = 0;
 
   /// Predicate for reclassify_healed_as_cleared: true keeps that fault code HEALED.
   using KeepHealedFn = std::function<bool(const std::string & fault_code)>;
@@ -521,41 +552,35 @@ class InMemoryFaultStorage : public FaultStorage {
   void store_freeze_frame(const FreezeFrameData & frame) override;
   std::optional<FreezeFrameData> get_freeze_frame(const std::string & fault_code) const override;
 
-  void set_max_rosbags_per_fault(size_t max_count) override;
-
   size_t set_max_near_misses_per_fault(size_t max_count) override;
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
-  void store_rosbag_file(const RosbagFileInfo & info) override;
-  /// All-or-nothing, as the base class requires: the batch is built beside the live
-  /// map and swapped in, so a throw leaves the store exactly as it was.
-  void store_rosbag_files(const std::vector<RosbagFileInfo> & infos) override;
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
-  bool delete_rosbag_file(const std::string & fault_code) override;
-  size_t delete_rosbag_recording(const std::string & recording_id) override;
   size_t get_total_rosbag_storage_bytes() const override;
   std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
+  std::optional<std::string> get_rosbag_store_id() const override;
+  void set_rosbag_store_id(const std::string & store_id) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
  private:
   /// Update fault status based on debounce counter and given config
   void update_status(FaultState & state, const DebounceConfig & config);
 
+  /// Apply one report to the stored @p state, whose status was @p status_before. Returns whether
+  /// it is a new occurrence. The caller restores @p state when this throws.
+  bool update_fault_state(FaultState & state, const std::string & status_before, bool is_failed, uint8_t severity,
+                          const std::string & description, const std::string & source_id, int64_t timestamp_ns,
+                          const DebounceConfig & config);
+
   /// Append one entry to the near-miss series for @p state and evict the oldest entries beyond
   /// max_near_misses_per_fault_. Caller holds mutex_ and has already applied the report to @p state.
   void record_near_miss(const FaultState & state, const DebounceConfig & config, uint8_t severity,
                         const std::string & source_id, int64_t timestamp_ns);
-
-  /// Whether a fault other than @p fault_code still references @p file_path.
-  /// One recording can back several faults of the same burst, so the bag must
-  /// only be unlinked once the last of them is gone. Caller holds mutex_.
-
-  /// Whether any row at all still references @p file_path. Caller holds mutex_.
-  bool path_referenced(const std::string & file_path) const;
 
   mutable std::mutex mutex_;
   std::map<std::string, FaultState> faults_;
@@ -576,15 +601,12 @@ class InMemoryFaultStorage : public FaultStorage {
   };
   std::vector<RosbagRow> rosbag_files_;
   uint64_t rosbag_seq_{0};
-  /// Defaults to 1, the pre-#620 behaviour: a new recording replaces the old one.
-  /// A backend constructed directly (tests, embedders) therefore behaves exactly as
-  /// it always did until someone opts into a history. 0 = unlimited.
-  size_t max_rosbags_per_fault_{1};
   std::map<std::string, std::vector<NearMissRecord>> near_misses_;  ///< fault_code -> series (retained across clear)
   DebounceConfig config_;
   size_t max_snapshots_per_fault_{0};  ///< 0 = unlimited
   bool retain_snapshots_on_clear_{false};
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
+  std::optional<std::string> rosbag_store_id_;
 };
 
 }  // namespace ros2_medkit_fault_manager

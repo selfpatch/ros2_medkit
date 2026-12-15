@@ -42,7 +42,7 @@ import unittest
 from urllib.parse import quote
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, SetEnvironmentVariable, TimerAction
+from launch.actions import ExecuteProcess, SetEnvironmentVariable
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -296,7 +296,7 @@ def generate_test_description():
             package='ros2_medkit_integration_tests', executable=executable, name=name,
             namespace=namespace, output='screen', additional_env=env or {})
 
-    delayed = TimerAction(period=2.0, actions=[
+    started = [
         node('demo_shared_leaf', 'shared_leaf', '/powertrain/shared'),
         node('demo_shared_leaf', 'shared_leaf', '/chassis/shared', peer_env),
         node('demo_calibration_service', 'calibration', '/powertrain/engine'),
@@ -310,11 +310,11 @@ def generate_test_description():
             additional_env=peer_env, output='screen'),
         create_fault_manager_node(rosbag_enabled=False),
         create_fault_manager_node(rosbag_enabled=False, extra_env=peer_env),
-    ])
+    ]
     return (
         LaunchDescription([
             SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
-            primary, peer, delayed,
+            primary, peer, *started,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': primary, 'peer_gateway': peer},

@@ -219,8 +219,8 @@ if __name__ == '__main__':
 
 
 # Budget for the whole precondition (node start and readiness), from the start of
-# setUpClass. The ctest TIMEOUT is 150 s; this leaves room for the publisher wait, the
-# buffer fill, the tests and the teardown.
+# setUpClass. The ctest TIMEOUT is 150 s; this leaves room for the tests (each waits
+# for buffered data itself) and the teardown.
 PRECONDITION_BUDGET_SEC = 70.0
 # Time kept for the readiness wait once the node exists.
 READINESS_MIN_SEC = 10.0
@@ -277,15 +277,6 @@ class TestRosbagDefaultFormat(unittest.TestCase):
                 break
             time.sleep(0.2)
         assert not missing, 'fault_manager not ready: ' + ', '.join(missing)
-
-        # Wait for the background publisher to come up before letting the rosbag
-        # ring buffer fill (duration_sec=2.0 configured), so a slow publisher
-        # start does not leave the buffer empty.
-        deadline = time.time() + 15.0
-        while (not cls.node.get_publishers_info_by_topic('/test/temperature')
-               and time.time() < deadline):
-            time.sleep(0.2)
-        time.sleep(3.0)
 
     @classmethod
     def tearDownClass(cls):

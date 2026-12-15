@@ -48,7 +48,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing.actions
 import requests
@@ -195,7 +194,7 @@ def generate_test_description():
         tight_gateway,
         patient_gateway,
         peer_gateway,
-        TimerAction(period=2.0, actions=[unresponsive]),
+        unresponsive,
         launch_testing.actions.ReadyToTest(),
     ])
 

@@ -141,15 +141,12 @@ def generate_test_description():
         sigkill_timeout='15',
     )
 
-    delayed_fault_manager = launch.actions.TimerAction(
-        period=8.0,
-        actions=[fault_manager_node],
-    )
-
     return (
         LaunchDescription([
             publishers,
-            delayed_fault_manager,
+            # Starts with the publishers: in 'entity' mode the fault manager
+            # looks for new topics every 500 ms for as long as it runs.
+            fault_manager_node,
             launch_testing.actions.ReadyToTest(),
         ]),
         {'fault_manager_node': fault_manager_node, 'publishers': publishers},
@@ -171,14 +168,19 @@ class TestRosbagEntityScope(unittest.TestCase):
         assert cls.report_fault_client.wait_for_service(timeout_sec=20.0), \
             'report_fault unavailable'
         assert cls.get_rosbag_client.wait_for_service(timeout_sec=20.0), 'get_rosbag unavailable'
-        # Let dynamic discovery subscribe to the publisher topics and the ring buffer
-        # fill (needs > duration_sec of buffered messages before the fault is reported).
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        # Wait for dynamic discovery to subscribe the fault manager to every
+        # publisher topic. The post-fault window (duration_after_sec) records
+        # the topics too, so a bag holds them even with a short pre-fault buffer.
+        topics = ('/plan', '/cmd_vel', '/telemetry')
+        deadline = time.monotonic() + 20.0
+        unsubscribed = list(topics)
+        while unsubscribed and time.monotonic() < deadline:
             rclpy.spin_once(cls.node, timeout_sec=0.2)
-            if cls.node.get_publishers_info_by_topic('/plan'):
-                break
-        time.sleep(5.0)
+            unsubscribed = [
+                topic for topic in topics
+                if not any(info.node_name == 'fault_manager'
+                           for info in cls.node.get_subscriptions_info_by_topic(topic))]
+        assert not unsubscribed, f'fault_manager never subscribed to {unsubscribed}'
 
     @classmethod
     def tearDownClass(cls):

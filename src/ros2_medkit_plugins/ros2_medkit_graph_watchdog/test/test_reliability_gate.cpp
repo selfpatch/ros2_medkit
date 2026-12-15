@@ -142,6 +142,7 @@ TEST_F(ReliabilityGateTest, StatusJsonShape) {
   const auto & body = j["x-medkit-watchdog"];
   EXPECT_TRUE(body.contains("entities"));
   EXPECT_EQ(body["warmup_cycles"], 3);
+  EXPECT_EQ(body["tick"], 10);
 }
 
 // The gate composes warmup AND lifecycle: an armed entity whose managed lifecycle is

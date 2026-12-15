@@ -30,17 +30,15 @@ Tests verify:
 
 """
 
-import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
 
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, get_test_port
-from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
+from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase, wait_for_gateway
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 # Test configuration - two gateway instances with different CORS settings
@@ -80,16 +78,10 @@ def generate_test_description():
         },
     )
 
-    # Delay before running tests to allow gateways to start
-    delayed_test = TimerAction(
-        period=2.0,
-        actions=[launch_testing.actions.ReadyToTest()],
-    )
-
     return LaunchDescription([
         gateway_no_creds,
         gateway_with_creds,
-        delayed_test,
+        launch_testing.actions.ReadyToTest(),
     ])
 
 
@@ -108,22 +100,8 @@ class TestCorsIntegration(GatewayTestCase):
     @classmethod
     def setUpClass(cls):
         """Wait for both gateways to be ready."""
-        for base_url, name in [
-            (cls.BASE_URL_NO_CREDS, 'no-creds'),
-            (cls.BASE_URL_WITH_CREDS, 'with-creds'),
-        ]:
-            max_retries = 30
-            for i in range(max_retries):
-                try:
-                    response = requests.get(f'{base_url}/health', timeout=1)
-                    if response.status_code == 200:
-                        print(f'Gateway ({name}) ready after {i + 1} attempts')
-                        break
-                except requests.exceptions.ConnectionError:
-                    pass
-                time.sleep(0.5)
-            else:
-                raise RuntimeError(f'Gateway ({name}) failed to start within timeout')
+        wait_for_gateway(cls.BASE_URL_NO_CREDS)
+        wait_for_gateway(cls.BASE_URL_WITH_CREDS)
 
     def test_01_cors_headers_for_allowed_origin(self):
         """Test CORS headers are set for allowed origins."""

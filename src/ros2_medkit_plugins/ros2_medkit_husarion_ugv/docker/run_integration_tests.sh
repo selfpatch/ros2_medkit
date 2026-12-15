@@ -266,6 +266,13 @@ box_start() {
     echo "      port: 8080"
     echo "    plugins: [\"husarion\"]"
     echo "    plugins.husarion.path: \"/opt/husarion/libros2_medkit_husarion_ugv.so\""
+    # A box with the relay counts requests exactly, so a report must not be resent. The reporter
+    # resends a report it has no answer for after ack_timeout_sec (0.5 s by default). On a loaded
+    # runner the gateway handles the answers to a burst of reports later than that, and the relay
+    # counts the resends as requests. The relay answers at once, so 10 s changes nothing else.
+    if [ "$RELAY_V" = 1 ]; then
+      echo "    fault_reporter.delivery.ack_timeout_sec: 10.0"
+    fi
     if [ -n "$PLUGIN_CFG" ]; then
       while IFS= read -r line; do
         [ -n "$line" ] && echo "    plugins.husarion.$line"
@@ -1168,7 +1175,9 @@ stage_12_service_load() { # [early|idle]: only the first box, or only the idle r
     jq -rn --argjson a "$(data_value "$PLAT" fault_report_counts)" --argjson b "$(relay_json)" \
       '[$a | to_entries[] | .value.passed - ($b.codes[.key].passed // 0)] | "\(min) \(max)"'
   }
-  wait_for "the reporter's filter holds back exactly 2 calls of each code" 30 "[ \"\$(held_back)\" = '2 2' ]"
+  # Prints the value, so a timeout names what the last read saw.
+  held_back_two() { local v; v=$(held_back) || return 1; echo "held back (min max): $v"; [ "$v" = '2 2' ]; }
+  wait_for "the reporter's filter holds back exactly 2 calls of each code" 30 held_back_two
   # The two counters are read a moment apart, so a burst of one interval can fall between the reads.
   check "steady state: the PASSED calls of the plugin reach the service, within one burst of 60 at the window ends" \
     "[ $((r2 - r1)) -ge $(((p2 - p1) * 8 / 10)) ] && [ $((r2 - r1)) -le $((p2 - p1 + 60)) ]"

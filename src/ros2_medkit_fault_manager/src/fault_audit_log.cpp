@@ -89,6 +89,18 @@ class Stmt {
     return sqlite3_step(stmt_);
   }
 
+  /// A read step: true on a row, false when the result has no more rows. A failed step throws.
+  bool step_row() {
+    const int rc = sqlite3_step(stmt_);
+    if (rc == SQLITE_ROW) {
+      return true;
+    }
+    if (rc == SQLITE_DONE) {
+      return false;
+    }
+    throw std::runtime_error(std::string("audit: failed to read: ") + sqlite3_errmsg(db_));
+  }
+
   std::string column_text(int index) {
     // sqlite3_column_text yields a NUL-terminated pointer, so std::string(text)
     // would truncate content at the first embedded NUL. bind_text stores the full
@@ -340,7 +352,7 @@ void FaultAuditLog::initialize_schema() {
 
 std::optional<ChainHead> FaultAuditLog::read_head_row_locked() const {
   Stmt stmt(db_.get(), "SELECT seq, record_hash FROM audit_chain_head WHERE id = 1");
-  if (stmt.step() == SQLITE_ROW) {
+  if (stmt.step_row()) {
     ChainHead head_record;
     head_record.seq = stmt.column_int64(0);
     head_record.record_hash = stmt.column_text(1);
@@ -372,41 +384,44 @@ void FaultAuditLog::store_head_locked(const ChainHead & head_record) {
   }
 }
 
+ChainHead FaultAuditLog::insert_record_locked(const ChainHead & prev, const AuditEvent & event) {
+  const int64_t new_seq = prev.seq + 1;
+  const std::string record_hash = sha256_hex(prev.record_hash + canonicalize(new_seq, event));
+
+  Stmt insert(db_.get(),
+              "INSERT INTO audit_log (seq, occurred_at_ns, fault_code, transition, severity, status, "
+              "source_id, description, prev_hash, record_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  insert.bind_int64(1, new_seq);
+  insert.bind_int64(2, event.occurred_at_ns);
+  insert.bind_text(3, event.fault_code);
+  insert.bind_text(4, event.transition);
+  insert.bind_int64(5, static_cast<int64_t>(event.severity));
+  insert.bind_text(6, event.status);
+  insert.bind_text(7, event.source_id);
+  insert.bind_text(8, event.description);
+  insert.bind_text(9, prev.record_hash);
+  insert.bind_text(10, record_hash);
+  if (insert.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("audit: failed to insert record: ") + sqlite3_errmsg(db_.get()));
+  }
+  return ChainHead{new_seq, record_hash};
+}
+
 int64_t FaultAuditLog::append(const AuditEvent & event) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  const int64_t new_seq = head_.seq + 1;
-  const std::string prev_hash = head_.record_hash;
-  const std::string canonical = canonicalize(new_seq, event);
-  const std::string record_hash = sha256_hex(prev_hash + canonical);
-
+  ChainHead next;
   exec_or_throw(db_.get(), "BEGIN IMMEDIATE", "begin append");
   try {
-    Stmt insert(db_.get(),
-                "INSERT INTO audit_log (seq, occurred_at_ns, fault_code, transition, severity, status, "
-                "source_id, description, prev_hash, record_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    insert.bind_int64(1, new_seq);
-    insert.bind_int64(2, event.occurred_at_ns);
-    insert.bind_text(3, event.fault_code);
-    insert.bind_text(4, event.transition);
-    insert.bind_int64(5, static_cast<int64_t>(event.severity));
-    insert.bind_text(6, event.status);
-    insert.bind_text(7, event.source_id);
-    insert.bind_text(8, event.description);
-    insert.bind_text(9, prev_hash);
-    insert.bind_text(10, record_hash);
-    if (insert.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("audit: failed to insert record: ") + sqlite3_errmsg(db_.get()));
-    }
-
-    store_head_locked(ChainHead{new_seq, record_hash});
+    next = insert_record_locked(head_, event);
+    store_head_locked(next);
     exec_or_throw(db_.get(), "COMMIT", "commit append");
   } catch (...) {
     exec_or_throw(db_.get(), "ROLLBACK", "rollback append");
     throw;
   }
 
-  head_ = ChainHead{new_seq, record_hash};
+  head_ = next;
 
   // The append is durable now that COMMIT succeeded. Retention rotation is
   // best-effort maintenance (seal + prune of the oldest segment); a rotation
@@ -419,7 +434,35 @@ int64_t FaultAuditLog::append(const AuditEvent & event) {
   } catch (const std::exception &) {
     ++rotation_failures_;
   }
-  return new_seq;
+  return next.seq;
+}
+
+void FaultAuditLog::append_all(const std::vector<AuditEvent> & events) {
+  if (events.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  ChainHead next = head_;
+  exec_or_throw(db_.get(), "BEGIN IMMEDIATE", "begin append");
+  try {
+    for (const auto & event : events) {
+      next = insert_record_locked(next, event);
+    }
+    store_head_locked(next);
+    exec_or_throw(db_.get(), "COMMIT", "commit append");
+  } catch (...) {
+    exec_or_throw(db_.get(), "ROLLBACK", "rollback append");
+    throw;
+  }
+
+  head_ = next;
+  // Best-effort, as for append(): the events are durable.
+  try {
+    rotate_if_needed_locked();
+  } catch (const std::exception &) {
+    ++rotation_failures_;
+  }
 }
 
 void FaultAuditLog::rotate_if_needed_locked() {
@@ -432,7 +475,7 @@ void FaultAuditLog::rotate_if_needed_locked() {
   int64_t min_seq = 0;
   {
     Stmt stmt(db_.get(), "SELECT COUNT(*), COALESCE(MIN(seq), 0) FROM audit_log");
-    if (stmt.step() == SQLITE_ROW) {
+    if (stmt.step_row()) {
       count = stmt.column_int64(0);
       min_seq = stmt.column_int64(1);
     }
@@ -452,7 +495,7 @@ void FaultAuditLog::rotate_if_needed_locked() {
   {
     Stmt stmt(db_.get(), "SELECT record_hash, occurred_at_ns FROM audit_log WHERE seq = ?");
     stmt.bind_int64(1, boundary_seq);
-    if (stmt.step() != SQLITE_ROW) {
+    if (!stmt.step_row()) {
       // Should not happen given the count; leave the log intact rather than
       // prune without a valid anchor.
       return;
@@ -521,7 +564,7 @@ std::vector<AuditRecord> FaultAuditLog::read(int64_t limit, int64_t after_seq) c
   }
 
   std::vector<AuditRecord> result;
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     AuditRecord rec;
     rec.seq = stmt.column_int64(0);
     rec.event.occurred_at_ns = stmt.column_int64(1);
@@ -546,7 +589,7 @@ ChainHead FaultAuditLog::head() const {
 int64_t FaultAuditLog::record_count() const {
   std::lock_guard<std::mutex> lock(mutex_);
   Stmt stmt(db_.get(), "SELECT COUNT(*) FROM audit_log");
-  if (stmt.step() != SQLITE_ROW) {
+  if (!stmt.step_row()) {
     return 0;
   }
   return stmt.column_int64(0);
@@ -571,7 +614,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
   int64_t expected_seq = 0;
   std::string expected_prev;
 
-  while (stmt.step() == SQLITE_ROW) {
+  while (stmt.step_row()) {
     AuditRecord rec;
     rec.seq = stmt.column_int64(0);
     rec.event.occurred_at_ns = stmt.column_int64(1);
@@ -598,7 +641,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
       } else {
         Stmt anchor(db_.get(), "SELECT last_hash FROM audit_anchors WHERE last_seq = ?");
         anchor.bind_int64(1, rec.seq - 1);
-        if (anchor.step() != SQLITE_ROW) {
+        if (!anchor.step_row()) {
           result.ok = false;
           result.bad_seq = rec.seq;
           result.error = "no sealed anchor for the oldest retained record (history truncated)";
@@ -669,7 +712,7 @@ AuditVerifyResult FaultAuditLog::verify() const {
     // empty log is the never-written case and is fine.)
     Stmt anchor(db_.get(), "SELECT last_hash FROM audit_anchors WHERE last_seq = ?");
     anchor.bind_int64(1, persisted->seq);
-    if (anchor.step() != SQLITE_ROW || anchor.column_text(0) != persisted->record_hash) {
+    if (!anchor.step_row() || anchor.column_text(0) != persisted->record_hash) {
       result.ok = false;
       result.bad_seq = persisted->seq;
       result.error = "head references a record that is neither retained nor sealed";

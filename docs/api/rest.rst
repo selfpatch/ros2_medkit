@@ -602,7 +602,9 @@ Functions
    lifecycle state of any managed lifecycle nodes. Served by the
    ``ros2_medkit_graph_watchdog`` plugin. Read-only; it raises nothing and changes nothing.
 
-   The payload carries ``schema_version``, the configured ``warmup_cycles``, a global state,
+   The payload carries ``schema_version``, the configured ``warmup_cycles``, the ``tick`` of the
+   last successful gate update (0 at each gateway start, then only grows, so a client can wait
+   for N watchdog cycles), a global state,
    and a per-entity map. An entity that is present but not yet armed is normal during
    bringup: the watchdog holds every raise until an entity has been continuously present for
    ``warmup_cycles`` ticks, so a joining node does not read as a failure.
@@ -1586,9 +1588,29 @@ Manage ROS 2 node parameters.
    - **Content-Type:** application/json
    - **200:** Parameter updated
    - **400:** Invalid value - the node rejected it, or it cannot be converted to
-     the parameter's type at all (e.g. a mixed-type array). Both are the
-     caller's body, so both are ``400``, never ``500``.
+     the parameter's type at all (e.g. a mixed-type array, or a JSON ``null``:
+     a ROS parameter has no null value). Both are the caller's body, so both
+     are ``400``, never ``500``.
+   - **403:** The parameter is read-only
    - **404:** Parameter not found
+
+   The gateway reads the parameter's current value and its descriptor before the
+   write. The JSON value is converted to the current value's type (``1.5`` to the
+   integer ``1``, a string other than ``"true"`` or ``"1"`` to ``false``, any value
+   to a string when the current value is one), except for a parameter whose
+   descriptor allows dynamic typing: that one is sent with the JSON's own type
+   (``1.5`` as a double, an array of numbers with a float among them such as
+   ``[1, 2.5]`` as a ``double[]``), so the node checks what the client sent. A
+   ``null`` is refused with ``400`` for every parameter before anything is sent.
+   An empty array has no type of its own: on such a
+   parameter it keeps the current type when that is an array type (``[]`` on an
+   ``int[]`` stays ``int[]``, on a ``byte[]`` stays ``byte[]``), and is an empty
+   ``string[]`` otherwise.
+   A rejection answers ``403`` when the descriptor says the
+   parameter is read-only, and ``400`` otherwise, whatever the node's reason says.
+   When the descriptor cannot be read, a reason that contains "read-only" or
+   "read only" answers ``403``. The gateway's own parameters follow the same
+   rule, for example the read-only ``plugins.<name>.path``.
 
    **Example:**
 
@@ -2075,6 +2097,8 @@ List all bulk-data items in a category for the entity.
            "fault_codes": ["MOTOR_OVERHEAT", "MOTOR_STALL"],
            "duration_sec": 6.0,
            "format": "mcap",
+           "priority": 900,
+           "deletable": false,
            "recording_id": "fault_MOTOR_OVERHEAT_1738664999000",
            "storage_files": 1
          }
@@ -2085,10 +2109,48 @@ List all bulk-data items in a category for the entity.
 For ``rosbags``, the descriptor ``id`` is the recording id - the bag directory
 name - and it is what the download URL takes. There is **one descriptor per
 recording**, not one per fault: faults confirmed in one burst share a single
-recording, and ``x-medkit.fault_codes`` lists every fault attached to it. A
-recording therefore reports its size once. One fault code can appear on several
-descriptors, one per occurrence it kept, told apart by ``creation_date``, which
-is the time that recording was made.
+recording, and ``x-medkit.fault_codes`` lists the attached faults this
+entity's list includes. A recording therefore reports its size once. One fault
+code can appear on several descriptors, one per occurrence it kept, told apart
+by ``creation_date``, which is the time that recording was made.
+
+``x-medkit.priority`` is the recording's retention priority: the highest
+``priority`` of every fault attached to the recording, also the faults this
+entity's list leaves out, from each fault's current severity (see Rosbag
+Retention Rules in :doc:`/config/fault-manager`). It is ``0`` when the fault
+manager runs without a valid retention configuration. A client that fetches the
+most important recordings first sorts by ``priority``, then by
+``creation_date``.
+
+``x-medkit.deletable`` is ``true`` when every fault linked to the recording,
+also the faults this entity's list leaves out, is CLEARED or HEALED at the time
+of the listing: the status the :ref:`rosbag delete <rest-rosbag-delete>` needs.
+It says nothing else: a delete can still answer ``503`` when the fault manager's
+store or audit log cannot answer.
+
+**Which entity lists a recording.** An entity lists a recording when one of its
+fault sources is exactly a reporting source of one of the recording's faults. A
+recording shared by faults of two apps is listed under both, and each list names
+its own faults in ``x-medkit.fault_codes``. The fault manager's own App lists
+every recording: its source is the fault manager's FQN, ``/fault_manager``, or
+``<fault_manager.namespace>/fault_manager``. A Component or Function whose
+sources include that FQN, such as the host Component of runtime discovery, lists
+every recording too. In runtime discovery the fault manager node is an App like
+every other node. In hybrid discovery it is an App no manifest declares, unless
+``unmanifested_nodes: ignore`` hides it. In manifest-only discovery it exists
+only when the manifest declares it.
+
+**Which entity downloads a recording.** The download route and the
+:ref:`manifest and file routes <rest-rosbag-recording-files>` serve a recording
+to an entity whose sources include the fault manager's FQN, or when one of the
+recording's faults passes the list's rule above or the rule of the entity's
+fault route: every reporting source is one of the entity's sources or lies below
+one at a ``/`` boundary (``plc`` does not cover ``plc_line1``). So every
+recording the list shows and every ``bulk_data_uri`` the entity's faults
+advertise downloads, and nothing else: a fault reported by two apps downloads
+under both, and a fault reported by a node below the entity and by an outside
+app downloads under that node's App and the outside app, not under the entity. A
+fault-code URL also needs the requested fault in that scope.
 
 ``x-medkit.storage_files`` is how many storage files the recording is held in,
 read from the recording's own metadata. A ``1`` is the normal case and says the
@@ -2242,8 +2304,8 @@ Upload Bulk Data
 ``POST /api/v1/{entity-path}/bulk-data/{category}``
 
 Upload a new bulk-data file to the specified category. Files are sent as
-``multipart/form-data``. The ``rosbags`` category is read-only and cannot be
-used for uploads.
+``multipart/form-data``. The ``rosbags`` category does not accept uploads: its
+recordings are made by the fault manager.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2307,8 +2369,8 @@ Delete Bulk Data
 
 ``DELETE /api/v1/{entity-path}/bulk-data/{category}/{id}``
 
-Delete a specific bulk-data item. The ``rosbags`` category is managed by the
-fault manager and cannot be deleted via this endpoint.
+Delete a specific bulk-data item. In the ``rosbags`` category it deletes one
+recording, see :ref:`rest-rosbag-delete`.
 
 **Supported entity types:** components, apps only. Areas and functions return 405.
 
@@ -2321,9 +2383,69 @@ fault manager and cannot be deleted via this endpoint.
 **Response Codes:**
 
 - **204 No Content**: Item deleted successfully
-- **400 Bad Request**: ``rosbags`` category (managed by fault manager)
 - **404 Not Found**: Entity, category, or bulk-data ID not found
 - **405 Method Not Allowed**: Delete attempted on areas or functions
+- **409 Conflict**: Another client holds the entity's ``bulk-data`` lock
+  (``lock-broken``), or a fault linked to a rosbag recording is neither CLEARED
+  nor HEALED
+- **503 Service Unavailable**: The fault manager did not answer a rosbag delete
+
+.. _rest-rosbag-delete:
+
+Delete a Rosbag Recording
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``DELETE /api/v1/{apps|components}/{id}/bulk-data/rosbags/{recording_id}``
+
+Deletes one recording: every storage file of it (a split recording goes whole),
+its directory, and every row that links a fault to it, also the faults of other
+entities. A client that keeps copies downloads them first, then deletes the
+recording once its faults are CLEARED or HEALED. The delete does not depend on
+the retention configuration. It needs the OPERATOR role, and a lock another
+client holds on the entity's ``bulk-data`` refuses it with ``409``
+``lock-broken``.
+
+.. code-block:: bash
+
+   curl -X DELETE http://localhost:8080/api/v1/apps/motor_controller/bulk-data/rosbags/fault_MOTOR_OVERHEAT_1738664999000
+
+- **204 No Content**: every fault linked to the recording is CLEARED or HEALED.
+  The rows are gone, so the recording is no longer listed or downloadable, and
+  the fault manager removes the directory right after, on its retention worker,
+  as for every other removal. A directory that cannot be removed is logged by
+  the fault manager.
+- **404 Not Found**: the id is not a recording, or the recording is outside
+  the entity's scope (the rule of the download route), or it was deleted
+  already. Only an id the fault manager holds no recording for carries
+  ``vendor_code`` ``x-medkit-recording-not-found``. A fault code is not a
+  recording id here.
+- **409 Conflict** with ``error_code`` ``precondition-not-fulfilled``: a linked
+  fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
+  other stored status. ``parameters.fault_codes`` names those faults. Nothing is
+  deleted. Clear them, or wait until they heal.
+- **503 Service Unavailable**: the fault manager, its store or its audit log
+  could not answer, or the outcome of removing the rows is unknown (a
+  PostgreSQL connection lost at the commit). The directory then stays. The
+  same answer, with nothing deleted, for a recording the fault manager holds
+  but whose directory it cannot look up now (a permission or I/O error), or
+  does not find while its storage path is unavailable (see
+  ``ROSBAG_STORAGE_UNAVAILABLE`` in :doc:`/config/fault-manager`): the listing
+  names it in ``x-medkit.errors``. Once a listing or a download finds the
+  directory again (on an unavailable storage path: the store marker of the
+  saved store id, or for a store from before the marker a recorded directory),
+  the delete answers as described here. A
+  ``503`` after the gateway's call to the fault manager timed out
+  (``fault_manager.service_timeout_sec``) leaves the outcome unknown: the fault
+  manager can still finish the delete. List the recordings again to see whether
+  the recording is gone.
+
+With the audit log on, the fault manager writes one ``rosbag_deleted`` event per
+linked fault before it removes the rows, in every audit mode. The event records
+the decision: when the removal then fails (``503``), the event stays and so does
+the recording (after a commit of unknown outcome, at least its directory), and a
+later delete writes a new event. With
+``audit_log.fail_closed: true`` an event that cannot be written stops the
+delete: ``503``, nothing deleted.
 
 .. _rest-rosbag-recording-files:
 
@@ -2421,13 +2543,49 @@ the file, and that answer carries ``Content-Range: bytes */<size>``.
   whether the recording exists.
 - **416 Range Not Satisfiable**: no range starts inside the file.
   ``Content-Range: bytes */<size>`` and ``parameters.size`` carry the file size.
-- **503 Service Unavailable**: the fault manager did not answer. Try again
-  later.
+- **503 Service Unavailable**: the fault manager did not answer, or it holds the
+  recording but cannot look up its directory now (a permission or I/O error, or
+  the rosbag storage is unavailable). Try again later.
 
 **The listing is complete or refused.** ``GET
 /api/v1/{entity-path}/bulk-data/rosbags`` answers ``503`` when the fault manager
-cannot be read for any of the sources the entity covers. A ``200`` is a
-complete list, so an empty ``items`` means there are no recordings.
+cannot be read for any of the sources the entity covers, or for every recording
+on the fault manager's own App. A ``200`` names every recording of the entity:
+``items`` holds the readable ones, and ``x-medkit.errors`` holds one SOVD
+``DataError`` for each recording the fault manager stores but whose directory
+it cannot look up now (a permission or I/O error, or the rosbag storage is
+unavailable). Such a recording is not in ``items``, and its manifest and file
+routes answer ``503``. An empty ``items`` with no ``x-medkit.errors`` means
+there are no recordings.
+
+.. code-block:: json
+
+   {
+     "items": [],
+     "x-medkit": {
+       "errors": [
+         {
+           "path": "/items",
+           "error": {
+             "error_code": "vendor-error",
+             "vendor_code": "x-medkit-recording-unavailable",
+             "message": "Recording fault_LIDAR_DEGRADED_1794246561043 is stored, but its directory cannot be looked up now",
+             "parameters": {"recording_id": "fault_LIDAR_DEGRADED_1794246561043"}
+           }
+         }
+       ]
+     }
+   }
+
+``path`` points at ``items``, the list the recording is missing from.
+``parameters.recording_id`` names the recording; it is the descriptor ``id``
+the recording has once its directory can be looked up again.
+
+A recording downloads under an entity, also through the manifest and file
+routes, when the entity's sources include the fault manager's node, which lists
+and downloads every recording, or when one of its faults has a reporting source
+equal to one of the entity's sources, or has every reporting source at or below
+the entity's sources at a ``/`` boundary.
 
 Software Updates
 ----------------
@@ -4095,7 +4253,12 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``x-medkit-recording-not-found``
      - 404
      - The fault manager answered and holds no recording with that id. Sent by
-       the recording manifest and file routes only, and only in that case
+       the recording manifest, file and delete routes only, and only in that case
+   * - ``x-medkit-recording-unavailable``
+     - n/a
+     - The fault manager stores the recording but cannot look up its directory
+       now. Sent in the ``x-medkit.errors`` entries of the rosbag listing,
+       never as an HTTP status
    * - ``x-medkit-update-already-exists``
      - 400
      - An update package with that id is already registered

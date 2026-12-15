@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -61,6 +62,8 @@ class FakeFaultTransport : public FaultServiceTransport {
   /// Stands for a store that could not be read: an answer, but not about the recording.
   bool get_rosbag_declines_everything{false};
   bool get_fault_unavailable{false};
+  /// Fault codes whose read gets no answer while the others answer.
+  std::set<std::string> get_fault_unavailable_for;
   bool list_rosbags_fails{false};
   /// Filters whose listing fails while the others answer.
   std::set<std::string> list_rosbags_fails_for;
@@ -97,7 +100,11 @@ class FakeFaultTransport : public FaultServiceTransport {
     return r;
   }
 
-  FaultResult list_rosbags(const std::string & entity_fqn) override {
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
+  }
+
+  FaultResult list_rosbags(const std::string & entity_fqn, bool /*all_recordings*/) override {
     ++list_rosbags_calls;
     FaultResult r;
     r.success = !list_rosbags_fails && list_rosbags_fails_for.count(entity_fqn) == 0;
@@ -123,7 +130,7 @@ class FakeFaultTransport : public FaultServiceTransport {
   FaultResult get_fault(const std::string & fault_code, const std::string & /*source_id*/) override {
     FaultResult r;
     r.success = false;
-    if (get_fault_unavailable) {
+    if (get_fault_unavailable || get_fault_unavailable_for.count(fault_code) != 0) {
       r.failure = FaultFailure::Unavailable;
       return r;
     }
@@ -264,6 +271,25 @@ TEST_F(FindRecordingTest, ABurstRecordingIsFoundThroughAnyOfItsFaults) {
   EXPECT_EQ(find("fault_LIDAR_1000").status, RecordingLookupStatus::kFound);
   EXPECT_EQ(find("fault_LIDAR_1000", {"/powertrain/motor"}).status, RecordingLookupStatus::kFound);
   EXPECT_EQ(find("fault_LIDAR_1000", {"/chassis"}).status, RecordingLookupStatus::kNotInEntity);
+}
+
+// @verifies REQ_INTEROP_073
+TEST(RecordingScopeTest, AnUnansweredFaultReadDoesNotEndTheScopeCheck) {
+  // One fault read that times out cannot be forced from outside the process.
+  auto transport = std::make_shared<FakeFaultTransport>();
+  FaultManager manager(transport);
+  transport->faults["A"] = {"/sensors/lidar"};
+  transport->faults["B"] = {"/sensors/lidar"};
+  transport->faults["MOTOR"] = {"/powertrain/motor"};
+  transport->get_fault_unavailable_for = {"A"};
+  const std::set<std::string> scope = {"/sensors/lidar"};
+
+  EXPECT_EQ(faults::recording_scope(manager, {"A", "B"}, scope), faults::RecordingScope::kInScope);
+  EXPECT_EQ(faults::recording_scope(manager, {"B", "A"}, scope), faults::RecordingScope::kInScope);
+  // No attached fault matched and one read got no answer: nothing settles it.
+  EXPECT_EQ(faults::recording_scope(manager, {"A", "MOTOR"}, scope), faults::RecordingScope::kUnavailable);
+  EXPECT_EQ(faults::recording_scope(manager, {"MOTOR", "A"}, scope), faults::RecordingScope::kUnavailable);
+  EXPECT_EQ(faults::recording_scope(manager, {"MOTOR"}, scope), faults::RecordingScope::kNotInScope);
 }
 
 // === Byte ranges ===
@@ -750,6 +776,81 @@ TEST_F(RecordingHandlersTest, AListingThatCouldNotReadEverySourceIs503) {
   const auto down = handlers_.list_descriptors(http::TypedRequest(single));
   ASSERT_FALSE(down.has_value());
   EXPECT_EQ(down.error().http_status, 503);
+}
+
+/// A fault manager that deletes, and remembers every delete it was asked for.
+class DeletingFaultTransport : public FakeFaultTransport {
+ public:
+  std::vector<std::pair<std::string, std::vector<std::string>>> delete_calls;
+
+  RosbagDeleteResult delete_rosbag(const std::string & recording_id,
+                                   const std::vector<std::string> & scope_fault_codes) override {
+    delete_calls.emplace_back(recording_id, scope_fault_codes);
+    RosbagDeleteResult result;
+    result.status = RosbagDeleteResult::Status::kDeleted;
+    return result;
+  }
+};
+
+/// RecordingHandlersTest on a fault manager that deletes.
+class BulkDataRosbagDelete : public RecordingHandlersTest {
+ protected:
+  void SetUp() override {
+    RecordingHandlersTest::SetUp();
+    deleting_ = std::make_shared<DeletingFaultTransport>();
+    deleting_->recordings = transport_->recordings;
+    deleting_->faults = transport_->faults;
+    transport_ = deleting_;
+    manager_ = std::make_unique<FaultManager>(deleting_);
+    services_.faults = manager_.get();
+  }
+
+  std::shared_ptr<DeletingFaultTransport> deleting_;
+};
+
+// In-process: the interleaving this guards against (a link removed between the gateway's scope check and
+// the fault manager's delete) cannot be forced between two processes.
+// @verifies REQ_INTEROP_075
+TEST_F(BulkDataRosbagDelete, SendsTheInScopeCodes) {
+  // A burst of the lidar's and the motor's fault; the lidar's App sees only its own.
+  deleting_->recordings["fault_SHARED_3000"] = {(root_ / "fault_SHARED_3000").string(), {"LIDAR", "MOTOR"}};
+  const auto req = request("/apps/lidar/bulk-data/rosbags/fault_SHARED_3000");
+  const auto response = handlers_.remove(http::TypedRequest(req));
+  ASSERT_TRUE(response.has_value()) << response.error().message;
+  ASSERT_EQ(deleting_->delete_calls.size(), 1u);
+  EXPECT_EQ(deleting_->delete_calls[0].first, "fault_SHARED_3000");
+  EXPECT_EQ(deleting_->delete_calls[0].second, std::vector<std::string>{"LIDAR"});
+}
+
+// In-process: every real gateway uses the ROS transport, so no real process reaches the default.
+// @verifies REQ_INTEROP_075
+TEST(FaultManager, DeleteRosbagDefaultAnswersUnavailable) {
+  auto transport = std::make_shared<FakeFaultTransport>();
+  transport->recordings["fault_LIDAR_1000"] = {"/var/bags/fault_LIDAR_1000", {"LIDAR"}};
+  transport->faults["LIDAR"] = {"lidar"};
+  ros2_medkit_gateway::FaultManager manager(transport);
+  EXPECT_EQ(manager.delete_rosbag("fault_LIDAR_1000", {"LIDAR"}).status, RosbagDeleteResult::Status::kUnavailable);
+
+  RecordingServices services;
+  App lidar;
+  lidar.id = "lidar";
+  lidar.external = true;
+  lidar.component_id = "machine";
+  Component machine;
+  machine.id = "machine";
+  services.cache.update_all({}, {machine}, {lidar}, {});
+  services.faults = &manager;
+  CorsConfig cors{};
+  AuthConfig auth{};
+  TlsConfig tls{};
+  handlers::HandlerContext ctx{services, cors, auth, tls, nullptr};
+  handlers::BulkDataHandlers handlers{ctx};
+  httplib::Request req;
+  req.path = "/api/v1/apps/lidar/bulk-data/rosbags/fault_LIDAR_1000";
+  const auto response = handlers.remove(http::TypedRequest(req));
+  ASSERT_FALSE(response.has_value());
+  EXPECT_EQ(response.error().http_status, 503);
+  EXPECT_EQ(response.error().code, ERR_SERVICE_UNAVAILABLE);
 }
 
 }  // namespace
