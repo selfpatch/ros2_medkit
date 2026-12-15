@@ -214,7 +214,12 @@ B2_GRACE = 15
 # advances from the tracker's first SETTLED reading of "unconfigured" (LifecycleWatcher seeds
 # get_state at a bounded rate and the tracker corroborates over several ticks before trusting a
 # label), not from the moment the gateway arms or the moment this row starts polling.
-B6_GRACE = 15
+# Unlike B2, nothing the row does starts this clock: it runs while the row is still waiting for
+# the gateway's own discovery to list the node on GET /apps, and that wait stretches with the
+# sanitizer build (TSan CI: discovery took ~5 s, the 15 ticks matured before the pre-kill check).
+# So the grace scales with MEDKIT_TEST_TIME_SCALE like the give-up budgets below; normal jobs keep
+# 15, and the raise after the kill only gets as much longer as the grace that is left.
+B6_GRACE = round(15 * get_time_scale())
 # B5's own grace: large relative to one restart cycle's uptime. Not load-bearing for what this
 # row actually asserts (see the module docstring - B5 checks GRAPH_NODE_DISAPPEARED only), kept
 # generous so lifecycle_expectation's own behaviour cannot accidentally become this row's story.
@@ -1204,8 +1209,8 @@ class TestBoundaryNeverArmedBelowGraceThenGone(unittest.TestCase):
         # still holds the node unreadable - and a kill in that state matures a different
         # clock, so GRAPH_NODE_INACTIVE never arrives and the failure looks like a broken
         # detector. This counter moves only once the watchdog's own measurement settled on
-        # inactive. B6_GRACE is generous enough that the handful of extra ticks this poll's
-        # own interval can cost before the kill below still leaves the node below grace.
+        # inactive. The B6_GRACE clock is already running during the presence wait above,
+        # not only during this poll - see B6_GRACE for why it is scaled.
         self.assertTrue(
             poll_detector_status(
                 PORT, DETECTOR_ID_LIFECYCLE, 'settled_inactive_nodes', 1,
