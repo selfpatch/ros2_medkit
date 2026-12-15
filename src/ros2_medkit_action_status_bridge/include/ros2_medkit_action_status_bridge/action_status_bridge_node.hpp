@@ -201,6 +201,13 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   std::mutex subs_mutex_;
   std::thread graph_watch_thread_;
   std::atomic<bool> stop_graph_watch_{false};
+  // Held while the graph watch registers with rclcpp's graph listener, and by the pre-shutdown
+  // callback. rclcpp shuts the listener down only after pre-shutdown callbacks return, so the
+  // registration either finishes first or is skipped: a registration that failed against a shut
+  // down listener would make ~NodeGraph throw NodeNotFoundError and abort the process.
+  std::mutex graph_event_mutex_;
+  bool context_shutting_down_{false};
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_handle_;
 
   // Per-action FaultReporter, created lazily on the first report. The source_id is
   // fixed at creation (server FQN if resolved, else the action-name fallback) and

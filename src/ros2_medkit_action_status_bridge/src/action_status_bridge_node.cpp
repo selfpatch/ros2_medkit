@@ -118,6 +118,10 @@ ActionStatusBridgeNode::ActionStatusBridgeNode(const rclcpp::NodeOptions & optio
     });
   });
 
+  pre_shutdown_handle_ = get_node_base_interface()->get_context()->add_pre_shutdown_callback([this]() {
+    std::lock_guard<std::mutex> lock(graph_event_mutex_);
+    context_shutting_down_ = true;
+  });
   graph_watch_thread_ = std::thread([this]() {
     watch_graph();
   });
@@ -137,6 +141,7 @@ ActionStatusBridgeNode::~ActionStatusBridgeNode() {
   if (graph_watch_thread_.joinable()) {
     graph_watch_thread_.join();
   }
+  get_node_base_interface()->get_context()->remove_pre_shutdown_callback(pre_shutdown_handle_);
   rescan_timer_.reset();
   retry_timer_.reset();
   subs_.clear();
@@ -641,9 +646,14 @@ void ActionStatusBridgeNode::watch_graph() {
   // One event for the life of the thread: it stays set until read, so no change is missed.
   // The first call starts rclcpp's graph listener, which needs a valid context.
   rclcpp::Event::SharedPtr event;
-  run_unless_shutdown([&]() {
-    event = graph->get_graph_event();
-  });
+  {
+    std::lock_guard<std::mutex> lock(graph_event_mutex_);
+    if (!context_shutting_down_) {
+      run_unless_shutdown([&]() {
+        event = graph->get_graph_event();
+      });
+    }
+  }
   if (!event) {
     return;
   }
