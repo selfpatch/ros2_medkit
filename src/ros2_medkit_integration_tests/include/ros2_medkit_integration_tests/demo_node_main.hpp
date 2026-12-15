@@ -16,9 +16,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
@@ -26,6 +32,105 @@
 #include "ros2_medkit_integration_tests/crash_backtrace.hpp"
 
 namespace ros2_medkit_integration_tests {
+
+/**
+ * @brief Says where a demo node's shutdown is stuck.
+ *
+ * Once the signal thread has taken SIGINT, nothing handles a second signal, so a
+ * demo node stuck in teardown ignores launch's SIGTERM and dies only by SIGKILL,
+ * silently. If teardown has not finished `after` the signal, this prints the step
+ * it is in and each thread's state to stderr, once. A normal shutdown prints nothing.
+ */
+class TeardownReport {
+ public:
+  explicit TeardownReport(std::chrono::seconds after) : after_(after) {
+  }
+  ~TeardownReport() {
+    finish();
+  }
+  TeardownReport(const TeardownReport &) = delete;
+  TeardownReport & operator=(const TeardownReport &) = delete;
+  TeardownReport(TeardownReport &&) = delete;
+  TeardownReport & operator=(TeardownReport &&) = delete;
+
+  /// Called by the signal thread when the signal arrives.
+  void start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!done_ && !thread_.joinable()) {
+      thread_ = std::thread([this]() {
+        watch();
+      });
+    }
+  }
+
+  /// `name` must be a string literal.
+  void step(const char * name) {
+    step_.store(name);
+  }
+
+  void finish() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    std::thread thread;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      thread.swap(thread_);
+    }
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+
+ private:
+  void watch() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (cv_.wait_for(lock, after_, [this]() {
+          return done_;
+        })) {
+      return;
+    }
+    lock.unlock();
+    try {
+      print();
+    } catch (...) {
+      fprintf(stderr, "[demo_node] teardown report failed\n");
+    }
+  }
+
+  void print() const {
+    fprintf(stderr, "[demo_node] teardown stuck in %s %lld s after the shutdown signal\n", step_.load(),
+            static_cast<long long>(after_.count()));
+    std::error_code ec;
+    for (const auto & task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+      std::string comm;
+      std::string state;
+      std::string wchan;
+      std::ifstream(task.path() / "comm") >> comm;
+      std::ifstream status(task.path() / "status");
+      for (std::string line; std::getline(status, line);) {
+        if (line.rfind("State:", 0) == 0) {
+          const auto start = line.find_first_not_of(" \t", 6);
+          state = start == std::string::npos ? "" : line.substr(start);
+          break;
+        }
+      }
+      std::ifstream(task.path() / "wchan") >> wchan;
+      fprintf(stderr, "[demo_node]   thread %s %s: %s wchan=%s\n", task.path().filename().c_str(), comm.c_str(),
+              state.c_str(), wchan.c_str());
+    }
+    fflush(stderr);
+  }
+
+  const std::chrono::seconds after_;
+  std::atomic<const char *> step_{"spin"};
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool done_{false};
+  std::thread thread_;
+};
 
 /**
  * @brief Run a demo node with a graceful, race-free shutdown.
@@ -91,13 +196,15 @@ inline int run_demo_node(int argc, char ** argv, const std::function<std::shared
   rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
 
   int exit_code = 0;
+  // Below launch's SIGINT-to-SIGTERM wait (30 s in launch_helpers.py, 5 s by default).
+  TeardownReport teardown_report(std::chrono::seconds(4));
   {
     auto node = node_factory();
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
 
     std::atomic<bool> stop_requested{false};
-    std::thread signal_thread([&executor, &mask, &stop_requested] {
+    std::thread signal_thread([&executor, &mask, &stop_requested, &teardown_report] {
       int signum = 0;
       // sigwait blocks until SIGINT / SIGTERM arrives. Every thread inherits
       // the blocked mask from the main thread so the signal is queued until
@@ -110,6 +217,7 @@ inline int run_demo_node(int argc, char ** argv, const std::function<std::shared
         }
         // EINTR can theoretically fire; retry.
       }
+      teardown_report.start();
       stop_requested.store(true);
       executor.cancel();
     });
@@ -123,11 +231,16 @@ inline int run_demo_node(int argc, char ** argv, const std::function<std::shared
       signal_thread.join();
     }
 
+    teardown_report.step("executor.remove_node");
     executor.remove_node(node);
+    teardown_report.step("node destructor");
     node.reset();
+    teardown_report.step("executor destructor");
   }
 
+  teardown_report.step("rclcpp::shutdown");
   rclcpp::shutdown();
+  teardown_report.finish();
   // Restore the caller's signal mask for completeness.
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return exit_code;
