@@ -27,6 +27,8 @@
 #include <string>
 #include <thread>
 
+#include <unistd.h>
+
 #include <rclcpp/rclcpp.hpp>
 
 #include "ros2_medkit_integration_tests/crash_backtrace.hpp"
@@ -39,7 +41,8 @@ namespace ros2_medkit_integration_tests {
  * Once the signal thread has taken SIGINT, nothing handles a second signal, so a
  * demo node stuck in teardown ignores launch's SIGTERM and dies only by SIGKILL,
  * silently. If teardown has not finished `after` the signal, this prints the step
- * it is in and each thread's state to stderr, once. A normal shutdown prints nothing.
+ * it is in and each thread's state to stderr, then ends the process with status 0
+ * (see watch() for why). A normal shutdown prints nothing.
  */
 class TeardownReport {
  public:
@@ -98,6 +101,14 @@ class TeardownReport {
     } catch (...) {
       fprintf(stderr, "[demo_node] teardown report failed\n");
     }
+    // The node's work ended with the signal; only DDS teardown is left. Fast DDS 3.6
+    // can deadlock there for good (eProsima/Fast-DDS#6502: a receive thread holds the
+    // PDP mutex while it waits for the event thread, which waits for the PDP mutex), and
+    // the node would then sit until launch's SIGKILL 75 s later, failing the test. Waiting
+    // longer cannot help, so end the process here. The lines above stay in the log.
+    fprintf(stderr, "[demo_node] exiting without finishing teardown\n");
+    fflush(stderr);
+    _exit(0);
   }
 
   void print() const {
