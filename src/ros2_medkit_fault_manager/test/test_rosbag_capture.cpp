@@ -3773,8 +3773,14 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTime
   int64_t last_ns = 0;
   while (reader.has_next()) {
     auto msg = reader.read_next();
-    EXPECT_GE(msg->recv_timestamp, last_ns) << msg->topic_name;
-    last_ns = msg->recv_timestamp;
+    // rosbag2 API changed in Iron: Humble uses time_stamp, Iron+ uses recv_timestamp
+#ifdef ROSBAG2_USE_OLD_TIMESTAMP_FIELD
+    const int64_t stamp = msg->time_stamp;
+#else
+    const int64_t stamp = msg->recv_timestamp;
+#endif
+    EXPECT_GE(stamp, last_ns) << msg->topic_name;
+    last_ns = stamp;
     if (msg->topic_name == "/merge_probe" || msg->topic_name == RosbagCapture::kFaultEventsTopic) {
       order.push_back(msg->topic_name);
     }
