@@ -16,14 +16,22 @@
 
 #include <chrono>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 
+#include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 #include "ros2_medkit_gateway/core/managers/fault_manager.hpp"
 #include "ros2_medkit_gateway/core/transports/fault_service_transport.hpp"
+#include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
+#include "typed_test_fixture.hpp"
 
 namespace ros2_medkit_gateway {
 namespace {
+
+// Record every (fault code, owner) pair, including duplicates, in any clear order.
+using ClearCalls = std::multiset<std::pair<std::string, std::string>>;
 
 class MockFaultServiceTransport : public FaultServiceTransport {
  public:
@@ -59,9 +67,18 @@ class MockFaultServiceTransport : public FaultServiceTransport {
     last_include_muted_ = include_muted;
     last_include_clusters_ = include_clusters;
     ++list_calls_;
+
+    // The fault service filters the list before the gateway clears each returned code.
+    json faults = json::array();
+    for (const auto & fault : faults_) {
+      const auto & status = fault.at("status");
+      if ((include_prefailed && status == "PREFAILED") || (include_confirmed && status == "CONFIRMED")) {
+        faults.push_back(fault);
+      }
+    }
     FaultResult r;
     r.success = list_success_;
-    r.data = list_data_;
+    r.data = {{"faults", faults}, {"count", faults.size()}};
     r.error_message = list_error_;
     return r;
   }
@@ -90,10 +107,8 @@ class MockFaultServiceTransport : public FaultServiceTransport {
 
   FaultResult clear_fault(const std::string & fault_code, const std::string & source_id,
                           bool skip_correlation_auto_clear) override {
-    last_clear_code_ = fault_code;
-    last_clear_source_ = source_id;
+    clear_calls_.emplace(fault_code, source_id);
     last_clear_skip_correlation_ = skip_correlation_auto_clear;
-    ++clear_calls_;
     FaultResult r;
     r.success = clear_success_;
     r.data = clear_data_;
@@ -161,7 +176,7 @@ class MockFaultServiceTransport : public FaultServiceTransport {
   int report_calls_ = 0;
 
   bool list_success_ = true;
-  json list_data_ = json{{"faults", json::array()}, {"count", 0}};
+  json faults_ = json::array();
   std::string list_error_;
   std::string last_list_source_;
   bool last_include_prefailed_ = false;
@@ -189,10 +204,8 @@ class MockFaultServiceTransport : public FaultServiceTransport {
   bool clear_success_ = true;
   json clear_data_ = json{{"success", true}, {"message", "ok"}};
   std::string clear_error_;
-  std::string last_clear_code_;
-  std::string last_clear_source_;
+  ClearCalls clear_calls_;
   bool last_clear_skip_correlation_ = false;
-  int clear_calls_ = 0;
 
   bool snapshots_success_ = true;
   json snapshots_data_ = json::object();
@@ -268,6 +281,50 @@ TEST(FaultManagerRoutingTest, ListFaultsForwardsAllStatusFlags) {
   EXPECT_TRUE(mock->last_include_healed_);
   EXPECT_TRUE(mock->last_include_muted_);
   EXPECT_TRUE(mock->last_include_clusters_);
+}
+
+namespace {
+
+void expect_global_clear(const std::string & status, const ClearCalls & expected_calls) {
+  struct FaultServices final : test_support::NullGatewayServices {
+    std::shared_ptr<MockFaultServiceTransport> transport = std::make_shared<MockFaultServiceTransport>();
+    FaultManager manager{transport};
+
+    FaultManager * fault_manager() override {
+      return &manager;
+    }
+  } services;
+
+  const auto & mock = services.transport;
+  mock->faults_ = json::array({{{"fault_code", "TEMP_HIGH"}, {"owner", "engine"}, {"status", "PREFAILED"}},
+                               {{"fault_code", "MOTOR_STOPPED"}, {"owner", "*"}, {"status", "CONFIRMED"}},
+                               {{"fault_code", "OIL_LOW"}, {"owner", "gearbox"}, {"status", "PREFAILED"}}});
+
+  handlers::HandlerContext ctx{services, {}, {}, {}, nullptr};
+  handlers::FaultHandlers handler{ctx};
+  test::TypedTestFixture req;
+  req.with_path("/api/v1/faults").with_query("status", status);
+
+  const auto result = handler.clear_all_faults_global(req.build());
+
+  ASSERT_TRUE(result.has_value()) << result.error().message;
+  EXPECT_EQ(mock->list_calls_, 1);
+  EXPECT_TRUE(mock->last_list_source_.empty());
+  EXPECT_EQ(mock->last_include_prefailed_, status == "pending");
+  EXPECT_EQ(mock->last_include_confirmed_, status == "confirmed");
+  EXPECT_FALSE(mock->last_include_cleared_);
+  EXPECT_FALSE(mock->last_include_healed_);
+  EXPECT_EQ(mock->clear_calls_, expected_calls);
+}
+
+}  // namespace
+
+TEST(FaultManagerRoutingTest, GlobalDeleteWithPendingStatusClearsOnlyPendingFaults) {
+  expect_global_clear("pending", {{"TEMP_HIGH", "engine"}, {"OIL_LOW", "gearbox"}});
+}
+
+TEST(FaultManagerRoutingTest, GlobalDeleteWithConfirmedStatusClearsOnlyConfirmedFaults) {
+  expect_global_clear("confirmed", {{"MOTOR_STOPPED", "*"}});
 }
 
 TEST(FaultManagerRoutingTest, GetFaultWithEnvReturnsTransportJsonShape) {
@@ -358,7 +415,7 @@ TEST(FaultManagerRoutingTest, ClearFaultDelegatesAndReturnsAutoClearedCodes) {
   auto r = mgr.clear_fault("ROOT", "/cell_a/root_node");
 
   EXPECT_TRUE(r.success);
-  EXPECT_EQ(mock->last_clear_code_, "ROOT");
+  EXPECT_EQ(mock->clear_calls_, (ClearCalls{{"ROOT", "/cell_a/root_node"}}));
   ASSERT_TRUE(r.data.contains("auto_cleared_codes"));
   EXPECT_EQ(r.data["auto_cleared_codes"].size(), 2u);
 }
@@ -372,8 +429,7 @@ TEST(FaultManagerRoutingTest, ClearFaultCarriesTheOwningSourceToTheTransport) {
 
   mgr.clear_fault("SHARED_CODE", "app_b", /*skip_correlation_auto_clear=*/true);
 
-  EXPECT_EQ(mock->last_clear_code_, "SHARED_CODE");
-  EXPECT_EQ(mock->last_clear_source_, "app_b");
+  EXPECT_EQ(mock->clear_calls_, (ClearCalls{{"SHARED_CODE", "app_b"}}));
 }
 
 TEST(FaultManagerRoutingTest, ClearFaultDefaultsToCorrelationAutoClear) {
@@ -385,7 +441,7 @@ TEST(FaultManagerRoutingTest, ClearFaultDefaultsToCorrelationAutoClear) {
 
   mgr.clear_fault("ROOT", "/cell_a/root_node");
 
-  EXPECT_EQ(mock->last_clear_code_, "ROOT");
+  EXPECT_EQ(mock->clear_calls_, (ClearCalls{{"ROOT", "/cell_a/root_node"}}));
   EXPECT_FALSE(mock->last_clear_skip_correlation_);
 }
 
@@ -399,7 +455,7 @@ TEST(FaultManagerRoutingTest, ClearFaultForwardsSkipCorrelationFlag) {
 
   mgr.clear_fault("ROOT", "/cell_a/root_node", /*skip_correlation_auto_clear=*/true);
 
-  EXPECT_EQ(mock->last_clear_code_, "ROOT");
+  EXPECT_EQ(mock->clear_calls_, (ClearCalls{{"ROOT", "/cell_a/root_node"}}));
   EXPECT_TRUE(mock->last_clear_skip_correlation_);
 }
 
