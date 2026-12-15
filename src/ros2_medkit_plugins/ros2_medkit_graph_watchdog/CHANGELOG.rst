@@ -2,6 +2,14 @@
 Changelog for package ros2_medkit_graph_watchdog
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.8.0 (2026-12-15)
+------------------
+* ``GET /x-medkit-watchdog`` reports ``tick``, the tick of the last successful gate update. It starts at 0 on each gateway start and only grows. ``schema_version`` is ``"1.1.0"`` (a new field only). A client can wait for N detector cycles instead of a fixed time (`#956 <https://github.com/selfpatch/ros2_medkit/pull/956>`_)
+* In hybrid discovery the ``param_drift`` detector's parameter client node ``_graph_watchdog_param_client`` is no longer listed as an unmanifested node in the linking report (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
+* Test only: the e2e tests wait for detector ticks instead of fixed sleeps (`#956 <https://github.com/selfpatch/ros2_medkit/pull/956>`_), and the package registers a clang-tidy test (`#944 <https://github.com/selfpatch/ros2_medkit/pull/944>`_)
+* Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_), and the package documentation builds without rosdoc2 warnings (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
+* Contributors: @bburda, @ahmedsleem109, @foreverbeing, @mfaferek93
+
 0.7.2 (2026-11-19)
 ------------------
 * No changes. Version aligned with the rest of the stack
