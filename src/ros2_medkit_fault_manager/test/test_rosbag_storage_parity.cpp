@@ -56,6 +56,7 @@
 
 namespace {
 
+using ros2_medkit_fault_manager::FaultId;
 using ros2_medkit_fault_manager::FaultStorage;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
 using ros2_medkit_fault_manager::rosbag_recording_id;
@@ -240,9 +241,19 @@ class RosbagRetentionParityTest : public ::testing::Test {
     return path.string();
   }
 
+  /// Every row in this suite belongs to one owner: these tests are about retention
+  /// and ordering, which the record identity does not change. Cross-owner separation
+  /// is covered where it belongs, in the storage identity tests.
+  static constexpr const char * kOwner = "/node";
+
+  static FaultId id(const std::string & code) {
+    return FaultId{code, kOwner};
+  }
+
   RosbagFileInfo row(const std::string & code, const std::string & bag_name, int64_t created_ns) {
     RosbagFileInfo info;
     info.fault_code = code;
+    info.owner = kOwner;
     info.file_path = make_bag(bag_name);
     info.recording_id = rosbag_recording_id(info.file_path);
     info.format = "mcap";
@@ -273,7 +284,7 @@ TYPED_TEST(RosbagRetentionParityTest, RecordingIdIsTheBasenameOfEveryStoredRow) 
   seed_rosbag_rows(*this->storage_, {this->row("BASENAME", "fault_BASENAME_1", 1000)});
   seed_rosbag_rows(*this->storage_, {this->row("BASENAME", "fault_BASENAME_2", 2000)});
 
-  const auto rows = this->storage_->get_rosbag_files("BASENAME");
+  const auto rows = this->storage_->get_rosbag_files(this->id("BASENAME"));
   ASSERT_EQ(rows.size(), 2u);
   for (const auto & r : rows) {
     EXPECT_EQ(r.recording_id, std::filesystem::path(r.file_path).filename().string());
@@ -287,7 +298,7 @@ TYPED_TEST(RosbagRetentionParityTest, RecordingIdIsDerivedWhenTheCallerLeftItEmp
   info.recording_id.clear();
   seed_rosbag_rows(*this->storage_, {info});
 
-  const auto rows = this->storage_->get_rosbag_files("DERIVED");
+  const auto rows = this->storage_->get_rosbag_files(this->id("DERIVED"));
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].recording_id, "fault_DERIVED_1");
 }
@@ -299,7 +310,7 @@ TYPED_TEST(RosbagRetentionParityTest, SeveralRecordingsForOneFaultSurviveUnderAC
   this->store({this->row("FLAP", "fault_FLAP_2", 2000)});
   this->store({this->row("FLAP", "fault_FLAP_3", 3000)});
 
-  const auto rows = this->storage_->get_rosbag_files("FLAP");
+  const auto rows = this->storage_->get_rosbag_files(this->id("FLAP"));
   ASSERT_EQ(rows.size(), 3u);
   EXPECT_EQ(rows[0].recording_id, "fault_FLAP_3") << "newest first";
   EXPECT_EQ(rows[2].recording_id, "fault_FLAP_1");
@@ -315,7 +326,7 @@ TYPED_TEST(RosbagRetentionParityTest, CapKeepsTheNewestAndUnlinksTheEvicted) {
   this->store({this->row("CAP", "fault_CAP_2", 2000)});
   this->store({this->row("CAP", "fault_CAP_3", 3000)});
 
-  const auto rows = this->storage_->get_rosbag_files("CAP");
+  const auto rows = this->storage_->get_rosbag_files(this->id("CAP"));
   ASSERT_EQ(rows.size(), 2u);
   EXPECT_EQ(rows[0].recording_id, "fault_CAP_3");
   EXPECT_EQ(rows[1].recording_id, "fault_CAP_2");
@@ -330,12 +341,12 @@ TYPED_TEST(RosbagRetentionParityTest, ACapOfOneReproducesThePreviousBehaviourExa
   this->store({first});
   this->store({this->row("ONE", "fault_ONE_2", 2000)});
 
-  const auto rows = this->storage_->get_rosbag_files("ONE");
+  const auto rows = this->storage_->get_rosbag_files(this->id("ONE"));
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].recording_id, "fault_ONE_2");
   EXPECT_TRUE(this->unlinked(first.file_path));
 
-  const auto newest = this->storage_->get_rosbag_file("ONE");
+  const auto newest = this->storage_->get_rosbag_file(this->id("ONE"));
   ASSERT_TRUE(newest.has_value());
   EXPECT_EQ(newest->recording_id, "fault_ONE_2");
 }
@@ -349,7 +360,7 @@ TYPED_TEST(RosbagRetentionParityTest, ACapOfOneIsTheDefaultWithoutConfiguringAny
   this->store({first});
   this->store({this->row("DEFAULT", "fault_DEFAULT_2", 2000)});
 
-  EXPECT_EQ(this->storage_->get_rosbag_files("DEFAULT").size(), 1u);
+  EXPECT_EQ(this->storage_->get_rosbag_files(this->id("DEFAULT")).size(), 1u);
   EXPECT_TRUE(this->unlinked(first.file_path));
 }
 
@@ -358,7 +369,7 @@ TYPED_TEST(RosbagRetentionParityTest, ZeroMeansUnlimited) {
   for (int i = 1; i <= 6; ++i) {
     this->store({this->row("UNBOUNDED", "fault_UNBOUNDED_" + std::to_string(i), i * 1000)});
   }
-  EXPECT_EQ(this->storage_->get_rosbag_files("UNBOUNDED").size(), 6u);
+  EXPECT_EQ(this->storage_->get_rosbag_files(this->id("UNBOUNDED")).size(), 6u);
 }
 
 TYPED_TEST(RosbagRetentionParityTest, ReStoringTheSamePathIsAnUpsertNotASecondRecording) {
@@ -371,7 +382,7 @@ TYPED_TEST(RosbagRetentionParityTest, ReStoringTheSamePathIsAnUpsertNotASecondRe
   info.duration_sec = 9.0;
   this->store({info});
 
-  const auto rows = this->storage_->get_rosbag_files("UPSERT");
+  const auto rows = this->storage_->get_rosbag_files(this->id("UPSERT"));
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].size_bytes, 4096u);
   EXPECT_DOUBLE_EQ(rows[0].duration_sec, 9.0);
@@ -390,7 +401,7 @@ TYPED_TEST(RosbagRetentionParityTest, RefreshingALinkDoesNotMoveItWithinATieGrou
   first.size_bytes = 8192;
   seed_rosbag_rows(*this->storage_, {first});
 
-  const auto rows = this->storage_->get_rosbag_files("REFRESH");
+  const auto rows = this->storage_->get_rosbag_files(this->id("REFRESH"));
   ASSERT_EQ(rows.size(), 2u);
   EXPECT_EQ(rows[0].recording_id, "fault_REFRESH_2") << "the refresh must not reorder the tie group";
   EXPECT_EQ(rows[1].recording_id, "fault_REFRESH_1");
@@ -406,7 +417,7 @@ TYPED_TEST(RosbagRetentionParityTest, NewestFirstIsStableWhenAWholeBurstSharesAT
     seed_rosbag_rows(*this->storage_, {this->row("TIE", "fault_TIE_" + std::to_string(i), 7000)});
   }
 
-  const auto rows = this->storage_->get_rosbag_files("TIE");
+  const auto rows = this->storage_->get_rosbag_files(this->id("TIE"));
   ASSERT_EQ(rows.size(), 4u);
   EXPECT_EQ(rows[0].recording_id, "fault_TIE_4") << "insertion order breaks the tie, newest first";
   EXPECT_EQ(rows[1].recording_id, "fault_TIE_3");
@@ -423,7 +434,7 @@ TYPED_TEST(RosbagRetentionParityTest, ACapTieIsBrokenByInsertionOrderNotArbitrar
   const auto second = this->row("TIECAP", "fault_TIECAP_2", 7000);
   this->store({second});
 
-  const auto rows = this->storage_->get_rosbag_files("TIECAP");
+  const auto rows = this->storage_->get_rosbag_files(this->id("TIECAP"));
   ASSERT_EQ(rows.size(), 1u);
   EXPECT_EQ(rows[0].recording_id, "fault_TIECAP_2");
   EXPECT_FALSE(this->unlinked(second.file_path));
@@ -442,7 +453,7 @@ TYPED_TEST(RosbagRetentionParityTest, ABurstRecordingSurvivesWhileASiblingRowRef
   this->store({this->row("BURST_A", "fault_BURST_2", 2000)});
 
   EXPECT_FALSE(this->unlinked(shared_path)) << "the sibling fault still owns the shared bag";
-  const auto sibling = this->storage_->get_rosbag_files("BURST_B");
+  const auto sibling = this->storage_->get_rosbag_files(this->id("BURST_B"));
   ASSERT_EQ(sibling.size(), 1u);
   EXPECT_EQ(sibling[0].file_path, shared_path);
 }
@@ -472,8 +483,8 @@ TYPED_TEST(RosbagRetentionParityTest, AnUnknownRecordingLooksUpEmptyRatherThanTh
   // The gateway's compatibility path depends on this: empty means "not a recording,
   // try it as a fault code", so it must be a normal answer.
   EXPECT_TRUE(this->storage_->get_rosbag_files_by_recording("fault_NOPE_1").empty());
-  EXPECT_TRUE(this->storage_->get_rosbag_files("NOPE").empty());
-  EXPECT_FALSE(this->storage_->get_rosbag_file("NOPE").has_value());
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("NOPE")).empty());
+  EXPECT_FALSE(this->storage_->get_rosbag_file(this->id("NOPE")).has_value());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, DeletingARecordingRemovesEveryLinkAndTheBag) {
@@ -491,9 +502,9 @@ TYPED_TEST(RosbagRetentionParityTest, DeletingARecordingRemovesEveryLinkAndTheBa
   this->hand_over(removal.unlink_paths);
   EXPECT_EQ(removal.removed_rows, 2u);
   EXPECT_TRUE(this->unlinked(shared.file_path));
-  EXPECT_TRUE(this->storage_->get_rosbag_files("DELREC_B").empty());
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("DELREC_B")).empty());
 
-  const auto survivors = this->storage_->get_rosbag_files("DELREC_A");
+  const auto survivors = this->storage_->get_rosbag_files(this->id("DELREC_A"));
   ASSERT_EQ(survivors.size(), 1u) << "the other fault's other recording is untouched";
   EXPECT_EQ(survivors[0].recording_id, "fault_DELREC_2");
   EXPECT_FALSE(this->unlinked(kept.file_path));
@@ -510,10 +521,10 @@ TYPED_TEST(RosbagRetentionParityTest, DeletingAFaultDropsAllItsRecordings) {
   seed_rosbag_rows(*this->storage_, {b});
   this->use_retention(RosbagRetentionLimits{});
 
-  const auto removal = this->retention_->on_fault_cleared("DELALL");
+  const auto removal = this->retention_->on_fault_cleared(this->id("DELALL"));
   this->hand_over(removal.unlink_paths);
   EXPECT_EQ(removal.removed_rows, 2u);
-  EXPECT_TRUE(this->storage_->get_rosbag_files("DELALL").empty());
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("DELALL")).empty());
   EXPECT_TRUE(this->unlinked(a.file_path));
   EXPECT_TRUE(this->unlinked(b.file_path));
 }
@@ -551,13 +562,13 @@ TYPED_TEST(RosbagRetentionParityTest, OneFaultKeepsSeveralRecordingsWhenTheCapAl
   this->store({this->row("FLAP", "fault_FLAP_100", 100)});
   this->store({this->row("FLAP", "fault_FLAP_200", 200)});
 
-  const auto rows = this->storage_->get_rosbag_files("FLAP");
+  const auto rows = this->storage_->get_rosbag_files(this->id("FLAP"));
   ASSERT_EQ(rows.size(), 2u) << "the second recording must not replace the first";
   EXPECT_EQ(rows[0].recording_id, "fault_FLAP_200") << "newest first";
   EXPECT_EQ(rows[1].recording_id, "fault_FLAP_100");
 
   // get_rosbag_file is "the newest", deterministically.
-  const auto newest = this->storage_->get_rosbag_file("FLAP");
+  const auto newest = this->storage_->get_rosbag_file(this->id("FLAP"));
   ASSERT_TRUE(newest.has_value());
   EXPECT_EQ(newest->recording_id, "fault_FLAP_200");
 }
@@ -569,7 +580,7 @@ TYPED_TEST(RosbagRetentionParityTest, CapKeepsTheNewestAndUnlinksTheEvictedBag) 
   this->store({a});
   this->store({b});
 
-  const auto rows = this->storage_->get_rosbag_files("CAP");
+  const auto rows = this->storage_->get_rosbag_files(this->id("CAP"));
   ASSERT_EQ(rows.size(), 1u) << "cap 1 is the historical behaviour: one recording per fault";
   EXPECT_EQ(rows[0].file_path, b.file_path);
   EXPECT_TRUE(this->unlinked(a.file_path)) << "the evicted bag must be unlinked";
@@ -588,7 +599,7 @@ TYPED_TEST(RosbagRetentionParityTest, EvictingOneFaultsLinkKeepsABagASiblingStil
   this->store({this->row("A", "fault_A_200", 200)});
 
   EXPECT_FALSE(this->unlinked(shared_b.file_path)) << "B still references it";
-  const auto b_rows = this->storage_->get_rosbag_files("B");
+  const auto b_rows = this->storage_->get_rosbag_files(this->id("B"));
   ASSERT_EQ(b_rows.size(), 1u);
   EXPECT_EQ(b_rows[0].file_path, shared_b.file_path);
 }
@@ -607,7 +618,7 @@ TYPED_TEST(RosbagRetentionParityTest, RestoreWithNewPathUnlinksTheOldExclusiveBa
   this->store({info});
 
   EXPECT_TRUE(this->unlinked(old_bag.file_path)) << "nobody references the old bag, it must be unlinked";
-  auto row = this->storage_->get_rosbag_file("X");
+  auto row = this->storage_->get_rosbag_file(this->id("X"));
   ASSERT_TRUE(row.has_value());
   EXPECT_EQ(row->file_path, info.file_path);
 }
@@ -626,7 +637,7 @@ TYPED_TEST(RosbagRetentionParityTest, RestoreWithNewPathKeepsTheBagASiblingStill
   this->store({info});
 
   EXPECT_FALSE(this->unlinked(shared_path)) << "the sibling fault still owns the shared bag";
-  auto sibling = this->storage_->get_rosbag_file("Y");
+  auto sibling = this->storage_->get_rosbag_file(this->id("Y"));
   ASSERT_TRUE(sibling.has_value());
   EXPECT_EQ(sibling->file_path, shared_path);
 }
@@ -657,8 +668,8 @@ TYPED_TEST(RosbagRetentionParityTest, ABatchStoreUnlinksASharedReplacedBagExactl
 
   EXPECT_TRUE(this->unlinked(old_bag)) << "the replaced bag leaked: nothing references it any more";
   EXPECT_FALSE(this->unlinked(moved.file_path)) << "the bag the batch points at was removed";
-  auto row_a = this->storage_->get_rosbag_file("SHARED_A");
-  auto row_b = this->storage_->get_rosbag_file("SHARED_B");
+  auto row_a = this->storage_->get_rosbag_file(this->id("SHARED_A"));
+  auto row_b = this->storage_->get_rosbag_file(this->id("SHARED_B"));
   ASSERT_TRUE(row_a.has_value());
   ASSERT_TRUE(row_b.has_value());
   EXPECT_EQ(row_a->file_path, moved.file_path);
@@ -675,7 +686,7 @@ TYPED_TEST(RosbagRetentionParityTest, ApplyTwiceIsIdempotent) {
 
   RosbagChangeSet set;
   set.insert.push_back(this->row("TWICE_C", "fault_TWICE_3", 3000));
-  set.remove.push_back({"TWICE_A", a.file_path});
+  set.remove.push_back({"TWICE_A", a.file_path, this->kOwner});
 
   const auto first = this->storage_->apply_rosbag_changes(set);
   EXPECT_EQ(first.orphaned_paths, std::vector<std::string>{a.file_path});
@@ -702,19 +713,19 @@ TYPED_TEST(RosbagRetentionParityTest, OrphanedPathOnlyWhenLastLinkRemoved) {
   seed_rosbag_rows(*this->storage_, {shared});
 
   RosbagChangeSet first;
-  first.remove.push_back({"ORPHAN_A", shared.file_path});
+  first.remove.push_back({"ORPHAN_A", shared.file_path, this->kOwner});
   EXPECT_TRUE(this->storage_->apply_rosbag_changes(first).orphaned_paths.empty())
       << "ORPHAN_B still references the bag";
 
   RosbagChangeSet unknown;
-  unknown.remove.push_back({"ORPHAN_NONE", shared.file_path});
-  unknown.remove.push_back({"ORPHAN_B", "/no/such/bag"});
+  unknown.remove.push_back({"ORPHAN_NONE", shared.file_path, this->kOwner});
+  unknown.remove.push_back({"ORPHAN_B", "/no/such/bag", this->kOwner});
   EXPECT_TRUE(this->storage_->apply_rosbag_changes(unknown).orphaned_paths.empty())
       << "a link that was not there frees nothing";
 
   RosbagChangeSet last;
-  last.remove.push_back({"ORPHAN_B", shared.file_path});
-  last.remove.push_back({"ORPHAN_B", shared.file_path});
+  last.remove.push_back({"ORPHAN_B", shared.file_path, this->kOwner});
+  last.remove.push_back({"ORPHAN_B", shared.file_path, this->kOwner});
   EXPECT_EQ(this->storage_->apply_rosbag_changes(last).orphaned_paths, std::vector<std::string>{shared.file_path})
       << "listed once, however often the set names the link";
 }
@@ -724,14 +735,14 @@ TYPED_TEST(RosbagRetentionParityTest, ASetThatMovesTheLastLinkToAnotherFaultOrph
   seed_rosbag_rows(*this->storage_, {old_link});
 
   RosbagChangeSet set;
-  set.remove.push_back({"MOVE_A", old_link.file_path});
+  set.remove.push_back({"MOVE_A", old_link.file_path, this->kOwner});
   auto moved = old_link;
   moved.fault_code = "MOVE_B";
   set.insert.push_back(moved);
 
   EXPECT_TRUE(this->storage_->apply_rosbag_changes(set).orphaned_paths.empty());
-  EXPECT_EQ(this->storage_->get_rosbag_files("MOVE_B").size(), 1u);
-  EXPECT_TRUE(this->storage_->get_rosbag_files("MOVE_A").empty());
+  EXPECT_EQ(this->storage_->get_rosbag_files(this->id("MOVE_B")).size(), 1u);
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("MOVE_A")).empty());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, UpsertOnLinkKeepsOneRow) {
@@ -761,7 +772,7 @@ TYPED_TEST(RosbagRetentionParityTest, UpsertOnLinkKeepsOneRow) {
   RosbagChangeSet replace;
   replace.insert.push_back(full);
   this->storage_->apply_rosbag_changes(replace);
-  const auto replaced = this->storage_->get_rosbag_files("APPLY_UPSERT_FULL");
+  const auto replaced = this->storage_->get_rosbag_files(this->id("APPLY_UPSERT_FULL"));
   ASSERT_EQ(replaced.size(), 1u);
   EXPECT_EQ(replaced[0].file_path, full.file_path);
   EXPECT_EQ(replaced[0].recording_id, "renamed_recording");
@@ -770,7 +781,7 @@ TYPED_TEST(RosbagRetentionParityTest, UpsertOnLinkKeepsOneRow) {
   EXPECT_EQ(replaced[0].size_bytes, 8192u);
   EXPECT_EQ(replaced[0].created_at_ns, 7000);
 
-  const auto rows = this->storage_->get_rosbag_files("APPLY_UPSERT");
+  const auto rows = this->storage_->get_rosbag_files(this->id("APPLY_UPSERT"));
   ASSERT_EQ(rows.size(), 2u);
   EXPECT_EQ(rows[0].recording_id, "fault_APPLY_UPSERT_2") << "a refresh keeps the row's place in a tie group";
   EXPECT_EQ(rows[1].recording_id, "fault_APPLY_UPSERT_1");
@@ -791,7 +802,7 @@ TYPED_TEST(RosbagRetentionParityTest, RemoveRecordingsRemovesEveryLink) {
 
   EXPECT_EQ(result.orphaned_paths, std::vector<std::string>{burst.file_path});
   EXPECT_TRUE(this->storage_->get_rosbag_files_by_recording("fault_RECS_1").empty());
-  const auto survivors = this->storage_->get_rosbag_files("RECS_A");
+  const auto survivors = this->storage_->get_rosbag_files(this->id("RECS_A"));
   ASSERT_EQ(survivors.size(), 1u);
   EXPECT_EQ(survivors[0].recording_id, "fault_RECS_2");
 }
@@ -803,7 +814,7 @@ TYPED_TEST(RosbagRetentionParityTest, ApplyNeverUnlinks) {
   seed_rosbag_rows(*this->storage_, {b});
 
   RosbagChangeSet set;
-  set.remove.push_back({"KEEP_A", a.file_path});
+  set.remove.push_back({"KEEP_A", a.file_path, this->kOwner});
   set.remove_recordings.push_back("fault_KEEP_2");
   const auto result = this->storage_->apply_rosbag_changes(set);
 
@@ -821,7 +832,7 @@ TYPED_TEST(RosbagRetentionParityTest, ApplyAppliesNoCap) {
   const auto result = this->storage_->apply_rosbag_changes(set);
 
   EXPECT_TRUE(result.orphaned_paths.empty());
-  EXPECT_EQ(this->storage_->get_rosbag_files("NOCAP").size(), 3u);
+  EXPECT_EQ(this->storage_->get_rosbag_files(this->id("NOCAP")).size(), 3u);
 }
 
 TYPED_TEST(RosbagRetentionParityTest, RejectsInsertAndRemoveOfTheSameLink) {
@@ -832,13 +843,13 @@ TYPED_TEST(RosbagRetentionParityTest, RejectsInsertAndRemoveOfTheSameLink) {
   auto fresh = this->row("REJECT_B", "fault_REJECT_2", 2000);
 
   RosbagChangeSet direct;
-  direct.remove.push_back({"REJECT_A", kept.file_path});  // would apply on its own
+  direct.remove.push_back({"REJECT_A", kept.file_path, this->kOwner});  // would apply on its own
   direct.insert.push_back(fresh);
-  direct.remove.push_back({"REJECT_B", fresh.file_path});
+  direct.remove.push_back({"REJECT_B", fresh.file_path, this->kOwner});
   EXPECT_THROW(this->storage_->apply_rosbag_changes(direct), std::invalid_argument);
 
   RosbagChangeSet by_recording;
-  by_recording.remove.push_back({"REJECT_A", kept.file_path});
+  by_recording.remove.push_back({"REJECT_A", kept.file_path, this->kOwner});
   by_recording.insert.push_back(fresh);
   by_recording.remove_recordings.push_back("fault_REJECT_2");
   EXPECT_THROW(this->storage_->apply_rosbag_changes(by_recording), std::invalid_argument);
@@ -865,7 +876,7 @@ TYPED_TEST(RosbagApplyAtomicityTest, ApplyIsAtomicOnInsertFailure) {
   BackendFactory<TypeParam>::add_failing_trigger(this->dir_, "INSERT", "ATOM_FAIL");
 
   RosbagChangeSet set;
-  set.remove.push_back({"ATOM_A", a.file_path});
+  set.remove.push_back({"ATOM_A", a.file_path, this->kOwner});
   set.insert.push_back(this->row("ATOM_OK", "fault_ATOM_2", 2000));
   set.insert.push_back(this->row("ATOM_FAIL", "fault_ATOM_3", 3000));
   EXPECT_THROW(this->storage_->apply_rosbag_changes(set), std::exception);
@@ -873,7 +884,7 @@ TYPED_TEST(RosbagApplyAtomicityTest, ApplyIsAtomicOnInsertFailure) {
   const auto rows = this->storage_->get_all_rosbag_files();
   ASSERT_EQ(rows.size(), 1u) << "the removal ran before the failing insert and must have been undone";
   EXPECT_EQ(rows[0].fault_code, "ATOM_A");
-  EXPECT_TRUE(this->storage_->get_rosbag_files("ATOM_OK").empty());
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("ATOM_OK")).empty());
 }
 
 TYPED_TEST(RosbagApplyAtomicityTest, ApplyIsAtomicOnDeleteFailure) {
@@ -884,8 +895,8 @@ TYPED_TEST(RosbagApplyAtomicityTest, ApplyIsAtomicOnDeleteFailure) {
   BackendFactory<TypeParam>::add_failing_trigger(this->dir_, "DELETE", "ATOM_FAIL");
 
   RosbagChangeSet set;
-  set.remove.push_back({"ATOM_A", a.file_path});
-  set.remove.push_back({"ATOM_FAIL", failing.file_path});
+  set.remove.push_back({"ATOM_A", a.file_path, this->kOwner});
+  set.remove.push_back({"ATOM_FAIL", failing.file_path, this->kOwner});
   set.insert.push_back(this->row("ATOM_OK", "fault_ATOM_3", 3000));
   EXPECT_THROW(this->storage_->apply_rosbag_changes(set), std::exception);
 
@@ -893,7 +904,7 @@ TYPED_TEST(RosbagApplyAtomicityTest, ApplyIsAtomicOnDeleteFailure) {
   ASSERT_EQ(rows.size(), 2u) << "the first removal ran before the failing one and must have been undone";
   EXPECT_EQ(rows[0].fault_code, "ATOM_A");
   EXPECT_EQ(rows[1].fault_code, "ATOM_FAIL");
-  EXPECT_TRUE(this->storage_->get_rosbag_files("ATOM_OK").empty());
+  EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("ATOM_OK")).empty());
 }
 
 /// Snapshot retention parity. Same two backends, same reason.
@@ -920,6 +931,7 @@ class SnapshotRetentionParityTest : public ::testing::Test {
     for (size_t i = 0; i < topics; ++i) {
       SnapshotData row;
       row.fault_code = code;
+      row.owner = kOwner;
       row.topic = "/topic_" + std::to_string(i);
       row.message_type = "std_msgs/msg/Float64";
       row.data = R"({"data": )" + std::to_string(capture_id) + "}";
@@ -930,10 +942,19 @@ class SnapshotRetentionParityTest : public ::testing::Test {
     return rows;
   }
 
+  /// Every record in this suite belongs to one owner: these tests are about retention
+  /// and ordering, which the record identity does not change.
+  static constexpr const char * kOwner = "/node";
+
+  static FaultId id(const std::string & code) {
+    return FaultId{code, kOwner};
+  }
+
   void confirm(const std::string & code) {
     rclcpp::Clock clock;
-    storage_->report_fault_event(code, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "parity",
-                                 "/node", clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+    storage_->report_fault_event(FaultId{code, kOwner}, fd::ReportKind::kFailed,
+                                 ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "parity", kOwner,
+                                 clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
   }
 
   std::filesystem::path dir_;
@@ -952,7 +973,7 @@ TYPED_TEST(SnapshotRetentionParityTest, ACaptureLargerThanTheCapIsKeptWholeRathe
 
   this->storage_->store_snapshots(this->capture("BIG", 1, 5));
 
-  const auto rows = this->storage_->get_snapshots("BIG");
+  const auto rows = this->storage_->get_snapshots(this->id("BIG"));
   EXPECT_EQ(rows.size(), 5u) << "a capture over the cap on its own is kept entire";
   for (const auto & row : rows) {
     EXPECT_EQ(row.capture_id, 1);
@@ -967,7 +988,7 @@ TYPED_TEST(SnapshotRetentionParityTest, TheOldestWholeCaptureGoesFirstPastTheCap
   this->storage_->store_snapshots(this->capture("EVICT", 2, 2));
   this->storage_->store_snapshots(this->capture("EVICT", 3, 2));
 
-  const auto rows = this->storage_->get_snapshots("EVICT");
+  const auto rows = this->storage_->get_snapshots(this->id("EVICT"));
   ASSERT_EQ(rows.size(), 4u);
   for (const auto & row : rows) {
     EXPECT_NE(row.capture_id, 1) << "the oldest set goes whole, not row by row";
@@ -984,7 +1005,7 @@ TYPED_TEST(SnapshotRetentionParityTest, GetSnapshotsReturnsTheNewestCaptureFirst
   this->storage_->store_snapshots(this->capture("ORDER", 1, 2));
   this->storage_->store_snapshots(this->capture("ORDER", 2, 2));
 
-  const auto rows = this->storage_->get_snapshots("ORDER");
+  const auto rows = this->storage_->get_snapshots(this->id("ORDER"));
   ASSERT_EQ(rows.size(), 4u);
   EXPECT_EQ(rows.front().capture_id, 2) << "newest capture leads";
   EXPECT_EQ(rows.back().capture_id, 1);
@@ -1011,9 +1032,9 @@ TYPED_TEST(SnapshotRetentionParityTest, ClearFaultKeepsSnapshotsWhenEvidenceIsRe
   this->storage_->set_retain_snapshots_on_clear(true);
   this->storage_->store_snapshots(this->capture("KEEP", 1, 2));
 
-  ASSERT_TRUE(this->storage_->clear_fault("KEEP"));
+  ASSERT_TRUE(this->storage_->clear_fault(this->id("KEEP")));
 
-  EXPECT_EQ(this->storage_->get_snapshots("KEEP").size(), 2u);
+  EXPECT_EQ(this->storage_->get_snapshots(this->id("KEEP")).size(), 2u);
   EXPECT_TRUE(this->storage_->retains_snapshots_on_clear());
 }
 
@@ -1022,9 +1043,9 @@ TYPED_TEST(SnapshotRetentionParityTest, ClearFaultDropsSnapshotsByDefault) {
   this->confirm("DROP");
   this->storage_->store_snapshots(this->capture("DROP", 1, 2));
 
-  ASSERT_TRUE(this->storage_->clear_fault("DROP"));
+  ASSERT_TRUE(this->storage_->clear_fault(this->id("DROP")));
 
-  EXPECT_TRUE(this->storage_->get_snapshots("DROP").empty());
+  EXPECT_TRUE(this->storage_->get_snapshots(this->id("DROP")).empty());
   EXPECT_FALSE(this->storage_->retains_snapshots_on_clear());
 }
 

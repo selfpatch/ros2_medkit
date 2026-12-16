@@ -22,7 +22,7 @@
 namespace ros2_medkit_fault_manager {
 
 CaptureThreadPool::CaptureThreadPool(std::size_t pool_size, std::size_t queue_depth, QueueFullPolicy full_policy,
-                                     core::LogSink & log, std::function<void(const std::string &)> capture_fn,
+                                     core::LogSink & log, std::function<void(const FaultId &)> capture_fn,
                                      std::string logger_name, PriorityFn priority_of)
   : queue_depth_(queue_depth == 0 ? 1 : queue_depth)
   , full_policy_(full_policy)
@@ -46,15 +46,15 @@ CaptureThreadPool::~CaptureThreadPool() {
   shutdown();
 }
 
-EnqueueOutcome CaptureThreadPool::enqueue(const std::string & fault_code, uint8_t severity) {
-  const Job incoming{0, fault_code, severity};
+EnqueueOutcome CaptureThreadPool::enqueue(const FaultId & id, uint8_t severity) {
+  const Job incoming{0, id, severity};
   std::unique_lock<std::mutex> lock(queue_mutex_);
   for (int read = 0;; ++read) {
     if (stop_) {
       return {EnqueueResult::kRejectedShuttingDown, std::nullopt};
     }
     if (queue_.size() < queue_depth_) {
-      queue_.push_back({next_seq_++, fault_code, severity});
+      queue_.push_back({next_seq_++, id, severity});
       cv_.notify_one();
       return {EnqueueResult::kAccepted, std::nullopt};
     }
@@ -78,7 +78,7 @@ EnqueueOutcome CaptureThreadPool::enqueue(const std::string & fault_code, uint8_
   lock.unlock();
   core::logf(log_, core::LogLevel::kDebug, logger_name_,
              "Capture queue changed during %d priority reads; full-queue drop for '%s' decided FIFO", kMaxPriorityReads,
-             fault_code.c_str());
+             id.fault_code.c_str());
   return outcome;
 }
 
@@ -104,17 +104,17 @@ EnqueueOutcome CaptureThreadPool::drop_lowest(const Job & incoming, const std::v
     return {EnqueueResult::kDroppedNewest, std::nullopt, incoming_priority};
   }
   const auto evicted_job = queue_.begin() + static_cast<std::ptrdiff_t>(*victim);
-  std::string evicted = std::move(evicted_job->code);
+  FaultId evicted = std::move(evicted_job->id);
   queue_.erase(evicted_job);
-  queue_.push_back({next_seq_++, incoming.code, incoming.severity});
+  queue_.push_back({next_seq_++, incoming.id, incoming.severity});
   cv_.notify_one();
   return {EnqueueResult::kEvictedOldest, std::move(evicted), lowest};
 }
 
-void CaptureThreadPool::update_severity(const std::string & fault_code, uint8_t severity) {
+void CaptureThreadPool::update_severity(const FaultId & id, uint8_t severity) {
   std::lock_guard<std::mutex> lock(queue_mutex_);
   for (auto & job : queue_) {
-    if (job.code == fault_code) {
+    if (job.id == id) {
       job.severity = severity;
     }
   }
@@ -145,29 +145,29 @@ CaptureThreadPool::highest_still_pending(const std::vector<Job> & seen, const st
 }
 
 std::vector<int64_t> CaptureThreadPool::priorities_of(const std::vector<Job> & jobs, const Job * incoming) const {
-  std::vector<std::string> codes;
+  std::vector<FaultId> ids;
   std::vector<uint8_t> severities;
-  codes.reserve(jobs.size() + 1);
+  ids.reserve(jobs.size() + 1);
   severities.reserve(jobs.size() + 1);
   for (const auto & job : jobs) {
-    codes.push_back(job.code);
+    ids.push_back(job.id);
     severities.push_back(job.severity);
   }
   if (incoming != nullptr) {
-    codes.push_back(incoming->code);
+    ids.push_back(incoming->id);
     severities.push_back(incoming->severity);
   }
   if (priority_of_) {
     try {
-      std::vector<int64_t> read = priority_of_(codes, severities);
-      if (read.size() == codes.size()) {
+      std::vector<int64_t> read = priority_of_(ids, severities);
+      if (read.size() == ids.size()) {
         return read;
       }
     } catch (...) {
       // A failed read counts as every priority 0.
     }
   }
-  return std::vector<int64_t>(codes.size(), 0);
+  return std::vector<int64_t>(ids.size(), 0);
 }
 
 void CaptureThreadPool::shutdown() noexcept {
@@ -203,7 +203,7 @@ std::size_t CaptureThreadPool::pending_size() const {
   return queue_.size();
 }
 
-bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, std::string & code) {
+bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, FaultId & id) {
   std::vector<Job> seen;
   std::vector<int64_t> priorities;
   for (int read = 0;; ++read) {
@@ -225,7 +225,7 @@ bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, std::stri
       // max_element returns the first of equal maxima: FIFO among equal priorities.
       const auto highest = std::max_element(priorities.begin(), priorities.end());
       const auto picked = queue_.begin() + (highest - priorities.begin());
-      code = std::move(picked->code);
+      id = std::move(picked->id);
       queue_.erase(picked);
       return true;
     }
@@ -239,13 +239,13 @@ bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, std::stri
         rule = "by the last read";
       }
     }
-    code = std::move(picked->code);
+    id = std::move(picked->id);
     queue_.erase(picked);
     if (choice) {
       lock.unlock();
       core::logf(log_, core::LogLevel::kDebug, logger_name_,
-                 "Capture queue changed during %d priority reads; picked '%s' %s", kMaxPriorityReads, code.c_str(),
-                 rule);
+                 "Capture queue changed during %d priority reads; picked '%s' %s", kMaxPriorityReads,
+                 id.fault_code.c_str(), rule);
       lock.lock();
     }
     return true;
@@ -254,7 +254,7 @@ bool CaptureThreadPool::take_next(std::unique_lock<std::mutex> & lock, std::stri
 
 void CaptureThreadPool::worker_loop() {
   for (;;) {
-    std::string job;
+    FaultId job;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
       if (!take_next(lock, job)) {
@@ -266,10 +266,11 @@ void CaptureThreadPool::worker_loop() {
         capture_fn_(job);
       }
     } catch (const std::exception & e) {
-      core::logf(log_, core::LogLevel::kError, logger_name_, "Capture job for '%s' threw: %s", job.c_str(), e.what());
+      core::logf(log_, core::LogLevel::kError, logger_name_, "Capture job for '%s' threw: %s", job.fault_code.c_str(),
+                 e.what());
     } catch (...) {
       core::logf(log_, core::LogLevel::kError, logger_name_, "Capture job for '%s' threw unknown exception",
-                 job.c_str());
+                 job.fault_code.c_str());
     }
   }
 }

@@ -29,16 +29,16 @@ namespace ros2_medkit_fault_manager::ros2 {
 /// the function given at construction; the node reads its capture members when it runs.
 class RosCaptureHooks : public core::CaptureHooks {
  public:
-  using CaptureFn = std::function<core::CaptureResult(const std::string &, uint8_t)>;
-  using SeverityFn = std::function<void(const std::string &, uint8_t)>;
-  using CodeFn = std::function<void(const std::string &)>;
-  using ConfirmedFn = std::function<void(const std::string &, std::chrono::steady_clock::time_point)>;
+  using CaptureFn = std::function<core::CaptureResult(const FaultId &, uint8_t)>;
+  using SeverityFn = std::function<void(const FaultId &, uint8_t)>;
+  using RecordFn = std::function<void(const FaultId &)>;
+  using ConfirmedFn = std::function<void(const FaultId &, std::chrono::steady_clock::time_point)>;
   using ClearedLateFn =
-      std::function<void(const std::string &, const std::vector<std::string> &, std::chrono::steady_clock::time_point)>;
-  using HealFn = std::function<bool(const std::string &)>;
+      std::function<void(const FaultId &, const std::vector<FaultId> &, std::chrono::steady_clock::time_point)>;
+  using HealFn = std::function<bool(const FaultId &)>;
 
-  RosCaptureHooks(CaptureFn capture_now, CodeFn on_prefailed, CodeFn on_cleared, ConfirmedFn on_confirmed,
-                  CodeFn on_confirm_candidate, ClearedLateFn on_cleared_late, HealFn on_healed,
+  RosCaptureHooks(CaptureFn capture_now, RecordFn on_prefailed, RecordFn on_cleared, ConfirmedFn on_confirmed,
+                  RecordFn on_confirm_candidate, ClearedLateFn on_cleared_late, HealFn on_healed,
                   SeverityFn on_severity_changed)
     : capture_now_(std::move(capture_now))
     , on_prefailed_(std::move(on_prefailed))
@@ -50,38 +50,38 @@ class RosCaptureHooks : public core::CaptureHooks {
     , on_severity_changed_(std::move(on_severity_changed)) {
   }
 
-  core::CaptureResult capture_now(const std::string & code, uint8_t severity) override {
-    return capture_now_(code, severity);
+  core::CaptureResult capture_now(const FaultId & id, uint8_t severity) override {
+    return capture_now_(id, severity);
   }
-  void on_severity_changed(const std::string & code, uint8_t severity) override {
-    on_severity_changed_(code, severity);
+  void on_severity_changed(const FaultId & id, uint8_t severity) override {
+    on_severity_changed_(id, severity);
   }
-  void on_prefailed(const std::string & code) override {
-    on_prefailed_(code);
+  void on_prefailed(const FaultId & id) override {
+    on_prefailed_(id);
   }
-  void on_cleared(const std::string & code) override {
-    on_cleared_(code);
+  void on_cleared(const FaultId & id) override {
+    on_cleared_(id);
   }
-  void on_confirmed(const std::string & code, std::chrono::steady_clock::time_point committed_at) override {
-    on_confirmed_(code, committed_at);
+  void on_confirmed(const FaultId & id, std::chrono::steady_clock::time_point committed_at) override {
+    on_confirmed_(id, committed_at);
   }
-  void on_confirm_candidate(const std::string & code) override {
-    on_confirm_candidate_(code);
+  void on_confirm_candidate(const FaultId & id) override {
+    on_confirm_candidate_(id);
   }
-  void on_cleared_late(const std::string & code, const std::vector<std::string> & auto_cleared_codes,
+  void on_cleared_late(const FaultId & id, const std::vector<FaultId> & auto_cleared,
                        std::chrono::steady_clock::time_point cleared_at) override {
-    on_cleared_late_(code, auto_cleared_codes, cleared_at);
+    on_cleared_late_(id, auto_cleared, cleared_at);
   }
-  bool on_healed(const std::string & code) override {
-    return on_healed_(code);
+  bool on_healed(const FaultId & id) override {
+    return on_healed_(id);
   }
 
  private:
   CaptureFn capture_now_;
-  CodeFn on_prefailed_;
-  CodeFn on_cleared_;
+  RecordFn on_prefailed_;
+  RecordFn on_cleared_;
   ConfirmedFn on_confirmed_;
-  CodeFn on_confirm_candidate_;
+  RecordFn on_confirm_candidate_;
   ClearedLateFn on_cleared_late_;
   HealFn on_healed_;
   SeverityFn on_severity_changed_;

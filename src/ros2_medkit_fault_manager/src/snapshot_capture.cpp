@@ -298,7 +298,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
   // asked to retain snapshots there is no such promise, so the batch stands.
   // Absent is not cleared: a caller driving the capture directly still stores.
   // Mirrors rosbag_capture's wants_a_row.
-  const auto fault = storage_->get_fault(fault_code);
+  const auto fault = storage_->get_fault(FaultId{fault_code, kSharedOwner});
   const bool acknowledged_mid_capture = fault.has_value() && fault->status == fd::fault_status::kCleared;
   if (acknowledged_mid_capture && !storage_->retains_snapshots_on_clear()) {
     RCLCPP_DEBUG(node_->get_logger(), "Dropping capture for '%s' - acknowledged while it ran", fault_code.c_str());
@@ -321,7 +321,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
                    fault_code.c_str());
       return;
     }
-    auto existing = storage_->get_freeze_frame(fault_code);
+    auto existing = storage_->get_freeze_frame(FaultId{fault_code, kSharedOwner});
     if (existing.has_value() && existing->data != "{}") {
       RCLCPP_WARN(node_->get_logger(), "Nothing captured for fault '%s'; keeping previously retained freeze-frame",
                   fault_code.c_str());
@@ -375,7 +375,7 @@ std::vector<std::string> SnapshotCapture::resolve_entity_topics(const std::strin
   // pool worker with no outer catch, and storage_->get_fault() can throw on
   // the sqlite backend. Any failure degrades to "no entity-default capture".
   try {
-    auto fault = storage_->get_fault(fault_code);
+    auto fault = storage_->get_fault(FaultId{fault_code, kSharedOwner});
     if (!fault || fault->reporting_sources.empty()) {
       return {};
     }

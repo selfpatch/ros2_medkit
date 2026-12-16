@@ -38,6 +38,8 @@
 using ros2_medkit_fault_manager::CaptureThreadPool;
 using ros2_medkit_fault_manager::EnqueueOutcome;
 using ros2_medkit_fault_manager::EnqueueResult;
+using ros2_medkit_fault_manager::FaultId;
+using ros2_medkit_fault_manager::kSharedOwner;
 using ros2_medkit_fault_manager::QueueFullPolicy;
 
 namespace {
@@ -47,13 +49,21 @@ ros2_medkit_fault_manager::ros2::RosLogSink & test_logger() {
   return sink;
 }
 
+// The pool queues fault RECORDS. These tests are about queue mechanics, so every
+// job here belongs to one owner and the code alone tells the jobs apart.
+constexpr const char * kOwner = "/reporter";
+
+FaultId job(const std::string & code) {
+  return FaultId{code, kOwner};
+}
+
 // Capture_fn that records every invocation and blocks each job until released,
 // so tests can deterministically hold workers busy and inspect concurrency.
 class GatedCallback {
  public:
-  std::function<void(const std::string &)> fn() {
-    return [this](const std::string & code) {
-      run(code);
+  std::function<void(const FaultId &)> fn() {
+    return [this](const FaultId & id) {
+      run(id.fault_code);
     };
   }
 
@@ -137,7 +147,7 @@ TEST_F(CaptureThreadPoolTest, BoundsAndReachesPoolSize) {
   GatedCallback gc;
   CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn());
   for (int i = 0; i < 6; ++i) {
-    pool.enqueue("j" + std::to_string(i));
+    pool.enqueue(job("j" + std::to_string(i)));
   }
   gc.wait_until_active(2);         // prove 2 ran concurrently
   EXPECT_EQ(gc.max_active(), 2u);  // never more than pool_size
@@ -149,8 +159,8 @@ TEST_F(CaptureThreadPoolTest, BoundsAndReachesPoolSize) {
 TEST_F(CaptureThreadPoolTest, PoolSizeOneSerializes) {
   GatedCallback gc;
   CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn());
-  pool.enqueue("a");
-  pool.enqueue("b");
+  pool.enqueue(job("a"));
+  pool.enqueue(job("b"));
   gc.wait_until_active(1);
   EXPECT_EQ(gc.max_active(), 1u);
   gc.release();
@@ -164,13 +174,13 @@ TEST_F(CaptureThreadPoolTest, PoolSizeOneSerializes) {
 TEST_F(CaptureThreadPoolTest, ZeroSizesClampToOne) {
   GatedCallback gc;
   CaptureThreadPool pool(0, 0, QueueFullPolicy::kDropOldest, test_logger(), gc.fn());
-  EXPECT_EQ(pool.enqueue("a").result, EnqueueResult::kAccepted);
-  gc.wait_until_active(1);                                        // a worker exists (pool_size clamped to 1)
-  EXPECT_EQ(pool.enqueue("b").result, EnqueueResult::kAccepted);  // queue_depth clamped to 1
-  auto outcome = pool.enqueue("c");                               // full -> evict oldest, no UB
+  EXPECT_EQ(pool.enqueue(job("a")).result, EnqueueResult::kAccepted);
+  gc.wait_until_active(1);                                             // a worker exists (pool_size clamped to 1)
+  EXPECT_EQ(pool.enqueue(job("b")).result, EnqueueResult::kAccepted);  // queue_depth clamped to 1
+  auto outcome = pool.enqueue(job("c"));                               // full -> evict oldest, no UB
   EXPECT_EQ(outcome.result, EnqueueResult::kEvictedOldest);
-  ASSERT_TRUE(outcome.evicted_code.has_value());
-  EXPECT_EQ(*outcome.evicted_code, "b");
+  ASSERT_TRUE(outcome.evicted_id.has_value());
+  EXPECT_EQ(outcome.evicted_id->fault_code, "b");
   gc.release();
   pool.shutdown();
 }
@@ -178,14 +188,14 @@ TEST_F(CaptureThreadPoolTest, ZeroSizesClampToOne) {
 TEST_F(CaptureThreadPoolTest, RejectNewestDropsExcessExactly) {
   GatedCallback gc;
   CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn());
-  pool.enqueue("blk0");
-  pool.enqueue("blk1");
+  pool.enqueue(job("blk0"));
+  pool.enqueue(job("blk1"));
   gc.wait_until_active(2);       // both workers busy; queue empties
   for (int i = 0; i < 8; ++i) {  // fill pending queue (queue_depth)
-    EXPECT_EQ(pool.enqueue("f" + std::to_string(i)).result, EnqueueResult::kAccepted);
+    EXPECT_EQ(pool.enqueue(job("f" + std::to_string(i))).result, EnqueueResult::kAccepted);
   }
   for (int i = 0; i < 5; ++i) {  // overflow
-    EXPECT_EQ(pool.enqueue("x" + std::to_string(i)).result, EnqueueResult::kDroppedNewest);
+    EXPECT_EQ(pool.enqueue(job("x" + std::to_string(i))).result, EnqueueResult::kDroppedNewest);
   }
   EXPECT_EQ(pool.dropped_captures(), 5u);
   gc.release();
@@ -198,17 +208,17 @@ TEST_F(CaptureThreadPoolTest, RejectNewestDropsExcessExactly) {
 TEST_F(CaptureThreadPoolTest, DropOldestEvictsOldestPending) {
   GatedCallback gc;
   CaptureThreadPool pool(2, 8, QueueFullPolicy::kDropOldest, test_logger(), gc.fn());
-  pool.enqueue("blk0");
-  pool.enqueue("blk1");
+  pool.enqueue(job("blk0"));
+  pool.enqueue(job("blk1"));
   gc.wait_until_active(2);
   for (int i = 0; i < 8; ++i) {
-    EXPECT_EQ(pool.enqueue("f" + std::to_string(i)).result, EnqueueResult::kAccepted);
+    EXPECT_EQ(pool.enqueue(job("f" + std::to_string(i))).result, EnqueueResult::kAccepted);
   }
   for (int i = 0; i < 5; ++i) {  // each overflow evicts current oldest f0..f4
-    auto outcome = pool.enqueue("x" + std::to_string(i));
+    auto outcome = pool.enqueue(job("x" + std::to_string(i)));
     EXPECT_EQ(outcome.result, EnqueueResult::kEvictedOldest);
-    ASSERT_TRUE(outcome.evicted_code.has_value());
-    EXPECT_EQ(*outcome.evicted_code, "f" + std::to_string(i));
+    ASSERT_TRUE(outcome.evicted_id.has_value());
+    EXPECT_EQ(outcome.evicted_id->fault_code, "f" + std::to_string(i));
   }
   EXPECT_EQ(pool.dropped_captures(), 5u);
   gc.release();
@@ -226,10 +236,10 @@ TEST_F(CaptureThreadPoolTest, DropOldestEvictsOldestPending) {
 TEST_F(CaptureThreadPoolTest, FifoOrder) {
   GatedCallback gc;
   CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn());
-  pool.enqueue("A");
+  pool.enqueue(job("A"));
   gc.wait_until_active(1);
-  pool.enqueue("B");
-  pool.enqueue("C");
+  pool.enqueue(job("B"));
+  pool.enqueue(job("C"));
   gc.release();
   gc.wait_until_started(3);  // A, B, C must all run before shutdown discards queue
   pool.shutdown();
@@ -241,8 +251,8 @@ TEST_F(CaptureThreadPoolTest, CallbackThrowKeepsWorkerAlive) {
   std::mutex m;
   std::condition_variable cv;
   int ran = 0;
-  auto fn = [&](const std::string & code) {
-    if (code == "boom") {
+  auto fn = [&](const FaultId & id) {
+    if (id.fault_code == "boom") {
       throw std::runtime_error("boom");
     }
     {
@@ -252,9 +262,9 @@ TEST_F(CaptureThreadPoolTest, CallbackThrowKeepsWorkerAlive) {
     cv.notify_all();
   };
   CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), fn);
-  pool.enqueue("boom");
-  pool.enqueue("ok1");
-  pool.enqueue("ok2");
+  pool.enqueue(job("boom"));
+  pool.enqueue(job("ok1"));
+  pool.enqueue(job("ok2"));
   {
     std::unique_lock<std::mutex> lock(m);
     cv.wait(lock, [&] {
@@ -266,9 +276,9 @@ TEST_F(CaptureThreadPoolTest, CallbackThrowKeepsWorkerAlive) {
 }
 
 TEST_F(CaptureThreadPoolTest, EnqueueAfterShutdownRejected) {
-  CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), [](const std::string &) {});
+  CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), [](const FaultId &) {});
   pool.shutdown();
-  auto outcome = pool.enqueue("x");
+  auto outcome = pool.enqueue(job("x"));
   EXPECT_EQ(outcome.result, EnqueueResult::kRejectedShuttingDown);
   EXPECT_EQ(pool.dropped_captures(), 0u);
 }
@@ -276,9 +286,9 @@ TEST_F(CaptureThreadPoolTest, EnqueueAfterShutdownRejected) {
 TEST_F(CaptureThreadPoolTest, ShutdownDiscardsPendingCompletesInFlight) {
   GatedCallback gc;
   CaptureThreadPool pool(1, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn());
-  EXPECT_EQ(pool.enqueue("inflight").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(job("inflight")).result, EnqueueResult::kAccepted);
   gc.wait_until_active(1);
-  EXPECT_EQ(pool.enqueue("pending").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(job("pending")).result, EnqueueResult::kAccepted);
   EXPECT_EQ(pool.pending_size(), 1u);
 
   std::thread shut([&] {
@@ -296,7 +306,7 @@ TEST_F(CaptureThreadPoolTest, ShutdownDiscardsPendingCompletesInFlight) {
 }
 
 TEST_F(CaptureThreadPoolTest, ShutdownIsIdempotent) {
-  CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), [](const std::string &) {});
+  CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), [](const FaultId &) {});
   pool.shutdown();
   pool.shutdown();  // must not throw, hang, or double-join
   SUCCEED();
@@ -310,14 +320,14 @@ TEST_F(CaptureThreadPoolTest, ShutdownIsIdempotent) {
 TEST_F(CaptureThreadPoolTest, ConcurrentEnqueueDuringShutdownIsClean) {
   std::atomic<int> ran{0};
   std::atomic<int> accepted{0};
-  CaptureThreadPool pool(4, 64, QueueFullPolicy::kRejectNewest, test_logger(), [&ran](const std::string &) {
+  CaptureThreadPool pool(4, 64, QueueFullPolicy::kRejectNewest, test_logger(), [&ran](const FaultId &) {
     ran.fetch_add(1, std::memory_order_relaxed);
   });
 
   std::atomic<bool> saw_shutdown{false};
   std::thread producer([&] {
     for (int i = 0; i < 100000; ++i) {
-      const EnqueueResult r = pool.enqueue("j" + std::to_string(i)).result;
+      const EnqueueResult r = pool.enqueue(job("j" + std::to_string(i))).result;
       if (r == EnqueueResult::kAccepted) {
         accepted.fetch_add(1, std::memory_order_relaxed);
       } else if (r == EnqueueResult::kRejectedShuttingDown) {
@@ -334,7 +344,7 @@ TEST_F(CaptureThreadPoolTest, ConcurrentEnqueueDuringShutdownIsClean) {
   // The producer must have crossed the shutdown transition (else the race was not
   // exercised), and every post-shutdown enqueue must reject cleanly.
   EXPECT_TRUE(saw_shutdown.load());
-  EXPECT_EQ(pool.enqueue("after").result, EnqueueResult::kRejectedShuttingDown);
+  EXPECT_EQ(pool.enqueue(job("after")).result, EnqueueResult::kRejectedShuttingDown);
   // shutdown() discards pending work, so some accepted jobs may not run - but no
   // job may run that was never accepted.
   EXPECT_LE(ran.load(), accepted.load());
@@ -346,7 +356,7 @@ TEST_F(CaptureThreadPoolTest, ReleasesCaptureFnAfterShutdown) {
   auto sentinel = std::make_shared<int>(42);
   {
     std::weak_ptr<int> weak = sentinel;
-    CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), [held = sentinel](const std::string &) {
+    CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), [held = sentinel](const FaultId &) {
       (void)held;
     });
     sentinel.reset();  // pool's capture_fn now holds the only strong ref
@@ -365,7 +375,7 @@ TEST(CaptureThreadPool, PriorityReadsRunOutsideTheQueueMutex) {
   bool armed = false;
   bool entered = false;
   bool released = false;
-  auto priority_of = [&](const std::vector<std::string> & codes, const std::vector<uint8_t> & /*severities*/) {
+  auto priority_of = [&](const std::vector<FaultId> & codes, const std::vector<uint8_t> & /*severities*/) {
     std::unique_lock<std::mutex> lock(m);
     if (armed) {
       armed = false;
@@ -399,16 +409,16 @@ TEST(CaptureThreadPool, PriorityReadsRunOutsideTheQueueMutex) {
 
   GatedCallback gc;
   CaptureThreadPool pool(1, 2, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
-  pool.enqueue("blk");
+  pool.enqueue(FaultId{"blk", kSharedOwner});
   gc.wait_until_active(1);
-  EXPECT_EQ(pool.enqueue("p1").result, EnqueueResult::kAccepted);
-  EXPECT_EQ(pool.enqueue("p2").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"p1", kSharedOwner}).result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"p2", kSharedOwner}).result, EnqueueResult::kAccepted);
 
   // The full-queue read of enqueue().
   arm();
   EnqueueOutcome outcome{EnqueueResult::kAccepted, std::nullopt};
   std::thread producer([&] {
-    outcome = pool.enqueue("p3");
+    outcome = pool.enqueue(FaultId{"p3", kSharedOwner});
   });
   const bool read_at_enqueue = wait_entered();
   auto pending = std::async(std::launch::async, [&] {
@@ -444,18 +454,22 @@ TEST(CaptureThreadPool, PriorityReadsRunOutsideTheQueueMutex) {
 TEST(CaptureThreadPool, OneDecisionReadsPrioritiesInOneCall) {
   std::mutex m;
   std::vector<std::vector<std::string>> calls;
-  auto priority_of = [&](const std::vector<std::string> & codes, const std::vector<uint8_t> & /*severities*/) {
+  auto priority_of = [&](const std::vector<FaultId> & codes, const std::vector<uint8_t> & /*severities*/) {
     std::lock_guard<std::mutex> lock(m);
-    calls.push_back(codes);
+    std::vector<std::string> call;
+    for (const auto & id : codes) {
+      call.push_back(id.fault_code);
+    }
+    calls.push_back(call);
     return std::vector<int64_t>(codes.size(), 0);
   };
   GatedCallback gc;
   CaptureThreadPool pool(1, 2, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
-  pool.enqueue("blk");
+  pool.enqueue(FaultId{"blk", kSharedOwner});
   gc.wait_until_active(1);
-  EXPECT_EQ(pool.enqueue("p1").result, EnqueueResult::kAccepted);
-  EXPECT_EQ(pool.enqueue("p2").result, EnqueueResult::kAccepted);
-  EXPECT_EQ(pool.enqueue("p3").result, EnqueueResult::kDroppedNewest);
+  EXPECT_EQ(pool.enqueue(FaultId{"p1", kSharedOwner}).result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"p2", kSharedOwner}).result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"p3", kSharedOwner}).result, EnqueueResult::kDroppedNewest);
   gc.release();
   gc.wait_until_started(3);
   pool.shutdown();
@@ -474,10 +488,14 @@ TEST(CaptureThreadPool, ATakenJobIsNeitherRunTwiceNorLost) {
   bool released = false;
   std::vector<std::vector<std::string>> held;
   // The last pending job has the highest priority, so a stale pick points past the shrunk queue.
-  auto priority_of = [&](const std::vector<std::string> & codes, const std::vector<uint8_t> & /*severities*/) {
+  auto priority_of = [&](const std::vector<FaultId> & codes, const std::vector<uint8_t> & /*severities*/) {
     std::unique_lock<std::mutex> lock(m);
     if (armed) {
-      held.push_back(codes);
+      std::vector<std::string> call;
+      for (const auto & id : codes) {
+        call.push_back(id.fault_code);
+      }
+      held.push_back(call);
       cv.notify_all();
       cv.wait(lock, [&] {
         return released;
@@ -486,17 +504,17 @@ TEST(CaptureThreadPool, ATakenJobIsNeitherRunTwiceNorLost) {
     std::vector<int64_t> priorities;
     priorities.reserve(codes.size());
     for (const auto & code : codes) {
-      priorities.push_back(code == "c" ? 5 : 1);
+      priorities.push_back(code.fault_code == "c" ? 5 : 1);
     }
     return priorities;
   };
   GatedCallback gc;
   CaptureThreadPool pool(2, 8, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
-  pool.enqueue("blk0");
-  pool.enqueue("blk1");
+  pool.enqueue(FaultId{"blk0", kSharedOwner});
+  pool.enqueue(FaultId{"blk1", kSharedOwner});
   gc.wait_until_active(2);
   for (const char * code : {"a", "b", "c"}) {
-    EXPECT_EQ(pool.enqueue(code).result, EnqueueResult::kAccepted);
+    EXPECT_EQ(pool.enqueue(FaultId{code, kSharedOwner}).result, EnqueueResult::kAccepted);
   }
   {
     std::lock_guard<std::mutex> lock(m);
@@ -538,11 +556,11 @@ TEST(CaptureThreadPool, PickAfterChangedReadsTakesTheHighestOfTheLastRead) {
   std::mutex m;
   int storm = 0;
   CaptureThreadPool * target = nullptr;
-  auto priority_of = [&](const std::vector<std::string> & codes, const std::vector<uint8_t> & /*severities*/) {
+  auto priority_of = [&](const std::vector<FaultId> & codes, const std::vector<uint8_t> & /*severities*/) {
     std::vector<int64_t> priorities;
     priorities.reserve(codes.size());
     for (const auto & code : codes) {
-      priorities.push_back(code == "critical" ? 900 : 5);
+      priorities.push_back(code.fault_code == "critical" ? 900 : 5);
     }
     int pushed = 0;
     {
@@ -550,17 +568,17 @@ TEST(CaptureThreadPool, PickAfterChangedReadsTakesTheHighestOfTheLastRead) {
       pushed = storm > 0 ? storm-- : 0;
     }
     if (pushed > 0) {
-      target->enqueue("storm" + std::to_string(pushed));
+      target->enqueue(FaultId{"storm" + std::to_string(pushed), kSharedOwner});
     }
     return priorities;
   };
   GatedCallback gc;
   CaptureThreadPool pool(1, 16, QueueFullPolicy::kRejectNewest, test_logger(), gc.fn(), "test", priority_of);
   target = &pool;
-  pool.enqueue("blk");
+  pool.enqueue(FaultId{"blk", kSharedOwner});
   gc.wait_until_active(1);
-  EXPECT_EQ(pool.enqueue("old_info").result, EnqueueResult::kAccepted);
-  EXPECT_EQ(pool.enqueue("critical").result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"old_info", kSharedOwner}).result, EnqueueResult::kAccepted);
+  EXPECT_EQ(pool.enqueue(FaultId{"critical", kSharedOwner}).result, EnqueueResult::kAccepted);
   {
     std::lock_guard<std::mutex> lock(m);
     storm = CaptureThreadPool::kMaxPriorityReads;

@@ -231,7 +231,7 @@ it. There is no server-level `/faults/{code}` route either, so the flat `/faults
 was the only place these faults existed.
 
 Hanging each fault on the FQN of the node it is ABOUT does not work either: fault
-identity in the store is `fault_code` alone (`fault_code TEXT PRIMARY KEY`) while
+every source of a code feeds one shared record in the store (owner `*`), while
 `reporting_sources` accumulates into a set on that one record, and `fault_in_source_scope`
 requires EVERY source to be in scope - so two dead nodes would hide
 `GRAPH_NODE_DISAPPEARED` from both of their `/apps/<fqn>/faults` pages. One owned entity
