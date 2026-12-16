@@ -4004,13 +4004,21 @@ TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeTh
   auto probe = std::make_shared<rclcpp::Node>("topo_probe", "/robot");
   auto probe_pub = probe->create_publisher<std_msgs::msg::String>("/robot/probe_out", 10);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  auto names = node_->get_node_names();
-  while (std::find(names.begin(), names.end(), "/robot/topo_probe") == names.end() &&
-         std::chrono::steady_clock::now() < deadline) {
+  // The node name and its publisher endpoint reach the graph cache separately;
+  // wait until the by-node lookup the snapshot uses lists the topic, or the
+  // confirm snapshot can show the node without it.
+  auto probe_seen = [&] {
+    auto names = node_->get_node_names();
+    if (std::find(names.begin(), names.end(), "/robot/topo_probe") == names.end()) {
+      return false;
+    }
+    auto pubs = node_->get_node_graph_interface()->get_publisher_names_and_types_by_node("topo_probe", "/robot");
+    return pubs.count("/robot/probe_out") > 0;
+  };
+  while (!probe_seen() && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    names = node_->get_node_names();
   }
-  ASSERT_NE(std::find(names.begin(), names.end(), "/robot/topo_probe"), names.end());
+  ASSERT_TRUE(probe_seen());
 
   capture.on_fault_confirmed("TOPO");
   probe_pub.reset();
