@@ -48,9 +48,9 @@ from ros2_medkit_test_utils.graph_fixtures import (
     GhostInjection,
     LeftoverNode,
     observed_enclaves,
+    participant_listed,
     split_fqn,
     stop_process,
-    participant_listed,
     wait_departed,
     wait_observed,
 )
