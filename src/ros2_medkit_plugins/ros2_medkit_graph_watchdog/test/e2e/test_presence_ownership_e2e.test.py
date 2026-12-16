@@ -108,7 +108,6 @@ import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import TransitionEvent
@@ -403,7 +402,7 @@ def generate_test_description():
         target = _unreadable_node_action(transition_label=LATE_LABEL, advertise_services=False)
     else:
         target = _unreadable_node_action()
-    launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+    launch_description.add_action(target)
     context['target_node'] = target
     return launch_description, context
 
