@@ -1369,7 +1369,10 @@ that join the recording later are not known yet) and what the fault's priority a
 the bytes of recordings that are closed but not stored yet, plus the buffered bytes the recording
 writes times ``1 + duration_after_sec / duration_sec``. With ``topics: entity`` and a resolved scope
 those are the bytes of the faulting node's topics only, so a busy topic of another node does not refuse
-the fault. The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
+the fault. The ``/medkit/*`` records the recording carries (config, held reports, freeze frame,
+topology) are not in this estimate either: they are small next to the topics on most systems, but a
+quiet system with an empty buffer and a large graph can open a recording that the estimate counted as
+nearly zero. The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
 are not included), counted only while no stored row names them; the store still decides with the
 measured size. A refused fault logs one INFO line and leaves
 the ring buffer in place for the next fault. The prediction is an estimate: a recording that grows past

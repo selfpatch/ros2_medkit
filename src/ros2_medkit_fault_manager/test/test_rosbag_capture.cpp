@@ -2384,8 +2384,11 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
     EXPECT_TRUE(inner_data_file) << "no finalized storage file inside the zero-message bag on " << format;
     // Empty of data: its only messages are the /medkit/config record, the
     // /medkit/freeze_frame confirmation record and the /medkit/topology snapshots
-    // at confirm and at window end.
-    EXPECT_EQ(bag_message_count(row->file_path), 4) << "this bag is supposed to be the empty one on " << format;
+    // at confirm and at window end. Topics are "all", so a publisher left in the
+    // domain could add a message: the failure names the topics.
+    EXPECT_EQ(bag_message_count(row->file_path), 4)
+        << "this bag is supposed to be the empty one on " << format << "; metadata:\n"
+        << read_bag_metadata(row->file_path);
 
     // The row reports the span the RECORDING was open, not a span of content: a
     // window during which nothing was published is still a window that was
