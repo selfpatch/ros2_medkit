@@ -1171,12 +1171,13 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   const int64_t timestamp_ns = get_wall_clock_ns();
 
   std_msgs::msg::String text;
-  text.data =
-      nlohmann::json{{"fault_code", fault_code}, {"event", failed ? "FAILED" : "PASSED"},
-                     {"severity", severity},     {"description", description.substr(0, kMaxReportDescriptionBytes)},
-                     {"source_id", source_id.substr(0, kMaxReportSourceIdBytes)},
-                     {"stamp_ns", timestamp_ns}}
-          .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  text.data = nlohmann::json{{"fault_code", fault_code},
+                             {"event", failed ? "FAILED" : "PASSED"},
+                             {"severity", severity},
+                             {"description", description.substr(0, kMaxReportDescriptionBytes)},
+                             {"source_id", source_id.substr(0, kMaxReportSourceIdBytes)},
+                             {"stamp_ns", timestamp_ns}}
+                  .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   auto serialized = std::make_shared<rclcpp::SerializedMessage>();
   static const rclcpp::Serialization<std_msgs::msg::String> serializer;
   serializer.serialize_message(&text, serialized.get());
