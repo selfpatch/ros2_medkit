@@ -1898,6 +1898,12 @@ void GatewayNode::set_topic_data_provider(std::shared_ptr<TopicDataProvider> pro
     topic_transport_->set_data_provider(topic_data_provider_.get());
   }
   if (discovery_mgr_) {
+    // The introspection copy is a plain pointer read by refresh passes, and a
+    // pass can run on an HTTP worker (a plugin route calling
+    // notify_entities_changed()) while main attaches the provider. Passes hold
+    // refresh_mutex_, so writing under it orders the two and keeps one pass
+    // from seeing two different providers.
+    std::lock_guard<std::recursive_mutex> refresh_lock(refresh_mutex_);
     discovery_mgr_->set_topic_data_provider(topic_data_provider_.get());
   }
   if (topic_data_provider_) {

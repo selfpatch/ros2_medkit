@@ -65,9 +65,9 @@ class Ros2TopicTransport : public TopicTransport {
    * @brief Attach the per-entity TopicDataProvider used for the sample path.
    *
    * Non-owning. The wiring layer drops the provider before destroying it by
-   * passing nullptr. Concurrent set during steady-state traffic is not
-   * supported; the wiring contract expects this to be called from gateway
-   * lifecycle code only.
+   * passing nullptr. main() attaches it while the REST server already serves,
+   * so the pointer is atomic (release here, acquire in sample()). The caller
+   * still keeps the provider alive while any sample() may run.
    */
   void set_data_provider(TopicDataProvider * provider);
 

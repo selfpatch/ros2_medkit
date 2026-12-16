@@ -239,6 +239,12 @@ Jazzy: rclcpp aborts with ``Node ... needs to be associated with an executor``
 if ``~GatewayNode`` touches a service client while stack-unwind has already
 destroyed the executor.
 
+The REST server already serves when ``set_topic_data_provider()`` runs (it
+starts inside the ``GatewayNode`` constructor). HTTP workers therefore read the
+provider through atomics in ``DataAccessManager`` and ``Ros2TopicTransport``,
+and the discovery copy is written under the refresh mutex that every refresh
+pass holds. Until it is attached, ``/data`` sampling answers 503.
+
 Regression gate
 ---------------
 
