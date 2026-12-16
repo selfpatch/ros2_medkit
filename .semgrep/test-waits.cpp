@@ -29,6 +29,19 @@ void fixed_wait() {
   ::nanosleep(&ts, nullptr);
   // ruleid: medkit-test-sleep-cpp
   nanosleep(&ts, nullptr);
+  // ruleid: medkit-test-sleep-cpp
+  clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, nullptr);
+}
+
+void clock_sleeps(rclcpp::Clock & clock, rclcpp::Node::SharedPtr node) {
+  // ruleid: medkit-test-sleep-cpp
+  clock.sleep_for(rclcpp::Duration::from_seconds(1.0));
+  // ruleid: medkit-test-sleep-cpp
+  node->get_clock()->sleep_until(node->now());
+  // ruleid: medkit-test-sleep-cpp
+  clock.sleep_until(node->now());
+  // ruleid: medkit-test-sleep-cpp
+  node->get_clock()->sleep_for(rclcpp::Duration::from_seconds(1.0));
 }
 
 // Every sleep fails, whatever the loop around it: a poll goes through wait_until.

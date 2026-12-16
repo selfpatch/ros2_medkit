@@ -200,8 +200,9 @@ class TestUpdateBackend : public GatewayPlugin, public UpdateProvider {
 };
 
 // Plugin framework exports. No GATEWAY_PLUGIN_EXPORT: this target does not hide
-// symbols, so the macro changes nothing, and Semgrep's C++ parser stops at it,
-// which left the sleeps above unchecked.
+// symbols, so the macro changes nothing. Semgrep still finds the sleeps above
+// with the macro in place, but parses this declaration only in part, which
+// fails the --strict parse check on any change to this file.
 extern "C" int plugin_api_version() {
   return PLUGIN_API_VERSION;
 }

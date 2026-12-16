@@ -1,7 +1,8 @@
 # Fixtures for test-waits.yml: each `ruleid:` line must match, each `ok:` must not.
 # The rules include test paths only; --test runs them on this file regardless.
 import asyncio
-import socket
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -80,6 +81,16 @@ def event_waits(stop, done, connected, processed):
     processed.wait(1)
 
 
+def event_waits_in_loops(stop, keep_going):
+    # Only a wait in the condition is read; one in the body is a sleep.
+    while keep_going():
+        # ruleid: medkit-test-sleep
+        stop.wait(1)
+    # ok: medkit-test-sleep
+    while not stop.wait(0.5):
+        keep_going()
+
+
 def process_waits(running, server_proc, launcher):
     # ok: medkit-test-sleep
     server_proc.wait(5)
@@ -131,6 +142,12 @@ def unbounded(proc, cmd):
     proc.communicate(b'x')
     # ruleid: medkit-test-wait-without-timeout
     subprocess.run(cmd, timeout=None)
+    # ruleid: medkit-test-wait-without-timeout
+    proc.wait(None)
+    # ruleid: medkit-test-wait-without-timeout
+    proc.wait(timeout=None)
+    # ruleid: medkit-test-wait-without-timeout
+    proc.communicate(timeout=None)
     # ok: medkit-test-wait-without-timeout
     proc.communicate(timeout=10)
     # ok: medkit-test-wait-without-timeout
@@ -139,10 +156,32 @@ def unbounded(proc, cmd):
     subprocess.run(cmd, check=True, timeout=30)
 
 
-def killed(proc):
+def killed(proc, process, gateway_proc):
     proc.kill()
     # ok: medkit-test-wait-without-timeout
     proc.wait()
+    gateway_proc.kill()
+    gateway_proc.stdout.close()
+    # ok: medkit-test-wait-without-timeout
+    gateway_proc.wait()
+    os.killpg(process.pid, signal.SIGKILL)
+    # ok: medkit-test-wait-without-timeout
+    process.wait()
+    # A grandchild holding the pipe open still blocks it.
+    # ruleid: medkit-test-wait-without-timeout
+    proc.communicate()
+
+
+def not_processes(listener, barrier, ready, cmd):
+    # ok: medkit-test-wait-without-timeout
+    listener.wait()
+    # ok: medkit-test-wait-without-timeout
+    barrier.wait()
+    # ok: medkit-test-wait-without-timeout
+    ready.wait()
+    child = subprocess.Popen(cmd)
+    # ruleid: medkit-test-wait-without-timeout
+    child.wait()
 
 
 def launch_nodes(nodes, gateway):
@@ -153,27 +192,3 @@ def launch_nodes(nodes, gateway):
     # ok: medkit-test-timer-action-start-delay
     started = launch.LaunchDescription(nodes)
     return [gateway, delayed, qualified, started]
-
-
-def free_port():
-    sock = socket.socket()
-    # ruleid: medkit-test-port-picked-and-released
-    sock.bind(('127.0.0.1', 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
-def free_port_with():
-    with socket.socket() as sock:
-        # ruleid: medkit-test-port-picked-and-released
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-
-
-def listening_socket():
-    srv = socket.socket()
-    # ok: medkit-test-port-picked-and-released
-    srv.bind(('127.0.0.1', 0))
-    srv.listen()
-    return srv

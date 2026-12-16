@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include <medkit_test/wait_until.hpp>
 
@@ -75,17 +76,21 @@ TEST_F(WaitUntilTest, PollsUntilTheConditionHolds) {
 }
 
 TEST_F(WaitUntilTest, ReturnsFalseOnlyAfterTheTimeoutAndChecksAtTheDeadline) {
-  int calls = 0;
+  std::vector<Clock::time_point> calls;
   const auto start = Clock::now();
   EXPECT_FALSE(medkit_test::wait_until(
       [&] {
-        ++calls;
+        calls.push_back(Clock::now());
         return false;
       },
       50ms, 40ms));
   EXPECT_GE(Clock::now() - start, 50ms);
-  // At 0 ms, at 40 ms, and once more at the deadline.
-  EXPECT_GE(calls, 3);
+  // The last check is at or after the deadline, however late the 40 ms
+  // interval wakes up: when it wakes after 50 ms, that check is the deadline
+  // check and there are only 2 calls. Without the deadline check the last
+  // call is the one at about 40 ms.
+  ASSERT_FALSE(calls.empty());
+  EXPECT_GE(calls.back() - start, 50ms);
 }
 
 TEST_F(WaitUntilTest, ScalesTheTimeoutByMedkitTestTimeScale) {
