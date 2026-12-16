@@ -53,8 +53,10 @@
 using ros2_medkit_fault_manager::clamp_debounce_counter;
 using ros2_medkit_fault_manager::compute_debounce_status;
 using ros2_medkit_fault_manager::DebounceConfig;
+using ros2_medkit_fault_manager::FaultId;
 using ros2_medkit_fault_manager::FaultManagerNode;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::kSharedOwner;
 using ros2_medkit_fault_manager::sanitize_debounce_config;
 using ros2_medkit_msgs::msg::Fault;
 using ros2_medkit_msgs::msg::FaultEvent;
@@ -92,21 +94,22 @@ TEST_F(FaultStorageTest, ReportNewFaultEvent) {
   rclcpp::Clock clock;
   auto timestamp = clock.now();
 
-  bool is_new = storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                                            "Motor temperature exceeded threshold", "/powertrain/motor",
-                                            timestamp.nanoseconds(), default_config());
+  bool is_new = storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed,
+                                            Fault::SEVERITY_ERROR, "Motor temperature exceeded threshold",
+                                            "/powertrain/motor", timestamp.nanoseconds(), default_config());
 
   EXPECT_TRUE(is_new);
   EXPECT_EQ(storage_.size(), 1u);
-  EXPECT_TRUE(storage_.contains("MOTOR_OVERHEAT"));
+  EXPECT_TRUE(storage_.contains(FaultId{"MOTOR_OVERHEAT", kSharedOwner}));
 }
 
 TEST_F(FaultStorageTest, PassedEventForNonExistentFaultIgnored) {
   rclcpp::Clock clock;
   auto timestamp = clock.now();
 
-  bool is_new = storage_.report_fault_event("NON_EXISTENT", fd::ReportKind::kPassed, Fault::SEVERITY_ERROR, "Test",
-                                            "/node1", timestamp.nanoseconds(), default_config());
+  bool is_new =
+      storage_.report_fault_event(FaultId{"NON_EXISTENT", kSharedOwner}, fd::ReportKind::kPassed, Fault::SEVERITY_ERROR,
+                                  "Test", "/node1", timestamp.nanoseconds(), default_config());
 
   EXPECT_FALSE(is_new);
   EXPECT_EQ(storage_.size(), 0u);
@@ -117,17 +120,17 @@ TEST_F(FaultStorageTest, ReportExistingFaultEventUpdates) {
   auto timestamp1 = clock.now();
   auto timestamp2 = clock.now();
 
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "Initial report",
-                              "/powertrain/motor1", timestamp1.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                              "Initial report", "/powertrain/motor1", timestamp1.nanoseconds(), default_config());
 
-  bool is_new =
-      storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Second report",
-                                  "/powertrain/motor2", timestamp2.nanoseconds(), default_config());
+  bool is_new = storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed,
+                                            Fault::SEVERITY_ERROR, "Second report", "/powertrain/motor2",
+                                            timestamp2.nanoseconds(), default_config());
 
   EXPECT_FALSE(is_new);
   EXPECT_EQ(storage_.size(), 1u);
 
-  auto fault = storage_.get_fault("MOTOR_OVERHEAT");
+  auto fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   // Still the same continuous occurrence (not CLEARED in between): occurrence_count
   // does not bump on every report, only severity/sources/description update.
@@ -142,11 +145,11 @@ TEST_F(FaultStorageTest, ContinuouslyActiveFaultDoesNotInflateOccurrenceCount) {
   // Simulate a level-triggered poller re-reporting the same still-true condition
   // every cycle (issue #11): occurrence_count must stay at 1, not grow per poll.
   for (int i = 0; i < 25; ++i) {
-    storage_.report_fault_event("TANK_OVERFILL", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "level = 95 > 80",
-                                "/tank", clock.now().nanoseconds(), default_config());
+    storage_.report_fault_event(FaultId{"TANK_OVERFILL", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "level = 95 > 80", "/tank", clock.now().nanoseconds(), default_config());
   }
 
-  auto fault = storage_.get_fault("TANK_OVERFILL");
+  auto fault = storage_.get_fault(FaultId{"TANK_OVERFILL", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -157,8 +160,8 @@ TEST_F(FaultStorageTest, ListFaultsDefaultReturnsConfirmedOnly) {
   auto timestamp = clock.now();
 
   // With default threshold=-1, single report confirms immediately
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", timestamp.nanoseconds(), default_config());
 
   // Default query should return the CONFIRMED fault
   auto faults = storage_.list_faults(false, 0, {});
@@ -175,8 +178,8 @@ TEST_F(FaultStorageTest, ListFaultsWithPrefailedStatus) {
   config.confirmation_threshold = -3;
   storage_.set_debounce_config(config);
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              timestamp.nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", timestamp.nanoseconds(), config);
 
   // Query with PREFAILED status
   auto faults = storage_.list_faults(false, 0, {Fault::STATUS_PREFAILED});
@@ -190,10 +193,10 @@ TEST_F(FaultStorageTest, ListFaultsFilterBySeverity) {
   auto timestamp = clock.now();
 
   // With default threshold=-1, faults are immediately CONFIRMED
-  storage_.report_fault_event("FAULT_INFO", fd::ReportKind::kFailed, Fault::SEVERITY_INFO, "Info", "/node1",
-                              timestamp.nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_ERROR", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Error", "/node1",
-                              timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_INFO", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_INFO,
+                              "Info", "/node1", timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_ERROR", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Error", "/node1", timestamp.nanoseconds(), default_config());
 
   // Filter by ERROR severity (query CONFIRMED since that's the default status now)
   auto faults = storage_.list_faults(true, Fault::SEVERITY_ERROR, {Fault::STATUS_CONFIRMED});
@@ -205,19 +208,19 @@ TEST_F(FaultStorageTest, ClearFault) {
   rclcpp::Clock clock;
   auto timestamp = clock.now();
 
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Test", "/node1", timestamp.nanoseconds(), default_config());
 
-  bool cleared = storage_.clear_fault("MOTOR_OVERHEAT");
+  bool cleared = storage_.clear_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   EXPECT_TRUE(cleared);
 
-  auto fault = storage_.get_fault("MOTOR_OVERHEAT");
+  auto fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CLEARED);
 }
 
 TEST_F(FaultStorageTest, ClearNonExistentFault) {
-  bool cleared = storage_.clear_fault("NON_EXISTENT");
+  bool cleared = storage_.clear_fault(FaultId{"NON_EXISTENT", kSharedOwner});
   EXPECT_FALSE(cleared);
 }
 
@@ -225,9 +228,9 @@ TEST_F(FaultStorageTest, GetClearedFaults) {
   rclcpp::Clock clock;
   auto timestamp = clock.now();
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              timestamp.nanoseconds(), default_config());
-  storage_.clear_fault("FAULT_1");
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", timestamp.nanoseconds(), default_config());
+  storage_.clear_fault(FaultId{"FAULT_1", kSharedOwner});
 
   // Query cleared faults
   auto faults = storage_.list_faults(false, 0, {Fault::STATUS_CLEARED});
@@ -240,8 +243,8 @@ TEST_F(FaultStorageTest, InvalidStatusDefaultsToConfirmed) {
   auto timestamp = clock.now();
 
   // With default threshold=-1, fault is immediately CONFIRMED
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", timestamp.nanoseconds(), default_config());
 
   // Query with invalid status - defaults to CONFIRMED, which now matches our fault
   auto faults = storage_.list_faults(false, 0, {"INVALID_STATUS"});
@@ -284,12 +287,12 @@ TEST_F(FaultStorageTest, FaultStaysPrefailedAboveThreshold) {
   config.confirmation_threshold = -3;
   storage_.set_debounce_config(config);
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node2",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node2", clock.now().nanoseconds(), config);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);  // Still debouncing towards confirmation, same occurrence
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);
@@ -303,14 +306,14 @@ TEST_F(FaultStorageTest, FaultConfirmsAtThreshold) {
   config.confirmation_threshold = -3;
   storage_.set_debounce_config(config);
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node2",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node3",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node2", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node3", clock.now().nanoseconds(), config);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);  // Debounce build-up is still one occurrence
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -321,11 +324,11 @@ TEST_F(FaultStorageTest, ConfirmedFaultStaysConfirmed) {
 
   // Report fault 4 times
   for (int i = 0; i < 4; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
-                                "/node" + std::to_string(i), clock.now().nanoseconds(), default_config());
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "Test", "/node" + std::to_string(i), clock.now().nanoseconds(), default_config());
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);  // Same occurrence throughout, not one per report
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -335,14 +338,14 @@ TEST_F(FaultStorageTest, MultiSourceConfirmsFault) {
   rclcpp::Clock clock;
 
   // Report same fault from 3 different sources
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/sensor1",
-                              clock.now().nanoseconds(), default_config());
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/sensor2",
-                              clock.now().nanoseconds(), default_config());
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/sensor3",
-                              clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Test", "/sensor1", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Test", "/sensor2", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Test", "/sensor3", clock.now().nanoseconds(), default_config());
 
-  auto fault = storage_.get_fault("MOTOR_OVERHEAT");
+  auto fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(fault->reporting_sources.size(), 3u);
@@ -352,14 +355,14 @@ TEST_F(FaultStorageTest, SameSourceMultipleReportsConfirms) {
   rclcpp::Clock clock;
 
   // Same source reports 3 times
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), default_config());
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);  // Repeated reports from one source, one occurrence
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -373,10 +376,10 @@ TEST_F(FaultStorageTest, ImmediateConfirmationWithThresholdZero) {
   storage_.set_debounce_config(config);
 
   // Single report should confirm immediately
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -386,10 +389,10 @@ TEST_F(FaultStorageTest, CriticalSeverityBypassesDebounce) {
   rclcpp::Clock clock;
 
   // CRITICAL severity should confirm immediately
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "Critical test", "/node1",
-                              clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL,
+                              "Critical test", "/node1", clock.now().nanoseconds(), default_config());
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->occurrence_count, 1u);
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
@@ -403,10 +406,10 @@ TEST_F(FaultStorageTest, CriticalBypassCanBeDisabled) {
   storage_.set_debounce_config(config);
 
   // CRITICAL should NOT confirm immediately when disabled
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "Critical test", "/node1",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL,
+                              "Critical test", "/node1", clock.now().nanoseconds(), config);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);
 }
@@ -416,29 +419,30 @@ TEST_F(FaultStorageTest, ClearedFaultCanBeReactivated) {
 
   // Report to confirm (with default threshold=-1, single report confirms)
   auto first_ts = clock.now();
-  bool is_new = storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Initial",
-                                            "/node1", first_ts.nanoseconds(), default_config());
+  bool is_new =
+      storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                  "Initial", "/node1", first_ts.nanoseconds(), default_config());
   EXPECT_TRUE(is_new);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
   EXPECT_EQ(fault->occurrence_count, 1u);
   EXPECT_EQ(fault->first_occurred_ns, first_ts.nanoseconds());
 
   // Clear the fault
-  storage_.clear_fault("FAULT_1");
-  fault = storage_.get_fault("FAULT_1");
+  storage_.clear_fault(FaultId{"FAULT_1", kSharedOwner});
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CLEARED);
 
   // Report again after a gap - should reactivate as a new cycle
   auto second_ts = rclcpp::Time(first_ts.nanoseconds() + 1'000'000'000LL);  // +1s
-  is_new = storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Reactivated",
-                                       "/node2", second_ts.nanoseconds(), default_config());
+  is_new = storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                       "Reactivated", "/node2", second_ts.nanoseconds(), default_config());
   EXPECT_TRUE(is_new);  // Should return true like a new fault
 
-  fault = storage_.get_fault("FAULT_1");
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // Should be reconfirmed
   EXPECT_EQ(fault->occurrence_count, 2u);             // Should increment
@@ -452,18 +456,18 @@ TEST_F(FaultStorageTest, PassedEventForClearedFaultIgnored) {
   rclcpp::Clock clock;
 
   // Report and confirm
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), default_config());
 
   // Clear the fault
-  storage_.clear_fault("FAULT_1");
+  storage_.clear_fault(FaultId{"FAULT_1", kSharedOwner});
 
   // PASSED event should be ignored for CLEARED fault
-  bool result = storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1",
+  bool result = storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
                                             clock.now().nanoseconds(), default_config());
   EXPECT_FALSE(result);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CLEARED);  // Should stay cleared
 }
@@ -477,35 +481,35 @@ TEST_F(FaultStorageTest, ClearedFaultReactivationRestartsDebounce) {
   storage_.set_debounce_config(config);
 
   // Report 3 times to confirm
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node2",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node3",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node2", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node3", clock.now().nanoseconds(), config);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 
   // Clear the fault
-  storage_.clear_fault("FAULT_1");
+  storage_.clear_fault(FaultId{"FAULT_1", kSharedOwner});
 
   // Reactivate - should start in PREFAILED with counter=-1
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node4",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node4", clock.now().nanoseconds(), config);
 
-  fault = storage_.get_fault("FAULT_1");
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);  // Not yet confirmed, needs 2 more FAILED
 
   // Report 2 more times to re-confirm
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node5",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node6",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node5", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node6", clock.now().nanoseconds(), config);
 
-  fault = storage_.get_fault("FAULT_1");
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // Now confirmed
 }
@@ -519,17 +523,18 @@ TEST_F(FaultStorageTest, PassedEventIncrementsCounter) {
   config.healing_threshold = 3;  // explicit upper clamp (don't depend on the default)
 
   // Report 2 FAILED events (counter = -2, PREFAILED)
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node2",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node2", clock.now().nanoseconds(), config);
 
   // Report 3 PASSED events (counter = -2 + 3 = +1)
   for (int i = 0; i < 3; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), config);
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_PREPASSED);  // Counter > 0
 }
@@ -542,12 +547,12 @@ TEST_F(FaultStorageTest, PassedEventDoesNotAdvanceLastOccurred) {
   const rclcpp::Time failed_at(1000, 0, RCL_SYSTEM_TIME);
   const rclcpp::Time passed_at(9000, 0, RCL_SYSTEM_TIME);
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              failed_at.nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", passed_at.nanoseconds(),
-                              default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", failed_at.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                              passed_at.nanoseconds(), default_config());
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // healing disabled: latched, by design
   EXPECT_EQ(fault->last_occurred_ns, failed_at.nanoseconds());
@@ -559,17 +564,17 @@ TEST_F(FaultStorageTest, HealingDisabledByDefault) {
   rclcpp::Clock clock;
 
   // Report 1 FAILED event -> confirmed (threshold -1)
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), default_config());
 
   // With healing disabled, a heal heartbeat must not downgrade a confirmed fault.
   // The counter clamps at healing_threshold and the status latches CONFIRMED.
   for (int i = 0; i < 10; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(),
-                                default_config());
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), default_config());
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // stays confirmed, not silently downgraded
 }
@@ -582,15 +587,16 @@ TEST_F(FaultStorageTest, HealingWhenEnabled) {
   storage_.set_debounce_config(config);
 
   // Report 1 FAILED event (counter = -1)
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
 
   // Report 4 PASSED events (counter = -1 + 4 = +3, reaches healing threshold)
   for (int i = 0; i < 4; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), config);
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_HEALED);
 }
@@ -603,8 +609,8 @@ TEST_F(FaultStorageTest, TimeBasedConfirmationDisabledByDefault) {
   config.confirmation_threshold = -3;
   storage_.set_debounce_config(config);
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
 
   // Advance time and check - should not auto-confirm (auto_confirm_after_sec = 0)
   auto future_time = rclcpp::Time(clock.now().nanoseconds() + static_cast<int64_t>(20e9));
@@ -612,7 +618,7 @@ TEST_F(FaultStorageTest, TimeBasedConfirmationDisabledByDefault) {
 
   EXPECT_TRUE(confirmed.empty());
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);
 }
@@ -625,8 +631,8 @@ TEST_F(FaultStorageTest, TimeBasedConfirmationWhenEnabled) {
   storage_.set_debounce_config(config);
 
   auto now = clock.now();
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              now.nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", now.nanoseconds(), config);
 
   // Check before timeout - should not confirm
   auto before_timeout = rclcpp::Time(now.nanoseconds() + static_cast<int64_t>(5e9));
@@ -637,9 +643,9 @@ TEST_F(FaultStorageTest, TimeBasedConfirmationWhenEnabled) {
   auto after_timeout = rclcpp::Time(now.nanoseconds() + static_cast<int64_t>(15e9));
   auto confirmed = storage_.check_time_based_confirmation(after_timeout.nanoseconds());
   ASSERT_EQ(confirmed.size(), 1u);
-  EXPECT_EQ(confirmed[0], "FAULT_1");
+  EXPECT_EQ(confirmed[0], (FaultId{"FAULT_1", kSharedOwner}));
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 }
@@ -653,20 +659,21 @@ TEST_F(FaultStorageTest, ConfirmedFaultCanHealWithPassedEvents) {
 
   // Report 3 FAILED events to confirm (counter = -3)
   for (int i = 0; i < 3; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
-                                "/node" + std::to_string(i), clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "Test", "/node" + std::to_string(i), clock.now().nanoseconds(), config);
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 
   // Report 6 PASSED events (counter = -3 + 6 = +3, reaches healing threshold)
   for (int i = 0; i < 6; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), config);
   }
 
-  fault = storage_.get_fault("FAULT_1");
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_HEALED);
 }
@@ -679,25 +686,26 @@ TEST_F(FaultStorageTest, HealedFaultCanRecurWithFailedEvents) {
   storage_.set_debounce_config(config);
 
   // Report 1 FAILED event (counter = -1)
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
 
   // Report 4 PASSED events to heal (counter = -1 + 4 = +3)
   for (int i = 0; i < 4; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), config);
   }
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_HEALED);
 
   // Report 3 FAILED events - fault should recur and confirm (counter = +3 - 3 = 0, then -3)
   for (int i = 0; i < 6; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Recurrence", "/node2",
-                                clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "Recurrence", "/node2", clock.now().nanoseconds(), config);
   }
 
-  fault = storage_.get_fault("FAULT_1");
+  fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 }
@@ -712,26 +720,28 @@ TEST_F(FaultStorageTest, HeartbeatHealClampedAndStatusLatched) {
   config.healing_enabled = true;
   config.healing_threshold = 3;
 
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  ASSERT_EQ(storage_.get_fault("FAULT_1")->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  ASSERT_EQ(storage_.get_fault(FaultId{"FAULT_1", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
 
   // Long heal heartbeat: counter clamps at healing_threshold, then heals.
   for (int i = 0; i < 100; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kPassed, 0, "", "/node1", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/node1",
+                                clock.now().nanoseconds(), config);
   }
-  EXPECT_EQ(storage_.get_fault("FAULT_1")->status, Fault::STATUS_HEALED);
+  EXPECT_EQ(storage_.get_fault(FaultId{"FAULT_1", kSharedOwner})->status, Fault::STATUS_HEALED);
 
   // Re-confirmation is bounded and the healed status latches until the counter
   // walks all the way back down to the confirmation threshold.
   for (int i = 0; i < 3; ++i) {
-    storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                                clock.now().nanoseconds(), config);
-    EXPECT_EQ(storage_.get_fault("FAULT_1")->status, Fault::STATUS_HEALED) << "latch broke after " << (i + 1);
+    storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "Test", "/node1", clock.now().nanoseconds(), config);
+    EXPECT_EQ(storage_.get_fault(FaultId{"FAULT_1", kSharedOwner})->status, Fault::STATUS_HEALED)
+        << "latch broke after " << (i + 1);
   }
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              clock.now().nanoseconds(), config);
-  EXPECT_EQ(storage_.get_fault("FAULT_1")->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_.get_fault(FaultId{"FAULT_1", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
 }
 
 // Latch holds in both directions, same as the SQLite backend: CONFIRMED with a positive counter
@@ -743,16 +753,17 @@ TEST_F(FaultStorageTest, ConfirmedLatchSurvivesFailedAtPositiveCounter) {
   config.healing_threshold = 3;
   config.critical_immediate_confirm = true;
 
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit", "/n",
-                              clock.now().nanoseconds(), config);
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit",
+                              "/n", clock.now().nanoseconds(), config);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
   for (int i = 0; i < 3; ++i) {
-    storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                                clock.now().nanoseconds(), config);
   }
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n", clock.now().nanoseconds(),
-                              config);
-  EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+                              clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
 }
 
 // HEALED with a negative counter stays HEALED on PASSED.
@@ -763,19 +774,22 @@ TEST_F(FaultStorageTest, HealedLatchSurvivesPassedAtNegativeCounter) {
   config.healing_enabled = true;
   config.healing_threshold = 3;
 
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n", clock.now().nanoseconds(),
-                              config);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+                              clock.now().nanoseconds(), config);
   for (int i = 0; i < 4; ++i) {
-    storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
-  }
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
-  for (int i = 0; i < 5; ++i) {  // +3 -> -2, latched HEALED
-    storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
                                 clock.now().nanoseconds(), config);
-    ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED) << "latch broke after " << (i + 1);
   }
-  storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
-  EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
+  for (int i = 0; i < 5; ++i) {  // +3 -> -2, latched HEALED
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+                                clock.now().nanoseconds(), config);
+    ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED)
+        << "latch broke after " << (i + 1);
+  }
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                              clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
 }
 
 TEST_F(FaultStorageTest, CriticalConfirmFromHealedDoesNotHealOnSinglePassed) {
@@ -786,24 +800,27 @@ TEST_F(FaultStorageTest, CriticalConfirmFromHealedDoesNotHealOnSinglePassed) {
   config.healing_threshold = 3;
   config.critical_immediate_confirm = true;
 
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit", "/n",
-                              clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit",
+                              "/n", clock.now().nanoseconds(), config);
   for (int i = 0; i < 4; ++i) {  // -1 -> +3 -> HEALED
-    storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                                clock.now().nanoseconds(), config);
   }
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
 
   // CRITICAL confirms immediately from HEALED; counter must not stay at +2 where one PASSED heals it.
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit", "/n",
-                              clock.now().nanoseconds(), config);
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "crit",
+                              "/n", clock.now().nanoseconds(), config);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
 
   for (int i = 0; i < 3; ++i) {  // -1 -> +2, still CONFIRMED
-    storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
-    EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                                clock.now().nanoseconds(), config);
+    EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
   }
-  storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
-  EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                              clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
 }
 
 TEST_F(FaultStorageTest, ReclassifyHealedAsCleared) {
@@ -812,17 +829,18 @@ TEST_F(FaultStorageTest, ReclassifyHealedAsCleared) {
   config.healing_enabled = true;
   config.healing_threshold = 3;
 
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n", clock.now().nanoseconds(),
-                              config);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+                              clock.now().nanoseconds(), config);
   for (int i = 0; i < 4; ++i) {
-    storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
+    storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                                clock.now().nanoseconds(), config);
   }
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
 
   const auto reclassified = storage_.reclassify_healed_as_cleared();
   ASSERT_EQ(reclassified.size(), 1u);
-  EXPECT_EQ(reclassified[0], "F");
-  EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CLEARED);
+  EXPECT_EQ(reclassified[0], (FaultId{"F", kSharedOwner}));
+  EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CLEARED);
   EXPECT_TRUE(storage_.reclassify_healed_as_cleared().empty());
 }
 
@@ -863,11 +881,12 @@ TEST_F(FaultStorageTest, HealingThresholdZeroHealsOnSinglePassed) {
   config.healing_enabled = true;
   config.healing_threshold = 0;
 
-  storage_.report_fault_event("F", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n", clock.now().nanoseconds(),
-                              config);
-  ASSERT_EQ(storage_.get_fault("F")->status, Fault::STATUS_CONFIRMED);
-  storage_.report_fault_event("F", fd::ReportKind::kPassed, 0, "", "/n", clock.now().nanoseconds(), config);
-  EXPECT_EQ(storage_.get_fault("F")->status, Fault::STATUS_HEALED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "e", "/n",
+                              clock.now().nanoseconds(), config);
+  ASSERT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
+  storage_.report_fault_event(FaultId{"F", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/n",
+                              clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_.get_fault(FaultId{"F", kSharedOwner})->status, Fault::STATUS_HEALED);
 }
 
 TEST(DebounceHelpers, ComputeDebounceStatusLatches) {
@@ -886,12 +905,12 @@ TEST_F(FaultStorageTest, GetAllFaultsReturnsAllFaults) {
   auto timestamp = clock.now();
 
   // Add faults with different statuses
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test 1", "/node1",
-                              timestamp.nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_2", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "Test 2", "/node2",
-                              timestamp.nanoseconds(), default_config());
-  storage_.report_fault_event("FAULT_3", fd::ReportKind::kFailed, Fault::SEVERITY_INFO, "Test 3", "/node3",
-                              timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Test 1", "/node1", timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_2", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "Test 2",
+                              "/node2", timestamp.nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_3", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_INFO, "Test 3",
+                              "/node3", timestamp.nanoseconds(), default_config());
 
   auto all_faults = storage_.get_all_faults();
   EXPECT_EQ(all_faults.size(), 3u);
@@ -1008,8 +1027,9 @@ static void drive_near_misses(ros2_medkit_fault_manager::FaultStorage & storage,
   constexpr int64_t kBaseNs = 1700000000000000000LL;
 
   for (int i = 0; i < count; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", kBaseNs + static_cast<int64_t>(i) * 1000000LL, config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               kBaseNs + static_cast<int64_t>(i) * 1000000LL, config);
   }
 }
 
@@ -1023,7 +1043,7 @@ TEST(FaultManagerNodeParameterTest, AppliesNearMissRetentionBound) {
 
   drive_near_misses(node->get_storage_for_test(), 10);
 
-  EXPECT_EQ(node->get_storage().get_near_misses("PUMP_PRESSURE_LOW").size(), 4u);
+  EXPECT_EQ(node->get_storage().get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 4u);
 }
 
 TEST(FaultManagerNodeParameterTest, NearMissRetentionDefaultsToBounded) {
@@ -1034,7 +1054,7 @@ TEST(FaultManagerNodeParameterTest, NearMissRetentionDefaultsToBounded) {
   drive_near_misses(node->get_storage_for_test(), 205);
 
   // The documented default is 200 per fault code, and it must be in force without configuration.
-  EXPECT_EQ(node->get_storage().get_near_misses("PUMP_PRESSURE_LOW").size(), 200u);
+  EXPECT_EQ(node->get_storage().get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 200u);
 }
 
 TEST(FaultManagerNodeParameterTest, NegativeNearMissBoundFallsBackToDefault) {
@@ -1048,7 +1068,7 @@ TEST(FaultManagerNodeParameterTest, NegativeNearMissBoundFallsBackToDefault) {
 
   drive_near_misses(node->get_storage_for_test(), 205);
 
-  EXPECT_EQ(node->get_storage().get_near_misses("PUMP_PRESSURE_LOW").size(), 200u);
+  EXPECT_EQ(node->get_storage().get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 200u);
 }
 
 TEST(FaultManagerNodeParameterTest, ZeroNearMissBoundIsUnlimited) {
@@ -1061,7 +1081,7 @@ TEST(FaultManagerNodeParameterTest, ZeroNearMissBoundIsUnlimited) {
 
   drive_near_misses(node->get_storage_for_test(), 205);
 
-  EXPECT_EQ(node->get_storage().get_near_misses("PUMP_PRESSURE_LOW").size(), 205u);
+  EXPECT_EQ(node->get_storage().get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 205u);
 }
 
 TEST(FaultManagerNodeParameterTest, ParsesDropOldestPolicy) {
@@ -1458,7 +1478,8 @@ TEST_F(FaultEventPublishingTest, GetFaultReturnsNotFoundForMissingFault) {
   auto response = call_get_fault("NON_EXISTENT_FAULT");
   ASSERT_TRUE(response.has_value());
   EXPECT_FALSE(response->success);
-  EXPECT_FALSE(response->error_message.empty());
+  // The gateway forwards this text as the 404 detail.
+  EXPECT_EQ(response->error_message, "Fault not found: NON_EXISTENT_FAULT");
 }
 
 TEST_F(FaultEventPublishingTest, GetFaultReturnsEnvironmentData) {
@@ -1581,7 +1602,7 @@ TEST_F(FreezeFrameRetentionTest, GetFaultServesRetainedFreezeFrameAfterClear) {
   // Capture runs asynchronously on the pool; wait for a non-empty freeze-frame.
   ASSERT_TRUE(spin_until(
       [this]() {
-        auto frame = fault_manager_->get_storage().get_freeze_frame("FF_FAULT");
+        auto frame = fault_manager_->get_storage().get_freeze_frame(FaultId{"FF_FAULT", kSharedOwner});
         return frame.has_value() && frame->data != "{}";
       },
       std::chrono::milliseconds(10000)));
@@ -1695,7 +1716,7 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   EXPECT_NE(rosbag_snapshot->size_bytes, bag.footprint) << "the directory total is the quota's figure, not the API's";
 
   // The row itself is untouched: the quota still sees the whole recording.
-  auto row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
+  auto row = fault_manager_->get_storage().get_rosbag_file(FaultId{"SERVED_BYTES_FAULT", kSharedOwner});
   ASSERT_TRUE(row.has_value());
   EXPECT_EQ(row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
 }
@@ -1832,13 +1853,13 @@ TEST_F(UnlimitedSnapshotRetentionTest, RetentionAppliesWithNoPerFaultCap) {
 
   ASSERT_TRUE(spin_until(
       [this]() {
-        return !fault_manager_->get_storage().get_snapshots("UNCAPPED_FAULT").empty();
+        return !fault_manager_->get_storage().get_snapshots(FaultId{"UNCAPPED_FAULT", kSharedOwner}).empty();
       },
       std::chrono::milliseconds(10000)));
 
   ASSERT_TRUE(call_clear_fault("UNCAPPED_FAULT"));
 
-  EXPECT_FALSE(fault_manager_->get_storage().get_snapshots("UNCAPPED_FAULT").empty())
+  EXPECT_FALSE(fault_manager_->get_storage().get_snapshots(FaultId{"UNCAPPED_FAULT", kSharedOwner}).empty())
       << "acknowledgement deleted readings the operator asked to keep";
 }
 
@@ -1881,8 +1902,9 @@ TEST(MatchesEntityTest, EmptySources) {
 TEST(InMemorySnapshotRetentionTest, ClearKeepsSnapshotsWhenEvidenceIsRetained) {
   InMemoryFaultStorage storage;
   rclcpp::Clock clock;
-  storage.report_fault_event("KEEP", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "keep",
-                             "/n", clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+  storage.report_fault_event(FaultId{"KEEP", kSharedOwner}, fd::ReportKind::kFailed,
+                             ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "keep", "/n", clock.now().nanoseconds(),
+                             ros2_medkit_fault_manager::DebounceConfig{});
   storage.set_retain_snapshots_on_clear(true);
 
   ros2_medkit_fault_manager::SnapshotData row;
@@ -1894,18 +1916,19 @@ TEST(InMemorySnapshotRetentionTest, ClearKeepsSnapshotsWhenEvidenceIsRetained) {
   row.capture_id = 1;
   storage.store_snapshots({row});
 
-  ASSERT_TRUE(storage.clear_fault("KEEP"));
+  ASSERT_TRUE(storage.clear_fault(FaultId{"KEEP", kSharedOwner}));
 
   // Same rule as the SQLite side: with a history configured, acknowledging must
   // not leave recordings whose matching readings were deleted.
-  EXPECT_EQ(storage.get_snapshots("KEEP").size(), 1u);
+  EXPECT_EQ(storage.get_snapshots(FaultId{"KEEP", kSharedOwner}).size(), 1u);
 }
 
 TEST(InMemorySnapshotRetentionTest, ClearStillDropsSnapshotsByDefault) {
   InMemoryFaultStorage storage;
   rclcpp::Clock clock;
-  storage.report_fault_event("DROP", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "drop",
-                             "/n", clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+  storage.report_fault_event(FaultId{"DROP", kSharedOwner}, fd::ReportKind::kFailed,
+                             ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "drop", "/n", clock.now().nanoseconds(),
+                             ros2_medkit_fault_manager::DebounceConfig{});
 
   ros2_medkit_fault_manager::SnapshotData row;
   row.fault_code = "DROP";
@@ -1915,8 +1938,9 @@ TEST(InMemorySnapshotRetentionTest, ClearStillDropsSnapshotsByDefault) {
   row.capture_id = 1;
   storage.store_snapshots({row});
 
-  ASSERT_TRUE(storage.clear_fault("DROP"));
-  EXPECT_TRUE(storage.get_snapshots("DROP").empty()) << "the default must stay what it always was";
+  ASSERT_TRUE(storage.clear_fault(FaultId{"DROP", kSharedOwner}));
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"DROP", kSharedOwner}).empty())
+      << "the default must stay what it always was";
 }
 
 TEST(InMemorySnapshotLimitTest, KeepsTheNewestCaptureWholeAndDropsTheOldest) {
@@ -1944,7 +1968,7 @@ TEST(InMemorySnapshotLimitTest, KeepsTheNewestCaptureWholeAndDropsTheOldest) {
 
   // Whole captures in, whole capture out. Counting rows and rejecting the new one
   // stored capture 3 in part: one topic present, the rest silently absent.
-  auto result = storage.get_snapshots("TEST");
+  auto result = storage.get_snapshots(FaultId{"TEST", kSharedOwner});
   ASSERT_EQ(result.size(), 4u);
   for (const auto & s : result) {
     EXPECT_NE(s.capture_id, 1) << "the oldest capture should have gone whole";
@@ -1966,7 +1990,7 @@ TEST(InMemorySnapshotLimitTest, UnlimitedWhenZero) {
     storage.store_snapshot(snap);
   }
 
-  auto result = storage.get_snapshots("TEST");
+  auto result = storage.get_snapshots(FaultId{"TEST", kSharedOwner});
   EXPECT_EQ(result.size(), 20u);
 }
 
@@ -1981,7 +2005,7 @@ TEST(InMemoryFreezeFrameTest, StoreAndRetrieve) {
   frame.captured_at_ns = 1000;
   storage.store_freeze_frame(frame);
 
-  auto retrieved = storage.get_freeze_frame("PLC_PRESSURE_HIGH");
+  auto retrieved = storage.get_freeze_frame(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner});
   ASSERT_TRUE(retrieved.has_value());
   EXPECT_EQ(retrieved->data, frame.data);
   EXPECT_EQ(retrieved->captured_at_ns, 1000);
@@ -1989,7 +2013,7 @@ TEST(InMemoryFreezeFrameTest, StoreAndRetrieve) {
 
 TEST(InMemoryFreezeFrameTest, AbsentForUnknownFault) {
   InMemoryFaultStorage storage;
-  EXPECT_FALSE(storage.get_freeze_frame("NEVER_CAPTURED").has_value());
+  EXPECT_FALSE(storage.get_freeze_frame(FaultId{"NEVER_CAPTURED", kSharedOwner}).has_value());
 }
 
 TEST(InMemoryFreezeFrameTest, ReplacedOnRecapture) {
@@ -2005,7 +2029,7 @@ TEST(InMemoryFreezeFrameTest, ReplacedOnRecapture) {
   frame.captured_at_ns = 2000;
   storage.store_freeze_frame(frame);
 
-  auto retrieved = storage.get_freeze_frame("PLC_PRESSURE_HIGH");
+  auto retrieved = storage.get_freeze_frame(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner});
   ASSERT_TRUE(retrieved.has_value());
   EXPECT_EQ(retrieved->data, R"({"/plc/pressure":{"data":9.9}})");
   EXPECT_EQ(retrieved->captured_at_ns, 2000);
@@ -2015,8 +2039,8 @@ TEST(InMemoryFreezeFrameTest, SurvivesClearFault) {
   InMemoryFaultStorage storage;
   rclcpp::Clock clock;
 
-  storage.report_fault_event("PLC_PRESSURE_HIGH", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Pressure high",
-                             "/plc_node", clock.now().nanoseconds(), DebounceConfig{});
+  storage.report_fault_event(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                             "Pressure high", "/plc_node", clock.now().nanoseconds(), DebounceConfig{});
 
   ros2_medkit_fault_manager::SnapshotData snap;
   snap.fault_code = "PLC_PRESSURE_HIGH";
@@ -2032,10 +2056,10 @@ TEST(InMemoryFreezeFrameTest, SurvivesClearFault) {
   frame.captured_at_ns = 1000;
   storage.store_freeze_frame(frame);
 
-  ASSERT_TRUE(storage.clear_fault("PLC_PRESSURE_HIGH"));
+  ASSERT_TRUE(storage.clear_fault(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner}));
 
-  EXPECT_TRUE(storage.get_snapshots("PLC_PRESSURE_HIGH").empty());
-  auto retrieved = storage.get_freeze_frame("PLC_PRESSURE_HIGH");
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner}).empty());
+  auto retrieved = storage.get_freeze_frame(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner});
   ASSERT_TRUE(retrieved.has_value());
   EXPECT_EQ(retrieved->data, frame.data);
 }
@@ -2443,9 +2467,10 @@ TEST(FaultAuditTimerTest, TimerConfirmationAppendsConfirmedAuditRow) {
   config.confirmation_threshold = -3;
   config.auto_confirm_after_sec = 0.2;
   rclcpp::Clock clock(RCL_SYSTEM_TIME);
-  node->get_storage_for_test().report_fault_event("AUTO_CONF_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                                                  "stuck", "/robot/src", clock.now().nanoseconds(), config);
-  ASSERT_EQ(node->get_storage().get_fault("AUTO_CONF_1")->status, Fault::STATUS_PREFAILED);
+  node->get_storage_for_test().report_fault_event(FaultId{"AUTO_CONF_1", kSharedOwner}, fd::ReportKind::kFailed,
+                                                  Fault::SEVERITY_ERROR, "stuck", "/robot/src",
+                                                  clock.now().nanoseconds(), config);
+  ASSERT_EQ(node->get_storage().get_fault(FaultId{"AUTO_CONF_1", kSharedOwner})->status, Fault::STATUS_PREFAILED);
 
   // Spin until a confirmed audit row appears or the budget expires (the wall
   // timer fires once per second).
@@ -2467,7 +2492,7 @@ TEST(FaultAuditTimerTest, TimerConfirmationAppendsConfirmedAuditRow) {
   }
 
   EXPECT_TRUE(saw_confirmed) << "timer-driven confirmation was not audited";
-  EXPECT_EQ(node->get_storage().get_fault("AUTO_CONF_1")->status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(node->get_storage().get_fault(FaultId{"AUTO_CONF_1", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
   EXPECT_TRUE(audit->verify().ok);
 }
 
@@ -2480,13 +2505,13 @@ void seed_healed_fault(const std::string & db_path, const std::string & fault_co
   config.healing_enabled = true;
   config.healing_threshold = 3;
   rclcpp::Clock clock;
-  seed.report_fault_event(fault_code, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "stale", "/robot/src",
-                          clock.now().nanoseconds(), config);
+  seed.report_fault_event(FaultId{fault_code, kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "stale",
+                          "/robot/src", clock.now().nanoseconds(), config);
   for (int i = 0; i < 4; ++i) {
-    seed.report_fault_event(fault_code, fd::ReportKind::kPassed, 0, "", "/robot/src", clock.now().nanoseconds(),
-                            config);
+    seed.report_fault_event(FaultId{fault_code, kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/robot/src",
+                            clock.now().nanoseconds(), config);
   }
-  ASSERT_EQ(seed.get_fault(fault_code)->status, Fault::STATUS_HEALED);
+  ASSERT_EQ(seed.get_fault(FaultId{fault_code, kSharedOwner})->status, Fault::STATUS_HEALED);
 }
 
 std::filesystem::path make_temp_dir(const char * prefix) {
@@ -2521,7 +2546,7 @@ TEST(FaultAuditStartupReclassifyTest, StartupReclassifyAppendsClearedRow) {
     });
     auto node = std::make_shared<FaultManagerNode>(options);
 
-    EXPECT_EQ(node->get_storage().get_fault("STALE_HEALED")->status, Fault::STATUS_CLEARED);
+    EXPECT_EQ(node->get_storage().get_fault(FaultId{"STALE_HEALED", kSharedOwner})->status, Fault::STATUS_CLEARED);
 
     const auto * audit = node->get_audit_log_for_test();
     ASSERT_NE(audit, nullptr);
@@ -2558,7 +2583,7 @@ TEST(FaultAuditStartupReclassifyTest, DisabledAuditStillReclassifies) {
     });
     auto node = std::make_shared<FaultManagerNode>(options);
 
-    EXPECT_EQ(node->get_storage().get_fault("STALE_HEALED")->status, Fault::STATUS_CLEARED);
+    EXPECT_EQ(node->get_storage().get_fault(FaultId{"STALE_HEALED", kSharedOwner})->status, Fault::STATUS_CLEARED);
     EXPECT_EQ(node->get_audit_log_for_test(), nullptr);
     EXPECT_FALSE(std::filesystem::exists(dir / "fault_audit.db"));
   }
@@ -2681,26 +2706,26 @@ TEST(InMemorySnapshotRetentionTest, RetainedOnClearWhenConfigured) {
   InMemoryFaultStorage storage;
   storage.set_retain_snapshots_on_clear(true);
 
-  storage.report_fault_event("SNAPSHOT_RETAIN_TEST", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                             "fault with evidence", "/test_node", 1000, default_config());
+  storage.report_fault_event(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}, fd::ReportKind::kFailed,
+                             Fault::SEVERITY_ERROR, "fault with evidence", "/test_node", 1000, default_config());
   store_two_snapshots(storage, "SNAPSHOT_RETAIN_TEST");
-  ASSERT_EQ(storage.get_snapshots("SNAPSHOT_RETAIN_TEST").size(), 2u);
+  ASSERT_EQ(storage.get_snapshots(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}).size(), 2u);
 
-  ASSERT_TRUE(storage.clear_fault("SNAPSHOT_RETAIN_TEST"));
+  ASSERT_TRUE(storage.clear_fault(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}));
 
-  EXPECT_EQ(storage.get_snapshots("SNAPSHOT_RETAIN_TEST").size(), 2u);
+  EXPECT_EQ(storage.get_snapshots(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}).size(), 2u);
 }
 
 TEST(InMemorySnapshotRetentionTest, DeletedOnClearByDefault) {
   InMemoryFaultStorage storage;
 
-  storage.report_fault_event("SNAPSHOT_DROP_TEST", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                             "fault with evidence", "/test_node", 1000, default_config());
+  storage.report_fault_event(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}, fd::ReportKind::kFailed,
+                             Fault::SEVERITY_ERROR, "fault with evidence", "/test_node", 1000, default_config());
   store_two_snapshots(storage, "SNAPSHOT_DROP_TEST");
 
-  ASSERT_TRUE(storage.clear_fault("SNAPSHOT_DROP_TEST"));
+  ASSERT_TRUE(storage.clear_fault(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}));
 
-  EXPECT_TRUE(storage.get_snapshots("SNAPSHOT_DROP_TEST").empty());
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}).empty());
 }
 
 TEST(InMemorySnapshotRetentionTest, HealedReclassificationDropsSnapshotsByDefault) {
@@ -2711,20 +2736,20 @@ TEST(InMemorySnapshotRetentionTest, HealedReclassificationDropsSnapshotsByDefaul
   config.healing_enabled = true;
   config.healing_threshold = 1;
 
-  storage.report_fault_event("SNAPSHOT_DROP_TEST", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                             "fault with evidence", "/test_node", 1000, config);
+  storage.report_fault_event(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}, fd::ReportKind::kFailed,
+                             Fault::SEVERITY_ERROR, "fault with evidence", "/test_node", 1000, config);
   store_two_snapshots(storage, "SNAPSHOT_DROP_TEST");
   for (int i = 1; i <= 2; ++i) {
-    storage.report_fault_event("SNAPSHOT_DROP_TEST", fd::ReportKind::kPassed, Fault::SEVERITY_ERROR, "", "/test_node",
-                               1000 + i, config);
+    storage.report_fault_event(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}, fd::ReportKind::kPassed,
+                               Fault::SEVERITY_ERROR, "", "/test_node", 1000 + i, config);
   }
-  auto healed = storage.get_fault("SNAPSHOT_DROP_TEST");
+  auto healed = storage.get_fault(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner});
   ASSERT_TRUE(healed.has_value());
   ASSERT_EQ(healed->status, Fault::STATUS_HEALED) << "test setup: the fault must be latched HEALED";
 
   ASSERT_EQ(storage.reclassify_healed_as_cleared().size(), 1u);
 
-  EXPECT_TRUE(storage.get_snapshots("SNAPSHOT_DROP_TEST").empty());
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"SNAPSHOT_DROP_TEST", kSharedOwner}).empty());
 }
 
 TEST(InMemorySnapshotRetentionTest, HealedReclassificationKeepsSnapshotsWhenConfigured) {
@@ -2734,16 +2759,16 @@ TEST(InMemorySnapshotRetentionTest, HealedReclassificationKeepsSnapshotsWhenConf
   config.healing_enabled = true;
   config.healing_threshold = 1;
 
-  storage.report_fault_event("SNAPSHOT_RETAIN_TEST", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
-                             "fault with evidence", "/test_node", 1000, config);
+  storage.report_fault_event(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}, fd::ReportKind::kFailed,
+                             Fault::SEVERITY_ERROR, "fault with evidence", "/test_node", 1000, config);
   store_two_snapshots(storage, "SNAPSHOT_RETAIN_TEST");
   for (int i = 1; i <= 2; ++i) {
-    storage.report_fault_event("SNAPSHOT_RETAIN_TEST", fd::ReportKind::kPassed, Fault::SEVERITY_ERROR, "", "/test_node",
-                               1000 + i, config);
+    storage.report_fault_event(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}, fd::ReportKind::kPassed,
+                               Fault::SEVERITY_ERROR, "", "/test_node", 1000 + i, config);
   }
   ASSERT_EQ(storage.reclassify_healed_as_cleared().size(), 1u);
 
-  EXPECT_EQ(storage.get_snapshots("SNAPSHOT_RETAIN_TEST").size(), 2u);
+  EXPECT_EQ(storage.get_snapshots(FaultId{"SNAPSHOT_RETAIN_TEST", kSharedOwner}).size(), 2u);
 }
 
 TEST(InMemorySnapshotRetentionTest, HealedReclassificationLeavesOtherFaultsSnapshotsAlone) {
@@ -2752,22 +2777,23 @@ TEST(InMemorySnapshotRetentionTest, HealedReclassificationLeavesOtherFaultsSnaps
   healing.healing_enabled = true;
   healing.healing_threshold = 1;
 
-  storage.report_fault_event("HEALED_FAULT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "fault", "/test_node",
-                             1000, healing);
+  storage.report_fault_event(FaultId{"HEALED_FAULT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                             "fault", "/test_node", 1000, healing);
   store_two_snapshots(storage, "HEALED_FAULT");
   for (int i = 1; i <= 2; ++i) {
-    storage.report_fault_event("HEALED_FAULT", fd::ReportKind::kPassed, Fault::SEVERITY_ERROR, "", "/test_node",
-                               1000 + i, healing);
+    storage.report_fault_event(FaultId{"HEALED_FAULT", kSharedOwner}, fd::ReportKind::kPassed, Fault::SEVERITY_ERROR,
+                               "", "/test_node", 1000 + i, healing);
   }
 
-  storage.report_fault_event("ACTIVE_FAULT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "fault", "/test_node",
-                             1000, default_config());
+  storage.report_fault_event(FaultId{"ACTIVE_FAULT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                             "fault", "/test_node", 1000, default_config());
   store_two_snapshots(storage, "ACTIVE_FAULT");
 
   ASSERT_EQ(storage.reclassify_healed_as_cleared().size(), 1u);
 
-  EXPECT_TRUE(storage.get_snapshots("HEALED_FAULT").empty());
-  EXPECT_EQ(storage.get_snapshots("ACTIVE_FAULT").size(), 2u) << "reclassification touched an unrelated fault";
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"HEALED_FAULT", kSharedOwner}).empty());
+  EXPECT_EQ(storage.get_snapshots(FaultId{"ACTIVE_FAULT", kSharedOwner}).size(), 2u)
+      << "reclassification touched an unrelated fault";
 }
 
 TEST(InMemorySnapshotRetentionTest, RetentionIsPerFaultCodeNotGlobal) {
@@ -2775,15 +2801,15 @@ TEST(InMemorySnapshotRetentionTest, RetentionIsPerFaultCodeNotGlobal) {
   storage.set_retain_snapshots_on_clear(true);
 
   for (const auto & code : {"FAULT_A", "FAULT_B"}) {
-    storage.report_fault_event(code, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "fault", "/test_node", 1000,
-                               default_config());
+    storage.report_fault_event(FaultId{code, kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "fault",
+                               "/test_node", 1000, default_config());
     store_two_snapshots(storage, code);
   }
 
-  ASSERT_TRUE(storage.clear_fault("FAULT_A"));
+  ASSERT_TRUE(storage.clear_fault(FaultId{"FAULT_A", kSharedOwner}));
 
-  EXPECT_EQ(storage.get_snapshots("FAULT_A").size(), 2u);
-  EXPECT_EQ(storage.get_snapshots("FAULT_B").size(), 2u);
+  EXPECT_EQ(storage.get_snapshots(FaultId{"FAULT_A", kSharedOwner}).size(), 2u);
+  EXPECT_EQ(storage.get_snapshots(FaultId{"FAULT_B", kSharedOwner}).size(), 2u);
 }
 
 // --- InMemoryFaultStorage near-miss series tests ---
@@ -2809,18 +2835,19 @@ TEST(InMemoryNearMissTest, SeriesIsAppendedAndSurvivesClear) {
   const auto config = near_miss_config();
 
   for (int i = 0; i < 3; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
 
-  auto series = storage.get_near_misses("PUMP_PRESSURE_LOW");
+  auto series = storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_EQ(series.size(), 3u);
   EXPECT_EQ(series[0].debounce_counter, -1);
   EXPECT_EQ(series[2].debounce_counter, -3);
   EXPECT_EQ(series[0].confirmation_threshold, -4);
 
-  ASSERT_TRUE(storage.clear_fault("PUMP_PRESSURE_LOW"));
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 3u);
+  ASSERT_TRUE(storage.clear_fault(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}));
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 3u);
 }
 
 TEST(InMemoryNearMissTest, ConfirmingReportIsNotANearMiss) {
@@ -2828,14 +2855,15 @@ TEST(InMemoryNearMissTest, ConfirmingReportIsNotANearMiss) {
   const auto config = near_miss_config();
 
   for (int i = 0; i < 4; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
 
-  auto fault = storage.get_fault("PUMP_PRESSURE_LOW");
+  auto fault = storage.get_fault(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   ASSERT_EQ(fault->status, Fault::STATUS_CONFIRMED);
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 3u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 3u);
 }
 
 TEST(InMemoryNearMissTest, SeriesBoundedKeepingNewest) {
@@ -2845,11 +2873,12 @@ TEST(InMemoryNearMissTest, SeriesBoundedKeepingNewest) {
   storage.set_max_near_misses_per_fault(3);
 
   for (int i = 0; i < 5; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
 
-  auto series = storage.get_near_misses("PUMP_PRESSURE_LOW");
+  auto series = storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_EQ(series.size(), 3u);
   EXPECT_EQ(series[0].debounce_counter, -3);
   EXPECT_EQ(series[2].debounce_counter, -5);
@@ -2860,13 +2889,14 @@ TEST(InMemoryNearMissTest, PassedReportIsNotANearMiss) {
   const auto config = near_miss_config();
 
   for (int i = 0; i < 2; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
-  storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kPassed, Fault::SEVERITY_WARN, "", "/hydraulics/pump",
-                             near_miss_time(2).nanoseconds(), config);
+  storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kPassed, Fault::SEVERITY_WARN,
+                             "", "/hydraulics/pump", near_miss_time(2).nanoseconds(), config);
 
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 2u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 2u);
 }
 
 TEST(InMemoryNearMissTest, SeriesSurvivesHealedReclassification) {
@@ -2875,20 +2905,20 @@ TEST(InMemoryNearMissTest, SeriesSurvivesHealedReclassification) {
   config.healing_enabled = true;
   config.healing_threshold = 1;
 
-  storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                             "/hydraulics/pump", near_miss_time(0).nanoseconds(), config);
+  storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                             "pressure dipping", "/hydraulics/pump", near_miss_time(0).nanoseconds(), config);
   for (int i = 1; i <= 2; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kPassed, Fault::SEVERITY_WARN, "",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kPassed,
+                               Fault::SEVERITY_WARN, "", "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
   }
-  auto healed = storage.get_fault("PUMP_PRESSURE_LOW");
+  auto healed = storage.get_fault(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_TRUE(healed.has_value());
   ASSERT_EQ(healed->status, Fault::STATUS_HEALED) << "test setup: the fault must be latched HEALED";
-  ASSERT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 1u);
+  ASSERT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 1u);
 
   ASSERT_EQ(storage.reclassify_healed_as_cleared().size(), 1u);
 
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 1u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 1u);
 }
 
 TEST(InMemoryNearMissTest, BoundIsPerFaultCode) {
@@ -2898,14 +2928,15 @@ TEST(InMemoryNearMissTest, BoundIsPerFaultCode) {
   storage.set_max_near_misses_per_fault(2);
 
   for (int i = 0; i < 3; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
-    storage.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "temperature rising",
-                               "/powertrain/motor", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                               "temperature rising", "/powertrain/motor", near_miss_time(i).nanoseconds(), config);
   }
 
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 2u);
-  EXPECT_EQ(storage.get_near_misses("MOTOR_OVERHEAT").size(), 2u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 2u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"MOTOR_OVERHEAT", kSharedOwner}).size(), 2u);
 }
 
 TEST(InMemoryNearMissTest, BoundZeroIsUnlimited) {
@@ -2915,11 +2946,12 @@ TEST(InMemoryNearMissTest, BoundZeroIsUnlimited) {
   storage.set_max_near_misses_per_fault(0);
 
   for (int i = 0; i < 150; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
 
-  EXPECT_EQ(storage.get_near_misses("PUMP_PRESSURE_LOW").size(), 150u);
+  EXPECT_EQ(storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}).size(), 150u);
 }
 
 TEST(InMemoryNearMissTest, ApplyingSmallerBoundTrimsExistingSeries) {
@@ -2929,13 +2961,14 @@ TEST(InMemoryNearMissTest, ApplyingSmallerBoundTrimsExistingSeries) {
   storage.set_max_near_misses_per_fault(0);
 
   for (int i = 0; i < 5; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
   }
 
   storage.set_max_near_misses_per_fault(2);
 
-  auto series = storage.get_near_misses("PUMP_PRESSURE_LOW");
+  auto series = storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_EQ(series.size(), 2u);
   EXPECT_EQ(series[0].debounce_counter, -4);
   EXPECT_EQ(series[1].debounce_counter, -5);
@@ -2948,10 +2981,11 @@ TEST(InMemoryNearMissTest, ApplyingBoundReportsHowManyEntriesItDropped) {
   storage.set_max_near_misses_per_fault(0);
 
   for (int i = 0; i < 5; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
-    storage.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "temperature rising",
-                               "/powertrain/motor", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed,
+                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
+                               near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                               "temperature rising", "/powertrain/motor", near_miss_time(i).nanoseconds(), config);
   }
 
   EXPECT_EQ(storage.set_max_near_misses_per_fault(2), 6u);
@@ -2964,20 +2998,20 @@ TEST(InMemoryNearMissTest, EntriesCarryTheResultingStatus) {
   config.healing_enabled = true;
   config.healing_threshold = 2;
 
-  storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                             "/hydraulics/pump", near_miss_time(0).nanoseconds(), config);
+  storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                             "pressure dipping", "/hydraulics/pump", near_miss_time(0).nanoseconds(), config);
   for (int i = 1; i <= 3; ++i) {
-    storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kPassed, Fault::SEVERITY_WARN, "",
-                               "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
+    storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kPassed,
+                               Fault::SEVERITY_WARN, "", "/hydraulics/pump", near_miss_time(i).nanoseconds(), config);
   }
-  auto healed = storage.get_fault("PUMP_PRESSURE_LOW");
+  auto healed = storage.get_fault(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_TRUE(healed.has_value());
   ASSERT_EQ(healed->status, Fault::STATUS_HEALED) << "test setup: the fault must be latched HEALED";
 
-  storage.report_fault_event("PUMP_PRESSURE_LOW", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
-                             "/hydraulics/pump", near_miss_time(4).nanoseconds(), config);
+  storage.report_fault_event(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                             "pressure dipping", "/hydraulics/pump", near_miss_time(4).nanoseconds(), config);
 
-  auto series = storage.get_near_misses("PUMP_PRESSURE_LOW");
+  auto series = storage.get_near_misses(FaultId{"PUMP_PRESSURE_LOW", kSharedOwner});
   ASSERT_EQ(series.size(), 2u);
   EXPECT_EQ(series[0].resulting_status, Fault::STATUS_PREFAILED);
   EXPECT_EQ(series[1].resulting_status, Fault::STATUS_HEALED)
@@ -3006,28 +3040,28 @@ TEST(StorageBackendParityTest, MixedEntityThresholdsProduceTheSameSeries) {
   narrow.critical_immediate_confirm = false;
 
   auto drive = [&](ros2_medkit_fault_manager::FaultStorage & storage) {
-    storage.report_fault_event("SHARED_CODE", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "dip", "/wide_source",
-                               1000, wide);
+    storage.report_fault_event(FaultId{"SHARED_CODE", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                               "dip", "/wide_source", 1000, wide);
     for (int i = 1; i <= 7; ++i) {
-      storage.report_fault_event("SHARED_CODE", fd::ReportKind::kPassed, Fault::SEVERITY_WARN, "", "/wide_source",
-                                 1000 + i, wide);
+      storage.report_fault_event(FaultId{"SHARED_CODE", kSharedOwner}, fd::ReportKind::kPassed, Fault::SEVERITY_WARN,
+                                 "", "/wide_source", 1000 + i, wide);
     }
-    storage.report_fault_event("SHARED_CODE", fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "dip", "/narrow_source",
-                               2000, narrow);
+    storage.report_fault_event(FaultId{"SHARED_CODE", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN,
+                               "dip", "/narrow_source", 2000, narrow);
   };
 
   InMemoryFaultStorage memory;
   drive(memory);
-  const auto memory_series = memory.get_near_misses("SHARED_CODE");
-  const auto memory_fault = memory.get_fault("SHARED_CODE");
+  const auto memory_series = memory.get_near_misses(FaultId{"SHARED_CODE", kSharedOwner});
+  const auto memory_fault = memory.get_fault(FaultId{"SHARED_CODE", kSharedOwner});
 
   std::vector<ros2_medkit_fault_manager::NearMissRecord> sqlite_series;
   std::optional<fd::FaultRecord> sqlite_fault;
   {
     ros2_medkit_fault_manager::SqliteFaultStorage sqlite(db_path.string(), test_log_sink());
     drive(sqlite);
-    sqlite_series = sqlite.get_near_misses("SHARED_CODE");
-    sqlite_fault = sqlite.get_fault("SHARED_CODE");
+    sqlite_series = sqlite.get_near_misses(FaultId{"SHARED_CODE", kSharedOwner});
+    sqlite_fault = sqlite.get_fault(FaultId{"SHARED_CODE", kSharedOwner});
   }
   std::filesystem::remove(db_path);
   std::filesystem::remove(db_path.string() + "-wal");
@@ -3048,7 +3082,7 @@ TEST(StorageBackendParityTest, MixedEntityThresholdsProduceTheSameSeries) {
 
 TEST(InMemoryNearMissTest, EmptyForUnknownFault) {
   InMemoryFaultStorage storage;
-  EXPECT_TRUE(storage.get_near_misses("NEVER_REPORTED").empty());
+  EXPECT_TRUE(storage.get_near_misses(FaultId{"NEVER_REPORTED", kSharedOwner}).empty());
 }
 
 // --- Snapshot read path with retention enabled ---
@@ -3132,8 +3166,8 @@ class SnapshotReadPathTest : public ::testing::Test {
 
 TEST_F(SnapshotReadPathTest, NewestSnapshotOfATopicWins) {
   auto & storage = fault_manager_->get_storage_for_test();
-  storage.report_fault_event("PLC_PRESSURE_HIGH", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "pressure high",
-                             "/plc", 1000, DebounceConfig{});
+  storage.report_fault_event(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                             "pressure high", "/plc", 1000, DebounceConfig{});
   store_snapshot("PLC_PRESSURE_HIGH", "/plc/pressure", R"({"data":"old"})", 1000);
   store_snapshot("PLC_PRESSURE_HIGH", "/plc/pressure", R"({"data":"new"})", 5000);
 
@@ -3153,8 +3187,8 @@ TEST_F(SnapshotReadPathTest, NewestSnapshotOfATopicWins) {
 
 TEST_F(SnapshotReadPathTest, FreezeFrameStaysVisibleBehindRetainedSnapshots) {
   auto & storage = fault_manager_->get_storage_for_test();
-  storage.report_fault_event("PLC_PRESSURE_HIGH", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "pressure high",
-                             "/plc", 1000, DebounceConfig{});
+  storage.report_fault_event(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                             "pressure high", "/plc", 1000, DebounceConfig{});
   store_snapshot("PLC_PRESSURE_HIGH", "/plc/pressure", R"({"data":"from an earlier occurrence"})", 1000);
 
   ros2_medkit_fault_manager::FreezeFrameData frame;

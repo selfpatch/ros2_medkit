@@ -133,26 +133,26 @@ class RosbagCapture {
 
   /// Called when a fault enters PREFAILED state (for lazy_start mode)
   /// @param fault_code The fault code that entered PREFAILED
-  void on_fault_prefailed(const std::string & fault_code);
+  void on_fault_prefailed(const FaultId & id);
 
   /// Called when a fault is confirmed - flushes buffer to bag file. A fault that
   /// confirms while the previous fault's post-roll is still running is attached
   /// to that recording (same burst, same window) rather than losing its bag.
   /// @param fault_code The fault code that was confirmed
-  void on_fault_confirmed(const std::string & fault_code);
+  void on_fault_confirmed(const FaultId & id);
 
   /// Called when a fault is cleared - core::RosbagRetention::on_fault_cleared() decides and deletes
   /// its rows; the directories no other fault names are removed on the retention worker. Only when
   /// it deleted, a fault cleared during its burst's post-roll is dropped from the in-flight
   /// recording state and never gets a row. Runs under the core mutex.
   /// @param fault_code The fault code that was cleared
-  void on_fault_cleared(const std::string & fault_code);
+  void on_fault_cleared(const FaultId & id);
 
   /// Called when a fault heals - as on_fault_cleared(), with
   /// core::RosbagRetention::on_fault_healed().
   /// @param fault_code The fault code that healed
   /// @return true when the heal deletes the fault's recordings, also when the removal failed
-  bool on_fault_healed(const std::string & fault_code);
+  bool on_fault_healed(const FaultId & id);
 
   /// One pass of the free-space floor (min_free_disk_mb). Runs only on the retention worker thread,
   /// so one pass runs at a time. While the measured free space is below the floor, it takes one
@@ -284,7 +284,7 @@ class RosbagCapture {
   /// Compute the entity topic set for a fault (the faulting source node's
   /// pub/sub topics + /tf, intersected with the subscribed set). Empty set =
   /// scope unresolved. Never throws; failures degrade to an empty set.
-  std::set<std::string> compute_entity_topics(const std::string & fault_code);
+  std::set<std::string> compute_entity_topics(const FaultId & id);
 
   /// In "entity" mode, compute the set of topics to write for a confirmed fault
   /// (the faulting source node's pub/sub topics + /tf). Empty set = write all.
@@ -293,7 +293,7 @@ class RosbagCapture {
   /// In "entity" mode, union an attached fault's entity topics into the active
   /// capture filter so its data reaches the shared bag from the attach onwards
   /// (empty resolution widens to all topics). Caller holds post_fault_timer_mutex_.
-  void widen_capture_filter_for(const std::string & fault_code, const std::set<std::string> & topics);
+  void widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
 
   /// Whether a topic should be written to the bag given the active entity filter
   bool should_capture_topic(const std::string & topic) const;
@@ -315,11 +315,11 @@ class RosbagCapture {
   /// The open-time quota check for a new recording of @p fault_code. Counts the buffered bytes
   /// on @p entity_topics, or the whole buffer when it is empty, as the flush writes them. Reads
   /// the buffer under buffer_mutex_ and releases it before the retention is asked.
-  bool quota_admits_recording(const std::string & fault_code, const std::set<std::string> & entity_topics);
+  bool quota_admits_recording(const FaultId & id, const std::set<std::string> & entity_topics);
 
   /// The open-time floor check: false when the free space is already below the floor and no
   /// recording at the priority of @p fault_code can be deleted. A failed read lets it start.
-  bool floor_admits_recording(const std::string & fault_code);
+  bool floor_admits_recording(const FaultId & id);
 
   /// One free-space measurement under the storage path.
   struct FreeSpace {
@@ -373,8 +373,8 @@ class RosbagCapture {
   struct ClosedRecording {
     std::string bag_path;
     /// Empty when the primary fault was cleared during the post-roll.
-    std::string fault_code;
-    std::set<std::string> attached_fault_codes;
+    FaultId fault_id;
+    std::set<FaultId> attached_ids;
     /// Per code of the recording, the delete generation it read at its latest confirmation.
     core::DeleteGenerations delete_generations;
     double duration_sec{0.0};
@@ -457,19 +457,18 @@ class RosbagCapture {
   /// Cheap, and checked before the entity scope is resolved: a level-triggered
   /// reporter re-confirming the same fault would otherwise pay for a fault-store read
   /// and a full graph enumeration on every repeat, none of which it can use.
-  bool is_current_recording_primary(const std::string & fault_code) const;
+  bool is_current_recording_primary(const FaultId & id) const;
 
   /// Attach @p fault_code to the in-flight post-fault recording, if there is one.
   /// Returns true when the fault was handled (attached, already recording, or the
   /// attachment cap was hit) and the caller must not open a second bag.
   /// @p generation is the delete generation @p fault_code read at this confirmation. A code
   /// already in the recording, primary or attached, takes it too.
-  bool attach_to_active_recording(const std::string & fault_code, const std::set<std::string> & entity_topics,
-                                  uint64_t generation);
+  bool attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics, uint64_t generation);
 
   /// Drop @p fault_code from the in-flight recording state, so the finalize writes no row for it.
   /// Takes post_fault_timer_mutex_ and releases it before it returns.
-  void detach_from_active_recording(const std::string & fault_code);
+  void detach_from_active_recording(const FaultId & id);
 
   /// Try to subscribe to a single topic
   /// @param topic The topic to subscribe to
@@ -534,12 +533,12 @@ class RosbagCapture {
   static constexpr size_t kMaxAttachedFaults = 32;
 
   /// Post-fault recording state
-  std::string current_fault_code_;
+  FaultId current_fault_id_;
   std::string current_bag_path_;
   /// Faults confirmed while the post-roll was already running. They share the
   /// recording window (one root cause, one burst), so each gets a metadata row
   /// pointing at the same bag when it finalises.
-  std::set<std::string> attached_fault_codes_;
+  std::set<FaultId> attached_fault_ids_;
   /// Per code of the in-flight recording, primary and attached, the delete generation it read at
   /// its latest confirmation. Guarded by post_fault_timer_mutex_.
   core::DeleteGenerations recording_generations_;

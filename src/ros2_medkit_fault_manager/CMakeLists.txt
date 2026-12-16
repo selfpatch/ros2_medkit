@@ -366,6 +366,9 @@ endif()
   medkit_add_launch_test(test_fault_code_healing_restart
     test/integration/test_fault_code_healing_restart.test.py TIMEOUT 120 LABELS "integration")
 
+  medkit_add_launch_test(test_fault_shared_events
+    test/integration/test_fault_shared_events.test.py TIMEOUT 120 LABELS "integration")
+
   # Drives healing with the event counts a one-event-per-transition reporter
   # actually sends: one FAILED per raise, one PASSED per clear. Parametrized over
   # healing_threshold, so the node launches twice, and one case holds a settled
@@ -401,6 +404,9 @@ endif()
 
   # A report PostgreSQL committed is accepted when the read after it fails, and announced later.
   if(POSTGRES_SUPPORT)
+    # A database written before the owner column is migrated through the node, every row kept.
+    medkit_add_launch_test(test_fault_migration_pg test/integration/test_fault_migration_pg.test.py
+      TIMEOUT 180 LABELS "integration")
     medkit_add_launch_test(test_report_read_failed_pg test/integration/test_report_read_failed_pg.test.py
       TIMEOUT 120 LABELS "integration")
     # A stored report whose fault a clear changed before any read is audited, not announced.
