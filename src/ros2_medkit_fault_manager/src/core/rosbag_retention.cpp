@@ -90,13 +90,19 @@ int64_t sub_saturating(int64_t a, int64_t b) {
   return a - b;
 }
 
+/// The record a row links.
+FaultId id_of(const RosbagFileInfo & row) {
+  return FaultId{row.fault_code, row.owner};
+}
+
 /// The stored rows as they are after @p changes, ordered as the backends order them.
 std::vector<RosbagFileInfo> rows_after(std::vector<RosbagFileInfo> rows, const RosbagChangeSet & changes) {
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [&changes](const RosbagFileInfo & row) {
                               const bool by_link = std::any_of(
                                   changes.remove.begin(), changes.remove.end(), [&row](const RosbagLink & link) {
-                                    return link.fault_code == row.fault_code && link.file_path == row.file_path;
+                                    return link.fault_code == row.fault_code && link.owner == row.owner &&
+                                           link.file_path == row.file_path;
                                   });
                               const bool by_recording =
                                   std::find(changes.remove_recordings.begin(), changes.remove_recordings.end(),
@@ -106,7 +112,7 @@ std::vector<RosbagFileInfo> rows_after(std::vector<RosbagFileInfo> rows, const R
              rows.end());
   for (const auto & in : changes.insert) {
     auto same_link = std::find_if(rows.begin(), rows.end(), [&in](const RosbagFileInfo & row) {
-      return row.fault_code == in.fault_code && row.file_path == in.file_path;
+      return row.fault_code == in.fault_code && row.owner == in.owner && row.file_path == in.file_path;
     });
     if (same_link != rows.end()) {
       *same_link = in;
@@ -283,12 +289,12 @@ void RosbagRetention::set_store_hook(StoreHook hook) {
   store_hook_ = std::move(hook);
 }
 
-std::map<std::string, std::string> RosbagRetention::first_paths(const std::vector<RosbagFileInfo> & rows) const {
-  std::map<std::string, std::string> first_path_by_code;
+std::map<FaultId, std::string> RosbagRetention::first_paths(const std::vector<RosbagFileInfo> & rows) const {
+  std::map<FaultId, std::string> first_path_by_code;
   for (const auto & row : rows) {
     // A protected recording is kept anyway; keep_first ranks the first of the others.
     if (!is_protected(row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id)) {
-      first_path_by_code.emplace(row.fault_code, row.file_path);
+      first_path_by_code.emplace(id_of(row), row.file_path);
     }
   }
   return first_path_by_code;
@@ -355,15 +361,15 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const Dele
   // its removal waits for this mutex and takes the rows.
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [this, &state, &cache, &joined](const RosbagFileInfo & row) {
-                              const auto read = joined.find(row.fault_code);
-                              if (read != joined.end() && read->second != generation_of(row.fault_code)) {
+                              const auto read = joined.find(id_of(row));
+                              if (read != joined.end() && read->second != generation_of(id_of(row))) {
                                 logf(log_sink_, LogLevel::kDebug, logger_name_,
                                      "Not storing the row of fault '%s' for '%s': a delete action ran after it "
                                      "joined the recording",
                                      row.fault_code.c_str(), row.recording_id.c_str());
                                 return true;
                               }
-                              return !row_still_wanted(*state, row.fault_code, cache);
+                              return !row_still_wanted(*state, id_of(row), cache);
                             }),
              rows.end());
   if (rows.empty()) {
@@ -627,12 +633,12 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
   };
   std::vector<Candidate> candidates;
   std::map<std::string, size_t> index_by_path;
-  std::map<std::string, std::vector<std::string>> codes_by_path;
+  std::map<std::string, std::vector<FaultId>> codes_by_path;
   for (const auto & row : after) {
     if (index_by_path.emplace(row.file_path, candidates.size()).second) {
       candidates.push_back({row.file_path, row.recording_id, sizes.at(row.file_path), candidates.size(), {}, false});
     }
-    codes_by_path[row.file_path].push_back(row.fault_code);
+    codes_by_path[row.file_path].push_back(id_of(row));
   }
   // The first recording of each fault code, from the rows before this store.
   const auto first_path_by_code = first_paths(stored);
@@ -686,9 +692,9 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
   return decision;
 }
 
-RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicyState & state,
-                                                         const std::string & fault_code, FactsCache & cache) {
-  const auto known = cache.find(fault_code);
+RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicyState & state, const FaultId & id,
+                                                         FactsCache & cache) {
+  const auto known = cache.find(id);
   if (known != cache.end()) {
     if (!known->second.read_error.empty()) {
       throw CachedReadFailure(known->second.read_error, known->second.warned);
@@ -697,21 +703,21 @@ RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicySt
   }
   std::optional<fd::FaultRecord> fault;
   try {
-    fault = storage_.get_fault(fault_code);
+    fault = storage_.get_fault(id);
   } catch (const std::exception & e) {
     FaultFacts failed;
     failed.read_error = e.what();
-    cache.emplace(fault_code, failed);
+    cache.emplace(id, failed);
     throw;
   } catch (...) {
     FaultFacts failed;
     failed.read_error = "unknown exception";
-    cache.emplace(fault_code, failed);
+    cache.emplace(id, failed);
     throw;
   }
   FaultFacts facts;
   const ResolvedRule rule = state.policy
-                                ? state.policy->resolve(fault_code, fault.has_value() ? fault->severity : uint8_t{0})
+                                ? state.policy->resolve(id.fault_code, fault.has_value() ? fault->severity : uint8_t{0})
                                 : ResolvedRule{};
   facts.priority = rule.priority;
   facts.over_quota = rule.over_quota;
@@ -723,17 +729,16 @@ RosbagRetention::FaultFacts RosbagRetention::fault_facts(const RetentionPolicySt
   facts.stored = fault.has_value();
   facts.cleared = fault.has_value() && fault->status == fd::fault_status::kCleared;
   facts.closed = facts.cleared || (fault.has_value() && fault->status == fd::fault_status::kHealed);
-  cache.emplace(fault_code, facts);
+  cache.emplace(id, facts);
   return facts;
 }
 
 RosbagRetention::RecordingRank RosbagRetention::rank_of(const RetentionPolicyState & state,
-                                                        const std::vector<std::string> & fault_codes,
-                                                        FactsCache & cache) {
+                                                        const std::vector<FaultId> & ids, FactsCache & cache) {
   RecordingRank rank;
   bool first = true;
-  for (const auto & code : fault_codes) {
-    const FaultFacts facts = fault_facts(state, code, cache);
+  for (const auto & id : ids) {
+    const FaultFacts facts = fault_facts(state, id, cache);
     rank.status = std::max(rank.status, facts.status);
     if (first || facts.priority > rank.priority) {
       rank.priority = facts.priority;
@@ -747,13 +752,13 @@ RosbagRetention::RecordingRank RosbagRetention::rank_of(const RetentionPolicySta
 }
 
 bool RosbagRetention::kept_first(const RetentionPolicyState & state, const std::string & path,
-                                 const std::vector<std::string> & fault_codes,
-                                 const std::map<std::string, std::string> & first_path_by_code, FactsCache & cache) {
+                                 const std::vector<FaultId> & ids,
+                                 const std::map<FaultId, std::string> & first_path_by_id, FactsCache & cache) {
   bool kept = false;
-  for (const auto & code : fault_codes) {
-    const auto first = first_path_by_code.find(code);
-    if (first != first_path_by_code.end() && first->second == path) {
-      const FaultFacts facts = fault_facts(state, code, cache);
+  for (const auto & id : ids) {
+    const auto first = first_path_by_id.find(id);
+    if (first != first_path_by_id.end() && first->second == path) {
+      const FaultFacts facts = fault_facts(state, id, cache);
       kept = kept || (facts.keep_first && facts.cap >= 2);
     }
   }
@@ -771,9 +776,9 @@ int64_t RosbagRetention::recording_priority(const std::string & recording_id) {
 
 std::optional<int64_t> RosbagRetention::stored_recording_priority(const RetentionPolicyState & state,
                                                                   const std::string & recording_id) {
-  std::vector<std::string> codes;
+  std::vector<FaultId> codes;
   for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
-    codes.push_back(row.fault_code);
+    codes.push_back(id_of(row));
   }
   if (codes.empty()) {
     return std::nullopt;
@@ -796,10 +801,10 @@ RosbagRetention::recording_priorities(const std::vector<std::string> & recording
   if (state->mode != RetentionMode::kConfigured) {
     return priorities;
   }
-  std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
+  std::unordered_map<std::string, std::vector<FaultId>> codes_by_recording;
   for (const auto & row : storage_.get_all_rosbag_files()) {
     if (priorities.count(row.recording_id) != 0) {
-      codes_by_recording[row.recording_id].push_back(row.fault_code);
+      codes_by_recording[row.recording_id].push_back(id_of(row));
     }
   }
   FactsCache cache;
@@ -823,10 +828,10 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & recording
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
-  std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
+  std::unordered_map<std::string, std::vector<FaultId>> codes_by_recording;
   for (const auto & row : storage_.get_all_rosbag_files()) {
     if (facts.count(row.recording_id) != 0) {
-      codes_by_recording[row.recording_id].push_back(row.fault_code);
+      codes_by_recording[row.recording_id].push_back(id_of(row));
     }
   }
   FactsCache cache;
@@ -839,8 +844,8 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & recording
       entry.second.priority = rank_of(*state, codes->second, cache).priority;
     }
     entry.second.deletable =
-        std::all_of(codes->second.begin(), codes->second.end(), [this, &state, &cache](const std::string & code) {
-          return fault_facts(*state, code, cache).closed;
+        std::all_of(codes->second.begin(), codes->second.end(), [this, &state, &cache](const FaultId & id) {
+          return fault_facts(*state, id, cache).closed;
         });
   }
   return facts;
@@ -861,8 +866,12 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
   };
   try {
     auto rows = storage_.get_rosbag_files_by_recording(recording_id);
+    std::vector<FaultId> ids;
     std::vector<std::string> codes;
     for (const auto & row : rows) {
+      if (std::find(ids.begin(), ids.end(), id_of(row)) == ids.end()) {
+        ids.push_back(id_of(row));
+      }
       if (std::find(codes.begin(), codes.end(), row.fault_code) == codes.end()) {
         codes.push_back(row.fault_code);
       }
@@ -883,19 +892,22 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
       return decision;
     }
     FactsCache cache;
-    for (const auto & code : codes) {
-      const FaultFacts fault = fault_facts(*state, code, cache);
+    for (const auto & id : ids) {
+      const FaultFacts fault = fault_facts(*state, id, cache);
       if (!fault.stored) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
-             "Not deleting recording '%s': its linked fault '%s' is not stored", recording_id.c_str(), code.c_str());
+             "Not deleting recording '%s': its linked fault '%s' is not stored", recording_id.c_str(),
+             id.fault_code.c_str());
         refuse();
         return decision;
       }
-      if (!fault.closed) {
-        decision.active_fault_codes.push_back(code);
+      const auto & active = decision.active_fault_codes;
+      if (!fault.closed && std::find(active.begin(), active.end(), id.fault_code) == active.end()) {
+        decision.active_fault_codes.push_back(id.fault_code);
       }
     }
     decision.fault_codes = std::move(codes);
+    decision.fault_ids = std::move(ids);
     if (!decision.active_fault_codes.empty()) {
       decision.result = DeleteDecision::Result::kFaultActive;
       return decision;
@@ -927,10 +939,10 @@ DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo
   try {
     for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
       const bool decided = std::any_of(rows.begin(), rows.end(), [&row](const RosbagFileInfo & known) {
-        return known.fault_code == row.fault_code && known.file_path == row.file_path;
+        return known.fault_code == row.fault_code && known.owner == row.owner && known.file_path == row.file_path;
       });
       if (decided) {
-        changes.remove.push_back({row.fault_code, row.file_path});
+        changes.remove.push_back({row.fault_code, row.file_path, row.owner});
         stored.push_back(row);
       }
     }
@@ -959,7 +971,7 @@ DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo
   return outcome;
 }
 
-bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_t reserve_bytes,
+bool RosbagRetention::admits_new_recording(const FaultId & id, size_t reserve_bytes,
                                            const std::vector<std::pair<std::string, size_t>> & pending) {
   const auto state = std::atomic_load(&state_);
   if (state->mode == RetentionMode::kUnconfigured) {
@@ -970,7 +982,7 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
     FactsCache cache;
     int64_t priority = 0;
     if (state->mode == RetentionMode::kConfigured) {
-      const FaultFacts own = fault_facts(*state, fault_code, cache);
+      const FaultFacts own = fault_facts(*state, id, cache);
       if (own.over_quota == OverQuota::kKeep) {
         return true;
       }
@@ -979,7 +991,8 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
 
     // One more recording of this fault: the cap removes the same links as for a real store.
     RosbagFileInfo probe;
-    probe.fault_code = fault_code;
+    probe.fault_code = id.fault_code;
+    probe.owner = id.owner;
     probe.file_path = "<new recording>";
     probe.recording_id = probe.file_path;
     probe.created_at_ns = std::numeric_limits<int64_t>::max();
@@ -994,11 +1007,11 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
     size_t evictable = 0;
     if (state->mode == RetentionMode::kConfigured) {
       const auto sizes = bytes_by_path(after);
-      std::map<std::string, std::vector<std::string>> codes_by_path;
+      std::map<std::string, std::vector<FaultId>> codes_by_path;
       for (const auto & row : after) {
         // The quota eviction skips a protected recording.
         if (!is_protected(row.recording_id)) {
-          codes_by_path[row.file_path].push_back(row.fault_code);
+          codes_by_path[row.file_path].push_back(id_of(row));
         }
       }
       for (const auto & entry : codes_by_path) {
@@ -1027,15 +1040,15 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
          "Not recording fault '%s': it needs up to %zu bytes (buffered history and post-fault window) and "
          "only %zu of snapshots.rosbag.max_total_storage_mb (%zu MB) can be had (stored %zu bytes, freed by the cap "
          "%zu, evictable %zu); the buffered history stays for the next fault",
-         fault_code.c_str(), needed, limit > kept ? limit - kept : size_t{0}, limit / (1024 * 1024), stored_bytes,
+         id.fault_code.c_str(), needed, limit > kept ? limit - kept : size_t{0}, limit / (1024 * 1024), stored_bytes,
          stored_bytes - after_cap, evictable);
     return false;
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not check the rosbag quota before recording '%s': %s",
-         fault_code.c_str(), e.what());
+         id.fault_code.c_str(), e.what());
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not check the rosbag quota before recording '%s': unknown exception", fault_code.c_str());
+         "Could not check the rosbag quota before recording '%s': unknown exception", id.fault_code.c_str());
   }
   return true;
 }
@@ -1056,71 +1069,72 @@ std::vector<std::string> RosbagRetention::evict_over_quota(size_t max_bytes, con
   return paths;
 }
 
-uint64_t RosbagRetention::delete_generation(const std::string & fault_code) {
-  return generation_of(fault_code);
+uint64_t RosbagRetention::delete_generation(const FaultId & id) {
+  return generation_of(id);
 }
 
-uint64_t RosbagRetention::generation_of(const std::string & fault_code) const {
+uint64_t RosbagRetention::generation_of(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(generations_mutex_);
-  const auto known = delete_generations_.find(fault_code);
+  const auto known = delete_generations_.find(id);
   return known != delete_generations_.end() ? known->second : 0;
 }
 
-RemovalOutcome RosbagRetention::on_fault_cleared(const std::string & fault_code) {
-  return on_status_change(StatusChange::kCleared, fault_code);
+RemovalOutcome RosbagRetention::on_fault_cleared(const FaultId & id) {
+  return on_status_change(StatusChange::kCleared, id);
 }
 
-RemovalOutcome RosbagRetention::on_fault_healed(const std::string & fault_code) {
-  return on_status_change(StatusChange::kHealed, fault_code);
+RemovalOutcome RosbagRetention::on_fault_healed(const FaultId & id) {
+  return on_status_change(StatusChange::kHealed, id);
 }
 
-RemovalOutcome RosbagRetention::on_startup_reclassified(const std::string & fault_code) {
-  return on_status_change(StatusChange::kReclassified, fault_code);
+RemovalOutcome RosbagRetention::on_startup_reclassified(const FaultId & id) {
+  return on_status_change(StatusChange::kReclassified, id);
 }
 
-RemovalOutcome RosbagRetention::on_status_change(StatusChange change, const std::string & fault_code) {
+RemovalOutcome RosbagRetention::on_status_change(StatusChange change, const FaultId & id) {
   const char * what = change == StatusChange::kHealed ? "heal" : "clear";
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
   FactsCache cache;
   bool deletes = false;
   try {
-    deletes = change_deletes(*state, change, fault_code, cache);
+    deletes = change_deletes(*state, change, id, cache);
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not read fault '%s' for its %s, keeping its recordings: %s",
-         fault_code.c_str(), what, e.what());
+         id.fault_code.c_str(), what, e.what());
     return {};
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' for its %s, keeping its recordings: unknown exception", fault_code.c_str(), what);
+         "Could not read fault '%s' for its %s, keeping its recordings: unknown exception", id.fault_code.c_str(),
+         what);
     return {};
   }
   if (!deletes) {
     return {};
   }
-  return delete_recordings_of(change, fault_code);
+  return delete_recordings_of(change, id);
 }
 
-RemovalOutcome RosbagRetention::apply_status_action_if_current(StatusChange change, const std::string & fault_code) {
+RemovalOutcome RosbagRetention::apply_status_action_if_current(StatusChange change, const FaultId & id) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
   FactsCache cache;
-  const FaultFacts facts = fault_facts(*state, fault_code, cache);
+  const FaultFacts facts = fault_facts(*state, id, cache);
   const bool current = change == StatusChange::kHealed ? facts.status == kStatusHealed : facts.cleared;
-  if (!current || !change_deletes(*state, change, fault_code, cache)) {
+  if (!current || !change_deletes(*state, change, id, cache)) {
     return {};
   }
-  return delete_recordings_of(change, fault_code);
+  return delete_recordings_of(change, id);
 }
 
-RemovalOutcome RosbagRetention::delete_recordings_of(StatusChange change, const std::string & fault_code) {
+RemovalOutcome RosbagRetention::delete_recordings_of(StatusChange change, const FaultId & id) {
   // Advanced before the removal: a recording the code joined earlier loses its row at its store,
   // also when this removal throws.
   {
     std::lock_guard<std::mutex> generations_lock(generations_mutex_);
-    ++delete_generations_[fault_code];
+    ++delete_generations_[id];
   }
-  auto rows = storage_.get_rosbag_files(fault_code);
+  auto rows = storage_.get_rosbag_files(id);
   const auto skipped = std::remove_if(rows.begin(), rows.end(), [this](const RosbagFileInfo & row) {
     return is_protected(row.recording_id);
   });
@@ -1128,7 +1142,7 @@ RemovalOutcome RosbagRetention::delete_recordings_of(StatusChange change, const 
   rows.erase(skipped, rows.end());
   RosbagChangeSet changes;
   for (const auto & row : rows) {
-    changes.remove.push_back({row.fault_code, row.file_path});
+    changes.remove.push_back({row.fault_code, row.file_path, row.owner});
   }
   RemovalOutcome outcome =
       remove(rows, changes, change == StatusChange::kHealed ? RemovalReason::kHealed : RemovalReason::kCleared);
@@ -1136,18 +1150,18 @@ RemovalOutcome RosbagRetention::delete_recordings_of(StatusChange change, const 
   return outcome;
 }
 
-RemovalOutcome RosbagRetention::trim_to_caps(const std::vector<std::string> & fault_codes) {
+RemovalOutcome RosbagRetention::trim_to_caps(const std::vector<FaultId> & ids) {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
   FactsCache cache;
   // Read first, so a failed read throws here: cap_changes leaves a code it cannot read uncapped.
   if (state->mode == RetentionMode::kConfigured) {
-    for (const auto & code : fault_codes) {
-      fault_facts(*state, code, cache);
+    for (const auto & id : ids) {
+      fault_facts(*state, id, cache);
     }
   }
   std::unordered_map<std::string, std::string> recording_ids;
-  const RosbagChangeSet changes = cap_changes({}, *state, cache, false, recording_ids, fault_codes);
+  const RosbagChangeSet changes = cap_changes({}, *state, cache, false, recording_ids, ids);
   RemovalOutcome outcome;
   if (changes.remove.empty()) {
     return outcome;
@@ -1209,10 +1223,10 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
     if (rows.empty()) {
       return {};
     }
-    std::unordered_map<std::string, fd::FaultRecord> faults;
+    std::map<FaultId, fd::FaultRecord> faults;
     for (auto & fault : storage_.get_all_faults()) {
-      std::string code = fault.fault_code;
-      faults.emplace(std::move(code), std::move(fault));
+      FaultId fault_id{fault.fault_code, fault.owner};
+      faults.emplace(std::move(fault_id), std::move(fault));
     }
     size_t skipped = 0;
     for (const auto & row : rows) {
@@ -1221,7 +1235,7 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
         ++skipped;
         continue;
       }
-      const auto fault = faults.find(row.fault_code);
+      const auto fault = faults.find(id_of(row));
       if (fault == faults.end()) {
         continue;
       }
@@ -1239,7 +1253,7 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
       if (!age_exceeds(now_ns, fault->second.last_occurred_ns, limit)) {
         continue;
       }
-      changes.remove.push_back({row.fault_code, row.file_path});
+      changes.remove.push_back({row.fault_code, row.file_path, row.owner});
       freed_by_path.emplace(row.file_path, FreedRecording{row.file_path, id, reason});
     }
     log_protected("age sweep", skipped);
@@ -1293,7 +1307,7 @@ std::vector<RosbagRetention::SpaceCandidate> RosbagRetention::space_candidates(c
                                                                                size_t & skipped) {
   struct Ranked {
     SpaceCandidate candidate;
-    std::vector<std::string> codes;
+    std::vector<FaultId> codes;
     size_t age{0};
     RecordingRank rank;
     bool kept_first{false};
@@ -1313,8 +1327,8 @@ std::vector<RosbagRetention::SpaceCandidate> RosbagRetention::space_candidates(c
       ranked.push_back(std::move(entry));
     }
     auto & entry = ranked[known.first->second];
-    entry.candidate.links.push_back({row.fault_code, row.file_path});
-    entry.codes.push_back(row.fault_code);
+    entry.candidate.links.push_back({row.fault_code, row.file_path, row.owner});
+    entry.codes.push_back(id_of(row));
   }
 
   FactsCache cache;
@@ -1428,7 +1442,7 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
   return step;
 }
 
-bool RosbagRetention::has_space_candidate_for_fault(const std::string & fault_code,
+bool RosbagRetention::has_space_candidate_for_fault(const FaultId & id,
                                                     const std::set<std::string> & other_device_paths,
                                                     const std::set<std::string> & unremovable_paths,
                                                     const std::set<std::string> & missing_paths) {
@@ -1440,7 +1454,7 @@ bool RosbagRetention::has_space_candidate_for_fault(const std::string & fault_co
     int64_t limit = 0;
     if (state->mode == RetentionMode::kConfigured) {
       FactsCache cache;
-      limit = fault_facts(*state, fault_code, cache).priority;
+      limit = fault_facts(*state, id, cache).priority;
     }
     SpaceScope scope;
     scope.other_device_paths = other_device_paths;
@@ -1452,16 +1466,16 @@ bool RosbagRetention::has_space_candidate_for_fault(const std::string & fault_co
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
-         fault_code.c_str(), e.what());
+         id.fault_code.c_str(), e.what());
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: unknown exception",
-         fault_code.c_str());
+         id.fault_code.c_str());
   }
   return true;
 }
 
-std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<std::string> & fault_codes,
+std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<FaultId> & fault_codes,
                                                          const std::vector<uint8_t> & severities) noexcept {
   try {
     std::vector<int64_t> priorities(fault_codes.size(), 0);
@@ -1470,7 +1484,7 @@ std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<std::
       return priorities;
     }
     for (std::size_t i = 0; i < fault_codes.size(); ++i) {
-      priorities[i] = state->policy->resolve(fault_codes[i], severities[i]).priority;
+      priorities[i] = state->policy->resolve(fault_codes[i].fault_code, severities[i]).priority;
     }
     return priorities;
   } catch (...) {
@@ -1478,60 +1492,55 @@ std::vector<int64_t> RosbagRetention::capture_priorities(const std::vector<std::
   }
 }
 
-bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const std::string & fault_code,
-                                    FactsCache & cache) {
+bool RosbagRetention::clear_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache) {
   if (state.mode == RetentionMode::kDegraded) {
     return false;  // The rules are invalid: a delete taken from the defaults could remove kept history.
   }
   if (state.mode != RetentionMode::kConfigured) {
     return clear_decision(std::nullopt, limits_.max_bags_per_fault);
   }
-  const FaultFacts facts = fault_facts(state, fault_code, cache);
+  const FaultFacts facts = fault_facts(state, id, cache);
   return clear_decision(facts.on_cleared, facts.cap);
 }
 
-bool RosbagRetention::heal_deletes(const RetentionPolicyState & state, const std::string & fault_code,
-                                   FactsCache & cache) {
-  return state.mode == RetentionMode::kConfigured &&
-         fault_facts(state, fault_code, cache).on_healed == StatusAction::kDelete;
+bool RosbagRetention::heal_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache) {
+  return state.mode == RetentionMode::kConfigured && fault_facts(state, id, cache).on_healed == StatusAction::kDelete;
 }
 
-bool RosbagRetention::change_deletes(const RetentionPolicyState & state, StatusChange change,
-                                     const std::string & fault_code, FactsCache & cache) {
+bool RosbagRetention::change_deletes(const RetentionPolicyState & state, StatusChange change, const FaultId & id,
+                                     FactsCache & cache) {
   switch (change) {
     case StatusChange::kCleared:
-      return clear_deletes(state, fault_code, cache);
+      return clear_deletes(state, id, cache);
     case StatusChange::kHealed:
-      return heal_deletes(state, fault_code, cache);
+      return heal_deletes(state, id, cache);
     case StatusChange::kReclassified:
       return state.mode == RetentionMode::kConfigured &&
-             fault_facts(state, fault_code, cache).on_cleared == StatusAction::kDelete;
+             fault_facts(state, id, cache).on_cleared == StatusAction::kDelete;
   }
   return false;
 }
 
-bool RosbagRetention::row_still_wanted(const RetentionPolicyState & state, const std::string & fault_code,
-                                       FactsCache & cache) {
+bool RosbagRetention::row_still_wanted(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache) {
   try {
     // Absent is not cleared: only a fault the storage holds AND reports as cleared loses its row.
-    if (clear_deletes(state, fault_code, cache) && fault_facts(state, fault_code, cache).cleared) {
+    if (clear_deletes(state, id, cache) && fault_facts(state, id, cache).cleared) {
       return false;
     }
     // A capture that runs after a heal with delete joined after it: its generation cannot tell.
-    const bool healed_away =
-        heal_deletes(state, fault_code, cache) && fault_facts(state, fault_code, cache).status == kStatusHealed;
+    const bool healed_away = heal_deletes(state, id, cache) && fault_facts(state, id, cache).status == kStatusHealed;
     return !healed_away;
   } catch (const std::exception & e) {
-    warn_unreadable(state, fault_code, e.what(), cache);
+    warn_unreadable(state, id, e.what(), cache);
   } catch (...) {
-    warn_unreadable(state, fault_code, "unknown exception", cache);
+    warn_unreadable(state, id, "unknown exception", cache);
   }
   return true;
 }
 
-void RosbagRetention::warn_unreadable(const RetentionPolicyState & state, const std::string & fault_code,
-                                      const std::string & error, FactsCache & cache) {
-  auto & facts = cache[fault_code];
+void RosbagRetention::warn_unreadable(const RetentionPolicyState & state, const FaultId & id, const std::string & error,
+                                      FactsCache & cache) {
+  auto & facts = cache[id];
   if (facts.warned) {
     return;
   }
@@ -1544,17 +1553,17 @@ void RosbagRetention::warn_unreadable(const RetentionPolicyState & state, const 
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read fault '%s' before storing its bag; this store keeps its row, removes none of its "
          "recordings and, over the quota, evicts nothing: %s",
-         fault_code.c_str(), error.c_str());
+         id.fault_code.c_str(), error.c_str());
   } else {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' before storing its bag, keeping its row: %s", fault_code.c_str(), error.c_str());
+         "Could not read fault '%s' before storing its bag, keeping its row: %s", id.fault_code.c_str(), error.c_str());
   }
 }
 
 RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> & rows,
                                              const RetentionPolicyState & state, FactsCache & cache, bool store_logs,
                                              std::unordered_map<std::string, std::string> & recording_ids,
-                                             const std::vector<std::string> & trim_codes) {
+                                             const std::vector<FaultId> & trim_codes) {
   for (const auto & row : rows) {
     recording_ids.emplace(row.file_path, row.recording_id);
   }
@@ -1575,14 +1584,14 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
     bool stored;
     bool incoming;
   };
-  std::vector<std::string> codes;
+  std::vector<FaultId> codes;
   codes.reserve(rows.size() + trim_codes.size());
   for (const auto & row : rows) {
-    codes.push_back(row.fault_code);
+    codes.push_back(id_of(row));
   }
   codes.insert(codes.end(), trim_codes.begin(), trim_codes.end());
-  std::set<std::pair<std::string, std::string>> dropped;
-  std::set<std::string> done;
+  std::set<std::pair<FaultId, std::string>> dropped;
+  std::set<FaultId> done;
   size_t skipped = 0;
   for (const auto & code : codes) {
     if (!done.insert(code).second) {
@@ -1610,8 +1619,8 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
       keep_first = facts.keep_first && cap >= 2;
       if (facts.keep_first && !keep_first && store_logs) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
-             "keep_first of fault '%s' is ignored: its max_bags is %zu, and keep_first needs 2 or more", code.c_str(),
-             cap);
+             "keep_first of fault '%s' is ignored: its max_bags is %zu, and keep_first needs 2 or more",
+             code.fault_code.c_str(), cap);
       }
     }
     if (cap == 0) {
@@ -1632,7 +1641,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
     // The first link the cap counts, read before the change: an upsert of it does not make another one first.
     const std::string first_path = keep_first && !candidates.empty() ? candidates.front().file_path : std::string();
     for (const auto & row : rows) {
-      if (row.fault_code != code) {
+      if (id_of(row) != code) {
         continue;
       }
       auto same_link = std::find_if(candidates.begin(), candidates.end(), [&row](const Candidate & c) {
@@ -1663,7 +1672,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
         continue;
       }
       if (candidate.stored) {
-        changes.remove.push_back({code, candidate.file_path});
+        changes.remove.push_back({code.fault_code, candidate.file_path, code.owner});
       }
       if (candidate.incoming) {
         dropped.emplace(code, candidate.file_path);
@@ -1676,7 +1685,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
     log_protected("cap", skipped);
   }
   for (const auto & row : rows) {
-    if (dropped.count({row.fault_code, row.file_path}) == 0) {
+    if (dropped.count({id_of(row), row.file_path}) == 0) {
       changes.insert.push_back(row);
     }
   }

@@ -73,8 +73,8 @@ enum class RemovalReason {
 /// limit of 0 or less are never over.
 bool age_exceeds(int64_t now_ns, int64_t last_failed_ns, int64_t limit_sec);
 
-/// Per fault code, the delete generation the code read at its latest confirmation into a recording.
-using DeleteGenerations = std::unordered_map<std::string, uint64_t>;
+/// Per fault record, the delete generation the record read at its latest confirmation into a recording.
+using DeleteGenerations = std::map<FaultId, uint64_t>;
 
 /// A directory no row names any more: the caller removes it and logs the removal.
 struct FreedRecording {
@@ -147,6 +147,7 @@ struct DeleteDecision {
   std::vector<RosbagFileInfo> rows;             ///< With kDelete: every row of the recording
   std::vector<std::string> fault_codes;         ///< With kDelete and kFaultActive: the linked codes, each once
   std::vector<std::string> active_fault_codes;  ///< With kFaultActive: the linked codes neither CLEARED nor HEALED
+  std::vector<FaultId> fault_ids;               ///< With kDelete and kFaultActive: the linked records, each once
 };
 
 /// The removal of a decided delete (RosbagRetention::delete_recording).
@@ -285,12 +286,12 @@ class RosbagRetention {
   /// eviction would free, plus @p reserve_bytes is over the quota. A failed read admits it.
   /// @p pending lists recordings closed but not stored yet (path, estimated bytes). Each counts only
   /// while no stored row names its path, which is known only under the mutex.
-  bool admits_new_recording(const std::string & fault_code, size_t reserve_bytes,
+  bool admits_new_recording(const FaultId & id, size_t reserve_bytes,
                             const std::vector<std::pair<std::string, size_t>> & pending = {});
 
   /// Store the rows of one recording. In one hold of the mutex: drop the rows of faults whose
   /// delete generation moved since @p joined and of faults the storage holds as cleared with a
-  /// deleting clear or as healed with a deleting heal, apply the per-fault cap together with the
+  /// deleting clear or as healed with a deleting heal, apply the per-record cap together with the
   /// insert. Then the quota, outside the hold, so a clear never waits for a sweep. With rules the
   /// cap of each fault code is its rule's max_bags and keep_first, and the hold also decides the
   /// quota: it may drop the new recording, and the evictions it picks by priority run after it. A
@@ -304,7 +305,7 @@ class RosbagRetention {
   /// The delete generation of @p fault_code: how many deleting clears, heals and startup
   /// reclassifications it had in this process. A code reads it when it joins a recording.
   /// Takes only the generation lock, so it never waits for a store in progress.
-  uint64_t delete_generation(const std::string & fault_code);
+  uint64_t delete_generation(const FaultId & id);
 
   /// Evict whole recordings, oldest first, until the total is at or under @p max_bytes. Never
   /// evicts @p keep_recording_id or a protected recording. Holds the mutex only to copy the protection: each
@@ -323,18 +324,18 @@ class RosbagRetention {
   /// without a read.
   /// @throws the storage failure of the removal, with the generation already advanced; no row
   ///         changed then, except with RosbagCommitInDoubt: the rows may be gone
-  RemovalOutcome on_fault_cleared(const std::string & fault_code);
+  RemovalOutcome on_fault_cleared(const FaultId & id);
 
   /// The heal of @p fault_code: as on_fault_cleared(), deciding on the on_healed of the fault's rule
   /// in kConfigured, with RemovalReason::kHealed. Without valid rules it keeps, without a read.
   /// @throws as on_fault_cleared()
-  RemovalOutcome on_fault_healed(const std::string & fault_code);
+  RemovalOutcome on_fault_healed(const FaultId & id);
 
   /// A fault the startup turned from HEALED into CLEARED: as on_fault_cleared(), but only an
   /// on_cleared: delete its rule sets in kConfigured deletes. The clear default does not apply;
   /// without valid rules it keeps, without a read.
   /// @throws as on_fault_cleared()
-  RemovalOutcome on_startup_reclassified(const std::string & fault_code);
+  RemovalOutcome on_startup_reclassified(const FaultId & id);
 
   /// The status action of @p change on @p fault_code, only while the storage holds the fault in the
   /// status of @p change (CLEARED, or HEALED for kHealed). Re-reads the fault, then decides and
@@ -342,14 +343,14 @@ class RosbagRetention {
   /// status, or no such fault: nothing removed, the generation unchanged. The caller holds the core
   /// mutex, so no status change runs between the read and the removal.
   /// @throws a storage failure; no row changed then, except with RosbagCommitInDoubt
-  RemovalOutcome apply_status_action_if_current(StatusChange change, const std::string & fault_code);
+  RemovalOutcome apply_status_action_if_current(StatusChange change, const FaultId & id);
 
-  /// Apply each code's current cap (max_bags, keep_first) to its stored recordings, as a store
-  /// applies it, in one change set: a protected recording is neither counted nor removed. The freed
-  /// directories carry RemovalReason::kCap.
+  /// Apply the current cap (max_bags, keep_first) of each record of @p ids to its stored recordings,
+  /// as a store applies it, in one change set: a protected
+  /// recording is neither counted nor removed. The freed directories carry RemovalReason::kCap.
   /// @throws a storage failure, a fault read included; no row changed then, except with
   ///         RosbagCommitInDoubt
-  RemovalOutcome trim_to_caps(const std::vector<std::string> & fault_codes);
+  RemovalOutcome trim_to_caps(const std::vector<FaultId> & ids);
 
   /// Remove every row of a recording whose directory is gone.
   /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
@@ -382,14 +383,14 @@ class RosbagRetention {
   /// it: a recording at most at the priority of the fault's rule, not in @p other_device_paths,
   /// @p unremovable_paths or @p missing_paths. One policy snapshot gives the priority and the order. A
   /// failed read answers true with one WARN. Never throws.
-  bool has_space_candidate_for_fault(const std::string & fault_code, const std::set<std::string> & other_device_paths,
+  bool has_space_candidate_for_fault(const FaultId & id, const std::set<std::string> & other_device_paths,
                                      const std::set<std::string> & unremovable_paths,
                                      const std::set<std::string> & missing_paths);
 
   /// Priorities of captures of @p fault_codes with @p severities in the capture queue, in order: the
   /// priority of each one's rule, all from one policy snapshot. 0 unless kConfigured. No storage
   /// call, no mutex, no log. Empty only when the result cannot be allocated.
-  std::vector<int64_t> capture_priorities(const std::vector<std::string> & fault_codes,
+  std::vector<int64_t> capture_priorities(const std::vector<FaultId> & ids,
                                           const std::vector<uint8_t> & severities) noexcept;
 
  private:
@@ -402,7 +403,7 @@ class RosbagRetention {
   struct RecordingRank;
   struct QuotaDecision;
   struct SpaceCandidate;
-  using FactsCache = std::unordered_map<std::string, FaultFacts>;
+  using FactsCache = std::map<FaultId, FaultFacts>;
 
   /// The store without rules: quota eviction oldest first. Releases @p lock, held on entry, before the quota.
   StoreOutcome store_oldest_first(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state,
@@ -427,18 +428,16 @@ class RosbagRetention {
   /// storage does not hold counts as cleared with severity INFO. Without a policy the rule is the
   /// built-in one.
   /// @throws a storage failure, also for a read that failed earlier with the same @p cache
-  FaultFacts fault_facts(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+  FaultFacts fault_facts(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
   /// The rank of a recording from the faults its rows link.
-  RecordingRank rank_of(const RetentionPolicyState & state, const std::vector<std::string> & fault_codes,
-                        FactsCache & cache);
+  RecordingRank rank_of(const RetentionPolicyState & state, const std::vector<FaultId> & ids, FactsCache & cache);
 
   /// Whether @p path is the first recording of one of @p fault_codes whose rule keeps the first.
   /// @p first_path_by_code holds the first path of each code, from the rows before the decision.
   /// @throws a failure of a fault read
-  bool kept_first(const RetentionPolicyState & state, const std::string & path,
-                  const std::vector<std::string> & fault_codes,
-                  const std::map<std::string, std::string> & first_path_by_code, FactsCache & cache);
+  bool kept_first(const RetentionPolicyState & state, const std::string & path, const std::vector<FaultId> & ids,
+                  const std::map<FaultId, std::string> & first_path_by_id, FactsCache & cache);
 
   /// The priority of a stored recording under @p state: the highest priority of the faults it is linked to.
   /// Unset when no row names it. Expects mutex_ held.
@@ -454,7 +453,7 @@ class RosbagRetention {
 
   /// The first recording of each fault code among @p rows (read oldest first) that are not protected: what
   /// keep_first keeps in the eviction order. Expects mutex_ held.
-  std::map<std::string, std::string> first_paths(const std::vector<RosbagFileInfo> & rows) const;
+  std::map<FaultId, std::string> first_paths(const std::vector<RosbagFileInfo> & rows) const;
 
   /// Whether protect_recordings() or protect_all_recordings() holds @p recording_id. Expects mutex_ held.
   bool is_protected(const std::string & recording_id) const;
@@ -488,39 +487,38 @@ class RosbagRetention {
 
   /// Whether a clear of @p fault_code deletes its recordings (on_fault_cleared). Expects mutex_ held.
   /// @throws a failure of the fault read
-  bool clear_deletes(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+  bool clear_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
   /// Whether a heal of @p fault_code deletes its recordings (on_fault_healed). Expects mutex_ held.
   /// @throws a failure of the fault read
-  bool heal_deletes(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+  bool heal_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
   /// Whether @p change of @p fault_code deletes its recordings. Expects mutex_ held.
   /// @throws a failure of the fault read
-  bool change_deletes(const RetentionPolicyState & state, StatusChange change, const std::string & fault_code,
-                      FactsCache & cache);
+  bool change_deletes(const RetentionPolicyState & state, StatusChange change, const FaultId & id, FactsCache & cache);
 
   /// on_fault_cleared(), on_fault_healed() and on_startup_reclassified().
-  RemovalOutcome on_status_change(StatusChange change, const std::string & fault_code);
+  RemovalOutcome on_status_change(StatusChange change, const FaultId & id);
 
   /// Advance the delete generation of @p fault_code and remove every row of it. Expects mutex_ held.
   /// @throws the storage failure of the removal, with the generation already advanced
-  RemovalOutcome delete_recordings_of(StatusChange change, const std::string & fault_code);
+  RemovalOutcome delete_recordings_of(StatusChange change, const FaultId & id);
 
   /// Whether a clear deletes: @p on_cleared when set, else auto_cleanup with a cap of exactly 1.
   bool clear_decision(const std::optional<StatusAction> & on_cleared, size_t cap) const;
 
   /// Takes generations_mutex_.
-  uint64_t generation_of(const std::string & fault_code) const;
+  uint64_t generation_of(const FaultId & id) const;
 
   /// Log a failed read of @p fault_code once per @p cache: the row check and the cap of one store
   /// share the line.
-  void warn_unreadable(const RetentionPolicyState & state, const std::string & fault_code, const std::string & error,
+  void warn_unreadable(const RetentionPolicyState & state, const FaultId & id, const std::string & error,
                        FactsCache & cache);
 
   /// Whether a fault keeps its row: false only when the storage holds it as cleared and its clear
   /// deletes its recordings, or as healed and its heal deletes them. A fault that cannot be read
   /// keeps its row.
-  bool row_still_wanted(const RetentionPolicyState & state, const std::string & fault_code, FactsCache & cache);
+  bool row_still_wanted(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
   /// The insert and the per-fault cap removals of @p rows, as one change set. The codes of @p rows
   /// and then @p trim_codes are capped, each once. In kConfigured each fault code takes the cap of
@@ -532,7 +530,7 @@ class RosbagRetention {
   RosbagChangeSet cap_changes(const std::vector<RosbagFileInfo> & rows, const RetentionPolicyState & state,
                               FactsCache & cache, bool store_logs,
                               std::unordered_map<std::string, std::string> & recording_ids,
-                              const std::vector<std::string> & trim_codes = {});
+                              const std::vector<FaultId> & trim_ids = {});
 
   /// Quota eviction, without the mutex: @p protection is the copy read under it. @p out holds what was applied, also
   /// when this throws.
@@ -551,8 +549,8 @@ class RosbagRetention {
   std::mutex mutex_;
   /// Leaf lock of delete_generations_, taken alone or under mutex_.
   mutable std::mutex generations_mutex_;
-  /// One entry per fault code that had a delete action. Guarded by generations_mutex_; only looked up by code.
-  std::unordered_map<std::string, uint64_t> delete_generations_;
+  /// One entry per fault record that had a delete action. Guarded by generations_mutex_; only looked up by id.
+  std::map<FaultId, uint64_t> delete_generations_;
   /// Recordings no removal decision removes. Guarded by mutex_.
   std::unordered_set<std::string> protected_;
   /// Set by protect_all_recordings(). Guarded by mutex_.

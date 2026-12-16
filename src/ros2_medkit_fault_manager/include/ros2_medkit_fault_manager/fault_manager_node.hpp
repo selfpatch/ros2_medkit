@@ -285,7 +285,7 @@ class FaultManagerNode : public rclcpp::Node {
   void on_confirmed(const std::string & fault_code, std::chrono::steady_clock::time_point committed_at);
 
   /// The core could not read the result of a report: the timer reads the status of this fault before it reports.
-  void on_confirm_candidate(const std::string & fault_code);
+  void on_confirm_candidate(const FaultId & id);
 
   /// Whether a clear of @p code that auto-cleared @p auto_cleared clears the own fault @p own_code.
   static bool clear_covers(const char * own_code, const std::string & code,
@@ -317,13 +317,14 @@ class FaultManagerNode : public rclcpp::Node {
   /// @param fault The fault data associated with this event
   void publish_fault_event(const std::string & event_type, const fd::FaultRecord & fault);
 
-  /// Queue the snapshot and rosbag capture of a confirmed fault with its severity on the capture pool. The core
+  /// Queue the snapshot and rosbag capture of a confirmed record with its severity on the capture pool. The core
   /// calls it through the capture hooks after its cooldown check.
-  core::CaptureResult enqueue_capture(const std::string & fault_code, uint8_t severity);
+  core::CaptureResult enqueue_capture(const FaultId & id, uint8_t severity);
 
   /// Append a fault state-transition to the audit log through the core.
   /// @param transition One of the kTransition* constants.
   /// @param fault The fault state at the time of the transition.
+  /// @param id The record that moved.
   /// @param source_id The reporting source that drove the transition.
   /// @param occurred_at_ns Wall-clock timestamp of the transition.
   void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
@@ -349,8 +350,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// is registered, then only on the worker.
   std::optional<int64_t> periodic_interval_sec_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr retention_params_handle_;
-  /// Codes recorded under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
-  std::set<std::string> retention_candidates_;
+  /// Records noted under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
+  std::set<FaultId> retention_candidates_;
   /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
   bool retention_reraise_{false};
   /// Steady-clock time of the last successful clear of the own fault, directly or with its root cause, also when
