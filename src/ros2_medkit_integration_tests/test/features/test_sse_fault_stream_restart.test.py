@@ -57,6 +57,7 @@ BASE_URL = f'http://localhost:{PORT}{API_BASE_PATH}'
 BEFORE_CODE = 'SSE_RESTART_BEFORE'
 DOWNTIME_CODE = 'SSE_RESTART_DURING_DOWNTIME'
 AFTER_CODE = 'SSE_RESTART_AFTER'
+QUIET_DOWNTIME_CODE = 'SSE_RESTART_QUIET_DOWNTIME'
 SOURCE_ID = '/sse_restart/reporter'
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
@@ -245,8 +246,6 @@ class TestSseFaultStreamRestart(unittest.TestCase):
             reset = json.loads(frames[0]['data'])
             self.assertEqual(reset['reason'], 'id_unknown', reset)
             self.assertIsNotNone(resumed.find(AFTER_CODE), frames)
-            self.assertGreater(int(frames[-1]['id']), int(old_id),
-                               'restarted run ids must sit above the old run ids')
 
             # What the reset tells the client to do recovers the downtime fault.
             faults = requests.get(f'{BASE_URL}/faults', timeout=10).json()['items']
@@ -255,6 +254,57 @@ class TestSseFaultStreamRestart(unittest.TestCase):
             # The gateway says why it reset, once, for that reconnect.
             log = second.output()
             self.assertIn(f'cannot resume from Last-Event-ID {old_id}', log, log[-2000:])
+        finally:
+            second.kill()
+
+    def test_quiet_client_reconnect_after_restart_gets_stream_reset(self):
+        """A client that never got an event still has a cursor.
+
+        It connects without Last-Event-ID and gets only the id-only block, the
+        gateway restarts and a fault confirms while it is down. Reconnecting
+        with the block's id gets the reset; without the block it would have
+        reconnected with no header and replayed an empty buffer, unwarned.
+        """
+        first = _Gateway()
+        try:
+            self.assertTrue(first.wait_healthy(FAULT_TIMEOUT * 2),
+                            'first gateway never healthy')
+            stream = _Stream()
+            try:
+                deadline = time.monotonic() + FAULT_TIMEOUT
+                while time.monotonic() < deadline and not stream.frames:
+                    time.sleep(0.1)
+                frames = list(stream.frames)
+            finally:
+                stream.close()
+        finally:
+            first.kill()
+
+        self.assertTrue(frames, 'a stream without Last-Event-ID sent no id-only block')
+        self.assertEqual(set(frames[0]), {'id'},
+                         f'the opening block must hold only an id: {frames}')
+        cursor = frames[0]['id']
+
+        self._report(QUIET_DOWNTIME_CODE)
+
+        second = _Gateway()
+        try:
+            self.assertTrue(second.wait_healthy(FAULT_TIMEOUT * 2),
+                            'restarted gateway never healthy')
+            resumed = _Stream(last_event_id=cursor)
+            try:
+                deadline = time.monotonic() + FAULT_TIMEOUT
+                while time.monotonic() < deadline and not resumed.frames:
+                    time.sleep(0.1)
+                frames = list(resumed.frames)
+            finally:
+                resumed.close()
+
+            self.assertTrue(frames, 'the reconnect sent nothing')
+            self.assertEqual(frames[0].get('event'), 'stream_reset', frames)
+            self.assertEqual(json.loads(frames[0]['data'])['reason'], 'id_unknown', frames)
+            faults = requests.get(f'{BASE_URL}/faults', timeout=10).json()['items']
+            self.assertIn(QUIET_DOWNTIME_CODE, [f['fault_code'] for f in faults])
         finally:
             second.kill()
 

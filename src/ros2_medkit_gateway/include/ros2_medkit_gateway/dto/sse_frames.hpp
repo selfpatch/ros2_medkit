@@ -75,13 +75,17 @@ inline constexpr std::string_view dto_name<SubscriptionEventFrame> = "Subscripti
 // Built by TriggerManager (core/managers/trigger_manager.cpp), drained by
 // TriggerHandlers::sse_trigger_events.
 //
-// No `error` member, unlike the subscription frame: a trigger frame is only
-// produced when the condition fired, so there is no failed-sample case to
-// report. An idle stream sends `:keepalive` comment lines instead.
+// Exactly one of `payload` / `error` is present per frame. A fired condition
+// gives `payload`. `error` reports lost events (vendor_code
+// `x-medkit-events-lost`; built by TriggerManager::events_lost_frame, sent by
+// TriggerHandlers::sse_trigger_events): the pending queue overflowed, the
+// client's Last-Event-ID is not the newest event of this trigger's stream (a
+// gateway restart), or another connection on the trigger took events. An idle stream sends `:keepalive` comment lines.
 // -----------------------------------------------------------------------------
 struct TriggerEventFrame {
   std::string timestamp;
-  nlohmann::json payload;
+  std::optional<nlohmann::json> payload;
+  std::optional<GenericError> error;
 };
 
 template <>
@@ -89,7 +93,13 @@ inline constexpr auto dto_fields<TriggerEventFrame> =
     std::make_tuple(field("timestamp", &TriggerEventFrame::timestamp, "Fire time, ISO 8601 UTC."),
                     field("payload", &TriggerEventFrame::payload,
                           "The observed resource's value at the moment the condition fired - the whole value, not the "
-                          "`path` sub-document the condition was evaluated against."));
+                          "`path` sub-document the condition was evaluated against. Absent when `error` is present."),
+                    field("error", &TriggerEventFrame::error,
+                          "Events were lost. Absent when `payload` is present. `error_code` is `vendor-error`, "
+                          "`vendor_code` `x-medkit-events-lost`, and `message` says how: more events fired than the "
+                          "queue holds before the client read them, or the client's Last-Event-ID is not the newest "
+                          "event of this trigger's stream (the gateway restarted, or a connection that dropped had "
+                          "taken them). The frame has no `id:`; the stream stays open."));
 
 template <>
 inline constexpr std::string_view dto_name<TriggerEventFrame> = "TriggerEventFrame";

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -32,6 +33,7 @@
 #include <tl/expected.hpp>
 
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/core/transports/data_item_source.hpp"
 #include "ros2_medkit_gateway/core/transports/topic_subscription_transport.hpp"
@@ -141,6 +143,35 @@ class TriggerManager {
   /// Consume the pending event for SSE delivery. Returns nullopt if no event.
   std::optional<nlohmann::json> consume_pending_event(const std::string & trigger_id);
 
+  /// An event consumed for a stream, with the stream id it was given.
+  struct StreamEvent {
+    uint64_t id;
+    nlohmann::json frame;
+  };
+
+  /// Consume the oldest pending event and give it the trigger's next stream
+  /// id. Ids start at a random point for each trigger in each run (see
+  /// draw_first_stream_id), so a cursor from an earlier run is unknown here.
+  /// Returns nullopt if no event.
+  std::optional<StreamEvent> consume_stream_event(const std::string & trigger_id);
+
+  /// Id of the newest event consumed for a stream: the Last-Event-ID of a
+  /// client that has everything. Before any event, the id just below the
+  /// first one. nullopt if the trigger does not exist.
+  std::optional<uint64_t> newest_stream_id(const std::string & trigger_id);
+
+  /// How many events were dropped from the pending queue (it holds
+  /// kMaxPendingEvents) since the last call, and reset the count to 0.
+  uint64_t take_lost_events(const std::string & trigger_id);
+
+  /// The TriggerEventFrame that reports lost events: `timestamp` (now) and
+  /// `error` {error_code vendor-error, vendor_code x-medkit-events-lost,
+  /// message}, no `payload`.
+  static nlohmann::json events_lost_frame(const std::string & message);
+
+  /// Capacity of a trigger's pending queue (TriggerState::kMaxPendingEvents).
+  static constexpr size_t kMaxPendingEventsPerTrigger = 100;
+
   // --- Callbacks ------------------------------------------------------------
 
   /// Callback invoked when a trigger is removed.
@@ -236,8 +267,14 @@ class TriggerManager {
     /// "not discovered yet" and there is nothing to conclude.
     std::atomic<bool> entity_seen{true};
     std::deque<nlohmann::json> pending_events;
-    static constexpr size_t kMaxPendingEvents = 100;
+    static constexpr size_t kMaxPendingEvents = kMaxPendingEventsPerTrigger;
     std::atomic<uint64_t> event_counter{0};
+    /// Events pending_events dropped when full, not yet reported to a stream.
+    /// Guarded by mtx.
+    uint64_t lost_events{0};
+    /// Stream id of the newest event consumed (see consume_stream_event),
+    /// random per trigger and run. Guarded by mtx.
+    uint64_t newest_stream_id{draw_first_stream_id() - 1};
   };
 
   /// Generate the next trigger ID.

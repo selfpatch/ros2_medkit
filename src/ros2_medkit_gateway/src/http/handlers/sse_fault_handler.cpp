@@ -36,6 +36,7 @@
 #include "ros2_medkit_gateway/core/faults/fault_json.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/http/detail/primitives.hpp"
 
@@ -76,20 +77,18 @@ SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClient
 
 SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
                                  std::chrono::milliseconds keepalive_interval)
-  : SSEFaultHandler(ctx, std::move(client_tracker), keepalive_interval, std::chrono::system_clock::now()) {
+  : SSEFaultHandler(ctx, std::move(client_tracker), keepalive_interval, draw_first_event_id()) {
 }
 
-uint64_t SSEFaultHandler::first_event_id_at(std::chrono::system_clock::time_point started_at) {
-  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(started_at.time_since_epoch()).count();
-  return us > 0 ? static_cast<uint64_t>(us) : 1;
+uint64_t SSEFaultHandler::draw_first_event_id() {
+  return draw_first_stream_id();
 }
 
 SSEFaultHandler::SSEFaultHandler(HandlerContext & ctx, std::shared_ptr<SSEClientTracker> client_tracker,
-                                 std::chrono::milliseconds keepalive_interval,
-                                 std::chrono::system_clock::time_point started_at)
+                                 std::chrono::milliseconds keepalive_interval, uint64_t first_event_id)
   : ctx_(ctx)
   , client_tracker_(std::move(client_tracker))
-  , first_event_id_(first_event_id_at(started_at))
+  , first_event_id_(first_event_id)
   , next_event_id_(first_event_id_)
   , keepalive_interval_(keepalive_interval > std::chrono::milliseconds::zero()
                             ? keepalive_interval
@@ -412,24 +411,6 @@ void SSEFaultHandler::enqueue(QueuedEvent queued) {
                    fault_code.c_str(), event_id);
 }
 
-namespace {
-
-/// Parse the Last-Event-ID header; absent / malformed values map to 0 so the
-/// client receives every buffered event on connect. Digits only: std::stoull
-/// alone would accept "-1" and wrap it to UINT64_MAX.
-uint64_t parse_last_event_id(std::string_view value) {
-  if (value.empty() || value.find_first_not_of("0123456789") != std::string_view::npos) {
-    return 0;
-  }
-  try {
-    return std::stoull(std::string(value));
-  } catch (...) {
-    return 0;  // out of range
-  }
-}
-
-}  // namespace
-
 void SSEFaultHandler::note_progress_locked(const std::shared_ptr<ClientCursor> & cursor, uint64_t delivered_id) {
   cursor->last_delivered = std::max(cursor->last_delivered, delivered_id);
 }
@@ -443,7 +424,8 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
   // - above the newest id: not issued by this run. Kept as the cursor, it
   //   would leave collect_pending permanently empty (a blind stream) and seed
   //   the delivery watermark with an id nobody was ever sent.
-  // - below first_event_id_ - 1: issued by an earlier run. Everything since,
+  // - below first_event_id_ - 1: not issued by this run either, so an earlier
+  //   run's (whose ids start at an unrelated random point). Everything since,
   //   the downtime included, is gone.
   // - below an event the buffer has removed for good (newest_lost_id_): the
   //   client never got it. Not "below the oldest buffered event - 1": the
@@ -455,7 +437,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
   // the replay still delivers every transition that is left, e.g. the faults
   // that confirmed after a restart.
   auto cursor = std::make_shared<ClientCursor>();
-  std::string reset_frame;
+  std::string opening_frame;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     // Read under the lock that claims ids and appends, so newest and oldest
@@ -474,12 +456,22 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       // replayed: the client re-reads GET /faults, which covers them, and a
       // cursor below the loss would get this reset again on every reconnect.
       const uint64_t resume_id = std::max(oldest_id - 1, newest_lost_id_);
-      reset_frame = format_reset_frame(resume_id, from_this_run ? "events_evicted" : "id_unknown");
+      opening_frame = format_reset_frame(resume_id, from_this_run ? "events_evicted" : "id_unknown");
       MEDKIT_LOG_INFO(HandlerContext::logger(),
                       "SSE fault client cannot resume from Last-Event-ID %" PRIu64 " (buffered %" PRIu64 "..%" PRIu64
                       "); sending stream_reset",
                       initial_last_event_id, oldest_id, newest_id);
       initial_last_event_id = resume_id;
+    } else if (initial_last_event_id == 0 && oldest_id > 1) {
+      // No cursor yet. A client on a quiet robot may get only keepalives from
+      // here on; without an id it would reconnect after a restart with no
+      // Last-Event-ID and get a silent empty replay instead of the reset.
+      // An id-only block gives it one and fires no event in an EventSource:
+      // the id just before the first frame replayed (the newest id when the
+      // buffer is empty). Not raised to newest_lost_id_: a client that drops
+      // before the first frame then gets a reset it did not strictly need,
+      // where a higher id would skip buffered events below the loss unseen.
+      opening_frame = "id: " + std::to_string(oldest_id - 1) + "\n\n";
     }
     cursor->last_delivered = initial_last_event_id;
     clients_.push_back(cursor);
@@ -511,7 +503,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
     peer_relay_->acquire();
   }
 
-  return [this, cursor, unregister, relay_peers, tls_fd, reset_frame = std::move(reset_frame),
+  return [this, cursor, unregister, relay_peers, tls_fd, opening_frame = std::move(opening_frame),
           last_event_id = initial_last_event_id](httplib::DataSink & sink) mutable -> bool {
     // Formatting happens under the lock, writing does not: the buffer now
     // erases from the middle to coalesce, so holding an iterator across a
@@ -559,12 +551,13 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
       return true;
     };
 
-    // A client that cannot resume learns it before anything else.
-    if (!reset_frame.empty()) {
-      if (!sink.write(reset_frame.data(), reset_frame.size())) {
+    // Before anything else: the reset for a client that cannot resume, or the
+    // id-only block for a client that has no cursor yet.
+    if (!opening_frame.empty()) {
+      if (!sink.write(opening_frame.data(), opening_frame.size())) {
         return false;
       }
-      reset_frame.clear();
+      opening_frame.clear();
     }
 
     // First, send any buffered events the client missed (for reconnection)

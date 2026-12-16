@@ -304,7 +304,16 @@ void SSEStreamProxy::reader_loop() {
               std::string event_block = buffer.substr(pos, boundary - pos + 1);
               pos = boundary + boundary_len;
 
-              auto events = parse_sse_data(event_block, peer_name_);
+              // An id-only block (no data) yields no event but still moves
+              // the cursor: a gateway opens a stream without Last-Event-ID
+              // with one, and without it a relay to a quiet peer would have
+              // no cursor and reconnect after a peer restart unwarned.
+              std::string block_id;
+              auto events = parse_sse_data(event_block, peer_name_, &block_id);
+              if (events.empty() && !block_id.empty()) {
+                std::lock_guard<std::mutex> lock(cursor_mutex_);
+                last_event_id_ = block_id;
+              }
               for (const auto & event : events) {
                 // Recorded before dispatch, so a callback that throws still
                 // leaves the resume point at the last event actually received.
@@ -382,7 +391,8 @@ void SSEStreamProxy::reader_loop() {
   finished_cv_.notify_all();
 }
 
-std::vector<StreamEvent> SSEStreamProxy::parse_sse_data(const std::string & raw, const std::string & peer) {
+std::vector<StreamEvent> SSEStreamProxy::parse_sse_data(const std::string & raw, const std::string & peer,
+                                                        std::string * last_id) {
   std::vector<StreamEvent> events;
 
   if (raw.empty()) {
@@ -455,6 +465,9 @@ std::vector<StreamEvent> SSEStreamProxy::parse_sse_data(const std::string & raw,
       has_data = true;
     } else if (field == "id") {
       current_id = value;
+      if (last_id != nullptr) {
+        *last_id = value;
+      }
     }
     // "retry" and unknown fields are ignored
   }

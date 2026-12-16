@@ -132,9 +132,16 @@ class SSEStreamProxy : public StreamProxy {
    *
    * @param raw Raw SSE text data
    * @param peer Peer name to set on each parsed event
+   * @param last_id If given, set to the value of the last `id:` field in raw,
+   *        also of a block with no `data:` (which yields no event). Left
+   *        unchanged when raw has no `id:` field. Per the SSE spec such a
+   *        block still sets the stream's last event id: a gateway opens a
+   *        stream without Last-Event-ID with one, so the relay has a cursor
+   *        before the peer sends any event.
    * @return Vector of parsed StreamEvent objects
    */
-  static std::vector<StreamEvent> parse_sse_data(const std::string & raw, const std::string & peer);
+  static std::vector<StreamEvent> parse_sse_data(const std::string & raw, const std::string & peer,
+                                                 std::string * last_id = nullptr);
 
  private:
   /// Background thread loop that connects and reads SSE events

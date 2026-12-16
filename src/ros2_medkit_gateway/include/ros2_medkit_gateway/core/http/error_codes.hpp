@@ -122,6 +122,11 @@ constexpr const char * ERR_X_MEDKIT_COLD_WAIT_CAP_EXCEEDED = "x-medkit-cold-wait
 /// status: the stream stays open and the next tick is retried.
 constexpr const char * ERR_X_MEDKIT_RESOURCE_SAMPLE_FAILED = "x-medkit-resource-sample-failed";
 
+/// A trigger event stream lost events: its pending queue overflowed, or the
+/// client's Last-Event-ID is not the stream's newest event. Delivered inside
+/// an SSE frame's `error` object, never as an HTTP status.
+constexpr const char * ERR_X_MEDKIT_EVENTS_LOST = "x-medkit-events-lost";
+
 /// Software update package not found
 constexpr const char * ERR_X_MEDKIT_UPDATE_NOT_FOUND = "x-medkit-update-not-found";
 

@@ -554,6 +554,68 @@ TEST(SSEStreamProxyIntegration, a_resumed_stream_sends_the_last_event_id) {
   EXPECT_EQ(proxy.last_event_id(), "12");
 }
 
+TEST(StreamProxy, parse_sse_reports_the_id_of_a_block_with_no_data) {
+  std::string last_id = "unchanged";
+  auto events = SSEStreamProxy::parse_sse_data("id: 41\n\n", "peer_g", &last_id);
+  EXPECT_TRUE(events.empty());
+  EXPECT_EQ(last_id, "41");
+
+  // No id field: left as it was.
+  last_id = "41";
+  events = SSEStreamProxy::parse_sse_data("data: x\n\n", "peer_g", &last_id);
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(last_id, "41");
+}
+
+/// A gateway opens a stream asked for without Last-Event-ID with an id-only
+/// block. A relay to a quiet peer must keep it as its cursor, or it would
+/// reconnect after the peer restarts with no Last-Event-ID and get no reset.
+TEST(SSEStreamProxyIntegration, keeps_the_id_of_an_id_only_block_as_its_cursor) {
+  httplib::Server svr;
+  std::atomic<bool> stop_stream{false};
+
+  svr.Get("/events", [&](const httplib::Request &, httplib::Response & res) {
+    res.set_chunked_content_provider("text/event-stream", [&stop_stream](size_t offset, httplib::DataSink & sink) {
+      if (offset == 0) {
+        std::string block = "id: 77\n\n";
+        sink.write(block.data(), block.size());
+        return true;
+      }
+      if (stop_stream.load()) {
+        sink.done();
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      return true;
+    });
+  });
+
+  int port = svr.bind_to_any_port("127.0.0.1");
+  std::thread server_thread([&svr]() {
+    svr.listen_after_bind();
+  });
+  wait_for_server(svr);
+
+  SSEStreamProxy proxy("http://127.0.0.1:" + std::to_string(port), "/events", "quiet_peer");
+  std::atomic<int> events{0};
+  proxy.on_event([&events](const StreamEvent &) {
+    events.fetch_add(1);
+  });
+  proxy.open();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (proxy.last_event_id() != "77" && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const std::string cursor = proxy.last_event_id();
+  stop_stream.store(true);
+  proxy.close();
+  svr.stop();
+  server_thread.join();
+
+  EXPECT_EQ(cursor, "77");
+  EXPECT_EQ(events.load(), 0) << "an id-only block is not an event";
+}
+
 /// A peer that requires authentication refuses an unauthenticated stream, so
 /// the credential the relay is given has to reach it. Asserting that the relay
 /// merely opened would not show this: an unauthorized stream is also a stream,

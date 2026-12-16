@@ -304,11 +304,88 @@ TEST_F(TriggerManagerTest, EventFrameCarriesTimestampAndPayloadAndNoError) {
   ASSERT_TRUE(event.has_value());
   EXPECT_TRUE(event->at("timestamp").is_string());
   EXPECT_EQ(event->at("payload"), json(42.0));
-  // No error member: a trigger frame exists only because the condition fired,
-  // so unlike SubscriptionEventFrame there is no failed-sample case to report.
+  // No error member: a fired condition gives a payload frame. The error branch
+  // is only the stream's lost-events report (events_lost_frame).
   EXPECT_FALSE(event->contains("error")) << event->dump();
   // And nothing beyond the two declared members.
   EXPECT_EQ(event->size(), 2u) << event->dump();
+}
+
+// Stream ids continue the trigger's own sequence, so a reconnecting client's
+// Last-Event-ID can be checked: it resumes only at newest_stream_id.
+TEST_F(TriggerManagerTest, StreamEventsGetConsecutiveIdsAndNewestIdIsTheResumePoint) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+
+  const auto before = manager_->newest_stream_id(created->id);
+  ASSERT_TRUE(before.has_value());
+  EXPECT_LT(*before, kMaxFirstStreamId);
+
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(1.0));
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(2.0));
+  // shutdown() lets the worker drain its queue before it joins: both changes
+  // have reached the trigger when it returns.
+  notifier_.shutdown();
+  // Ids are given at consume time: pending events have none yet, so the
+  // resume point has not moved.
+  EXPECT_EQ(manager_->newest_stream_id(created->id), before);
+
+  auto first = manager_->consume_stream_event(created->id);
+  auto second = manager_->consume_stream_event(created->id);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(first->id, *before + 1);
+  EXPECT_EQ(second->id, *before + 2);
+  EXPECT_EQ(first->frame.at("payload"), json(1.0));
+  EXPECT_EQ(manager_->newest_stream_id(created->id), *before + 2);
+
+  EXPECT_FALSE(manager_->newest_stream_id("no_such_trigger").has_value());
+}
+
+// A trigger in another run (or another trigger) starts at an unrelated point,
+// so an earlier run's cursor is not this stream's newest id.
+TEST_F(TriggerManagerTest, EachTriggerStartsItsStreamIdsAtARandomPoint) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto a = manager_->create(req);
+  auto b = manager_->create(req);
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+  EXPECT_NE(manager_->newest_stream_id(a->id), manager_->newest_stream_id(b->id));
+}
+
+// The queue keeps the newest kMaxPendingEvents. The dropped ones are counted
+// once, so the stream reports the loss instead of a silent gap.
+TEST_F(TriggerManagerTest, QueueOverflowCountsLostEventsOnce) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+
+  const int fired = static_cast<int>(TriggerManager::kMaxPendingEventsPerTrigger) + 5;
+  for (int i = 0; i < fired; ++i) {
+    notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(i));
+  }
+  notifier_.shutdown();  // drains the queue: every change above reached the trigger
+
+  EXPECT_EQ(manager_->take_lost_events(created->id), 5u);
+  EXPECT_EQ(manager_->take_lost_events(created->id), 0u) << "a loss is reported once";
+  auto oldest_left = manager_->consume_stream_event(created->id);
+  ASSERT_TRUE(oldest_left.has_value());
+  EXPECT_EQ(oldest_left->frame.at("payload"), json(5));
+  EXPECT_EQ(manager_->take_lost_events("no_such_trigger"), 0u);
+}
+
+TEST_F(TriggerManagerTest, EventsLostFrameHasTimestampAndVendorErrorAndNoPayload) {
+  const auto frame = TriggerManager::events_lost_frame("3 event(s) lost");
+  EXPECT_TRUE(frame.at("timestamp").is_string());
+  EXPECT_FALSE(frame.contains("payload")) << frame.dump();
+  EXPECT_EQ(frame.at("error").at("error_code"), "vendor-error");
+  EXPECT_EQ(frame.at("error").at("vendor_code"), "x-medkit-events-lost");
+  EXPECT_EQ(frame.at("error").at("message"), "3 event(s) lost");
+  EXPECT_EQ(frame.size(), 2u) << frame.dump();
 }
 
 // @verifies REQ_INTEROP_097
