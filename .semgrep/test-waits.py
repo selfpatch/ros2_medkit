@@ -172,6 +172,13 @@ def killed(proc, process, gateway_proc):
     proc.communicate()
 
 
+def killed_another(proc, gateway_proc):
+    os.killpg(gateway_proc.pid, signal.SIGKILL)
+    # A kill of another process does not reap this one.
+    # ruleid: medkit-test-wait-without-timeout
+    proc.wait()
+
+
 def not_processes(listener, barrier, ready, cmd):
     # ok: medkit-test-wait-without-timeout
     listener.wait()
@@ -182,6 +189,8 @@ def not_processes(listener, barrier, ready, cmd):
     child = subprocess.Popen(cmd)
     # ruleid: medkit-test-wait-without-timeout
     child.wait()
+    # ruleid: medkit-test-wait-without-timeout
+    subprocess.Popen(cmd).wait()
 
 
 def launch_nodes(nodes, gateway):

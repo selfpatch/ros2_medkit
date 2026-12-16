@@ -4,7 +4,7 @@
 # --baseline-commit). Semgrep matches a finding to the base by its text, so a
 # sleep that is moved to another file or copied counts as new, and so does an
 # edit to an existing one (a new duration, a renamed variable). A file renamed
-# with `git mv` reports none of its sleeps: Semgrep follows the rename. A line that is
+# with `git mv` reports none of its sleeps when git detects the rename. A line that is
 # not a wait, such as a slow fake or a publish rate, carries
 # `nosemgrep: <rule-id> -- <reason>`; exemptions.yml refuses one without a
 # reason.
@@ -134,7 +134,11 @@ rules:
     languages: [python]
     severity: ERROR
     paths:
-      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+      include:
+        - '**/test/**'
+        - '**/tests/**'
+        - '**/ros2_medkit_test_utils/**'
+        - 'src/ros2_medkit_cmake/python/medkit_test_harness.py'
     message: >-
       A wait with no timeout turns a stuck child into a test killed at its ctest
       TIMEOUT, with nothing printed about why. Pass timeout=, or use
@@ -152,13 +156,17 @@ rules:
                       - pattern: $P.wait()
                       - pattern: $P.wait(None)
                       - pattern: $P.wait(timeout=None)
-                  # A child that got SIGKILL is reaped at once, wherever
-                  # earlier the kill is.
+                  # A child that got SIGKILL is reaped at once: a kill earlier
+                  # in the same block. One inside an if or a try is not seen,
+                  # so that wait still needs a timeout.
                   - pattern-not-inside: |
                       $P.kill()
                       ...
                   - pattern-not-inside: |
-                      os.killpg(..., signal.SIGKILL)
+                      os.killpg($P.pid, signal.SIGKILL)
+                      ...
+                  - pattern-not-inside: |
+                      os.killpg(os.getpgid($P.pid), signal.SIGKILL)
                       ...
               # Not exempt after a kill: a grandchild that holds the pipe open
               # still blocks communicate().
@@ -178,6 +186,9 @@ rules:
               - pattern-inside: |
                   with subprocess.Popen(...) as $P:
                     ...
+      # A Popen waited on in the same expression.
+      - pattern: subprocess.Popen(...).wait()
+      - pattern: subprocess.Popen(...).communicate(...)
       - pattern: subprocess.$F(..., timeout=None, ...)
       - patterns:
           - pattern-either:
