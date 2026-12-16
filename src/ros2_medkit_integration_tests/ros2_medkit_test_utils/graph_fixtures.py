@@ -81,6 +81,18 @@ def participant_listed(node, participant_gid):
         for info in node.get_publishers_info_by_topic('ros_discovery_info', no_mangle=True))
 
 
+def wait_participant_listed(node, participant_gid, timeout):
+    """Wait until `node`'s graph lists the participant; return whether it does.
+
+    GET /apps listing a node shows the gateway discovered it, not this process: under
+    sanitizers this process can see the participant seconds later.
+    """
+    deadline = time.monotonic() + timeout
+    while not participant_listed(node, participant_gid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return participant_listed(node, participant_gid)
+
+
 def wait_departed(node, fqns, timeout, participant_gid):
     """Wait until `node`'s graph lists neither `fqns` nor their participant; return what is left.
 

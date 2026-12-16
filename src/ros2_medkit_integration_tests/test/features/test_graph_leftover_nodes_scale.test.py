@@ -42,11 +42,11 @@ from ros2_medkit_test_utils.graph_fixtures import (
     fixture_path,
     LeftoverNode,
     observed_enclaves,
-    participant_listed,
     split_fqn,
     stop_process,
     wait_departed,
     wait_observed,
+    wait_participant_listed,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
 
@@ -203,7 +203,8 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
 
         # Every announced node departs with no entry of it left, then leaves a leftover.
         # Else wait_departed() could not tell the participant left from never seen.
-        self.assertTrue(participant_listed(self.observer, cap.participant_gid),
+        self.assertTrue(wait_participant_listed(self.observer, cap.participant_gid,
+                                                APPEAR_TIMEOUT_SEC),
                         'the test process graph never saw the fixture participant')
         cap.leave()
         self.assertIsNotNone(
