@@ -689,8 +689,10 @@ Stale-row cleanup and explicit client deletes retain their immediate row deletio
 Pending rows are invisible to normal reads, including clear, heal and download. The quota counts
 their bytes once per path. A single inventory read covers both states so a concurrent release
 cannot count a recording twice. Before removing any children the worker replaces
-``pending`` with the directory's device, inode and birth time where available. A retry
-checks that identity before resuming a partial removal. Before the final ``rmdir`` the
+``pending`` with the device, inode and birth time (where available) of the parent and
+the recording directory. A retry checks the parent even if the recording is now missing.
+Traversal uses open directory descriptors. After restart an unbound ``pending`` row
+requires manual verification if a directory still exists at the path. Before the final ``rmdir`` the
 worker saves ``empty:`` followed by the identity (or ``missing`` if already absent).
 From then on it can only remove that empty directory. The worker calls
 ``finish_rosbag_removal`` only once the original directory is gone. It matches pending links by path, so a newer recording

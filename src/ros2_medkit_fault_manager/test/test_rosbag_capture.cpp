@@ -1795,6 +1795,82 @@ TEST_F(RosbagCaptureIntegrationTest, AClearWhileTheRowIsStoredTakesTheRowWithIt)
   capture.stop();
 }
 
+TEST_F(RosbagCaptureTest, RemovalKeepsItsDirectoryAcrossStorageFailuresAndMoves) {
+  namespace fs = std::filesystem;
+  enum class Fault { kBinding, kTraversal, kRmdir, kVolume };
+  class Interrupt : public InMemoryFaultStorage {
+   public:
+    explicit Interrupt(Fault fault) : fault_(fault) {
+    }
+    void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
+      if (!interrupted_ && ((fault_ == Fault::kRmdir) == (id.rfind("empty:", 0) == 0))) {
+        interrupted_ = true;
+        if (fault_ == Fault::kBinding || fault_ == Fault::kVolume) {
+          throw std::runtime_error("database busy");
+        }
+        fs::rename(path, path + ".saved");
+        fs::create_directory(path);
+        if (fault_ == Fault::kTraversal) {
+          std::ofstream(fs::path(path) / "replacement") << "keep";
+        }
+      }
+      InMemoryFaultStorage::set_rosbag_removal_progress(path, id);
+    }
+
+   private:
+    Fault fault_;
+    bool interrupted_{false};
+  };
+  for (const auto fault : {Fault::kBinding, Fault::kTraversal, Fault::kRmdir, Fault::kVolume}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    Interrupt storage(fault);
+    const auto volume = temp_dir_ / std::to_string(static_cast<int>(fault));
+    const auto path = volume / "bag";
+    fs::create_directories(path);
+    std::ofstream(path / "data") << "original";
+    ros2_medkit_fault_manager::RosbagFileInfo row;
+    row.fault_code = "MOVE";
+    row.file_path = path.string();
+    row.size_bytes = 12;
+    seed_rosbag_rows(storage, {row});
+    RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+    RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+    const auto removal = retention.on_fault_cleared(row.fault_code);
+    ASSERT_EQ(removal.unlink_paths.size(), 1u);
+    auto recording = removal.unlink_paths.front();
+    EXPECT_FALSE(worker.remove_recording(recording));
+    if (fault == Fault::kBinding) {
+      fs::rename(path, volume / "bag.saved");
+      fs::create_directory(path);
+      std::ofstream(path / "replacement") << "keep";
+      // A restart cannot infer the original identity from the new directory.
+      recording.reason = ros2_medkit_fault_manager::core::RemovalReason::kRetry;
+      RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+      EXPECT_FALSE(restarted.remove_recording(recording));
+      worker.retry_removals();
+    }
+    if (fault == Fault::kVolume) {
+      fs::rename(volume, temp_dir_ / "unmounted");
+      fs::create_directory(volume);
+      worker.retry_removals();
+      EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
+      fs::remove(volume);
+      fs::rename(temp_dir_ / "unmounted", volume);
+    } else {
+      EXPECT_TRUE(fs::is_directory(path));
+      if (fault != Fault::kRmdir) {
+        EXPECT_TRUE(fs::exists(path / "replacement"));
+      }
+      fs::rename(path, volume / "untouched");
+      fs::rename(volume / "bag.saved", path);
+    }
+    EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
+    worker.retry_removals();
+    EXPECT_FALSE(fs::exists(path));
+    EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 0u);
+  }
+}
+
 TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   class FailOnce : public InMemoryFaultStorage {
    public:

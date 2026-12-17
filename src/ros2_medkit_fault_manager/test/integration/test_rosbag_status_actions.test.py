@@ -426,9 +426,9 @@ class TestRosbagStatusActions(RetentionCase):
                 for episode in range(2, 5):
                     mark = fm.mark()
                     self.heal('FLAPS')
-                    self.assertEqual(self.row_paths('FLAPS'), [])
                     self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('FLAPS'), since=mark),
                                          fm.output()[-3000:])
+                    self.assertEqual(self.row_paths('FLAPS'), [])
                     self.assertFalse(os.path.exists(path), f'{path} is still on disk')
                     fresh = self.reconfirm(fm, 'FLAPS')
                     self.assertIsNotNone(fresh, f'episode {episode} has no recording:\n'

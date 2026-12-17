@@ -14,14 +14,17 @@
 
 #include "ros2_medkit_fault_manager/retention_worker.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
 
@@ -29,25 +32,67 @@ namespace ros2_medkit_fault_manager {
 
 namespace {
 
-// A partial unlink changes the directory mtime. Compare its device and inode and,
-// where available, birth time, which survive both an unlink of a child and chmod.
-std::string directory_id(const std::string & path, std::error_code & ec) {
+void check(int result) {
+  if (result == -1) {
+    throw std::system_error(errno, std::generic_category());
+  }
+}
+
+struct CloseDir {
+  void operator()(DIR * dir) const {
+    ::closedir(dir);
+  }
+};
+
+using Directory = std::unique_ptr<DIR, CloseDir>;
+
+// The configured parent may be a symlink, and unlinking needs search and write
+// permission there, not a directory listing.
+class StorageDirectory {
+ public:
+  explicit StorageDirectory(const std::filesystem::path & path) {
+#ifdef O_PATH
+    constexpr int access = O_PATH;
+#elif defined(O_SEARCH)
+    constexpr int access = O_SEARCH;
+#else
+    constexpr int access = O_RDONLY;
+#endif
+    fd_ = ::open(path.empty() ? "." : path.c_str(), access | O_DIRECTORY | O_CLOEXEC);
+    check(fd_);
+  }
+  StorageDirectory(const StorageDirectory &) = delete;
+  StorageDirectory & operator=(const StorageDirectory &) = delete;
+  ~StorageDirectory() {
+    ::close(fd_);
+  }
+  int fd() const {
+    return fd_;
+  }
+
+ private:
+  int fd_;
+};
+
+Directory open_directory(int parent, const char * name) {
+  const int fd = ::openat(parent, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+  check(fd);
+  Directory dir(::fdopendir(fd));
+  if (!dir) {
+    const auto error = errno;
+    ::close(fd);
+    throw std::system_error(error, std::generic_category());
+  }
+  return dir;
+}
+
+std::string directory_id(int fd) {
   struct stat info {};
-  if (::lstat(path.c_str(), &info) != 0) {
-    if (errno != ENOENT) {
-      ec = std::error_code(errno, std::generic_category());
-    }
-    return {};
-  }
-  if (!S_ISDIR(info.st_mode)) {
-    ec = std::make_error_code(std::errc::not_a_directory);
-    return {};
-  }
+  check(::fstat(fd, &info));
   auto id = std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino);
 #if defined(__linux__) && defined(STATX_BTIME)
   struct statx extra {};
-  if (::statx(AT_FDCWD, path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BTIME, &extra) == 0 &&
-      (extra.stx_mask & STATX_BTIME) != 0) {
+  if (::statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &extra) == 0 && (extra.stx_mask & STATX_BTIME) != 0) {
     id += ":" + std::to_string(extra.stx_btime.tv_sec) + ":" + std::to_string(extra.stx_btime.tv_nsec);
   }
 #elif defined(__APPLE__)
@@ -56,52 +101,96 @@ std::string directory_id(const std::string & path, std::error_code & ec) {
   return id;
 }
 
-bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, std::error_code & ec) {
-  namespace fs = std::filesystem;
-  const auto & path = recording.path;
-  const auto id = directory_id(path, ec);
-  if (ec) {
-    return false;
+// Never resolve the original absolute path again during traversal. A rename can
+// move an open directory, but cannot redirect these operations to its replacement.
+void remove_empty(int parent, const char * name, int opened) {
+  struct stat expected {
+  }, actual{};
+  check(::fstat(opened, &expected));
+  check(::fstatat(parent, name, &actual, AT_SYMLINK_NOFOLLOW));
+  if (actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) {
+    throw std::runtime_error("recording directory changed during removal");
   }
-  auto & progress = recording.removal_progress;
-  const auto save = [&](const std::string & next) {
-    storage.set_rosbag_removal_progress(path, next);
-    progress = next;
-  };
-  if (id.empty()) {
-    save("missing");
-    return false;
-  }
-  // Bind the first attempt before touching any children. On a mismatch keep the
-  // pending charge and wait for the operator to restore the original directory.
-  if (progress.empty()) {
-    save(id);
-  }
-  if (progress == id) {
-    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
-      fs::remove_all(it->path(), ec);
-      if (ec) {
-        return false;
+  check(::unlinkat(parent, name, AT_REMOVEDIR));
+}
+
+void empty_directory(DIR * dir) {
+  const int parent = ::dirfd(dir);
+  for (;;) {
+    errno = 0;
+    const auto * entry = ::readdir(dir);
+    if (!entry) {
+      if (errno != 0) {
+        throw std::system_error(errno, std::generic_category());
       }
+      break;
     }
-    if (ec) {
-      return false;
+    const auto * name = entry->d_name;
+    if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) {
+      continue;
     }
-    save("empty:" + id);
-  } else if (progress != "empty:" + id) {
-    if (progress == "missing" || progress.rfind("empty:", 0) == 0) {
+    struct stat child {};
+    check(::fstatat(parent, name, &child, AT_SYMLINK_NOFOLLOW));
+    if (S_ISDIR(child.st_mode)) {
+      auto sub = open_directory(parent, name);
+      empty_directory(sub.get());
+      remove_empty(parent, name, ::dirfd(sub.get()));
+    } else {
+      check(::unlinkat(parent, name, 0));
+    }
+  }
+}
+
+bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
+  const auto & path = recording.path;
+  auto & progress = recording.removal_progress;
+  if (progress == "missing") {
+    return false;
+  }
+  const auto root = std::filesystem::path(path).lexically_normal();
+  const auto name = root.filename().string();
+  if (name.empty() || name == "." || name == "..") {
+    throw std::runtime_error("invalid recording directory");
+  }
+  const StorageDirectory parent(root.parent_path());
+  const int base = parent.fd();
+  const auto prefix = directory_id(base) + "/";
+  const bool emptied = progress.rfind("empty:", 0) == 0;
+  const auto expected = emptied ? "empty:" + prefix : prefix;
+  if (!progress.empty() && progress.rfind(expected, 0) != 0) {
+    throw std::runtime_error("recording storage directory changed while removal was pending");
+  }
+  struct stat entry {};
+  if (::fstatat(base, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
+    if (errno != ENOENT) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    storage.set_rosbag_removal_progress(path, "missing");
+    return false;
+  }
+  if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
+    throw std::runtime_error("no saved directory identity after restart; check and remove the recording manually");
+  }
+  auto dir = open_directory(base, name.c_str());
+  const int fd = ::dirfd(dir.get());
+  const auto id = prefix + directory_id(fd);
+  if (emptied) {
+    if (progress != "empty:" + id) {
       return false;  // already removed and replaced before database finalization
     }
-    throw std::runtime_error("recording directory changed while removal was pending");
+  } else {
+    if (!progress.empty() && progress != id) {
+      throw std::runtime_error("recording directory changed while removal was pending");
+    }
+    // Remember the observed identity even when the first database write fails.
+    progress = id;
+    storage.set_rosbag_removal_progress(path, id);
+    empty_directory(dir.get());
+    storage.set_rosbag_removal_progress(path, "empty:" + id);
+    progress = "empty:" + id;
   }
-  // Once empty, never recurse into this name again, even after a lost commit response.
-  if (::rmdir(path.c_str()) == 0) {
-    return true;
-  }
-  if (errno != ENOENT) {
-    ec = std::error_code(errno, std::generic_category());
-  }
-  return false;
+  remove_empty(base, name.c_str(), fd);
+  return true;
 }
 
 /// Why a recording went, as its log lines name it.
@@ -324,7 +413,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   bool removed = false;
   try {
     std::error_code ec;
-    removed = pending ? remove_pending(*storage_, current, ec) : std::filesystem::remove_all(recording.path, ec) != 0;
+    removed = pending ? remove_pending(*storage_, current) : std::filesystem::remove_all(recording.path, ec) != 0;
     if (ec) {
       throw std::system_error(ec);
     }

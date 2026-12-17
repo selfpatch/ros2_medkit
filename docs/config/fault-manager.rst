@@ -1292,9 +1292,11 @@ The next store or periodic pass retries failed removals. Even with both idle, th
 after one minute. SQLite and PostgreSQL resume pending removals after restart once the storage
 check confirms availability. The manager saves the directory identity before removing its
 contents. If the path now names another directory, it warns and leaves the replacement alone.
-Restore the original directory to resume a partial removal. If the final database update
-fails after removal, recovery never recursively deletes that path again. The in-memory
-backend loses all records on restart.
+Restore the original directory and storage volume to resume a partial removal. If the process
+stopped before it could save the identity, the manager cannot safely identify a directory
+at that path after restart. It keeps the charge and warns until the operator verifies and
+removes the directory. If the final database update fails after removal, recovery never
+recursively deletes that path again. The in-memory backend loses all records on restart.
 
 A configuration that sets only ``min_free_disk_mb`` (or only ``sweep_interval_sec``) is a configured
 retention: quota eviction then follows the eviction order above, with every priority ``0``.
