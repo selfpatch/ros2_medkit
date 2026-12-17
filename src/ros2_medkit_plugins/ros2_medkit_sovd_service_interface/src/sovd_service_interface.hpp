@@ -38,11 +38,18 @@ namespace ros2_medkit_gateway {
 /// going through HTTP.
 class SovdServiceInterface : public GatewayPlugin {
  public:
+  SovdServiceInterface() = default;
+  ~SovdServiceInterface() override;
+
+  SovdServiceInterface(const SovdServiceInterface &) = delete;
+  SovdServiceInterface & operator=(const SovdServiceInterface &) = delete;
+  SovdServiceInterface(SovdServiceInterface &&) = delete;
+  SovdServiceInterface & operator=(SovdServiceInterface &&) = delete;
+
   std::string name() const override;
   void configure(const nlohmann::json & config) override;
   void set_context(PluginContext & context) override;
   void shutdown() override;
-  ~SovdServiceInterface() override;
 
  private:
   void handle_list_entities(const std::shared_ptr<ros2_medkit_msgs::srv::ListEntities::Request> & request,

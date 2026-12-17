@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Feature tests for triggers on data topics (simple + complex types).
+"""
+Feature tests for triggers on data topics (simple + complex types).
 
 Validates trigger CRUD on data collections and SSE event delivery when
 topic data changes. Uses the temp_sensor demo node which publishes
@@ -43,6 +44,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT_TRIGGERS_OFF = get_test_port(1)
@@ -278,7 +280,8 @@ class TestTriggersData(GatewayTestCase):
 
     # @verifies REQ_INTEROP_097
     def test_11_sse_stream_delivers_data_events(self):
-        """SSE stream delivers events when topic data changes.
+        """
+        SSE stream delivers events when topic data changes.
 
         The temp_sensor publishes at ~1Hz (Float64), so OnChange triggers
         should fire on each new message.
@@ -327,6 +330,13 @@ class TestTriggersData(GatewayTestCase):
 
     def _read_stream_lines(self, events_url, headers, want_data_lines):
         """Read the stream's lines until want_data_lines `data:` lines arrived."""
+        # A closed socket still occupies a slot until the handler's next write.
+        # Wait for capacity before reconnecting without retrying a failed stream.
+        def slot_available():
+            sse = self.get_json('/health')['x-medkit-sse']
+            return sse['connected_clients'] < sse['max_clients']
+
+        wait_until(slot_available, timeout=20.0, message='No free SSE client slot')
         lines = []
         data_lines = 0
         with requests.get(events_url, headers=headers, stream=True,
@@ -341,7 +351,8 @@ class TestTriggersData(GatewayTestCase):
         return lines
 
     def test_11b_sse_stream_ids_resume_and_report_lost_events(self):
-        """Stream ids carry across connections; a lost cursor is reported.
+        """
+        Stream ids carry across connections; a lost cursor is reported.
 
         With no Last-Event-ID the stream opens with an id-only block, so a
         client has a cursor before any event. Ids continue across
@@ -443,7 +454,8 @@ class TestTriggersData(GatewayTestCase):
     # ------------------------------------------------------------------
 
     def test_13_oneshot_trigger_terminates_after_first_event(self):
-        """A oneshot trigger (multishot=false) terminates after first event.
+        """
+        A oneshot trigger (multishot=false) terminates after first event.
 
         Verifies that the trigger status transitions to 'terminated' after
         the condition fires for the first time. The temp_sensor publishes
@@ -763,7 +775,8 @@ class TestTriggersData(GatewayTestCase):
 
 
 class TestTriggersDisabled(GatewayTestCase):
-    """Trigger routes on a gateway launched with ``triggers.enabled: false``.
+    """
+    Trigger routes on a gateway launched with ``triggers.enabled: false``.
 
     With the trigger manager absent triggers are not supported:
     every trigger route answers 404 ``x-medkit-resource-not-supported`` before
@@ -833,7 +846,8 @@ class TestTriggersDisabled(GatewayTestCase):
         )
 
     def test_06_trigger_events_stream_not_supported(self):
-        """GET /apps/{id}/triggers/{trigger_id}/events (SSE) answers 404.
+        """
+        GET /apps/{id}/triggers/{trigger_id}/events (SSE) answers 404.
 
         The SSE escape hatch has its own wrapper; turning the route off
         replaces the handler, so it is covered the same way.

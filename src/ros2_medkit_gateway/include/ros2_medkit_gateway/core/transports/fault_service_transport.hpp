@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,7 @@
 
 namespace ros2_medkit_gateway {
 
-/// Port for the seven services provided by the ros2_medkit_fault_manager
+/// Port for the services provided by the ros2_medkit_fault_manager
 /// package. The transport wraps `rclcpp::Client<ros2_medkit_msgs::srv::*>`,
 /// converts message types to JSON internally, and returns the neutral
 /// FaultResult / FaultWithEnvJsonResult structs already filled.
@@ -79,6 +80,11 @@ class FaultServiceTransport {
   virtual bool wait_for_services(std::chrono::duration<double> timeout) = 0;
 
   virtual bool is_available() const = 0;
+
+  /// Optional health extension. Transports without a status service omit it.
+  virtual std::optional<json> storage_status() {
+    return std::nullopt;
+  }
 
   /// Whether this transport serves rosbag files (`get_rosbag`, `list_rosbags`). The bulk-data
   /// `rosbags` category is listed only when it does. A host whose fault manager records no

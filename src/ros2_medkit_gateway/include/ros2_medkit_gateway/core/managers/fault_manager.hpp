@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,10 @@ class FaultManager {
 
   /// Check if fault manager services are available.
   bool is_available() const;
+
+  std::optional<json> storage_status() const {
+    return transport_->storage_status();
+  }
 
   /// Whether the fault manager can serve rosbag files (forwards to transport).
   bool serves_rosbags() const;

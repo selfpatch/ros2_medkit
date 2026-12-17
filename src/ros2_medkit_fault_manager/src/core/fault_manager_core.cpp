@@ -141,18 +141,23 @@ ListOutcome FaultManagerCore::list(const ListQuery & query) {
 }
 
 FaultDetail FaultManagerCore::get(const std::string & code) {
-  std::vector<std::pair<size_t, std::string>> rosbag_paths;
   FaultDetail detail;
+  get(code, detail);
+  return detail;
+}
+
+void FaultManagerCore::get(const std::string & code, FaultDetail & detail) {
+  detail = FaultDetail{};
+  std::vector<std::pair<size_t, std::string>> rosbag_paths;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    detail = get_locked(code, rosbag_paths);
+    get_locked(code, detail, rosbag_paths);
   }
   // Reads metadata.yaml per recording; outside the lock so fault reports do not wait on disk.
   for (const auto & [index, path] : rosbag_paths) {
     auto & entry = detail.snapshots[index];
     entry.size_bytes = rosbag_served_bytes(path, entry.size_bytes);
   }
-  return detail;
 }
 
 std::vector<fd::FaultRecord> FaultManagerCore::list_for_entity(const std::string & entity_id) {
@@ -862,6 +867,7 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
   try {
     outcome.faults = storage_->list_faults(query.filter_by_severity, query.severity, query.statuses);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
+    outcome.storage_unavailable = true;
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
     return outcome;
   }
@@ -927,39 +933,38 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
   return outcome;
 }
 
-FaultDetail FaultManagerCore::get_locked(const std::string & code,
-                                         std::vector<std::pair<size_t, std::string>> & rosbag_paths) {
+void FaultManagerCore::get_locked(const std::string & code, FaultDetail & detail,
+                                  std::vector<std::pair<size_t, std::string>> & rosbag_paths) {
   const std::string & logger = config_.logger_name;
-  FaultDetail detail;
   logf(log_, LogLevel::kDebug, logger, "GetFault request for: %s", code.c_str());
 
   std::string validation_error = validate_fault_code(code);
   if (!validation_error.empty()) {
     detail.error_message = validation_error;
-    return detail;
+    return;
   }
 
   // Each storage failure ends the call with what has been filled so far and success = false.
   const auto unavailable = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
     detail.success = false;
+    detail.storage_unavailable = true;
     detail.error_message = storage_unavailable(e);
-    return detail;
   };
 
   std::optional<fd::FaultRecord> fault;
   try {
     fault = storage_->get_fault(code);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
-    return unavailable(e);
+    unavailable(e);
+    return;
   }
   if (!fault) {
     detail.not_found = true;
     detail.error_message = "Fault not found: " + code;
-    return detail;
+    return;
   }
 
-  detail.success = true;
   detail.fault = *fault;
   detail.first_occurrence_ns = fault->first_occurred_ns;
   detail.last_occurrence_ns = fault->last_occurred_ns;
@@ -969,7 +974,8 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   try {
     stored_snapshots = storage_->get_snapshots(code);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
-    return unavailable(e);
+    unavailable(e);
+    return;
   }
   for (const auto & stored_snapshot : stored_snapshots) {
     SnapshotEntry snapshot;
@@ -994,7 +1000,8 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
     try {
       frame = storage_->get_freeze_frame(code);
     } catch (const FaultStorage::IgnorableConnectionException & e) {
-      return unavailable(e);
+      unavailable(e);
+      return;
     }
     if (frame) {
       SnapshotEntry snapshot;
@@ -1028,13 +1035,14 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
       detail.snapshots.push_back(rosbag_snapshot);
     }
   } catch (const FaultStorage::IgnorableConnectionException & e) {
-    return unavailable(e);
+    unavailable(e);
+    return;
   }
   rosbag_paths = std::move(paths);
+  detail.success = true;
 
   logf(log_, LogLevel::kDebug, logger, "GetFault returned fault '%s' with %zu snapshots", code.c_str(),
        detail.snapshots.size());
-  return detail;
 }
 
 DebounceConfig FaultManagerCore::resolve_config(const std::string & source_id, const std::string & fault_code) const {

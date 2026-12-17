@@ -90,7 +90,7 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
                     public ros2_medkit_gateway::IntrospectionProvider,
                     public ros2_medkit_gateway::DataProvider,
                     public ros2_medkit_gateway::OperationProvider,
-                    public ros2_medkit_gateway::FaultProvider {
+                    public ros2_medkit_gateway::ManagerBackedFaultProvider {
  public:
   OpcuaPlugin();
   ~OpcuaPlugin() override;

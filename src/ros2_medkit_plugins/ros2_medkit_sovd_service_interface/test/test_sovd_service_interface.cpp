@@ -455,6 +455,21 @@ TEST_F(SovdServiceInterfaceTest, ListEntityFaults) {
   EXPECT_EQ(response->faults[0].occurrence_count, 3u);
 }
 
+TEST_F(SovdServiceInterfaceTest, ListEntityFaultsStorageUnavailable) {
+  using Service = ros2_medkit_msgs::srv::ListFaultsForEntity;
+  context_->set_entity_faults("temp_sensor",
+                              {{"error_code", "service-unavailable"}, {"message", "Fault storage unavailable"}});
+  auto client = node_->create_client<Service>("/test_medkit/list_entity_faults");
+  auto request = std::make_shared<Service::Request>();
+  request->entity_id = "temp_sensor";
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  const auto response = future.get();
+  EXPECT_FALSE(response->success);
+  EXPECT_EQ(response->error_message, "Fault storage unavailable");
+}
+
 TEST_F(SovdServiceInterfaceTest, ListEntityFaultsNotFound) {
   auto client = node_->create_client<ros2_medkit_msgs::srv::ListFaultsForEntity>("/test_medkit/list_entity_faults");
 

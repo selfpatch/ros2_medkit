@@ -141,7 +141,7 @@ class MockPeerServer {
 
 class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
  public:
-  explicit FakeFaultTransport(json faults) : faults_(std::move(faults)) {
+  explicit FakeFaultTransport(json faults, bool available = true) : faults_(std::move(faults)), available_(available) {
   }
 
   ros2_medkit_gateway::FaultResult list_faults(const std::string & /*source_id*/, bool /*include_prefailed*/,
@@ -149,13 +149,18 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
                                                bool /*include_healed*/, bool /*include_muted*/,
                                                bool /*include_clusters*/) override {
     ros2_medkit_gateway::FaultResult r;
+    if (faults_.is_null()) {
+      r.success = false;
+      r.failure = ros2_medkit_gateway::FaultFailure::Unavailable;
+      return r;
+    }
     r.success = true;
     r.data = {{"faults", faults_}, {"count", faults_.size()}};
     return r;
   }
 
   bool is_available() const override {
-    return true;
+    return available_;
   }
 
   // Unused by these tests - return benign failures.
@@ -195,6 +200,7 @@ class FakeFaultTransport : public ros2_medkit_gateway::FaultServiceTransport {
 
  private:
   json faults_;
+  bool available_;
 };
 
 // Two canned faults: one reported by the manifest app "brakes" (/vehicle/brakes),
@@ -646,6 +652,25 @@ bool contains_fault_code(const json & arr, const std::string & code) {
   return false;
 }
 }  // namespace
+
+TEST_F(PluginContextNoAggTest, ListEntityFaultsDoesNotRequireWriteServices) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(make_local_faults(), false));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  ASSERT_NE(ctx, nullptr);
+  const auto faults = ctx->list_entity_faults(ros2_medkit_gateway::SovdEntityType::APP, "brakes");
+  ASSERT_TRUE(faults.is_array());
+  EXPECT_TRUE(contains_fault_code(faults, "LOCAL_BRAKE_FAULT"));
+  EXPECT_FALSE(contains_fault_code(faults, "OTHER_NODE_FAULT"));
+}
+
+TEST_F(PluginContextNoAggTest, ListEntityFaultsFailedReadPreservesError) {
+  ros2_medkit_gateway::FaultManager fm(std::make_shared<FakeFaultTransport>(nullptr));
+  auto ctx = ros2_medkit_gateway::make_gateway_plugin_context(node_.get(), &fm, nullptr);
+  ASSERT_NE(ctx, nullptr);
+  const auto faults = ctx->list_entity_faults(ros2_medkit_gateway::SovdEntityType::APP, "brakes");
+  ASSERT_TRUE(faults.is_object());
+  EXPECT_EQ(faults.at("error_code"), "service-unavailable");
+}
 
 // @verifies REQ_INTEROP_013
 TEST_F(PluginContextNoAggTest, ListEntityFaults_LocalFaultManager_IncludesScopedFaultOnly) {

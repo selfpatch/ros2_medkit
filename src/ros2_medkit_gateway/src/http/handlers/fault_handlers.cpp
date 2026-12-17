@@ -19,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <ctime>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <type_traits>
@@ -54,6 +55,11 @@ using json = nlohmann::json;
 // =============================================================================
 // Typed-handler helpers
 // =============================================================================
+
+bool is_manager_backed(const FaultProvider * provider) {
+  const auto * projection = dynamic_cast<const ManagerBackedFaultProvider *>(provider);
+  return projection != nullptr && projection->uses_fault_manager();
+}
 
 /// Sanitize a plugin-supplied error into the standard `x-medkit-plugin-error`
 /// shape: clamp HTTP status to [400, 599] and truncate message at 512 chars.
@@ -217,9 +223,7 @@ dto::FaultDetailResult wrap_detail_result(json payload) {
 
 }  // namespace
 
-// Rationale and parameter contract are documented on the declaration in
-// fault_handlers.hpp. In short: 503 is reserved for a call that never got an
-// answer; anything the fault manager answered is a client error.
+// Both a missing reply and an explicit storage failure are unavailable.
 ErrorInfo FaultHandlers::classify_fault_failure(FaultFailure failure, const std::string & error_message,
                                                 const std::string & unavailable_summary, const std::string & id_field,
                                                 const std::string & entity_id, const std::string & fault_code) {
@@ -231,6 +235,19 @@ ErrorInfo FaultHandlers::classify_fault_failure(FaultFailure failure, const std:
       break;
   }
   return make_error(503, ERR_SERVICE_UNAVAILABLE, unavailable_summary, params);
+}
+
+ErrorInfo FaultHandlers::classify_detail_failure(const FaultWithEnvJsonResult & result, const EntityInfo & entity,
+                                                 const std::string & code, const std::string & summary) const {
+  // A failed environment read must not distinguish another entity's fault from a missing code.
+  if (result.failure == FaultFailure::Unavailable && result.data.contains("fault")) {
+    const auto sources = HandlerContext::resolve_entity_source_fqns(ctx_.services().entity_cache(), entity);
+    if (!fault_in_source_scope(result.data.at("fault"), sources)) {
+      return classify_fault_failure(FaultFailure::Declined, "Fault not found: " + code, summary, entity.id_field,
+                                    entity.id, code);
+    }
+  }
+  return classify_fault_failure(result.failure, result.error_message, summary, entity.id_field, entity.id, code);
 }
 
 bool FaultHandlers::fault_in_source_scope(const json & fault, const std::set<std::string> & source_fqns) {
@@ -805,18 +822,21 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
     if (entity_info.is_plugin) {
       auto * pmgr = ctx_.services().plugin_manager();
       auto * fault_prov = pmgr ? pmgr->get_fault_provider_for_entity(entity_info.sovd_type(), entity_id) : nullptr;
-      // Plugins without a FaultProvider report via ReportFault only (the
-      // native path): skip the plugin delegation entirely and serve the
-      // fault_manager's enriched record through the shared path below.
-      if (fault_prov != nullptr) {
+      // Manager-backed projections have no independent detail to fall back to.
+      // Use the same ownership and read checks as a native entity below.
+      if (fault_prov != nullptr && !is_manager_backed(fault_prov)) {
         // Prefer the fault_manager's environment-enriched record when this entity
         // OWNS the fault (it was reported to the fault_manager under an app the
         // entity owns, per the fault-scope resolution). This carries the
         // freeze-frame/rosbag snapshots, consistent with the non-plugin detail
         // path. Fall through to the plugin's own provider for faults the
         // fault_manager does not hold (e.g. on-demand UDS DTCs).
+        std::optional<ErrorInfo> manager_failure;
         if (auto * fault_mgr = ctx_.services().fault_manager(); fault_mgr != nullptr) {
           auto mgr_result = fault_mgr->get_fault_with_env(fault_code, "");
+          if (!mgr_result.success && mgr_result.failure == FaultFailure::Unavailable) {
+            manager_failure = classify_detail_failure(mgr_result, entity_info, fault_code, "Failed to get fault");
+          }
           if (mgr_result.success) {
             const auto & owned_fault_json = mgr_result.data.value("fault", json::object());
             const auto & cache = ctx_.services().entity_cache();
@@ -836,6 +856,10 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
         try {
           auto result = fault_prov->get_fault(entity_id, fault_code);
           if (!result) {
+            // A provider can answer for its own DTCs, but its miss cannot resolve an unreadable manager record.
+            if (manager_failure && result.error().code == FaultProviderError::FaultNotFound) {
+              return tl::make_unexpected(*manager_failure);
+            }
             return tl::make_unexpected(
                 make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
           }
@@ -854,11 +878,13 @@ http::Result<dto::FaultDetailResult> FaultHandlers::get_fault(const http::TypedR
     }
 
     auto fault_mgr = ctx_.services().fault_manager();
+    if (fault_mgr == nullptr) {
+      return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager unavailable"));
+    }
 
     auto result = fault_mgr->get_fault_with_env(fault_code, "");
     if (!result.success) {
-      return tl::make_unexpected(classify_fault_failure(result.failure, result.error_message, "Failed to get fault",
-                                                        entity_info.id_field, entity_id, fault_code));
+      return tl::make_unexpected(classify_detail_failure(result, entity_info, fault_code, "Failed to get fault"));
     }
 
     // Build SOVD-compliant response from the transport-supplied JSON shape.
@@ -957,9 +983,24 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
         // fault_manager does not hold (plugin-internal, e.g. on-demand UDS DTCs)
         // fall through to the plugin provider unchanged. Mirrors the ownership
         // check in the plugin get_fault branch and the non-plugin clear path.
-        if (auto * fault_mgr = ctx_.services().fault_manager(); fault_mgr != nullptr) {
+        std::optional<ErrorInfo> manager_failure;
+        const bool manager_backed = is_manager_backed(fault_prov);
+        auto * fault_mgr = ctx_.services().fault_manager();
+        if (manager_backed && fault_mgr == nullptr) {
+          return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager unavailable"));
+        }
+        if (fault_mgr != nullptr) {
           auto mgr_result = fault_mgr->get_fault_with_env(fault_code, "");
-          if (mgr_result.success) {
+          if (!mgr_result.success) {
+            if (manager_backed || mgr_result.data.contains("fault")) {
+              // No independent clear for a projection or a known manager record.
+              return tl::make_unexpected(
+                  classify_detail_failure(mgr_result, entity_info, fault_code, "Failed to clear fault"));
+            }
+            if (mgr_result.failure == FaultFailure::Unavailable) {
+              manager_failure = classify_detail_failure(mgr_result, entity_info, fault_code, "Failed to clear fault");
+            }
+          } else {
             const auto & owned_fault_json = mgr_result.data.value("fault", json::object());
             const auto & cache = ctx_.services().entity_cache();
             auto source_fqns = HandlerContext::resolve_entity_source_fqns(cache, entity_info);
@@ -979,6 +1020,9 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
         try {
           auto result = fault_prov->clear_fault(entity_id, fault_code);
           if (!result) {
+            if (manager_failure && result.error().code == FaultProviderError::FaultNotFound) {
+              return tl::make_unexpected(*manager_failure);
+            }
             return tl::make_unexpected(
                 make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
           }
@@ -1002,9 +1046,7 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
     // Verify the fault is in this entity's scope BEFORE clearing.
     auto get_result = fault_mgr->get_fault_with_env(fault_code, "");
     if (!get_result.success) {
-      return tl::make_unexpected(classify_fault_failure(get_result.failure, get_result.error_message,
-                                                        "Failed to clear fault", entity_info.id_field, entity_id,
-                                                        fault_code));
+      return tl::make_unexpected(classify_detail_failure(get_result, entity_info, fault_code, "Failed to clear fault"));
     }
 
     const auto & cache = ctx_.services().entity_cache();

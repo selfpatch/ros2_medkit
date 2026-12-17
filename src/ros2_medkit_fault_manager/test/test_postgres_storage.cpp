@@ -429,8 +429,11 @@ std::string unique_suffix() {
 
 // A database that does not exist yet is not a configuration error: the storage starts without it.
 TEST(PgFaultStorageConnectionTest, StartsWithoutAnUnreachableDatabase) {
-  PgFaultStorage storage(base_conn_info() + "_g4rb4g3", test_log_sink());
+  PgFaultStorage storage(base_conn_info() + "_timeout_test", test_log_sink());
   EXPECT_FALSE(storage.connected());
+  EXPECT_FALSE(storage.last_connection_error().empty());
+  EXPECT_NE(storage.last_connection_error(), "connection_timeout");
+  EXPECT_EQ(storage.last_connection_error().find("_timeout_test"), std::string::npos);
   EXPECT_THROW(storage.size(), ros2_medkit_fault_manager::FaultStorage::IgnorableConnectionException);
 }
 

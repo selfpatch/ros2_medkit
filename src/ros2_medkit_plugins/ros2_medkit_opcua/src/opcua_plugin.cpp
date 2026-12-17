@@ -3417,6 +3417,10 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
   // the plugin fault-list item shape. The entity is this plugin's, named by its
   // type: a local entity of another type may share the id.
   auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+  if (faults.is_object() && faults.value("error_code", "") == ERR_SERVICE_UNAVAILABLE) {
+    return tl::make_unexpected(
+        FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+  }
   nlohmann::json items = nlohmann::json::array();
   if (faults.is_array()) {
     for (const auto & f : faults) {
@@ -3469,6 +3473,10 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
   // list_entity_faults returns a bare JSON array of fault objects scoped to
   // this entity (see PluginContext contract).
   auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+  if (faults.is_object() && faults.value("error_code", "") == ERR_SERVICE_UNAVAILABLE) {
+    return tl::make_unexpected(
+        FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+  }
   if (faults.is_array()) {
     for (const auto & f : faults) {
       if (f.value("fault_code", "") == fault_code) {

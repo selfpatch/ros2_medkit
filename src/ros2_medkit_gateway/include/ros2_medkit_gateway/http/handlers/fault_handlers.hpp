@@ -184,16 +184,8 @@ class FaultHandlers {
   /**
    * @brief Map a failed fault-manager call onto an HTTP error.
    *
-   * Only a call that never obtained an answer is the server's fault. Anything
-   * the fault manager itself answered - a code it does not hold, a code it
-   * refuses to accept - is a condition of the request and is reported as 404,
-   * which is what the fault routes document as well.
-   *
-   * The classification comes from `FaultFailure`, which the transport sets
-   * from whether it received a response. It was previously derived from the
-   * store's message text, and so any refusal worded in a way the matcher did
-   * not anticipate - the fault manager's own `fault_code` validation among
-   * them - was served to the client as 503.
+   * Missing faults and rejected codes are 404. A missing reply or an
+   * explicit storage failure is 503. The error text is never parsed.
    *
    * Public for direct unit testing; called by `get_fault` and `clear_fault`.
    *
@@ -223,6 +215,8 @@ class FaultHandlers {
                                                    const std::vector<FreezeFrameSource::Frame> & frames);
 
  private:
+  ErrorInfo classify_detail_failure(const FaultWithEnvJsonResult & result, const EntityInfo & entity,
+                                    const std::string & code, const std::string & summary) const;
   HandlerContext & ctx_;
 };
 

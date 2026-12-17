@@ -109,7 +109,10 @@ class FakePluginContext : public RosPluginContext {
   }
 
   nlohmann::json list_entity_faults(const std::string & entity_id) const override {
-    // Contract: a bare JSON array of fault objects scoped to the entity.
+    if (all_faults.contains("error_code")) {
+      return all_faults;
+    }
+    // A successful read returns a bare JSON array of fault objects scoped to the entity.
     nlohmann::json result = nlohmann::json::array();
     if (all_faults.contains("faults")) {
       for (const auto & f : all_faults["faults"]) {
@@ -661,6 +664,16 @@ TEST_F(OpcuaPluginTest, ListFaultsEmpty) {
   ASSERT_TRUE(result.has_value());
   ASSERT_TRUE(result->content.contains("items"));
   EXPECT_TRUE(result->content["items"].empty());
+}
+
+TEST_F(OpcuaPluginTest, StorageFailurePropagatesToBothFaultRoutes) {
+  ctx_.all_faults = {{"error_code", "service-unavailable"}, {"message", "Fault storage unavailable"}};
+  const auto list = plugin_.list_faults("tank");
+  ASSERT_FALSE(list);
+  EXPECT_EQ(list.error().http_status, 503);
+  const auto detail = plugin_.get_fault("tank", "PLC_LOW_LEVEL");
+  ASSERT_FALSE(detail);
+  EXPECT_EQ(detail.error().http_status, 503);
 }
 
 TEST_F(OpcuaPluginTest, ListFaultsWithData) {

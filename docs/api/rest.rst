@@ -205,6 +205,14 @@ Server Capabilities
    :ref:`waiting-for-a-refresh` for how a client waits on them. An
    aggregator reports its own passes; a peer's are in the peer's ``/health``.
 
+   When the fault manager offers ``get_status``, the full response includes
+   ``x-medkit-fault-manager``. Its ``status`` is ``healthy`` or ``degraded``,
+   with the backend, current connectivity, failure categories and skipped
+   startup work from :doc:`messages`. The top-level status remains gateway
+   liveness. A busy fault client yields ``unknown`` without queuing. A probe
+   that times out (at most 250 ms) reports ``degraded`` with ``status_timeout``
+   and no storage details. Reduced public responses omit this section.
+
    The body also always includes two subscription-pool vendor-extension
    sections, populated from atomic reads so ``/health`` never blocks even
    when the sampling pool is under load:
@@ -1868,10 +1876,14 @@ Query and manage faults.
 
 .. note::
 
-   ``503`` on these two routes means the fault manager did not answer - it is
-   absent, still starting, or timed out. A fault manager that answers and
-   declines the request is reported as ``404``, not ``503``: it is reachable
-   and healthy, and the request is what it would not serve. That covers a
+   The detail read and the ownership check before clearing a fault return
+   ``503`` when the fault manager is absent, still starting, times out or
+   reports that it could not read the fault. This describes the read stage
+   only. A subsequent clear can still be declined by the manager. The global and
+   per-entity fault lists also return ``503`` on a failed read. A successful
+   query with no matches returns ``200`` with empty ``items``.
+
+   A missing or rejected code on a detail route returns ``404``. That covers a
    ``fault_code`` it does not hold and one it will not accept - it restricts
    codes to alphanumerics, underscore, hyphen and dot, a narrower set than the
    ``maxLength`` the OpenAPI document publishes, so a short code containing

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <vector>
@@ -25,10 +26,11 @@
 #include "ros2_medkit_gateway/core/transports/fault_service_transport.hpp"
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
 #include "ros2_medkit_msgs/srv/delete_rosbag.hpp"
-#include "ros2_medkit_msgs/srv/get_fault.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_checked.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_manager_status.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
-#include "ros2_medkit_msgs/srv/list_faults.hpp"
+#include "ros2_medkit_msgs/srv/list_faults_checked.hpp"
 #include "ros2_medkit_msgs/srv/list_rosbags.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
 
@@ -37,7 +39,7 @@ namespace ros2_medkit_gateway::ros2 {
 /**
  * @brief rclcpp adapter implementing FaultServiceTransport.
  *
- * Owns seven `rclcpp::Client<ros2_medkit_msgs::srv::*>` instances created on a
+ * Owns `rclcpp::Client<ros2_medkit_msgs::srv::*>` instances created on a
  * private `rclcpp::Node` plus a private `SingleThreadedExecutor` that drives
  * that node. Each RPC blocks on `executor_->spin_until_future_complete()`, so
  * the client's pending-request cleanup and the response destruction both run
@@ -93,6 +95,8 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
 
   bool is_available() const override;
 
+  std::optional<json> storage_status() override;
+
  private:
   rclcpp::Node * node_;
 
@@ -106,8 +110,9 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
   std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
 
   rclcpp::Client<ros2_medkit_msgs::srv::ReportFault>::SharedPtr report_fault_client_;
-  rclcpp::Client<ros2_medkit_msgs::srv::GetFault>::SharedPtr get_fault_client_;
-  rclcpp::Client<ros2_medkit_msgs::srv::ListFaults>::SharedPtr list_faults_client_;
+  rclcpp::Client<ros2_medkit_msgs::srv::GetFaultManagerStatus>::SharedPtr status_client_;
+  rclcpp::Client<ros2_medkit_msgs::srv::GetFaultChecked>::SharedPtr get_fault_client_;
+  rclcpp::Client<ros2_medkit_msgs::srv::ListFaultsChecked>::SharedPtr list_faults_client_;
   rclcpp::Client<ros2_medkit_msgs::srv::ClearFault>::SharedPtr clear_fault_client_;
   rclcpp::Client<ros2_medkit_msgs::srv::GetSnapshots>::SharedPtr get_snapshots_client_;
   rclcpp::Client<ros2_medkit_msgs::srv::GetRosbag>::SharedPtr get_rosbag_client_;
@@ -119,7 +124,7 @@ class Ros2FaultServiceTransport : public FaultServiceTransport {
 
   /// Serialises access to `executor_`. `SingleThreadedExecutor::spin_until_future_complete()`
   /// is not safe for concurrent callers on the same executor, so all RPCs take
-  /// this mutex for the duration of the synchronous spin. Replaces the seven
+  /// this mutex for the duration of the synchronous spin. Replaces the
   /// per-client mutexes that previously gated each method.
   mutable std::mutex executor_mutex_;
 };

@@ -188,6 +188,47 @@ void PgFaultStorage::fail_round(const std::string & error) const {
   next_connect_attempt_ = std::chrono::steady_clock::now() + kReconnectBackoff;
 }
 
+std::string PgFaultStorage::last_connection_error() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  // libpq may quote the server, database, user or connection options. Only
+  // return fixed categories. A localised or unfamiliar message is still a
+  // connection failure; this classification never decides request success.
+  if (last_connect_error_.empty()) {
+    return {};
+  }
+  // An identifier such as "timeout_test" is not a diagnosis. Keep the
+  // delimiters so that diagnostic phrases cannot span a removed identifier.
+  std::string error;
+  bool quoted = false;
+  for (const char ch : last_connect_error_) {
+    if (ch == '"') {
+      quoted = !quoted;
+      error += ch;
+    } else if (!quoted) {
+      error += ch;
+    }
+  }
+  if (quoted) {
+    return "connection_failed";
+  }
+  if (error.find("Connection refused") != std::string::npos) {
+    return "connection_refused";
+  }
+  if (error.find("timeout expired") != std::string::npos || error.find("timed out") != std::string::npos) {
+    return "connection_timeout";
+  }
+  if (error.find("authentication failed") != std::string::npos) {
+    return "authentication_failed";
+  }
+  if (error.find("could not translate host name") != std::string::npos) {
+    return "host_resolution_failed";
+  }
+  if (error.find("database \"\" does not exist") != std::string::npos) {
+    return "database_missing";
+  }
+  return "connection_failed";
+}
+
 bool PgFaultStorage::connected() const {
   std::lock_guard<FifoMutex> lock(mutex_);
   return db_conn_ && db_conn_->is_open();

@@ -46,9 +46,12 @@
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
 #include "ros2_medkit_msgs/srv/delete_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_fault.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_checked.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_manager_status.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
 #include "ros2_medkit_msgs/srv/list_faults.hpp"
+#include "ros2_medkit_msgs/srv/list_faults_checked.hpp"
 #include "ros2_medkit_msgs/srv/list_faults_for_entity.hpp"
 #include "ros2_medkit_msgs/srv/list_rosbags.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
@@ -143,13 +146,14 @@ class FaultManagerNode : public rclcpp::Node {
   /// Start announce_timer_ when queued writes wait to be announced and it is not running.
   void arm_announce_timer();
 
-  /// Handle ListFaults service request
-  void handle_list_faults(const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & request,
-                          const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Response> & response);
+  // Legacy and checked services use the same filters, scope and message conversion.
+  template <typename Request, typename Response>
+  void handle_list_faults(const std::shared_ptr<Request> & request, const std::shared_ptr<Response> & response);
 
-  /// Handle GetFault service request (single fault with environment_data)
-  void handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
-                        const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response);
+  template <typename Request, typename Response>
+  void handle_get_fault(const std::shared_ptr<Request> & request, const std::shared_ptr<Response> & response);
+
+  void probe_storage(ros2_medkit_msgs::srv::GetFaultManagerStatus::Response & response);
 
   /// Handle ClearFault service request
   void handle_clear_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
@@ -395,6 +399,8 @@ class FaultManagerNode : public rclcpp::Node {
   StorageFaultAction storage_fault_action_{StorageFaultAction::kNone};
   std::string storage_fault_description_;
   std::string storage_type_;
+  // The default, mutually exclusive callback group serialises all service calls.
+  ros2_medkit_msgs::srv::GetFaultManagerStatus::Response storage_status_;
   int32_t confirmation_threshold_{-1};
   bool healing_enabled_{false};
   int32_t healing_threshold_{3};
@@ -410,6 +416,9 @@ class FaultManagerNode : public rclcpp::Node {
   rclcpp::Service<ros2_medkit_msgs::srv::ReportFault>::SharedPtr report_fault_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::ListFaults>::SharedPtr list_faults_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::GetFault>::SharedPtr get_fault_srv_;
+  rclcpp::Service<ros2_medkit_msgs::srv::GetFaultChecked>::SharedPtr get_fault_checked_srv_;
+  rclcpp::Service<ros2_medkit_msgs::srv::ListFaultsChecked>::SharedPtr list_faults_checked_srv_;
+  rclcpp::Service<ros2_medkit_msgs::srv::GetFaultManagerStatus>::SharedPtr status_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::ClearFault>::SharedPtr clear_fault_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::GetSnapshots>::SharedPtr get_snapshots_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::GetRosbag>::SharedPtr get_rosbag_srv_;

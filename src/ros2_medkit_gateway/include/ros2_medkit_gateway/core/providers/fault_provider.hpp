@@ -91,4 +91,15 @@ class FaultProvider {
                                                                                   const std::string & fault_code) = 0;
 };
 
+/// Providers that project the fault manager's records have no independent
+/// detail to fall back to when its read fails. Keep the existing provider
+/// vtable unchanged for plugins with their own fault sources.
+class ManagerBackedFaultProvider : public FaultProvider {
+ public:
+  /// Configurable providers may select an independent backend at startup.
+  virtual bool uses_fault_manager() const noexcept {
+    return true;
+  }
+};
+
 }  // namespace ros2_medkit_gateway
