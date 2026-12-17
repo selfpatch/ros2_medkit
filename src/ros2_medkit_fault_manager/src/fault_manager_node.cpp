@@ -1554,7 +1554,7 @@ void FaultManagerNode::check_rosbag_storage_at_startup() {
         std::lock_guard<std::mutex> lock(stored_before_check_mutex_);
         if (!storage_check_ran_) {
           for (const auto & row : stored) {
-            stored_before_check_.insert(row.recording_id);
+            stored_before_check_.emplace(row.file_path, row.created_at_ns);
           }
         }
       }
@@ -1610,47 +1610,55 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     return false;
   }
-  std::set<std::string> live_paths;
-  for (const auto & row : rows) {
-    live_paths.insert(row.file_path);
-  }
   std::map<std::string, std::string> pending_progress;
   for (const auto & row : pending) {
     pending_progress.emplace(row.file_path, row.removal_progress);
   }
+  std::set<std::string> current_pending_paths;
+  for (const auto & row : pending) {
+    if (RetentionWorker::pending_directory_found(row.file_path, row.removal_progress)) {
+      current_pending_paths.insert(row.file_path);
+    }
+  }
+  std::set<std::string> live_paths;
   {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
     // check was pending says nothing about the store found at startup.
     std::lock_guard<std::mutex> lock(stored_before_check_mutex_);
+    const auto captured_here = [this](const RosbagFileInfo & row) {
+      return stored_before_check_.count({row.file_path, row.created_at_ns}) != 0;
+    };
+    rows.erase(std::remove_if(rows.begin(), rows.end(), captured_here), rows.end());
+    for (const auto & row : rows) {
+      live_paths.insert(row.file_path);
+    }
     std::set<std::string> paths;
     for (const auto & row : pending) {
-      if (stored_before_check_.count(row.recording_id) == 0 && paths.insert(row.file_path).second) {
+      // A rejected same-path insert cannot mask an older pending row. A new
+      // pending row is omitted only while its saved directory is still here.
+      if ((!captured_here(row) || current_pending_paths.count(row.file_path) == 0) &&
+          paths.insert(row.file_path).second) {
         startup_removals_.push_back(
             {row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress});
         rows.push_back(row);
       }
     }
-    rows.erase(std::remove_if(rows.begin(), rows.end(),
-                              [this](const RosbagFileInfo & row) {
-                                return stored_before_check_.count(row.recording_id) != 0;
-                              }),
-               rows.end());
   }
-  // One directory per recording, read outside the retention mutex.
+  // Distinct paths can share a recording basename after a storage-path move.
   std::map<std::string, std::string> directories;
   for (const auto & row : rows) {
-    directories.emplace(row.recording_id, row.file_path);
+    directories.emplace(row.file_path, row.recording_id);
   }
   size_t found = 0;
   size_t in_path = 0;        // recordings whose directory is in storage_path, found or not
   size_t found_in_path = 0;  // found directly in storage_path
   std::set<std::string> found_live_paths;
-  std::vector<std::string> missing;         // proven gone
-  std::vector<std::string> not_found;       // gone or not looked up
+  std::vector<std::string> missing;         // paths proven gone
+  std::vector<std::string> not_found;       // paths gone or not looked up
   std::vector<std::string> not_found_live;  // only live rows need retention protection
   std::string first_failure;
   const auto storage_dir = std::filesystem::path(rosbag_storage_path_).lexically_normal() / "";
-  for (const auto & [recording_id, path] : directories) {
+  for (const auto & [path, recording_id] : directories) {
     const bool is_in_path = std::filesystem::path(path).lexically_normal().parent_path() / "" == storage_dir;
     in_path += is_in_path ? 1 : 0;
     std::string error;
@@ -1666,12 +1674,12 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       }
       continue;
     }
-    not_found.push_back(recording_id);
+    not_found.push_back(path);
     if (live_paths.count(path) != 0) {
       not_found_live.push_back(recording_id);
     }
     if (lookup == DirectoryLookup::kMissing || lookup == DirectoryLookup::kFound) {
-      missing.push_back(recording_id);
+      missing.push_back(path);
     } else if (first_failure.empty()) {
       first_failure.append("'").append(path).append("': ").append(error);
     }
@@ -1732,7 +1740,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     unavailable_store_id_ = store_id;
     unavailable_store_id_new_ = id_saved_now;
     // A recording stored later is written under the path as it is and proves nothing.
-    unavailable_recordings_.insert(not_found.begin(), not_found.end());
+    unavailable_paths_.insert(not_found.begin(), not_found.end());
     // Pending bags use their saved directory identity to decide hidden quota.
     // Protecting them as live rows would exempt a visible, unbound pending bag.
     rosbag_retention_->protect_recordings({not_found_live.begin(), not_found_live.end()});
@@ -1823,10 +1831,9 @@ void FaultManagerNode::recheck_store_marker() {
   // public listing or download loop, but can still prove that the disk returned.
   if (!unavailable_store_id_ || unavailable_store_id_new_) {
     for (const auto & recording : startup_removals_) {
-      if (unavailable_recordings_.count(recording.recording_id) != 0 &&
+      if (unavailable_paths_.count(recording.path) != 0 &&
           RetentionWorker::pending_directory_found(recording.path, recording.removal_progress)) {
-        const auto id = recording.recording_id;
-        recorded_directory_found(id);
+        recorded_directory_found(recording.path);
         return;
       }
     }
@@ -1841,9 +1848,9 @@ void FaultManagerNode::recheck_store_marker() {
   }
 }
 
-void FaultManagerNode::recorded_directory_found(const std::string & recording_id) {
+void FaultManagerNode::recorded_directory_found(const std::string & path) {
   if (!storage_unavailable_ || (unavailable_store_id_ && !unavailable_store_id_new_) ||
-      unavailable_recordings_.count(recording_id) == 0) {
+      unavailable_paths_.count(path) == 0) {
     return;
   }
   const auto store_id = unavailable_store_id_;
@@ -1853,14 +1860,14 @@ void FaultManagerNode::recorded_directory_found(const std::string & recording_id
     marker_retry_id_ = store_id;
     marker_retry_ = true;
   }
-  storage_found_again("the directory of recording '" + recording_id + "' was found");
+  storage_found_again("the directory of recording '" + path + "' was found");
 }
 
 void FaultManagerNode::storage_found_again(const std::string & reason) {
   storage_unavailable_ = false;
   unavailable_store_id_.reset();
   unavailable_store_id_new_ = false;
-  unavailable_recordings_.clear();
+  unavailable_paths_.clear();
   // The mount hides the recordings written onto the bare mount point: their rows must not cost quota.
   release_pending_ = true;
   const auto removed = forget_missing_and_release();
@@ -1904,17 +1911,17 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   std::vector<std::string> missing;
   for (const auto & row : rows) {
     std::string error;
-    if (looked_up.insert(row.recording_id).second) {
+    if (looked_up.insert(row.file_path).second) {
       const auto lookup = look_up_directory(row.file_path, error);
       if (lookup == DirectoryLookup::kMissing) {
-        missing.push_back(row.recording_id);
+        missing.push_back(row.file_path);
       } else if (lookup == DirectoryLookup::kFound) {
         retention_worker_->remember_directory(row.file_path);
       }
     }
   }
   try {
-    auto removal = rosbag_retention_->forget_and_release(missing);
+    auto removal = rosbag_retention_->forget_paths_and_release(missing);
     retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
   } catch (const std::exception & e) {
     RCLCPP_WARN(get_logger(),
@@ -1929,16 +1936,18 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   return missing.size();
 }
 
-void FaultManagerNode::forget_recordings(const std::vector<std::string> & recording_ids) {
-  for (const auto & recording_id : recording_ids) {
+void FaultManagerNode::forget_recordings(const std::vector<std::string> & paths) {
+  for (const auto & path : paths) {
+    const auto recording_id = std::filesystem::path(path).filename().string();
     try {
-      auto removal = rosbag_retention_->forget_recording(recording_id);
+      auto removal = rosbag_retention_->forget_path(path);
       retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
     } catch (const RosbagCommitInDoubt & e) {
-      RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' may still be stored: %s", recording_id.c_str(), e.what());
+      RCLCPP_WARN(get_logger(), "Stale rows of recording '%s' at '%s' may still be stored: %s", recording_id.c_str(),
+                  path.c_str(), e.what());
     } catch (const std::exception & e) {
-      RCLCPP_WARN(get_logger(), "Failed to remove the stale rows of recording '%s': %s", recording_id.c_str(),
-                  e.what());
+      RCLCPP_WARN(get_logger(), "Failed to remove the stale rows of recording '%s' at '%s': %s", recording_id.c_str(),
+                  path.c_str(), e.what());
     }
   }
 }
@@ -2352,7 +2361,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     // Clean up the stale record BY RECORDING. Deleting by fault code would take the
     // fault's other, healthy recordings with it because one of them vanished.
     try {
-      auto removal = rosbag_retention_->forget_recording(rosbag_info->recording_id);
+      auto removal = rosbag_retention_->forget_path(rosbag_info->file_path);
       retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
@@ -2369,7 +2378,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     }
     return;
   }
-  recorded_directory_found(rosbag_info->recording_id);
+  recorded_directory_found(rosbag_info->file_path);
 
   const auto bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
   try {
@@ -2444,7 +2453,7 @@ void FaultManagerNode::handle_list_rosbags(
     return;
   }
 
-  std::set<std::string> reaped;  // one cleanup per recording, not per row
+  std::set<std::string> reaped;  // one cleanup per path, not per row
   // After one refused removal the listing tries no other, so it waits on a failing storage once.
   bool removal_refused = false;
   retry_rosbag_storage_check();
@@ -2476,9 +2485,9 @@ void FaultManagerNode::handle_list_rosbags(
       // BY RECORDING: the bytes are gone for every fault that referenced them, so
       // leaving the sibling rows would keep charging the quota for nothing. Deleting
       // by fault code would instead take that fault's healthy recordings with it.
-      if (!removal_refused && reaped.insert(info.recording_id).second) {
+      if (!removal_refused && reaped.insert(info.file_path).second) {
         try {
-          auto removal = rosbag_retention_->forget_recording(info.recording_id);
+          auto removal = rosbag_retention_->forget_path(info.file_path);
           retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
         } catch (const RosbagCommitInDoubt & e) {
           // A read does not fail for its cleanup: the entry is left out, the rows may stay.
@@ -2498,7 +2507,7 @@ void FaultManagerNode::handle_list_rosbags(
       }
       continue;
     }
-    recorded_directory_found(info.recording_id);
+    recorded_directory_found(info.file_path);
     info.size_bytes = core::rosbag_served_bytes(info.file_path, info.size_bytes);
     available.push_back(std::move(info));
   }

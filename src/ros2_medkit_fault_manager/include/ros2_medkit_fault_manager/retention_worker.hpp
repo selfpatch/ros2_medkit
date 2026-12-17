@@ -86,7 +86,7 @@ class RetentionWorker {
   /// intact. Returns false and logs a warning if identity or removal fails.
   bool discard_recording(const std::string & path);
 
-  /// After a verified remount, identify pending removals on the hidden backing directory.
+  /// After a verified remount, identify exact pending paths on the hidden backing directory.
   static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 
   /// A pending path proves a legacy disk returned only when its saved directory

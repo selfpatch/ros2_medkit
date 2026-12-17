@@ -23,6 +23,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
@@ -266,7 +267,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// the startup check did not find writes the marker of the id that start saved, or of a new one, and then makes an
   /// unavailable storage available again; any other does nothing. A marker not written is retried by the retention
   /// timer.
-  void recorded_directory_found(const std::string & recording_id);
+  void recorded_directory_found(const std::string & path);
 
   /// End the unavailable state: remove the rows of every missing directory, release the protected recordings and
   /// clear ROSBAG_STORAGE_UNAVAILABLE. A removal or a clear that fails stays pending on the retention timer.
@@ -277,8 +278,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// nullopt when the rows could not be read or removed: the protection then stays, and so does release_pending_.
   std::optional<size_t> forget_missing_and_release();
 
-  /// Remove the rows of each of @p recording_ids as stale rows. A removal that fails logs one WARN.
-  void forget_recordings(const std::vector<std::string> & recording_ids);
+  /// Remove the rows of each of @p paths as stale rows. A removal that fails logs one WARN.
+  void forget_recordings(const std::vector<std::string> & paths);
 
   /// A fault moved to CONFIRMED: the own fault is reported again, unless the confirmation was committed before its
   /// last clear. Runs under the core mutex: it only records the request and arms the timer.
@@ -364,8 +365,9 @@ class FaultManagerNode : public rclcpp::Node {
   bool storage_unavailable_{false};
   /// Guards stored_before_check_ and storage_check_ran_; the store hook takes it on a capture thread.
   std::mutex stored_before_check_mutex_;
-  /// The recordings this process stored before the storage check ran: the check leaves their rows out.
-  std::set<std::string> stored_before_check_;
+  /// Completed capture path and creation time observed before the startup check.
+  /// A reused basename alone cannot identify a row from this process.
+  std::set<std::pair<std::string, int64_t>> stored_before_check_;
   bool storage_check_ran_{false};
   /// The storage check could not read the storage yet. While true, every recording is protected, GetRosbag and
   /// ListRosbags keep the rows of missing directories, and the own-fault pass retries the check.
@@ -376,8 +378,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// unavailable_store_id_ was saved by this start for a store from before the marker: a recorded directory found
   /// ends the state too.
   bool unavailable_store_id_new_{false};
-  /// The recordings the startup check of an unavailable storage did not find; the retention protects them.
-  std::set<std::string> unavailable_recordings_;
+  /// The exact paths the startup check of an unavailable storage did not find.
+  std::set<std::string> unavailable_paths_;
   /// The storage was found again, and the rows of its missing directories are not removed yet: the protection stays.
   /// Each lookup and each pass of the retention timer try again.
   bool release_pending_{false};

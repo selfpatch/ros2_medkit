@@ -629,6 +629,31 @@ TYPED_TEST(RosbagRetentionParityTest, DeletingARecordingRemovesEveryLinkAndTheBa
   EXPECT_EQ(again.removed_rows, 0u);
 }
 
+TYPED_TEST(RosbagRetentionParityTest, StaleCleanupUsesExactPathWhenBasenamesCollide) {
+  const auto old = this->row("OLD", "old/fault_COLLIDE_1", 1000);
+  const auto visible = this->row("VISIBLE", "visible/fault_COLLIDE_1", 2000);
+  seed_rosbag_rows(*this->storage_, {old, visible});
+  this->use_retention(RosbagRetentionLimits{});
+
+  const auto first = this->retention_->forget_path(old.file_path);
+  this->hand_over(first.unlink_paths);
+  EXPECT_EQ(first.removed_rows, 1u);
+  EXPECT_TRUE(this->storage_->get_rosbag_files("OLD").empty());
+  ASSERT_EQ(this->storage_->get_rosbag_files("VISIBLE").size(), 1u);
+  EXPECT_FALSE(this->unlinked(visible.file_path));
+
+  const auto another = this->row("ANOTHER", "another/fault_COLLIDE_1", 3000);
+  seed_rosbag_rows(*this->storage_, {another});
+  this->retention_->protect_all_recordings();
+  const auto second = this->retention_->forget_paths_and_release({visible.file_path});
+  this->hand_over(second.unlink_paths);
+  EXPECT_EQ(second.removed_rows, 1u);
+  EXPECT_TRUE(this->storage_->get_rosbag_files("VISIBLE").empty());
+  ASSERT_EQ(this->storage_->get_rosbag_files("ANOTHER").size(), 1u);
+  EXPECT_FALSE(this->unlinked(another.file_path));
+  EXPECT_FALSE(this->retention_->holds_protection());
+}
+
 TYPED_TEST(RosbagRetentionParityTest, DeletingAFaultDropsAllItsRecordings) {
   const auto a = this->row("DELALL", "fault_DELALL_1", 1000);
   const auto b = this->row("DELALL", "fault_DELALL_2", 2000);

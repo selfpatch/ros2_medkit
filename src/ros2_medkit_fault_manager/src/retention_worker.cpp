@@ -164,14 +164,11 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (name.empty() || name == "." || name == "..") {
     throw std::runtime_error("invalid recording directory");
   }
-  if (progress == "missing" || progress.rfind("missing:", 0) == 0) {
+  if (progress.rfind("missing:", 0) == 0) {
     // A lost commit reply must not downgrade this terminal phase and revisit
     // children. If the original parent changed or a directory returned, keep
     // the pending charge for manual verification.
     storage.set_rosbag_removal_progress(path, progress);
-    if (progress == "missing") {
-      throw std::runtime_error("missing recording directory has no saved parent identity");
-    }
     const StorageDirectory parent(root.parent_path());
     const auto expected = "missing:" + directory_id(parent.fd()) + "/";
     if (progress.rfind(expected, 0) != 0) {
@@ -357,7 +354,7 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
   std::unordered_set<std::string> hidden;
   for (const auto & row : pending) {
     const auto & progress = row.removal_progress;
-    if (progress.empty() || progress == "missing" || progress.rfind("missing:", 0) == 0) {
+    if (progress.empty() || progress.rfind("missing:", 0) == 0) {
       continue;
     }
     try {
@@ -369,7 +366,7 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
       struct stat entry {};
       if (progress.rfind(expected, 0) != 0 &&
           ::fstatat(parent.fd(), path.filename().c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT) {
-        hidden.insert(row.recording_id);
+        hidden.insert(row.file_path);
       }
     } catch (const std::system_error &) {
       // An inaccessible parent is not proof of a different volume. Keep the charge.
@@ -379,7 +376,7 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
 }
 
 bool RetentionWorker::pending_directory_found(const std::string & path, const std::string & progress) {
-  if (progress.empty() || progress == "missing" || progress.rfind("missing:", 0) == 0) {
+  if (progress.empty() || progress.rfind("missing:", 0) == 0) {
     return false;
   }
   try {

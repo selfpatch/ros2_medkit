@@ -946,6 +946,51 @@ TEST(RosbagRetention, EmptyStoreStillTracksItsCompletedRecording) {
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
+TEST_F(RosbagRetentionStore, HiddenPendingPathDoesNotExemptSameNamedVisibleBag) {
+  constexpr size_t kMiB = 1024 * 1024;
+  const std::string name = "fault_COLLIDE_1000";
+  const auto old_parent = dir_ / "old";
+  const auto visible_parent = dir_ / "visible";
+  std::filesystem::create_directories(old_parent);
+  std::filesystem::create_directories(visible_parent);
+  RosbagFileInfo pending;
+  pending.fault_code = "OLD";
+  pending.file_path = (old_parent / name).string();
+  pending.recording_id = name;
+  pending.size_bytes = 2 * kMiB;
+  pending.created_at_ns = 1000;
+  std::filesystem::create_directory(pending.file_path);
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(pending);
+  InMemoryFaultStorage storage;
+  storage.apply_rosbag_changes(changes);
+  storage.set_rosbag_removal_progress(pending.file_path, "1:1/1:1");
+  std::filesystem::rename(old_parent, dir_ / "old.hidden");
+  std::filesystem::create_directory(old_parent);
+
+  RosbagFileInfo visible = pending;
+  visible.fault_code = "VISIBLE";
+  visible.file_path = (visible_parent / name).string();
+  visible.created_at_ns = 2000;
+  std::filesystem::create_directory(visible.file_path);
+  seed_rosbag_rows(storage, {visible});
+
+  auto hidden = RetentionWorker::hidden_removals(storage.get_pending_rosbag_removals());
+  ASSERT_EQ(hidden.size(), 1u);
+  RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.over_quota"] = std::string("drop");
+  params["fault_codes.VISIBLE.priority"] = int64_t{100};
+  params["fault_codes.NEXT.priority"] = int64_t{10};
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+  retention.set_hidden_removals(std::move(hidden));
+  EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}))
+      << "the visible bag with the same basename was excluded with the hidden pending bag";
+}
+
 TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
   // The read count is not observable outside the process: one list call must not cost one
   // storage transaction per recording.

@@ -243,7 +243,7 @@ class RosbagRetention {
 
   /// These pending paths still belong to the directory under a remounted disk.
   /// Keep them for retry but do not charge them to the visible volume.
-  void set_hidden_removals(std::unordered_set<std::string> ids);
+  void set_hidden_removals(std::unordered_set<std::string> paths);
 
   /// Keep every row from each removal decision until protect_recordings() or release_recordings(). The quota still
   /// counts their sizes.
@@ -257,6 +257,10 @@ class RosbagRetention {
   /// @throws the storage failure; the protection then stays, and no row changed, except with RosbagCommitInDoubt: the
   ///         rows may be gone
   RemovalOutcome forget_and_release(const std::vector<std::string> & recording_ids);
+
+  /// Remove only the live links at @p paths, then release protection in the same hold.
+  /// A basename may name a different recording under a moved storage path.
+  RemovalOutcome forget_paths_and_release(const std::vector<std::string> & paths);
 
   /// Whether protect_recordings() holds a recording or protect_all_recordings() holds every one.
   bool holds_protection();
@@ -380,6 +384,9 @@ class RosbagRetention {
   ///         may be gone
   RemovalOutcome forget_recording(const std::string & recording_id);
 
+  /// Remove only live links at @p path when its directory is gone.
+  RemovalOutcome forget_path(const std::string & path);
+
   /// The age sweep at @p now_ns. Removes, in one change set, every link whose fault's age from its
   /// last FAILED report (last_occurred_ns) is over the max_age_sec of the fault's rule for its
   /// status. Only that fault's link goes: a shared recording keeps its other links. A link whose
@@ -486,22 +493,24 @@ class RosbagRetention {
   /// Whether the quota leaves @p recording_id out: protect_recordings() holds it. Expects mutex_ held.
   bool outside_quota(const std::string & recording_id) const;
 
-  /// The bytes of @p rows the quota counts: the largest row per path, without the recordings outside_quota().
+  /// The bytes of live @p rows the quota counts: the largest row per path, without protected recordings.
   /// Expects mutex_ held.
   size_t quota_bytes(const std::vector<RosbagFileInfo> & rows) const;
 
-  /// The bytes of @p rows the quota counts, without the recordings in @p outside.
-  size_t quota_bytes(const std::vector<RosbagFileInfo> & rows, const std::unordered_set<std::string> & outside) const;
-
-  /// The stored bytes the quota counts, without the recordings in @p outside.
-  /// @throws a storage failure
-  size_t quota_total(const std::unordered_set<std::string> & outside) const;
+  /// The bytes of @p rows the quota counts, excluding recording IDs and, for pending rows only, exact hidden paths.
+  size_t quota_bytes(const std::vector<RosbagFileInfo> & rows, const std::unordered_set<std::string> & outside,
+                     const std::unordered_set<std::string> & hidden_paths = {}) const;
 
   /// The protection held when it was read, for a decision that runs after the hold.
   struct Protection {
-    bool all{false};                      ///< protect_all_recordings()
-    std::unordered_set<std::string> ids;  ///< protect_recordings(): also outside the quota
+    bool all{false};                               ///< protect_all_recordings()
+    std::unordered_set<std::string> ids;           ///< protect_recordings(): also outside the quota
+    std::unordered_set<std::string> hidden_paths;  ///< pending paths hidden under a returned disk
   };
+
+  /// The stored bytes the quota counts using a stable protection snapshot.
+  /// @throws a storage failure
+  size_t quota_total(const Protection & protection) const;
 
   /// A copy of the protection. Expects mutex_ held. Protection only shrinks after startup, so the copy holds every
   /// recording protected while it is used.
@@ -583,7 +592,7 @@ class RosbagRetention {
   std::unordered_map<std::string, uint64_t> delete_generations_;
   /// Recordings no removal decision removes. Guarded by mutex_.
   std::unordered_set<std::string> protected_;
-  std::unordered_set<std::string> hidden_removals_;
+  std::unordered_set<std::string> hidden_removals_;  ///< Exact pending paths, never recording IDs
   /// Set by protect_all_recordings(). Guarded by mutex_.
   bool protect_all_{false};
   StoreHook store_hook_;

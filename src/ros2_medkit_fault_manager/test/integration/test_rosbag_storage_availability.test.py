@@ -1014,6 +1014,28 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.marker_state(fm), 'match')
             self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
 
+    def test_startup_counts_same_named_recordings_in_distinct_directories(self):
+        with self.fm_run() as fm:
+            old = self.record(fm, 'OLD', 0.25)
+        self.storage = os.path.join(os.path.dirname(self.db), 'moved', 'bags')
+        with self.fm_run() as fm:
+            fresh = self.record(fm, 'FRESH', 0.25)
+        # A storage_path move followed by a clock rollback can reuse a basename.
+        same_name = os.path.join(self.storage, os.path.basename(old))
+        os.rename(fresh, same_name)
+        with sqlite3.connect(self.db) as db:
+            db.execute('UPDATE rosbag_files SET file_path = ?, recording_id = ? WHERE file_path = ?',
+                       (same_name, os.path.basename(old), fresh))
+        with self.fm_run() as fm:
+            self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])
+            self.assertEqual(sorted(self.stored_rows()), [('FRESH', same_name), ('OLD', old)])
+            self.assertEqual(self.storage_fault_statuses(), [])
+        shutil.rmtree(old)
+        with self.fm_run() as fm:
+            self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [('FRESH', same_name)])
+            self.assertTrue(os.path.isdir(same_name))
+
     def test_moved_storage_path_without_its_own_disk_stays_unavailable(self):
         with self.fm_run() as fm:
             old = self.record(fm, 'OLD', 0.25)

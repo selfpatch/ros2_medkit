@@ -300,9 +300,9 @@ void RosbagRetention::protect_recordings(std::unordered_set<std::string> recordi
   protect_all_ = false;
 }
 
-void RosbagRetention::set_hidden_removals(std::unordered_set<std::string> ids) {
+void RosbagRetention::set_hidden_removals(std::unordered_set<std::string> paths) {
   std::lock_guard<std::mutex> lock(mutex_);
-  hidden_removals_ = std::move(ids);
+  hidden_removals_ = std::move(paths);
 }
 
 void RosbagRetention::protect_all_recordings() {
@@ -363,14 +363,16 @@ bool RosbagRetention::outside_quota(const std::string & recording_id) const {
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows) const {
-  return quota_bytes(rows, protection().ids);
+  return quota_bytes(rows, protected_);
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
-                                    const std::unordered_set<std::string> & outside) const {
+                                    const std::unordered_set<std::string> & outside,
+                                    const std::unordered_set<std::string> & hidden_paths) const {
   std::map<std::string, size_t> bytes;
   for (const auto & row : rows) {
-    if (outside.count(row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id) == 0) {
+    if (outside.count(row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id) == 0 &&
+        hidden_paths.count(row.file_path) == 0) {
       auto & largest = bytes[row.file_path];
       largest = std::max(largest, row.size_bytes);
     }
@@ -382,18 +384,17 @@ size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
   return total;
 }
 
-size_t RosbagRetention::quota_total(const std::unordered_set<std::string> & outside) const {
-  if (outside.empty()) {
+size_t RosbagRetention::quota_total(const Protection & protection) const {
+  if (protection.ids.empty() && protection.hidden_paths.empty()) {
     return storage_.get_total_rosbag_storage_bytes();
   }
   const auto inventory = storage_.rosbag_inventory();
-  return quota_bytes(inventory.live, outside) + quota_bytes(inventory.pending, outside);
+  return quota_bytes(inventory.live, protection.ids) +
+         quota_bytes(inventory.pending, protection.ids, protection.hidden_paths);
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
-  Protection result{protect_all_, protected_};
-  result.ids.insert(hidden_removals_.begin(), hidden_removals_.end());
-  return result;
+  return {protect_all_, protected_, hidden_removals_};
 }
 
 void RosbagRetention::log_protected(const char * decision, size_t skipped) const {
@@ -485,7 +486,7 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
     }
     append_unique(outcome.unlink_paths, eviction.unlink_paths);
     // Everything older is gone by now, except protected recordings: they and the kept one are what is over.
-    if (!keep_recording_id.empty() && quota_total(protection.ids) > limits_.max_total_bytes) {
+    if (!keep_recording_id.empty() && quota_total(protection) > limits_.max_total_bytes) {
       if (!storage_.get_pending_rosbag_removals().empty()) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
              "Recording '%s' kept over snapshots.rosbag.max_total_storage_mb (%zu MB) with removals pending",
@@ -608,7 +609,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
   try {
     for (const auto & victim : decision.evict) {
       // Read before each eviction: a clear may have removed rows since the decision.
-      if (quota_total(protection.ids) <= limits_.max_total_bytes) {
+      if (quota_total(protection) <= limits_.max_total_bytes) {
         fits = true;
         break;
       }
@@ -622,7 +623,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
     // A cap or quota victim may still be charged. Apply the rule to the actual total,
     // without asking the caller to unlink a second time if the new bag itself fails.
     if (!fits) {
-      fits = quota_total(protection.ids) <= limits_.max_total_bytes;
+      fits = quota_total(protection) <= limits_.max_total_bytes;
     }
     if (!fits && decision.drop_if_over) {
       RosbagChangeSet discard;
@@ -680,7 +681,7 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
   const auto & stored = inventory.live;
   const auto after = rows_after(stored, changes);
   const auto sizes = bytes_by_path(after);
-  const size_t predicted = quota_bytes(after) + quota_bytes(inventory.pending);
+  const size_t predicted = quota_bytes(after) + quota_bytes(inventory.pending, protected_, hidden_removals_);
   if (predicted <= limit && changes.remove.empty()) {
     return decision;
   }
@@ -1082,7 +1083,7 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
     const auto & stored = inventory.live;
     const auto after = rows_after(stored, cap);
     const auto & removing = inventory.pending;
-    const size_t removing_bytes = quota_bytes(removing);
+    const size_t removing_bytes = quota_bytes(removing, protected_, hidden_removals_);
     const size_t stored_bytes = quota_bytes(stored) + removing_bytes;
     const size_t after_cap = quota_bytes(after) + removing_bytes;
 
@@ -1272,6 +1273,31 @@ RemovalOutcome RosbagRetention::forget_recording(const std::string & recording_i
   return remove(rows, changes, RemovalReason::kStale);
 }
 
+RemovalOutcome RosbagRetention::forget_path(const std::string & path) {
+  if (path.empty()) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto rows = storage_.get_all_rosbag_files();
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&path](const RosbagFileInfo & row) {
+                              return row.file_path != path;
+                            }),
+             rows.end());
+  if (rows.empty()) {
+    return {};
+  }
+  if (is_protected(rows.front().recording_id)) {
+    log_protected("stale-row removal", rows.size());
+    return {};
+  }
+  RosbagChangeSet changes;
+  for (const auto & row : rows) {
+    changes.remove.push_back({row.fault_code, row.file_path});
+  }
+  return remove(rows, changes, RemovalReason::kStale);
+}
+
 RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string> & recording_ids) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<RosbagFileInfo> rows;
@@ -1284,6 +1310,25 @@ RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string
     const auto recording_rows = storage_.get_rosbag_files_by_recording(recording_id);
     rows.insert(rows.end(), recording_rows.begin(), recording_rows.end());
     changes.remove_recordings.push_back(recording_id);
+  }
+  auto outcome = remove(rows, changes, RemovalReason::kStale);
+  protected_.clear();
+  protect_all_ = false;
+  return outcome;
+}
+
+RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::string> & paths) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::unordered_set<std::string> selected(paths.begin(), paths.end());
+  auto rows = storage_.get_all_rosbag_files();
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&selected](const RosbagFileInfo & row) {
+                              return selected.count(row.file_path) == 0;
+                            }),
+             rows.end());
+  RosbagChangeSet changes;
+  for (const auto & row : rows) {
+    changes.remove.push_back({row.fault_code, row.file_path});
   }
   auto outcome = remove(rows, changes, RemovalReason::kStale);
   protected_.clear();
@@ -1806,7 +1851,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
 
 void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording_id, Protection & protection,
                             Eviction & out) {
-  if (quota_total(protection.ids) <= max_bytes) {
+  if (quota_total(protection) <= max_bytes) {
     return;
   }
 
@@ -1841,7 +1886,7 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
       continue;
     }
     // Read before each eviction: a clear may have removed rows since the last one.
-    if (quota_total(protection.ids) <= max_bytes) {
+    if (quota_total(protection) <= max_bytes) {
       break;
     }
     // By recording, not by fault code: a fault's newer recordings must stay.
