@@ -1590,6 +1590,13 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   ASSERT_FALSE(isolated.empty());
   EXPECT_TRUE(std::filesystem::exists(isolated / "fresh")) << "the empty-phase retry recursed into new content";
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  // The pending row owns this blocked isolation. Scanning the root must not
+  // block unrelated captures or another manager with its own database.
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  InMemoryFaultStorage other_storage;
+  RetentionWorker other(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &other_storage);
+  EXPECT_TRUE(other.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(isolated / "fresh"));
   std::filesystem::remove(isolated / "fresh");
   storage.fail_missing = true;
   worker.retry_removals();

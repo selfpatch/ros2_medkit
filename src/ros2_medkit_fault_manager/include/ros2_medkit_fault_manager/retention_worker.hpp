@@ -155,6 +155,7 @@ class RetentionWorker {
   std::unordered_set<std::string> journal_roots_;
   std::unordered_map<std::string, std::string> live_directories_;
   std::mutex journal_mutex_;
+  std::mutex isolation_mutex_;
   std::optional<std::string> journal_owner_id_;
   std::mutex retry_batch_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};

@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -177,10 +178,28 @@ Directory isolation_directory(int parent, bool create) {
   return dir;
 }
 
+// Directory flock covers a second process using the same storage root and
+// database. A scanner cannot consume an intent while its publisher is between
+// marker publication and rename; a process exit releases the lease.
+class IsolationLease {
+ public:
+  IsolationLease(int parent, bool create) : dir_(isolation_directory(parent, create)) {
+    if (dir_) {
+      check(::flock(::dirfd(dir_.get()), LOCK_EX));
+    }
+  }
+
+ private:
+  Directory dir_;
+};
+
 struct IsolationIntent {
   std::string name;
   std::string id;
   bool moved;
+  std::string owner_id;
+  bool charged;
+  size_t phase_offset;
 };
 
 IsolationIntent read_isolation_intent(int quarantine, const std::string & marker) {
@@ -209,22 +228,75 @@ IsolationIntent read_isolation_intent(int quarantine, const std::string & marker
   }
   ::close(fd);
   const auto value = nlohmann::json::parse(data);
-  if (value.at("version") != 1) {
+  const int version = value.at("version").get<int>();
+  if (version != 1 && version != 2) {
     throw std::runtime_error("unsupported recording removal intent version");
   }
-  const int moved = value.value("moved", 0);
+  const int moved = value.at("moved").get<int>();
   if (moved != 0 && moved != 1) {
     throw std::runtime_error("invalid recording removal intent phase");
   }
-  return {value.at("name").get<std::string>(), value.at("directory_id").get<std::string>(), moved == 1};
+  const auto phase = data.find("\"moved\":");
+  if (phase == std::string::npos) {
+    throw std::runtime_error("recording removal intent has no phase field");
+  }
+  const auto phase_offset = phase + std::strlen("\"moved\":");
+  if (phase_offset >= data.size() || data[phase_offset] != (moved ? '1' : '0')) {
+    throw std::runtime_error("invalid recording removal intent phase encoding");
+  }
+  std::string owner_id;
+  bool charged = false;
+  if (version == 2) {
+    owner_id = value.at("owner_id").get<std::string>();
+    charged = value.at("charged").get<bool>();
+    if (owner_id.empty()) {
+      throw std::runtime_error("recording removal intent has no owner");
+    }
+  }
+  return {value.at("name").get<std::string>(),
+          value.at("directory_id").get<std::string>(),
+          moved == 1,
+          std::move(owner_id),
+          charged,
+          phase_offset};
 }
 
-void check_isolation_marker(int quarantine, const std::string & label, const std::string & name,
-                            const std::string & id) {
+IsolationIntent check_isolation_marker(int quarantine, const std::string & label, const std::string & name,
+                                       const std::string & id, const std::string & owner = {}) {
   const auto value = read_isolation_intent(quarantine, label + ".intent");
-  if (value.name != name || value.id != id || isolation_name(name, id) != label) {
+  if (value.name != name || value.id != id || isolation_name(name, id) != label ||
+      (!owner.empty() && !value.owner_id.empty() && value.owner_id != owner)) {
     throw std::runtime_error("recording removal intent identifies another directory");
   }
+  return value;
+}
+
+void persist_isolation_phase(int quarantine, const std::string & marker, const IsolationIntent & intent,
+                             const struct stat & marker_info) {
+  if (intent.moved) {
+    return;
+  }
+  const int fd = ::openat(quarantine, marker.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  check(fd);
+  try {
+    struct stat opened {};
+    check(::fstat(fd, &opened));
+    if (opened.st_dev != marker_info.st_dev || opened.st_ino != marker_info.st_ino) {
+      throw std::runtime_error("recording removal intent changed before phase update");
+    }
+    const auto written = ::pwrite(fd, "1", 1, static_cast<off_t>(intent.phase_offset));
+    if (written == -1) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    if (written != 1) {
+      throw std::runtime_error("short write of recording removal phase");
+    }
+    check(::fsync(fd));
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+  check(::close(fd));
 }
 
 bool isolation_marker_present(int parent, const std::string & name, const std::string & id) {
@@ -246,7 +318,8 @@ bool isolation_marker_present(int parent, const std::string & name, const std::s
 
 enum class IsolationResult { kNone, kRemoved };
 
-IsolationResult recover_isolation(int parent, const std::string & name, const std::string & id) {
+IsolationResult recover_isolation(int parent, const std::string & name, const std::string & id,
+                                  const std::string & owner = {}) {
   auto dir = isolation_directory(parent, false);
   if (!dir) {
     return IsolationResult::kNone;
@@ -261,10 +334,7 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
     }
     throw std::system_error(errno, std::generic_category());
   }
-  const auto intent_value = read_isolation_intent(quarantine, marker);
-  if (intent_value.name != name || intent_value.id != id || isolation_name(name, id) != label) {
-    throw std::runtime_error("recording removal intent identifies another directory");
-  }
+  const auto intent_value = check_isolation_marker(quarantine, label, name, id, owner);
   struct stat isolated {};
   if (::fstatat(quarantine, label.c_str(), &isolated, AT_SYMLINK_NOFOLLOW) == 0) {
     const auto slash = id.find('/');
@@ -278,6 +348,9 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
       }
       throw std::runtime_error("recording directory changed during final removal");
     }
+    // Both names can disappear after rmdir. Only the verified original inode
+    // may make that absence a durable completed removal, including on retry.
+    persist_isolation_phase(quarantine, marker, intent_value, intent);
     check(::unlinkat(quarantine, label.c_str(), AT_REMOVEDIR));
     check(::fsync(quarantine));
   } else if (errno != ENOENT) {
@@ -308,7 +381,12 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
   return IsolationResult::kRemoved;
 }
 
-bool recover_isolations_in_root(int parent) {
+std::string journal_owner(FaultStorage & storage);
+void remove_bound_directory(const std::string & path, const std::string & expected_id,
+                            const std::function<void()> & after_empty, const std::string & owner_id, bool charged);
+
+bool recover_isolations_in_root(int parent, const std::string & root_path, FaultStorage & storage,
+                                std::optional<std::string> & owner_id) {
   auto dir = isolation_directory(parent, false);
   if (!dir) {
     return true;
@@ -332,17 +410,42 @@ bool recover_isolations_in_root(int parent) {
     }
     markers.push_back(marker);
   }
+  if (markers.empty()) {
+    return complete;
+  }
+  if (!owner_id) {
+    owner_id = journal_owner(storage);
+  }
   for (const auto & marker : markers) {
     constexpr auto suffix = ".intent";
     try {
       const auto value = read_isolation_intent(::dirfd(dir.get()), marker);
+      if (value.owner_id.empty()) {
+        // An older intent cannot be assigned to this database safely.
+        complete = false;
+        continue;
+      }
+      if (value.owner_id != *owner_id || value.charged) {
+        // A pending row or owned journal already accounts for this directory.
+        // Its own retry will resolve it without blocking unrelated work.
+        continue;
+      }
       const auto slash = value.id.find('/');
       if (value.name.empty() || value.name == "." || value.name == ".." || value.name.find('/') != std::string::npos ||
           slash == std::string::npos || value.id.substr(0, slash) != directory_id(parent) ||
           isolation_name(value.name, value.id) + suffix != marker) {
         throw std::runtime_error("invalid recording removal intent in storage root");
       }
-      recover_isolation(parent, value.name, value.id);
+      struct stat public_entry {};
+      if (::fstatat(parent, value.name.c_str(), &public_entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+          value.id == directory_id(parent) + "/" + directory_id(public_entry, parent, value.name.c_str())) {
+        // An uncharged discard can crash before the rename. Its original
+        // directory still needs descriptor-bound removal, not marker cleanup.
+        remove_bound_directory((std::filesystem::path(root_path) / value.name).string(), value.id, [] {}, *owner_id,
+                               false);
+      } else {
+        recover_isolation(parent, value.name, value.id, *owner_id);
+      }
     } catch (const std::exception &) {
       complete = false;
     }
@@ -352,9 +455,9 @@ bool recover_isolations_in_root(int parent) {
 
 // Persist the source identity before moving a finished recording into a
 // descriptor-bound private directory. Retries can find it after a process exit.
-void remove_bound_root(int parent, const char * name, int opened) {
+void remove_bound_root(int parent, const char * name, int opened, const std::string & owner_id, bool charged) {
   const auto id = directory_id(parent) + "/" + directory_id(opened);
-  if (recover_isolation(parent, name, id) == IsolationResult::kRemoved) {
+  if (recover_isolation(parent, name, id, owner_id) == IsolationResult::kRemoved) {
     return;
   }
   auto dir = isolation_directory(parent, true);
@@ -365,7 +468,9 @@ void remove_bound_root(int parent, const char * name, int opened) {
   const auto temporary = ".intent_tmp_" + std::to_string(random()) + "_" + std::to_string(random());
   const int fd = ::openat(quarantine, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
   check(fd);
-  const auto contents = nlohmann::json{{"version", 1}, {"name", name}, {"directory_id", id}, {"moved", 0}}.dump();
+  const auto contents = nlohmann::json{{"version", 2}, {"name", name},         {"directory_id", id},
+                                       {"moved", 0},   {"owner_id", owner_id}, {"charged", charged}}
+                            .dump();
   try {
     size_t offset = 0;
     while (offset != contents.size()) {
@@ -404,29 +509,7 @@ void remove_bound_root(int parent, const char * name, int opened) {
     throw std::system_error(sync_error, std::generic_category());
   }
   check(::fsync(quarantine));
-  // A crash with neither public nor isolated name is only terminal after this
-  // phase was synced. Before it, the source may have disappeared independently.
-  const auto phase = contents.find("\"moved\":0");
-  if (phase == std::string::npos) {
-    throw std::runtime_error("recording removal intent has no phase field");
-  }
-  const int phase_fd = ::openat(quarantine, marker.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-  check(phase_fd);
-  try {
-    const auto written = ::pwrite(phase_fd, "1", 1, static_cast<off_t>(phase + std::strlen("\"moved\":")));
-    if (written == -1) {
-      throw std::system_error(errno, std::generic_category());
-    }
-    if (written != 1) {
-      throw std::runtime_error("short write of recording removal phase");
-    }
-    check(::fsync(phase_fd));
-  } catch (...) {
-    ::close(phase_fd);
-    throw;
-  }
-  check(::close(phase_fd));
-  if (recover_isolation(parent, name, id) != IsolationResult::kRemoved) {
+  if (recover_isolation(parent, name, id, owner_id) != IsolationResult::kRemoved) {
     throw std::runtime_error("recording removal intent did not complete");
   }
 }
@@ -623,6 +706,7 @@ void mark_unstored_journal_empty(const std::string & path, const std::string & e
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
+  const auto owner_id = journal_owner(storage);
   // Let the kernel resolve the configured parent, including symlinks followed by "..".
   const auto root = recording_path(path);
   const auto name = root.filename().string();
@@ -671,7 +755,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   }
   if (!progress.empty()) {
     const auto bound_id = emptied ? progress.substr(6) : progress;
-    if (recover_isolation(base, name, bound_id) == IsolationResult::kRemoved) {
+    if (recover_isolation(base, name, bound_id, owner_id) == IsolationResult::kRemoved) {
       return true;
     }
   }
@@ -722,12 +806,12 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     progress = "empty:" + id;
     storage.set_rosbag_removal_progress(path, progress);
   }
-  remove_bound_root(base, name.c_str(), fd);
+  remove_bound_root(base, name.c_str(), fd, owner_id, true);
   return true;
 }
 
 void remove_bound_directory(const std::string & path, const std::string & expected_id,
-                            const std::function<void()> & after_empty) {
+                            const std::function<void()> & after_empty, const std::string & owner_id, bool charged) {
   const auto root = recording_path(path);
   const auto name = root.filename().string();
   if (name.empty() || name == "." || name == "..") {
@@ -752,7 +836,7 @@ void remove_bound_directory(const std::string & path, const std::string & expect
   }
   empty_directory(dir.get());
   after_empty();
-  remove_bound_root(base, name.c_str(), fd);
+  remove_bound_root(base, name.c_str(), fd, owner_id, charged);
 }
 
 /// Why a recording went, as its log lines name it.
@@ -849,9 +933,9 @@ bool RetentionWorker::discard_recording(const std::string & path, bool journaled
   std::string expected_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto known = live_directories_.extract(path);
-    if (!known.empty()) {
-      expected_id = std::move(known.mapped());
+    const auto known = live_directories_.find(path);
+    if (known != live_directories_.end()) {
+      expected_id = known->second;
     }
   }
   if (expected_id.empty()) {
@@ -860,17 +944,34 @@ bool RetentionWorker::discard_recording(const std::string & path, bool journaled
     return false;
   }
   try {
-    remove_bound_directory(path, expected_id, [&]() {
-      if (journaled) {
-        // The journal inode already exists and is synced. Append and sync the
-        // terminal phase before rmdir, without replacing the marker's name.
-        mark_unstored_journal_empty(path, expected_id);
-      }
-    });
+    if (!journal_owner_id_) {
+      journal_owner_id_ = journal_owner(*storage_);
+    }
+    std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
+    const auto root = recording_path(path);
+    const StorageDirectory parent(root.parent_path());
+    const IsolationLease lease(parent.fd(), true);
+    remove_bound_directory(
+        path, expected_id,
+        [&]() {
+          if (journaled) {
+            // The journal inode already exists and is synced. Append and sync the
+            // terminal phase before rmdir, without replacing the marker's name.
+            mark_unstored_journal_empty(path, expected_id);
+          }
+        },
+        *journal_owner_id_, journaled);
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to discard recording '%s': %s", path.c_str(),
                e.what());
     return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(path);
+    if (known != live_directories_.end() && known->second == expected_id) {
+      live_directories_.erase(known);
+    }
   }
   return true;
 }
@@ -1071,7 +1172,9 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
   }
   try {
     const StorageDirectory parent(root_path);
-    if (!recover_isolations_in_root(parent.fd())) {
+    std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
+    const IsolationLease lease(parent.fd(), false);
+    if (!recover_isolations_in_root(parent.fd(), root_path, *storage_, journal_owner_id_)) {
       all_charged = false;
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
                  "Some isolated recordings in '%s' still await safe recovery", root_path.c_str());
@@ -1136,7 +1239,7 @@ bool RetentionWorker::pending_directory_found(const std::string & path, const st
     }
     const auto id = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
     return progress == id || progress == "empty:" + id;
-  } catch (const std::system_error &) {
+  } catch (const std::exception &) {
     return false;
   }
 }
@@ -1436,7 +1539,15 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   bool removed = false;
   try {
     std::error_code ec;
-    removed = pending ? remove_pending(*storage_, current) : std::filesystem::remove_all(recording.path, ec) != 0;
+    if (pending) {
+      std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
+      const auto root = recording_path(recording.path);
+      const StorageDirectory parent(root.parent_path());
+      const IsolationLease lease(parent.fd(), true);
+      removed = remove_pending(*storage_, current);
+    } else {
+      removed = std::filesystem::remove_all(recording.path, ec) != 0;
+    }
     if (ec) {
       throw std::system_error(ec);
     }
