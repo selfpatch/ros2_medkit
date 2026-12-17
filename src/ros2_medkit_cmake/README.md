@@ -507,6 +507,30 @@ file, for tests that read a log. The child's stdin is `/dev/null` unless `stdin`
 group up to 1 s to end on that EOF before the signal. It lives here, not in
 `ros2_medkit_test_utils`, so every package's tests can use it without a dependency cycle.
 
+### medkit_test/wait_until.hpp (C++)
+
+The one poll for C++ tests, the counterpart of `ros2_medkit_test_utils.ros_graph.wait_until`.
+The test-wait gate (`.semgrep/test-waits.yml`) fails any other sleep in test code, so a test
+that waits for a state calls it and asserts on the result:
+
+```cpp
+#include <medkit_test/wait_until.hpp>
+
+ASSERT_TRUE(medkit_test::wait_until([&] { return client->service_is_ready(); }, 5s));
+```
+
+`wait_until(condition, timeout, interval = 10ms)` calls `condition` until it returns true,
+then returns true; it returns false once the timeout has passed. The condition is checked
+once more at the deadline, so a state reached during the last interval still counts. An
+interval below 1 ms is taken as 1 ms. The timeout is multiplied by `MEDKIT_TEST_TIME_SCALE`
+(the factor the sanitizer jobs also apply to every ctest `TIMEOUT`; unset or below 1 means 1),
+so pass the unscaled budget.
+
+The header is installed next to the CMake modules, and `MEDKIT_TEST_INCLUDE_DIR` holds its
+include directory. `medkit_add_gtest` and `medkit_add_gmock` add that directory to their
+target's include path. Any other target (a plain `ament_add_gtest`, a test node) calls
+`medkit_test_use_helpers(<target>)`, which adds it as a `PRIVATE` include directory.
+
 ## Usage
 
 In your package's `CMakeLists.txt`, before the first target:

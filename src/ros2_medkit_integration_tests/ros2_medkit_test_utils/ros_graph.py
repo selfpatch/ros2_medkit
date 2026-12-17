@@ -71,6 +71,7 @@ def wait_until(condition, *, timeout=30.0, interval=0.1, message=None):
             return value
         if time.monotonic() >= deadline:
             break
+        # nosemgrep: medkit-test-sleep -- the interval of the shared poll
         time.sleep(interval)
     if message is None:
         return None
@@ -174,6 +175,7 @@ def wait_for_graph(node, predicate, *, timeout=30.0, interval=0.2):
         fqns = node_fqns(node)
         if predicate(fqns):
             return fqns
+        # nosemgrep: medkit-test-sleep -- the interval of the shared graph poll
         time.sleep(interval)
     return fqns
 
@@ -281,4 +283,5 @@ def _run_ros2_param(verb, *args, timeout):
         missing = 'Node not found' in output or 'Wait for service timed out' in output
         if not missing or time.monotonic() >= deadline:
             return completed
+        # nosemgrep: medkit-test-sleep -- retry pause until the node exists; deadline above
         time.sleep(1)

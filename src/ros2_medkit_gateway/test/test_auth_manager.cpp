@@ -576,7 +576,7 @@ TEST(AuthManagerRS256Test, RS256WithMissingPrivateKeyThrows) {
                           .add_client("test", "test", UserRole::VIEWER)
                           .build();
 
-  EXPECT_THROW(AuthManager manager(config), std::runtime_error);
+  EXPECT_THROW(AuthManager{config}, std::runtime_error);
 }
 
 TEST(AuthManagerRS256Test, RS256DisabledDoesNotValidateKeys) {
@@ -588,7 +588,7 @@ TEST(AuthManagerRS256Test, RS256DisabledDoesNotValidateKeys) {
                           .with_jwt_public_key("/nonexistent/public.pem")
                           .build();
 
-  EXPECT_NO_THROW(AuthManager manager(config));
+  EXPECT_NO_THROW(AuthManager{config});
 }
 
 // Test client registration
