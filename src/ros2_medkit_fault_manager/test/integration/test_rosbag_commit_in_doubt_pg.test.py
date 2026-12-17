@@ -462,6 +462,25 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(self.rows_of(path), [])
             self.assertEqual(self.rows_of(older), [])
 
+    def check_list_serves_healthy_after_uncertain_forget(self, mode):
+        with self.fm_run() as fm:
+            healthy = self.record(fm, 'HEALTHY', 1)
+            stale, mark = self.arm_forget(fm, 'STALE', mode)
+            listed = self.answer(fm, lambda: self.client.list_rosbags(all_recordings=True))
+            self.assertTrue(listed.success, listed.error_message)
+            self.assertEqual(list(listed.file_paths), [healthy])
+            self.assertEqual(list(listed.fault_codes), ['HEALTHY'])
+            self.check_up_after_forget(fm, 'STALE', mark)
+            self.assertEqual(self.rows_of(healthy), [('HEALTHY',)])
+            expected = [] if mode == PgCutProxy.COMMITTED else [('STALE',)]
+            self.assertEqual(self.rows_of(stale), expected)
+
+    def test_list_serves_healthy_after_committed_uncertain_forget(self):
+        self.check_list_serves_healthy_after_uncertain_forget(PgCutProxy.COMMITTED)
+
+    def test_list_serves_healthy_after_aborted_uncertain_forget(self):
+        self.check_list_serves_healthy_after_uncertain_forget(PgCutProxy.ABORTED)
+
     def record_cleared(self, fm, code):
         """Record `code`, clear it, and return the bag path of the recording it alone links."""
         path = self.record(fm, code, 1)

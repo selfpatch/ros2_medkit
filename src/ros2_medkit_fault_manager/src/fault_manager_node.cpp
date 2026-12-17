@@ -2514,7 +2514,10 @@ void FaultManagerNode::handle_list_rosbags(
     available.push_back(std::move(info));
   }
   try {
-    if (revision != rosbag_retention_->removal_revision() && (!available.empty() || !unavailable_rows.empty())) {
+    // An uncertain cleanup can leave PostgreSQL in reconnect backoff. Its own
+    // revision change must not force another read just to serve healthy bags.
+    if (!removal_refused && revision != rosbag_retention_->removal_revision() &&
+        (!available.empty() || !unavailable_rows.empty())) {
       // Revalidate both groups. A concurrent clear can move the sole listed row
       // to pending while its directory lookup fails, leaving available empty.
       auto live = available;
