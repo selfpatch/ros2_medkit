@@ -3528,6 +3528,11 @@ answer ``404`` ``x-medkit-resource-not-supported``, which a client tells apart
 from "no such app or rule" (``entity-not-found``, ``resource-not-found``), and
 are left out of the document and the app's capabilities.
 
+The gateway answers HTTP before it starts the engine. In that short window at
+startup (well under a second) the routes answer ``503``
+``service-unavailable`` with ``Retry-After: 1``; retry, and the routes then
+answer as described here.
+
 ``GET /api/v1/apps/{app_id}/fault-triggers``
    List the app's rules. The owning app is the one in the path; it is not
    repeated in the item, and neither is the engine's internal cross latch.
