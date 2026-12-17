@@ -27,6 +27,7 @@
 #include <rclcpp/serialized_message.hpp>
 #include <tl/expected.hpp>
 
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_slot.hpp"
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
@@ -94,9 +95,12 @@ class TriggerTopicSubscriber {
    * @param pending_timeout How long a pending subscription waits for its
    *             topic type before it is dropped with an error
    *             (``triggers.topic_resolve_timeout_sec``). Must be positive.
+   * @param activity Where the retry timer marks itself as running, so a stalled
+   *             shutdown can name it. Optional; must outlive this object.
    */
   explicit TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval = kDefaultRetryInterval,
-                                  std::chrono::seconds pending_timeout = kDefaultPendingTimeout);
+                                  std::chrono::seconds pending_timeout = kDefaultPendingTimeout,
+                                  CallbackActivity * activity = nullptr);
 
   ~TriggerTopicSubscriber();
 
@@ -231,6 +235,7 @@ class TriggerTopicSubscriber {
   /// map holds only topics that failed in the last 10 s at most.
   std::unordered_map<std::string, std::chrono::steady_clock::time_point> last_create_failure_log_;
   std::chrono::steady_clock::time_point last_create_failure_sweep_{};
+  CallbackActivity * activity_;
   rclcpp::TimerBase::SharedPtr retry_timer_;
   RetryCallback retry_callback_;
   std::atomic<bool> shutdown_flag_{false};

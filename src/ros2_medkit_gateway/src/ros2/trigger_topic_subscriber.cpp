@@ -31,7 +31,7 @@ constexpr std::chrono::milliseconds kCreateFailureLogPeriod{5000};
 }  // namespace
 
 TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node, std::chrono::milliseconds retry_interval,
-                                               std::chrono::seconds pending_timeout)
+                                               std::chrono::seconds pending_timeout, CallbackActivity * activity)
   : node_(node)
   , pending_timeout_(pending_timeout)
   , serializer_(std::make_shared<ros2_medkit_serialization::JsonSerializer>()) {
@@ -42,7 +42,14 @@ TriggerTopicSubscriber::TriggerTopicSubscriber(rclcpp::Node * node, std::chrono:
     throw std::invalid_argument("TriggerTopicSubscriber requires a positive retry interval and pending timeout");
   }
 
+  activity_ = activity;
   retry_timer_ = node_->create_wall_timer(retry_interval, [this]() {
+    if (activity_ == nullptr) {
+      retry_pending_subscriptions();
+      return;
+    }
+    // It waits on the subscription worker, so it can hold up a shutdown.
+    const CallbackActivity::Scope scope(*activity_, "trigger topic retry timer");
     retry_pending_subscriptions();
   });
 
