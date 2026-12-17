@@ -607,12 +607,14 @@ class TestRosbagStorageAvailability(RetentionCase):
                 path = self.record(fm, 'FIRST', 0.25)
                 os.chmod(self.storage, 0o600)
                 self.assertTrue(self.client.clear('FIRST').success)
-                self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+                self.assertIsNotNone(
+                    fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
                 self.assertEqual(self.row_paths('FIRST'), [path])
             with self.fm_run(without_permission_override=True) as fm:
                 self.assertEqual(self.row_paths('FIRST'), [path])
                 os.chmod(self.storage, 0o755)
-                self.assertTrue(poll(lambda: not self.row_paths('FIRST'), timeout=70), fm.output()[-3000:])
+                self.assertTrue(
+                    poll(lambda: not self.row_paths('FIRST'), timeout=70), fm.output()[-3000:])
                 self.assertFalse(os.path.exists(path))
         finally:
             os.chmod(self.storage, 0o755)
