@@ -38,7 +38,6 @@ import threading
 import time
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing.actions
 import requests
 from ros2_medkit_test_utils.constants import get_test_port, get_time_scale
@@ -169,7 +168,6 @@ def create_watchdog_test_launch(
     extra_gateway_params=None,
     demo_nodes=None,
     port=None,
-    demo_delay=2.0,
     healing_enabled=True,
     healing_threshold=3,
     gateway_respawn=False,
@@ -194,8 +192,6 @@ def create_watchdog_test_launch(
     port : int or None
         Gateway HTTP port. ``None`` uses ``get_test_port()`` (the
         ``GATEWAY_TEST_PORT`` env var set per-CTest-target by CMake).
-    demo_delay : float
-        Seconds to delay demo nodes + fault_manager after gateway start.
     healing_enabled : bool
         Passed to the fault_manager as ``healing_enabled`` so a detector's
         level-triggered PASSED clears can actually advance the debounce
@@ -239,8 +235,8 @@ def create_watchdog_test_launch(
 
     gateway_node = create_gateway_node(port=port, extra_params=params, respawn=gateway_respawn)
 
-    delayed_actions = create_demo_nodes(demo_nodes if demo_nodes is not None else [])
-    delayed_actions.append(create_fault_manager_node(
+    demo_actions = create_demo_nodes(demo_nodes if demo_nodes is not None else [])
+    demo_actions.append(create_fault_manager_node(
         extra_params={
             'healing_enabled': healing_enabled,
             'healing_threshold': healing_threshold,
@@ -251,11 +247,11 @@ def create_watchdog_test_launch(
         },
     ))
 
-    delayed = TimerAction(period=demo_delay, actions=delayed_actions)
-
+    # Started with the gateway: every scenario waits for the state it reads (an app listed, a
+    # fault raised), not for a fixed delay.
     launch_description = LaunchDescription([
         gateway_node,
-        delayed,
+        *demo_actions,
         launch_testing.actions.ReadyToTest(),
     ])
 

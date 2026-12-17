@@ -145,7 +145,6 @@ import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -426,7 +425,7 @@ def generate_test_description():
         # see TestBoundaryInactiveBelowGraceThenGone's own class docstring and the module
         # docstring's "Which arming gate" section.
         target = _lifecycle_node_action(TARGET_NODE, respawn=False, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b3_matured_then_gone':
@@ -435,12 +434,12 @@ def generate_test_description():
         # see TestBoundaryMaturedThenGone's own class docstring and
         # _lifecycle_node_action's.
         target = _lifecycle_node_action(TARGET_NODE, respawn=False, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b4_healthy_then_gone':
         target = _lifecycle_node_action(ACTIVE_NODE, respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b6_never_armed_below_grace_then_gone':
@@ -448,7 +447,7 @@ def generate_test_description():
         # whole claim is that the node NEVER arms - see the module docstring's "Which arming
         # gate" section and TestBoundaryNeverArmedBelowGraceThenGone's own class docstring.
         target = _lifecycle_node_action(TARGET_NODE, respawn=False)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'b5_restart_loop_still_caught':
@@ -457,7 +456,7 @@ def generate_test_description():
         # class docstring and _lifecycle_node_action's.
         target = _lifecycle_node_action(
             TARGET_NODE, respawn=True, respawn_delay=B5_RESPAWN_DELAY_SEC, auto_activate=True)
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'd2_ungated_clear':
@@ -473,7 +472,7 @@ def generate_test_description():
             # No respawn: the node must STAY gone across the gateway restart, or there would be
             # nothing "stored" left for the warmup window to wrongly move toward healing.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     if SCENARIO == 'c4_config_endpoint_e2e':
@@ -487,7 +486,7 @@ def generate_test_description():
             sigterm_timeout='30',
             sigkill_timeout='15',
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+        launch_description.add_action(target)
         context['target_node'] = target
 
     return launch_description, context

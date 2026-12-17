@@ -262,6 +262,12 @@ def _write(content):
     return path
 
 
+# A node that a gateway asks for its parameters before its parameter service is discoverable is
+# negative-cached. The default TTL (60 s) equals DISCOVERY_TIMEOUT, so a slow start (seen on
+# lyrical) hid colon_params for the whole poll. A short TTL lets the next poll ask again.
+PARAM_NEGATIVE_CACHE_SEC = 2.0
+
+
 def generate_test_description():
     peer_env = {'ROS_DOMAIN_ID': str(PEER_DOMAIN_ID)}
     primary = create_gateway_node(
@@ -271,6 +277,7 @@ def generate_test_description():
             'discovery.manifest_path': _write(PRIMARY_MANIFEST),
             'discovery.manifest_strict_validation': False,
             'refresh_interval_ms': 1000,
+            'parameter_service_negative_cache_sec': PARAM_NEGATIVE_CACHE_SEC,
             'aggregation.enabled': True,
             'aggregation.timeout_ms': 5000,
             'aggregation.announce': False,
@@ -287,6 +294,7 @@ def generate_test_description():
             'discovery.manifest_path': _write(PEER_MANIFEST),
             'discovery.manifest_strict_validation': False,
             'refresh_interval_ms': 1000,
+            'parameter_service_negative_cache_sec': PARAM_NEGATIVE_CACHE_SEC,
         },
         extra_env=peer_env,
     )
@@ -346,6 +354,16 @@ def _lists_reading_and_an_operation(app_url):
     return any(t.endswith('reading') for t in topics) and bool(operations.json().get('items'))
 
 
+def _lists_parameter(app_url, name):
+    try:
+        response = requests.get(f'{app_url}/configurations', timeout=5)
+    except requests.RequestException:
+        return False
+    if response.status_code != 200:
+        return False
+    return name in [item.get('name') for item in response.json().get('items', [])]
+
+
 def _ids(base_url):
     try:
         response = requests.get(f'{base_url}/apps', timeout=5)
@@ -375,6 +393,14 @@ class TestRenamedPeerEntityForwarding(unittest.TestCase):
         while not _lists_reading_and_an_operation(f'{PRIMARY_URL}/apps/{RENAMED}'):
             if time.monotonic() >= deadline:
                 raise AssertionError(f'{RENAMED} never listed its reading topic and an operation')
+            time.sleep(DISCOVERY_INTERVAL)
+        # The relay node is online before its parameter service answers. A read in that
+        # gap is negative-cached by the peer for PARAM_NEGATIVE_CACHE_SEC, and a test that
+        # reads once then gets 503 "(cached)". Wait until the peer reads it directly.
+        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        while not _lists_parameter(f'{PEER_URL}/apps/{RELAY}', f'{RENAMED_SPARE}:gain'):
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'the peer never read the parameters of {RELAY}')
             time.sleep(DISCOVERY_INTERVAL)
         # The merged Function lists the peer's parameter one fan-out after the merge.
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
