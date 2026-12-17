@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1602,6 +1603,51 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, PublishedUnchargedIntentDoesNotRecurseIntoNewContent) {
+  RecoveringUnstoredStorage storage;
+  storage.fail_stage = false;
+  storage.fail_empty_once = true;
+  const auto path = (dir_ / "uncharged_intent").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RosbagFileInfo bag;
+  bag.fault_code = "UNCHARGED";
+  bag.recording_id = "uncharged_intent";
+  bag.file_path = path;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+  worker.retry_removals();
+  const auto quarantine = dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
+  std::filesystem::path isolated;
+  std::filesystem::path marker;
+  for (const auto & entry : std::filesystem::directory_iterator(quarantine)) {
+    const auto name = entry.path().filename().string();
+    if (entry.is_directory() && name.rfind("bag_", 0) == 0) {
+      isolated = entry.path();
+    } else if (name.size() >= 7 && name.compare(name.size() - 7, 7, ".intent") == 0) {
+      marker = entry.path();
+    }
+  }
+  ASSERT_FALSE(isolated.empty());
+  ASSERT_FALSE(marker.empty());
+  ASSERT_TRUE(std::filesystem::exists(isolated / "new"));
+  std::filesystem::rename(isolated, path);
+  std::ifstream input(marker);
+  const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  const std::string charged = "\"charged\":true";
+  const auto at = contents.find(charged);
+  ASSERT_NE(at, std::string::npos);
+  auto uncharged = contents;
+  uncharged.replace(at, charged.size(), "\"charged\":false");
+  std::ofstream(marker, std::ios::trunc) << uncharged;
+  EXPECT_FALSE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(isolated / "new"));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, RetryBatchReadsPendingInventoryOnceAndRetainsWorkOnReadFailure) {

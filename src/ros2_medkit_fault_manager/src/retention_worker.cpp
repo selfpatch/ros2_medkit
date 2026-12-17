@@ -179,17 +179,25 @@ Directory isolation_directory(int parent, bool create) {
 }
 
 // Directory flock covers a second process using the same storage root and
-// database. A scanner cannot consume an intent while its publisher is between
-// marker publication and rename; a process exit releases the lease.
+// database. Creating the quarantine is deferred until after recursive cleanup
+// has freed space; no intent is published before ensure() holds the lease.
 class IsolationLease {
  public:
-  IsolationLease(int parent, bool create) : dir_(isolation_directory(parent, create)) {
+  explicit IsolationLease(int parent) : parent_(parent), dir_(isolation_directory(parent, false)) {
     if (dir_) {
       check(::flock(::dirfd(dir_.get()), LOCK_EX));
     }
   }
 
+  void ensure() {
+    if (!dir_) {
+      dir_ = isolation_directory(parent_, true);
+      check(::flock(::dirfd(dir_.get()), LOCK_EX));
+    }
+  }
+
  private:
+  int parent_;
   Directory dir_;
 };
 
@@ -363,9 +371,19 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
           id.substr(0, slash + 1) + directory_id(public_entry, parent, name.c_str()) != id) {
         throw std::runtime_error("recording removal intent has an unresolved replacement");
       }
-      check(::unlinkat(quarantine, marker.c_str(), 0));
+      // Publication means recursive cleanup already finished. Resume only
+      // the identity-bound final removal; a newly added child must survive.
+      rename_no_replace(parent, name.c_str(), quarantine, label.c_str());
+      const int sync_fd = ::openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      check(sync_fd);
+      const int parent_synced = ::fsync(sync_fd);
+      const int sync_error = errno;
+      ::close(sync_fd);
+      if (parent_synced != 0) {
+        throw std::system_error(sync_error, std::generic_category());
+      }
       check(::fsync(quarantine));
-      return IsolationResult::kNone;
+      return recover_isolation(parent, name, id, owner);
     }
     if (errno != ENOENT) {
       throw std::system_error(errno, std::generic_category());
@@ -382,11 +400,7 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
 }
 
 std::string journal_owner(FaultStorage & storage);
-void remove_bound_directory(const std::string & path, const std::string & expected_id,
-                            const std::function<void()> & after_empty, const std::string & owner_id, bool charged);
-
-bool recover_isolations_in_root(int parent, const std::string & root_path, FaultStorage & storage,
-                                std::optional<std::string> & owner_id) {
+bool recover_isolations_in_root(int parent, FaultStorage & storage, std::optional<std::string> & owner_id) {
   auto dir = isolation_directory(parent, false);
   if (!dir) {
     return true;
@@ -436,16 +450,7 @@ bool recover_isolations_in_root(int parent, const std::string & root_path, Fault
           isolation_name(value.name, value.id) + suffix != marker) {
         throw std::runtime_error("invalid recording removal intent in storage root");
       }
-      struct stat public_entry {};
-      if (::fstatat(parent, value.name.c_str(), &public_entry, AT_SYMLINK_NOFOLLOW) == 0 &&
-          value.id == directory_id(parent) + "/" + directory_id(public_entry, parent, value.name.c_str())) {
-        // An uncharged discard can crash before the rename. Its original
-        // directory still needs descriptor-bound removal, not marker cleanup.
-        remove_bound_directory((std::filesystem::path(root_path) / value.name).string(), value.id, [] {}, *owner_id,
-                               false);
-      } else {
-        recover_isolation(parent, value.name, value.id, *owner_id);
-      }
+      recover_isolation(parent, value.name, value.id, *owner_id);
     } catch (const std::exception &) {
       complete = false;
     }
@@ -455,7 +460,9 @@ bool recover_isolations_in_root(int parent, const std::string & root_path, Fault
 
 // Persist the source identity before moving a finished recording into a
 // descriptor-bound private directory. Retries can find it after a process exit.
-void remove_bound_root(int parent, const char * name, int opened, const std::string & owner_id, bool charged) {
+void remove_bound_root(int parent, const char * name, int opened, const std::string & owner_id, bool charged,
+                       IsolationLease & lease) {
+  lease.ensure();
   const auto id = directory_id(parent) + "/" + directory_id(opened);
   if (recover_isolation(parent, name, id, owner_id) == IsolationResult::kRemoved) {
     return;
@@ -741,6 +748,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   }
   const StorageDirectory parent(root.parent_path());
   const int base = parent.fd();
+  IsolationLease lease(base);
   const auto prefix = directory_id(base) + "/";
   const auto expected = emptied ? "empty:" + prefix : prefix;
   if (!progress.empty() && progress.rfind(expected, 0) != 0) {
@@ -806,7 +814,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     progress = "empty:" + id;
     storage.set_rosbag_removal_progress(path, progress);
   }
-  remove_bound_root(base, name.c_str(), fd, owner_id, true);
+  remove_bound_root(base, name.c_str(), fd, owner_id, true, lease);
   return true;
 }
 
@@ -819,6 +827,7 @@ void remove_bound_directory(const std::string & path, const std::string & expect
   }
   const StorageDirectory parent(root.parent_path());
   const int base = parent.fd();
+  IsolationLease lease(base);
   const auto prefix = directory_id(base) + "/";
   if (expected_id.rfind(prefix, 0) != 0) {
     throw std::runtime_error("recording storage directory changed before discard");
@@ -836,7 +845,7 @@ void remove_bound_directory(const std::string & path, const std::string & expect
   }
   empty_directory(dir.get());
   after_empty();
-  remove_bound_root(base, name.c_str(), fd, owner_id, charged);
+  remove_bound_root(base, name.c_str(), fd, owner_id, charged, lease);
 }
 
 /// Why a recording went, as its log lines name it.
@@ -948,9 +957,6 @@ bool RetentionWorker::discard_recording(const std::string & path, bool journaled
       journal_owner_id_ = journal_owner(*storage_);
     }
     std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
-    const auto root = recording_path(path);
-    const StorageDirectory parent(root.parent_path());
-    const IsolationLease lease(parent.fd(), true);
     remove_bound_directory(
         path, expected_id,
         [&]() {
@@ -1173,8 +1179,8 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
   try {
     const StorageDirectory parent(root_path);
     std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
-    const IsolationLease lease(parent.fd(), false);
-    if (!recover_isolations_in_root(parent.fd(), root_path, *storage_, journal_owner_id_)) {
+    IsolationLease lease(parent.fd());
+    if (!recover_isolations_in_root(parent.fd(), *storage_, journal_owner_id_)) {
       all_charged = false;
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
                  "Some isolated recordings in '%s' still await safe recovery", root_path.c_str());
@@ -1541,9 +1547,6 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     std::error_code ec;
     if (pending) {
       std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
-      const auto root = recording_path(recording.path);
-      const StorageDirectory parent(root.parent_path());
-      const IsolationLease lease(parent.fd(), true);
       removed = remove_pending(*storage_, current);
     } else {
       removed = std::filesystem::remove_all(recording.path, ec) != 0;
