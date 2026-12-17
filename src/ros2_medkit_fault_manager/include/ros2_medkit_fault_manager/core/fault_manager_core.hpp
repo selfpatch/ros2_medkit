@@ -247,17 +247,24 @@ class FaultManagerCore {
   ~FaultManagerCore() = default;
 
   ReportOutcome report(const fd::FaultReport & report);
-  /// Clears the record of @p code that @p source_id reports into (see resolve_target).
+  /// Clears one record. An empty @p source_id addresses the record resolve_target picks for @p code
+  /// and is refused as ambiguous when it picks none. A set one addresses the record owned by that id, and
+  /// otherwise the record that source reports into (see resolve_target).
   ClearOutcome clear(const std::string & code, const std::string & source_id, bool skip_correlation_auto_clear);
   ListOutcome list(const ListQuery & query);
   FaultDetail get(const std::string & code, const std::string & source_id);
 
-  /// Resolves the record a single-record request addresses, under the core mutex: the one
-  /// record_id_for gives @p source_id. On failure returns nullopt and sets @p error.
+  /// Resolves the record a single-record request addresses, under the core mutex. Empty @p source_id
+  /// picks the one record of @p fault_code that is not CLEARED; with several active records (or none)
+  /// a code configured shared means its shared record, and otherwise the call is ambiguous (with none
+  /// active, a code with one record means that one). A set one names the
+  /// record it owns (`*` names the shared one); when no record has that owner, it names the record
+  /// record_id_for gives that source. On failure returns nullopt and sets @p error.
   std::optional<FaultId> resolve_target(const std::string & fault_code, const std::string & source_id,
                                         std::string & error);
-  /// The record a report from @p source_id for @p fault_code goes into: the one record shared by
-  /// every source (`*`). The only place that builds a record identity from a (code, source) pair.
+  /// The record a report from @p source_id for @p fault_code goes into: one record per source when
+  /// the code is configured per_source, else the one record shared by every source. The only place
+  /// that builds a record identity from a (code, source) pair.
   FaultId record_id_for(const std::string & fault_code, const std::string & source_id) const;
 
   /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
@@ -345,6 +352,9 @@ class FaultManagerCore {
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p id with @p severity unless @p id is inside its recapture cooldown.
   void capture_on_confirm(const FaultId & id, uint8_t severity);
+  /// Warns once per (code, source, severity) when a FAILED report disagrees with the stored severity of a
+  /// per-source record.
+  void warn_severity_mismatch(const fd::FaultReport & report, uint8_t stored_severity);
 
   struct DebouncePolicyWitness {
     DebounceConfig config;
@@ -409,7 +419,9 @@ class FaultManagerCore {
   static bool shows_commit(const CommittedReport & committed, const fd::FaultRecord & fault);
 
   DebounceConfig resolve_config(const std::string & source_id, const std::string & fault_code) const;
-  void warn_on_conflicting_debounce_policy(const std::string & fault_code, const std::string & source_id,
+  /// Warns once per code when two sources feeding the shared record of @p id resolve different debounce
+  /// policies. A per-source record has one source and never warns.
+  void warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,
                                            const DebounceConfig & resolved);
   void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
                         int64_t occurred_at_ns);
@@ -436,6 +448,7 @@ class FaultManagerCore {
   bool audit_fail_closed_{false};
 
   std::mutex mutex_;
+  std::set<std::tuple<std::string, std::string, uint8_t>> severity_mismatch_logged_;
   std::unordered_map<std::string, DebouncePolicyWitness> debounce_policy_witness_;
   /// Next due time of each tick job, ns since the epoch.
   int64_t auto_confirm_due_ns_{0};

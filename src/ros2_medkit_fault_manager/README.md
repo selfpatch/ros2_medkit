@@ -5,17 +5,62 @@ Central fault manager node for the ros2_medkit fault management system.
 ## Overview
 
 The FaultManager node provides a central point for fault aggregation and lifecycle management.
-It receives fault reports from multiple sources, aggregates them by `fault_code`, and provides
-query and clearing interfaces.
+It receives fault reports from multiple sources, keeps them as fault records, and provides query
+and clearing interfaces.
 
-Storage keys every fault record by `(fault_code, owner)`. Today every code has one record, shared by
-all its sources, with the owner `*`, so behaviour is the same as before the owner column existed.
+A record is identified by its `fault_code` and an **owner**. By default a code has **one record
+shared by all its reporting sources**, owned by the reserved id `*`: a FAILED from any source moves
+its one debounce counter, a PASSED from any source moves it back, `reporting_sources` lists every
+source that reported it, and a clear ends the whole record. A code listed with `per_source: true` in
+`fault_thresholds.config_file` instead has **one record per reporting source**, owned by the
+`source_id` of its reports. Each record has its own status, debounce counter, occurrence count,
+severity, timestamps, freeze frame, snapshots, near-miss series and rosbag links, and is cleared and
+healed on its own. `ReportFault` refuses `*` as a `source_id`.
+
+The services that act on a single record (`~/clear_fault`, `~/get_fault`) carry a `source_id`
+request field. It names the record it owns (`*` for a shared
+one). When no record has that owner, it names the record that source reports into, so a client that
+knows only a reporting source still reaches the shared record of a default code. Leaving it empty is
+unscoped and applies to the one record of the `fault_code` that is not CLEARED. With several active
+records, a code configured shared means its shared record; any other code fails with a message
+beginning `ambiguous:` that lists the owners and changes nothing. With no active record, a shared code
+means its shared record and a code with one record means that one.
+
+Every `Fault` the node sends (`~/list_faults`, `~/get_fault`, `~/list_faults_for_entity` and
+`~/events`) carries the record's `owner`: the reporting source of a per-source record, `*` for a
+shared one. It is the `source_id` that addresses exactly that record.
+
+### Identity per fault code
+
+```yaml
+# fault_thresholds.config_file
+BATTERY_LOW:
+  per_source: true            # one record per reporting source
+  confirmation_threshold: -3
+
+ESTOP:
+  confirmation_threshold: -1  # per_source absent: one record shared by all sources
+```
+
+`per_source` is a YAML boolean and defaults to `false`; a code with no entry is shared too. Any other
+value (`yes`, `3`) rejects the whole file with an error, like every other malformed value in it.
+Entity overrides do not carry the key. The file is read at startup.
+
+Switching a code between the two modes keeps the records already stored as they were written, and
+sends new reports to the configured identity. For each code that holds active records of the other
+identity the node logs one warning at startup, naming the code, its configured mode and the owners
+found. Nothing stored is rewritten.
+
+A code reported by several sources and debounced under several policies (per-entity thresholds) has
+one counter, so the node warns once per code when two sources resolve different policies for the
+shared record. Set `per_source: true` or pin the policy in `fault_thresholds.config_file` to end it.
 
 ### Upgrading a database written before the owner column
 
 A SQLite store written by an earlier release is keyed by the bare `fault_code` and is rebuilt on the
-first open. That store holds one record per code, fed by every source, so every row becomes the
-shared record of its code (owner `*`) and keeps its `reporting_sources` as written. Its freeze
+first open. That store holds one record per code, fed by every source, which is exactly what a
+default code is now, so every row becomes the shared record of its code (owner `*`) and keeps its
+`reporting_sources` as written. Its freeze
 frame, snapshots, recording links and near misses attach to that record. All of it runs in one
 transaction.
 
@@ -69,10 +114,13 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 
 ## Features
 
-- **Multi-source aggregation**: Same `fault_code` from different sources creates a single fault
+- **Multi-source aggregation**: Same `fault_code` from different sources creates a single fault,
+  unless the code is configured `per_source`, which gives each source its own record
 - **Occurrence tracking**: Counts outages, not reports - the count starts at one and rises only
   when a cleared fault is raised again - and tracks all reporting sources
-- **Severity escalation**: Fault severity is updated if a higher severity is reported
+- **Severity escalation**: A record has one severity, the highest ever reported for it, kept
+  within an occurrence and across occurrences. A report with a different severity is logged (see
+  [Severity](#severity))
 - **Persistent storage**: SQLite (default) or PostgreSQL backend ensures faults survive node restarts
 - **Debounce filtering** (optional): AUTOSAR DEM-style counter-based fault confirmation with per-entity and per-fault_code threshold overrides
 - **Snapshot capture**: Captures topic data when faults are confirmed for debugging (the value snapshots are deleted when the fault is cleared, unless `snapshots.retain_on_clear` is set)
@@ -303,6 +351,40 @@ A wrong configuration stops the node at startup with exit code 1: a connection s
 
 A connection lost during the commit of a recording's metadata keeps the recording, because its row may be stored. If the row was not stored, the directory stays on disk, not listed and not counted against `snapshots.rosbag.max_total_storage_mb`, until it is removed by hand. If the row was stored, the directories of the recordings its cap removed stay with no row too, until they are removed by hand. When the connection is lost while `GetRosbag` or `ListRosbags` removes the rows of a recording whose directory is gone, the node keeps running: `GetRosbag` answers that the file is missing, `ListRosbags` answers without that recording, and the next request removes what is left.
 
+## Severity
+
+A record has one severity. The stored severity is the highest any FAILED report for it has
+carried, within an occurrence and across occurrences: `~/clear_fault` ends an occurrence but does
+not lower the severity, and the SQLite store keeps it across restarts. Two reports of one code from
+one source with different severities mean a misconfigured reporter, and keeping the maximum is the
+conservative reading. Another record of the same code (a `per_source` code has one per source) keeps
+its own severity: a CRITICAL report for one record neither escalates nor confirms another.
+
+What each surface carries:
+
+| Surface | Severity |
+|---|---|
+| `~/list_faults`, `~/get_fault`, the gateway's `GET /faults` and fault detail | stored |
+| `FaultEvent` on `~/events`, the gateway's `/faults/stream` frames and fault trigger payloads | stored, the same value a read of the record returns after the report |
+| Audit rows (`occurred`, `confirmed`, `healed`, `cleared`) | stored, at the moment of the transition |
+| Near-miss entries | the severity that report carried |
+
+The near-miss series is per-report history, so it keeps what the reporter sent. A lower report
+stays visible there and in the mismatch warning below.
+
+`critical_immediate_confirm` depends on the identity of the record. On a record shared by all sources
+of a code (the default) the severity of the report decides. On a `per_source` record the stored
+severity decides: a FAILED report on a record stored as `CRITICAL` confirms it at once, whatever
+severity the report carries, from a cleared record and from the HEALED latch alike. So no report
+leaves a `per_source` record `CRITICAL` in `PREFAILED` or `PREPASSED`.
+
+When a FAILED report on a `per_source` record carries a severity other than the one stored for its record, the node logs a
+warning naming the code, the reported and the stored severity and the source. It is logged once per
+code, source and reported severity until the record is cleared or the node restarts, so a reporter that repeats the same
+report many times a second produces one line. The number of lines is bounded by the distinct
+combinations, at most four per record, and not by the report rate. Each misconfigured source is
+named on its own line.
+
 ## Near-Miss Series
 
 A **near miss** is a FAILED report that moved the debounce counter without the fault ending up
@@ -326,12 +408,13 @@ counter walking back down under the latch. Without the field the two cannot be t
 rows written before the field existed.
 
 With per-entity thresholds the recorded `confirmation_threshold` is the one belonging to the
-**reporting source**, while the debounce counter is shared by every source of that fault code. It
-is therefore not by itself the distance to confirmation for the fault as a whole. An entry in
+**reporting source**, while the debounce counter is shared by every source of a shared record. It
+is therefore not by itself the distance to confirmation for the record as a whole. An entry in
 `fault_thresholds.config_file` that sets `confirmation_threshold` makes the two agree again: it
-resolves the same for every source, so the recorded threshold is the fault's own. An entry with
-only healing fields keeps the per-source threshold. The node warns
-once per code when two sources resolve different policies for it.
+resolves the same for every source, so the recorded threshold is the record's own. An entry with
+only healing fields keeps the per-source threshold. A `per_source` record has one source, so its
+recorded threshold is already the record's own. The node warns once per code when two sources resolve different
+policies for the shared record.
 
 Entries are kept and evicted in **arrival order**, not by their timestamps. Reporters carry their
 own clocks, so a report can arrive carrying a timestamp behind one already stored; ordering the
@@ -497,9 +580,9 @@ never confirms again, and `occurrence_count` does not move either. Prefer leavin
 `confirmation_threshold` at `-1` for such a reporter, and filter noisy samples in the reporter
 itself, where the samples are.
 
-Two things ignore the counter. `SEVERITY_CRITICAL` confirms at once unless
-`critical_immediate_confirm` is turned off in the debounce config, and that field is not exposed as
-a ROS parameter. `auto_confirm_after_sec` promotes on elapsed time since the last FAILED, which is
+Two things ignore the counter. A CRITICAL report on a shared record, or a FAILED report on a
+`per_source` record stored as `SEVERITY_CRITICAL`, confirms at once unless `critical_immediate_confirm` is turned off in the debounce config, and that field is
+not exposed as a ROS parameter. `auto_confirm_after_sec` promotes on elapsed time since the last FAILED, which is
 not the same as observing that the condition is still there.
 
 ### Fault Lifecycle with Debounce
@@ -548,7 +631,10 @@ Event types: `0` = EVENT_FAILED, `1` = EVENT_PASSED
 
 ### Immediate Confirmation
 
-CRITICAL severity faults bypass debounce and are immediately CONFIRMED, regardless of threshold.
+A CRITICAL FAILED report on a shared record confirms it at once, regardless of threshold and of the
+HEALED latch. On a `per_source` record the stored severity decides, not the report: after a CRITICAL
+occurrence is cleared, one WARN report for the same record confirms the next occurrence, which
+shows CRITICAL. This holds under a per-entity threshold override too.
 
 ## Advanced: Fault Correlation
 

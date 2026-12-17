@@ -21,6 +21,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -61,6 +62,22 @@ int64_t next_due_ns(int64_t due, int64_t now, int64_t period_ns) {
     return INT64_MAX;
   }
   return due + k * period_ns;
+}
+
+/// Name of a Fault.msg SEVERITY_* value, as the constants spell it.
+const char * severity_name(uint8_t severity) {
+  switch (severity) {
+    case fd::severity::kInfo:
+      return "INFO";
+    case fd::severity::kWarn:
+      return "WARN";
+    case fd::severity::kError:
+      return "ERROR";
+    case fd::severity::kCritical:
+      return "CRITICAL";
+    default:
+      return "UNKNOWN";
+  }
 }
 
 std::string extract_topic_name(const std::string & topic_path) {
@@ -168,15 +185,72 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
   error.clear();
 
   try {
-    const FaultId id = record_id_for(fault_code, source_id);
-    if (!storage_->contains(id)) {
+    if (!source_id.empty()) {
+      // The record the id owns, which is how a shared record (owner `*`) is addressed. Otherwise the
+      // record this source reports into, so a client that only knows a reporting source reaches the
+      // shared record of a default code.
+      FaultId id{fault_code, source_id};
+      if (storage_->contains(id)) {
+        return id;
+      }
+      id = record_id_for(fault_code, source_id);
+      if (!storage_->contains(id)) {
+        error = "Fault not found: " + fault_code + " (source " + source_id + ")";
+        if (not_found) {
+          *not_found = true;
+        }
+        return std::nullopt;
+      }
+      return id;
+    }
+
+    // Unscoped. One record: the call means that record. Several: refuse rather than
+    // pick, because acting on an arbitrary record is the failure the per-source choice
+    // exists to avoid, and the caller cannot tell which one it got.
+    const auto candidates = storage_->get_ids_by_code(fault_code);
+    if (candidates.empty()) {
       error = "Fault not found: " + fault_code;
       if (not_found) {
         *not_found = true;
       }
       return std::nullopt;
     }
-    return id;
+    if (candidates.size() > 1) {
+      // A cleared record is history, not a second target: with one active record the call means that one,
+      // even when it is left from an earlier configuration of the code (the startup check names those).
+      std::vector<FaultId> active;
+      for (const auto & candidate : candidates) {
+        const auto record = storage_->get_fault(candidate);
+        if (record && record->status != fd::fault_status::kCleared) {
+          active.push_back(candidate);
+        }
+      }
+      if (active.size() == 1) {
+        return active.front();
+      }
+      // Several active records, or none: a code configured shared means its shared record, if it has one.
+      const bool configured_shared = !(fault_code_resolver_ && fault_code_resolver_->per_source(fault_code));
+      if (configured_shared) {
+        const auto & pool = active.empty() ? candidates : active;
+        for (const auto & candidate : pool) {
+          if (candidate.owner == kSharedOwner) {
+            return candidate;
+          }
+        }
+      }
+      const auto & listed = active.empty() ? candidates : active;
+      std::string owners;
+      for (const auto & candidate : listed) {
+        if (!owners.empty()) {
+          owners += ", ";
+        }
+        owners += candidate.owner;
+      }
+      error = "ambiguous: " + fault_code + " has " + std::to_string(listed.size()) + " records, owned by (" + owners +
+              "). Set source_id to pick one.";
+      return std::nullopt;
+    }
+    return candidates.front();
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, config_.logger_name, "Failed to connect with the fault storage server: %s", e.what());
     error = storage_unavailable(e);
@@ -184,7 +258,10 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
   }
 }
 
-FaultId FaultManagerCore::record_id_for(const std::string & fault_code, const std::string & /*source_id*/) const {
+FaultId FaultManagerCore::record_id_for(const std::string & fault_code, const std::string & source_id) const {
+  if (fault_code_resolver_ && fault_code_resolver_->per_source(fault_code)) {
+    return FaultId{fault_code, source_id};
+  }
   return FaultId{fault_code, kSharedOwner};
 }
 
@@ -441,11 +518,16 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
     return reject("source_id cannot be empty");
   }
 
+  if (report.source_id == kSharedOwner) {
+    logf(log_, LogLevel::kWarn, logger, "ReportFault rejected: source_id '%s' is reserved", kSharedOwner);
+    return reject(std::string("source_id '") + kSharedOwner + "' is reserved");
+  }
+
   const auto connection_lost = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
   };
 
-  // The record this report goes into: the code's shared one.
+  // The record this report goes into: the source's own for a per_source code, else the code's shared one.
   const FaultId id = record_id_for(report.fault_code, report.source_id);
 
   // Get status before update (if the record exists)
@@ -499,6 +581,12 @@ ReportOutcome FaultManagerCore::report_locked(const fd::FaultReport & report) {
          report.source_id.c_str());
   }
 
+  // Only a per-source record confirms on its stored severity, so only there a report of another severity needs
+  // explaining.
+  if (fault_before && failed && id.owner != kSharedOwner && report.severity != fault_before->severity) {
+    warn_severity_mismatch(report, fault_before->severity);
+  }
+
   const bool confirm_candidate = failed && !(fault_before && fault_before->status == fd::fault_status::kConfirmed);
   // Committed: announced from the read below, or from a later read when this one fails.
   CommittedReport committed{
@@ -537,7 +625,7 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
   if (fault_after) {
     // Only for records the store holds: a PASSED for an unknown record writes nothing, so it must
     // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
-    warn_on_conflicting_debounce_policy(report.fault_code, report.source_id, resolved_config);
+    warn_on_conflicting_debounce_policy(id, report.source_id, resolved_config);
 
     // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit.
     bool should_mute = false;
@@ -694,7 +782,8 @@ void FaultManagerCore::announce_queued_writes_locked() {
     if (correlation_) {
       auto clear_result = correlation_->process_clear(clear.id.fault_code);
       if (!clear.skip_correlation_auto_clear) {
-        // Every record is shared, so a symptom code names its one record.
+        // Muting is keyed by code until muted faults carry owners, so a symptom code names its shared
+        // record. A per_source symptom has none; announce_clear skips it.
         for (const auto & symptom_code : clear_result.auto_cleared_codes) {
           symptoms.push_back(FaultId{symptom_code, kSharedOwner});
         }
@@ -779,7 +868,8 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
     return outcome;
   }
 
-  // Which record. Resolved before anything changes.
+  // Which record. Resolved before anything changes, so an ambiguous unscoped call
+  // clears nothing at all rather than one arbitrary owner's record.
   std::string resolve_error;
   const auto target = resolve_target_locked(code, source_id, resolve_error, &outcome.not_found);
   if (!target) {
@@ -831,7 +921,8 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
   if (correlation_) {
     auto clear_result = correlation_->process_clear(id.fault_code);
     if (!skip_correlation_auto_clear) {
-      // Every record is shared, so a symptom code names its one record.
+      // Muting is keyed by code until muted faults carry owners, so a symptom code names its shared
+      // record. A per_source symptom has none; announce_clear skips it.
       for (const auto & symptom_code : clear_result.auto_cleared_codes) {
         symptoms.push_back(FaultId{symptom_code, kSharedOwner});
       }
@@ -858,6 +949,10 @@ void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd
 
   // Evict cooldown tracking for the cleared record and the auto-cleared symptoms
   last_capture_times_.erase(id);
+  // A cleared record starts over, and dropping its lines keeps the set to the records that exist.
+  severity_mismatch_logged_.erase(
+      severity_mismatch_logged_.lower_bound({id.fault_code, id.owner, 0}),
+      severity_mismatch_logged_.upper_bound({id.fault_code, id.owner, std::numeric_limits<uint8_t>::max()}));
   for (const auto & symptom_id : symptoms) {
     last_capture_times_.erase(symptom_id);
   }
@@ -872,6 +967,9 @@ void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd
     std::optional<fd::FaultRecord> symptom;
     try {
       symptom = storage_->get_fault(symptom_id);
+      if (!symptom) {
+        continue;  // No such record: nothing cleared, so nothing to list.
+      }
       storage_->clear_fault(symptom_id);
     } catch (const FaultStorage::CommitInDoubtException & e) {
       logf(log_, LogLevel::kWarn, logger,
@@ -1141,11 +1239,25 @@ DebounceConfig FaultManagerCore::resolve_config(const std::string & source_id, c
   return config;
 }
 
-void FaultManagerCore::warn_on_conflicting_debounce_policy(const std::string & fault_code,
-                                                           const std::string & source_id,
+void FaultManagerCore::warn_severity_mismatch(const fd::FaultReport & report, uint8_t stored_severity) {
+  if (!severity_mismatch_logged_.emplace(report.fault_code, report.source_id, report.severity).second) {
+    return;
+  }
+  logf(log_, LogLevel::kWarn, config_.logger_name,
+       "Fault '%s' reported with severity %s by '%s', but its record is stored as %s. A record has one "
+       "severity and keeps the highest ever reported. Check the reporter's configuration. Logged "
+       "once per code, source and severity until the record is cleared or the node restarts.",
+       report.fault_code.c_str(), severity_name(report.severity), report.source_id.c_str(),
+       severity_name(stored_severity));
+}
+
+void FaultManagerCore::warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,
                                                            const DebounceConfig & resolved) {
+  if (id.owner != kSharedOwner) {
+    return;
+  }
   auto [it, inserted] =
-      debounce_policy_witness_.try_emplace(fault_code, DebouncePolicyWitness{resolved, source_id, false});
+      debounce_policy_witness_.try_emplace(id.fault_code, DebouncePolicyWitness{resolved, source_id, false});
   if (inserted || it->second.warned || debounce_policy_equal(it->second.config, resolved)) {
     return;
   }
@@ -1155,11 +1267,11 @@ void FaultManagerCore::warn_on_conflicting_debounce_policy(const std::string & f
   it->second.warned = true;
   logf(log_, LogLevel::kWarn, config_.logger_name,
        "Fault code '%s' is debounced two ways: '%s' resolves confirmation=%d healing_enabled=%s healing=%d, "
-       "'%s' resolves confirmation=%d healing_enabled=%s healing=%d. The debounce counter belongs to the fault "
-       "code, so whichever source reports decides the transition and the other policy is bypassed. Pin "
-       "confirmation_threshold, healing_enabled and healing_threshold for this code in "
-       "fault_thresholds.config_file.",
-       fault_code.c_str(), it->second.source_id.c_str(), it->second.config.confirmation_threshold,
+       "'%s' resolves confirmation=%d healing_enabled=%s healing=%d. The debounce counter belongs to the shared "
+       "record of the fault code, so whichever source reports decides the transition and the other policy is "
+       "bypassed. Pin confirmation_threshold, healing_enabled and healing_threshold for this code in "
+       "fault_thresholds.config_file, or set per_source: true there to give each source its own record.",
+       id.fault_code.c_str(), it->second.source_id.c_str(), it->second.config.confirmation_threshold,
        it->second.config.healing_enabled ? "true" : "false", it->second.config.healing_threshold, source_id.c_str(),
        resolved.confirmation_threshold, resolved.healing_enabled ? "true" : "false", resolved.healing_threshold);
 }

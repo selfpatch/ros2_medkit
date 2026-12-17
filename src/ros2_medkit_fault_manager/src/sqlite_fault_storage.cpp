@@ -297,8 +297,8 @@ void SqliteFaultStorage::initialize_schema() {
   // rosbag_files table: a column constraint cannot be dropped with ALTER TABLE and
   // forces a full rebuild the day the identity changes again.
   //
-  // owner is kSharedOwner: every source of a code feeds one record. reporting_sources lists
-  // every source that reported the record.
+  // owner is the shared owner for a code every source feeds, or the source_id for a
+  // per_source code. reporting_sources lists every source that reported the record.
   const char * create_faults_table_sql = R"(
     CREATE TABLE IF NOT EXISTS faults (
       fault_code TEXT NOT NULL,
@@ -974,9 +974,11 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
       // Decrement towards confirmation, clamped to the thresholds.
       debounce_counter = clamp_debounce_counter(debounce_counter - 1, config);
 
-      // CRITICAL bypasses debounce and the HEALED latch; otherwise the shared state machine decides (with hysteresis).
+      // CRITICAL bypasses debounce and the HEALED latch. A per-source record decides on its stored severity,
+      // a shared record on the report's. Otherwise the shared state machine decides (with hysteresis).
       std::string new_status;
-      if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+      if (config.critical_immediate_confirm &&
+          (id.owner == kSharedOwner ? severity : new_severity) == fd::severity::kCritical) {
         debounce_counter = std::min(debounce_counter, -1);
         new_status = fd::fault_status::kConfirmed;
       } else {
@@ -1177,6 +1179,21 @@ std::optional<fd::FaultRecord> SqliteFaultStorage::get_fault(const FaultId & id)
   }
 
   return read_fault_row(stmt, log_sink_);
+}
+
+std::vector<FaultId> SqliteFaultStorage::get_ids_by_code(const std::string & fault_code) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  // Ordered by owner so an ambiguity message lists the owners the same way every time,
+  // and so the backends answer in the same order (bytewise, as PostgreSQL's COLLATE "C").
+  SqliteStatement stmt(db_, "SELECT owner FROM faults WHERE fault_code = ? ORDER BY owner ASC");
+  stmt.bind_text(1, fault_code);
+
+  std::vector<FaultId> result;
+  while (stmt.step_row()) {
+    result.push_back(FaultId{fault_code, stmt.column_text(0)});
+  }
+  return result;
 }
 
 bool SqliteFaultStorage::clear_fault(const FaultId & id) {
