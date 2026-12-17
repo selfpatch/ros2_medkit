@@ -531,7 +531,8 @@ TYPED_TEST(RosbagRetentionParityTest, PendingRemovalKeepsQuotaAndCannotBeReclaim
   ASSERT_EQ(listing.size(), 2u);
   ASSERT_EQ(download.size(), 2u);
   EXPECT_TRUE(this->retention_->on_fault_cleared("A").unlink_paths.empty());
-  this->retention_->discard_released(revision, listing);
+  const auto facts = this->retention_->recording_list_facts({a.recording_id}, &listing);
+  EXPECT_EQ(facts.size(), 1u);
   ASSERT_EQ(listing.size(), 1u);
   EXPECT_EQ(listing.front().fault_code, "B");
   EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());

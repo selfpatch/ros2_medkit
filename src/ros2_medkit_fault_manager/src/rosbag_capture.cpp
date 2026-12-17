@@ -1836,6 +1836,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // A failed quota leaves the rows stored, so the bag stays: the retention has logged it. A store whose cap
   // removed every new row kept nothing, and has no pass of its own.
   if (outcome.new_rows_stored) {
+    retention_worker_->remember_directory(bag_path);
     post_floor_pass(rosbag_recording_id(bag_path), created_at_ns);
   }
   return true;
@@ -2021,6 +2022,7 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     }
     // Its directory did not exist before the pass: the removal freed nothing to measure.
     if (gone) {
+      retention_worker_->forget_directory(freed->path);
       continue;
     }
     const int64_t before = space->free;

@@ -688,11 +688,14 @@ Stale-row cleanup and explicit client deletes retain their immediate row deletio
 
 Pending rows are invisible to normal reads, including clear, heal and download. Retention
 advances a revision after a removal decision and before the worker can touch any directory.
-A concurrent listing, snapshot or download checks that revision again after filesystem work.
-If it changed, the response is filtered against live rows. Lookup misses still check for the
+A concurrent listing, fault detail, snapshot or download checks that revision again after
+filesystem work. If it changed, the response is filtered against live rows. The listing
+recomputes priority and delete eligibility from the same surviving links. Lookup misses still check for the
 return of an unavailable store, even when its only recording is pending. The quota counts
 their bytes once per path. A single inventory read covers both states so a concurrent release
-cannot count a recording twice. Before removing any children the worker replaces
+cannot count a recording twice. The worker remembers a live directory's identity at
+registration or storage discovery so that a temporary loss of directory search permission
+does not prevent a later retry. Before removing any children the worker replaces
 ``pending`` with the device, inode and birth time (where available) of the parent and
 the recording directory. A retry checks the parent even if the recording is now missing.
 After a successful storage check or marker recovery, pending removals bound to another

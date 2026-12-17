@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -76,6 +77,10 @@ class RetentionWorker {
   /// @return true when the directory is gone
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
 
+  /// Remember a live recording before a later loss of parent search permission.
+  void remember_directory(const std::string & path);
+  void forget_directory(const std::string & path);
+
   /// After a verified remount, identify pending removals on the hidden backing directory.
   static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 
@@ -113,6 +118,7 @@ class RetentionWorker {
   const Mode mode_;
   FaultStorage * const storage_;  ///< Outlives the worker. Null for standalone file operations.
   std::vector<Retry> retries_;
+  std::unordered_map<std::string, std::string> live_directories_;
   Clock::time_point retry_due_{Clock::time_point::max()};
   mutable std::mutex mutex_;
   std::condition_variable cv_;

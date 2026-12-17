@@ -842,6 +842,7 @@ void FaultManagerNode::handle_clear_fault(
 
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
+  const auto revision = rosbag_retention_->removal_revision();
   const auto detail = core_->get(request->fault_code);
   response->success = detail.success;
   response->error_message = detail.error_message;
@@ -851,7 +852,25 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   response->fault = ros2::to_msg(detail.fault);
   response->environment_data.extended_data_records.first_occurrence_ns = detail.first_occurrence_ns;
   response->environment_data.extended_data_records.last_occurrence_ns = detail.last_occurrence_ns;
+  // get() has read metadata.yaml outside the core lock. Do not advertise a
+  // bulk-data ID that retention released during that read.
+  const bool recheck = revision != rosbag_retention_->removal_revision();
+  std::set<std::string> live;
+  if (recheck) {
+    try {
+      for (const auto & row : storage_->get_rosbag_files(request->fault_code)) {
+        live.insert(row.recording_id);
+      }
+    } catch (const std::exception & e) {
+      response->success = false;
+      response->error_message = storage_unavailable(e);
+      return;
+    }
+  }
   for (const auto & entry : detail.snapshots) {
+    if (recheck && entry.type == core::kSnapshotRosbag && live.count(entry.bulk_data_id) == 0) {
+      continue;
+    }
     ros2_medkit_msgs::msg::Snapshot snapshot;
     snapshot.type = entry.type;
     snapshot.name = entry.name;
@@ -1711,6 +1730,12 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
+  for (const auto & row : rows) {
+    if (!row.removal_progress.empty()) {
+      continue;
+    }
+    retention_worker_->remember_directory(row.file_path);
+  }
   rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(pending));
   rosbag_retention_->release_recordings();
   forget_recordings(missing);
@@ -1843,9 +1868,13 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   std::vector<std::string> missing;
   for (const auto & row : rows) {
     std::string error;
-    if (looked_up.insert(row.recording_id).second &&
-        look_up_directory(row.file_path, error) == DirectoryLookup::kMissing) {
-      missing.push_back(row.recording_id);
+    if (looked_up.insert(row.recording_id).second) {
+      const auto lookup = look_up_directory(row.file_path, error);
+      if (lookup == DirectoryLookup::kMissing) {
+        missing.push_back(row.recording_id);
+      } else if (lookup == DirectoryLookup::kFound) {
+        retention_worker_->remember_directory(row.file_path);
+      }
     }
   }
   try {
@@ -2363,10 +2392,10 @@ void FaultManagerNode::handle_list_rosbags(
   }
 
   // Read before the stale-row cleanup: a cleanup that loses the connection leaves the storage
-  // refusing every call until its reconnect backoff ends. One retention call for the whole response.
+  // refusing every call until its reconnect backoff ends. Re-read only on concurrent retention.
   std::unordered_map<std::string, core::RecordingListFacts> facts;
+  std::vector<std::string> recording_ids;
   try {
-    std::vector<std::string> recording_ids;
     recording_ids.reserve(rosbags.size());
     for (const auto & info : rosbags) {
       recording_ids.push_back(info.recording_id);
@@ -2443,7 +2472,9 @@ void FaultManagerNode::handle_list_rosbags(
     available.push_back(std::move(info));
   }
   try {
-    rosbag_retention_->discard_released(revision, available);
+    if (!available.empty() && revision != rosbag_retention_->removal_revision()) {
+      facts = rosbag_retention_->recording_list_facts(recording_ids, &available);
+    }
   } catch (const std::exception & e) {
     response->success = false;
     response->error_message = storage_unavailable(e);

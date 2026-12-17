@@ -43,6 +43,18 @@ void append_unique(std::vector<FreedRecording> & out, const std::vector<FreedRec
   }
 }
 
+void keep_live_links(std::vector<RosbagFileInfo> & rows, const std::vector<RosbagFileInfo> & current) {
+  std::set<std::pair<std::string, std::string>> live;
+  for (const auto & row : current) {
+    live.emplace(row.fault_code, row.file_path);
+  }
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&](const auto & row) {
+                              return live.count({row.fault_code, row.file_path}) == 0;
+                            }),
+             rows.end());
+}
+
 /// The freed recordings of @p paths, each with its recording id from @p recording_ids.
 std::vector<FreedRecording> freed(const std::vector<std::string> & paths,
                                   const std::unordered_map<std::string, std::string> & recording_ids,
@@ -226,15 +238,7 @@ void RosbagRetention::discard_released(uint64_t revision, std::vector<RosbagFile
   if (rows.empty() || revision == removal_revision()) {
     return;
   }
-  std::set<std::pair<std::string, std::string>> live;
-  for (const auto & row : storage_.get_all_rosbag_files()) {
-    live.emplace(row.fault_code, row.file_path);
-  }
-  rows.erase(std::remove_if(rows.begin(), rows.end(),
-                            [&](const auto & row) {
-                              return live.count({row.fault_code, row.file_path}) == 0;
-                            }),
-             rows.end());
+  keep_live_links(rows, storage_.get_all_rosbag_files());
 }
 
 void RosbagRetention::set_policy(RetentionMode mode, std::shared_ptr<const RetentionPolicy> policy) {
@@ -899,7 +903,8 @@ RosbagRetention::recording_priorities(const std::vector<std::string> & recording
 }
 
 std::unordered_map<std::string, RecordingListFacts>
-RosbagRetention::recording_list_facts(const std::vector<std::string> & recording_ids) {
+RosbagRetention::recording_list_facts(const std::vector<std::string> & recording_ids,
+                                      std::vector<RosbagFileInfo> * revalidate) {
   std::unordered_map<std::string, RecordingListFacts> facts;
   for (const auto & id : recording_ids) {
     facts.emplace(id, RecordingListFacts{});
@@ -910,7 +915,11 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & recording
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
   std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
-  for (const auto & row : storage_.get_all_rosbag_files()) {
+  const auto current = storage_.get_all_rosbag_files();
+  if (revalidate) {
+    keep_live_links(*revalidate, current);
+  }
+  for (const auto & row : current) {
     if (facts.count(row.recording_id) != 0) {
       codes_by_recording[row.recording_id].push_back(row.fault_code);
     }

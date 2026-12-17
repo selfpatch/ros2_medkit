@@ -286,9 +286,11 @@ class RosbagRetention {
   /// The priority and the delete eligibility of each of @p recording_ids, keyed by id: the status rule of
   /// decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
   /// distinct fault code, however many recordings. An id with no row is not deletable.
+  /// If supplied, remove released links from @p revalidate using the same read as the facts.
   /// @throws a storage failure
   std::unordered_map<std::string, RecordingListFacts>
-  recording_list_facts(const std::vector<std::string> & recording_ids);
+  recording_list_facts(const std::vector<std::string> & recording_ids,
+                       std::vector<RosbagFileInfo> * revalidate = nullptr);
 
   /// The first step of a delete of @p recording_id: in one hold of the mutex, read its rows and each linked
   /// fault. kNotFound when no row has the id or none of @p scope_fault_codes is linked to it; kStorageUnavailable

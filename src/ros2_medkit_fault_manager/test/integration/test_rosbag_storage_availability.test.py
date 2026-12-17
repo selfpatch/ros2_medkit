@@ -581,6 +581,21 @@ class TestRosbagStorageAvailability(RetentionCase):
                              sorted(rows + [('NEW_A', first), ('NEW_B', second)]))
             self.assertEqual(fm.count_lines(QUOTA_LINE, since=mark), 0, fm.output()[-3000:])
 
+    def test_retry_after_storage_directory_loses_search_permission(self):
+        """A store retry can still identify a live bag after a temporary parent access failure."""
+        with self.fm_run(without_permission_override=True) as fm:
+            path = self.record(fm, 'FIRST', 0.25)
+            os.chmod(self.storage, 0o600)
+            try:
+                self.assertTrue(self.client.clear('FIRST').success)
+                failed = fm.wait_line('Failed to remove recording')
+                self.assertIsNotNone(failed, fm.output()[-3000:])
+                self.assertEqual(self.row_paths('FIRST'), [path])
+            finally:
+                os.chmod(self.storage, 0o755)
+            self.record(fm, 'SECOND', 0.25)
+            self.assert_recording_gone('FIRST', path)
+
     def test_pending_only_store_recovers_on_a_hidden_lookup(self):
         """A lookup miss still detects the return of a disk with only a pending removal."""
         for legacy in (False, True):

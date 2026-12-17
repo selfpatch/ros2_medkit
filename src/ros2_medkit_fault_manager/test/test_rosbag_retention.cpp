@@ -602,6 +602,39 @@ TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
 }
 
+TEST_F(RosbagRetentionStore, RevalidationUsesSurvivingLinksForListingFacts) {
+  InMemoryFaultStorage storage;
+  const auto high = row("HIGH", "shared", 1000);
+  const auto low = row("LOW", "shared", 1000);
+  for (const auto & code : {"HIGH", "LOW"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "test", "/node", 1000, DebounceConfig{});
+  }
+  ASSERT_TRUE(storage.clear_fault("LOW"));
+  seed_rosbag_rows(storage, {high, low});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["fault_codes.HIGH.priority"] = int64_t{100};
+  params["fault_codes.LOW.priority"] = int64_t{5};
+  params["fault_codes.HIGH.on_cleared"] = std::string("delete");
+  auto policy = RetentionPolicy::parse(params);
+  ASSERT_TRUE(policy.errors.empty());
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*policy.policy)));
+  auto all = storage.get_all_rosbag_files();
+  std::vector<RosbagFileInfo> scoped{low};
+  const auto before = retention.recording_list_facts({high.recording_id}).at(high.recording_id);
+  EXPECT_EQ(before.priority, 100);
+  EXPECT_FALSE(before.deletable);
+
+  ASSERT_TRUE(retention.on_fault_cleared("HIGH").deletes);
+  for (auto * rows : {&all, &scoped}) {
+    const auto after = retention.recording_list_facts({low.recording_id}, rows).at(low.recording_id);
+    ASSERT_EQ(rows->size(), 1u);
+    EXPECT_EQ(rows->front().fault_code, "LOW");
+    EXPECT_EQ(after.priority, 5);
+    EXPECT_TRUE(after.deletable);
+  }
+}
+
 TEST_F(RosbagRetentionStore, FailedEvictionAppliesOverQuotaToActualCharge) {
   for (const bool drop : {false, true}) {
     for (const size_t cap : {0u, 1u}) {

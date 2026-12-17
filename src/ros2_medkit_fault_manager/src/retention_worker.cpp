@@ -166,10 +166,15 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (name.empty() || name == "." || name == "..") {
     throw std::runtime_error("invalid recording directory");
   }
+  const bool emptied = progress.rfind("empty:", 0) == 0;
+  if (!progress.empty() && !emptied) {
+    // A live directory can have become inaccessible since its capture. Save the
+    // earlier identity before even the parent lookup so a restart can still retry.
+    storage.set_rosbag_removal_progress(path, progress);
+  }
   const StorageDirectory parent(root.parent_path());
   const int base = parent.fd();
   const auto prefix = directory_id(base) + "/";
-  const bool emptied = progress.rfind("empty:", 0) == 0;
   const auto expected = emptied ? "empty:" + prefix : prefix;
   if (!progress.empty() && progress.rfind(expected, 0) != 0) {
     throw std::runtime_error("recording storage directory changed while removal was pending");
@@ -183,7 +188,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     return false;
   }
   if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
-    throw std::runtime_error("no saved directory identity after restart; check and remove the recording manually");
+    throw std::runtime_error("no saved directory identity; check and remove the recording manually");
   }
   const auto id = prefix + directory_id(entry, base, name.c_str());
   if (emptied) {
@@ -195,8 +200,10 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
       throw std::runtime_error("recording directory changed while removal was pending");
     }
     // Remember the observed identity even when the first database write fails.
-    progress = id;
-    storage.set_rosbag_removal_progress(path, id);
+    if (progress.empty()) {
+      progress = id;
+      storage.set_rosbag_removal_progress(path, id);
+    }
   }
   // Bind even a directory that cannot yet be opened for reading. A rename during
   // the database write must not redirect traversal to a newly installed directory.
@@ -244,6 +251,27 @@ const char * removal_reason_name(core::RemovalReason reason) {
 }
 
 }  // namespace
+
+void RetentionWorker::remember_directory(const std::string & path) {
+  try {
+    const auto root = recording_path(path);
+    const StorageDirectory parent(root.parent_path());
+    const auto name = root.filename().string();
+    struct stat entry {};
+    if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(entry.st_mode)) {
+      const auto id = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
+      std::lock_guard<std::mutex> lock(mutex_);
+      live_directories_.emplace(path, id);
+    }
+  } catch (const std::system_error &) {
+    // The first removal attempt will try to identify it again.
+  }
+}
+
+void RetentionWorker::forget_directory(const std::string & path) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  live_directories_.erase(path);
+}
 
 std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vector<RosbagFileInfo> & pending) {
   std::unordered_set<std::string> hidden;
@@ -456,6 +484,14 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&
                        recording.reason != core::RemovalReason::kClientDelete;
   auto current = recording;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto known = live_directories_.extract(recording.path);
+    if (pending && !known.empty() && current.removal_progress.empty() &&
+        current.reason != core::RemovalReason::kRetry) {
+      current.removal_progress = std::move(known.mapped());
+    }
+  }
   bool removed = false;
   try {
     std::error_code ec;
