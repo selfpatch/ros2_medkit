@@ -1905,6 +1905,9 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
   unavailable_paths_.clear();
   // The mount hides the recordings written onto the bare mount point: their rows must not cost quota.
   release_pending_ = true;
+  // The volume is available even if a database lock delays stale-row cleanup.
+  // Keep the rows protected through release_pending_, but clear the availability fault.
+  storage_fault_action_ = StorageFaultAction::kClear;
   const auto removed = forget_missing_and_release();
   if (removed) {
     RCLCPP_INFO(get_logger(),
@@ -1918,6 +1921,15 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
                 rosbag_storage_path_.c_str(), reason.c_str());
   }
   arm_retention_timer();
+  if (storage_fault_action_ != StorageFaultAction::kNone) {
+    try {
+      storage_fault_step();
+    } catch (const core::AuditFailClosedError &) {
+      throw;
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "Rosbag storage fault clear failed, retrying: %s", e.what());
+    }
+  }
 }
 
 std::optional<size_t> FaultManagerNode::forget_missing_and_release() {

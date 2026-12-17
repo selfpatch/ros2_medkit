@@ -371,6 +371,7 @@ class RosbagCapture {
 
   /// Calculate total size of a bag directory
   size_t calculate_bag_size(const std::string & bag_path) const;
+  std::optional<size_t> measure_bag_size(const std::string & bag_path) const;
 
   /// Write manifest.json into a closed recording. Logs and carries on when it cannot.
   void write_manifest(const std::string & bag_path, int64_t created_at_ns);

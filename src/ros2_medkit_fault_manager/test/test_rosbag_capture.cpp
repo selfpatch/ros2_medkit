@@ -251,6 +251,15 @@ class RosbagCaptureTest : public ::testing::Test {
     return config;
   }
 
+  ros2_medkit_fault_manager::RosbagFileInfo unstored_row(const std::string & path, const std::string & code) {
+    ros2_medkit_fault_manager::RosbagFileInfo row;
+    row.fault_code = code;
+    row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(path);
+    row.file_path = path;
+    row.format = "mcap";
+    return row;
+  }
+
   std::shared_ptr<rclcpp::Node> node_;
   std::unique_ptr<InMemoryFaultStorage> storage_;
   std::filesystem::path temp_dir_;
@@ -2116,7 +2125,10 @@ TEST_F(RosbagCaptureTest, PendingRetryDoesNotConsumeANewBagsDirectoryIdentity) {
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().removal_progress, "original-directory-identity");
-  EXPECT_TRUE(worker.discard_recording(path)) << "the old retry consumed the new directory's identity";
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "NEW_PENDING"),
+                                              ros2_medkit_fault_manager::core::RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved)
+      << "the old retry consumed the new directory's identity";
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
@@ -2128,7 +2140,9 @@ TEST_F(RosbagCaptureTest, DiscardRetiresTheIdentityBeforePathReuse) {
     std::filesystem::create_directory(path);
     std::ofstream(std::filesystem::path(path) / "data") << attempt;
     worker.remember_directory(path);
-    EXPECT_TRUE(worker.discard_recording(path));
+    EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "DISCARD"),
+                                                ros2_medkit_fault_manager::core::RemovalReason::kRetry),
+              RetentionWorker::UnstoredRemoval::kRemoved);
     EXPECT_FALSE(std::filesystem::exists(path));
   }
 }
@@ -2171,7 +2185,10 @@ TEST_F(RosbagCaptureTest, RemovalRetiresAnIdentityRememberedDuringUnlink) {
   std::filesystem::create_directory(path);
   std::ofstream(std::filesystem::path(path) / "new") << "remove";
   worker.remember_directory(path);
-  EXPECT_TRUE(worker.discard_recording(path)) << "the removed directory's identity blocked the new recording";
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "NEW_RECORDING"),
+                                              ros2_medkit_fault_manager::core::RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved)
+      << "the removed directory's identity blocked the new recording";
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
@@ -2231,7 +2248,10 @@ TEST_F(RosbagCaptureTest, StaleRemovalRetiresOldCachedIdentityForLaterDiscovery)
   std::filesystem::create_directory(path);
   std::ofstream(std::filesystem::path(path) / "new") << "keep";
   worker.remember_directory(path);
-  EXPECT_TRUE(worker.discard_recording(path)) << "stale cache entry blocked discovery of the new directory";
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "NEW_STALE"),
+                                              ros2_medkit_fault_manager::core::RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved)
+      << "stale cache entry blocked discovery of the new directory";
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
@@ -2250,7 +2270,10 @@ TEST_F(RosbagCaptureTest, DelayedStaleRemovalPreservesNewCachedIdentity) {
       path, "reused_stale_path", ros2_medkit_fault_manager::core::RemovalReason::kStale, ""};
   ASSERT_TRUE(worker.remove_recording(stale));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "new"));
-  EXPECT_TRUE(worker.discard_recording(path)) << "delayed stale cleanup retired a new capture's identity";
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "NEW_STALE"),
+                                              ros2_medkit_fault_manager::core::RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved)
+      << "delayed stale cleanup retired a new capture's identity";
 }
 
 TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {

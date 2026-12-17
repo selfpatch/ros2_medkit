@@ -88,11 +88,6 @@ class RetentionWorker {
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
 
-  /// Discard a newly captured bag that gained no durable row. Only the directory
-  /// remembered at capture open may be emptied; a replacement at its path is left
-  /// intact. Returns false and logs a warning if identity or removal fails.
-  bool discard_recording(const std::string & path, bool journaled = false);
-
   /// Persist a writer-bound, unstored bag before attempting a discard that may
   /// fail partway through. The journal survives a restart and prevents another
   /// capture from ignoring bytes that the database could not yet charge.
@@ -147,7 +142,7 @@ class RetentionWorker {
   };
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
-  bool discard_recording_locked(const std::string & path, bool journaled);
+  bool discard_recording_locked(const std::string & path);
   bool journal_unstored_locked(const RosbagFileInfo & row, int * held_fd);
   void schedule_journal_retry(const std::string & root);
   void finish_removal(const core::FreedRecording & recording);

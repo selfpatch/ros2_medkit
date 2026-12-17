@@ -1413,11 +1413,12 @@ void RosbagCapture::discard_partial_recording(const std::string & bag_path, cons
   row.file_path = bag_path;
   row.format = config_.format;
   row.created_at_ns = get_wall_clock_ns();
-  // A failed writer may leave files that cannot be enumerated. While it is
-  // pending, charge at least the whole configured quota so another recording
-  // cannot use the unknown residual as free capacity.
+  // Charge the bytes left on disk when the scan completes. A failed writer
+  // can also leave unreadable files; only then reserve a conservative amount
+  // until the pending directory can be removed.
   const size_t quota_bytes = config_.max_total_storage_mb * 1024 * 1024;
-  row.size_bytes = std::max({calculate_bag_size(bag_path), recording_bytes_.load(), quota_bytes});
+  const auto measured = measure_bag_size(bag_path);
+  row.size_bytes = measured.value_or(std::max(recording_bytes_.load(), quota_bytes));
   const auto removal = retention_worker_->discard_unstored_recording(row, core::RemovalReason::kRetry);
   if (removal != RetentionWorker::UnstoredRemoval::kRemoved) {
     RCLCPP_WARN(node_->get_logger(), "Partial recording '%s' awaits durable removal (%s)", bag_path.c_str(),
@@ -1794,6 +1795,10 @@ std::optional<std::string> RosbagCapture::generate_bag_path(const std::string & 
 // Directory total: what the recording costs against max_total_storage_mb and what eviction frees.
 // The API reports the named storage files instead, see core::rosbag_served_bytes().
 size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
+  return measure_bag_size(bag_path).value_or(0);
+}
+
+std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_path) const {
   size_t total_size = 0;
 
   try {
@@ -1808,6 +1813,7 @@ size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Failed to calculate bag size for '%s': %s", bag_path.c_str(), e.what());
+    return std::nullopt;
   }
 
   return total_size;

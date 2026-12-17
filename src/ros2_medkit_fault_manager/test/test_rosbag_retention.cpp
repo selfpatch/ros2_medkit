@@ -1357,6 +1357,15 @@ void sync_with(RetentionWorker & worker) {
   ASSERT_EQ(done.wait_for(std::chrono::seconds(60)), std::future_status::ready);
 }
 
+RosbagFileInfo unstored_row(const std::string & path, const std::string & fault_code) {
+  RosbagFileInfo row;
+  row.fault_code = fault_code;
+  row.recording_id = std::filesystem::path(path).filename().string();
+  row.file_path = path;
+  row.format = "mcap";
+  return row;
+}
+
 TEST_F(RosbagRetentionStore, StaleRemovalNeverTouchesReusedDirectory) {
   InMemoryFaultStorage storage;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
@@ -1379,7 +1388,9 @@ TEST_F(RosbagRetentionStore, StaleRemovalNeverTouchesReusedDirectory) {
   release.set_value();
   sync_with(worker);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
-  EXPECT_TRUE(worker.discard_recording(path)) << "stale cleanup retired the new bag's cached identity";
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "REUSED"), RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved)
+      << "stale cleanup retired the new bag's cached identity";
 }
 
 TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) {
@@ -1392,7 +1403,8 @@ TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) 
   std::filesystem::create_directory(path);
   std::ofstream(std::filesystem::path(path) / "sentinel") << "keep";
   worker.remember_directory(path);
-  EXPECT_FALSE(worker.discard_recording(path));
+  EXPECT_NE(worker.discard_unstored_recording(unstored_row(path, "REUSED"), RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
 }
 
@@ -1611,7 +1623,8 @@ TEST_F(RosbagRetentionStore, DifferentAccountsCanDiscardInSharedTemporaryRoot) {
   InMemoryFaultStorage storage;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(first, true);
-  ASSERT_TRUE(worker.discard_recording(first));
+  ASSERT_EQ(worker.discard_unstored_recording(unstored_row(first, "FIRST"), RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved);
   const auto child = ::fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
@@ -1625,7 +1638,10 @@ TEST_F(RosbagRetentionStore, DifferentAccountsCanDiscardInSharedTemporaryRoot) {
       InMemoryFaultStorage child_storage;
       RetentionWorker child_worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &child_storage);
       child_worker.remember_directory(second, true);
-      ::_exit(child_worker.discard_recording(second) ? 0 : 3);
+      ::_exit(child_worker.discard_unstored_recording(unstored_row(second, "SECOND"), RemovalReason::kRetry) ==
+                      RetentionWorker::UnstoredRemoval::kRemoved
+                  ? 0
+                  : 3);
     } catch (...) {
       ::_exit(4);
     }
@@ -1687,7 +1703,7 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
-TEST_F(RosbagRetentionStore, PublishedUnchargedIntentDoesNotRecurseIntoNewContent) {
+TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewContent) {
   RecoveringUnstoredStorage storage;
   storage.fail_stage = false;
   storage.fail_empty_once = true;
@@ -1727,8 +1743,8 @@ TEST_F(RosbagRetentionStore, PublishedUnchargedIntentDoesNotRecurseIntoNewConten
   auto uncharged = contents;
   uncharged.replace(at, charged.size(), "\"charged\":false");
   std::ofstream(marker, std::ios::trunc) << uncharged;
-  EXPECT_FALSE(worker.recover_unstored(dir_.string()));
-  EXPECT_TRUE(std::filesystem::exists(isolated / "new"));
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "new"));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
