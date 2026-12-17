@@ -487,6 +487,14 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         self.assertTrue(wait_participant_listed(self.observer, leftover.participant_gid,
                                                 APPEAR_TIMEOUT_SEC),
                         'the test process graph never saw the fixture participant')
+        # The announce sample can reach this process after the gateway. Arriving after the
+        # departure, it would leave every announced node listed here, and wait_departed()
+        # below would fail (seen under TSan).
+        deadline = time.monotonic() + APPEAR_TIMEOUT_SEC
+        unseen = [fqn for fqn in fqns
+                  if not wait_observed(self.observer, fqn, lambda enclaves: '/' in enclaves,
+                                       deadline - time.monotonic())]
+        self.assertEqual(unseen, [], 'the test process graph never listed these nodes running')
         leftover.leave()
         # This process's graph can show the leftovers before the late sample goes out, so it
         # does not show that the gateway read the departure. GET /apps does.
