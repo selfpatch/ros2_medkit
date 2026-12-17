@@ -50,10 +50,13 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.launch_helpers import create_fault_manager_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT = get_test_port(0)
 BASE_URL = f'http://localhost:{PORT}{API_BASE_PATH}'
+# Unscaled budget for wait_until, which applies the sanitizer time scale itself.
+WAIT_SEC = 30.0
 BEFORE_CODE = 'SSE_RESTART_BEFORE'
 DOWNTIME_CODE = 'SSE_RESTART_DURING_DOWNTIME'
 AFTER_CODE = 'SSE_RESTART_AFTER'
@@ -100,15 +103,17 @@ class _Gateway:
         return self.log.read()
 
     def wait_healthy(self, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and self.proc.poll() is None:
+        """Wait for /health to answer 200; False if the process exits first or `timeout` passes."""
+        def state():
+            if self.proc.poll() is not None:
+                return 'exited'
             try:
                 if requests.get(f'{BASE_URL}/health', timeout=2).status_code == 200:
-                    return True
+                    return 'healthy'
             except requests.RequestException:
                 pass
-            time.sleep(0.2)
-        return False
+            return None
+        return wait_until(state, timeout=timeout, interval=0.2) == 'healthy'
 
     def kill(self):
         if self.proc.poll() is None:
@@ -197,18 +202,15 @@ class TestSseFaultStreamRestart(unittest.TestCase):
         deadline = time.monotonic() + FAULT_TIMEOUT
         while time.monotonic() < deadline:
             self._report(fault_code)
-            settle = time.monotonic() + 1.0
-            while time.monotonic() < settle:
-                frame = stream.find(fault_code)
-                if frame is not None:
-                    return frame
-                time.sleep(0.1)
+            frame = wait_until(lambda: stream.find(fault_code), timeout=1.0)
+            if frame is not None:
+                return frame
         self.fail(f'no frame for {fault_code} within {FAULT_TIMEOUT}s: {stream.frames}')
 
     def test_reconnect_after_restart_gets_stream_reset_then_new_events(self):
         first = _Gateway()
         try:
-            self.assertTrue(first.wait_healthy(FAULT_TIMEOUT * 2), 'first gateway never healthy')
+            self.assertTrue(first.wait_healthy(WAIT_SEC * 2), 'first gateway never healthy')
             stream = _Stream()
             try:
                 old_id = self._report_until_streamed(stream, BEFORE_CODE)['id']
@@ -222,7 +224,7 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
         second = _Gateway()
         try:
-            self.assertTrue(second.wait_healthy(FAULT_TIMEOUT * 2),
+            self.assertTrue(second.wait_healthy(WAIT_SEC * 2),
                             'restarted gateway never healthy')
             # A fresh connection proves the restarted pipeline is live and puts
             # an event in the new run's buffer.
@@ -234,9 +236,7 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
             resumed = _Stream(last_event_id=old_id)
             try:
-                deadline = time.monotonic() + FAULT_TIMEOUT
-                while time.monotonic() < deadline and resumed.find(AFTER_CODE) is None:
-                    time.sleep(0.1)
+                wait_until(lambda: resumed.find(AFTER_CODE), timeout=WAIT_SEC)
                 frames = list(resumed.frames)
             finally:
                 resumed.close()
@@ -267,13 +267,11 @@ class TestSseFaultStreamRestart(unittest.TestCase):
         """
         first = _Gateway()
         try:
-            self.assertTrue(first.wait_healthy(FAULT_TIMEOUT * 2),
+            self.assertTrue(first.wait_healthy(WAIT_SEC * 2),
                             'first gateway never healthy')
             stream = _Stream()
             try:
-                deadline = time.monotonic() + FAULT_TIMEOUT
-                while time.monotonic() < deadline and not stream.frames:
-                    time.sleep(0.1)
+                wait_until(lambda: stream.frames, timeout=WAIT_SEC)
                 frames = list(stream.frames)
             finally:
                 stream.close()
@@ -289,13 +287,11 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
         second = _Gateway()
         try:
-            self.assertTrue(second.wait_healthy(FAULT_TIMEOUT * 2),
+            self.assertTrue(second.wait_healthy(WAIT_SEC * 2),
                             'restarted gateway never healthy')
             resumed = _Stream(last_event_id=cursor)
             try:
-                deadline = time.monotonic() + FAULT_TIMEOUT
-                while time.monotonic() < deadline and not resumed.frames:
-                    time.sleep(0.1)
+                wait_until(lambda: resumed.frames, timeout=WAIT_SEC)
                 frames = list(resumed.frames)
             finally:
                 resumed.close()

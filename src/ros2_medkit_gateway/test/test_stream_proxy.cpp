@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/aggregation/stream_proxy.hpp"
 
 using namespace ros2_medkit_gateway;
@@ -585,6 +586,7 @@ TEST(SSEStreamProxyIntegration, keeps_the_id_of_an_id_only_block_as_its_cursor) 
         sink.done();
         return false;
       }
+      // nosemgrep: medkit-test-sleep-cpp -- paces the fake quiet stream, not a wait
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       return true;
     });
@@ -602,10 +604,11 @@ TEST(SSEStreamProxyIntegration, keeps_the_id_of_an_id_only_block_as_its_cursor) 
     events.fetch_add(1);
   });
   proxy.open();
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (proxy.last_event_id() != "77" && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  medkit_test::wait_until(
+      [&proxy] {
+        return proxy.last_event_id() == "77";
+      },
+      std::chrono::seconds(5));
   const std::string cursor = proxy.last_event_id();
   stop_stream.store(true);
   proxy.close();
@@ -701,10 +704,11 @@ TEST(SSEStreamProxyIntegration, buffer_overflow_disconnects) {
   proxy.open();
 
   // Wait for the proxy to disconnect due to buffer overflow
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (proxy.is_connected() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  medkit_test::wait_until(
+      [&proxy] {
+        return !proxy.is_connected();
+      },
+      std::chrono::seconds(5), std::chrono::milliseconds(50));
 
   proxy.close();
   svr.stop();
