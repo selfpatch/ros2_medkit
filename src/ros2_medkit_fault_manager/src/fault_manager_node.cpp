@@ -1610,6 +1610,10 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     return false;
   }
+  std::set<std::string> live_paths;
+  for (const auto & row : rows) {
+    live_paths.insert(row.file_path);
+  }
   {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
     // check was pending says nothing about the store found at startup.
@@ -1746,7 +1750,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
   for (const auto & row : rows) {
-    if (!row.removal_progress.empty()) {
+    if (live_paths.count(row.file_path) == 0) {
       continue;
     }
     retention_worker_->remember_directory(row.file_path);

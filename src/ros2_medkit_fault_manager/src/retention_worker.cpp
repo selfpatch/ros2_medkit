@@ -167,9 +167,10 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     throw std::runtime_error("invalid recording directory");
   }
   const bool emptied = progress.rfind("empty:", 0) == 0;
-  if (!progress.empty() && !emptied) {
+  if (!progress.empty()) {
     // A live directory can have become inaccessible since its capture. Save the
     // earlier identity before even the parent lookup so a restart can still retry.
+    // An empty phase whose commit reply was lost must also be persisted before rmdir.
     storage.set_rosbag_removal_progress(path, progress);
   }
   const StorageDirectory parent(root.parent_path());
@@ -218,8 +219,8 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   }
   if (!emptied) {
     empty_directory(dir.get());
-    storage.set_rosbag_removal_progress(path, "empty:" + id);
     progress = "empty:" + id;
+    storage.set_rosbag_removal_progress(path, progress);
   }
   remove_empty(base, name.c_str(), fd);
   return true;
