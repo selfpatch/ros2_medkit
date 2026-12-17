@@ -78,7 +78,9 @@ class RetentionWorker {
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
 
   /// Remember a live recording before a later loss of parent search permission.
-  void remember_directory(const std::string & path);
+  /// A newly opened capture replaces a stale cached identity at the same path;
+  /// discovery of an existing row must preserve the identity already bound there.
+  void remember_directory(const std::string & path, bool opened_for_capture = false);
   void forget_directory(const std::string & path);
 
   /// Discard a newly captured bag that gained no durable row. Only the directory

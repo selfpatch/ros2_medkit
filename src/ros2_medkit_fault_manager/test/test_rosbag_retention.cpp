@@ -1249,14 +1249,31 @@ TEST_F(RosbagRetentionStore, StaleRemovalNeverTouchesReusedDirectory) {
   });
   started.get_future().wait();
   const auto path = (dir_ / "fault_REUSED_1").string();
+  std::filesystem::create_directory(path);
+  worker.remember_directory(path);
+  std::filesystem::rename(path, dir_ / "old-directory-identity");
   worker.post_removals("stale", {{path, "fault_REUSED_1", RemovalReason::kStale, ""}});
   std::filesystem::create_directory(path);
   std::ofstream(std::filesystem::path(path) / "sentinel") << "keep";
-  worker.remember_directory(path);
+  worker.remember_directory(path, true);
   release.set_value();
   sync_with(worker);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
   EXPECT_TRUE(worker.discard_recording(path)) << "stale cleanup retired the new bag's cached identity";
+}
+
+TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  const auto path = (dir_ / "fault_REUSED_2").string();
+  std::filesystem::create_directory(path);
+  worker.remember_directory(path);
+  std::filesystem::rename(path, dir_ / "old-discovered-identity");
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "sentinel") << "keep";
+  worker.remember_directory(path);
+  EXPECT_FALSE(worker.discard_recording(path));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

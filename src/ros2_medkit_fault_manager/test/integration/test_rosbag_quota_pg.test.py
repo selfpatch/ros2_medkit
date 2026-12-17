@@ -56,8 +56,10 @@ WINDOW_CLOSED = "Post-fault window of '{}' closed"
 FOUND_AGAIN = r"Rosbag storage path '[^']+' is available again"
 MISSING_NOT_REMOVED = (r'Failed to remove the (?:stale rows of recording|rows of \d+ recordings '
                        r'whose directories are missing)')
-# The statement of a quota eviction; its parameter, sent in the same write, names the recording.
-EVICTION = b"UPDATE rosbag_files SET removal_pending = 'pending' WHERE recording_id"
+# The statement of a path-scoped quota eviction. ClearFault can use the same
+# statement, so the proxy also requires a swept bag parameter in that write.
+EVICTION = (b"UPDATE rosbag_files SET removal_pending = 'pending' "
+            b'WHERE fault_code = $1 AND file_path = $2')
 # Server delay per reply while the proxy is slow. A sweep of SWEEP_RECORDINGS evictions then lasts
 # seconds, and a clear needs a fraction of it.
 REPLY_DELAY_SEC = 0.05
@@ -112,7 +114,7 @@ class SlowProxy:
                 data = source.recv(65536)
                 if not data:
                     break
-                if from_client and EVICTION in data:
+                if from_client and EVICTION in data and b'fault_SWEPT_' in data:
                     with self._lock:
                         self.evictions.append((time.monotonic(), data))
                     self.first_eviction.set()
@@ -195,6 +197,15 @@ class TestRosbagQuotaPostgres(RetentionCase):
 
     def storage_params(self):
         return {'storage_type': 'postgres', 'database_url': self.url}
+
+    def use_proxy(self, proxy, target):
+        # Inspect the SQL and parameters on this loopback test connection.
+        # libpq otherwise prefers TLS when the local PostgreSQL offers it.
+        query = dict(urllib.parse.parse_qsl(target.query))
+        query['sslmode'] = 'disable'
+        self.url = urllib.parse.urlunsplit(target._replace(
+            netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}',
+            query=urllib.parse.urlencode(query)))
 
     def stored_rows(self):
         conn = psycopg2.connect(self.url)
@@ -377,8 +388,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
         target = urllib.parse.urlsplit(self.url)
         proxy = SlowProxy(target.hostname, target.port)
         self.addCleanup(proxy.close)
-        self.url = urllib.parse.urlunsplit(
-            target._replace(netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}'))
+        self.use_proxy(proxy, target)
         codes = [f'SWEPT_{index:02d}' for index in range(SWEEP_RECORDINGS)]
         quota_mib = SWEEP_RECORDINGS * SWEEP_MIB + 2
         # max_bags_per_fault stays 1: a larger cap keeps the recordings of a cleared fault, and
@@ -424,8 +434,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
         target = urllib.parse.urlsplit(self.url)
         proxy = SlowProxy(target.hostname, target.port)
         self.addCleanup(proxy.close)
-        self.url = urllib.parse.urlunsplit(
-            target._replace(netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}'))
+        self.use_proxy(proxy, target)
         codes = [f'SWEPT_{index:02d}' for index in range(SWEEP_RECORDINGS)]
         quota_mib = SWEEP_RECORDINGS * SWEEP_MIB + FREED_MIB + 2
         with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': int(quota_mib),

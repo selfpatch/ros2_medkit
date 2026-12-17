@@ -1348,7 +1348,7 @@ class PendingStageOutcomeStorage : public InMemoryFaultStorage {
 class RosbagQuotaSweepFailingStorage : public InMemoryFaultStorage {
  public:
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
-    if (changes.remove_recordings.empty()) {
+    if (changes.remove.empty() && changes.remove_recordings.empty()) {
       return InMemoryFaultStorage::apply_rosbag_changes(changes);
     }
     ++sweep_attempts;

@@ -80,7 +80,7 @@ bool is_empty(const RosbagChangeSet & changes) {
 RosbagChangeSet removal_for_path(FaultStorage & storage, const std::string & path) {
   RosbagChangeSet changes;
   changes.defer_removal = true;
-  for (const auto & row : storage.get_all_rosbag_files()) {
+  for (const auto & row : storage.get_rosbag_files_by_recording(rosbag_recording_id(path))) {
     if (row.file_path == path) {
       changes.remove.push_back({row.fault_code, row.file_path});
     }
@@ -1289,7 +1289,7 @@ RemovalOutcome RosbagRetention::forget_path(const std::string & path) {
     return {};
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  auto rows = storage_.get_all_rosbag_files();
+  auto rows = storage_.get_rosbag_files_by_recording(rosbag_recording_id(path));
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [&path](const RosbagFileInfo & row) {
                               return row.file_path != path;

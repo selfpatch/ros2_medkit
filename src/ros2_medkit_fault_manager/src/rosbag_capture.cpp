@@ -1424,7 +1424,7 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     // Bind its identity while this is still the directory opened for capture.
     // A cap or quota decision can release it before the store returns, and a
     // replacement at the same path must survive.
-    retention_worker_->remember_directory(bag_path);
+    retention_worker_->remember_directory(bag_path, true);
 
     // Published into the member only once it is open, under writer_mutex_ and
     // nested inside plugin_mutex(). This is the one place the two are held

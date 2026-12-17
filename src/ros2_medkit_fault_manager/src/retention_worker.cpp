@@ -305,7 +305,7 @@ const char * removal_reason_name(core::RemovalReason reason) {
 
 }  // namespace
 
-void RetentionWorker::remember_directory(const std::string & path) {
+void RetentionWorker::remember_directory(const std::string & path, bool opened_for_capture) {
   try {
     const auto root = recording_path(path);
     const StorageDirectory parent(root.parent_path());
@@ -314,7 +314,11 @@ void RetentionWorker::remember_directory(const std::string & path) {
     if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(entry.st_mode)) {
       const auto id = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
       std::lock_guard<std::mutex> lock(mutex_);
-      live_directories_.emplace(path, id);
+      if (opened_for_capture) {
+        live_directories_.insert_or_assign(path, id);
+      } else {
+        live_directories_.emplace(path, id);
+      }
     }
   } catch (const std::system_error &) {
     // The first removal attempt will try to identify it again.
