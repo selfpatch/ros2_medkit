@@ -58,6 +58,16 @@
 # CMAKE_CURRENT_LIST_DIR would point at the calling CMakeLists.txt instead.
 set(_MEDKIT_TEST_DOMAIN_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
+# The shared C++ test helpers (medkit_test/wait_until.hpp) are installed next to
+# the modules for the same reason, and every medkit_add_gtest and
+# medkit_add_gmock target gets them on its include path. Any other target (a
+# plain ament_add_gtest, a test node) calls medkit_test_use_helpers(<target>).
+set(MEDKIT_TEST_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/include")
+
+function(medkit_test_use_helpers TARGET)
+  target_include_directories(${TARGET} PRIVATE "${MEDKIT_TEST_INCLUDE_DIR}")
+endfunction()
+
 # The scripts are installed next to the modules, so an installed module finds
 # them beside itself. ros2_medkit_cmake includes this module out of its own
 # source tree, where they are one directory over.
@@ -118,6 +128,7 @@ macro(medkit_add_gtest TARGET)
   ament_add_gtest(${TARGET} ${_MAGT_UNPARSED_ARGUMENTS}
     RUNNER "${MEDKIT_TEST_DOMAIN_RUNNER}")
   if(TARGET ${TARGET})
+    medkit_test_use_helpers(${TARGET})
     _medkit_declare_domains(${TARGET} ${_MAGT_DOMAINS})
   endif()
 endmacro()
@@ -131,6 +142,7 @@ macro(medkit_add_gmock TARGET)
   ament_add_gmock(${TARGET} ${_MAGM_UNPARSED_ARGUMENTS}
     RUNNER "${MEDKIT_TEST_DOMAIN_RUNNER}")
   if(TARGET ${TARGET})
+    medkit_test_use_helpers(${TARGET})
     _medkit_declare_domains(${TARGET} ${_MAGM_DOMAINS})
   endif()
 endmacro()

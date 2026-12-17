@@ -53,6 +53,13 @@ install(
 # ros2_medkit_integration_tests, whose tests depend on fault_reporter.
 ament_python_install_module(python/medkit_test_harness.py)
 
+# The shared C++ test helpers, next to the modules so ROS2MedkitTestDomain.cmake
+# finds them from CMAKE_CURRENT_LIST_DIR the same way as the scripts.
+install(
+  DIRECTORY cmake/include/
+  DESTINATION share/${PROJECT_NAME}/cmake/include
+)
+
 # The shared lint configs are files of this package and are installed next to
 # the cmake modules, so medkit_lint_config() finds them at the same relative
 # path from a source tree, a plain install and a --symlink-install. The paths
