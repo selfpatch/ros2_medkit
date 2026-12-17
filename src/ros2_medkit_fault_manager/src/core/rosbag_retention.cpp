@@ -75,6 +75,19 @@ bool is_empty(const RosbagChangeSet & changes) {
          changes.remove_recordings.empty();
 }
 
+/// Remove only links belonging to this directory. Recording ids are basenames and
+/// may name another directory on a different storage path.
+RosbagChangeSet removal_for_path(FaultStorage & storage, const std::string & path) {
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  for (const auto & row : storage.get_all_rosbag_files()) {
+    if (row.file_path == path) {
+      changes.remove.push_back({row.fault_code, row.file_path});
+    }
+  }
+  return changes;
+}
+
 constexpr int kStatusCleared = 0;
 constexpr int kStatusHealed = 1;
 constexpr int kStatusActive = 2;
@@ -338,7 +351,7 @@ void RosbagRetention::dispatch_removals(std::vector<FreedRecording> & paths, Pro
   } else {
     // When returning a plan, project only this plan's savings. Previously failed unlinks still count.
     for (const auto & recording : paths) {
-      protection.ids.insert(recording.recording_id);
+      protection.hidden_paths.insert(recording.path);
     }
   }
 }
@@ -389,8 +402,7 @@ size_t RosbagRetention::quota_total(const Protection & protection) const {
     return storage_.get_total_rosbag_storage_bytes();
   }
   const auto inventory = storage_.rosbag_inventory();
-  return quota_bytes(inventory.live, protection.ids) +
-         quota_bytes(inventory.pending, protection.ids, protection.hidden_paths);
+  return quota_bytes(inventory.live, protection.ids) + quota_bytes(inventory.pending, {}, protection.hidden_paths);
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
@@ -479,7 +491,7 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
   Eviction eviction;
   try {
     try {
-      evict(limits_.max_total_bytes, keep_recording_id, protection, eviction);
+      evict(limits_.max_total_bytes, {}, bag_path, protection, eviction);
     } catch (...) {
       append_unique(outcome.unlink_paths, eviction.unlink_paths);
       throw;
@@ -613,9 +625,10 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
         fits = true;
         break;
       }
-      RosbagChangeSet eviction;
-      eviction.defer_removal = true;
-      eviction.remove_recordings.push_back(victim.recording_id);
+      RosbagChangeSet eviction = removal_for_path(storage_, victim.path);
+      if (eviction.remove.empty()) {
+        continue;
+      }
       const std::unordered_map<std::string, std::string> ids{{victim.path, victim.recording_id}};
       append_unique(outcome.unlink_paths, freed(apply(eviction).orphaned_paths, ids, RemovalReason::kQuota));
       dispatch_removals(outcome.unlink_paths, protection);
@@ -626,9 +639,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
       fits = quota_total(protection) <= limits_.max_total_bytes;
     }
     if (!fits && decision.drop_if_over) {
-      RosbagChangeSet discard;
-      discard.defer_removal = true;
-      discard.remove_recordings.push_back(rows.front().recording_id);
+      RosbagChangeSet discard = removal_for_path(storage_, rows.front().file_path);
       append_unique(outcome.unlink_paths, freed(apply(discard).orphaned_paths, recording_ids, RemovalReason::kQuota));
       dispatch_removals(outcome.unlink_paths, protection);
       outcome.new_rows_stored = false;
@@ -681,7 +692,7 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
   const auto & stored = inventory.live;
   const auto after = rows_after(stored, changes);
   const auto sizes = bytes_by_path(after);
-  const size_t predicted = quota_bytes(after) + quota_bytes(inventory.pending, protected_, hidden_removals_);
+  const size_t predicted = quota_bytes(after) + quota_bytes(inventory.pending, {}, hidden_removals_);
   if (predicted <= limit && changes.remove.empty()) {
     return decision;
   }
@@ -1083,7 +1094,7 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
     const auto & stored = inventory.live;
     const auto after = rows_after(stored, cap);
     const auto & removing = inventory.pending;
-    const size_t removing_bytes = quota_bytes(removing, protected_, hidden_removals_);
+    const size_t removing_bytes = quota_bytes(removing, {}, hidden_removals_);
     const size_t stored_bytes = quota_bytes(stored) + removing_bytes;
     const size_t after_cap = quota_bytes(after) + removing_bytes;
 
@@ -1146,7 +1157,7 @@ std::vector<std::string> RosbagRetention::evict_over_quota(size_t max_bytes, con
     protection = this->protection();
   }
   Eviction eviction;
-  evict(max_bytes, keep_recording_id, protection, eviction);
+  evict(max_bytes, keep_recording_id, {}, protection, eviction);
   std::vector<std::string> paths;
   paths.reserve(eviction.unlink_paths.size());
   for (const auto & entry : eviction.unlink_paths) {
@@ -1849,8 +1860,8 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
   return changes;
 }
 
-void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording_id, Protection & protection,
-                            Eviction & out) {
+void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording_id, const std::string & keep_path,
+                            Protection & protection, Eviction & out) {
   if (quota_total(protection) <= max_bytes) {
     return;
   }
@@ -1874,7 +1885,8 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
 
   size_t skipped = 0;
   for (const auto & path : paths_oldest_first) {
-    if (!keep_recording_id.empty() && recording_by_path[path] == keep_recording_id) {
+    if ((!keep_path.empty() && path == keep_path) ||
+        (keep_path.empty() && !keep_recording_id.empty() && recording_by_path[path] == keep_recording_id)) {
       continue;
     }
     const std::string & recording_id = recording_by_path[path];
@@ -1889,10 +1901,11 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
     if (quota_total(protection) <= max_bytes) {
       break;
     }
-    // By recording, not by fault code: a fault's newer recordings must stay.
-    RosbagChangeSet changes;
-    changes.defer_removal = true;
-    changes.remove_recordings.push_back(recording_by_path[path]);
+    // Remove every link of this directory, preserving same-named bags elsewhere.
+    RosbagChangeSet changes = removal_for_path(storage_, path);
+    if (changes.remove.empty()) {
+      continue;
+    }
     append_unique(out.unlink_paths, freed(apply(changes).orphaned_paths, recording_by_path, RemovalReason::kQuota));
     dispatch_removals(out.unlink_paths, protection);
   }

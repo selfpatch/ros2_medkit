@@ -991,6 +991,64 @@ TEST_F(RosbagRetentionStore, HiddenPendingPathDoesNotExemptSameNamedVisibleBag) 
       << "the visible bag with the same basename was excluded with the hidden pending bag";
 }
 
+TEST_F(RosbagRetentionStore, ProtectedLiveBasenameDoesNotExemptVisiblePendingBag) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto missing = row("MISSING", "old/fault_COLLIDE_2", 1000, 2 * kMiB);
+  missing.recording_id = "fault_COLLIDE_2";
+  std::filesystem::remove_all(missing.file_path);
+  auto pending = row("PENDING", "visible/fault_COLLIDE_2", 2000, 2 * kMiB);
+  pending.recording_id = missing.recording_id;
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {missing});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(pending);
+  storage.apply_rosbag_changes(changes);
+
+  RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+  retention.protect_recordings({missing.recording_id});
+  EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}))
+      << "a visible pending bag must remain charged even when a missing live bag shares its basename";
+}
+
+TEST_F(RosbagRetentionStore, RankedQuotaEvictsOnlyTheLowerPrioritySameNamedPath) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto old = row("LOW", "old/fault_COLLIDE_3", 1000, 2 * kMiB);
+  old.recording_id = "fault_COLLIDE_3";
+  auto protected_bag = row("HIGH", "visible/fault_COLLIDE_3", 2000, 2 * kMiB);
+  protected_bag.recording_id = old.recording_id;
+  auto fresh = row("FRESH", "fault_FRESH_3000", 3000, 2 * kMiB);
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {old, protected_bag});
+  RosbagRetention retention(storage, limits(0, 5 * kMiB), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_priorities({{"LOW", 10}, {"HIGH", 100}, {"FRESH", 50}}));
+
+  const auto outcome = retention.store({fresh});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_EQ(paths_of(outcome.unlink_paths), (std::vector<std::string>{old.file_path}));
+  EXPECT_TRUE(storage.get_rosbag_files("LOW").empty());
+  ASSERT_EQ(storage.get_rosbag_files("HIGH").size(), 1u);
+  ASSERT_EQ(storage.get_rosbag_files("FRESH").size(), 1u);
+}
+
+TEST_F(RosbagRetentionStore, OldestQuotaKeepsOnlyTheNewSameNamedPath) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto old = row("OLD", "old/fault_COLLIDE_4", 1000, 2 * kMiB);
+  auto fresh = row("FRESH", "visible/fault_COLLIDE_4", 2000, 2 * kMiB);
+  old.recording_id = "fault_COLLIDE_4";
+  fresh.recording_id = old.recording_id;
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {old});
+  RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
+
+  const auto outcome = retention.store({fresh});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_EQ(paths_of(outcome.unlink_paths), (std::vector<std::string>{old.file_path}));
+  EXPECT_TRUE(storage.get_rosbag_files("OLD").empty());
+  ASSERT_EQ(storage.get_rosbag_files("FRESH").size(), 1u);
+}
+
 TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
   // The read count is not observable outside the process: one list call must not cost one
   // storage transaction per recording.
@@ -1177,6 +1235,28 @@ void sync_with(RetentionWorker & worker) {
     ran.set_value();
   });
   ASSERT_EQ(done.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+}
+
+TEST_F(RosbagRetentionStore, StaleRemovalNeverTouchesReusedDirectory) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
+  std::promise<void> started;
+  std::promise<void> release;
+  const auto released = release.get_future().share();
+  worker.post("hold", [&started, released]() {
+    started.set_value();
+    released.wait();
+  });
+  started.get_future().wait();
+  const auto path = (dir_ / "fault_REUSED_1").string();
+  worker.post_removals("stale", {{path, "fault_REUSED_1", RemovalReason::kStale, ""}});
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "sentinel") << "keep";
+  worker.remember_directory(path);
+  release.set_value();
+  sync_with(worker);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
+  EXPECT_TRUE(worker.discard_recording(path)) << "stale cleanup retired the new bag's cached identity";
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

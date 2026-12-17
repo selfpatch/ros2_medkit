@@ -654,6 +654,26 @@ TYPED_TEST(RosbagRetentionParityTest, StaleCleanupUsesExactPathWhenBasenamesColl
   EXPECT_FALSE(this->retention_->holds_protection());
 }
 
+TYPED_TEST(RosbagRetentionParityTest, OldestQuotaEvictsOnlyOneOfTwoSameNamedPaths) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto old = this->row("OLD", "old/fault_COLLIDE_2", 1000);
+  auto visible = this->row("VISIBLE", "visible/fault_COLLIDE_2", 2000);
+  old.size_bytes = 2 * kMiB;
+  visible.size_bytes = 2 * kMiB;
+  seed_rosbag_rows(*this->storage_, {old, visible});
+  auto settings = RosbagRetentionLimits{};
+  settings.max_total_bytes = 3 * kMiB;
+  this->use_retention(settings);
+
+  const auto evicted = this->retention_->evict_over_quota(settings.max_total_bytes);
+  EXPECT_EQ(evicted, (std::vector<std::string>{old.file_path}));
+  EXPECT_TRUE(this->storage_->get_rosbag_files("OLD").empty());
+  ASSERT_EQ(this->storage_->get_rosbag_files("VISIBLE").size(), 1u);
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, old.file_path);
+}
+
 TYPED_TEST(RosbagRetentionParityTest, DeletingAFaultDropsAllItsRecordings) {
   const auto a = this->row("DELALL", "fault_DELALL_1", 1000);
   const auto b = this->row("DELALL", "fault_DELALL_2", 2000);

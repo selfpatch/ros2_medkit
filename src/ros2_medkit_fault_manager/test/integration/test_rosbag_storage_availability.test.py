@@ -1030,6 +1030,15 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])
             self.assertEqual(sorted(self.stored_rows()), [('FRESH', same_name), ('OLD', old)])
             self.assertEqual(self.storage_fault_statuses(), [])
+            by_fault = self.client.get_rosbag('FRESH')
+            self.assertTrue(by_fault.success, by_fault.error_message)
+            self.assertEqual(by_fault.file_path, same_name)
+            self.assertEqual(list(by_fault.fault_codes), ['FRESH'])
+            by_id = self.client.get_rosbag(recording_id=os.path.basename(old))
+            self.assertTrue(by_id.success, by_id.error_message)
+            self.assertEqual(len(by_id.fault_codes), 1)
+            self.assertEqual(list(by_id.fault_codes),
+                             ['OLD'] if by_id.file_path == old else ['FRESH'])
         shutil.rmtree(old)
         with self.fm_run() as fm:
             self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])

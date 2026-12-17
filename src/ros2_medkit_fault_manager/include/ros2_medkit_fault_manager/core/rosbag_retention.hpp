@@ -571,7 +571,8 @@ class RosbagRetention {
 
   /// Quota eviction, without the mutex: @p protection is the copy read under it. @p out holds what was applied, also
   /// when this throws.
-  void evict(size_t max_bytes, const std::string & keep_recording_id, Protection & protection, Eviction & out);
+  void evict(size_t max_bytes, const std::string & keep_recording_id, const std::string & keep_path,
+             Protection & protection, Eviction & out);
 
   /// Apply @p changes and count @p rows as removed. Each freed path takes its recording id from
   /// @p rows and the reason @p reason.

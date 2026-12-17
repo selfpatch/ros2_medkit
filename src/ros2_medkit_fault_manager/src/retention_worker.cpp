@@ -580,6 +580,11 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
 }
 
 bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success) {
+  // Stale rows were removed only after the directory was found missing. A new
+  // recording may have appeared at that path while this worker job was queued.
+  if (recording.reason == core::RemovalReason::kStale) {
+    return true;
+  }
   const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&
                        recording.reason != core::RemovalReason::kClientDelete;
   auto current = recording;

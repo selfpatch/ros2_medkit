@@ -2337,6 +2337,14 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     }
   }
 
+  // A recording id is a basename, so links with that id can belong to distinct
+  // directories. Only the chosen directory authorizes this response.
+  links.erase(std::remove_if(links.begin(), links.end(),
+                             [&](const auto & row) {
+                               return row.file_path != rosbag_info->file_path;
+                             }),
+              links.end());
+
   retry_rosbag_storage_check();
   forget_missing_and_release();
   // Read before the marker check: storage_found_again removes the rows of every missing directory itself.
