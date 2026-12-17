@@ -1614,12 +1614,6 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   for (const auto & row : pending) {
     pending_progress.emplace(row.file_path, row.removal_progress);
   }
-  std::set<std::string> current_pending_paths;
-  for (const auto & row : pending) {
-    if (RetentionWorker::pending_directory_found(row.file_path, row.removal_progress)) {
-      current_pending_paths.insert(row.file_path);
-    }
-  }
   std::set<std::string> live_paths;
   {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
@@ -1634,10 +1628,10 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     std::set<std::string> paths;
     for (const auto & row : pending) {
-      // A rejected same-path insert cannot mask an older pending row. A new
-      // pending row is omitted only while its saved directory is still here.
-      if ((!captured_here(row) || current_pending_paths.count(row.file_path) == 0) &&
-          paths.insert(row.file_path).second) {
+      // The exact path and creation time identify a row staged by this process.
+      // Its own worker already owns the removal, even before progress is saved.
+      // An older same-path pending row still has its original creation time.
+      if (!captured_here(row) && paths.insert(row.file_path).second) {
         startup_removals_.push_back(
             {row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress});
         rows.push_back(row);

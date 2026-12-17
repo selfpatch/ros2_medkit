@@ -1181,6 +1181,25 @@ TEST_F(RosbagCaptureTest, ABagPathTakenByARecordingIsNotHandedOutAgain) {
   RosbagCapture::release_bag_path_claim(*second);
 }
 
+TEST_F(RosbagCaptureTest, PendingMetadataReservesAPathWhoseDirectoryIsGone) {
+  constexpr int64_t kTimestampMs = 1785441426087;
+  InMemoryFaultStorage storage;
+  ros2_medkit_fault_manager::RosbagFileInfo pending;
+  pending.fault_code = "PENDING";
+  pending.file_path = (temp_dir_ / "fault_PENDING_1785441426087").string();
+  pending.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(pending.file_path);
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(pending);
+  storage.apply_rosbag_changes(changes);
+
+  const auto claimed = RosbagCapture::claim_bag_path(temp_dir_.string(), "PENDING", kTimestampMs, &storage);
+  ASSERT_TRUE(claimed.has_value());
+  EXPECT_EQ(*claimed, (temp_dir_ / "fault_PENDING_1785441426088").string());
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  RosbagCapture::release_bag_path_claim(*claimed);
+}
+
 // @verifies REQ_INTEROP_088
 TEST_F(RosbagCaptureTest, TwoCapturesOpeningOnTheSameMillisecondGetDistinctPaths) {
   // Neither writer has created its directory yet: the claim alone keeps them apart.

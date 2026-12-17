@@ -48,8 +48,8 @@ from rosbag_fm_harness import (  # noqa: E402
 
 # The store transaction is the one that sends this statement, as a Parse or a Query message.
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
-# The transaction that forgets a recording whose directory is gone.
-FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE recording_id'
+# The transaction that forgets one missing directory's links.
+FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2'
 # The transaction that removes links one by one, as DeleteRosbag does.
 LINK_DELETE_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code'
 DELETE_REMOVAL = r'Recording removed: {} \(DELETE\)'
@@ -241,10 +241,12 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
         base = os.environ.get('ROS2_MEDKIT_TEST_PG_CONN')
         self.assertTrue(base, 'ROS2_MEDKIT_TEST_PG_CONN is not set')
         self.admin_url = base
+        parts = urllib.parse.urlsplit(base)
+        if parts.hostname not in ('127.0.0.1', 'localhost', '::1'):
+            self.skipTest('the SQL-inspecting fault proxy requires a local PostgreSQL server')
         self.database = 'rosbag_doubt_' + uuid.uuid4().hex[:12]
         self._admin('CREATE DATABASE ' + self.database)
         self.addCleanup(self._admin, f'DROP DATABASE IF EXISTS {self.database} WITH (FORCE)')
-        parts = urllib.parse.urlsplit(base)
         self.direct_url = urllib.parse.urlunsplit(parts._replace(path='/' + self.database))
         self.proxy = PgCutProxy(parts.hostname, parts.port or 5432)
         self.addCleanup(self.proxy.close)

@@ -1397,7 +1397,13 @@ void RosbagCapture::discard_active_writer(const std::string & bag_path) {
 }
 
 std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fault_code) {
-  auto claimed = generate_bag_path(fault_code);
+  std::optional<std::string> claimed;
+  try {
+    claimed = generate_bag_path(fault_code);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(node_->get_logger(), "Failed to reserve bag path for fault '%s': %s", fault_code.c_str(), e.what());
+    return std::nullopt;
+  }
   if (!claimed) {
     RCLCPP_ERROR(node_->get_logger(), "No free bag path for fault '%s'", fault_code.c_str());
     return std::nullopt;
@@ -1674,7 +1680,7 @@ std::string RosbagCapture::bag_directory_name(const std::string & fault_code, in
 }
 
 std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & base_path, const std::string & fault_code,
-                                                         int64_t timestamp_ms) {
+                                                         int64_t timestamp_ms, FaultStorage * storage) {
   std::error_code ec;
   std::filesystem::create_directories(base_path, ec);
   if (ec) {
@@ -1688,10 +1694,30 @@ std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & bas
       ec.clear();
       continue;
     }
-    if (!std::filesystem::exists(candidate, ec)) {
-      return candidate;
+    const bool occupied = std::filesystem::exists(candidate, ec);
+    if (!ec && !occupied) {
+      try {
+        bool reserved = false;
+        if (storage) {
+          const auto id = rosbag_recording_id(candidate);
+          const auto live = storage->get_rosbag_files_by_recording(id);
+          const auto pending = storage->get_pending_rosbag_removals();
+          const auto names_path = [&candidate](const RosbagFileInfo & row) {
+            return row.file_path == candidate;
+          };
+          reserved = std::any_of(live.begin(), live.end(), names_path) ||
+                     std::any_of(pending.begin(), pending.end(), names_path);
+        }
+        if (!reserved) {
+          return candidate;
+        }
+      } catch (...) {
+        release_bag_path_claim(candidate);
+        throw;
+      }
     }
     release_bag_path_claim(candidate);
+    ec.clear();
   }
   return std::nullopt;
 }
@@ -1714,7 +1740,7 @@ std::optional<std::string> RosbagCapture::generate_bag_path(const std::string & 
   auto now = std::chrono::system_clock::now();
   auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 
-  return claim_bag_path(base_path, fault_code, timestamp);
+  return claim_bag_path(base_path, fault_code, timestamp, storage_);
 }
 
 // Directory total: what the recording costs against max_total_storage_mb and what eviction frees.

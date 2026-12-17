@@ -191,12 +191,13 @@ class RosbagCapture {
 
   /// Reserve a bag path under @p base_path that no recording owns. Starts at
   /// @p timestamp_ms and moves on by 1 ms while the name is taken or reserved, so the
-  /// id format is unchanged. The reservation is released with release_bag_path_claim()
-  /// once the writer has created the directory.
+  /// id format is unchanged. When @p storage is set, a live or pending metadata
+  /// row also reserves its path even if its directory went missing. The reservation
+  /// is released with release_bag_path_claim() once the writer has created the directory.
   /// @return The path, or std::nullopt when @p base_path is unusable or no name is free.
   /// Static + public so the collision handling is testable without a live recording.
   static std::optional<std::string> claim_bag_path(const std::string & base_path, const std::string & fault_code,
-                                                   int64_t timestamp_ms);
+                                                   int64_t timestamp_ms, FaultStorage * storage = nullptr);
 
   /// Drop the reservation claim_bag_path() made for @p bag_path.
   static void release_bag_path_claim(const std::string & bag_path);
