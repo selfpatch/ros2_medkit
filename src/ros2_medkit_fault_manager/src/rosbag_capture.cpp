@@ -1780,7 +1780,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   const auto pending_row = rows.empty() ? pending_fallback : rows.front();
   retention_worker_->retry_removals();
   refresh_hidden_removals();
-  auto outcome = retention_->store(std::move(rows), joined);
+  auto outcome = retention_->store(std::move(rows), joined, pending_fallback);
   // On this thread, with the retention mutex released, and before the caller logs the stored bag.
   for (const auto & recording : outcome.unlink_paths) {
     retention_worker_->remove_recording(recording);
@@ -1805,6 +1805,15 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       return UnstoredRemoval::kInDoubt;
     } catch (const std::exception & e) {
       RCLCPP_WARN(node_->get_logger(), "Could not stage recording '%s' for removal: %s", bag_path.c_str(), e.what());
+      // The storage contract says this is a definite rollback. No row can
+      // reach the bag, so remove only the directory bound at writer open.
+      if (retention_worker_->discard_recording(bag_path)) {
+        return UnstoredRemoval::kRemoved;
+      }
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' has no pending row and its directory could not be discarded; it is unreachable "
+                  "and uncounted",
+                  bag_path.c_str());
       return UnstoredRemoval::kInDoubt;
     }
     core::FreedRecording removal{bag_path, pending_row.recording_id, reason, ""};

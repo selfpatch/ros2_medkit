@@ -402,12 +402,17 @@ void RosbagRetention::log_protected(const char * decision, size_t skipped) const
   }
 }
 
-StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined) {
+StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined,
+                                    const std::optional<RosbagFileInfo> & tracked_recording) {
   for ([[maybe_unused]] const auto & row : rows) {
     assert(!row.recording_id.empty() && row.recording_id == rosbag_recording_id(row.file_path));
   }
   if (store_hook_) {
-    store_hook_(rows);
+    if (rows.empty() && tracked_recording) {
+      store_hook_(std::vector<RosbagFileInfo>{*tracked_recording});
+    } else {
+      store_hook_(rows);
+    }
   }
   StoreOutcome outcome;
   std::unique_lock<std::mutex> lock(mutex_);

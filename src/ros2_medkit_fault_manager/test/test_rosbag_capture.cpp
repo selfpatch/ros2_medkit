@@ -1316,6 +1316,30 @@ class RosbagMetadataFailingStorage : public InMemoryFaultStorage {
   size_t store_attempts = 0;
 };
 
+/// A pending insert that either definitely rolls back or commits without an answer.
+class PendingStageOutcomeStorage : public InMemoryFaultStorage {
+ public:
+  explicit PendingStageOutcomeStorage(bool commit_in_doubt) : commit_in_doubt_(commit_in_doubt) {
+  }
+
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (changes.pending_insert.empty()) {
+      return InMemoryFaultStorage::apply_rosbag_changes(changes);
+    }
+    ++stage_attempts;
+    if (commit_in_doubt_) {
+      InMemoryFaultStorage::apply_rosbag_changes(changes);
+      throw ros2_medkit_fault_manager::RosbagCommitInDoubt("pending insert response lost");
+    }
+    throw std::runtime_error("pending insert rejected");
+  }
+
+  size_t stage_attempts{0};
+
+ private:
+  bool commit_in_doubt_;
+};
+
 /// Storage whose metadata writes SUCCEED and whose quota sweep then fails, the way
 /// a busy or full SQLite database does on the eviction transaction's BEGIN IMMEDIATE.
 /// The distinction from the double above is the whole point: by the time the sweep
@@ -2466,6 +2490,39 @@ TEST_F(RosbagCaptureIntegrationTest, BurstFullyClearedDuringPostRollDiscardsTheB
   EXPECT_EQ(count_bag_dirs(), 0u) << "a bag nobody references must not be left on disk";
 
   capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, DetachedBagDistinguishesPendingRollbackFromUnknownCommit) {
+  for (const bool uncertain : {false, true}) {
+    SCOPED_TRACE(uncertain ? "in doubt" : "rolled back");
+    const auto initial_bags = count_bag_dirs();
+    PendingStageOutcomeStorage storage(uncertain);
+    const std::string code = uncertain ? "UNCERTAIN_STAGE" : "ROLLED_BACK_STAGE";
+    rclcpp::Clock clock;
+    storage.report_fault_event(code, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
+                               "stage outcome", "/node", clock.now().nanoseconds(),
+                               ros2_medkit_fault_manager::DebounceConfig{});
+    auto config = create_rosbag_config();
+    config.duration_after_sec = 0.3;
+    RosbagCapture capture(node_.get(), &storage, config, create_snapshot_config());
+    capture.start();
+    fill_buffer("/pending_stage_outcome_probe");
+    capture.on_fault_confirmed(code);
+    ASSERT_TRUE(storage.clear_fault(code));
+    capture.on_fault_cleared(code);
+    spin_for(std::chrono::milliseconds(1200));
+    capture.wait_for_stored_recordings();
+    EXPECT_EQ(storage.stage_attempts, 1u);
+    EXPECT_FALSE(storage.get_rosbag_file(code).has_value());
+    if (uncertain) {
+      EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+      EXPECT_EQ(count_bag_dirs(), initial_bags + 1) << "an uncertain commit must keep the original bag";
+    } else {
+      EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+      EXPECT_EQ(count_bag_dirs(), initial_bags) << "a definite rollback left an unreachable bag";
+    }
+    capture.stop();
+  }
 }
 
 TEST_F(RosbagCaptureIntegrationTest, AttachmentCapDropsFaultsPastIt) {

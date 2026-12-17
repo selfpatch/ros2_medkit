@@ -262,8 +262,8 @@ class RosbagRetention {
   bool holds_protection();
 
   /// Called with the rows at the start of each store(), before any of them is written, on its thread and outside the
-  /// mutex: a recording exists under the storage path. Set before the first store and not changed later; it must not
-  /// throw.
+  /// mutex: a recording exists under the storage path. If every fault detached, the caller's fallback row identifies
+  /// that recording for the startup check. Set before the first store and not changed later; it must not throw.
   using StoreHook = std::function<void(const std::vector<RosbagFileInfo> & rows)>;
   void set_store_hook(StoreHook hook);
 
@@ -322,7 +322,8 @@ class RosbagRetention {
   /// Precondition: no stored row names the recording's path, except links that @p rows upsert.
   /// Precondition: every row carries `recording_id == rosbag_recording_id(file_path)`, not empty.
   /// Never throws.
-  StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {});
+  StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {},
+                     const std::optional<RosbagFileInfo> & tracked_recording = std::nullopt);
 
   /// The delete generation of @p fault_code: how many deleting clears, heals and startup
   /// reclassifications it had in this process. A code reads it when it joins a recording.

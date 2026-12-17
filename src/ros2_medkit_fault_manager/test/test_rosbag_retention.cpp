@@ -928,6 +928,24 @@ TEST_F(RosbagRetentionStore, OpenTimeFloorCheckDecidesWithOnePolicy) {
   EXPECT_TRUE(checked.get()) << "the check mixed the priority and the order of two policies";
 }
 
+TEST(RosbagRetention, EmptyStoreStillTracksItsCompletedRecording) {
+  InMemoryFaultStorage storage;
+  RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), kLogger);
+  std::vector<RosbagFileInfo> tracked;
+  retention.set_store_hook([&tracked](const std::vector<RosbagFileInfo> & rows) {
+    tracked = rows;
+  });
+  RosbagFileInfo fallback;
+  fallback.fault_code = "CLEARED";
+  fallback.file_path = "/bags/fault_CLEARED_1000";
+  fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
+  const auto outcome = retention.store({}, {}, fallback);
+  EXPECT_EQ(outcome.result, StoreResult::kAllFaultsCleared);
+  ASSERT_EQ(tracked.size(), 1u);
+  EXPECT_EQ(tracked.front().recording_id, fallback.recording_id);
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
 TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
   // The read count is not observable outside the process: one list call must not cost one
   // storage transaction per recording.

@@ -457,8 +457,9 @@ class FaultStorage {
   /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
   /// - Precondition: the set never inserts and removes the same link, directly or through
   ///   remove_recordings of an inserted row's recording id. A violation throws
-  ///   std::invalid_argument before any row changes. With it, applying a set twice leaves the
-  ///   same rows and the second call returns no orphaned paths.
+  ///   std::invalid_argument before any row changes. Without pending_insert, applying a set twice
+  ///   leaves the same rows and the second call returns no orphaned paths. A pending_insert for an
+  ///   already pending path is deliberately rejected to protect its saved removal identity.
   /// An empty recording id in remove_recordings matches nothing.
   virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
 
