@@ -1518,10 +1518,6 @@ bool FaultManagerNode::retention_pass() {
   }
   if (release_pending_) {
     const auto removed = forget_missing_and_release();
-    if (removed) {
-      storage_fault_action_ = StorageFaultAction::kClear;
-      post_retention_reapply();
-    }
     again = !removed || again;
   }
   if (marker_retry_) {
@@ -1898,12 +1894,6 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
                 rosbag_storage_path_.c_str(), reason.c_str());
   }
   arm_retention_timer();
-  if (removed) {
-    storage_fault_action_ = StorageFaultAction::kClear;
-    // Armed before the step: a clear that throws stays pending for the next pass.
-    storage_fault_step();
-    post_retention_reapply();
-  }
 }
 
 std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
@@ -1957,6 +1947,12 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   }
   retention_worker_->post_removals("resume", std::move(startup_removals_));
   release_pending_ = false;
+  // GetRosbag and ListRosbags can finish release before the timer callback.
+  // Complete the transition here, exactly once for every successful release.
+  storage_fault_action_ = StorageFaultAction::kClear;
+  arm_retention_timer();
+  storage_fault_step();
+  post_retention_reapply();
   return missing.size();
 }
 

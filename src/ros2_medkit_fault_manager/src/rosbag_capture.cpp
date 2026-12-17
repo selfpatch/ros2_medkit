@@ -1491,6 +1491,10 @@ bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
                 fault_code.c_str());
     return false;
   }
+  if (!retention_worker_->prepare_journal_owner()) {
+    RCLCPP_WARN(node_->get_logger(), "Cannot start recording '%s' without a durable journal owner", fault_code.c_str());
+    return false;
+  }
   if (retention_->policy_state()->mode != core::RetentionMode::kUnconfigured) {
     refresh_hidden_removals();
   }
@@ -1659,12 +1663,15 @@ std::string RosbagCapture::bag_directory_name(const std::string & fault_code, in
   // preset change from silently overrunning tomorrow.
   constexpr size_t kNameMax = 255;
   constexpr size_t kWriterSuffixBudget = 12;
+  // An unstored bag's sibling journal appends this suffix to the same component.
+  const size_t suffix_budget =
+      std::max(kWriterSuffixBudget, std::string(RetentionWorker::kUnstoredJournalSuffix).size());
   // 16 hex digits of digest plus the '_' separating them from the kept prefix.
   constexpr size_t kDigestFieldWidth = 17;
 
   const std::string prefix = "fault_";
   const std::string suffix = "_" + std::to_string(timestamp_ms);
-  const size_t fixed = prefix.size() + suffix.size() + kWriterSuffixBudget;
+  const size_t fixed = prefix.size() + suffix.size() + suffix_budget;
   const size_t code_budget = kNameMax > fixed ? kNameMax - fixed : 0;
 
   if (fault_code.size() <= code_budget) {

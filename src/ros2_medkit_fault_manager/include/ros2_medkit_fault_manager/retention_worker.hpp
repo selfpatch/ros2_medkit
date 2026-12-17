@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -96,6 +97,9 @@ class RetentionWorker {
   /// fail partway through. The journal survives a restart and prevents another
   /// capture from ignoring bytes that the database could not yet charge.
   bool journal_unstored(const RosbagFileInfo & row);
+  /// Resolve the durable journal owner while storage is healthy, before a
+  /// writer opens. A later metadata failure can then publish its journal offline.
+  bool prepare_journal_owner();
   void clear_unstored_journal(const std::string & path);
   /// Stage journaled bags as pending when storage recovers, then retry removal.
   /// False means at least one bag is still uncharged and new captures must wait.
@@ -151,6 +155,7 @@ class RetentionWorker {
   std::unordered_set<std::string> journal_roots_;
   std::unordered_map<std::string, std::string> live_directories_;
   std::mutex journal_mutex_;
+  std::optional<std::string> journal_owner_id_;
   std::mutex retry_batch_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};
   Clock::time_point journal_due_{Clock::time_point::max()};

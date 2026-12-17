@@ -182,12 +182,16 @@ class RecoveringUnstoredStorage : public InMemoryFaultStorage {
       fail_empty_once = false;
       throw std::runtime_error("empty-phase write interrupted");
     }
+    if (fail_missing && progress.rfind("missing:", 0) == 0) {
+      throw std::runtime_error("missing-phase write interrupted");
+    }
     InMemoryFaultStorage::set_rosbag_removal_progress(path, progress);
   }
 
   bool fail_stage{true};
   bool fail_progress{false};
   bool fail_empty_once{false};
+  bool fail_missing{false};
 };
 
 class CountingPendingStorage : public InMemoryFaultStorage {
@@ -219,6 +223,18 @@ class MarkerRemovalFailureStorage : public RecoveringUnstoredStorage {
 
   std::string marker;
   bool injected{false};
+};
+
+class FailingOwnerStorage : public InMemoryFaultStorage {
+ public:
+  std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) override {
+    if (owner_unavailable) {
+      throw std::runtime_error("database unavailable during discard");
+    }
+    return InMemoryFaultStorage::get_or_create_rosbag_journal_owner_id(proposed);
+  }
+
+  bool owner_unavailable{false};
 };
 
 /// Storage whose reads the quota decision needs fail on demand.
@@ -1525,6 +1541,8 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   EXPECT_TRUE(std::filesystem::exists(fresh)) << "the empty-phase retry recursed into new content";
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
   std::filesystem::remove(fresh);
+  std::filesystem::remove(path);
+  storage.fail_missing = true;
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
@@ -1577,6 +1595,26 @@ TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob)
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, PreparedJournalOwnerAllowsPublicationAfterDatabaseOutage) {
+  FailingOwnerStorage storage;
+  const auto path = (dir_ / "offline_journal_bag").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  RosbagFileInfo bag;
+  bag.fault_code = "OFFLINE";
+  bag.recording_id = "offline_journal_bag";
+  bag.file_path = path;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.prepare_journal_owner());
+  worker.remember_directory(path, true);
+  storage.owner_unavailable = true;
+  EXPECT_TRUE(worker.journal_unstored(bag));
+  EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
+  storage.owner_unavailable = false;
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

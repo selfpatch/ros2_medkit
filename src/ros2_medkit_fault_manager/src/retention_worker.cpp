@@ -340,6 +340,12 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     if (errno != ENOENT) {
       throw std::system_error(errno, std::generic_category());
     }
+    if (emptied) {
+      // The persisted empty phase already proves the old directory's contents
+      // were removed. Keep that identity for finalization and never downgrade
+      // it to a new missing token if the final rmdir reply was lost.
+      return false;
+    }
     std::random_device random;
     const auto missing = "missing:" + prefix + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
                          std::to_string(random()) + ":" + std::to_string(random());
@@ -538,7 +544,10 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
   const auto marker = unstored_journal_path(row.file_path);
   const auto temporary = marker.parent_path() / (".ros2_medkit_unstored_tmp_" + random_owner_id());
   try {
-    const auto owner = journal_owner(*storage_);
+    if (!journal_owner_id_) {
+      journal_owner_id_ = journal_owner(*storage_);
+    }
+    const auto & owner = *journal_owner_id_;
     const nlohmann::json contents = {{"version", 1},
                                      {"fault_code", row.fault_code},
                                      {"recording_id", row.recording_id},
@@ -555,16 +564,32 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
     // A hard link publishes a fully synced inode without replacing a previous
     // journal. An interrupted or short write leaves only an unpublished temp.
     check(::linkat(AT_FDCWD, temporary.c_str(), AT_FDCWD, marker.c_str(), 0));
+    // The marker is now visible. A parent fsync can fail while it exists; keep
+    // an idle recovery job even though this call must refuse to discard.
+    schedule_journal_retry(marker.parent_path().string());
     sync_parent(marker);
     std::error_code cleanup_error;
     std::filesystem::remove(temporary, cleanup_error);
-    schedule_journal_retry(marker.parent_path().string());
     return true;
   } catch (const std::exception & e) {
     std::error_code cleanup_error;
     std::filesystem::remove(temporary, cleanup_error);
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot journal unstored recording '%s': %s",
                row.file_path.c_str(), e.what());
+    return false;
+  }
+}
+
+bool RetentionWorker::prepare_journal_owner() {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  if (journal_owner_id_) {
+    return true;
+  }
+  try {
+    journal_owner_id_ = journal_owner(*storage_);
+    return true;
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot prepare rosbag journal owner: %s", e.what());
     return false;
   }
 }
@@ -613,7 +638,10 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         continue;
       }
       auto journal = read_unstored_journal(marker);
-      if (journal.owner_id != journal_owner(*storage_)) {
+      if (!journal_owner_id_) {
+        journal_owner_id_ = journal_owner(*storage_);
+      }
+      if (journal.owner_id != *journal_owner_id_) {
         // The default storage root can be the shared system temp directory.
         // Another manager's database owns this recording and its journal.
         continue;

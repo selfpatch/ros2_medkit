@@ -1213,6 +1213,24 @@ TEST_F(RosbagCaptureTest, UnstoredJournalReservesAPathWhoseDirectoryIsGone) {
   RosbagCapture::release_bag_path_claim(*claimed);
 }
 
+TEST_F(RosbagCaptureTest, LongestFaultCodeCanClaimAPathAndPublishItsJournal) {
+  const std::string code(256, 'F');
+  const auto claimed = RosbagCapture::claim_bag_path(temp_dir_.string(), code, 1785441426087, storage_.get());
+  ASSERT_TRUE(claimed.has_value());
+  ASSERT_TRUE(std::filesystem::create_directory(*claimed));
+  std::ofstream(std::filesystem::path(*claimed) / "data") << "untracked bytes";
+  RetentionWorker worker(test_log_sink(), "long_code_journal", RetentionWorker::Mode::kInline, storage_.get());
+  worker.remember_directory(*claimed, true);
+  ros2_medkit_fault_manager::RosbagFileInfo bag;
+  bag.fault_code = code;
+  bag.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(*claimed);
+  bag.file_path = *claimed;
+  ASSERT_TRUE(worker.journal_unstored(bag));
+  EXPECT_TRUE(std::filesystem::exists(*claimed + RetentionWorker::kUnstoredJournalSuffix));
+  worker.clear_unstored_journal(*claimed);
+  RosbagCapture::release_bag_path_claim(*claimed);
+}
+
 // @verifies REQ_INTEROP_088
 TEST_F(RosbagCaptureTest, TwoCapturesOpeningOnTheSameMillisecondGetDistinctPaths) {
   // Neither writer has created its directory yet: the claim alone keeps them apart.
@@ -3905,6 +3923,8 @@ TEST(RosbagBagDirectoryNameTest, StaysWithinNameMaxAtTheLongestAcceptedFaultCode
     const std::string name = RosbagCapture::bag_directory_name(code, kTimestampMs);
     EXPECT_LE(name.size() + longest_writer_suffix.size(), kNameMax)
         << "component " << name.size() << " bytes at fault_code length " << length;
+    EXPECT_LE(name.size() + std::string(RetentionWorker::kUnstoredJournalSuffix).size(), kNameMax)
+        << "recovery journal exceeds NAME_MAX at fault_code length " << length;
     EXPECT_EQ(name.rfind("fault_", 0), 0u);
     EXPECT_NE(name.find(std::to_string(kTimestampMs)), std::string::npos);
   }
