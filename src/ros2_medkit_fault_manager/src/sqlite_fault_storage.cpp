@@ -400,6 +400,8 @@ void SqliteFaultStorage::initialize_schema() {
     CREATE INDEX IF NOT EXISTS idx_rosbag_files_fault_created ON rosbag_files(fault_code, created_at_ns, id);
     CREATE INDEX IF NOT EXISTS idx_rosbag_files_recording ON rosbag_files(recording_id);
     CREATE INDEX IF NOT EXISTS idx_rosbag_files_path ON rosbag_files(file_path);
+    CREATE INDEX IF NOT EXISTS idx_rosbag_files_pending ON rosbag_files(created_at_ns, id)
+      WHERE removal_pending <> '';
   )";
 
   if (sqlite3_exec(db_, create_rosbag_files_indexes_sql, nullptr, nullptr, &err_msg) != SQLITE_OK) {
@@ -1755,6 +1757,24 @@ RosbagInventory SqliteFaultStorage::rosbag_inventory() const {
     (state.empty() ? inventory.live : inventory.pending).push_back(std::move(info));
   }
   return inventory;
+}
+
+std::vector<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<RosbagFileInfo> pending;
+  SqliteStatement stmt(db_, (std::string("SELECT ") + kRosbagColumns +
+                             ", removal_pending FROM rosbag_files WHERE removal_pending <> '' "
+                             "ORDER BY created_at_ns ASC, id ASC")
+                                .c_str());
+  while (stmt.step_row()) {
+    auto info = read_rosbag_row(stmt);
+    const auto state = stmt.column_text(7);
+    if (state != "pending") {
+      info.removal_progress = state;
+    }
+    pending.push_back(std::move(info));
+  }
+  return pending;
 }
 
 std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {

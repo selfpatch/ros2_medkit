@@ -87,6 +87,7 @@ class SqliteFaultStorage : public FaultStorage {
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
   size_t get_total_rosbag_storage_bytes() const override;
   RosbagInventory rosbag_inventory() const override;
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;
   void set_rosbag_removal_progress(const std::string & path, const std::string & id) override;
   void finish_rosbag_removal(const std::string & path) override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;

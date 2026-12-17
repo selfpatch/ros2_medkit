@@ -81,6 +81,11 @@ class RetentionWorker {
   void remember_directory(const std::string & path);
   void forget_directory(const std::string & path);
 
+  /// Discard a newly captured bag that gained no durable row. Only the directory
+  /// remembered at capture open may be emptied; a replacement at its path is left
+  /// intact. Returns false and logs a warning if identity or removal fails.
+  bool discard_recording(const std::string & path);
+
   /// After a verified remount, identify pending removals on the hidden backing directory.
   static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 

@@ -706,11 +706,13 @@ does not prevent a later retry. Before removing any children the worker replaces
 the recording directory. A retry checks the parent even if the recording is now missing.
 After a successful storage check or marker recovery, pending removals bound to another
 parent and absent at their path are left out of the visible store's quota. They remain pending on their own
-filesystem. ``RosbagCapture`` refreshes that exclusion before the open-time and store-time
+filesystem. A pending-only indexed storage query avoids reading every live bag for this check.
+``RosbagCapture`` refreshes that exclusion before the open-time and store-time
 quota decisions: if the visible disk disappears again and exposes the pending directory, its
 bytes count immediately. If the inventory cannot be read, every pending row remains charged.
 Traversal uses open directory descriptors. After restart an unbound ``pending`` row
-requires manual verification if a directory still exists at the path. Before the final ``rmdir`` the
+requires manual verification even if its path is absent, since a different mounted volume can
+hide the original directory. Before the final ``rmdir`` the
 worker saves ``empty:`` followed by the identity (or ``missing`` if already absent).
 From then on it can only remove that empty directory. The worker calls
 ``finish_rosbag_removal`` only once the original directory is gone. It matches pending links by path, so a newer recording
@@ -1144,7 +1146,9 @@ for removal. The thread depends on the path.
   own thread removes the cap victims, a new recording that lost the cap and the quota evictions,
   once the retention mutex is released and before "Bag file created" or "Bag file completed" is
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
-  thread. A store in doubt (``kInDoubt``) returns no paths. The new directory stays and a committed
+  thread. Its directory identity is captured when the writer opens; discard traverses through
+  directory descriptors and checks the saved identity again before ``rmdir``, so a replacement at
+  the path is left intact. A store in doubt (``kInDoubt``) returns no paths. The new directory stays and a committed
   cap removal can resume at restart. Store-time removals run outside the mutex before the next
   quota check, so a failed unlink can require another eligible victim.
 - Clear, heal, startup reclassification, stale rows and a client delete (the executor; stale rows

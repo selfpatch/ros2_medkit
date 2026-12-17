@@ -837,6 +837,11 @@ RosbagInventory InMemoryFaultStorage::rosbag_inventory() const {
   return inventory;
 }
 
+std::vector<RosbagFileInfo> InMemoryFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pending_removals_;
+}
+
 std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {
   std::lock_guard<std::mutex> lock(mutex_);
 

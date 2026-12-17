@@ -1421,6 +1421,10 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     writer->open(storage_options);
     // The directory exists now and keeps the name by itself.
     release_bag_path_claim(bag_path);
+    // Bind its identity while this is still the directory opened for capture.
+    // A cap or quota decision can release it before the successful-store path
+    // remembers the directory, and a replacement at the same path must survive.
+    retention_worker_->remember_directory(bag_path);
 
     // Published into the member only once it is open, under writer_mutex_ and
     // nested inside plugin_mutex(). This is the one place the two are held
@@ -1477,7 +1481,9 @@ void RosbagCapture::refresh_hidden_removals() {
 
 bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
                                            const std::set<std::string> & entity_topics) {
-  refresh_hidden_removals();
+  if (retention_->policy_state()->mode != core::RetentionMode::kUnconfigured) {
+    refresh_hidden_removals();
+  }
   // Only what the flush writes: the entity topics when resolved, else the whole buffer.
   size_t buffered_bytes = 0;
   {
@@ -1784,10 +1790,14 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   if (outcome.result == core::StoreResult::kAllFaultsCleared) {
     // Every fault of the recording was cleared before its row was stored; nothing
     // references the bag, so it goes the way auto-cleanup would have taken it.
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
-                bag_path.c_str());
+    if (retention_worker_->discard_recording(bag_path)) {
+      RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
+                  bag_path.c_str());
+    } else {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Bag file '%s' could not be discarded after all its faults cleared; it is unreachable and uncounted",
+                  bag_path.c_str());
+    }
     return false;
   }
 
@@ -1802,13 +1812,11 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
                               ? "the retention configuration is invalid, so the quota is a hard stop"
                               : "over_quota is drop";
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    if (ec) {
+    if (!retention_worker_->discard_recording(bag_path)) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
-                  "It could not be removed (%s); the directory stays, unreachable and uncounted",
-                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason, ec.message().c_str());
+                  "It could not be removed; the directory stays unreachable and uncounted",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
     } else {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
@@ -1832,15 +1840,13 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
     // be able to evict it.
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    if (ec) {
+    if (!retention_worker_->discard_recording(bag_path)) {
       // Say so rather than claim a discard that did not happen: what is left is the
       // unreachable, uncounted directory the discard exists to prevent.
       RCLCPP_WARN(node_->get_logger(),
-                  "Failed to store rosbag metadata for '%s' (%s), and the bag could not be removed either (%s); "
+                  "Failed to store rosbag metadata for '%s' (%s), and the bag could not be removed either; "
                   "it is now unreachable and uncounted on disk",
-                  bag_path.c_str(), outcome.error.c_str(), ec.message().c_str());
+                  bag_path.c_str(), outcome.error.c_str());
     } else {
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s); discarded the bag, nothing could reference it",

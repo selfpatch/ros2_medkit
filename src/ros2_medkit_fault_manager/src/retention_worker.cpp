@@ -179,6 +179,11 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (!progress.empty() && progress.rfind(expected, 0) != 0) {
     throw std::runtime_error("recording storage directory changed while removal was pending");
   }
+  if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
+    // The parent could be a different mounted volume. An absent path there does
+    // not prove that the original directory was removed before the restart.
+    throw std::runtime_error("no saved directory identity; check and remove the recording manually");
+  }
   struct stat entry {};
   if (::fstatat(base, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
     if (errno != ENOENT) {
@@ -186,9 +191,6 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     }
     storage.set_rosbag_removal_progress(path, "missing");
     return false;
-  }
-  if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
-    throw std::runtime_error("no saved directory identity; check and remove the recording manually");
   }
   const auto id = prefix + directory_id(entry, base, name.c_str());
   if (emptied) {
@@ -219,6 +221,33 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   }
   remove_empty(base, name.c_str(), fd);
   return true;
+}
+
+void remove_bound_directory(const std::string & path, const std::string & expected_id) {
+  const auto root = recording_path(path);
+  const auto name = root.filename().string();
+  if (name.empty() || name == "." || name == "..") {
+    throw std::runtime_error("invalid recording directory");
+  }
+  const StorageDirectory parent(root.parent_path());
+  const int base = parent.fd();
+  const auto prefix = directory_id(base) + "/";
+  if (expected_id.rfind(prefix, 0) != 0) {
+    throw std::runtime_error("recording storage directory changed before discard");
+  }
+  struct stat entry {};
+  check(::fstatat(base, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW));
+  const auto id = prefix + directory_id(entry, base, name.c_str());
+  if (id != expected_id) {
+    throw std::runtime_error("recording directory changed before discard");
+  }
+  auto dir = open_directory(base, name.c_str());
+  const int fd = ::dirfd(dir.get());
+  if (prefix + directory_id(fd) != expected_id) {
+    throw std::runtime_error("recording directory changed during discard");
+  }
+  empty_directory(dir.get());
+  remove_empty(base, name.c_str(), fd);
 }
 
 /// Why a recording went, as its log lines name it.
@@ -271,6 +300,30 @@ void RetentionWorker::remember_directory(const std::string & path) {
 void RetentionWorker::forget_directory(const std::string & path) {
   std::lock_guard<std::mutex> lock(mutex_);
   live_directories_.erase(path);
+}
+
+bool RetentionWorker::discard_recording(const std::string & path) {
+  std::string expected_id;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto known = live_directories_.extract(path);
+    if (!known.empty()) {
+      expected_id = std::move(known.mapped());
+    }
+  }
+  if (expected_id.empty()) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+               "Failed to discard recording '%s': no saved directory identity", path.c_str());
+    return false;
+  }
+  try {
+    remove_bound_directory(path, expected_id);
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to discard recording '%s': %s", path.c_str(),
+               e.what());
+    return false;
+  }
+  return true;
 }
 
 std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vector<RosbagFileInfo> & pending) {

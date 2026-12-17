@@ -336,6 +336,7 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
                                          "idx_rosbag_files_fault_created",
                                          "idx_rosbag_files_recording",
                                          "idx_rosbag_files_path",
+                                         "idx_rosbag_files_pending",
                                          "idx_rosbag_files_fault_path",
                                          "rosbag_store"};
   std::string names;
@@ -357,6 +358,15 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
               "AND attname = 'removal_pending' AND NOT attisdropped")
           .empty()) {
     execute(tx, "ALTER TABLE rosbag_files ADD COLUMN IF NOT EXISTS removal_pending TEXT NOT NULL DEFAULT ''");
+  }
+  if (execute(tx,
+              "SELECT 1 FROM pg_class WHERE relnamespace = "
+              "(SELECT oid FROM pg_namespace WHERE nspname = current_schema()) "
+              "AND relname = 'idx_rosbag_files_pending'")
+          .empty()) {
+    execute(tx,
+            "CREATE INDEX IF NOT EXISTS idx_rosbag_files_pending ON rosbag_files(created_at_ns, id) "
+            "WHERE removal_pending <> ''");
   }
 
   // CREATE TABLE IF NOT EXISTS keeps a table of another layout. Check the columns so that startup fails.
@@ -1424,6 +1434,26 @@ RosbagInventory PgFaultStorage::rosbag_inventory() const {
       (state.empty() ? inventory.live : inventory.pending).push_back(std::move(info));
     }
     return inventory;
+  });
+}
+
+std::vector<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_pending_rosbag_removals", [&](pqxx::work & tx) {
+    const auto result = execute(tx, std::string("SELECT ") + kRosbagColumns +
+                                        ", removal_pending FROM rosbag_files WHERE removal_pending <> '' "
+                                        "ORDER BY created_at_ns ASC, id ASC");
+    std::vector<RosbagFileInfo> pending;
+    pending.reserve(result.size());
+    for (const auto & row : result) {
+      auto info = read_rosbag_row(row);
+      const auto state = row["removal_pending"].as<std::string>();
+      if (state != "pending") {
+        info.removal_progress = state;
+      }
+      pending.push_back(std::move(info));
+    }
+    return pending;
   });
 }
 
