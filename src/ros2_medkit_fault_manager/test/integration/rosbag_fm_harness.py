@@ -808,9 +808,11 @@ class RetentionCase(unittest.TestCase):
         self.client.publish_bytes(int(post_mib * MIB) // MESSAGE_SIZE, MESSAGE_SIZE)
         outcome = fm.wait_line(
             rf"Bag file completed: (\S*fault_{code}_\d+)|Recording '(\S*fault_{code}_\d+)' "
-            rf'\(\d+ bytes\) dropped', since=mark)
+            rf"\(\d+ bytes\) dropped|Recording '(\S*fault_{code}_\d+)' "
+            rf'\(\d+ bytes\) does not fit', since=mark)
         self.assertIsNotNone(outcome, f'no outcome for {code}:\n' + fm.output()[-3000:])
-        return outcome.group(1) or outcome.group(2), outcome.group(1) is not None
+        return (outcome.group(1) or outcome.group(2) or outcome.group(3),
+                outcome.group(1) is not None)
 
     def assert_recording_present(self, code, path):
         self.assertTrue(os.path.isdir(path), f'{path} is gone')

@@ -1016,6 +1016,35 @@ class TestRosbagQuota(RetentionCase):
                 self.assertIsNotNone(done, fm.output()[-3000:])
                 self.assertEqual(fm.count_lines(r"Not recording fault 'PEND_DROP'", since=mark), 0)
 
+    def test_oversized_postroll_failed_discard_remains_pending(self):
+        held = []
+
+        def block(path):
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as handle:
+                handle.write(b'x')
+            os.chmod(child, 0o555)
+            held.append(child)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3,
+                            'snapshots.rosbag.duration_after_sec': 3.0,
+                            **rules({'fault_codes.OVERSIZED.over_quota': 'drop'})}) as fm:
+            path, stored = self.record_growing(fm, 'OVERSIZED', 4, during_window=block)
+            self.assertFalse(stored)
+            self.assertIn(path, self.row_paths('OVERSIZED'))
+            self.assertFalse(self.client.get_rosbag('OVERSIZED').success)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertNotIn(os.path.basename(path), listing.recording_ids)
+        os.chmod(held[0], 0o755)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('OVERSIZED')),
+                            fm.output()[-3000:])
+            self.assertFalse(os.path.exists(path))
+
     def test_open_check_counts_the_post_roll(self):
         """The estimate adds the post-fault window: a buffer that fits alone is refused."""
         with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 5,

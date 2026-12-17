@@ -1775,6 +1775,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                                               const core::DeleteGenerations & joined) {
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
+  const auto pending_row = rows.empty() ? std::optional<RosbagFileInfo>{} : std::make_optional(rows.front());
   retention_worker_->retry_removals();
   refresh_hidden_removals();
   auto outcome = retention_->store(std::move(rows), joined);
@@ -1783,16 +1784,56 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     retention_worker_->remove_recording(recording);
   }
 
+  enum class UnstoredRemoval { kRemoved, kPending, kNoRow, kInDoubt };
+  const auto remove_unstored = [&](core::RemovalReason reason) {
+    if (!pending_row) {
+      return UnstoredRemoval::kNoRow;
+    }
+    RosbagChangeSet changes;
+    changes.defer_removal = true;
+    changes.pending_insert.push_back(*pending_row);
+    try {
+      const auto applied = storage_->apply_rosbag_changes(changes);
+      if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), bag_path) ==
+          applied.orphaned_paths.end()) {
+        RCLCPP_WARN(node_->get_logger(), "Recording '%s' was not staged for removal: another live row owns its path",
+                    bag_path.c_str());
+        return UnstoredRemoval::kInDoubt;
+      }
+    } catch (const RosbagCommitInDoubt & e) {
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' kept: pending-removal commit outcome is unknown: %s",
+                  bag_path.c_str(), e.what());
+      return UnstoredRemoval::kInDoubt;
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(node_->get_logger(), "Could not stage recording '%s' for removal: %s", bag_path.c_str(), e.what());
+      return UnstoredRemoval::kInDoubt;
+    }
+    core::FreedRecording removal{bag_path, pending_row->recording_id, reason, ""};
+    return retention_worker_->remove_recording(removal) ? UnstoredRemoval::kRemoved : UnstoredRemoval::kPending;
+  };
+
   if (outcome.result == core::StoreResult::kAllFaultsCleared) {
     // Every fault of the recording was cleared before its row was stored; nothing
-    // references the bag, so it goes the way auto-cleanup would have taken it.
-    if (retention_worker_->discard_recording(bag_path)) {
+    // serves the bag. Stage its pending charge before unlink so a partial failure
+    // can be retried after restart.
+    const auto removal = remove_unstored(core::RemovalReason::kCleared);
+    if (removal == UnstoredRemoval::kRemoved) {
       RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
                   bag_path.c_str());
-    } else {
+    } else if (removal == UnstoredRemoval::kPending) {
       RCLCPP_WARN(node_->get_logger(),
-                  "Bag file '%s' could not be discarded after all its faults cleared; it is unreachable and uncounted",
+                  "Bag file '%s' could not be discarded after all its faults cleared; removal is pending and charged",
                   bag_path.c_str());
+    } else if (removal == UnstoredRemoval::kNoRow) {
+      if (retention_worker_->discard_recording(bag_path)) {
+        RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
+                    bag_path.c_str());
+      } else {
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "Bag file '%s' could not be discarded after all its faults cleared; it is unreachable and uncounted",
+            bag_path.c_str());
+      }
     }
     return false;
   }
@@ -1808,12 +1849,18 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
                               ? "the retention configuration is invalid, so the quota is a hard stop"
                               : "over_quota is drop";
-    if (!retention_worker_->discard_recording(bag_path)) {
+    const auto removal = remove_unstored(core::RemovalReason::kQuota);
+    if (removal == UnstoredRemoval::kPending) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
+                  "Its partial directory remains pending and charged",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
+    } else if (removal == UnstoredRemoval::kNoRow && !retention_worker_->discard_recording(bag_path)) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
                   "It could not be removed; the directory stays unreachable and uncounted",
                   bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
-    } else {
+    } else if (removal == UnstoredRemoval::kRemoved || removal == UnstoredRemoval::kNoRow) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
                   "(%zu bytes): %s",

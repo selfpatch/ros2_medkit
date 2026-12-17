@@ -1614,6 +1614,10 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   for (const auto & row : rows) {
     live_paths.insert(row.file_path);
   }
+  std::map<std::string, std::string> pending_progress;
+  for (const auto & row : pending) {
+    pending_progress.emplace(row.file_path, row.removal_progress);
+  }
   {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
     // check was pending says nothing about the store found at startup.
@@ -1650,7 +1654,10 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     in_path += is_in_path ? 1 : 0;
     std::string error;
     const auto lookup = look_up_directory(path, error);
-    if (lookup == DirectoryLookup::kFound) {
+    const auto pending_row = pending_progress.find(path);
+    const bool trusted_pending =
+        pending_row != pending_progress.end() && RetentionWorker::pending_directory_found(path, pending_row->second);
+    if (lookup == DirectoryLookup::kFound && (live_paths.count(path) != 0 || trusted_pending)) {
       ++found;
       found_in_path += is_in_path ? 1 : 0;
       if (live_paths.count(path) != 0) {
@@ -1659,7 +1666,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       continue;
     }
     not_found.push_back(recording_id);
-    if (lookup == DirectoryLookup::kMissing) {
+    if (lookup == DirectoryLookup::kMissing || lookup == DirectoryLookup::kFound) {
       missing.push_back(recording_id);
     } else if (first_failure.empty()) {
       first_failure.append("'").append(path).append("': ").append(error);
@@ -1811,7 +1818,7 @@ void FaultManagerNode::recheck_store_marker() {
   if (!unavailable_store_id_ || unavailable_store_id_new_) {
     for (const auto & recording : startup_removals_) {
       if (unavailable_recordings_.count(recording.recording_id) != 0 &&
-          look_up_directory(recording.path, error) == DirectoryLookup::kFound) {
+          RetentionWorker::pending_directory_found(recording.path, recording.removal_progress)) {
         const auto id = recording.recording_id;
         recorded_directory_found(id);
         return;

@@ -89,6 +89,11 @@ class RetentionWorker {
   /// After a verified remount, identify pending removals on the hidden backing directory.
   static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 
+  /// A pending path proves a legacy disk returned only when its saved directory
+  /// identity matches the directory now at that path. An unbound pending row
+  /// or a replacement directory is not evidence of recovery.
+  static bool pending_directory_found(const std::string & path, const std::string & progress);
+
   /// Retry each failed unlink or finalization once, without holding the queue mutex during I/O.
   void retry_removals();
 

@@ -2052,6 +2052,48 @@ TEST_F(RosbagCaptureTest, DiscardRetiresTheIdentityBeforePathReuse) {
   }
 }
 
+TEST_F(RosbagCaptureTest, RemovalRetiresAnIdentityRememberedDuringUnlink) {
+  class ReentrantProgressStorage : public InMemoryFaultStorage {
+   public:
+    std::function<void()> during_progress;
+    void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
+      InMemoryFaultStorage::set_rosbag_removal_progress(path, id);
+      if (during_progress) {
+        auto callback = std::move(during_progress);
+        callback();
+      }
+    }
+  } storage;
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto path = (temp_dir_ / "reused_after_removal").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "remove";
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "OLD";
+  row.file_path = path;
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(path);
+  row.size_bytes = 12;
+  seed_rosbag_rows(storage, {row});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({row.fault_code, path});
+  storage.apply_rosbag_changes(changes);
+  worker.remember_directory(path);
+  storage.during_progress = [&]() {
+    worker.remember_directory(path);
+  };
+  ros2_medkit_fault_manager::core::FreedRecording removal{path, row.recording_id,
+                                                          ros2_medkit_fault_manager::core::RemovalReason::kCleared, ""};
+  ASSERT_TRUE(worker.remove_recording(removal));
+  ASSERT_FALSE(std::filesystem::exists(path));
+
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "new") << "remove";
+  worker.remember_directory(path);
+  EXPECT_TRUE(worker.discard_recording(path)) << "the removed directory's identity blocked the new recording";
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
 TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   class LostEmptyReply : public InMemoryFaultStorage {
    public:

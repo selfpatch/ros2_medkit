@@ -625,6 +625,33 @@ class TestRosbagStorageAvailability(RetentionCase):
                     self.assert_recording_gone('ONLY', path)
                     self.wait_storage_fault('CLEARED')
 
+    def test_legacy_pending_replacement_does_not_prove_disk_returned(self):
+        """A replacement at a pending path cannot release the missing old store."""
+        with self.fm_run(without_permission_override=True) as fm:
+            path = self.record(fm, 'ONLY', 0.25)
+            os.chmod(path, 0)
+            try:
+                self.assertTrue(self.client.clear('ONLY').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+            finally:
+                os.chmod(path, 0o755)
+        self.make_legacy(self.storage)
+        self.unmount()
+        os.mkdir(self.storage)
+        os.mkdir(path)
+        replacement = os.path.join(path, 'replacement')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, [('ONLY', path)])
+            self.assertTrue(os.path.isfile(replacement))
+            shutil.rmtree(self.storage)
+            self.mount()
+            self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
+            self.assertTrue(poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
+            self.wait_storage_fault('CLEARED')
+
     def test_pending_removal_under_mount_does_not_evict_on_returned_disk(self):
         """A blocked bare-mount recording belongs to the hidden filesystem after recovery."""
         rows = self.start_with_protected(2)

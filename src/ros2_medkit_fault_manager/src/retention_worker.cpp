@@ -378,6 +378,25 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
   return hidden;
 }
 
+bool RetentionWorker::pending_directory_found(const std::string & path, const std::string & progress) {
+  if (progress.empty() || progress == "missing" || progress.rfind("missing:", 0) == 0) {
+    return false;
+  }
+  try {
+    const auto root = recording_path(path);
+    const StorageDirectory parent(root.parent_path());
+    const auto name = root.filename().string();
+    struct stat entry {};
+    if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(entry.st_mode)) {
+      return false;
+    }
+    const auto id = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
+    return progress == id || progress == "empty:" + id;
+  } catch (const std::system_error &) {
+    return false;
+  }
+}
+
 RetentionWorker::RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage)
   : log_sink_(log_sink), logger_name_(std::move(logger_name)), mode_(mode), storage_(storage) {
   if (storage_ == nullptr) {
@@ -597,6 +616,18 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     return false;
   }
   // The floor must remeasure and stop on no increase even if the database needs a retry.
+  if (pending) {
+    // A storage check can remember this directory while the unlink runs, after
+    // we extracted its original identity above. Retire only that identity: a
+    // newly created recording at the same path must keep its own cache entry.
+    const auto & progress = current.removal_progress;
+    const auto removed_id = progress.rfind("empty:", 0) == 0 ? progress.substr(6) : progress;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(recording.path);
+    if (known != live_directories_.end() && known->second == removed_id) {
+      live_directories_.erase(known);
+    }
+  }
   if (pending) {
     finish_removal(current);
   }
