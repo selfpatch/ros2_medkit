@@ -404,7 +404,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                                    wall_clock_, log_sink_);
   storage_ = &core_->storage();
 
-  retention_worker_ = std::make_shared<RetentionWorker>(log_sink_, config_.logger_name, RetentionWorker::Mode::kThread);
+  retention_worker_ =
+      std::make_shared<RetentionWorker>(log_sink_, config_.logger_name, RetentionWorker::Mode::kThread, storage_);
   core::RosbagRetentionLimits retention_limits;
   retention_limits.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
   retention_limits.max_total_bytes = static_cast<size_t>(config_.snapshots_rosbag_max_total_storage_mb) * 1024 * 1024;
@@ -1273,6 +1274,7 @@ void FaultManagerNode::post_retention_reapply() {
 }
 
 std::vector<std::string> FaultManagerNode::run_retention_passes() {
+  retention_worker_->retry_removals();
   std::vector<std::string> failed;
   const auto state = rosbag_retention_->policy_state();
   if (state->policy && state->policy->sweeps() && !sweep_expired_recordings()) {
@@ -1557,8 +1559,10 @@ void FaultManagerNode::retry_rosbag_storage_check() {
 bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   std::vector<RosbagFileInfo> rows;
   std::optional<std::string> store_id;
+  std::vector<RosbagFileInfo> pending;
   try {
     rows = storage_->get_all_rosbag_files();
+    pending = storage_->get_pending_rosbag_removals();
     store_id = storage_->get_rosbag_store_id();
   } catch (const std::exception & e) {
     if (first) {
@@ -1575,6 +1579,13 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
     // check was pending says nothing about the store found at startup.
     std::lock_guard<std::mutex> lock(stored_before_check_mutex_);
+    std::set<std::string> paths;
+    for (const auto & row : pending) {
+      if (stored_before_check_.count(row.recording_id) == 0 && paths.insert(row.file_path).second) {
+        startup_removals_.push_back({row.file_path, row.recording_id, core::RemovalReason::kRetry});
+        rows.push_back(row);
+      }
+    }
     rows.erase(std::remove_if(rows.begin(), rows.end(),
                               [this](const RosbagFileInfo & row) {
                                 return stored_before_check_.count(row.recording_id) != 0;
@@ -1700,6 +1711,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // Ends the protection of every recording a pending check held.
   rosbag_retention_->release_recordings();
   forget_recordings(missing);
+  retention_worker_->post_removals("resume", std::move(startup_removals_));
   if (rosbag_storage_path_.empty() || marker_found) {
     return true;
   }
@@ -1827,6 +1839,7 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
     arm_retention_timer();
     return std::nullopt;
   }
+  retention_worker_->post_removals("resume", std::move(startup_removals_));
   release_pending_ = false;
   return missing.size();
 }

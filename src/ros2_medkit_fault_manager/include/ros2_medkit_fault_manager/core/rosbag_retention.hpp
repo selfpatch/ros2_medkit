@@ -65,6 +65,7 @@ enum class RemovalReason {
   kAgeHealed,     ///< max_age_sec.healed
   kAgeCleared,    ///< max_age_sec.cleared
   kFreeSpace,     ///< min_free_disk_mb: the free space under the storage path is below the floor
+  kRetry,         ///< Resuming an unfinished removal after restart
   kClientDelete,  ///< A client deleted the recording (DeleteRosbag)
 };
 
@@ -76,7 +77,7 @@ bool age_exceeds(int64_t now_ns, int64_t last_failed_ns, int64_t limit_sec);
 /// Per fault code, the delete generation the code read at its latest confirmation into a recording.
 using DeleteGenerations = std::unordered_map<std::string, uint64_t>;
 
-/// A directory no row names any more: the caller removes it and logs the removal.
+/// A directory no live link names any more. Its pending links count until removal succeeds.
 struct FreedRecording {
   std::string path;
   std::string recording_id;
@@ -251,6 +252,12 @@ class RosbagRetention {
   /// throw.
   using StoreHook = std::function<void(const std::vector<RosbagFileInfo> & rows)>;
   void set_store_hook(StoreHook hook);
+
+  /// Like the store hook, installed before capture starts. Called outside the retention mutex
+  /// after each store-time cap or quota decision so the next step sees the actual freed bytes.
+  /// Without a consumer, store returns the plan in unlink_paths for the caller to execute.
+  using StoreRemover = std::function<void(const FreedRecording &)>;
+  void set_store_remover(StoreRemover remover);
 
   /// Priority of a stored recording: the highest priority of the faults it is linked to, 0
   /// unless kConfigured.
@@ -483,6 +490,8 @@ class RosbagRetention {
   /// recording protected while it is used.
   Protection protection() const;
 
+  void dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const;
+
   /// One DEBUG line with the protected rows @p decision skipped, only while a set is held. Expects mutex_ held.
   void log_protected(const char * decision, size_t skipped) const;
 
@@ -536,7 +545,7 @@ class RosbagRetention {
 
   /// Quota eviction, without the mutex: @p protection is the copy read under it. @p out holds what was applied, also
   /// when this throws.
-  void evict(size_t max_bytes, const std::string & keep_recording_id, const Protection & protection, Eviction & out);
+  void evict(size_t max_bytes, const std::string & keep_recording_id, Protection & protection, Eviction & out);
 
   /// Apply @p changes and count @p rows as removed. Each freed path takes its recording id from
   /// @p rows and the reason @p reason.
@@ -558,6 +567,7 @@ class RosbagRetention {
   /// Set by protect_all_recordings(). Guarded by mutex_.
   bool protect_all_{false};
   StoreHook store_hook_;
+  StoreRemover store_remover_;
 };
 
 }  // namespace ros2_medkit_fault_manager::core

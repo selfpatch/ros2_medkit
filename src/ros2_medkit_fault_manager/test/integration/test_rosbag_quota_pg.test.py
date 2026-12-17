@@ -57,7 +57,7 @@ FOUND_AGAIN = r"Rosbag storage path '[^']+' is available again"
 MISSING_NOT_REMOVED = (r'Failed to remove the (?:stale rows of recording|rows of \d+ recordings '
                        r'whose directories are missing)')
 # The statement of a quota eviction; its parameter, sent in the same write, names the recording.
-EVICTION = b'DELETE FROM rosbag_files WHERE recording_id'
+EVICTION = b'UPDATE rosbag_files SET removal_pending = 1 WHERE recording_id'
 # Server delay per reply while the proxy is slow. A sweep of SWEEP_RECORDINGS evictions then lasts
 # seconds, and a clear needs a fraction of it.
 REPLY_DELAY_SEC = 0.05
@@ -364,7 +364,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
             self.assert_recording_present('PG_A', bag)
             mark = fm.mark()
             self.assertTrue(self.client.clear('PG_A').success)
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PG_A').success)
             # The line is logged once the directory is removed.
             self.assertIsNotNone(
                 fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'PG_A'", since=mark),

@@ -1164,12 +1164,12 @@ The periodic job runs on the retention worker every ``sweep_interval_sec``, only
 timer. The age sweep runs in it only while a ``max_age_sec`` key is above ``0``. The policy line at
 startup ends with ``sweep: off`` or ``sweep: every <n> s``, then ``floor: off`` or
 ``floor: <n> MB``. Each age pass reads the rosbag rows and the faults once,
-removes every expired link in one transaction, then removes the directories no row names any more
+releases expired links in one transaction, then removes directories with no live links
 and logs ``Recording removed: <recording_id> (max_age_sec.active)`` (``.healed``, ``.cleared``) for
 each. Each pass logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG, ``now`` being the
 wall-clock time the pass decided with. A storage failure logs one WARN
 and the next pass tries again. A removal whose commit outcome is unknown logs one WARN and leaves
-the directories; a committed removal then leaves a directory with no row. A FAILED report that
+the directories in place. A committed removal can resume at restart. A FAILED report that
 arrives while a pass runs, between its read and its delete, can lose the old recording the report
 would have kept; the next confirmation records again. A recording stored after its fault's age
 expired is removed by the next pass. While the configuration is invalid there is no age deletion.
@@ -1275,10 +1275,19 @@ failure during a pass logs one WARN and stops the pass with no directory removed
 commit outcome is unknown logs one WARN, leaves the directory and stops the pass. Each of these ends the
 pass with that one WARN. A removal that fails although the permission check passed (``EBUSY``, a
 subdirectory without write permission inside the recording) logs ``Failed to remove recording
-'<path>' (min_free_disk_mb): <error>`` and ends the pass. The rows of that recording are already
-gone: its directory stays on disk with no row, unreachable and outside the quota, as on every removal
-path, and the floor still measures its space. A pass loses at most one recording this way; when
-every recording is blocked like that, each pass loses one more.
+'<path>' (min_free_disk_mb): <error>`` once per attempt. The pass measures again in case
+some files were removed. If it is still below the floor, it tries the next eligible recording.
+
+**Unfinished retention removals.** When the last fault releases a recording, retention marks
+its rows pending before removing the directory. This applies to the per-fault cap, quota,
+age, clear and heal rules and the free-space floor. A shared recording stays available until
+its last link is released. Pending recordings are hidden from listings, snapshots and downloads
+because some files may already be gone. The original size still counts once against
+``max_total_storage_mb`` until the directory is gone and the pending rows have been removed.
+Correct the error in the warning (for example, restore write permission on the subdirectory).
+The next store or periodic pass retries failed removals. Even with both idle, the worker retries
+after one minute. SQLite and PostgreSQL resume pending removals after restart once the storage
+check confirms availability. The in-memory backend loses all records on restart.
 
 A configuration that sets only ``min_free_disk_mb`` (or only ``sweep_interval_sec``) is a configured
 retention: quota eviction then follows the eviction order above, with every priority ``0``.

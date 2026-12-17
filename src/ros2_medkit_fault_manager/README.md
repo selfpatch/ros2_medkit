@@ -213,12 +213,15 @@ whose directory or parent the fault manager cannot write to (another owner, a re
 A recording whose directory does not exist frees nothing: while the storage is available a pass drops its rows
 without measuring and goes on, and it does not let a new recording start below the floor. A directory that cannot be
 looked up for another reason (a parent that cannot be searched) may still exist: the floor skips it and keeps its
-rows. A pass ends after a removal that failed, or after which the free blocks (`f_bfree`, root reserve included, so a
+rows. A pass ends after a successful removal if the free blocks (`f_bfree`, root reserve included, so a
 removal below the reserve still counts) did not go up (btrfs and ZFS free space late, a download holds its file
 open); the next pass carries on. On a filesystem where removing a recording frees no space (snapshots that include
 `storage_path`, hard links to its files), keep the floor off: each pass removes a recording and gains nothing. A
-removal that fails for another reason (`EBUSY`, an unwritable subdirectory) loses that recording's rows, one recording
-per pass at most. A pass runs on
+failed unlink logs the path and error. The pass measures again and tries the next eligible recording if needed.
+All retention rules keep the last links pending until the directory is gone. These recordings still count
+against the quota but are hidden from clients because the directory may be incomplete. The next store or
+periodic pass retries them, or the worker tries again after a minute. SQLite and PostgreSQL resume pending
+removals after restart once the store is available. A pass runs on
 the retention worker after each store that kept its recording, at its priority (never deleting a higher one or one
 of its priority created after it; the new recording goes last and is then dropped), and in the periodic job with
 no priority limit. A new recording below the floor with nothing of its priority or lower on that filesystem to

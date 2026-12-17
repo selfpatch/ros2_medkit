@@ -582,6 +582,9 @@ TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
       EXPECT_EQ(outcome.result, StoreResult::kStored);
       EXPECT_FALSE(outcome.quota_failed) << outcome.error;
       EXPECT_EQ(listed(outcome.unlink_paths, z.file_path), !at_limit);
+      for (const auto & recording : outcome.unlink_paths) {
+        storage.finish_rosbag_removal(recording.path);
+      }
       EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), at_limit ? c.total : c.total - z.size_bytes);
     }
   }
@@ -593,8 +596,10 @@ TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
   retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
   const auto outcome = retention.store({row("U", "fault_U_2000", 6000, 900)});
   EXPECT_EQ(outcome.result, StoreResult::kStored);
-  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
   EXPECT_TRUE(listed(outcome.unlink_paths, z.file_path));
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u + z.size_bytes);
+  storage.finish_rosbag_removal(z.file_path);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
 }
 
 TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {

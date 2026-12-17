@@ -359,6 +359,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
   /// Set by the startup check. While true, GetRosbag and ListRosbags keep the rows of missing directories.
+  /// Kept until the startup check confirms that the recording store is available.
+  std::vector<core::FreedRecording> startup_removals_;
   bool storage_unavailable_{false};
   /// Guards stored_before_check_ and storage_check_ran_; the store hook takes it on a capture thread.
   std::mutex stored_before_check_mutex_;

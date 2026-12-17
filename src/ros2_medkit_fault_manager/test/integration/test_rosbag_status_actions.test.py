@@ -159,9 +159,9 @@ class TestRosbagStatusActions(RetentionCase):
 
             mark = fm.mark()
             self.heal('PRE')
-            self.assertEqual(self.row_paths('PRE'), [])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('PRE'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('PRE'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
     def test_heal_keeps_by_default(self):
@@ -193,9 +193,9 @@ class TestRosbagStatusActions(RetentionCase):
             path = self.record(fm, 'CLR_DEL', 0.25)
             mark = fm.mark()
             self.assertTrue(self.client.clear('CLR_DEL').success)
-            self.assertEqual(self.row_paths('CLR_DEL'), [])
             self.assertIsNotNone(fm.wait_line(CLEAR_CLEANUP.format('CLR_DEL'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('CLR_DEL'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(CLEARED_REMOVAL, since=mark), 1)
 
@@ -223,9 +223,9 @@ class TestRosbagStatusActions(RetentionCase):
                 path = self.record(fm, 'DEF_ONE', 0.25)
                 mark = fm.mark()
                 self.assertTrue(self.client.clear('DEF_ONE').success)
-                self.assertEqual(self.row_paths('DEF_ONE'), [])
                 self.assertIsNotNone(fm.wait_line(CLEAR_CLEANUP.format('DEF_ONE'), since=mark),
                                      fm.output()[-3000:])
+                self.assertEqual(self.row_paths('DEF_ONE'), [])
                 self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
         with self.subTest('cap 3 keeps'):
@@ -252,12 +252,12 @@ class TestRosbagStatusActions(RetentionCase):
             mark = fm.mark()
             self.heal('LVL_WARN')
             self.heal('LVL_ERR')
-            self.assertEqual(self.row_paths('LVL_WARN'), [])
             self.assertEqual(self.row_paths('LVL_ERR'), [error])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('LVL_WARN'), since=mark),
                                  fm.output()[-3000:])
             self.assertIsNotNone(fm.wait_line(HEAL_KEEPS.format('LVL_ERR'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('LVL_WARN'), [])
             self.assertFalse(os.path.exists(warn), f'{warn} is still on disk')
             self.assertTrue(os.path.isdir(error), f'{error} is gone')
 
@@ -501,9 +501,9 @@ class TestRosbagStatusActions(RetentionCase):
                 self.assert_rules_valid(fm)
                 self.assertIsNotNone(fm.wait_line(RECLASSIFIED), fm.output()[-3000:])
                 self.assertEqual(self.client.get_fault('STALE').fault.status, 'CLEARED')
-                self.assertEqual(self.row_paths('STALE'), [])
                 removed = f'Recording removed: {os.path.basename(path)} (fault cleared)'
                 self.assertIsNotNone(fm.wait_line(re.escape(removed)), fm.output()[-3000:])
+                self.assertEqual(self.row_paths('STALE'), [])
                 self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
         for name, run2 in (('rules without on_cleared keep it', rules({'defaults.priority': 10})),

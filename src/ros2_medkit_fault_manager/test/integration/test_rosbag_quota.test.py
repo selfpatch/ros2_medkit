@@ -267,7 +267,7 @@ class TestRosbagQuota(RetentionCase):
             with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
                 kept = self.record(fm, 'STORE_A', 1)
                 self.client.clear('STORE_A')
-                self._trigger('fail_delete', 'DELETE')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending')
                 bag = self._confirm_expecting_failure(fm, 'STORE_A', 1)
                 self.assertNotEqual(bag, kept)
                 self.assertFalse(os.path.exists(bag))
@@ -279,7 +279,7 @@ class TestRosbagQuota(RetentionCase):
             with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 0,
                                 'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
                 first = self.record(fm, 'STORE_A', 2)
-                self._trigger('fail_delete', 'DELETE')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending')
                 mark = fm.mark()
                 second = self.record(fm, 'STORE_B', 2)
                 self.assertIsNotNone(
@@ -296,7 +296,7 @@ class TestRosbagQuota(RetentionCase):
                                 **rules({'defaults.priority': 10})}) as fm:
                 paths = {code: self.record(fm, code, 1)
                          for code in ('STORE_A', 'STORE_B', 'STORE_C')}
-                self._trigger('fail_delete', 'DELETE', 'STORE_B')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending', 'STORE_B')
                 mark = fm.mark()
                 big = self.record(fm, 'STORE_D', 3)
                 self.assertIsNotNone(
@@ -329,7 +329,7 @@ class TestRosbagQuota(RetentionCase):
                 if DISCARDED_BEFORE_STORE in outcome.group(0):
                     discarded += 1
                 self.assertFalse(self.client.get_rosbag(code).success)
-                self.assertEqual(self.row_paths(code), [])
+                self.assertTrue(poll(lambda: not self.row_paths(code)))
                 self.assertTrue(poll(lambda: not os.path.exists(bag)),
                                 f'{bag} was kept for {code}')
         return discarded, no_data
@@ -993,14 +993,19 @@ class TestRosbagQuota(RetentionCase):
 
         with self.subTest('the store has written its rows and still removes its victim'):
             self.new_scratch()
-            with self.fm_run(**params) as fm:
-                victim = self.record(fm, 'PEND_VICTIM', 2)
+            # Force a cap eviction. The pending victim still counts, so the 5 MiB quota
+            # fits the victim (1), PEND (2) and the next window (about 1), but not PEND twice.
+            capped = {**params, 'snapshots.rosbag.max_bags_per_fault': 1,
+                      'snapshots.rosbag.auto_cleanup': False}
+            with self.fm_run(**capped) as fm:
+                victim = self.record(fm, 'PEND', 1)
+                self.assertTrue(self.client.clear('PEND').success)
                 make_slow_to_remove(victim, VICTIM_FILES)
                 mark = fm.mark()
-                self.client.publish_bytes(3 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+                self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND').accepted)
                 self.assertTrue(
-                    poll(lambda: any(code == 'PEND' for code, _ in self.stored_rows())),
+                    poll(lambda: any(path != victim for path in self.row_paths('PEND'))),
                     fm.output()[-3000:])
                 # The row is stored, its victim is still being removed and PEND is not logged yet.
                 self.assertTrue(os.path.exists(victim), 'the victim was already removed')

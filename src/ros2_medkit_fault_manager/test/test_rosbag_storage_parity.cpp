@@ -518,6 +518,65 @@ TYPED_TEST(RosbagRetentionParityTest, DeletingAFaultDropsAllItsRecordings) {
   EXPECT_TRUE(this->unlinked(b.file_path));
 }
 
+TYPED_TEST(RosbagRetentionParityTest, PendingRemovalKeepsQuotaAndCannotBeReclaimedByALaterClear) {
+  const auto a = this->row("A", "shared", 1000);
+  auto b = a;
+  b.fault_code = "B";
+  seed_rosbag_rows(*this->storage_, {a, b});
+  this->use_retention(RosbagRetentionLimits{});
+
+  EXPECT_TRUE(this->retention_->on_fault_cleared("A").unlink_paths.empty());
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+  ASSERT_TRUE(this->storage_->get_rosbag_file("B").has_value());
+
+  const auto removed = this->retention_->on_fault_cleared("B");
+  ASSERT_EQ(removed.unlink_paths.size(), 1u);
+  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), a.size_bytes);
+  EXPECT_TRUE(this->storage_->get_all_rosbag_files().empty());
+  EXPECT_TRUE(this->storage_->get_rosbag_files("B").empty());
+  EXPECT_FALSE(this->storage_->get_rosbag_file("B"));
+  EXPECT_TRUE(this->storage_->get_rosbag_files_by_recording(a.recording_id).empty());
+  EXPECT_TRUE(this->retention_->on_fault_cleared("B").unlink_paths.empty());
+
+  RosbagChangeSet reuse;
+  reuse.insert.push_back(a);
+  EXPECT_THROW(this->storage_->apply_rosbag_changes(reuse), std::exception);
+  const auto fresh = this->row("B", "new", 2000);
+  seed_rosbag_rows(*this->storage_, {fresh});
+  std::filesystem::remove_all(a.file_path);
+  this->storage_->finish_rosbag_removal(a.file_path);
+  this->storage_->finish_rosbag_removal(a.file_path);
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), fresh.size_bytes);
+  ASSERT_TRUE(this->storage_->get_rosbag_file("B"));
+  EXPECT_EQ(this->storage_->get_rosbag_file("B")->file_path, fresh.file_path);
+}
+
+TYPED_TEST(RosbagRetentionParityTest, QuotaPassCountsFailedSharedRecordingAndTriesNext) {
+  auto a = this->row("A", "blocked", 1000);
+  auto b = a;
+  b.fault_code = "B";
+  const auto other = this->row("C", "next", 2000);
+  seed_rosbag_rows(*this->storage_, {a, b, other});
+  auto limits = this->cap(0);
+  limits.max_total_bytes = 2 * a.size_bytes;
+  this->use_retention(limits);
+  std::vector<std::string> attempts;
+  this->retention_->set_store_remover([&](const auto & recording) {
+    attempts.push_back(recording.path);
+    if (recording.path == other.file_path) {
+      std::filesystem::remove_all(recording.path);
+      this->storage_->finish_rosbag_removal(recording.path);
+    }
+  });
+  this->store({this->row("D", "fresh", 3000)});
+  EXPECT_EQ(attempts, (std::vector<std::string>{a.file_path, other.file_path}));
+  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 2u);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), limits.max_total_bytes);
+  EXPECT_EQ(this->storage_->get_all_rosbag_files().size(), 1u);
+}
+
 TYPED_TEST(RosbagRetentionParityTest, ASharedBagCountsOnceTowardsStorageAcrossSeveralRecordings) {
   // The quota sums bytes per path, not per row. N recordings per fault multiplies the
   // rows, so a per-row sum would over-report and evict healthy bags under no pressure.

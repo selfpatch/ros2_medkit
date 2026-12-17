@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -219,6 +220,14 @@ class RosbagCaptureTest : public ::testing::Test {
     // Clean up temp directory
     std::error_code ec;
     std::filesystem::remove_all(temp_dir_, ec);
+  }
+
+  void finish_evictions(const std::vector<std::string> & paths) {
+    expect_unlinkable(paths);
+    for (const auto & path : paths) {
+      std::filesystem::remove_all(path);
+      storage_->finish_rosbag_removal(path);
+    }
   }
 
   RosbagConfig create_rosbag_config(bool enabled = true) {
@@ -1022,7 +1031,7 @@ TEST_F(RosbagCaptureTest, EvictionFreesASharedBagOnceAndKeepsTheQuotaHonest) {
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   auto evicted = retention.evict_over_quota(1000);
-  expect_unlinkable(evicted);
+  finish_evictions(evicted);
 
   // The oldest bag goes as a unit, taking all three of its rows with it, and the
   // freed bytes match what actually left the disk.
@@ -1075,7 +1084,7 @@ TEST_F(RosbagCaptureTest, EvictionKeepsGoingWhenTheSharedBagIsNotEnough) {
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   auto evicted = retention.evict_over_quota(300);
-  expect_unlinkable(evicted);
+  finish_evictions(evicted);
 
   EXPECT_EQ(evicted, (std::vector<std::string>{shared_path, solo_path}));
   EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
@@ -1110,7 +1119,7 @@ TEST_F(RosbagCaptureTest, EvictionNeverDeletesTheRecordingJustStored) {
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   auto evicted = retention.evict_over_quota(1000, "fault_NEWEST_2000");
-  expect_unlinkable(evicted);
+  finish_evictions(evicted);
 
   EXPECT_EQ(evicted, std::vector<std::string>{older_path});
   EXPECT_TRUE(listed(evicted, older_path));
@@ -1146,7 +1155,7 @@ TEST_F(RosbagCaptureTest, EvictionSkipsTheKeptRecordingWhereverItSorts) {
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   auto evicted = retention.evict_over_quota(1000, "fault_KEPT_1000");
-  expect_unlinkable(evicted);
+  finish_evictions(evicted);
 
   EXPECT_EQ(evicted, std::vector<std::string>{later_path});
   EXPECT_FALSE(listed(evicted, kept_path));
@@ -1786,14 +1795,50 @@ TEST_F(RosbagCaptureIntegrationTest, AClearWhileTheRowIsStoredTakesTheRowWithIt)
   capture.stop();
 }
 
+TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
+  class FailOnce : public InMemoryFaultStorage {
+   public:
+    void finish_rosbag_removal(const std::string & path) override {
+      if (first_) {
+        first_ = false;
+        throw std::runtime_error("database busy");
+      }
+      InMemoryFaultStorage::finish_rosbag_removal(path);
+    }
+
+   private:
+    bool first_{true};
+  } storage;
+
+  const auto path = temp_dir_ / "retry";
+  std::filesystem::create_directory(path);
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "RETRY";
+  row.file_path = path.string();
+  row.size_bytes = 12;
+  seed_rosbag_rows(storage, {row});
+  RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto removal = retention.on_fault_cleared(row.fault_code);
+  ASSERT_EQ(removal.unlink_paths.size(), 1u);
+  EXPECT_FALSE(worker.remove_recording(removal.unlink_paths.front()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
+
+  std::filesystem::create_directory(path);
+  worker.retry_removals();
+  EXPECT_TRUE(std::filesystem::exists(path));
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 0u);
+}
+
 TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
-  // The clear runs on the fault manager's executor. Its rows go inside the call; the
+  // The clear runs on the executor. Its rows become pending inside the call. The
   // directory, which can be large, goes on the retention worker.
   auto rosbag_config = create_rosbag_config();
   rosbag_config.duration_after_sec = 0.0;  // stored inside on_fault_confirmed()
   auto snapshot_config = create_snapshot_config();
-  auto worker =
-      std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kThread);
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture",
+                                                  RetentionWorker::Mode::kThread, storage_.get());
   auto retention =
       std::make_shared<RosbagRetention>(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config, retention, worker);
@@ -1814,6 +1859,8 @@ TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
   EXPECT_FALSE(storage_->get_rosbag_file("CLEARED_ON_WORKER").has_value()) << "the clear left its row";
   EXPECT_TRUE(std::filesystem::exists(row->file_path)) << "the clear removed the directory on its own thread";
 
+  EXPECT_EQ(storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), row->size_bytes);
   unblock.set_value();
   std::promise<void> barrier;
   auto reached = barrier.get_future();
@@ -1822,6 +1869,8 @@ TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
   });
   ASSERT_EQ(reached.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "the worker is stuck";
   EXPECT_FALSE(std::filesystem::exists(row->file_path)) << "the worker did not remove the directory";
+  EXPECT_TRUE(storage_->get_pending_rosbag_removals().empty());
+  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
 
   capture.stop();
 }
@@ -3693,8 +3742,8 @@ TEST(RosbagCapture, FloorPassWarnsOnceWhenTheStepFails) {
   RosbagConfig config;
   config.enabled = false;  // no ring buffer: only the floor pass runs
   config.storage_path = dir.string();
-  auto worker =
-      std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline);
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture",
+                                                  RetentionWorker::Mode::kInline, &storage);
   auto retention =
       std::make_shared<RosbagRetention>(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   ros2_medkit_fault_manager::core::FlatParams params;

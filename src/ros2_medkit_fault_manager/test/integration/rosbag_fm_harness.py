@@ -880,9 +880,9 @@ class RetentionCase(unittest.TestCase):
             path = self.record(fm, 'HEALS', 0.25)
             mark = fm.mark()
             self.heal('HEALS')
-            self.assertEqual(self.row_paths('HEALS'), [])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('HEALS'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('HEALS'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(bag_dirs(self.storage), [])

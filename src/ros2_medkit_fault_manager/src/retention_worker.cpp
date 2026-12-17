@@ -14,6 +14,7 @@
 
 #include "ros2_medkit_fault_manager/retention_worker.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <filesystem>
 #include <system_error>
@@ -43,6 +44,8 @@ const char * removal_reason_name(core::RemovalReason reason) {
       return "max_age_sec.cleared";
     case core::RemovalReason::kFreeSpace:
       return "min_free_disk_mb";
+    case core::RemovalReason::kRetry:
+      return "retry";
     case core::RemovalReason::kClientDelete:
       return "DELETE";
   }
@@ -51,8 +54,8 @@ const char * removal_reason_name(core::RemovalReason reason) {
 
 }  // namespace
 
-RetentionWorker::RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode)
-  : log_sink_(log_sink), logger_name_(std::move(logger_name)), mode_(mode) {
+RetentionWorker::RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage)
+  : log_sink_(log_sink), logger_name_(std::move(logger_name)), mode_(mode), storage_(storage) {
   if (mode_ == Mode::kThread) {
     thread_ = std::thread([this]() {
       thread_loop();
@@ -138,9 +141,9 @@ void RetentionWorker::thread_loop() {
     return !queue_.empty() || stopping_ || periodic_changed_;
   };
   while (true) {
-    // No periodic job, no deadline: only a job, a stop or a new periodic job wakes the thread.
-    if (periodic_) {
-      cv_.wait_until(lock, periodic_due_, ready);
+    // Even a one-shot clear must be retried if no floor or age sweep is configured.
+    if (periodic_ || !retries_.empty()) {
+      cv_.wait_until(lock, periodic_ ? std::min(periodic_due_, retry_due_) : retry_due_, ready);
     } else {
       cv_.wait(lock, ready);
     }
@@ -156,6 +159,14 @@ void RetentionWorker::thread_loop() {
     }
     if (stopping_) {
       return;
+    }
+    if (Clock::now() >= retry_due_) {
+      lock.unlock();
+      run_job({"removal retry", [this]() {
+                 retry_removals();
+               }});
+      lock.lock();
+      continue;
     }
     if (!periodic_ || Clock::now() < periodic_due_) {
       continue;
@@ -185,16 +196,64 @@ void RetentionWorker::run_job(const Job & job) {
   core::logf(log_sink_, core::LogLevel::kDebug, logger_name_, "retention job done: %s", job.kind.c_str());
 }
 
-bool RetentionWorker::remove_recording(const core::FreedRecording & recording) {
+void RetentionWorker::schedule_retry(const core::FreedRecording & recording, bool directory_gone) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  retries_.push_back({recording, directory_gone});
+  if (retries_.size() == 1) {
+    retry_due_ = Clock::now() + std::chrono::minutes(1);
+    periodic_changed_ = true;
+    cv_.notify_one();
+  }
+}
+
+void RetentionWorker::retry_removals() {
+  std::vector<Retry> batch;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    batch.swap(retries_);
+    retry_due_ = Clock::time_point::max();
+  }
+  for (const auto & retry : batch) {
+    if (retry.directory_gone) {
+      // The commit response might have been lost. Never unlink a path twice on a database retry.
+      finish_removal(retry.recording);
+    } else {
+      remove_recording(retry.recording);
+    }
+  }
+}
+
+bool RetentionWorker::finish_removal(const core::FreedRecording & recording) {
+  if (storage_ && recording.reason != core::RemovalReason::kStale &&
+      recording.reason != core::RemovalReason::kClientDelete) {
+    try {
+      storage_->finish_rosbag_removal(recording.path);
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to finalize removal of '%s': %s",
+                 recording.path.c_str(), e.what());
+      schedule_retry(recording, true);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success) {
   std::error_code ec;
   const auto removed = std::filesystem::remove_all(recording.path, ec);
   if (ec) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to remove recording '%s' (%s): %s",
                recording.path.c_str(), removal_reason_name(recording.reason), ec.message().c_str());
+    if (storage_ && recording.reason != core::RemovalReason::kStale &&
+        recording.reason != core::RemovalReason::kClientDelete) {
+      schedule_retry(recording, false);
+    }
     return false;
   }
-  if (removed == 0) {
-    // The directory was already missing: nothing was removed.
+  if (!finish_removal(recording)) {
+    return false;
+  }
+  if (removed == 0 || !log_success) {
     return true;
   }
   switch (recording.reason) {
@@ -212,6 +271,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording) {
     case core::RemovalReason::kAgeHealed:
     case core::RemovalReason::kAgeCleared:
     case core::RemovalReason::kFreeSpace:
+    case core::RemovalReason::kRetry:
     case core::RemovalReason::kClientDelete:
       core::logf(log_sink_, core::LogLevel::kInfo, logger_name_, "Recording removed: %s (%s)",
                  recording.recording_id.c_str(), removal_reason_name(recording.reason));

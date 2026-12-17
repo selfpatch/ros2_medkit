@@ -42,7 +42,7 @@ class RetentionWorker {
  public:
   enum class Mode { kThread, kInline };
 
-  RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode);
+  RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage = nullptr);
   /// Runs drain_and_stop().
   ~RetentionWorker();
 
@@ -59,7 +59,7 @@ class RetentionWorker {
   /// nothing: it has no thread that could wait for the deadline.
   void set_periodic(std::chrono::seconds interval, std::function<void()> job);
 
-  /// Remove the periodic job. Without one the thread waits for posted jobs alone, with no deadline.
+  /// Remove the periodic job. Failed removals still have their own retry deadline.
   void clear_periodic();
 
   /// How often the thread came out of its wait: for a job, a stop, a periodic deadline or a change
@@ -73,7 +73,10 @@ class RetentionWorker {
   /// removed, and none for a stale row. A failure logs a WARN with the path, the reason and the
   /// error.
   /// @return true when the directory is gone
-  bool remove_recording(const core::FreedRecording & recording);
+  bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
+
+  /// Retry each failed unlink or finalization once, without holding the queue mutex during I/O.
+  void retry_removals();
 
   /// Post one job that runs remove_recording() for each of @p recordings. Posts nothing when
   /// @p recordings is empty.
@@ -89,6 +92,13 @@ class RetentionWorker {
     std::function<void()> run;
   };
 
+  struct Retry {
+    core::FreedRecording recording;
+    bool directory_gone;
+  };
+
+  void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
+  bool finish_removal(const core::FreedRecording & recording);
   void thread_loop();
   void run_job(const Job & job);
 
@@ -97,6 +107,9 @@ class RetentionWorker {
   using Clock = std::chrono::steady_clock;
 
   const Mode mode_;
+  FaultStorage * const storage_;  ///< Outlives the worker. Null for standalone file operations.
+  std::vector<Retry> retries_;
+  Clock::time_point retry_due_{Clock::time_point::max()};
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<Job> queue_;

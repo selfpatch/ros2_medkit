@@ -338,7 +338,8 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
   own_log_sink_ = std::make_unique<ros2::RosLogSink>();
   const std::string logger_name = node_->get_logger().get_name();
   retention_ = std::make_shared<core::RosbagRetention>(*storage_, limits, *own_log_sink_, logger_name);
-  retention_worker_ = std::make_shared<RetentionWorker>(*own_log_sink_, logger_name, RetentionWorker::Mode::kInline);
+  retention_worker_ =
+      std::make_shared<RetentionWorker>(*own_log_sink_, logger_name, RetentionWorker::Mode::kInline, storage_);
   init(std::move(storage_probe));
 }
 
@@ -370,6 +371,9 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
 }
 
 void RosbagCapture::init(StorageProbeFn storage_probe) {
+  retention_->set_store_remover([worker = retention_worker_](const core::FreedRecording & recording) {
+    worker->remove_recording(recording);
+  });
   storage_probe_ = storage_probe ? std::move(storage_probe) : [this](const std::string & f) {
     return default_storage_probe(f);
   };
@@ -1754,6 +1758,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                                               const core::DeleteGenerations & joined) {
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
+  retention_worker_->retry_removals();
   auto outcome = retention_->store(std::move(rows), joined);
   // On this thread, with the retention mutex released, and before the caller logs the stored bag.
   for (const auto & recording : outcome.unlink_paths) {
@@ -1989,36 +1994,23 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
                    new_recording_id.c_str());
       break;
     }
-    ++removed;
     const auto & freed = step.recording;
     const bool gone = freed && scope.missing_paths.count(freed->path) != 0;
-    bool unlinked = true;
-    if (freed && freed->recording_id != new_recording_id) {
-      unlinked = retention_worker_->remove_recording(*freed);
-    } else if (freed) {
-      // The new recording itself: nothing of the same or a lower priority was left.
-      const size_t bytes = calculate_bag_size(freed->path);
-      std::error_code ec;
-      std::filesystem::remove_all(freed->path, ec);
-      if (ec) {
-        unlinked = false;
-        RCLCPP_WARN(node_->get_logger(),
-                    "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.retention.min_free_disk_mb (%llu "
-                    "bytes free, the floor is %llu bytes). It could not be removed (%s); the directory stays, "
-                    "unreachable and uncounted",
-                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor), ec.message().c_str());
-      } else {
-        RCLCPP_WARN(node_->get_logger(),
-                    "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
-                    "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
-                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor));
-      }
+    const bool own = freed && freed->recording_id == new_recording_id;
+    const size_t bytes = own ? calculate_bag_size(freed->path) : 0;
+    if (freed && !retention_worker_->remove_recording(*freed, !own)) {
+      // A partial unlink may have freed enough. The pending links hide this path from the
+      // next step, so even a pass where every candidate fails terminates.
+      space = measure_free_space();
+      continue;
     }
-    // The failed removal logged its WARN, and its rows are gone. The pass ends, so no other row goes.
-    if (!unlinked) {
-      break;
+    ++removed;
+    if (own) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
+                  "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
+                  freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
+                  static_cast<unsigned long long>(floor));
     }
     // Its directory did not exist before the pass: the removal freed nothing to measure.
     if (gone) {

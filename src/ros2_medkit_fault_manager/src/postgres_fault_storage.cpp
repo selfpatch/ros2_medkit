@@ -351,6 +351,14 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
     create_schema_objects(tx);
   }
 
+  // Check the catalog before ALTER: even an IF NOT EXISTS would take an exclusive lock on reconnect.
+  if (execute(tx,
+              "SELECT 1 FROM pg_attribute WHERE attrelid = 'rosbag_files'::regclass "
+              "AND attname = 'removal_pending' AND NOT attisdropped")
+          .empty()) {
+    execute(tx, "ALTER TABLE rosbag_files ADD COLUMN IF NOT EXISTS removal_pending INTEGER NOT NULL DEFAULT 0");
+  }
+
   // CREATE TABLE IF NOT EXISTS keeps a table of another layout. Check the columns so that startup fails.
   execute(tx, R"(
       SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, occurrence_count, status,
@@ -1200,8 +1208,18 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
   RosbagApplyResult result;
   const auto apply = [&](pqxx::work & tx) {
     std::set<std::string> candidates;
+    for (const auto & in : changes.insert) {
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = 1", in.file_path)
+               .empty()) {
+        throw std::runtime_error("Rosbag removal pending for " + in.file_path);
+      }
+    }
     for (const auto & link : changes.remove) {
-      auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 RETURNING file_path",
+      auto res = execute(tx,
+                         changes.defer_removal ? "UPDATE rosbag_files SET removal_pending = 1 WHERE fault_code = $1 "
+                                                 "AND file_path = $2 AND removal_pending = 0 RETURNING file_path"
+                                               : "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 "
+                                                 "AND removal_pending = 0 RETURNING file_path",
                          link.fault_code, link.file_path);
       for (const auto & r : res) {
         candidates.insert(r["file_path"].as<std::string>());
@@ -1211,7 +1229,13 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       if (recording_id.empty()) {
         continue;
       }
-      auto res = execute(tx, "DELETE FROM rosbag_files WHERE recording_id = $1 RETURNING file_path", recording_id);
+      auto res =
+          execute(tx,
+                  changes.defer_removal
+                      ? "UPDATE rosbag_files SET removal_pending = 1 WHERE recording_id = $1 AND removal_pending = 0 "
+                        "RETURNING file_path"
+                      : "DELETE FROM rosbag_files WHERE recording_id = $1 AND removal_pending = 0 RETURNING file_path",
+                  recording_id);
       for (const auto & r : res) {
         candidates.insert(r["file_path"].as<std::string>());
       }
@@ -1231,8 +1255,11 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
     }
     std::vector<std::string> orphaned;
     for (const auto & path : candidates) {
-      if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 LIMIT 1", path).empty()) {
+      if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = 0 LIMIT 1", path)
+              .empty()) {
         orphaned.push_back(path);
+      } else if (changes.defer_removal) {
+        execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending = 1", path);
       }
     }
     return orphaned;
@@ -1261,14 +1288,35 @@ constexpr const char * kRosbagColumns =
 
 }  // namespace
 
+std::vector<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_pending_rosbag_removals", [&](pqxx::work & tx) {
+    const auto result =
+        execute(tx, std::string("SELECT ") + kRosbagColumns + " FROM rosbag_files WHERE removal_pending = 1");
+    std::vector<RosbagFileInfo> rows;
+    for (const auto & row : result) {
+      rows.push_back(read_rosbag_row(row));
+    }
+    return rows;
+  });
+}
+
+void PgFaultStorage::finish_rosbag_removal(const std::string & path) {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  run_in_transaction("finish_rosbag_removal", [&](pqxx::work & tx) {
+    execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending = 1", path);
+  });
+}
+
 std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files(const std::string & fault_code) const {
   std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_files", [&](pqxx::work & tx) {
-    auto res = execute(tx,
-                       std::string("SELECT ") + kRosbagColumns +
-                           " FROM rosbag_files WHERE fault_code = $1 ORDER BY created_at_ns DESC, id DESC",
-                       fault_code);
+    auto res = execute(
+        tx,
+        std::string("SELECT ") + kRosbagColumns +
+            " FROM rosbag_files WHERE removal_pending = 0 AND fault_code = $1 ORDER BY created_at_ns DESC, id DESC",
+        fault_code);
 
     std::vector<RosbagFileInfo> result;
     for (const auto & r : res) {
@@ -1284,7 +1332,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files_by_recording(const 
   return run_in_transaction("get_rosbag_files_by_recording", [&](pqxx::work & tx) {
     auto res = execute(tx,
                        std::string("SELECT ") + kRosbagColumns +
-                           " FROM rosbag_files WHERE recording_id = $1 ORDER BY fault_code ASC",
+                           " FROM rosbag_files WHERE removal_pending = 0 AND recording_id = $1 ORDER BY fault_code ASC",
                        recording_id);
 
     std::vector<RosbagFileInfo> result;
@@ -1304,10 +1352,11 @@ std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string 
     // would serve an arbitrary recording - non-deterministically, which no test
     // catches reliably. id breaks the tie because a burst stamps one created_at_ns
     // across all its rows.
-    auto res = execute(tx,
-                       "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files WHERE fault_code = $1 ORDER BY created_at_ns DESC, id DESC LIMIT 1",
-                       fault_code);
+    auto res = execute(
+        tx,
+        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
+        "FROM rosbag_files WHERE removal_pending = 0 AND fault_code = $1 ORDER BY created_at_ns DESC, id DESC LIMIT 1",
+        fault_code);
     if (res.empty()) {
       return std::nullopt;
     }
@@ -1335,7 +1384,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_all_rosbag_files() const {
   return run_in_transaction("get_all_rosbag_files", [&](pqxx::work & tx) {
     auto res = execute(tx,
                        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files ORDER BY created_at_ns ASC, id ASC");
+                       "FROM rosbag_files WHERE removal_pending = 0 ORDER BY created_at_ns ASC, id ASC");
 
     std::vector<RosbagFileInfo> result;
     for (const auto & r : res) {
@@ -1363,7 +1412,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
         "FROM rosbag_files r "
         "JOIN faults f ON r.fault_code = f.fault_code "
         "JOIN jsonb_array_elements_text(f.reporting_sources::jsonb) AS j(value) ON j.value = $1 "
-        "ORDER BY r.created_at_ns DESC, r.id DESC",
+        "WHERE r.removal_pending = 0 ORDER BY r.created_at_ns DESC, r.id DESC",
         entity_fqn);
 
     std::vector<RosbagFileInfo> result;

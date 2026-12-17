@@ -922,45 +922,53 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertEqual(self.row_paths('WARN_NEW'), [])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
-    def test_failed_removal_ends_the_pass(self):
-        """
-        A removal that fails ends the pass: its rows are gone, its directory stays.
-
-        The oldest WARN directory holds a subdirectory without write permission, which the check
-        of the directory and its parent does not see; the fault manager runs without the
-        capabilities that would bypass it. A read after the failure would see more free space,
-        still below the floor, so only the failure ends the pass.
-        """
+    def test_failed_removal_keeps_its_rows_and_continues(self):
+        """A blocked child keeps the row but never exposes a partial bag or stalls the pass."""
         warns = self.record_warns(3)
         held = os.path.join(warns[0], 'held')
         os.mkdir(held)
         with open(os.path.join(held, 'data'), 'wb') as handle:
-            handle.write(b'\0' * MIB)
+            handle.write(b'x')
         self.block_removal(held)
         relay = CapacityRelay(self.capacity_file())
         self.addCleanup(relay.release)
-        # Before the start: the first periodic pass reads from the relay.
         relay.start()
-        low = FLOOR - 8 * MIB
+        low = FLOOR - MIB
         with self.capacity_run({**PRIORITIES, **SWEEP_EVERY_SECOND},
                                without_permission_override=True) as fm:
             self.assert_test_capacity(fm)
             self.assertFalse(has_permission_override(fm.proc.pid))
-            sent = self.answer_reads(fm, relay, 0, lambda n: low + n * MIB)
+            # The first unlink may free some files. The floor is met after the second.
+            sent = self.answer_reads(fm, relay, 0, lambda n: low if n < 2 else FLOOR)
             end, index = self.wait_floor_pass(fm)
-            self.assertEqual(self.free_removals(fm, 0, index), [], fm.output()[-3000:])
+            relay.finish(self.used() + FLOOR + MIB)
             failed = [re.search(FAILED_REMOVAL, line).group(1)
                       for line in fm.lines_between(0, index) if re.search(FAILED_REMOVAL, line)]
             self.assertEqual(failed, [warns[0]], fm.output()[-3000:])
-            self.assert_pass(end, 1, 'false', low)
-            self.assertEqual(sent, [low])
-            self.assertEqual(fm.count_lines(NO_RISE), 0, fm.output()[-3000:])
-            self.assertEqual(self.row_paths('WARN_1'), [])
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
             self.assertTrue(os.path.isdir(warns[0]))
-            self.assert_recording_present('WARN_2', warns[1])
+            self.assertFalse(self.client.get_rosbag('WARN_1').success)
+            rid = os.path.basename(warns[0])
+            self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
+            for all_recordings in (False, True):
+                listed = self.client.list_rosbags(all_recordings=all_recordings)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertNotIn(rid, listed.recording_ids)
+            self.assertEqual(sent, [low, low, FLOOR])
+            self.assert_pass(end, 1, 'true', FLOOR)
+            self.assert_recording_gone('WARN_2', warns[1])
             self.assert_recording_present('WARN_3', warns[2])
-            # The next periodic pass may be waiting on the relay.
-            relay.finish(self.used() + FLOOR + 64 * MIB)
+            # A second pass tries the same path even though the floor is now met.
+            self.wait_floor_pass(fm, since=index + 1)
+            self.assertGreaterEqual(fm.count_lines(FAILED_REMOVAL), 2)
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
+
+        os.chmod(held, 0o755)
+        with self.fm_run(**COMMON) as fm:
+            # No floor or sweep now. The database remembers the unfinished removal.
+            self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
+            self.assert_recording_gone('WARN_1', warns[0])
+            self.assert_recording_present('WARN_3', warns[2])
 
     def test_floor_off(self):
         """min_free_disk_mb: 0 is a configured retention with no floor: no pass, no removal."""

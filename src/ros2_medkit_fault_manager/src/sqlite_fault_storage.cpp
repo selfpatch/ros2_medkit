@@ -375,6 +375,19 @@ void SqliteFaultStorage::initialize_schema() {
   // rebuild only ever has to copy the old column set.
   migrate_rosbag_files_drop_unique();
   migrate_rosbag_files_add_recording_id();
+  bool has_pending = false;
+  {
+    SqliteStatement columns(db_, "PRAGMA table_info(rosbag_files)");
+    while (columns.step_row()) {
+      if (columns.column_text(1) == "removal_pending") {
+        has_pending = true;
+        break;
+      }
+    }
+  }
+  if (!has_pending) {
+    exec_or_throw("ALTER TABLE rosbag_files ADD COLUMN removal_pending INTEGER NOT NULL DEFAULT 0");
+  }
 
   // Indexes last, so they serve a fresh table and a rebuilt one alike.
   //
@@ -1462,8 +1475,19 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
   exec_or_throw("BEGIN IMMEDIATE");
   try {
     std::set<std::string> candidates;
+    for (const auto & in : changes.insert) {
+      SqliteStatement pending(db_, "SELECT 1 FROM rosbag_files WHERE file_path = ? AND removal_pending = 1");
+      pending.bind_text(1, in.file_path);
+      if (pending.step_row()) {
+        throw std::runtime_error("Rosbag removal pending for " + in.file_path);
+      }
+    }
     for (const auto & link : changes.remove) {
-      SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE fault_code = ? AND file_path = ?");
+      SqliteStatement del(
+          db_, changes.defer_removal
+                   ? "UPDATE rosbag_files SET removal_pending = 1 WHERE fault_code = ? AND file_path = ? AND "
+                     "removal_pending = 0"
+                   : "DELETE FROM rosbag_files WHERE fault_code = ? AND file_path = ? AND removal_pending = 0");
       del.bind_text(1, link.fault_code);
       del.bind_text(2, link.file_path);
       if (del.step() != SQLITE_DONE) {
@@ -1478,13 +1502,17 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
         continue;
       }
       {
-        SqliteStatement select(db_, "SELECT DISTINCT file_path FROM rosbag_files WHERE recording_id = ?");
+        SqliteStatement select(
+            db_, "SELECT DISTINCT file_path FROM rosbag_files WHERE recording_id = ? AND removal_pending = 0");
         select.bind_text(1, recording_id);
         while (select.step_row()) {
           candidates.insert(select.column_text(0));
         }
       }
-      SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE recording_id = ?");
+      SqliteStatement del(
+          db_, changes.defer_removal
+                   ? "UPDATE rosbag_files SET removal_pending = 1 WHERE recording_id = ? AND removal_pending = 0"
+                   : "DELETE FROM rosbag_files WHERE recording_id = ? AND removal_pending = 0");
       del.bind_text(1, recording_id);
       if (del.step() != SQLITE_DONE) {
         throw std::runtime_error(std::string("Failed to remove rosbag recording: ") + sqlite3_errmsg(db_));
@@ -1517,6 +1545,13 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
     for (const auto & path : candidates) {
       if (!path_referenced(path)) {
         result.orphaned_paths.push_back(path);
+      } else if (changes.defer_removal) {
+        // A live sibling still owns this directory. Only the released links go.
+        SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE file_path = ? AND removal_pending = 1");
+        del.bind_text(1, path);
+        if (del.step() != SQLITE_DONE) {
+          throw std::runtime_error(sqlite3_errmsg(db_));
+        }
       }
     }
     exec_or_throw("COMMIT");
@@ -1547,12 +1582,33 @@ constexpr const char * kRosbagColumns =
 
 }  // namespace
 
+std::vector<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement stmt(
+      db_, (std::string("SELECT ") + kRosbagColumns + " FROM rosbag_files WHERE removal_pending = 1").c_str());
+  std::vector<RosbagFileInfo> rows;
+  while (stmt.step_row()) {
+    rows.push_back(read_rosbag_row(stmt));
+  }
+  return rows;
+}
+
+void SqliteFaultStorage::finish_rosbag_removal(const std::string & path) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE file_path = ? AND removal_pending = 1");
+  del.bind_text(1, path);
+  if (del.step() != SQLITE_DONE) {
+    throw std::runtime_error(sqlite3_errmsg(db_));
+  }
+}
+
 std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files(const std::string & fault_code) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  SqliteStatement stmt(db_, (std::string("SELECT ") + kRosbagColumns +
-                             " FROM rosbag_files WHERE fault_code = ? ORDER BY created_at_ns DESC, id DESC")
-                                .c_str());
+  SqliteStatement stmt(
+      db_, (std::string("SELECT ") + kRosbagColumns +
+            " FROM rosbag_files WHERE removal_pending = 0 AND fault_code = ? ORDER BY created_at_ns DESC, id DESC")
+               .c_str());
   stmt.bind_text(1, fault_code);
 
   std::vector<RosbagFileInfo> result;
@@ -1565,9 +1621,10 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files(const std::stri
 std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files_by_recording(const std::string & recording_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  SqliteStatement stmt(db_, (std::string("SELECT ") + kRosbagColumns +
-                             " FROM rosbag_files WHERE recording_id = ? ORDER BY fault_code ASC")
-                                .c_str());
+  SqliteStatement stmt(db_,
+                       (std::string("SELECT ") + kRosbagColumns +
+                        " FROM rosbag_files WHERE removal_pending = 0 AND recording_id = ? ORDER BY fault_code ASC")
+                           .c_str());
   stmt.bind_text(1, recording_id);
 
   std::vector<RosbagFileInfo> result;
@@ -1587,7 +1644,7 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::str
   // across all its rows.
   SqliteStatement stmt(db_,
                        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files WHERE fault_code = ? "
+                       "FROM rosbag_files WHERE removal_pending = 0 AND fault_code = ? "
                        "ORDER BY created_at_ns DESC, id DESC LIMIT 1");
   stmt.bind_text(1, fault_code);
 
@@ -1608,7 +1665,7 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::str
 }
 
 bool SqliteFaultStorage::path_referenced(const std::string & file_path) const {
-  SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ?");
+  SqliteStatement stmt(db_, "SELECT COUNT(*) FROM rosbag_files WHERE file_path = ? AND removal_pending = 0");
   stmt.bind_text(1, file_path);
   // COUNT(*) yields a row on every success, and step_row() throws on a failed step.
   if (!stmt.step_row()) {
@@ -1641,7 +1698,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_all_rosbag_files() const {
 
   SqliteStatement stmt(db_,
                        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files ORDER BY created_at_ns ASC, id ASC");
+                       "FROM rosbag_files WHERE removal_pending = 0 ORDER BY created_at_ns ASC, id ASC");
 
   while (stmt.step_row()) {
     RosbagFileInfo info;
@@ -1672,7 +1729,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const st
                        "FROM rosbag_files r "
                        "JOIN faults f ON r.fault_code = f.fault_code "
                        "JOIN json_each(f.reporting_sources) j ON j.value = ? "
-                       "ORDER BY r.created_at_ns DESC, r.id DESC");
+                       "WHERE r.removal_pending = 0 ORDER BY r.created_at_ns DESC, r.id DESC");
 
   stmt.bind_text(1, entity_fqn);
 
