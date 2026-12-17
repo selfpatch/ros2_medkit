@@ -30,6 +30,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/aggregation_host.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
+#include "ros2_medkit_gateway/core/callback_activity.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
@@ -317,6 +318,12 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   void stop_rest_server();
 
+  /// The gateway's timer callbacks running now; main.cpp names them when executor.spin() does not
+  /// return after a shutdown.
+  const CallbackActivity & callback_activity() const {
+    return callback_activity_;
+  }
+
   /**
    * @brief Wire the config-less threshold-rule (fault-trigger) engine and its
    *        evaluation loop. Call once after plugins are loaded (main.cpp).
@@ -446,6 +453,9 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   /// Refuses runtime writes to the auth parameters; installed by
   /// apply_effective_auth_parameters.
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr auth_parameter_guard_;
+
+  // Declared before the timers, so it outlives every callback that marks itself in it.
+  CallbackActivity callback_activity_;
 
   // Configuration parameters
   std::string server_host_;
