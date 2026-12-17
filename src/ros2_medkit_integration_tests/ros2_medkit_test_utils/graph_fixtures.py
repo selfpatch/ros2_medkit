@@ -29,6 +29,8 @@ import time
 
 from ament_index_python.packages import get_package_prefix
 
+from ros2_medkit_test_utils.ros_graph import wait_until
+
 PACKAGE = 'ros2_medkit_integration_tests'
 
 
@@ -58,13 +60,12 @@ def observed_enclaves(node, fqn):
 
 
 def wait_observed(node, fqn, predicate, timeout):
-    """Poll `node`'s graph until `predicate(enclaves of fqn)` holds; return whether it did."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate(observed_enclaves(node, fqn)):
-            return True
-        time.sleep(0.05)
-    return False
+    """Poll `node`'s graph until `predicate(enclaves of fqn)` holds; return whether it did.
+
+    Like every wait in this module, `timeout` is already scaled by the caller.
+    """
+    return bool(wait_until(lambda: predicate(observed_enclaves(node, fqn)),
+                           timeout=max(0.0, timeout), interval=0.05, scale=False))
 
 
 def participant_listed(node, participant_gid):
@@ -87,9 +88,8 @@ def wait_participant_listed(node, participant_gid, timeout):
     GET /apps listing a node shows the gateway discovered it, not this process: under
     sanitizers this process can see the participant seconds later.
     """
-    deadline = time.monotonic() + timeout
-    while not participant_listed(node, participant_gid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    wait_until(lambda: participant_listed(node, participant_gid),
+               timeout=timeout, interval=0.05, scale=False)
     return participant_listed(node, participant_gid)
 
 
@@ -105,8 +105,8 @@ def wait_departed(node, fqns, timeout, participant_gid):
     deadline = time.monotonic() + timeout
     for fqn in fqns:
         wait_observed(node, fqn, lambda enclaves: not enclaves, deadline - time.monotonic())
-    while participant_listed(node, participant_gid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    wait_until(lambda: not participant_listed(node, participant_gid),
+               timeout=max(0.0, deadline - time.monotonic()), interval=0.05, scale=False)
     left = [fqn for fqn in fqns if observed_enclaves(node, fqn)]
     if participant_listed(node, participant_gid):
         left.append(f'participant {participant_gid}')

@@ -51,19 +51,21 @@ def spinning_node(name):
         spinner.join(timeout=5)
 
 
-def wait_until(condition, *, timeout=30.0, interval=0.1, message=None):
+def wait_until(condition, *, timeout=30.0, interval=0.1, message=None, scale=True):
     """Poll until ``condition()`` is truthy and return its value.
 
     ``timeout`` is the budget at normal speed. It is multiplied by
     ``get_time_scale()`` here, so callers pass plain seconds and never scale by
-    hand. ``condition`` runs at least once, and once more after the deadline is
+    hand. A caller whose timeout is already scaled, such as a module constant
+    defined as ``30.0 * TIME_SCALE``, passes ``scale=False`` so it is not
+    scaled twice. ``condition`` runs at least once, and once more after the deadline is
     seen, which can be up to ``interval`` past it.
 
     At the deadline this returns None. With ``message`` it raises
     AssertionError instead, naming the message, the budget and the last value
     ``condition`` returned, so a failure says what it was still seeing.
     """
-    budget = timeout * get_time_scale()
+    budget = timeout * get_time_scale() if scale else timeout
     deadline = time.monotonic() + budget
     while True:
         value = condition()
