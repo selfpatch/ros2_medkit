@@ -154,7 +154,8 @@ Main Components
 4. **BeaconValidator** - Input sanitization for incoming beacon hints
 
    - Validates ``entity_id`` format (required, max length, allowed characters)
-   - Truncates oversized string fields rather than rejecting the entire hint
+   - Truncates oversized string fields rather than rejecting the entire hint. The cut
+     falls between two UTF-8 characters, never inside one
    - Enforces limits on collection sizes (function_ids, depends_on, metadata entries)
    - Returns ``valid=false`` only when ``entity_id`` itself is invalid
 
