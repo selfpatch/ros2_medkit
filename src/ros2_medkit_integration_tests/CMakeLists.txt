@@ -121,7 +121,7 @@ add_executable(demo_dynamic_param_node demo_nodes/dynamic_param_node.cpp)
 target_include_directories(demo_dynamic_param_node PRIVATE ${_demo_include_dir})
 medkit_target_dependencies(demo_dynamic_param_node rclcpp)
 
-install(TARGETS
+set(_demo_targets
   demo_engine_temp_sensor
   demo_engine_temp_monitor
   demo_rpm_sensor
@@ -141,8 +141,12 @@ install(TARGETS
   unreadable_lifecycle
   demo_unresponsive_param_node
   demo_dynamic_param_node
-  DESTINATION lib/${PROJECT_NAME}
 )
+# demo_node_main.hpp uses std::filesystem, which needs libstdc++fs before GCC 9.1.
+foreach(_target ${_demo_targets})
+  medkit_link_std_filesystem(${_target})
+endforeach()
+install(TARGETS ${_demo_targets} DESTINATION lib/${PROJECT_NAME})
 
 # === Python test utilities ===
 
@@ -178,6 +182,7 @@ if(BUILD_TESTING)
   add_executable(ghost_node_injector demo_nodes/ghost_node_injector.cpp)
   target_include_directories(ghost_node_injector PRIVATE ${_demo_include_dir})
   medkit_target_dependencies(ghost_node_injector rclcpp rcl rmw rmw_dds_common rosidl_typesupport_cpp std_msgs)
+  medkit_link_std_filesystem(ghost_node_injector)
   add_executable(endpointless_node demo_nodes/endpointless_node.cpp)
   target_include_directories(endpointless_node PRIVATE ${_demo_include_dir})
   medkit_target_dependencies(endpointless_node rclcpp rcl)
