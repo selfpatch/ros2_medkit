@@ -638,27 +638,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                       }));
   announce_timer_->cancel();
 
-  // One pass, here and on every tick. A pass the storage refuses is logged and the timer retries it.
-  const auto run_retention_pass = [this]() {
-    try {
-      return retention_pass();
-    } catch (const core::AuditFailClosedError &) {
-      throw;
-    } catch (const std::exception & e) {
-      // What was pending stays pending: the timer stays armed and the next pass retries it.
-      RCLCPP_WARN(get_logger(), "Retention config fault pass failed, retrying: %s", e.what());
-      return true;
-    }
-  };
-
   // Created cancelled: it runs only while an own-fault action is pending.
-  retention_timer_ = create_wall_timer(std::chrono::seconds(1),
-                                       guarded_timer(get_logger(), "retention_config", [this, run_retention_pass]() {
-                                         if (!run_retention_pass()) {
-                                           retention_timer_->cancel();
-                                           RCLCPP_DEBUG(get_logger(), "Retention config fault timer cancelled");
-                                         }
-                                       }));
+  retention_timer_ =
+      create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "retention_config", [this]() {
+                          retention_tick();
+                        }));
   retention_timer_->cancel();
   if (run_retention_pass()) {
     retention_timer_->reset();
@@ -983,6 +967,12 @@ void FaultManagerNode::send_answers() {
   }
   writer_->answers_sent(answers.size());
   arm_announce_timer();
+  if (retention_pass_after_answers_) {
+    retention_pass_after_answers_ = false;
+    if (!retention_timer_->is_canceled()) {
+      retention_tick();
+    }
+  }
 }
 
 void FaultManagerNode::arm_announce_timer() {
@@ -1254,6 +1244,7 @@ FaultManagerNode::on_retention_params_set(const std::vector<rclcpp::Parameter> &
     retention_candidates_.clear();
     retention_reraise_ = false;
     retention_startup_pending_ = true;
+    ++retention_startup_request_;
     arm_retention_timer();
   }
   auto state = std::make_shared<core::RetentionPolicyState>();
@@ -1547,37 +1538,96 @@ void FaultManagerNode::warn_on_unused_overrides() {
   }
 }
 
-bool FaultManagerNode::report_own_fault(const char * fault_code, const std::string & description) {
+void FaultManagerNode::submit_own_report(const char * fault_code, const std::string & description,
+                                         OwnFaultWrites & writes, const std::function<void(bool)> & done) {
   fd::FaultReport report;
   report.fault_code = fault_code;
   report.kind = fd::ReportKind::kFailed;
   report.severity = fd::severity::kCritical;
   report.description = description;
   report.source_id = get_fully_qualified_name();
-  const bool accepted = core_->report(report).accepted;
-  arm_announce_timer();
-  return accepted;
-}
-
-bool FaultManagerNode::ensure_own_fault(const char * fault_code, const std::string & description) {
-  const auto detail = core_->get(fault_code, get_fully_qualified_name());
-  if (detail.success) {
-    return detail.fault.status == fd::fault_status::kConfirmed || report_own_fault(fault_code, description);
+  writes.in_flight = true;
+  using Submit = core::ReportWriter::Submit;
+  const Submit submitted = writer_->submit_report(
+      report, report.source_id, wall_clock_.now_ns(), [this, &writes, done, code = report.fault_code](bool accepted) {
+        writes.in_flight = false;
+        if (!accepted) {
+          RCLCPP_WARN(get_logger(), "Own fault %s: the report was not accepted, the next pass retries it",
+                      code.c_str());
+        }
+        done(accepted);
+        own_write_answered(accepted);
+      });
+  if (submitted == Submit::kFull || submitted == Submit::kStopping) {
+    writes.in_flight = false;
+    RCLCPP_DEBUG(get_logger(), "Own fault %s: the writer took no report, the next pass retries it", fault_code);
   }
-  return detail.not_found && report_own_fault(fault_code, description);
 }
 
-bool FaultManagerNode::clear_own_fault(const char * fault_code) {
+void FaultManagerNode::submit_own_clear(const char * fault_code, OwnFaultWrites & writes,
+                                        const std::function<void(bool)> & done) {
   const auto detail = core_->get(fault_code, get_fully_qualified_name());
   if (!detail.success) {
-    return detail.not_found;
+    if (detail.not_found) {
+      done(true);
+    }
+    return;
   }
   if (detail.fault.status == fd::fault_status::kCleared) {
-    return true;
+    done(true);
+    return;
   }
-  const auto outcome = core_->clear(fault_code, get_fully_qualified_name(), true);
-  arm_announce_timer();
-  return outcome.success || outcome.not_found;
+  writes.in_flight = true;
+  writer_->submit_clear(fault_code, get_fully_qualified_name(), true,
+                        [this, &writes, done, code = std::string(fault_code)](const core::ClearOutcome & outcome) {
+                          writes.in_flight = false;
+                          const bool finished = outcome.success || outcome.not_found;
+                          if (!finished) {
+                            RCLCPP_WARN(get_logger(),
+                                        "Own fault %s: the clear was not applied, the next pass retries it: %s",
+                                        code.c_str(), outcome.message.c_str());
+                          }
+                          done(finished);
+                          own_write_answered(finished);
+                        });
+}
+
+void FaultManagerNode::retention_startup_step() {
+  if (retention_writes_.in_flight) {
+    return;
+  }
+  const uint64_t request = retention_startup_request_;
+  const auto done = [this, request](bool finished) {
+    if (finished && request == retention_startup_request_) {
+      retention_startup_pending_ = false;
+    }
+  };
+  if (retention_degraded_) {
+    submit_own_report(kRetentionConfigFaultCode, retention_fault_description_, retention_writes_, done);
+  } else {
+    submit_own_clear(kRetentionConfigFaultCode, retention_writes_, done);
+  }
+}
+
+void FaultManagerNode::retention_reraise_step() {
+  if (retention_writes_.in_flight) {
+    return;
+  }
+  const auto detail = core_->get(kRetentionConfigFaultCode, get_fully_qualified_name());
+  if (detail.success && detail.fault.status == fd::fault_status::kConfirmed) {
+    retention_reraise_ = false;
+    return;
+  }
+  if (!detail.success && !detail.not_found) {
+    return;  // Unreadable: the next pass reads again.
+  }
+  const uint64_t request = retention_reraise_request_;
+  submit_own_report(kRetentionConfigFaultCode, retention_fault_description_, retention_writes_,
+                    [this, request](bool accepted) {
+                      if (accepted && request == retention_reraise_request_) {
+                        retention_reraise_ = false;
+                      }
+                    });
 }
 
 bool FaultManagerNode::clear_covers(const char * own_code, const std::string & code,
@@ -1598,16 +1648,21 @@ void FaultManagerNode::storage_fault_cleared() {
 }
 
 bool FaultManagerNode::storage_fault_step() {
-  bool done = true;
+  if (storage_fault_action_ == StorageFaultAction::kNone || storage_fault_writes_.in_flight) {
+    return storage_fault_action_ == StorageFaultAction::kNone;
+  }
+  const uint64_t request = storage_fault_request_;
+  const auto done = [this, request](bool finished) {
+    if (finished && request == storage_fault_request_) {
+      storage_fault_action_ = StorageFaultAction::kNone;
+    }
+  };
   if (storage_fault_action_ == StorageFaultAction::kReport) {
-    done = report_own_fault(kStorageUnavailableFaultCode, storage_fault_description_);
-  } else if (storage_fault_action_ == StorageFaultAction::kClear) {
-    done = clear_own_fault(kStorageUnavailableFaultCode);
+    submit_own_report(kStorageUnavailableFaultCode, storage_fault_description_, storage_fault_writes_, done);
+  } else {
+    submit_own_clear(kStorageUnavailableFaultCode, storage_fault_writes_, done);
   }
-  if (done) {
-    storage_fault_action_ = StorageFaultAction::kNone;
-  }
-  return done;
+  return storage_fault_action_ == StorageFaultAction::kNone;
 }
 
 bool FaultManagerNode::retention_pass() {
@@ -1620,11 +1675,10 @@ bool FaultManagerNode::retention_pass() {
   }
   RCLCPP_DEBUG(get_logger(), "Retention config fault pass: startup=%d candidates=%zu",
                static_cast<int>(retention_startup_pending_), retention_candidates_.size());
+  // An own write in flight keeps its action pending until the writer answers it.
   bool again = false;
   if (retention_startup_pending_) {
-    retention_startup_pending_ =
-        !(retention_degraded_ ? report_own_fault(kRetentionConfigFaultCode, retention_fault_description_)
-                              : clear_own_fault(kRetentionConfigFaultCode));
+    retention_startup_step();
     again = retention_startup_pending_;
   }
   for (auto it = retention_candidates_.begin(); it != retention_candidates_.end();) {
@@ -1635,11 +1689,14 @@ bool FaultManagerNode::retention_pass() {
       ++it;
       continue;
     }
-    retention_reraise_ = retention_reraise_ || (detail.success && detail.fault.status == fd::fault_status::kConfirmed);
+    if (detail.success && detail.fault.status == fd::fault_status::kConfirmed) {
+      retention_reraise_ = true;
+      ++retention_reraise_request_;
+    }
     it = retention_candidates_.erase(it);
   }
   if (retention_reraise_) {
-    retention_reraise_ = !ensure_own_fault(kRetentionConfigFaultCode, retention_fault_description_);
+    retention_reraise_step();
     again = again || retention_reraise_;
   }
   // Before the storage fault step: a check that runs now sets what the step reports or clears.
@@ -1659,6 +1716,34 @@ bool FaultManagerNode::retention_pass() {
   }
   RCLCPP_DEBUG(get_logger(), "Retention config fault pass: %s", again ? "retrying" : "nothing pending");
   return again;
+}
+
+bool FaultManagerNode::run_retention_pass() {
+  try {
+    return retention_pass();
+  } catch (const core::AuditFailClosedError &) {
+    throw;
+  } catch (const std::exception & e) {
+    // What was pending stays pending: the timer stays armed and the next pass retries it.
+    RCLCPP_WARN(get_logger(), "Retention config fault pass failed, retrying: %s", e.what());
+    return true;
+  }
+}
+
+void FaultManagerNode::retention_tick() {
+  if (!run_retention_pass()) {
+    retention_timer_->cancel();
+    RCLCPP_DEBUG(get_logger(), "Retention config fault timer cancelled");
+  }
+}
+
+void FaultManagerNode::own_write_answered(bool finished) {
+  if (finished && retention_timer_ && !retention_timer_->is_canceled()) {
+    // After the answers of this batch: the timer stops when nothing is pending, not one period later.
+    retention_pass_after_answers_ = true;
+  } else if (retention_startup_pending_ || retention_reraise_ || storage_fault_action_ != StorageFaultAction::kNone) {
+    arm_retention_timer();
+  }
 }
 
 void FaultManagerNode::arm_retention_timer() {
@@ -1860,10 +1945,12 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
     storage_fault_action_ = StorageFaultAction::kReport;
+    ++storage_fault_request_;
     return true;
   }
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;
+  ++storage_fault_request_;
   // Ends the protection of every recording a pending check held.
   rosbag_retention_->release_recordings();
   forget_recordings(missing);
@@ -1952,7 +2039,8 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
                 rosbag_storage_path_.c_str(), reason.c_str());
   }
   storage_fault_action_ = StorageFaultAction::kClear;
-  // Armed before the step: a clear that throws stays pending for the next pass.
+  ++storage_fault_request_;
+  // Armed before the step: a clear that the read or the writer does not take stays pending for the next pass.
   arm_retention_timer();
   storage_fault_step();
   post_retention_reapply();
@@ -2038,6 +2126,7 @@ void FaultManagerNode::on_confirmed(const std::string & fault_code,
     return;
   }
   retention_reraise_ = true;
+  ++retention_reraise_request_;
   arm_retention_timer();
 }
 

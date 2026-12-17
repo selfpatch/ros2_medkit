@@ -1138,9 +1138,10 @@ directory is gone. An unavailable one removes nothing: one ERROR names ``storage
 marker cannot be looked up, or no recorded directory exists when the new id of a store from before the
 marker could not be saved) and the number of rows, and the fault manager reports the fault ``ROSBAG_STORAGE_UNAVAILABLE`` (severity
 ``CRITICAL``, source the fault manager node, description the text of the ERROR before its advice).
-That fault starts no capture. Clearing it does not end the unavailable state, and a report of it
-that the storage has not accepted yet is dropped, also when the clear is announced late, after a
-PostgreSQL commit of unknown outcome. When the rows or the store id cannot be read at startup (a PostgreSQL
+That fault starts no capture. Clearing it does not end the unavailable state. A report of it that
+is not in the report queue yet is dropped, also when the clear is announced late, after a
+PostgreSQL commit of unknown outcome; a report of it that enters the queue while the clear waits
+there or is being written is written after the clear, so the fault is ``CONFIRMED`` again. When the rows or the store id cannot be read at startup (a PostgreSQL
 server that cannot be reached), one WARN is logged and the check waits for the storage: until it
 runs, no rule removes a recording and ``GetRosbag`` and ``ListRosbags`` keep the rows of the
 directories they do not find. The check runs once the storage answers, at the next own-fault pass
@@ -1633,9 +1634,13 @@ fault manager node, description the errors). That fault starts no capture. Clear
 the configuration: the next fault that confirms after the clear reports it again. A confirmation
 committed before the clear does not, also when it is announced after it, and also when the clear
 itself is announced late, after a PostgreSQL commit of unknown outcome. A start with a valid configuration
-(or none) clears it. If the fault storage is unreachable at start, or refuses the report or the clear (for example a
-SQLite file another process holds locked), the node still starts, logs it and retries every second until
-the storage accepts it. A later report that the storage refuses is retried every second the same way.
+(or none) clears it. The report and the clear of the fault go through the report queue as a
+``ReportFault`` and a ``ClearFault`` call do: while the storage cannot write (for example a SQLite file
+another process holds locked, or a PostgreSQL server that cannot be reached at start) they wait there,
+and the node still starts. A report that the queue does not take because it is full, a report the
+storage refuses and a clear not applied within ``clear_timeout_sec`` are logged and tried again every
+second. A report of the fault that enters the queue while a clear of the fault waits there or is
+being written is written after the clear, so the fault is ``CONFIRMED`` again.
 
 At startup the fault manager also warns once, listing every parameter override that no declaration
 consumed, so a misspelled key does not pass unnoticed.

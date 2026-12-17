@@ -239,16 +239,31 @@ class FaultManagerNode : public rclcpp::Node {
   /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
   core::FlatParams read_retention_overrides();
 
-  /// Report an own fault (severity CRITICAL, source this node) through the core. True when the core accepted it.
-  bool report_own_fault(const char * fault_code, const std::string & description);
+  /// The writes of one own fault code in the writer. Executor only.
+  struct OwnFaultWrites {
+    /// The writer holds a report or clear of the code. One at a time, so no own report merges into another.
+    bool in_flight{false};
+  };
 
-  /// Report the own fault unless it is CONFIRMED. True when nothing is left to do.
-  bool ensure_own_fault(const char * fault_code, const std::string & description);
+  /// Queue a report of an own fault (severity CRITICAL, source this node) in the writer and set
+  /// @p writes in flight. @p done runs on the executor with whether the report was accepted. A full
+  /// queue or a stopping writer never answers: @p writes is then not in flight and @p done is not called.
+  void submit_own_report(const char * fault_code, const std::string & description, OwnFaultWrites & writes,
+                         const std::function<void(bool)> & done);
 
-  /// Clear the own fault if it is stored. True when nothing is left to do.
-  bool clear_own_fault(const char * fault_code);
+  /// Read the own fault and queue its clear in the writer when it is stored and not CLEARED. @p done
+  /// runs on the executor with whether nothing is left to do: at once for a fault not stored or CLEARED,
+  /// else with the clear's answer. A failed read calls nothing.
+  void submit_own_clear(const char * fault_code, OwnFaultWrites & writes, const std::function<void(bool)> & done);
 
-  /// Run the pending report or clear of the storage fault. True when nothing is left to do.
+  /// Queue the startup report (degraded) or clear of ROSBAG_RETENTION_CONFIG_INVALID unless one is in flight.
+  void retention_startup_step();
+
+  /// Queue a report of ROSBAG_RETENTION_CONFIG_INVALID unless one is in flight or it is CONFIRMED.
+  void retention_reraise_step();
+
+  /// Queue the pending report or clear of the storage fault unless one is in flight. True when nothing is
+  /// left to do.
   bool storage_fault_step();
 
   /// One pass of the own-fault work. True while something stays pending.
@@ -311,10 +326,22 @@ class FaultManagerNode : public rclcpp::Node {
   /// The own fault was cleared at @p cleared_at: confirmations committed before it do not raise it again.
   void retention_config_fault_cleared(std::chrono::steady_clock::time_point cleared_at);
 
-  /// ROSBAG_STORAGE_UNAVAILABLE was cleared, directly or announced late: a report of it still pending is dropped.
+  /// ROSBAG_STORAGE_UNAVAILABLE was cleared, directly or announced late: a report of it not yet in the writer is
+  /// dropped. One in the writer came after the clear and is written after it.
   void storage_fault_cleared();
 
   void arm_retention_timer();
+
+  /// The writer answered an own write. A finished write makes send_answers run the pass after its answers while the
+  /// timer is armed, so the timer stops when nothing is pending; otherwise the timer is armed while an own-fault
+  /// action is pending.
+  void own_write_answered(bool finished);
+
+  /// retention_pass() with a storage error logged and counted as pending.
+  bool run_retention_pass();
+
+  /// One pass; cancels the retention timer when nothing is pending.
+  void retention_tick();
 
   /// One pass of the age sweep, on the retention worker: the rows go under the retention mutex,
   /// the directories after it is released. Logs `retention sweep: now=<ns> removed=<links>`, with
@@ -357,6 +384,9 @@ class FaultManagerNode : public rclcpp::Node {
   /// The report (degraded) or clear (valid or no rules) of the own fault is not done yet: set at startup and by a
   /// change that ends degrade.
   bool retention_startup_pending_{true};
+  /// Bumped by each request of the startup action: an answer to an older one leaves it pending.
+  uint64_t retention_startup_request_{0};
+  OwnFaultWrites retention_writes_;
   /// Retention keys, relative to the prefix, given at startup or changed since. Only these reach the parser.
   std::set<std::string> retention_given_;
   /// The policy state the worker applied last in full: caps, status actions and passes. Null after a job that
@@ -371,6 +401,8 @@ class FaultManagerNode : public rclcpp::Node {
   std::set<FaultId> retention_candidates_;
   /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
   bool retention_reraise_{false};
+  /// Bumped by each request of the re-raise: an answer to an older one leaves it pending.
+  uint64_t retention_reraise_request_{0};
   /// Steady-clock time of the last successful clear of the own fault, directly or with its root cause, also when
   /// that clear is announced late.
   std::chrono::steady_clock::time_point retention_cleared_at_{};
@@ -409,8 +441,13 @@ class FaultManagerNode : public rclcpp::Node {
   /// read on a capture thread after it.
   std::optional<std::string> pending_store_id_;
   enum class StorageFaultAction { kNone, kReport, kClear };
-  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE the core has not accepted yet.
+  /// The report or clear of ROSBAG_STORAGE_UNAVAILABLE not answered as done yet.
   StorageFaultAction storage_fault_action_{StorageFaultAction::kNone};
+  /// Bumped by each new storage fault action: an answer to an older one leaves the action pending.
+  uint64_t storage_fault_request_{0};
+  OwnFaultWrites storage_fault_writes_;
+  /// Set by own_write_answered; send_answers runs one pass after its answers. Executor-only.
+  bool retention_pass_after_answers_{false};
   std::string storage_fault_description_;
   std::string storage_type_;
   int32_t confirmation_threshold_{-1};
