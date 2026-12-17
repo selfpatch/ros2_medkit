@@ -356,6 +356,10 @@ TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerTopicPerFiveSec
 TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedUnderSimTimeWithoutClock) {
   rclcpp::NodeOptions options;
   options.parameter_overrides({rclcpp::Parameter("use_sim_time", true)});
+  // No clock thread: the test needs a sim clock at 0, not a /clock spinner.
+  // That thread is started and joined by ~NodeTimeSource; a node destroyed
+  // right after creation can hang in that join (lyrical CI, 60 s timeout).
+  options.use_clock_thread(false);
   auto sim_node = std::make_shared<rclcpp::Node>("trigger_sub_test_sim_time", options);
   ASSERT_EQ(sim_node->get_clock()->now().nanoseconds(), 0);
   Ros2SubscriptionExecutor sim_exec(sim_node);
