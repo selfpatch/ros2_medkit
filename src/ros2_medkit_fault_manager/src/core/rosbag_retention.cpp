@@ -1464,7 +1464,9 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
   }
 
   RosbagChangeSet changes;
-  changes.defer_removal = true;
+  // The floor already proved these directories missing. Forget their rows without
+  // touching a path that may since have been reused, even if its parent is gone.
+  changes.defer_removal = scope.missing_paths.count(chosen->path) == 0;
   changes.remove = chosen->links;
   std::vector<std::string> orphaned;
   try {

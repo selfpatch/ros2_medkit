@@ -833,6 +833,10 @@ class TestRosbagFreeSpace(RetentionCase):
         with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
             self.assert_test_capacity(fm)
             shutil.rmtree(warns[0])
+            # An earlier storage location can be gone in its entirety, including the parent.
+            absent = os.path.join(self.storage, 'absent', os.path.basename(warns[0]))
+            sqlite_exec(self.db, 'UPDATE rosbag_files SET file_path = ? WHERE fault_code = ?',
+                        absent, 'WARN_1')
             used = self.used()
             second = regular_bytes(warns[1])
             # The new recording is its payload plus some slack; deleting WARN_2 meets the floor.

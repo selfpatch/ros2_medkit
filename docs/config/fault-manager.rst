@@ -203,7 +203,7 @@ cleared while the server cannot be reached are not deleted then.
 
 A connection lost during the commit of a recording's metadata keeps the recording, because its row
 may be stored. If the row was not stored, the directory stays on disk, not listed and not counted
-against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was stored, the directories of the recordings its cap removed stay with no row too, until they are removed by hand. When the connection
+against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was stored, last links released by the cap remain pending and charged. If the manager never learned the commit outcome, it has no saved directory identity for those removals. Check the directories before removing them by hand. When the connection
 is lost while ``GetRosbag`` or ``ListRosbags`` removes the rows of a recording whose directory is
 gone, the node keeps running: ``GetRosbag`` answers that the file is missing, ``ListRosbags``
 answers without that recording, and the next request removes what is left.
@@ -930,8 +930,8 @@ removes the rows of every recording whose directory is missing, as a start that 
 available does. This includes the recordings written while the disk was not mounted: the mount hides
 them, so they cannot be served and do not take space on the disk. Their directories stay on the
 filesystem under the mount point, named by no row. A recording already pending removal
-on that hidden filesystem keeps its retry state, but no longer counts against the returned
-disk's quota. The protection of the recordings the start did
+on that hidden filesystem keeps its retry state. It is excluded from the returned disk's quota
+only when the parent changed and the recording is missing there. The protection of the recordings the start did
 not find ends in the same step. When the rows cannot be read or removed, the protection stays, and
 the next ``GetRosbag`` or ``ListRosbags`` call or the one-second timer tries again. A start that finds the storage available clears
 the fault too. Clearing the fault by hand keeps the rows.
@@ -1258,8 +1258,8 @@ A pass runs at three moments, and one pass runs at a time, on the retention work
   lower priority can be deleted. The new recording goes only when
   nothing else of its priority or lower is left; then it is dropped and logged like a quota drop, with
   ``min_free_disk_mb`` as the reason. ``over_quota: keep`` does not keep a recording that leaves the
-  free space below the floor, unless the pass ends before it: after a removal that failed or after
-  which the free blocks did not go up, the new recording stays below the floor.
+  free space below the floor. If a successful removal did not raise the free blocks, the pass
+  ends and the new recording can stay below the floor until the next pass.
 - in the periodic job, after the age sweep, with no priority limit: other data that fills the disk
   can then delete any recording, the highest priority last.
 - once in the job of a change of ``min_free_disk_mb``, ``sweep_interval_sec`` or a max age while the

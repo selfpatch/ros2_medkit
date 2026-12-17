@@ -196,7 +196,7 @@ clear deletes them with `on_cleared: delete` and keeps them with `on_cleared: ke
 with `auto_cleanup` deletes them only when the fault's `max_bags` is 1. A fault the startup turns from HEALED into
 CLEARED, because healing is now disabled, loses its recordings only with an explicit `on_cleared: delete`. A
 recording made before such a delete never survives it, also when the fault fails again before the recording is
-stored; a burst's shared recording loses only that fault's link. If the removal fails, the stored recordings stay until a space limit, the age limit or a later status change removes them.
+stored; a burst's shared recording loses only that fault's link. If the storage rejects the decision, the recordings stay until a space limit, the age limit or a later status change removes them. Failed unlinks remain pending for retry.
 `max_age_sec.<status>` deletes a fault's link to its recordings when the fault is in that status and its last
 FAILED report is older than the limit (`0` = no limit; a new FAILED report starts the age again). Each key
 resolves on its own, an explicit `0` wins. The periodic job runs on the retention worker every
@@ -226,15 +226,16 @@ the retention worker after each store that kept its recording, at its priority (
 of its priority created after it; the new recording goes last and is then dropped), and in the periodic job with
 no priority limit. A new recording below the floor with nothing of its priority or lower on that filesystem to
 delete is not started. `over_quota: keep` does not keep a recording below the floor, unless the pass ended before
-it (a removal that failed or did not raise the free blocks): then the new recording stays. The floor is a target, not a
+it (a successful removal did not raise the free blocks). The floor is a target, not a
 reservation: other writers can change the free space between two measurements. With PostgreSQL on the same disk
 it is also its headroom.
 A capture waiting in the capture queue has its fault's priority, read with the fault's current severity when a
 worker picks a capture and when a full queue drops one: the highest runs first, the lowest is dropped first.
 A new recording evicts only recordings of equal or lower priority, lowest priority first, then cleared
 before healed before active, then a recording `keep_first` protects after the others, then oldest. A recording
-that still does not fit follows `over_quota`: `keep` (default) stores it over the quota, `drop` drops it and
-deletes nothing.
+that still does not fit follows `over_quota`. With `keep` (default) it stays over the quota.
+With `drop` it is discarded before any eviction if no plan can fit it. If an attempted eviction
+fails, the actual quota decides whether the new recording can stay. Earlier evictions cannot be undone.
 A recording that is predicted not to fit is not started when its fault says `drop` (the ring buffer stays for
 the next fault). With an invalid configuration the quota is a hard stop for new recordings, nothing is
 evicted for it, no per-fault cap is applied, a clear removes no recording, nothing is deleted by age and the floor is off. A configuration with only `min_free_disk_mb` or
@@ -283,7 +284,7 @@ The build downloads libpqxx 7.10.7 from GitHub at configure time and links it st
 
 A wrong configuration stops the node at startup with exit code 1: a connection string libpq cannot parse, or a server that accepts the connection but does not allow creating a missing table or index, or a table that lacks a column the node uses. A server that cannot be reached (including a wrong password or a missing database) does not stop it: the node runs without storage, services with an error field answer `Fault storage unavailable`, and `ReportFault` answers `accepted=false`. After a failed connection attempt, requests fail at once for 5 s and the next request tries again. An attempt waits at most 2 s per host address unless `connect_timeout` or `PGCONNECT_TIMEOUT` says otherwise, and a request on an open connection to a server that went off the network fails after `tcp_user_timeout` (5 s). With a libpq service, these values come from the service file. See `docs/config/fault-manager.rst` for the full table.
 
-A connection lost during the commit of a recording's metadata keeps the recording, because its row may be stored. If the row was not stored, the directory stays on disk, not listed and not counted against `snapshots.rosbag.max_total_storage_mb`, until it is removed by hand. If the row was stored, the directories of the recordings its cap removed stay with no row too, until they are removed by hand. When the connection is lost while `GetRosbag` or `ListRosbags` removes the rows of a recording whose directory is gone, the node keeps running: `GetRosbag` answers that the file is missing, `ListRosbags` answers without that recording, and the next request removes what is left.
+A connection lost during the commit of a recording's metadata keeps the recording, because its row may be stored. If the row was not stored, the directory stays on disk, not listed and not counted against `snapshots.rosbag.max_total_storage_mb`, until it is removed by hand. If the row was stored, last links released by the cap remain pending and charged. If the manager never learned the commit outcome, it has no saved directory identity for those removals. Check the directories before removing them by hand. When the connection is lost while `GetRosbag` or `ListRosbags` removes the rows of a recording whose directory is gone, the node keeps running: `GetRosbag` answers that the file is missing, `ListRosbags` answers without that recording, and the next request removes what is left.
 
 ## Near-Miss Series
 

@@ -592,7 +592,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             os.chmod(path, 0)
             try:
                 self.assertTrue(self.client.clear('NEW_A').success)
-                self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
             finally:
                 os.chmod(path, 0o755)
             os.rename(path, path + '.original')

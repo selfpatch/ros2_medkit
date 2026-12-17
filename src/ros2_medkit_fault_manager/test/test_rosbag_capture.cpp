@@ -1828,7 +1828,11 @@ TEST_F(RosbagCaptureTest, RemovalKeepsItsDirectoryAcrossStorageFailuresAndMoves)
     void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
       if (!interrupted_ && ((fault_ == Fault::kRmdir) == (id.rfind("empty:", 0) == 0))) {
         interrupted_ = true;
-        if (fault_ == Fault::kBinding || fault_ == Fault::kVolume) {
+        if (fault_ == Fault::kVolume) {
+          InMemoryFaultStorage::set_rosbag_removal_progress(path, id);
+          throw std::runtime_error("commit response lost");
+        }
+        if (fault_ == Fault::kBinding) {
           throw std::runtime_error("database busy");
         }
         fs::rename(path, path + ".saved");
@@ -1875,6 +1879,13 @@ TEST_F(RosbagCaptureTest, RemovalKeepsItsDirectoryAcrossStorageFailuresAndMoves)
     if (fault == Fault::kVolume) {
       fs::rename(volume, temp_dir_ / "unmounted");
       fs::create_directory(volume);
+      const auto pending = storage.get_pending_rosbag_removals();
+      ASSERT_EQ(pending.size(), 1u);
+      EXPECT_EQ(RetentionWorker::hidden_removals(pending).size(), 1u);
+      // A recreated parent with the original recording still visible must cost quota.
+      fs::rename(temp_dir_ / "unmounted/bag", path);
+      EXPECT_TRUE(RetentionWorker::hidden_removals(pending).empty());
+      fs::rename(path, temp_dir_ / "unmounted/bag");
       worker.retry_removals();
       EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
       fs::remove(volume);

@@ -248,10 +248,14 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
       continue;
     }
     try {
-      const StorageDirectory parent(std::filesystem::path(row.file_path).parent_path());
+      const std::filesystem::path path(row.file_path);
+      const StorageDirectory parent(path.parent_path());
       const auto prefix = directory_id(parent.fd()) + "/";
       const auto expected = progress.rfind("empty:", 0) == 0 ? "empty:" + prefix : prefix;
-      if (progress.rfind(expected, 0) != 0) {
+      // A renamed or recreated parent alone is not evidence that the files are hidden.
+      struct stat entry {};
+      if (progress.rfind(expected, 0) != 0 &&
+          ::fstatat(parent.fd(), path.filename().c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT) {
         hidden.insert(row.recording_id);
       }
     } catch (const std::system_error &) {

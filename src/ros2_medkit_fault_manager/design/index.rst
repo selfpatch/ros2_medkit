@@ -692,7 +692,7 @@ cannot count a recording twice. Before removing any children the worker replaces
 ``pending`` with the device, inode and birth time (where available) of the parent and
 the recording directory. A retry checks the parent even if the recording is now missing.
 After a successful storage check or marker recovery, pending removals bound to another
-parent are left out of the visible store's quota. They remain pending on their own
+parent and absent at their path are left out of the visible store's quota. They remain pending on their own
 filesystem. Traversal uses open directory descriptors. After restart an unbound ``pending`` row
 requires manual verification if a directory still exists at the path. Before the final ``rmdir`` the
 worker saves ``empty:`` followed by the identity (or ``missing`` if already absent).
