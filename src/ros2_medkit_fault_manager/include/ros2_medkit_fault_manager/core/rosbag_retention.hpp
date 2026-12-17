@@ -265,11 +265,12 @@ class RosbagRetention {
   /// Whether protect_paths() holds a path or protect_all_recordings() holds every one.
   bool holds_protection();
 
-  /// Called with the rows at the start of each store(), before any of them is written, on its thread and outside the
-  /// mutex: a recording exists under the storage path. If every fault detached, the caller's fallback row identifies
-  /// that recording for the startup check. Set before the first store and not changed later; it must not throw.
+  /// Called before a newly captured recording is stored or staged for removal, outside the retention mutex.
+  /// The startup storage check uses its path and creation time to distinguish new recordings from old rows.
+  /// Set before capture starts and do not change it later; it must not throw.
   using StoreHook = std::function<void(const std::vector<RosbagFileInfo> & rows)>;
   void set_store_hook(StoreHook hook);
+  void track_new_recording(const RosbagFileInfo & row);
 
   /// Like the store hook, installed before capture starts. Called outside the retention mutex
   /// after each store-time cap or quota decision so the next step sees the actual freed bytes.

@@ -1543,6 +1543,18 @@ void RetentionWorker::retry_removals() {
 void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
   if (storage_ && recording.reason != core::RemovalReason::kStale &&
       recording.reason != core::RemovalReason::kClientDelete) {
+    if (recording.reason == core::RemovalReason::kRetry) {
+      // The pending row is the only durable charge for a journal whose marker
+      // cannot yet be cleared. A later recovery scan must still recognize that
+      // marker after this directory has been removed, including after restart.
+      std::error_code marker_error;
+      const auto marker_status = std::filesystem::symlink_status(unstored_journal_path(recording.path), marker_error);
+      if ((marker_error && marker_error != std::errc::no_such_file_or_directory) ||
+          (!marker_error && marker_status.type() != std::filesystem::file_type::not_found)) {
+        schedule_retry(recording, true);
+        return;
+      }
+    }
     try {
       storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
     } catch (const std::exception & e) {

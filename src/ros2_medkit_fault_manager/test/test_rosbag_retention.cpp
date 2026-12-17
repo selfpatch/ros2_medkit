@@ -1816,6 +1816,42 @@ TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob)
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
+TEST_F(RosbagRetentionStore, CompletedRetryKeepsChargeUntilObstructedMarkerIsCleared) {
+  MarkerRemovalFailureStorage storage;
+  storage.fail_stage = false;
+  const auto path = (dir_ / "marker_retry_charge").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  auto bag = unstored_row(path, "MARKER_RETRY");
+  storage.marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  {
+    RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    worker.remember_directory(path, true);
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
+    ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+    ASSERT_TRUE(storage.injected);
+    ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+    worker.retry_removals();
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u)
+        << "the obstructed marker still needs a durable charged row";
+    EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  }
+  {
+    RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+    EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+    const auto unrelated = (dir_ / "unrelated_after_retry").string();
+    std::filesystem::create_directory(unrelated);
+    restarted.remember_directory(unrelated, true);
+    EXPECT_EQ(restarted.discard_unstored_recording(unstored_row(unrelated, "UNRELATED"), RemovalReason::kRetry),
+              RetentionWorker::UnstoredRemoval::kRemoved);
+    std::filesystem::remove_all(storage.marker);
+    restarted.retry_removals();
+    EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  }
+}
+
 TEST_F(RosbagRetentionStore, PreparedJournalOwnerAllowsPublicationAfterDatabaseOutage) {
   FailingOwnerStorage storage;
   const auto path = (dir_ / "offline_journal_bag").string();

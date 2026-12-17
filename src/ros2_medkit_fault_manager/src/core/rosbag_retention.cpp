@@ -338,6 +338,12 @@ void RosbagRetention::set_store_hook(StoreHook hook) {
   store_hook_ = std::move(hook);
 }
 
+void RosbagRetention::track_new_recording(const RosbagFileInfo & row) {
+  if (store_hook_) {
+    store_hook_(std::vector<RosbagFileInfo>{row});
+  }
+}
+
 void RosbagRetention::set_store_remover(StoreRemover remover) {
   store_remover_ = std::move(remover);
 }

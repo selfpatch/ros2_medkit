@@ -1426,6 +1426,7 @@ void RosbagCapture::discard_partial_recording(const std::string & bag_path, cons
   // A complete scan charges measured bytes. The shared size helper reserves a
   // conservative charge if a failed writer leaves unreadable files.
   row.size_bytes = calculate_bag_size(bag_path);
+  retention_->track_new_recording(row);
   const auto removal = retention_worker_->discard_unstored_recording(row, core::RemovalReason::kRetry);
   if (removal != RetentionWorker::UnstoredRemoval::kRemoved) {
     RCLCPP_WARN(node_->get_logger(), "Partial recording '%s' awaits durable removal (%s)", bag_path.c_str(),
@@ -1873,6 +1874,9 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
   const auto pending_row = rows.empty() ? pending_fallback : rows.front();
+  // The startup inventory check can run during recovery or an early discard.
+  // Register this newly captured directory before either path can write a row.
+  retention_->track_new_recording(pending_row);
   retention_worker_->retry_removals();
   using UnstoredRemoval = RetentionWorker::UnstoredRemoval;
   const auto remove_unstored = [&](core::RemovalReason reason) {
