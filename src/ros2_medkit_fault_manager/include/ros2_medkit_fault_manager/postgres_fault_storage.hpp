@@ -122,6 +122,9 @@ class PgFaultStorage : public FaultStorage {
   /// Whether a connection to the server is open.
   bool connected() const;
 
+  void probe_read() const override;
+  std::string last_connection_error() const override;
+
  private:
   /// Wrapper the pqxx exec function
   template <typename... Args>
@@ -137,10 +140,13 @@ class PgFaultStorage : public FaultStorage {
     kRosbag,     ///< As RosbagCommitInDoubt, without a retry
   };
 
+  std::optional<fd::FaultRecord> read_fault(const FaultId & id, std::chrono::milliseconds statement_timeout) const;
+
   /// Run @p fn in one transaction and commit. On a broken connection, reconnect and run it again. Caller holds mutex_.
   template <typename Fn>
-  auto run_in_transaction(const char * what, Fn && fn,
-                          InDoubt in_doubt = InDoubt::kAsFailure) const -> decltype(fn(std::declval<pqxx::work &>()));
+  auto run_in_transaction(const char * what, Fn && fn, InDoubt in_doubt = InDoubt::kAsFailure,
+                          std::chrono::milliseconds statement_timeout = std::chrono::milliseconds::zero()) const
+      -> decltype(fn(std::declval<pqxx::work &>()));
 
   /// Throw the failure of a transaction: IgnorableConnectionException after fail_round() when the
   /// connection is closed, std::runtime_error otherwise. Caller holds mutex_.

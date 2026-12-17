@@ -331,6 +331,18 @@ class FaultStorage {
 
   virtual ~FaultStorage() = default;
 
+  /// Exercise a read even on an empty store. Empty codes cannot be reported.
+  /// Throws on a read failure. Network backends may bound the probe separately.
+  virtual void probe_read() const {
+    static_cast<void>(get_fault(FaultId{"", kSharedOwner}));
+  }
+
+  /// Safe category for the last failed connection round, retained on recovery.
+  /// Backends without an external connection leave this empty.
+  virtual std::string last_connection_error() const {
+    return {};
+  }
+
   /// Whether the transaction @p transaction_id committed. The id comes from a CommitInDoubtException; the caller
   /// asks only after one. The default answers kUnknown.
   /// @throws IgnorableConnectionException when the storage cannot be reached; the caller asks again later.

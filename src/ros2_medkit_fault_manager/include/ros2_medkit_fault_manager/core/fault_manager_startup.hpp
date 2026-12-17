@@ -38,6 +38,8 @@ struct CoreParts {
   DebounceConfig global_debounce;                                   ///< After sanitizing
   std::unique_ptr<EntityThresholdResolver> entity_resolver;         ///< nullptr when none loaded
   std::unique_ptr<FaultCodeThresholdResolver> fault_code_resolver;  ///< nullptr when none loaded
+  bool near_miss_trim_skipped{false};
+  std::string storage_type;  ///< Effective backend after fallback.
 };
 
 /// Opens the storage and the audit log, applies the storage caps, loads the threshold files and the
@@ -55,13 +57,15 @@ using ReclassifyAuditFn =
 std::vector<FaultId> reclassify_stale_healed(FaultStorage & storage,
                                              const FaultCodeThresholdResolver * fault_code_resolver,
                                              const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
-                                             const std::string & logger, const ReclassifyAuditFn & audit);
+                                             const std::string & logger, const ReclassifyAuditFn & audit,
+                                             bool * skipped = nullptr);
 
 /// Logs one warning per fault code that holds an active (not CLEARED) record stored under the other
 /// identity than the code is configured for: a shared record of a per_source code, or a per-source record
 /// of a shared one. Stored records keep the identity they were written with; new reports use the
 /// configured one. Storage that is unreachable skips it with a warning.
-void warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
+/// Returns false when storage was unavailable for this check.
+bool warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
                                     LogSink & sink, const std::string & logger);
 
 }  // namespace ros2_medkit_fault_manager::core

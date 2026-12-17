@@ -57,7 +57,7 @@ struct CorePluginContextWiring {
 /// `PluginManager::set_context()`. It is a `RosPluginContext` so that `as_ros_plugin_context()` stays valid for every
 /// plugin, and its `node()` is null: a plugin that needs ROS checks for it. The ROS 2 node derives from this class and
 /// overrides only `node()`.
-class CorePluginContext : public RosPluginContext {
+class CorePluginContext : public RosPluginContext, public FaultAggregationContext {
  public:
   /// `services` may be null: entity queries then answer nothing, locks answer "disabled", and capabilities and
   /// samplers still work.
@@ -80,6 +80,8 @@ class CorePluginContext : public RosPluginContext {
   std::vector<SovdEntityType> entity_types_of(const std::string & id) const override;
   std::vector<PluginEntityInfo> get_child_apps(const std::string & component_id) const override;
   nlohmann::json list_entity_faults(const std::string & entity_id) const override;
+  nlohmann::json list_entity_faults_with_metadata(SovdEntityType type, const std::string & id,
+                                                  nlohmann::json & metadata) const override;
   std::optional<PluginEntityInfo> validate_entity_for_route(const PluginRequest & req, PluginResponse & res,
                                                             const std::string & entity_id) const override;
   void register_capability(SovdEntityType entity_type, const std::string & capability_name) override;

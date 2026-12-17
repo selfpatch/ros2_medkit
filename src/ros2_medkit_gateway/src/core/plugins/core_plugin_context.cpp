@@ -38,6 +38,28 @@ namespace ros2_medkit_gateway {
 
 namespace {
 
+void append_peer_faults(nlohmann::json & faults, nlohmann::json & items) {
+  for (auto & item : items) {
+    // An OPC UA projection names the code "code". Expose the manager's
+    // "fault_code" to downstream plugins while preserving the original fields.
+    const auto code = item.find("code");
+    if (!item.contains("fault_code") && code != item.end() && code->is_string()) {
+      item["fault_code"] = *code;
+    }
+    faults.push_back(std::move(item));
+  }
+}
+
+void append_peer_failures(nlohmann::json & metadata, const AggregationManager::FanOutResult & result) {
+  metadata["partial"] = true;
+  for (const auto & peer : result.failed_peers) {
+    metadata["failed_peers"].push_back(peer);
+  }
+  for (const auto & failure : result.peer_failures) {
+    metadata["peer_failures"].push_back({{"peer", failure.peer}, {"reason", failure.reason}});
+  }
+}
+
 /// Map a SovdEntityType to the plural URL path segment used in the REST API.
 /// Returns empty string for SERVER/UNKNOWN (no faults collection on those).
 std::string entity_type_to_url_segment(SovdEntityType type) {
@@ -223,6 +245,14 @@ nlohmann::json CorePluginContext::list_entity_faults(const std::string & entity_
 
 nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity_type,
                                                            const std::string & entity_id) const {
+  nlohmann::json metadata;
+  return list_entity_faults_with_metadata(entity_type, entity_id, metadata);
+}
+
+nlohmann::json CorePluginContext::list_entity_faults_with_metadata(SovdEntityType entity_type,
+                                                                   const std::string & entity_id,
+                                                                   nlohmann::json & metadata) const {
+  metadata = nlohmann::json::object();
   if (!services_) {
     return nlohmann::json::array();
   }
@@ -233,7 +263,9 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
 
   nlohmann::json local_faults = nlohmann::json::array();
 
-  if (wiring_.fault_manager && wiring_.fault_manager->is_available()) {
+  if (wiring_.fault_manager) {
+    // The checked list can already answer before the write services are discovered.
+    // Use this call's outcome, independent of aggregate readiness.
     // Mirror the HTTP per-entity fault handler: fetch all faults, then scope
     // them to the entity's resolved App-FQN set (APP -> itself, COMPONENT ->
     // hosted apps, AREA -> descendant apps, FUNCTION -> host apps) via the
@@ -241,7 +273,11 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
     // object; this method's contract is a bare array, so extract and filter
     // the inner array.
     auto result = wiring_.fault_manager->list_faults("");
-    if (result.success && result.data.contains("faults") && result.data["faults"].is_array()) {
+    if (!result.success) {
+      // Manager-backed providers must not project a failed read as zero matches.
+      return nlohmann::json{{"error_code", ERR_SERVICE_UNAVAILABLE}, {"message", "Fault storage unavailable"}};
+    }
+    if (result.data.contains("faults") && result.data["faults"].is_array()) {
       const auto & cache = services_->entity_cache();
       const auto source_fqns = faults::resolve_entity_source_fqns(cache, entity_type, entity_id);
       local_faults = faults::filter_faults_by_sources(result.data["faults"], source_fqns);
@@ -277,11 +313,10 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
     for (const auto & [peer_path, peers] : peers_by_path) {
       auto fan_result = agg->fan_out_get(peer_path, "", &peers);
       if (fan_result.merged_items.is_array()) {
-        for (const auto & item : fan_result.merged_items) {
-          local_faults.push_back(item);
-        }
+        append_peer_faults(local_faults, fan_result.merged_items);
       }
       if (fan_result.is_partial) {
+        append_peer_failures(metadata, fan_result);
         if (wiring_.warn) {
           wiring_.warn("list_entity_faults('" + entity_id + "'): partial peer fan-out, " +
                        std::to_string(fan_result.failed_peers.size()) + " peer(s) failed");
@@ -290,6 +325,9 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
     }
   }
 
+  if (local_faults.empty() && metadata.value("partial", false)) {
+    return nlohmann::json{{"error_code", ERR_SERVICE_UNAVAILABLE}, {"message", "Peer faults unavailable"}};
+  }
   return local_faults;
 }
 
@@ -557,11 +595,13 @@ IntrospectionInput CorePluginContext::get_entity_snapshot() const {
 nlohmann::json CorePluginContext::list_all_faults() const {
   nlohmann::json response = nlohmann::json::object();
 
-  if (wiring_.fault_manager && wiring_.fault_manager->is_available()) {
+  if (wiring_.fault_manager) {
     auto result = wiring_.fault_manager->list_faults("");
-    if (result.success) {
-      response = result.data;
+    if (!result.success) {
+      // Peer items cannot stand in for the local faults we failed to read.
+      return nlohmann::json{{"error_code", ERR_SERVICE_UNAVAILABLE}, {"message", "Fault storage unavailable"}};
     }
+    response = std::move(result.data);
   }
 
   // Fan-out to peer gateways: fetch all faults from /api/v1/faults on each peer.
@@ -577,11 +617,15 @@ nlohmann::json CorePluginContext::list_all_faults() const {
       if (!response.contains("faults") || !response["faults"].is_array()) {
         response["faults"] = nlohmann::json::array();
       }
-      for (const auto & item : fan_result.merged_items) {
-        response["faults"].push_back(item);
-      }
+      append_peer_faults(response["faults"], fan_result.merged_items);
     }
     if (fan_result.is_partial) {
+      append_peer_failures(response["x-medkit"], fan_result);
+      if (!response.contains("faults") || response["faults"].empty()) {
+        response = {{"error_code", ERR_SERVICE_UNAVAILABLE},
+                    {"message", "Peer faults unavailable"},
+                    {"x-medkit", response["x-medkit"]}};
+      }
       if (wiring_.warn) {
         wiring_.warn("list_all_faults: partial peer fan-out, " + std::to_string(fan_result.failed_peers.size()) +
                      " peer(s) failed");

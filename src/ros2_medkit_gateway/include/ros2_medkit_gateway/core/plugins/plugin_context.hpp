@@ -48,6 +48,15 @@ struct PluginEntityInfo {
   std::string fqn;             ///< Fully qualified ROS 2 node name
 };
 
+/// Optional aggregation information for providers that resolve detail from a list.
+/// A separate interface keeps the released PluginContext vtable unchanged.
+class FaultAggregationContext {
+ public:
+  virtual ~FaultAggregationContext() = default;
+  virtual nlohmann::json list_entity_faults_with_metadata(SovdEntityType type, const std::string & id,
+                                                          nlohmann::json & metadata) const = 0;
+};
+
 /**
  * @brief Middleware-neutral context interface for plugins.
  *
@@ -104,8 +113,9 @@ class PluginContext {
   // ---- Fault access ----
 
   /// List faults for a given entity. Returns JSON array of fault objects.
-  /// Empty array if entity has no faults or fault manager is unavailable. When
-  /// more than one entity holds the id, returns an error object instead:
+  /// Empty if the entity has no faults or no fault manager is configured. An
+  /// unavailable manager or failed read returns an object with error_code "service-unavailable".
+  /// When more than one entity holds the id, returns an error object instead:
   /// {"error_code": "invalid-parameter", "message": ..., "entity_types": [...]}
   /// (prefer list_entity_faults(type, id)).
   [[deprecated("name the entity type: list_entity_faults(type, id)")]] virtual nlohmann::json
@@ -115,6 +125,16 @@ class PluginContext {
   /// does.
   nlohmann::json list_entity_faults(SovdEntityType entity_type, const std::string & entity_id) const {
     return list_entity_faults_typed(entity_type, entity_id);
+  }
+
+  /// Keep successful records when a peer fails, but never infer absence
+  /// from an incomplete list. Metadata follows the HTTP x-medkit format.
+  nlohmann::json list_entity_faults(SovdEntityType type, const std::string & id, nlohmann::json & metadata) const {
+    metadata = nlohmann::json::object();
+    if (const auto * aggregated = dynamic_cast<const FaultAggregationContext *>(this)) {
+      return aggregated->list_entity_faults_with_metadata(type, id, metadata);
+    }
+    return list_entity_faults(type, id);
   }
 
   // ---- HTTP handler utilities (for entity-scoped routes) ----
@@ -259,7 +279,8 @@ class PluginContext {
   // ---- All-faults access ----
 
   /// List all faults across all entities. Returns JSON with "faults" array.
-  /// Empty object if fault manager is unavailable.
+  /// No configured source yields an empty object. A failed local read returns
+  /// an error_code and message instead of an empty or peer-only list.
   virtual nlohmann::json list_all_faults() const {
     return nlohmann::json::object();
   }

@@ -57,14 +57,21 @@ int main(int argc, char * argv[]) {
       rclcpp::install_signal_handlers() && pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr) == 0;
   if (handling_signals) {
     executor->spin();
+    // Keep a second signal from interrupting teardown once the handlers are uninstalled.
+    if (pthread_sigmask(SIG_BLOCK, &shutdown_signals, nullptr) != 0) {
+      fprintf(stderr, "[fault_manager] Could not block SIGINT and SIGTERM during shutdown\n");
+    }
   } else {
     RCLCPP_FATAL(logger, "Could not install the SIGINT and SIGTERM handlers");
   }
+
+  // spin() can return while the signal thread is still unregistering rosout types.
+  // Join it before service destructors touch the same node type cache.
+  rclcpp::shutdown();
 
   // The executor goes before the node it holds.
   executor->remove_node(node);
   executor.reset();
   node.reset();
-  rclcpp::shutdown();
   return handling_signals ? 0 : 1;
 }

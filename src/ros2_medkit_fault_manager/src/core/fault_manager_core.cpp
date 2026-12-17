@@ -181,7 +181,7 @@ std::optional<FaultId> FaultManagerCore::resolve_target(const std::string & faul
 
 std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string & fault_code,
                                                                const std::string & source_id, std::string & error,
-                                                               bool * not_found) {
+                                                               bool * not_found, bool * storage_failed) {
   error.clear();
 
   try {
@@ -262,6 +262,9 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
     return candidates.front();
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, config_.logger_name, "Failed to connect with the fault storage server: %s", e.what());
+    if (storage_failed) {
+      *storage_failed = true;
+    }
     error = storage_unavailable(e);
     return std::nullopt;
   }
@@ -1074,6 +1077,7 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
     entries = storage_->list_fault_entries(query.filter_by_severity, query.severity, query.statuses);
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
+    outcome.storage_unavailable = true;
     return outcome;
   }
 
@@ -1156,13 +1160,15 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code, const std::st
   const auto unavailable = [&](const FaultStorage::IgnorableConnectionException & e) {
     logf(log_, LogLevel::kWarn, logger, "Failed to connect with the fault storage server: %s", e.what());
     detail.success = false;
+    detail.storage_unavailable = true;
     detail.error_message = storage_unavailable(e);
     return detail;
   };
 
   // Which record
   std::string resolve_error;
-  const auto target = resolve_target_locked(code, source_id, resolve_error, &detail.not_found);
+  const auto target =
+      resolve_target_locked(code, source_id, resolve_error, &detail.not_found, &detail.storage_unavailable);
   if (!target) {
     detail.error_message = resolve_error;
     return detail;

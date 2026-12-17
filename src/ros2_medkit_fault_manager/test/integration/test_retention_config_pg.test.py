@@ -37,6 +37,7 @@ import launch_testing.actions
 import launch_testing.util
 import psycopg2
 import rclpy
+from ros2_medkit_msgs.srv import GetFaultChecked, GetFaultManagerStatus, ListFaultsChecked
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -469,6 +470,64 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.assertEqual(self.own_status(), 'CLEARED',
                              'a confirmation committed before the clear raised the fault again:\n'
                              + '\n'.join(lines[-40:]))
+
+    def test_storage_probe_releases_executor_while_fault_table_is_locked(self):
+        def status():
+            return self.client.call_node_service(
+                GetFaultManagerStatus, 'get_status', GetFaultManagerStatus.Request())
+
+        self.proxy.accept_connections()
+        with self.fm_run():
+            self.assertTrue(status().connected)
+            locker = psycopg2.connect(self.direct_url)
+            try:
+                with locker.cursor() as cur:
+                    cur.execute('LOCK TABLE faults IN ACCESS EXCLUSIVE MODE')
+                blocked = status()
+                self.assertFalse(blocked.connected)
+                self.assertEqual(blocked.last_error, 'read_failed')
+                # A parameter request must complete while the lock is still held.
+                self.client.sync_with_fault_manager()
+            finally:
+                locker.close()
+            self.assertTrue(status().connected)
+
+    def test_storage_status_recovers_without_forgetting_skipped_startup_work(self):
+        def status():
+            return self.client.call_node_service(
+                GetFaultManagerStatus, 'get_status', GetFaultManagerStatus.Request())
+
+        def get_missing():
+            return self.client.call_node_service(
+                GetFaultChecked, 'get_fault_checked', GetFaultChecked.Request(fault_code='NONE'))
+
+        with self.fm_run():
+            down = status()
+            self.assertFalse(down.connected)
+            self.assertEqual(down.storage_type, 'postgres')
+            self.assertTrue(down.near_miss_trim_skipped)
+            self.assertTrue(down.healed_reclassification_skipped)
+            self.assertTrue(down.identity_check_skipped)
+            self.assertIn(down.last_connection_error, ('connection_failed', 'connection_refused'))
+            self.assertNotIn(self.database, str(down))
+            listing = self.client.call_node_service(
+                ListFaultsChecked, 'list_faults_checked', ListFaultsChecked.Request())
+            self.assertFalse(listing.success)
+            detail = get_missing()
+            self.assertFalse(detail.success)
+            self.assertTrue(detail.storage_unavailable)
+            self.assertEqual(detail.error_message, 'Fault storage unavailable')
+
+            self.proxy.accept_connections()
+            self.assertTrue(poll(lambda: status().connected, interval=0.5))
+            up = status()
+            self.assertTrue(up.near_miss_trim_skipped)
+            self.assertTrue(up.healed_reclassification_skipped)
+            self.assertTrue(up.identity_check_skipped)
+            self.assertTrue(up.last_connection_error)
+            detail = get_missing()
+            self.assertFalse(detail.success)
+            self.assertFalse(detail.storage_unavailable)
 
     def test_storage_check_skipped_while_the_server_is_unreachable(self):
         self.proxy.accept_connections()

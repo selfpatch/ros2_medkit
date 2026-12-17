@@ -26,14 +26,7 @@ using json = nlohmann::json;
 /// Which layer failed a fault-management call. Meaningful only when the
 /// outcome's `success` is false.
 ///
-/// The distinction is structural, not textual. A transport knows for a fact
-/// whether it obtained an answer from the fault manager, and that is the only
-/// thing that separates a server-side failure from a client-side one: a fault
-/// manager that answered and declined is healthy, and the request is what was
-/// at fault, however the refusal happens to be worded. Reading the words
-/// instead cannot make that call - the message is prose the fault manager is
-/// free to change, and any wording a matcher did not anticipate is
-/// indistinguishable from an outage.
+/// The checked service reports storage failures independently of message wording.
 enum class FaultFailure : uint8_t {
   /// The fault manager answered and declined: no such fault, a code it will
   /// not accept, or a fault outside the requested scope. A client error.
@@ -45,6 +38,10 @@ enum class FaultFailure : uint8_t {
   /// server-side, but the fault manager is running: a caller must not act as
   /// if there were no fault manager, as it may for `Unavailable`.
   TimedOut,
+  /// The manager answered but could not read its store. Ownership is unknown.
+  StorageUnavailable,
+  /// A manager is present but its checked list is missing. It may still own records.
+  MissingCheckedService,
 };
 
 /// Outcome of a fault-management operation that returns JSON. `data` carries
@@ -53,7 +50,7 @@ enum class FaultFailure : uint8_t {
 ///
 /// `failure` defaults to `Declined` so that a producer which reports a failure
 /// without classifying it cannot manufacture a server error: 503 has to be
-/// asked for, and only a transport that failed to get an answer asks.
+/// asked for by the transport.
 struct FaultResult {
   bool success;
   json data;

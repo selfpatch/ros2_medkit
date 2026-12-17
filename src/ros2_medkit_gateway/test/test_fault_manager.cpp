@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -24,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include <medkit_test/wait_until.hpp>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -37,10 +39,11 @@
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
-#include "ros2_medkit_msgs/srv/get_fault.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_checked.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_manager_status.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
-#include "ros2_medkit_msgs/srv/list_faults.hpp"
+#include "ros2_medkit_msgs/srv/list_faults_checked.hpp"
 
 using namespace std::chrono_literals;
 using ros2_medkit_gateway::FaultFailure;
@@ -50,10 +53,10 @@ using ros2_medkit_gateway::ResourceChangeNotifier;
 using ros2_medkit_gateway::SovdEntityType;
 using ros2_medkit_gateway::TriggerFaultSubscriber;
 using ros2_medkit_msgs::srv::ClearFault;
-using ros2_medkit_msgs::srv::GetFault;
+using ros2_medkit_msgs::srv::GetFaultChecked;
 using ros2_medkit_msgs::srv::GetRosbag;
 using ros2_medkit_msgs::srv::GetSnapshots;
-using ros2_medkit_msgs::srv::ListFaults;
+using ros2_medkit_msgs::srv::ListFaultsChecked;
 
 class FaultManagerTest : public ::testing::Test {
  protected:
@@ -776,8 +779,7 @@ TEST_F(FaultManagerTest, GetRosbagNotFound) {
 // against the live transport, because a mapping that is only tested against a
 // hand-set flag would not notice the transport ceasing to set it.
 
-// No fault manager on the graph: no answer was obtained, so this is the one
-// case that is genuinely the server's failure and must stay 503-worthy.
+// A missing service is also a server failure.
 // @verifies REQ_INTEROP_013
 TEST_F(FaultManagerTest, GetFaultWithNoServiceReportsUnavailable) {
   FaultManager fault_manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
@@ -796,9 +798,9 @@ TEST_F(FaultManagerTest, GetFaultWithNoServiceReportsUnavailable) {
 // substring match for "not found" would have caught.
 // @verifies REQ_INTEROP_013
 TEST_F(FaultManagerTest, GetFaultRefusedByTheStoreReportsDeclined) {
-  auto service = node_->create_service<GetFault>(
-      "/fault_manager/get_fault",
-      [](const std::shared_ptr<GetFault::Request> & /*request*/, const std::shared_ptr<GetFault::Response> & response) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [](const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                             const std::shared_ptr<GetFaultChecked::Response> & response) {
         response->success = false;
         response->error_message = "fault_code contains invalid character '~'";
       });
@@ -829,9 +831,10 @@ TEST_F(FaultManagerTest, GetFaultRefusedByTheStoreReportsDeclined) {
 // @verifies REQ_INTEROP_013
 TEST_F(FaultManagerTest, GetFaultSendsTheOwningSourceInTheRequest) {
   std::string received_source;
-  auto service = node_->create_service<GetFault>(
-      "/fault_manager/get_fault", [&received_source](const std::shared_ptr<GetFault::Request> & request,
-                                                     const std::shared_ptr<GetFault::Response> & response) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked",
+      [&received_source](const std::shared_ptr<GetFaultChecked::Request> & request,
+                         const std::shared_ptr<GetFaultChecked::Response> & response) {
         received_source = request->source_id;
         response->success = true;
         response->fault.fault_code = request->fault_code;
@@ -919,9 +922,10 @@ TEST_F(FaultManagerTest, GetRosbagSendsTheOwningSourceInTheRequest) {
 // records as there are sources reporting it - the ambiguity the per-record
 // identity exists to remove, reintroduced one layer up.
 TEST_F(FaultManagerTest, MutedFaultEntriesNameTheRecordTheyDescribe) {
-  auto service = node_->create_service<ListFaults>(
-      "/fault_manager/list_faults",
-      [](const std::shared_ptr<ListFaults::Request> & /*request*/, const std::shared_ptr<ListFaults::Response> & res) {
+  auto service = node_->create_service<ListFaultsChecked>(
+      "/fault_manager/list_faults_checked", [](const std::shared_ptr<ListFaultsChecked::Request> & /*request*/,
+                                               const std::shared_ptr<ListFaultsChecked::Response> & res) {
+        res->success = true;
         ros2_medkit_msgs::msg::MutedFaultInfo muted;
         muted.fault_code = "SHARED_SYMPTOM";
         muted.root_cause_code = "ROOT";
@@ -956,9 +960,10 @@ TEST_F(FaultManagerTest, MutedFaultEntriesNameTheRecordTheyDescribe) {
 // A cluster of a per_source code lists one entry per record, so its codes repeat: the owners say
 // which record each entry is, and which record represents the cluster.
 TEST_F(FaultManagerTest, ClusterEntriesNameTheirRecords) {
-  auto service = node_->create_service<ListFaults>(
-      "/fault_manager/list_faults",
-      [](const std::shared_ptr<ListFaults::Request> & /*request*/, const std::shared_ptr<ListFaults::Response> & res) {
+  auto service = node_->create_service<ListFaultsChecked>(
+      "/fault_manager/list_faults_checked", [](const std::shared_ptr<ListFaultsChecked::Request> & /*request*/,
+                                               const std::shared_ptr<ListFaultsChecked::Response> & res) {
+        res->success = true;
         ros2_medkit_msgs::msg::ClusterInfo cluster;
         cluster.cluster_id = "storm_1";
         cluster.rule_id = "storm";
@@ -984,6 +989,87 @@ TEST_F(FaultManagerTest, ClusterEntriesNameTheirRecords) {
   EXPECT_EQ(entry["fault_codes"], nlohmann::json::array({"CLP_STORM", "CLP_STORM"}));
   EXPECT_EQ(entry["fault_owners"], nlohmann::json::array({"/a", "/b"}));
   EXPECT_EQ(entry["representative_owner"], "/b");
+}
+
+// Even a reply with misleading wording must take the storage failure path.
+TEST_F(FaultManagerTest, GetFaultStorageFailureReportsUnavailable) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [](const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                             const std::shared_ptr<GetFaultChecked::Response> & response) {
+        response->storage_unavailable = true;
+        response->error_message = "Fault not found: driver details";
+      });
+
+  start_spinning();
+  FaultManager fault_manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  const auto result = fault_manager.get_fault_with_env("STORED");
+  stop_spinning();
+
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.failure, FaultFailure::StorageUnavailable);
+  EXPECT_EQ(result.error_message, "Fault storage unavailable");
+}
+
+TEST_F(FaultManagerTest, StorageStatusBoundsSlowProbesAndSkipsBusyExecutor) {
+  using Status = ros2_medkit_msgs::srv::GetFaultManagerStatus;
+  std::atomic<bool> stall{false};
+  std::promise<void> release_probe;
+  std::promise<void> release_detail;
+  std::promise<void> detail_started;
+  auto started = detail_started.get_future();
+  auto status_service = node_->create_service<Status>(
+      "/fault_manager/get_status",
+      [&stall, ready = release_probe.get_future().share()](const std::shared_ptr<Status::Request> & /*request*/,
+                                                           const std::shared_ptr<Status::Response> & response) {
+        if (stall.load()) {
+          ready.wait_for(2s);
+        }
+        response->storage_type = "memory";
+        response->connected = true;
+      });
+  auto detail_service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [&detail_started, ready = release_detail.get_future().share()](
+                                              const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                              const std::shared_ptr<GetFaultChecked::Response> & /*response*/) {
+        detail_started.set_value();
+        ready.wait_for(2s);
+      });
+  start_spinning();
+  FaultManager manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  const auto healthy = [&manager]() {
+    return medkit_test::wait_until(
+        [&manager]() {
+          const auto status = manager.storage_status();
+          return status && status->value("status", "") == "healthy";
+        },
+        5s);
+  };
+  // Establish both directions of DDS discovery before measuring a call.
+  EXPECT_TRUE(healthy());
+  stall.store(true);
+  auto before = std::chrono::steady_clock::now();
+  const auto timed_out = manager.storage_status();
+  EXPECT_LT(std::chrono::steady_clock::now() - before, 1s);
+  release_probe.set_value();
+  EXPECT_TRUE(healthy());
+
+  auto detail = std::async(std::launch::async, [&manager]() {
+    return manager.get_fault_with_env("BUSY");
+  });
+  EXPECT_EQ(started.wait_for(5s), std::future_status::ready);
+  before = std::chrono::steady_clock::now();
+  const auto busy = manager.storage_status();
+  EXPECT_LT(std::chrono::steady_clock::now() - before, 1s);
+  release_detail.set_value();
+  detail.get();
+  EXPECT_TRUE(healthy());
+  stop_spinning();
+
+  ASSERT_TRUE(timed_out);
+  EXPECT_EQ(timed_out->at("status"), "degraded");
+  EXPECT_EQ(timed_out->at("last_error"), "status_timeout");
+  ASSERT_TRUE(busy);
+  EXPECT_EQ(busy->at("status"), "unknown");
 }
 
 int main(int argc, char ** argv) {

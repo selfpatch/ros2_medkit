@@ -25,7 +25,7 @@
 // the route still answers 2xx with the record untouched.
 //
 // The fault manager is a stub service on a second node, the same shape
-// test_fault_manager.cpp uses. It answers ListFaults the way the real one
+// test_fault_manager.cpp uses. It answers ListFaultsChecked the way the real one
 // does: a muted record is left out unless the listing asks for muted records,
 // and then it is also named in `muted_faults`. The plugin is a mock
 // FaultProvider added to the node's own PluginManager.
@@ -66,9 +66,9 @@
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_msgs/msg/muted_fault_info.hpp"
 #include "ros2_medkit_msgs/srv/clear_fault.hpp"
-#include "ros2_medkit_msgs/srv/get_fault.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_checked.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
-#include "ros2_medkit_msgs/srv/list_faults.hpp"
+#include "ros2_medkit_msgs/srv/list_faults_checked.hpp"
 #include "ros2_medkit_msgs/srv/list_rosbags.hpp"
 
 using json = nlohmann::json;
@@ -90,9 +90,9 @@ using ros2_medkit_gateway::dto::FaultListResult;
 using ros2_medkit_gateway::handlers::BulkDataHandlers;
 using ros2_medkit_gateway::handlers::FaultHandlers;
 using ros2_medkit_gateway::handlers::HandlerContext;
-using ros2_medkit_msgs::srv::GetFault;
+using ros2_medkit_msgs::srv::GetFaultChecked;
 using ros2_medkit_msgs::srv::GetRosbag;
-using ros2_medkit_msgs::srv::ListFaults;
+using ros2_medkit_msgs::srv::ListFaultsChecked;
 using ros2_medkit_msgs::srv::ListRosbags;
 
 namespace {
@@ -106,7 +106,7 @@ constexpr int64_t kCapturedAtNs = 1'700'000'000'000'000'000;
 
 /// Records the (entity_id, fault_code, owner) triple of every clear it is asked
 /// for, which is the whole point of the fixture.
-class RecordingFaultPlugin : public GatewayPlugin, public FaultProvider {
+class RecordingFaultPlugin : public GatewayPlugin, public ros2_medkit_gateway::ManagerBackedFaultProvider {
  public:
   struct ClearCall {
     std::string entity_id;
@@ -127,6 +127,10 @@ class RecordingFaultPlugin : public GatewayPlugin, public FaultProvider {
   }
   tl::expected<FaultDetailResult, FaultProviderErrorInfo> get_fault(const std::string & /*entity_id*/,
                                                                     const std::string & code) override {
+    if (code != kCode) {
+      return tl::make_unexpected(
+          FaultProviderErrorInfo{ros2_medkit_gateway::FaultProviderError::FaultNotFound, "Missing DTC", 404});
+    }
     return FaultDetailResult{json{{"code", code}}};
   }
   // The gateway clears through clear_fault_record, so a call landing here means
@@ -149,6 +153,11 @@ class RecordingFaultPlugin : public GatewayPlugin, public FaultProvider {
   std::vector<ClearCall> clears;
   json listed_items_ = json::array();
   /// Set by a test in which any clear reaching the provider is itself the defect.
+  bool uses_fault_manager() const noexcept override {
+    return manager_backed;
+  }
+
+  bool manager_backed = false;
   bool fail_if_called = false;
 };
 
@@ -252,10 +261,15 @@ class PluginClearOwnerTest : public ::testing::Test {
 
     store_ = std::make_shared<rclcpp::Node>("pco_store_" + std::to_string(test_id));
     const std::string base = "/" + ns_ + "/fault_manager/";
-    list_srv_ = store_->create_service<ListFaults>(
-        base + "list_faults",
-        [this](const std::shared_ptr<ListFaults::Request> & req, const std::shared_ptr<ListFaults::Response> & res) {
+    list_srv_ = store_->create_service<ListFaultsChecked>(
+        base + "list_faults_checked", [this](const std::shared_ptr<ListFaultsChecked::Request> & req,
+                                             const std::shared_ptr<ListFaultsChecked::Response> & res) {
           std::lock_guard<std::mutex> lock(store_mutex_);
+          if (storage_failed_.load()) {
+            res->error_message = "driver details";
+            return;
+          }
+          res->success = true;
           last_include_muted_.store(req->include_muted);
           res->faults = stored_faults_;
           res->muted_count = static_cast<uint32_t>(muted_faults_.size());
@@ -275,9 +289,9 @@ class PluginClearOwnerTest : public ::testing::Test {
             }
           }
         });
-    get_srv_ =
-        store_->create_service<GetFault>(base + "get_fault", [this](const std::shared_ptr<GetFault::Request> & req,
-                                                                    const std::shared_ptr<GetFault::Response> & res) {
+    get_srv_ = store_->create_service<GetFaultChecked>(
+        base + "get_fault_checked", [this](const std::shared_ptr<GetFaultChecked::Request> & req,
+                                           const std::shared_ptr<GetFaultChecked::Response> & res) {
           std::lock_guard<std::mutex> lock(store_mutex_);
           get_requests_.emplace_back(req->fault_code, req->source_id);
           for (const auto * list : {&stored_faults_, &muted_faults_}) {
@@ -486,7 +500,7 @@ class PluginClearOwnerTest : public ::testing::Test {
   }
 
   bool wait_for_store(std::chrono::milliseconds timeout = 5s) {
-    auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
+    auto probe = store_->create_client<ListFaultsChecked>("/" + ns_ + "/fault_manager/list_faults_checked");
     return medkit_test::wait_until(
         [&] {
           return probe->service_is_ready();
@@ -517,6 +531,33 @@ class PluginClearOwnerTest : public ::testing::Test {
     return get_requests_;
   }
 
+  void expect_clears_unavailable(const RecordingFaultPlugin * plugin) {
+    RoutedRequest per_code(component_fault_path(), kComponentFaultPattern);
+    ASSERT_TRUE(per_code.matched());
+    auto one = handlers_->clear_fault(ros2_medkit_gateway::http::TypedRequest(per_code.raw()));
+    ASSERT_FALSE(one.has_value());
+    EXPECT_EQ(one.error().http_status, 503);
+
+    RoutedRequest bulk(std::string("/api/v1/components/") + kComponent + "/faults",
+                       R"(/api/v1/components/([^/]+)/faults)");
+    ASSERT_TRUE(bulk.matched());
+    auto all = handlers_->clear_all_faults(ros2_medkit_gateway::http::TypedRequest(bulk.raw()));
+    ASSERT_FALSE(all.has_value());
+    EXPECT_EQ(all.error().http_status, 503);
+    EXPECT_TRUE(plugin->clears.empty());
+  }
+
+  void remove_checked_list() {
+    list_srv_.reset();
+    auto probe = store_->create_client<ListFaultsChecked>("/" + ns_ + "/fault_manager/list_faults_checked");
+    ASSERT_TRUE(medkit_test::wait_until(
+        [&] {
+          return !probe->service_is_ready();
+        },
+        5s, 20ms))
+        << "ListFaultsChecked is still discoverable";
+  }
+
   static std::string component_fault_path() {
     return std::string("/api/v1/components/") + kComponent + "/faults/" + kCode;
   }
@@ -532,14 +573,15 @@ class PluginClearOwnerTest : public ::testing::Test {
   std::filesystem::path bag_dir_;
   std::shared_ptr<GatewayNode> node_;
   std::shared_ptr<rclcpp::Node> store_;
-  rclcpp::Service<ListFaults>::SharedPtr list_srv_;
-  rclcpp::Service<GetFault>::SharedPtr get_srv_;
+  rclcpp::Service<ListFaultsChecked>::SharedPtr list_srv_;
+  rclcpp::Service<GetFaultChecked>::SharedPtr get_srv_;
   rclcpp::Service<ros2_medkit_msgs::srv::ClearFault>::SharedPtr clear_srv_;
   rclcpp::Service<GetRosbag>::SharedPtr rosbag_srv_;
   rclcpp::Service<ListRosbags>::SharedPtr list_rosbags_srv_;
   std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
   std::thread spin_;
 
+  std::atomic<bool> storage_failed_{false};
   std::mutex store_mutex_;
   std::vector<ros2_medkit_msgs::msg::Fault> stored_faults_;
   std::vector<ros2_medkit_msgs::msg::Fault> muted_faults_;
@@ -570,6 +612,37 @@ class PluginClearOwnerTest : public ::testing::Test {
     cache.update_all({}, {c}, {a, b}, {});
   }
 };
+
+// @verifies REQ_INTEROP_014
+TEST_F(PluginClearOwnerTest, ProjectedPeerDetailRequiresASuccessfulLocalLookup) {
+  auto * plugin = seed_topology();
+  plugin->manager_backed = true;
+  // Only the projection has this code, as on a merged component whose peer reported it.
+  plugin->listed_items_ = json::array({json{{"code", kCode}}});
+  ASSERT_TRUE(wait_for_store());
+  RoutedRequest req(component_fault_path(), kComponentFaultPattern, "GET");
+  ASSERT_TRUE(req.matched());
+  ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+  auto peer = handlers_->get_fault(typed);
+  ASSERT_TRUE(peer.has_value()) << peer.error().message;
+
+  storage_failed_.store(true);
+  auto failed = handlers_->get_fault(typed);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().http_status, 503);
+}
+
+// @verifies REQ_INTEROP_014, REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, UnreadableOwnersBlockBothPluginClears) {
+  auto * plugin = seed_topology();
+  plugin->listed_items_ = json::array({json{{"code", kCode}}});
+  plugin->fail_if_called = true;
+  store_record(kCode, kHostedApp);
+  ASSERT_TRUE(wait_for_store());
+  storage_failed_.store(true);
+
+  expect_clears_unavailable(plugin);
+}
 
 // A component owns the records its hosted apps reported. The clear the plugin
 // receives has to name that app, because that is the record the gateway
@@ -710,34 +783,41 @@ TEST_F(PluginClearOwnerTest, ResolutionClearsAnUnmutedRecordWithItsOwner) {
   EXPECT_EQ(cleared[0].second, kHostedApp);
 }
 
-// The plugin clear reads the fault manager to learn which record the code
-// names. When that read fails the route cannot tell a record the fault manager
-// holds from a plugin-internal one, so it must not guess: calling the provider
-// with an empty owner answered 2xx while the record stayed untouched.
-// @verifies REQ_INTEROP_015
-TEST_F(PluginClearOwnerTest, PluginClearGoesToTheProviderWhenTheFaultManagerDoesNotAnswer) {
+// A manager that only exposes older services may own the record. The plugin
+// cannot safely clear it without the owner and lock checks.
+// @verifies REQ_INTEROP_014, REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, MissingCheckedListBlocksClearsWithManagerPresent) {
   auto * plugin = seed_topology();
+  plugin->listed_items_ = json::array({json{{"code", kCode}}});
+  plugin->fail_if_called = true;
   store_record(kCode, kHostedApp);
   ASSERT_TRUE(wait_for_store());
-  // Take ListFaults away and wait until the graph agrees it is gone, so the
-  // call below fails on the read and not on a race with the service teardown.
-  list_srv_.reset();
-  auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
-  ASSERT_TRUE(medkit_test::wait_until(
-      [&] {
-        return !probe->service_is_ready();
-      },
-      5s, 20ms))
-      << "ListFaults is still discoverable";
+  remove_checked_list();
+  expect_clears_unavailable(plugin);
+}
+
+// @verifies REQ_INTEROP_014, REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, IndependentProviderResolvesDetailAndClearWithoutManager) {
+  auto * plugin = seed_topology();
+  get_srv_.reset();
+  clear_srv_.reset();
+  rosbag_srv_.reset();
+  list_rosbags_srv_.reset();
+  remove_checked_list();
 
   RoutedRequest req(component_fault_path(), kComponentFaultPattern);
   ASSERT_TRUE(req.matched());
   ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+  auto found = handlers_->get_fault(typed);
+  ASSERT_TRUE(found.has_value()) << found.error().message;
+
+  RoutedRequest missing(std::string("/api/v1/components/") + kComponent + "/faults/UNKNOWN", kComponentFaultPattern);
+  ASSERT_TRUE(missing.matched());
+  auto absent = handlers_->get_fault(ros2_medkit_gateway::http::TypedRequest(missing.raw()));
+  ASSERT_FALSE(absent.has_value());
+  EXPECT_EQ(absent.error().http_status, 404);
 
   auto result = handlers_->clear_fault(typed);
-
-  // No fault manager answers, so no store holds the code the route could see: the code is the
-  // plugin's own, as on a gateway with no fault manager, and goes with an empty owner.
   ASSERT_TRUE(result.has_value()) << result.error().message;
   ASSERT_EQ(plugin->clears.size(), 1u);
   EXPECT_EQ(plugin->clears[0].owner, "");
@@ -771,7 +851,7 @@ TEST_F(PluginClearOwnerTest, BulkClearSendsTheStoredOwnerOfASharedRecord) {
 }
 
 // The positive control for the case above, on the same fixture and the same
-// stub: with ListFaults answering, the same request reaches the provider with
+// stub: with ListFaultsChecked answering, the same request reaches the provider with
 // the owner the gateway resolved. So the silence above is the route refusing,
 // not a harness that never reaches the provider.
 // @verifies REQ_INTEROP_015
@@ -1006,6 +1086,36 @@ TEST_F(PluginClearOwnerTest, TwoMutedRecordsAloneServeTheNewerRecordingByCode) {
   EXPECT_EQ(result->filename.value_or(""), "rec_pump.mcap");
 }
 
+// @verifies REQ_INTEROP_014, REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, ProjectedBulkClearSkipsOnlyTheMutedOwnerOfTheListedCode) {
+  auto * plugin = seed_topology();
+  plugin->manager_backed = true;
+  plugin->listed_items_ = json::array({json{{"code", kCode}}});
+  store_muted_record(kCode, kOtherApp);
+  ASSERT_TRUE(wait_for_store());
+
+  RoutedRequest bulk(std::string("/api/v1/components/") + kComponent + "/faults",
+                     R"(/api/v1/components/([^/]+)/faults)");
+  ASSERT_TRUE(bulk.matched());
+  ros2_medkit_gateway::http::TypedRequest request(bulk.raw());
+  // Only a peer lists this code. The local record is muted.
+  ASSERT_TRUE(handlers_->clear_all_faults(request));
+  EXPECT_TRUE(plugin->clears.empty());
+
+  // A visible local record with the same code remains eligible.
+  store_record(kCode, kHostedApp);
+  ASSERT_TRUE(handlers_->clear_all_faults(request));
+  ASSERT_EQ(plugin->clears.size(), 1u);
+  EXPECT_EQ(plugin->clears.front().owner, kHostedApp);
+
+  RoutedRequest explicit_clear(std::string("/api/v1/apps/") + kOtherApp + "/faults/" + kCode,
+                               R"(/api/v1/apps/([^/]+)/faults/([^/]+))");
+  ASSERT_TRUE(explicit_clear.matched());
+  ASSERT_TRUE(handlers_->clear_fault(ros2_medkit_gateway::http::TypedRequest(explicit_clear.raw())));
+  ASSERT_EQ(plugin->clears.size(), 2u);
+  EXPECT_EQ(plugin->clears.back().owner, kOtherApp);
+}
+
 // The bulk clear walks the entity's fault list, which leaves muted records out,
 // and it always has. It clears what the list shows and leaves a muted record
 // CONFIRMED. That record is not stranded: its own per-code DELETE clears it.
@@ -1205,25 +1315,20 @@ TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerReadTimesOu
   auto * plugin = seed_topology();
   store_record(kCode, kHostedApp);
   ASSERT_TRUE(wait_for_store());
-  // Swap ListFaults for one that takes requests and never answers. The old server goes first,
+  // Swap ListFaultsChecked for one that takes requests and never answers. The old server goes first,
   // so no answer can come from it; the graph must see the new one before the clear.
-  list_srv_.reset();
-  auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
-  ASSERT_TRUE(medkit_test::wait_until(
-      [&] {
-        return !probe->service_is_ready();
-      },
-      5s, 20ms))
-      << "ListFaults is still discoverable";
-  list_srv_ = store_->create_service<ListFaults>("/" + ns_ + "/fault_manager/list_faults",
-                                                 [](const std::shared_ptr<rmw_request_id_t> & /*header*/,
-                                                    const std::shared_ptr<ListFaults::Request> & /*req*/) {});
+  remove_checked_list();
+  auto probe = store_->create_client<ListFaultsChecked>("/" + ns_ + "/fault_manager/list_faults_checked");
+  list_srv_ =
+      store_->create_service<ListFaultsChecked>("/" + ns_ + "/fault_manager/list_faults_checked",
+                                                [](const std::shared_ptr<rmw_request_id_t> & /*header*/,
+                                                   const std::shared_ptr<ListFaultsChecked::Request> & /*req*/) {});
   ASSERT_TRUE(medkit_test::wait_until(
       [&] {
         return probe->service_is_ready();
       },
       5s, 20ms))
-      << "the silent ListFaults never became discoverable";
+      << "the silent ListFaultsChecked never became discoverable";
 
   RoutedRequest req(component_fault_path(), kComponentFaultPattern);
   ASSERT_TRUE(req.matched());

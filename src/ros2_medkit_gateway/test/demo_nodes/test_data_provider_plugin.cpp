@@ -62,7 +62,7 @@ using namespace ros2_medkit_gateway;
 class TestDataProviderPlugin : public GatewayPlugin,
                                public IntrospectionProvider,
                                public DataProvider,
-                               public FaultProvider {
+                               public ManagerBackedFaultProvider {
  public:
   static constexpr const char * kAppId = "test_plc_app";
   static constexpr const char * kEveryChangeCondition = "x-test-every-change";
@@ -204,16 +204,22 @@ class TestDataProviderPlugin : public GatewayPlugin,
         DataProviderErrorInfo{DataProviderError::ReadOnly, "Resource is read-only: " + resource_name, 405});
   }
 
-  // --- FaultProvider (the fault_manager owns this entity's faults; the list
-  // projects them via PluginContext like the OPC-UA plugin, and get_fault
-  // returns not-found so the handler serves the fault_manager's enriched
-  // record with environment_data) ---
+  // The audit fixture supplies its own fault. Otherwise project the manager's
+  // records via PluginContext like the OPC-UA plugin.
+  bool uses_fault_manager() const noexcept override {
+    return fault_code_.empty();
+  }
+
   tl::expected<dto::FaultListResult, FaultProviderErrorInfo> list_faults(const std::string & entity_id) override {
     nlohmann::json items = nlohmann::json::array();
     if (!fault_code_.empty()) {
       items.push_back({{"code", fault_code_}});
     } else if (ctx_ != nullptr) {
       auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+      if (faults.is_object() && faults.contains("error_code")) {
+        return tl::make_unexpected(
+            FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+      }
       if (faults.is_array()) {
         for (const auto & f : faults) {
           items.push_back({{"code", f.value("fault_code", "")},

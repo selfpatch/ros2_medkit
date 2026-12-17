@@ -116,9 +116,13 @@ Ros2FaultServiceTransport::Ros2FaultServiceTransport(rclcpp::Node * node) : node
 
   report_fault_client_ =
       client_node_->create_client<ros2_medkit_msgs::srv::ReportFault>(fault_manager_base_path_ + "/report_fault");
-  get_fault_client_ =
-      client_node_->create_client<ros2_medkit_msgs::srv::GetFault>(fault_manager_base_path_ + "/get_fault");
-  list_faults_client_ =
+  status_client_ = client_node_->create_client<ros2_medkit_msgs::srv::GetFaultManagerStatus>(fault_manager_base_path_ +
+                                                                                             "/get_status");
+  get_fault_client_ = client_node_->create_client<ros2_medkit_msgs::srv::GetFaultChecked>(fault_manager_base_path_ +
+                                                                                          "/get_fault_checked");
+  list_faults_client_ = client_node_->create_client<ros2_medkit_msgs::srv::ListFaultsChecked>(fault_manager_base_path_ +
+                                                                                              "/list_faults_checked");
+  legacy_list_client_ =
       client_node_->create_client<ros2_medkit_msgs::srv::ListFaults>(fault_manager_base_path_ + "/list_faults");
   clear_fault_client_ =
       client_node_->create_client<ros2_medkit_msgs::srv::ClearFault>(fault_manager_base_path_ + "/clear_fault");
@@ -142,8 +146,10 @@ Ros2FaultServiceTransport::~Ros2FaultServiceTransport() {
   std::lock_guard<std::mutex> lock(executor_mutex_);
 
   report_fault_client_.reset();
+  status_client_.reset();
   get_fault_client_.reset();
   list_faults_client_.reset();
+  legacy_list_client_.reset();
   clear_fault_client_.reset();
   get_snapshots_client_.reset();
   get_rosbag_client_.reset();
@@ -172,6 +178,38 @@ bool Ros2FaultServiceTransport::wait_for_services(std::chrono::duration<double> 
 bool Ros2FaultServiceTransport::is_available() const {
   return report_fault_client_->service_is_ready() && get_fault_client_->service_is_ready() &&
          list_faults_client_->service_is_ready() && clear_fault_client_->service_is_ready();
+}
+
+std::optional<json> Ros2FaultServiceTransport::storage_status() {
+  // Health must not queue behind a fault call or wait for service discovery.
+  using Status = ros2_medkit_msgs::srv::GetFaultManagerStatus;
+  try {
+    if (!status_client_->service_is_ready()) {
+      return std::nullopt;
+    }
+    std::unique_lock<std::mutex> lock(executor_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+      return json{{"status", "unknown"}};
+    }
+    auto future = status_client_->async_send_request(std::make_shared<Status::Request>());
+    const auto budget = std::chrono::duration<double>(std::min(service_timeout_sec_, 0.25));
+    if (executor_->spin_until_future_complete(future, budget) != rclcpp::FutureReturnCode::SUCCESS) {
+      status_client_->remove_pending_request(future.request_id);
+      return json{{"status", "degraded"}, {"last_error", "status_timeout"}};
+    }
+    const auto status = future.get();
+    return json{{"status", status->connected ? "healthy" : "degraded"},
+                {"storage_type", status->storage_type},
+                {"connected", status->connected},
+                {"last_error", status->last_error},
+                {"last_connection_error", status->last_connection_error},
+                {"near_miss_trim_skipped", status->near_miss_trim_skipped},
+                {"healed_reclassification_skipped", status->healed_reclassification_skipped},
+                {"identity_check_skipped", status->identity_check_skipped}};
+  } catch (const std::exception &) {
+    // A failed probe must not take the gateway's liveness endpoint down.
+    return json{{"status", "degraded"}, {"last_error", "status_unavailable"}};
+  }
 }
 
 std::string Ros2FaultServiceTransport::fault_manager_fqn() const {
@@ -211,7 +249,7 @@ FaultResult Ros2FaultServiceTransport::list_faults(const std::string & source_id
                                                    bool include_muted, bool include_clusters) {
   FaultResult result;
 
-  auto request = std::make_shared<ros2_medkit_msgs::srv::ListFaults::Request>();
+  auto request = std::make_shared<ros2_medkit_msgs::srv::ListFaultsChecked::Request>();
   request->filter_by_severity = false;
   request->severity = 0;
 
@@ -232,11 +270,27 @@ FaultResult Ros2FaultServiceTransport::list_faults(const std::string & source_id
   request->include_muted = include_muted;
   request->include_clusters = include_clusters;
 
-  auto response = invoke_fault_service<ros2_medkit_msgs::srv::ListFaults>(
+  auto response = invoke_fault_service<ros2_medkit_msgs::srv::ListFaultsChecked>(
       list_faults_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
       "ListFaults", result.error_message, result.failure);
   if (!response) {
+    // A manager without a checked list can still own locked records. Check
+    // service readiness, not just names, which can include our own clients.
+    if (result.failure == FaultFailure::Unavailable &&
+        (legacy_list_client_->service_is_ready() || report_fault_client_->service_is_ready() ||
+         clear_fault_client_->service_is_ready() || get_fault_client_->service_is_ready() ||
+         status_client_->service_is_ready())) {
+      result.failure = FaultFailure::MissingCheckedService;
+      result.error_message = "Checked fault list unavailable";
+    }
     result.success = false;
+    return result;
+  }
+
+  if (!response->success) {
+    result.success = false;
+    result.failure = FaultFailure::StorageUnavailable;
+    result.error_message = "Fault storage unavailable";
     return result;
   }
 
@@ -312,7 +366,7 @@ FaultWithEnvJsonResult Ros2FaultServiceTransport::get_fault_with_env(const std::
                                                                      const std::string & source_id) {
   FaultWithEnvJsonResult result;
 
-  auto request = std::make_shared<ros2_medkit_msgs::srv::GetFault::Request>();
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetFaultChecked::Request>();
   request->fault_code = fault_code;
   // The record is (fault_code, source_id), so the owner goes in the request and
   // the fault manager resolves the record. Filtering the answer here instead
@@ -320,7 +374,7 @@ FaultWithEnvJsonResult Ros2FaultServiceTransport::get_fault_with_env(const std::
   // caller meant.
   request->source_id = source_id;
 
-  auto response = invoke_fault_service<ros2_medkit_msgs::srv::GetFault>(
+  auto response = invoke_fault_service<ros2_medkit_msgs::srv::GetFaultChecked>(
       get_fault_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
       "GetFault", result.error_message, result.failure);
   if (!response) {
@@ -330,7 +384,8 @@ FaultWithEnvJsonResult Ros2FaultServiceTransport::get_fault_with_env(const std::
 
   if (!response->success) {
     result.success = false;
-    result.error_message = response->error_message;
+    result.failure = response->storage_unavailable ? FaultFailure::StorageUnavailable : FaultFailure::Declined;
+    result.error_message = response->storage_unavailable ? "Fault storage unavailable" : response->error_message;
     return result;
   }
 

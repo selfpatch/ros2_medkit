@@ -3502,7 +3502,12 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
   // objects already scoped to this entity (see its contract). Project each into
   // the plugin fault-list item shape. The entity is this plugin's, named by its
   // type: a local entity of another type may share the id.
-  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+  nlohmann::json metadata;
+  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id, metadata);
+  if (faults.is_object() && faults.value("error_code", "") == ERR_SERVICE_UNAVAILABLE) {
+    return tl::make_unexpected(
+        FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+  }
   nlohmann::json items = nlohmann::json::array();
   if (faults.is_array()) {
     for (const auto & f : faults) {
@@ -3542,7 +3547,11 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
       items.push_back(std::move(item));
     }
   }
-  return dto::FaultListResult{nlohmann::json{{"items", std::move(items)}}};
+  nlohmann::json list{{"items", std::move(items)}};
+  if (!metadata.empty()) {
+    list["x-medkit"] = std::move(metadata);
+  }
+  return dto::FaultListResult{std::move(list)};
 }
 
 tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fault(const std::string & entity_id,
@@ -3561,7 +3570,12 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
   // Comparing the item's source_id to entity_id instead would be wrong, not
   // merely redundant: a COMPONENT owns the records its hosted apps reported,
   // whose owner is the app id, and the comparison would 404 them.
-  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
+  nlohmann::json metadata;
+  auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id, metadata);
+  if (faults.is_object() && faults.value("error_code", "") == ERR_SERVICE_UNAVAILABLE) {
+    return tl::make_unexpected(
+        FaultProviderErrorInfo{FaultProviderError::TransportError, "Fault storage unavailable", 503});
+  }
   if (faults.is_array()) {
     for (const auto & f : faults) {
       if (f.value("fault_code", "") == fault_code) {
@@ -3570,6 +3584,10 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
     }
   }
 
+  if (metadata.value("partial", false)) {
+    return tl::make_unexpected(
+        FaultProviderErrorInfo{FaultProviderError::TransportError, "Peer faults unavailable", 503});
+  }
   return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::FaultNotFound,
                                                     "Fault not found: " + fault_code + " on entity " + entity_id, 404});
 }

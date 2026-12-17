@@ -34,7 +34,7 @@
 #include "ros2_medkit_gateway/gateway_node.hpp"
 #include "ros2_medkit_gateway/ros2/status/ros2_lifecycle_state_reader.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
-#include "ros2_medkit_msgs/srv/list_faults.hpp"
+#include "ros2_medkit_msgs/srv/list_faults_checked.hpp"
 
 using ros2_medkit_gateway::GatewayNode;
 using ros2_medkit_gateway::Ros2LifecycleStateReader;
@@ -53,10 +53,12 @@ TEST(GatewayPrivateContext, RosPathsWorkWithoutTheDefaultContext) {
   // Peer on the same context: a fault manager, a managed node with a parameter, and a talker.
   auto peer = std::make_shared<rclcpp::Node>("private_context_peer", on_context);
   peer->declare_parameter("private_context_answer", 42);
-  auto list_faults = peer->create_service<ros2_medkit_msgs::srv::ListFaults>(
-      "/fault_manager/list_faults",
-      [](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Request> & /*req*/,
-         const std::shared_ptr<ros2_medkit_msgs::srv::ListFaults::Response> & /*res*/) {});
+  auto list_faults = peer->create_service<ros2_medkit_msgs::srv::ListFaultsChecked>(
+      "/fault_manager/list_faults_checked",
+      [](const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsChecked::Request> & /*req*/,
+         const std::shared_ptr<ros2_medkit_msgs::srv::ListFaultsChecked::Response> & res) {
+        res->success = true;
+      });
   auto get_state = peer->create_service<lifecycle_msgs::srv::GetState>(
       "/private_context_peer/get_state", [](const std::shared_ptr<lifecycle_msgs::srv::GetState::Request> & /*req*/,
                                             const std::shared_ptr<lifecycle_msgs::srv::GetState::Response> & res) {

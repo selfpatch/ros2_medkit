@@ -206,6 +206,7 @@ struct ListOutcome {
   std::vector<MutedFault> muted_faults;
   uint32_t cluster_count{0};
   std::vector<ClusterSummary> clusters;
+  bool storage_unavailable{false};
 };
 
 /// Snapshot.msg field for field.
@@ -234,6 +235,7 @@ struct FaultDetail {
   int64_t first_occurrence_ns{0};
   int64_t last_occurrence_ns{0};
   std::vector<SnapshotEntry> snapshots;
+  bool storage_unavailable{false};
 };
 
 /// Report, clear and query sequences of the fault manager, without any ROS handle. report, clear,
@@ -354,9 +356,11 @@ class FaultManagerCore {
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
   FaultDetail get_locked(const std::string & code, const std::string & source_id,
                          std::vector<std::pair<size_t, std::string>> & rosbag_paths);
-  /// @p not_found, when given, is set when the call failed because no such record exists.
+  /// @p not_found is set for a missing record, @p storage_failed for a failed lookup.
+  /// Neither flag is set for an ambiguous code.
   std::optional<FaultId> resolve_target_locked(const std::string & fault_code, const std::string & source_id,
-                                               std::string & error, bool * not_found = nullptr);
+                                               std::string & error, bool * not_found = nullptr,
+                                               bool * storage_failed = nullptr);
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p id with @p severity unless @p id is inside its recapture cooldown.
   void capture_on_confirm(const FaultId & id, uint8_t severity);
