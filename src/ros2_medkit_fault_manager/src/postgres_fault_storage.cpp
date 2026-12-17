@@ -401,8 +401,8 @@ void PgFaultStorage::migrate_to_owner_identity(pqxx::work & tx) const {
 void PgFaultStorage::create_schema(pqxx::work & tx) const {
   migrate_to_owner_identity(tx);
 
-  // A row is one fault RECORD, identified by (fault_code, owner). owner is kSharedOwner:
-  // every source of a code feeds one record; reporting_sources
+  // A row is one fault RECORD, identified by (fault_code, owner). owner is the shared owner
+  // for a code every source feeds, or the source_id for a per_source code; reporting_sources
   // lists every source that reported the record. Uniqueness through the index below, the
   // same shape as SQLite. The migration probes the catalog only, so an up-to-date database
   // takes no table lock here.
@@ -788,9 +788,11 @@ bool PgFaultStorage::report_fault_event_locked(const FaultId & id, fd::ReportKin
       // Decrement towards confirmation, clamped to the thresholds.
       debounce_counter = clamp_debounce_counter(debounce_counter - 1, config);
 
-      // CRITICAL bypasses debounce and the HEALED latch; otherwise the shared state machine decides (with hysteresis).
+      // CRITICAL bypasses debounce and the HEALED latch. A per-source record decides on its stored severity,
+      // a shared record on the report's. Otherwise the shared state machine decides (with hysteresis).
       std::string new_status;
-      if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+      if (config.critical_immediate_confirm &&
+          (id.owner == kSharedOwner ? severity : new_severity) == fd::severity::kCritical) {
         debounce_counter = std::min(debounce_counter, -1);
         new_status = fd::fault_status::kConfirmed;
       } else {
@@ -922,6 +924,20 @@ std::optional<fd::FaultRecord> PgFaultStorage::get_fault(const FaultId & id) con
       return std::nullopt;
     }
     return read_fault_row(res[0]);
+  });
+}
+
+std::vector<FaultId> PgFaultStorage::get_ids_by_code(const std::string & fault_code) const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+
+  return run_in_transaction("get_ids_by_code", [&](pqxx::work & tx) {
+    auto res =
+        execute(tx, "SELECT owner FROM faults WHERE fault_code = $1 ORDER BY owner COLLATE \"C\" ASC", fault_code);
+    std::vector<FaultId> result;
+    for (const auto & r : res) {
+      result.push_back(FaultId{fault_code, r["owner"].as<std::string>()});
+    }
+    return result;
   });
 }
 

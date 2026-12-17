@@ -15,15 +15,21 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -32,6 +38,7 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "rcutils/logging.h"
 #include "ros2_medkit_fault_manager/fault_audit_log.hpp"
 #include "ros2_medkit_fault_manager/fault_manager_node.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
@@ -186,6 +193,75 @@ TEST_F(FaultStorageTest, ListFaultsWithPrefailedStatus) {
   EXPECT_EQ(faults.size(), 1u);
   EXPECT_EQ(faults[0].fault_code, "FAULT_1");
   EXPECT_EQ(faults[0].status, Fault::STATUS_PREFAILED);
+}
+
+// Two sources reporting one code are two records. This used to be one row whose
+// counter, status, occurrence count, severity and timestamps were all shared, so one
+// source's report moved another source's fault.
+TEST_F(FaultStorageTest, TwoSourcesReportingOneCodeAreTwoRecords) {
+  DebounceConfig config;
+  config.confirmation_threshold = -2;
+
+  const rclcpp::Time a_time(1000, 0, RCL_SYSTEM_TIME);
+  const rclcpp::Time b_time(2000, 0, RCL_SYSTEM_TIME);
+
+  // A reports twice and reaches its threshold. B reports once and does not.
+  EXPECT_TRUE(storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", "/powertrain/motor1"}, fd::ReportKind::kFailed,
+                                          Fault::SEVERITY_WARN, "from a", "/powertrain/motor1", a_time.nanoseconds(),
+                                          config));
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", "/powertrain/motor1"}, fd::ReportKind::kFailed,
+                              Fault::SEVERITY_WARN, "from a", "/powertrain/motor1", a_time.nanoseconds(), config);
+  EXPECT_TRUE(storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", "/powertrain/motor2"}, fd::ReportKind::kFailed,
+                                          Fault::SEVERITY_ERROR, "from b", "/powertrain/motor2", b_time.nanoseconds(),
+                                          config))
+      << "a source that owns no record yet gets a new one, not an update";
+
+  EXPECT_EQ(storage_.size(), 2u);
+
+  auto a = storage_.get_fault({"MOTOR_OVERHEAT", "/powertrain/motor1"});
+  auto b = storage_.get_fault({"MOTOR_OVERHEAT", "/powertrain/motor2"});
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+
+  EXPECT_EQ(a->status, Fault::STATUS_CONFIRMED) << "A reached its own threshold";
+  EXPECT_EQ(b->status, Fault::STATUS_PREFAILED) << "B is one report into its own band";
+  EXPECT_EQ(a->severity, Fault::SEVERITY_WARN) << "B's ERROR must not escalate A's record";
+  EXPECT_EQ(b->severity, Fault::SEVERITY_ERROR);
+  EXPECT_EQ(a->description, "from a");
+  EXPECT_EQ(b->description, "from b");
+  EXPECT_EQ(a->occurrence_count, 1u);
+  EXPECT_EQ(b->occurrence_count, 1u);
+  EXPECT_EQ(a->first_occurred_ns, a_time.nanoseconds());
+  EXPECT_EQ(b->first_occurred_ns, b_time.nanoseconds());
+  ASSERT_EQ(a->reporting_sources.size(), 1u);
+  EXPECT_EQ(a->reporting_sources.front(), "/powertrain/motor1");
+  ASSERT_EQ(b->reporting_sources.size(), 1u);
+  EXPECT_EQ(b->reporting_sources.front(), "/powertrain/motor2");
+}
+
+// The resolution step behind an unscoped service call.
+TEST_F(FaultStorageTest, GetIdsByCodeReturnsEveryOwnerAndGetFaultExactlyOne) {
+  rclcpp::Clock clock;
+  storage_.report_fault_event(FaultId{"SHARED", "/owner_b"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
+                              "/owner_b", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"SHARED", "/owner_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
+                              "/owner_a", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"OTHER", "/owner_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
+                              "/owner_a", clock.now().nanoseconds(), default_config());
+
+  const auto shared = storage_.get_ids_by_code("SHARED");
+  ASSERT_EQ(shared.size(), 2u);
+  // Ordered by owner, so an ambiguity message names them the same way every time.
+  EXPECT_EQ(shared[0].owner, "/owner_a");
+  EXPECT_EQ(shared[1].owner, "/owner_b");
+
+  EXPECT_EQ(storage_.get_ids_by_code("OTHER").size(), 1u);
+  EXPECT_TRUE(storage_.get_ids_by_code("NEVER_REPORTED").empty());
+
+  auto one = storage_.get_fault({"SHARED", "/owner_a"});
+  ASSERT_TRUE(one.has_value());
+  EXPECT_EQ(one->reporting_sources.front(), "/owner_a");
+  EXPECT_FALSE(storage_.get_fault({"SHARED", "/nobody"}).has_value());
 }
 
 TEST_F(FaultStorageTest, ListFaultsFilterBySeverity) {
@@ -558,6 +634,69 @@ TEST_F(FaultStorageTest, PassedEventDoesNotAdvanceLastOccurred) {
   EXPECT_EQ(fault->last_occurred_ns, failed_at.nanoseconds());
   // The PASSED instant is not lost: it rides on the wire as last_passed.
   EXPECT_EQ(fault->last_passed_ns, passed_at.nanoseconds());
+}
+
+// A PASSED moves only its own source's counter. It used to move the one counter the
+// code had, so one reporter recovering walked another reporter's fault back from
+// confirmation, and with healing on it healed it outright.
+TEST_F(FaultStorageTest, PassedFromOneSourceMovesOnlyThatSourcesRecord) {
+  rclcpp::Clock clock;
+  DebounceConfig config;
+  config.confirmation_threshold = -1;
+  config.healing_enabled = true;
+  config.healing_threshold = 1;
+
+  storage_.report_fault_event(FaultId{"FAULT_1", "/node_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node_a", clock.now().nanoseconds(), config);
+  storage_.report_fault_event(FaultId{"FAULT_1", "/node_b"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node_b", clock.now().nanoseconds(), config);
+
+  // Two PASSED from A only: -1 -> 0 -> +1, which is A's healing threshold.
+  for (int i = 0; i < 2; ++i) {
+    storage_.report_fault_event(FaultId{"FAULT_1", "/node_a"}, fd::ReportKind::kPassed, 0, "", "/node_a",
+                                clock.now().nanoseconds(), config);
+  }
+
+  auto a = storage_.get_fault({"FAULT_1", "/node_a"});
+  auto b = storage_.get_fault({"FAULT_1", "/node_b"});
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(a->status, Fault::STATUS_HEALED);
+  EXPECT_EQ(b->status, Fault::STATUS_CONFIRMED) << "B never reported PASSED, so B's fault is still active";
+  EXPECT_EQ(b->last_passed_ns, 0) << "A's recovery must not stamp B's record";
+}
+
+// A PASSED from a source that owns no record for this code has nothing to heal.
+TEST_F(FaultStorageTest, PassedFromASourceWithNoRecordIsIgnored) {
+  rclcpp::Clock clock;
+  storage_.report_fault_event(FaultId{"FAULT_1", "/node_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node_a", clock.now().nanoseconds(), default_config());
+
+  const bool is_new = storage_.report_fault_event(FaultId{"FAULT_1", "/node_b"}, fd::ReportKind::kPassed, 0, "",
+                                                  "/node_b", clock.now().nanoseconds(), default_config());
+
+  EXPECT_FALSE(is_new);
+  EXPECT_EQ(storage_.size(), 1u) << "a PASSED must never create a record";
+  EXPECT_FALSE(storage_.get_fault({"FAULT_1", "/node_b"}).has_value());
+  auto owner_a = storage_.get_fault({"FAULT_1", "/node_a"});
+  ASSERT_TRUE(owner_a.has_value());
+  EXPECT_EQ(owner_a->status, Fault::STATUS_CONFIRMED);
+}
+
+// Severity is per record: a CRITICAL from one source does not escalate another's.
+TEST_F(FaultStorageTest, CriticalFromOneSourceDoesNotEscalateAnothersRecord) {
+  rclcpp::Clock clock;
+  storage_.report_fault_event(FaultId{"FAULT_1", "/node_b"}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "warn",
+                              "/node_b", clock.now().nanoseconds(), default_config());
+  storage_.report_fault_event(FaultId{"FAULT_1", "/node_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL,
+                              "critical", "/node_a", clock.now().nanoseconds(), default_config());
+
+  auto a = storage_.get_fault({"FAULT_1", "/node_a"});
+  auto b = storage_.get_fault({"FAULT_1", "/node_b"});
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(a->severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(b->severity, Fault::SEVERITY_WARN) << "severity is the record's own maximum, not the code's";
 }
 
 TEST_F(FaultStorageTest, HealingDisabledByDefault) {
@@ -1113,8 +1252,10 @@ class FaultEventPublishingTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    // Unique namespace per test iteration avoids DDS topic collisions
-    std::string ns = "/test_events_" + std::to_string(test_counter_.fetch_add(1));
+    // Unique namespace per test iteration avoids DDS topic collisions. Kept as a
+    // member so a subclass can add a client of its own on the same namespace.
+    ns_ = "/test_events_" + std::to_string(test_counter_.fetch_add(1));
+    const std::string & ns = ns_;
 
     // Create fault manager node with immediate confirmation
     rclcpp::NodeOptions fm_options;
@@ -1158,6 +1299,25 @@ class FaultEventPublishingTest : public ::testing::Test {
     test_node_.reset();
     fault_manager_.reset();
     received_events_.clear();
+    if (!thresholds_path_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(thresholds_path_, ec);
+    }
+  }
+
+  /// The override that makes every code in @p codes per_source. The file is written now, because the node
+  /// reads it at construction, and removed in TearDown.
+  rclcpp::Parameter per_source_codes(const std::vector<std::string> & codes) {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    thresholds_path_ =
+        std::filesystem::temp_directory_path() / ("test_per_source_" + std::to_string(dist(gen)) + ".yaml");
+    std::ofstream out(thresholds_path_);
+    for (const auto & code : codes) {
+      out << code << ":\n  per_source: true\n";
+    }
+    return rclcpp::Parameter("fault_thresholds.config_file", thresholds_path_.string());
   }
 
   void spin_for(std::chrono::milliseconds duration) {
@@ -1228,20 +1388,31 @@ class FaultEventPublishingTest : public ::testing::Test {
     return future.get()->accepted;
   }
 
-  bool call_clear_fault(const std::string & fault_code) {
+  /// @param source_id owner to scope the call to. Empty leaves the call unscoped.
+  bool call_clear_fault(const std::string & fault_code, const std::string & source_id = "") {
+    const auto response = clear_fault_response(fault_code, source_id);
+    return response.has_value() && response->success;
+  }
+
+  /// The whole response, for the tests that check the refusal message rather than the flag.
+  std::optional<ClearFault::Response> clear_fault_response(const std::string & fault_code,
+                                                           const std::string & source_id = "") {
     auto request = std::make_shared<ClearFault::Request>();
     request->fault_code = fault_code;
+    request->source_id = source_id;
 
     auto future = clear_fault_client_->async_send_request(request);
     if (!spin_until_future_ready(future)) {
-      return false;
+      return std::nullopt;
     }
-    return future.get()->success;
+    return *future.get();
   }
 
-  std::optional<GetFault::Response> call_get_fault(const std::string & fault_code) {
+  /// @param source_id owner to scope the call to. Empty leaves the call unscoped.
+  std::optional<GetFault::Response> call_get_fault(const std::string & fault_code, const std::string & source_id = "") {
     auto request = std::make_shared<GetFault::Request>();
     request->fault_code = fault_code;
+    request->source_id = source_id;
 
     auto future = get_fault_client_->async_send_request(request);
     if (!spin_until_future_ready(future)) {
@@ -1261,6 +1432,8 @@ class FaultEventPublishingTest : public ::testing::Test {
     return *future.get();
   }
 
+  std::string ns_;
+  std::filesystem::path thresholds_path_;
   std::shared_ptr<FaultManagerNode> fault_manager_;
   std::shared_ptr<rclcpp::Node> test_node_;
   rclcpp::Subscription<FaultEvent>::SharedPtr event_subscription_;
@@ -1574,6 +1747,584 @@ TEST_F(FaultEventPublishingTest, ListFaultsForEntityWithEmptyId) {
 
 // Freeze-frame retention: after clear_fault deletes the per-topic snapshots, GetFault
 // must keep serving the retained freeze_frames row (the only surviving record).
+/// A node where the codes the tests below report are configured per_source, so each source gets its own record.
+class PerSourceNodeTest : public FaultEventPublishingTest {
+ protected:
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    auto overrides = FaultEventPublishingTest::fault_manager_overrides();
+    overrides.push_back(per_source_codes({"TWO_OWNERS", "SHARED_CODE", "ONLY_ONE"}));
+    return overrides;
+  }
+};
+
+// With a per_source code, a second source reporting a code someone else already reported opens its OWN
+// record, so the event is a confirmation of a new record rather than an update of a shared one.
+TEST_F(PerSourceNodeTest, ASecondSourceConfirmsItsOwnRecord) {
+  ASSERT_TRUE(call_report_fault("TWO_OWNERS", Fault::SEVERITY_WARN, "/test_node1"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+  received_events_.clear();
+
+  ASSERT_TRUE(call_report_fault("TWO_OWNERS", Fault::SEVERITY_ERROR, "/test_node2"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+
+  ASSERT_EQ(received_events_.size(), 1u);
+  EXPECT_EQ(received_events_[0].event_type, FaultEvent::EVENT_CONFIRMED);
+  ASSERT_EQ(received_events_[0].fault.reporting_sources.size(), 1u);
+  EXPECT_EQ(received_events_[0].fault.reporting_sources.front(), "/test_node2");
+  EXPECT_EQ(received_events_[0].fault.severity, Fault::SEVERITY_ERROR);
+
+  // The first owner's record is untouched, severity included.
+  auto first = call_get_fault("TWO_OWNERS", "/test_node1");
+  ASSERT_TRUE(first.has_value());
+  ASSERT_TRUE(first->success);
+  EXPECT_EQ(first->fault.severity, Fault::SEVERITY_WARN);
+}
+
+/// Records every message logged through rcutils while an instance exists, then forwards it.
+class LogCapture {
+ public:
+  struct Line {
+    int severity;
+    std::string text;
+  };
+
+  LogCapture() : previous_(rcutils_logging_get_output_handler()) {
+    std::lock_guard<std::mutex> lock(mutex());
+    active() = this;
+    rcutils_logging_set_output_handler(&LogCapture::handle);
+  }
+
+  ~LogCapture() {
+    std::lock_guard<std::mutex> lock(mutex());
+    rcutils_logging_set_output_handler(previous_);
+    active() = nullptr;
+  }
+
+  LogCapture(const LogCapture &) = delete;
+  LogCapture & operator=(const LogCapture &) = delete;
+  LogCapture(LogCapture &&) = delete;
+  LogCapture & operator=(LogCapture &&) = delete;
+
+  /// WARN lines whose text contains @p needle.
+  std::vector<std::string> warnings_with(const std::string & needle) const {
+    std::lock_guard<std::mutex> lock(mutex());
+    std::vector<std::string> out;
+    for (const auto & line : lines_) {
+      if (line.severity == RCUTILS_LOG_SEVERITY_WARN && line.text.find(needle) != std::string::npos) {
+        out.push_back(line.text);
+      }
+    }
+    return out;
+  }
+
+ private:
+  static std::mutex & mutex() {
+    static std::mutex m;
+    return m;
+  }
+
+  static LogCapture *& active() {
+    static LogCapture * instance = nullptr;
+    return instance;
+  }
+
+  static void handle(const rcutils_log_location_t * location, int severity, const char * name,
+                     rcutils_time_point_value_t timestamp, const char * format, va_list * args) {
+    rcutils_logging_output_handler_t forward = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex());
+      LogCapture * self = active();
+      if (self != nullptr) {
+        va_list copy;
+        va_copy(copy, *args);
+        std::array<char, 2048> buffer{};
+        // The format comes from the logging call site. There is no literal to pass.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+        std::vsnprintf(buffer.data(), buffer.size(), format, copy);
+#pragma GCC diagnostic pop
+        va_end(copy);
+        self->lines_.push_back(Line{severity, buffer.data()});
+        forward = self->previous_;
+      }
+    }
+    if (forward != nullptr) {
+      forward(location, severity, name, timestamp, format, args);
+    }
+  }
+
+  rcutils_logging_output_handler_t previous_;
+  std::vector<Line> lines_;
+};
+
+/// Severity consistency of a record through the node, on both storage backends: events and audit
+/// rows carry the stored severity, near-miss rows the reported one, and a differing severity is logged.
+class SeverityConsistencyNodeTest : public FaultEventPublishingTest, public ::testing::WithParamInterface<std::string> {
+ protected:
+  SeverityConsistencyNodeTest() {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    dir_ = std::filesystem::temp_directory_path() / ("test_severity_node_" + std::to_string(dist(gen)));
+    std::filesystem::create_directories(dir_);
+    // Every code these tests report is per_source: the stored severity of a record decides immediate
+    // confirmation there, and the owner-scoped assertions below are about one record per source.
+    std::ofstream thresholds(dir_ / "fault_thresholds.yaml");
+    for (const char * code : {"EVT_SEV", "AUDIT_SEV", "AUDIT_REACT", "MISMATCH", "MISMATCH_A", "MISMATCH_B",
+                              "ENTITY_WARN", "ENTITY_CRIT", "ENTITY_MIXED"}) {
+      thresholds << code << ":\n  per_source: true\n";
+    }
+  }
+
+  ~SeverityConsistencyNodeTest() override {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  SeverityConsistencyNodeTest(const SeverityConsistencyNodeTest &) = delete;
+  SeverityConsistencyNodeTest & operator=(const SeverityConsistencyNodeTest &) = delete;
+  SeverityConsistencyNodeTest(SeverityConsistencyNodeTest &&) = delete;
+  SeverityConsistencyNodeTest & operator=(SeverityConsistencyNodeTest &&) = delete;
+
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    return {
+        rclcpp::Parameter("storage_type", GetParam()),
+        rclcpp::Parameter("database_path", (dir_ / "faults.db").string()),
+        rclcpp::Parameter("confirmation_threshold", -3),
+        rclcpp::Parameter("audit_log.enabled", true),
+        rclcpp::Parameter("audit_log.database_path", audit_path()),
+        rclcpp::Parameter("fault_thresholds.config_file", (dir_ / "fault_thresholds.yaml").string()),
+    };
+  }
+
+  std::string audit_path() const {
+    return (dir_ / "audit.db").string();
+  }
+
+  bool report(const std::string & code, uint8_t severity, const std::string & source) {
+    return call_report_fault(code, severity, source);
+  }
+
+  /// The event of @p type for @p code in occurrence @p occurrence, once it arrives.
+  std::optional<FaultEvent> wait_for_event(const std::string & code, const std::string & type, uint32_t occurrence) {
+    std::optional<FaultEvent> found;
+    spin_until([&]() {
+      for (const auto & e : received_events_) {
+        if (e.fault.fault_code == code && e.event_type == type && e.fault.occurrence_count == occurrence) {
+          found = e;
+          return true;
+        }
+      }
+      return false;
+    });
+    return found;
+  }
+
+  /// @param source_id owner of the record. Empty resolves the code's only record.
+  Fault get(const std::string & code, const std::string & source_id = "") {
+    auto response = call_get_fault(code, source_id);
+    EXPECT_TRUE(response.has_value() && response->success) << code << " " << source_id;
+    return response ? response->fault : Fault{};
+  }
+
+  /// (transition, severity) of every audit row for @p code, oldest first.
+  std::vector<std::pair<std::string, int>> audit_rows(const std::string & code) const {
+    ros2_medkit_fault_manager::FaultAuditLog audit(audit_path());
+    std::vector<std::pair<std::string, int>> rows;
+    for (const auto & record : audit.read()) {
+      if (record.event.fault_code == code) {
+        rows.emplace_back(record.event.transition, record.event.severity);
+      }
+    }
+    return rows;
+  }
+
+  std::filesystem::path dir_;
+};
+
+INSTANTIATE_TEST_SUITE_P(Backends, SeverityConsistencyNodeTest, ::testing::Values("memory", "sqlite"));
+
+TEST_P(SeverityConsistencyNodeTest, EventsCarryTheSeverityGetShows) {
+  ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_CRITICAL, "/a"));
+  auto confirmed = wait_for_event("EVT_SEV", FaultEvent::EVENT_CONFIRMED, 1);
+  ASSERT_TRUE(confirmed.has_value());
+  EXPECT_EQ(confirmed->fault.severity, get("EVT_SEV").severity);
+
+  ASSERT_TRUE(call_clear_fault("EVT_SEV"));
+  auto cleared = wait_for_event("EVT_SEV", FaultEvent::EVENT_CLEARED, 1);
+  ASSERT_TRUE(cleared.has_value());
+  EXPECT_EQ(cleared->fault.severity, get("EVT_SEV").severity);
+
+  // A WARN report on a CRITICAL code starts occurrence 2 and confirms it at once.
+  ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_WARN, "/a"));
+  auto reconfirmed = wait_for_event("EVT_SEV", FaultEvent::EVENT_CONFIRMED, 2);
+  ASSERT_TRUE(reconfirmed.has_value()) << "no fault_confirmed event for occurrence 2";
+  auto shown = get("EVT_SEV");
+  EXPECT_EQ(shown.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(shown.status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(reconfirmed->fault.severity, shown.severity);
+  EXPECT_EQ(reconfirmed->fault.status, shown.status);
+
+  // A lower report inside the occurrence updates the fault and keeps the code's severity.
+  received_events_.clear();
+  ASSERT_TRUE(report("EVT_SEV", Fault::SEVERITY_ERROR, "/a"));
+  auto updated = wait_for_event("EVT_SEV", FaultEvent::EVENT_UPDATED, 2);
+  ASSERT_TRUE(updated.has_value());
+  EXPECT_EQ(updated->fault.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(updated->fault.severity, get("EVT_SEV").severity);
+}
+
+TEST_P(SeverityConsistencyNodeTest, AuditRowsCarryTheStoredSeverity) {
+  using Rows = std::vector<std::pair<std::string, int>>;
+  const int warn = Fault::SEVERITY_WARN;
+  const int error = Fault::SEVERITY_ERROR;
+
+  // Debounced: WARN opens the occurrence, ERROR escalates it, WARN confirms it.
+  ASSERT_TRUE(report("AUDIT_SEV", Fault::SEVERITY_WARN, "/a"));
+  ASSERT_TRUE(report("AUDIT_SEV", Fault::SEVERITY_ERROR, "/a"));
+  ASSERT_TRUE(report("AUDIT_SEV", Fault::SEVERITY_WARN, "/a"));
+  auto confirmed = wait_for_event("AUDIT_SEV", FaultEvent::EVENT_CONFIRMED, 1);
+  ASSERT_TRUE(confirmed.has_value());
+  EXPECT_EQ(confirmed->fault.severity, error);
+  EXPECT_EQ(get("AUDIT_SEV").severity, error);
+  EXPECT_EQ(audit_rows("AUDIT_SEV"), (Rows{{"occurred", warn}, {"confirmed", error}}))
+      << "each row records the stored severity at its transition";
+
+  // ERROR confirmed and cleared, then WARN reports open and confirm occurrence 2.
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(report("AUDIT_REACT", Fault::SEVERITY_ERROR, "/a"));
+  }
+  ASSERT_TRUE(call_clear_fault("AUDIT_REACT"));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(report("AUDIT_REACT", Fault::SEVERITY_WARN, "/a"));
+  }
+  ASSERT_TRUE(wait_for_event("AUDIT_REACT", FaultEvent::EVENT_CONFIRMED, 2).has_value());
+  EXPECT_EQ(get("AUDIT_REACT").severity, error);
+  EXPECT_EQ(
+      audit_rows("AUDIT_REACT"),
+      (Rows{{"occurred", error}, {"confirmed", error}, {"cleared", error}, {"occurred", error}, {"confirmed", error}}));
+
+  // The near-miss rows of the same reports keep what was reported.
+  std::vector<int> near_miss_severities;
+  for (const auto & record : fault_manager_->get_storage().get_near_misses({"AUDIT_REACT", "/a"})) {
+    near_miss_severities.push_back(record.severity);
+  }
+  EXPECT_EQ(near_miss_severities, (std::vector<int>{error, error, warn, warn}));
+}
+
+/// Global confirmation threshold -1. Sources under /robot/slow have their own threshold of -3.
+class SeverityEntityThresholdNodeTest : public SeverityConsistencyNodeTest {
+ protected:
+  SeverityEntityThresholdNodeTest() {
+    std::ofstream(dir_ / "thresholds.yaml") << "/robot/slow:\n  confirmation_threshold: -3\n";
+  }
+
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    return {
+        rclcpp::Parameter("storage_type", GetParam()),
+        rclcpp::Parameter("database_path", (dir_ / "faults.db").string()),
+        rclcpp::Parameter("confirmation_threshold", -1),
+        rclcpp::Parameter("entity_thresholds.config_file", (dir_ / "thresholds.yaml").string()),
+        rclcpp::Parameter("fault_thresholds.config_file", (dir_ / "fault_thresholds.yaml").string()),
+    };
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Backends, SeverityEntityThresholdNodeTest, ::testing::Values("memory", "sqlite"));
+
+TEST_P(SeverityEntityThresholdNodeTest, CriticalCodeConfirmsUnderAnEntityThreshold) {
+  const std::string slow = "/robot/slow/sensor";
+
+  // The override is in effect: one WARN report from the entity leaves a new code pending.
+  ASSERT_TRUE(report("ENTITY_WARN", Fault::SEVERITY_WARN, slow));
+  EXPECT_EQ(get("ENTITY_WARN").status, Fault::STATUS_PREFAILED);
+
+  // CRITICAL, clear, WARN, all from the entity.
+  ASSERT_TRUE(report("ENTITY_CRIT", Fault::SEVERITY_CRITICAL, slow));
+  ASSERT_TRUE(wait_for_event("ENTITY_CRIT", FaultEvent::EVENT_CONFIRMED, 1).has_value());
+  ASSERT_TRUE(call_clear_fault("ENTITY_CRIT"));
+  ASSERT_TRUE(report("ENTITY_CRIT", Fault::SEVERITY_WARN, slow));
+  auto shown = get("ENTITY_CRIT");
+  EXPECT_EQ(shown.status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(shown.severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(shown.occurrence_count, 2u);
+  auto event = wait_for_event("ENTITY_CRIT", FaultEvent::EVENT_CONFIRMED, 2);
+  ASSERT_TRUE(event.has_value()) << "no fault_confirmed event for occurrence 2";
+  EXPECT_EQ(event->fault.severity, Fault::SEVERITY_CRITICAL);
+
+  // A CRITICAL record of a source on the global threshold does not confirm the entity's record.
+  ASSERT_TRUE(report("ENTITY_MIXED", Fault::SEVERITY_CRITICAL, "/robot/fast/sensor"));
+  ASSERT_TRUE(report("ENTITY_MIXED", Fault::SEVERITY_WARN, slow));
+  shown = get("ENTITY_MIXED", slow);
+  EXPECT_EQ(shown.status, Fault::STATUS_PREFAILED);
+  EXPECT_EQ(shown.severity, Fault::SEVERITY_WARN);
+  EXPECT_EQ(get("ENTITY_MIXED", "/robot/fast/sensor").status, Fault::STATUS_CONFIRMED);
+}
+
+TEST_P(SeverityConsistencyNodeTest, SeverityMismatchIsLoggedOncePerCodeOwnerAndSeverity) {
+  LogCapture capture;
+  auto logged = [&capture]() {
+    return capture.warnings_with("'MISMATCH'");
+  };
+
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_ERROR, "/a"));
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_ERROR, "/a"));
+  EXPECT_TRUE(logged().empty()) << "a new code and a matching report are not mismatches";
+
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_WARN, "/a"));
+  }
+  auto lines = logged();
+  ASSERT_EQ(lines.size(), 1u) << "fifty identical mismatches log one line";
+  EXPECT_NE(lines[0].find("WARN"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("ERROR"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("'/a'"), std::string::npos) << lines[0];
+
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_WARN, "/b"));
+  EXPECT_EQ(logged().size(), 1u) << "a report that creates /b's record has nothing to differ from";
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_ERROR, "/b"));
+  lines = logged();
+  ASSERT_EQ(lines.size(), 2u) << "another owner is named on its own";
+  EXPECT_NE(lines[1].find("'/b'"), std::string::npos) << lines[1];
+  EXPECT_NE(lines[1].find("stored as WARN"), std::string::npos) << "compared with /b's own record: " << lines[1];
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_INFO, "/a"));
+  EXPECT_EQ(logged().size(), 3u) << "another reported severity is named on its own";
+  ASSERT_TRUE(call_report_passed("MISMATCH", "/a"));
+  EXPECT_EQ(logged().size(), 3u) << "a PASSED report carries no severity";
+
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_CRITICAL, "/a"));
+  EXPECT_EQ(logged().size(), 4u) << "escalation is a mismatch too";
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_WARN, "/a"));
+  ASSERT_TRUE(call_clear_fault("MISMATCH", "/a"));
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_WARN, "/a"));
+  }
+  EXPECT_EQ(logged().size(), 5u) << "a clear starts the record over: one line again, then none";
+
+  ASSERT_TRUE(report("MISMATCH", Fault::SEVERITY_ERROR, "/a"));
+  lines = logged();
+  ASSERT_EQ(lines.size(), 6u);
+  EXPECT_NE(lines[5].find("CRITICAL"), std::string::npos) << lines[5];
+}
+
+TEST_P(SeverityConsistencyNodeTest, SeverityMismatchIsLoggedPerCode) {
+  LogCapture capture;
+  ASSERT_TRUE(report("MISMATCH_A", Fault::SEVERITY_ERROR, "/a"));
+  ASSERT_TRUE(report("MISMATCH_B", Fault::SEVERITY_ERROR, "/a"));
+
+  ASSERT_TRUE(report("MISMATCH_A", Fault::SEVERITY_WARN, "/a"));
+  ASSERT_EQ(capture.warnings_with("'MISMATCH_A'").size(), 1u);
+
+  ASSERT_TRUE(report("MISMATCH_B", Fault::SEVERITY_WARN, "/a"));
+  const auto lines = capture.warnings_with("'MISMATCH_B'");
+  ASSERT_EQ(lines.size(), 1u) << "the same owner and severity on another code is a mismatch of its own";
+  EXPECT_NE(lines[0].find("'/a'"), std::string::npos) << lines[0];
+  EXPECT_NE(lines[0].find("stored as ERROR"), std::string::npos) << lines[0];
+}
+
+TEST_F(PerSourceNodeTest, ScopedClearClearsOneRecordAndPublishesItsOwner) {
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_ERROR, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_ERROR, "/owner_b"));
+  ASSERT_TRUE(spin_until([this]() {
+    return received_events_.size() >= 2;
+  }));
+  received_events_.clear();
+
+  ASSERT_TRUE(call_clear_fault("SHARED_CODE", "/owner_a"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+
+  ASSERT_EQ(received_events_.size(), 1u) << "one record was cleared, so one event";
+  EXPECT_EQ(received_events_[0].event_type, FaultEvent::EVENT_CLEARED);
+  EXPECT_EQ(received_events_[0].fault.status, Fault::STATUS_CLEARED);
+  ASSERT_EQ(received_events_[0].fault.reporting_sources.size(), 1u);
+  EXPECT_EQ(received_events_[0].fault.reporting_sources.front(), "/owner_a");
+
+  auto other = call_get_fault("SHARED_CODE", "/owner_b");
+  ASSERT_TRUE(other.has_value());
+  ASSERT_TRUE(other->success);
+  EXPECT_EQ(other->fault.status, Fault::STATUS_CONFIRMED) << "clearing one owner must not clear another";
+}
+
+TEST_F(PerSourceNodeTest, UnscopedClearOfTwoRecordsIsRefusedAndClearsNothing) {
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_ERROR, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_ERROR, "/owner_b"));
+  ASSERT_TRUE(spin_until([this]() {
+    return received_events_.size() >= 2;
+  }));
+  received_events_.clear();
+
+  const auto response = clear_fault_response("SHARED_CODE");
+  ASSERT_TRUE(response.has_value());
+  EXPECT_FALSE(response->success);
+  EXPECT_EQ(response->message.rfind("ambiguous:", 0), 0u) << "got: " << response->message;
+  EXPECT_NE(response->message.find("/owner_a"), std::string::npos) << "the owners must be in the message";
+  EXPECT_NE(response->message.find("/owner_b"), std::string::npos);
+  // The message is prose an operator reads, so it is two sentences, not a semicolon
+  // splice. The instruction has to survive whatever a client does to the rest of it.
+  EXPECT_NE(response->message.find("Set source_id to pick one."), std::string::npos) << "got: " << response->message;
+  EXPECT_EQ(response->message.find(';'), std::string::npos) << "got: " << response->message;
+
+  // Nothing was cleared, and nothing was published: events arrive in publish order, so the
+  // refused clear published nothing if a later report's event comes first.
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_ERROR, "/owner_c"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+  ASSERT_EQ(received_events_.size(), 1u);
+  EXPECT_EQ(received_events_[0].event_type, FaultEvent::EVENT_CONFIRMED);
+  ASSERT_EQ(received_events_[0].fault.reporting_sources.size(), 1u);
+  EXPECT_EQ(received_events_[0].fault.reporting_sources.front(), "/owner_c");
+  for (const char * owner : {"/owner_a", "/owner_b"}) {
+    auto still = call_get_fault("SHARED_CODE", owner);
+    ASSERT_TRUE(still.has_value());
+    ASSERT_TRUE(still->success) << owner;
+    EXPECT_EQ(still->fault.status, Fault::STATUS_CONFIRMED) << owner;
+  }
+}
+
+TEST_F(PerSourceNodeTest, UnscopedClearOfOneRecordSucceeds) {
+  ASSERT_TRUE(call_report_fault("ONLY_ONE", Fault::SEVERITY_ERROR, "/owner_a"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+
+  EXPECT_TRUE(call_clear_fault("ONLY_ONE"));
+
+  auto response = call_get_fault("ONLY_ONE", "/owner_a");
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success);
+  EXPECT_EQ(response->fault.status, Fault::STATUS_CLEARED);
+}
+
+TEST_F(PerSourceNodeTest, GetFaultResolvesTheSameWayAsClear) {
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_WARN, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_CRITICAL, "/owner_b"));
+  ASSERT_TRUE(call_report_fault("ONLY_ONE", Fault::SEVERITY_ERROR, "/owner_a"));
+  ASSERT_TRUE(spin_until([this]() {
+    return received_events_.size() >= 3;
+  }));
+
+  // Scoped: exactly that owner's record.
+  auto scoped = call_get_fault("SHARED_CODE", "/owner_a");
+  ASSERT_TRUE(scoped.has_value());
+  ASSERT_TRUE(scoped->success);
+  EXPECT_EQ(scoped->fault.severity, Fault::SEVERITY_WARN);
+  ASSERT_EQ(scoped->fault.reporting_sources.size(), 1u);
+  EXPECT_EQ(scoped->fault.reporting_sources.front(), "/owner_a");
+
+  // Unscoped with two records: refused, not an arbitrary pick.
+  auto ambiguous = call_get_fault("SHARED_CODE");
+  ASSERT_TRUE(ambiguous.has_value());
+  EXPECT_FALSE(ambiguous->success);
+  EXPECT_EQ(ambiguous->error_message.rfind("ambiguous:", 0), 0u) << "got: " << ambiguous->error_message;
+
+  // Unscoped with one record: that record.
+  auto single = call_get_fault("ONLY_ONE");
+  ASSERT_TRUE(single.has_value());
+  ASSERT_TRUE(single->success);
+  EXPECT_EQ(single->fault.severity, Fault::SEVERITY_ERROR);
+}
+
+TEST_F(PerSourceNodeTest, UnscopedCallSkipsAClearedRecord) {
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_WARN, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_CRITICAL, "/owner_b"));
+  ASSERT_TRUE(spin_until([this]() {
+    return received_events_.size() >= 2;
+  }));
+  ASSERT_TRUE(call_clear_fault("SHARED_CODE", "/owner_a"));
+
+  // The cleared record stays stored, but only one record is active, so the call means that one.
+  auto single = call_get_fault("SHARED_CODE");
+  ASSERT_TRUE(single.has_value());
+  ASSERT_TRUE(single->success) << single->error_message;
+  ASSERT_EQ(single->fault.reporting_sources.size(), 1u);
+  EXPECT_EQ(single->fault.reporting_sources.front(), "/owner_b");
+
+  EXPECT_TRUE(call_clear_fault("SHARED_CODE"));
+  auto cleared = call_get_fault("SHARED_CODE", "/owner_b");
+  ASSERT_TRUE(cleared.has_value());
+  ASSERT_TRUE(cleared->success);
+  EXPECT_EQ(cleared->fault.status, Fault::STATUS_CLEARED);
+
+  // Both cleared: no record is the obvious one again.
+  auto ambiguous = call_get_fault("SHARED_CODE");
+  ASSERT_TRUE(ambiguous.has_value());
+  EXPECT_FALSE(ambiguous->success);
+  EXPECT_EQ(ambiguous->error_message.rfind("ambiguous:", 0), 0u) << "got: " << ambiguous->error_message;
+}
+
+/// A node backed by a database written before the owner column existed, so the record
+/// the migration produced can be exercised over the wire the way a client reaches it.
+class LegacyOwnedRecordTest : public FaultEventPublishingTest {
+ protected:
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    db_path_ = std::filesystem::temp_directory_path() / ("test_legacy_owner_" + std::to_string(dist(gen)) + ".db");
+
+    sqlite3 * raw = nullptr;
+    EXPECT_EQ(sqlite3_open(db_path_.string().c_str(), &raw), SQLITE_OK);
+    EXPECT_EQ(sqlite3_exec(raw,
+                           "CREATE TABLE faults (fault_code TEXT PRIMARY KEY, severity INTEGER NOT NULL, "
+                           "description TEXT NOT NULL, first_occurred_ns INTEGER NOT NULL, "
+                           "last_occurred_ns INTEGER NOT NULL, occurrence_count INTEGER NOT NULL, "
+                           "status TEXT NOT NULL, reporting_sources TEXT NOT NULL, "
+                           "debounce_counter INTEGER NOT NULL DEFAULT 0, "
+                           "last_failed_ns INTEGER NOT NULL DEFAULT 0, last_passed_ns INTEGER NOT NULL DEFAULT 0, "
+                           "confirmed_at_ns INTEGER NOT NULL DEFAULT 0);"
+                           "INSERT INTO faults VALUES ('SHARED_CODE', 2, 'from an older release', 1, 1, 1, "
+                           "'CONFIRMED', '[\"/old_source\"]', -1, 1, 0, 0);",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+
+    return {
+        rclcpp::Parameter("storage_type", "sqlite"),
+        rclcpp::Parameter("database_path", db_path_.string()),
+        rclcpp::Parameter("confirmation_threshold", -1),
+    };
+  }
+
+  void TearDown() override {
+    FaultEventPublishingTest::TearDown();
+    std::filesystem::remove(db_path_);
+    std::filesystem::remove(db_path_.string() + "-wal");
+    std::filesystem::remove(db_path_.string() + "-shm");
+  }
+
+  std::filesystem::path db_path_;
+};
+
+// The migrated record is the shared record of its code, so it behaves as a record always did:
+// a live source reporting the code joins it, any reporting source and the unscoped call reach it,
+// and a clear ends it.
+TEST_F(LegacyOwnedRecordTest, AMigratedRecordIsTheSharedRecordOfItsCode) {
+  ASSERT_TRUE(call_report_fault("SHARED_CODE", Fault::SEVERITY_CRITICAL, "/live_source"));
+
+  const std::vector<std::string> both = {"/live_source", "/old_source"};
+  for (const std::string & source_id :
+       {std::string("*"), std::string("/old_source"), std::string("/live_source"), std::string()}) {
+    auto record = call_get_fault("SHARED_CODE", source_id);
+    ASSERT_TRUE(record.has_value());
+    ASSERT_TRUE(record->success) << "source_id '" << source_id << "': " << record->error_message;
+    EXPECT_EQ(record->fault.reporting_sources, both) << "source_id '" << source_id << "'";
+    EXPECT_EQ(record->fault.occurrence_count, 1u) << "the live source joined the record, it did not open a new one";
+  }
+
+  ASSERT_TRUE(call_clear_fault("SHARED_CODE", ""));
+  auto cleared = call_get_fault("SHARED_CODE", "");
+  ASSERT_TRUE(cleared.has_value());
+  ASSERT_TRUE(cleared->success) << cleared->error_message;
+  EXPECT_EQ(cleared->fault.status, Fault::STATUS_CLEARED);
+}
+
 class FreezeFrameRetentionTest : public FaultEventPublishingTest {
  protected:
   std::vector<rclcpp::Parameter> fault_manager_overrides() override {
