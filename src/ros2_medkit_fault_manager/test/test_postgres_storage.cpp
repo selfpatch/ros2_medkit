@@ -2253,7 +2253,7 @@ TEST_F(PgFaultStorageTest, BulkDeleteRemovesTheBurstAndUnlinksTheBagOnce) {
   EXPECT_EQ(paths_of(root.unlink_paths), std::vector<std::string>{bag_path});
   EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 4096u);
   std::filesystem::remove_all(bag_path);
-  storage_->finish_rosbag_removal(bag_path);
+  storage_->finish_rosbag_removal(bag_path, "");
   EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
 }
 

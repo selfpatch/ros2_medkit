@@ -25,6 +25,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <system_error>
 
@@ -157,7 +158,8 @@ std::filesystem::path recording_path(const std::string & path) {
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
-  if (progress == "missing") {
+  if (progress == "missing" || progress.rfind("missing:", 0) == 0) {
+    storage.set_rosbag_removal_progress(path, progress);
     return false;
   }
   // Let the kernel resolve the configured parent, including symlinks followed by "..".
@@ -192,7 +194,11 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     if (errno != ENOENT) {
       throw std::system_error(errno, std::generic_category());
     }
-    storage.set_rosbag_removal_progress(path, "missing");
+    std::random_device random;
+    const auto missing = "missing:" + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
+                         std::to_string(random()) + ":" + std::to_string(random());
+    storage.set_rosbag_removal_progress(path, missing);
+    progress = missing;
     return false;
   }
   const auto id = prefix + directory_id(entry, base, name.c_str());
@@ -333,7 +339,7 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
   std::unordered_set<std::string> hidden;
   for (const auto & row : pending) {
     const auto & progress = row.removal_progress;
-    if (progress.empty() || progress == "missing") {
+    if (progress.empty() || progress == "missing" || progress.rfind("missing:", 0) == 0) {
       continue;
     }
     try {
@@ -530,7 +536,7 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
   if (storage_ && recording.reason != core::RemovalReason::kStale &&
       recording.reason != core::RemovalReason::kClientDelete) {
     try {
-      storage_->finish_rosbag_removal(recording.path);
+      storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
     } catch (const std::exception & e) {
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to finalize removal of '%s': %s",
                  recording.path.c_str(), e.what());

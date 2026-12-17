@@ -226,7 +226,7 @@ class RosbagCaptureTest : public ::testing::Test {
     expect_unlinkable(paths);
     for (const auto & path : paths) {
       std::filesystem::remove_all(path);
-      storage_->finish_rosbag_removal(path);
+      storage_->finish_rosbag_removal(path, "");
     }
   }
 
@@ -2100,12 +2100,12 @@ TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
 TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   class FailOnce : public InMemoryFaultStorage {
    public:
-    void finish_rosbag_removal(const std::string & path) override {
+    void finish_rosbag_removal(const std::string & path, const std::string & expected_progress) override {
+      InMemoryFaultStorage::finish_rosbag_removal(path, expected_progress);
       if (first_) {
         first_ = false;
-        throw std::runtime_error("database busy");
+        throw std::runtime_error("finalization commit reply lost");
       }
-      InMemoryFaultStorage::finish_rosbag_removal(path);
     }
 
    private:
@@ -2128,12 +2128,22 @@ TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   ASSERT_EQ(removal.unlink_paths.size(), 1u);
   EXPECT_TRUE(worker->remove_recording(removal.unlink_paths.front()));
   EXPECT_FALSE(std::filesystem::exists(path));
-  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 0u);
 
   std::filesystem::create_directory(path);
+  std::ofstream(path / "new") << "keep";
+  auto newer = row;
+  newer.fault_code = "NEW_RETRY";
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(newer);
+  storage.apply_rosbag_changes(changes);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
   worker->retry_removals();
-  EXPECT_TRUE(std::filesystem::exists(path));
-  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 0u);
+  EXPECT_TRUE(std::filesystem::exists(path / "new"));
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_pending_rosbag_removals().front().fault_code, "NEW_RETRY");
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
 }
 
 TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {

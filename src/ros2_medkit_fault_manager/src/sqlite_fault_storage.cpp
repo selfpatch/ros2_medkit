@@ -1644,10 +1644,11 @@ void SqliteFaultStorage::set_rosbag_removal_progress(const std::string & path, c
   }
 }
 
-void SqliteFaultStorage::finish_rosbag_removal(const std::string & path) {
+void SqliteFaultStorage::finish_rosbag_removal(const std::string & path, const std::string & expected_progress) {
   std::lock_guard<std::mutex> lock(mutex_);
-  SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE file_path = ? AND removal_pending <> ''");
+  SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE file_path = ? AND removal_pending = ?");
   del.bind_text(1, path);
+  del.bind_text(2, expected_progress.empty() ? "pending" : expected_progress);
   if (del.step() != SQLITE_DONE) {
     throw std::runtime_error(sqlite3_errmsg(db_));
   }

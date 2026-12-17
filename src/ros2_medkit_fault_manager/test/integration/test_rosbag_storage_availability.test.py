@@ -827,6 +827,26 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(sqlite_store_ids(self.db), [self.named_marker(fm)])
         self.assertEqual(store_markers(self.storage), [])
 
+    def test_found_live_bag_keeps_identity_while_storage_is_unavailable(self):
+        _, rows = self.start_unavailable(('OLD',))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            fresh = self.record(fm, 'FRESH', 0.25)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertEqual(self.startup_check(fm).group(4), 'false')
+            self.assertTrue(os.path.isdir(fresh))
+            self.addCleanup(os.chmod, self.storage, 0o755)
+            os.chmod(self.storage, 0o600)
+            mark = fm.mark()
+            self.assertTrue(self.client.clear('FRESH').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording', since=mark),
+                                 fm.output()[-3000:])
+            self.assertIn(('FRESH', fresh), self.stored_rows())
+            os.chmod(self.storage, 0o755)
+            self.record(fm, 'TRIGGER', 0.25)
+            self.assertTrue(poll(lambda: not os.path.exists(fresh)), fm.output()[-3000:])
+            self.assertFalse(any(code == 'FRESH' for code, _ in self.stored_rows()))
+
     def test_store_from_before_the_marker_names_a_marker_to_create(self):
         rows = self.legacy_with_directories_removed(('FIRST',))
         with self.fm_run() as fm:

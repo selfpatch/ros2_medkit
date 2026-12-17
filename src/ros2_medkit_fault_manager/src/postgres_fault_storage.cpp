@@ -1341,10 +1341,11 @@ void PgFaultStorage::set_rosbag_removal_progress(const std::string & path, const
   });
 }
 
-void PgFaultStorage::finish_rosbag_removal(const std::string & path) {
+void PgFaultStorage::finish_rosbag_removal(const std::string & path, const std::string & expected_progress) {
   std::lock_guard<FifoMutex> lock(mutex_);
   run_in_transaction("finish_rosbag_removal", [&](pqxx::work & tx) {
-    execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending <> ''", path);
+    execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending = $2", path,
+            expected_progress.empty() ? "pending" : expected_progress);
   });
 }
 

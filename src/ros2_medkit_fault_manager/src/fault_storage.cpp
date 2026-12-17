@@ -777,11 +777,11 @@ void InMemoryFaultStorage::set_rosbag_removal_progress(const std::string & path,
   }
 }
 
-void InMemoryFaultStorage::finish_rosbag_removal(const std::string & path) {
+void InMemoryFaultStorage::finish_rosbag_removal(const std::string & path, const std::string & expected_progress) {
   std::lock_guard<std::mutex> lock(mutex_);
   pending_removals_.erase(std::remove_if(pending_removals_.begin(), pending_removals_.end(),
-                                         [&path](const auto & row) {
-                                           return row.file_path == path;
+                                         [&path, &expected_progress](const auto & row) {
+                                           return row.file_path == path && row.removal_progress == expected_progress;
                                          }),
                           pending_removals_.end());
 }

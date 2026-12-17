@@ -707,20 +707,22 @@ the recording directory. A retry checks the parent even if the recording is now 
 After a successful storage check or marker recovery, pending removals bound to another
 parent and absent at their path are left out of the visible store's quota. They remain pending on their own
 filesystem. A pending-only indexed storage query avoids reading every live bag for this check.
-The startup check remembers directory identities only for live rows; an unbound pending retry
-must not occupy the identity cache that a new capture at the same path needs.
+The startup check remembers the directories it finds for live rows even when the store
+marker is missing; an unbound pending retry must not occupy the identity cache that a
+new capture at the same path needs.
 ``RosbagCapture`` refreshes that exclusion before the open-time and store-time
 quota decisions: if the visible disk disappears again and exposes the pending directory, its
 bytes count immediately. If the inventory cannot be read, every pending row remains charged.
 Traversal uses open directory descriptors. After restart an unbound ``pending`` row
 requires manual verification even if its path is absent, since a different mounted volume can
 hide the original directory. Before the final ``rmdir`` the
-worker saves ``empty:`` followed by the identity (or ``missing`` if already absent).
+worker saves ``empty:`` followed by the identity (or a unique ``missing:`` token if already absent).
 It advances its in-memory phase before the database write: a lost commit reply cannot make
 the same process recurse into the directory again. A retry persists the empty phase before
 ``rmdir``. From then on it can only remove that empty directory. The worker calls
-``finish_rosbag_removal`` only once the original directory is gone. It matches pending links by path, so a newer recording
-of the same fault survives. A failure at this last step retries only the database operation.
+``finish_rosbag_removal`` only once the original directory is gone. It matches pending links
+by path and saved phase, so a delayed database-only retry cannot finalize a newer pending
+recording at a reused path. A failure at this last step retries only the database operation.
 A failed unlink is retried before the next store or periodic pass, or after one minute of
 inactivity. At startup the storage check includes pending directories and queues each pending
 path once after the store is available.

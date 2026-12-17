@@ -1638,8 +1638,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     directories.emplace(row.recording_id, row.file_path);
   }
   size_t found = 0;
-  size_t in_path = 0;                  // recordings whose directory is in storage_path, found or not
-  size_t found_in_path = 0;            // found directly in storage_path
+  size_t in_path = 0;        // recordings whose directory is in storage_path, found or not
+  size_t found_in_path = 0;  // found directly in storage_path
+  std::set<std::string> found_live_paths;
   std::vector<std::string> missing;    // proven gone
   std::vector<std::string> not_found;  // gone or not looked up
   std::string first_failure;
@@ -1652,6 +1653,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     if (lookup == DirectoryLookup::kFound) {
       ++found;
       found_in_path += is_in_path ? 1 : 0;
+      if (live_paths.count(path) != 0) {
+        found_live_paths.insert(path);
+      }
       continue;
     }
     not_found.push_back(recording_id);
@@ -1664,6 +1668,12 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   if (!first_failure.empty()) {
     RCLCPP_WARN(get_logger(), "%zu recorded rosbag directories could not be looked up and are kept, first %s",
                 not_found.size() - missing.size(), first_failure.c_str());
+  }
+  // A found live bag may still be cleared while another store is unavailable.
+  // Capture its identity before the unavailable branch returns; pending rows
+  // contribute to the availability check but never claim a live identity.
+  for (const auto & path : found_live_paths) {
+    retention_worker_->remember_directory(path);
   }
   // A store from before the marker with rows and no recorded directory gets a store id now, and only its marker
   // makes the storage available: the path can be a bare mount point on any filesystem, a container bind mount too.
@@ -1749,12 +1759,6 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
-  for (const auto & row : rows) {
-    if (live_paths.count(row.file_path) == 0) {
-      continue;
-    }
-    retention_worker_->remember_directory(row.file_path);
-  }
   rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(pending));
   rosbag_retention_->release_recordings();
   forget_recordings(missing);
