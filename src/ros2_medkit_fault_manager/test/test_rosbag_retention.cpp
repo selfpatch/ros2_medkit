@@ -1007,9 +1007,32 @@ TEST_F(RosbagRetentionStore, ProtectedLiveBasenameDoesNotExemptVisiblePendingBag
 
   RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
   retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
-  retention.protect_recordings({missing.recording_id});
+  retention.protect_paths({missing.file_path});
   EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}))
       << "a visible pending bag must remain charged even when a missing live bag shares its basename";
+}
+
+TEST_F(RosbagRetentionStore, ProtectedMissingLivePathDoesNotExemptVisibleLiveBag) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto missing = row("MISSING", "old/fault_COLLIDE_5", 1000, 2 * kMiB);
+  auto visible = row("VISIBLE", "visible/fault_COLLIDE_5", 2000, 2 * kMiB);
+  missing.recording_id = "fault_COLLIDE_5";
+  visible.recording_id = missing.recording_id;
+  std::filesystem::remove_all(missing.file_path);
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {missing, visible});
+
+  RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.over_quota"] = std::string("drop");
+  params["fault_codes.VISIBLE.priority"] = int64_t{100};
+  params["fault_codes.NEXT.priority"] = int64_t{10};
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+  retention.protect_paths({missing.file_path});
+  EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}))
+      << "a missing live bag must not exempt a visible same-named bag from quota";
 }
 
 TEST_F(RosbagRetentionStore, RankedQuotaEvictsOnlyTheLowerPrioritySameNamedPath) {
@@ -1047,6 +1070,26 @@ TEST_F(RosbagRetentionStore, OldestQuotaKeepsOnlyTheNewSameNamedPath) {
   EXPECT_EQ(paths_of(outcome.unlink_paths), (std::vector<std::string>{old.file_path}));
   EXPECT_TRUE(storage.get_rosbag_files("OLD").empty());
   ASSERT_EQ(storage.get_rosbag_files("FRESH").size(), 1u);
+}
+
+TEST_F(RosbagRetentionStore, CapRejectedOlderBagNeverEvictsItsNewerWinner) {
+  auto newer = row("CAP_WINNER", "fault_CAP_WINNER_2000", 2000, 600);
+  auto older = row("CAP_WINNER", "fault_CAP_WINNER_1000", 1000, 600);
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {newer});
+  RosbagRetention retention(storage, limits(1, 1000), test_log_sink(), kLogger);
+  retention.set_store_remover([](const ros2_medkit_fault_manager::core::FreedRecording &) {
+    // The unlink is still pending; its bytes remain charged.
+  });
+
+  const auto outcome = retention.store({older});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_FALSE(outcome.new_rows_stored);
+  ASSERT_EQ(storage.get_rosbag_files("CAP_WINNER").size(), 1u);
+  EXPECT_EQ(storage.get_rosbag_files("CAP_WINNER").front().file_path, newer.file_path);
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_pending_rosbag_removals().front().file_path, older.file_path);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 1200u);
 }
 
 TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {

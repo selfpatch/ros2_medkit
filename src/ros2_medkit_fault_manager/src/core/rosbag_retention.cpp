@@ -307,9 +307,9 @@ bool RosbagRetention::clear_decision(const std::optional<StatusAction> & on_clea
   return limits_.auto_cleanup && cap == 1;
 }
 
-void RosbagRetention::protect_recordings(std::unordered_set<std::string> recording_ids) {
+void RosbagRetention::protect_paths(std::unordered_set<std::string> paths) {
   std::lock_guard<std::mutex> lock(mutex_);
-  protected_ = std::move(recording_ids);
+  protected_ = std::move(paths);
   protect_all_ = false;
 }
 
@@ -360,19 +360,15 @@ std::map<std::string, std::string> RosbagRetention::first_paths(const std::vecto
   std::map<std::string, std::string> first_path_by_code;
   for (const auto & row : rows) {
     // A protected recording is kept anyway; keep_first ranks the first of the others.
-    if (!is_protected(row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id)) {
+    if (!is_protected(row.file_path)) {
       first_path_by_code.emplace(row.fault_code, row.file_path);
     }
   }
   return first_path_by_code;
 }
 
-bool RosbagRetention::is_protected(const std::string & recording_id) const {
-  return protect_all_ || protected_.count(recording_id) != 0;
-}
-
-bool RosbagRetention::outside_quota(const std::string & recording_id) const {
-  return protected_.count(recording_id) != 0;
+bool RosbagRetention::is_protected(const std::string & path) const {
+  return protect_all_ || protected_.count(path) != 0;
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows) const {
@@ -384,8 +380,7 @@ size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
                                     const std::unordered_set<std::string> & hidden_paths) const {
   std::map<std::string, size_t> bytes;
   for (const auto & row : rows) {
-    if (outside.count(row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id) == 0 &&
-        hidden_paths.count(row.file_path) == 0) {
+    if (outside.count(row.file_path) == 0 && hidden_paths.count(row.file_path) == 0) {
       auto & largest = bytes[row.file_path];
       largest = std::max(largest, row.size_bytes);
     }
@@ -398,11 +393,11 @@ size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
 }
 
 size_t RosbagRetention::quota_total(const Protection & protection) const {
-  if (protection.ids.empty() && protection.hidden_paths.empty()) {
+  if (protection.paths.empty() && protection.hidden_paths.empty()) {
     return storage_.get_total_rosbag_storage_bytes();
   }
   const auto inventory = storage_.rosbag_inventory();
-  return quota_bytes(inventory.live, protection.ids) + quota_bytes(inventory.pending, {}, protection.hidden_paths);
+  return quota_bytes(inventory.live, protection.paths) + quota_bytes(inventory.pending, {}, protection.hidden_paths);
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
@@ -486,6 +481,11 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
   Protection protection = this->protection();
   lock.unlock();
   dispatch_removals(outcome.unlink_paths, protection);
+  if (!outcome.new_rows_stored) {
+    // The incoming path lost every cap link. Its pending bytes still count,
+    // but no live recording should be evicted to make room for it.
+    return outcome;
+  }
   const std::string & bag_path = rows.front().file_path;
   const std::string & keep_recording_id = rows.front().recording_id;
   Eviction eviction;
@@ -742,7 +742,7 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
     if (candidate.path == bag_path) {
       continue;
     }
-    if (is_protected(candidate.recording_id)) {
+    if (is_protected(candidate.path)) {
       skipped += codes_by_path.at(candidate.path).size();
       continue;
     }
@@ -980,7 +980,9 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
       return decision;
     }
     // Its directory is on a disk that is not mounted and would stay with no row.
-    if (is_protected(recording_id)) {
+    if (std::any_of(rows.begin(), rows.end(), [this](const RosbagFileInfo & row) {
+          return is_protected(row.file_path);
+        })) {
       logf(log_sink_, LogLevel::kWarn, logger_name_,
            "Not deleting recording '%s': it is a recording of the unavailable storage path", recording_id.c_str());
       refuse();
@@ -1104,7 +1106,7 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
       std::map<std::string, std::vector<std::string>> codes_by_path;
       for (const auto & row : after) {
         // The quota eviction skips a protected recording.
-        if (!is_protected(row.recording_id)) {
+        if (!is_protected(row.file_path)) {
           codes_by_path[row.file_path].push_back(row.fault_code);
         }
       }
@@ -1232,7 +1234,7 @@ RemovalOutcome RosbagRetention::delete_recordings_of(StatusChange change, const 
   }
   auto rows = storage_.get_rosbag_files(fault_code);
   const auto skipped = std::remove_if(rows.begin(), rows.end(), [this](const RosbagFileInfo & row) {
-    return is_protected(row.recording_id);
+    return is_protected(row.file_path);
   });
   log_protected(change == StatusChange::kHealed ? "heal" : "clear", static_cast<size_t>(rows.end() - skipped));
   rows.erase(skipped, rows.end());
@@ -1275,7 +1277,9 @@ RemovalOutcome RosbagRetention::forget_recording(const std::string & recording_i
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto rows = storage_.get_rosbag_files_by_recording(recording_id);
-  if (is_protected(recording_id)) {
+  if (std::any_of(rows.begin(), rows.end(), [this](const RosbagFileInfo & row) {
+        return is_protected(row.file_path);
+      })) {
     log_protected("stale-row removal", rows.size());
     return {};
   }
@@ -1298,7 +1302,7 @@ RemovalOutcome RosbagRetention::forget_path(const std::string & path) {
   if (rows.empty()) {
     return {};
   }
-  if (is_protected(rows.front().recording_id)) {
+  if (is_protected(rows.front().file_path)) {
     log_protected("stale-row removal", rows.size());
     return {};
   }
@@ -1372,7 +1376,7 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
     size_t skipped = 0;
     for (const auto & row : rows) {
       const std::string id = row.recording_id.empty() ? rosbag_recording_id(row.file_path) : row.recording_id;
-      if (is_protected(id)) {
+      if (is_protected(row.file_path)) {
         ++skipped;
         continue;
       }
@@ -1475,7 +1479,7 @@ std::vector<RosbagRetention::SpaceCandidate> RosbagRetention::space_candidates(c
   FactsCache cache;
   std::vector<Ranked> allowed;
   for (auto & entry : ranked) {
-    if (is_protected(entry.candidate.recording_id)) {
+    if (is_protected(entry.candidate.path)) {
       skipped += entry.codes.size();
       continue;
     }
@@ -1782,7 +1786,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
     for (auto it = stored.rbegin(); it != stored.rend(); ++it) {
       recording_ids.emplace(it->file_path, it->recording_id);
       // Neither counted nor removed: the cap applies to the other recordings.
-      if (is_protected(it->recording_id)) {
+      if (is_protected(it->file_path)) {
         ++skipped;
         continue;
       }
@@ -1889,10 +1893,9 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
         (keep_path.empty() && !keep_recording_id.empty() && recording_by_path[path] == keep_recording_id)) {
       continue;
     }
-    const std::string & recording_id = recording_by_path[path];
-    if (protection.all || protection.ids.count(recording_id) != 0) {
+    if (protection.all || protection.paths.count(path) != 0) {
       skipped += rows_by_path[path];
-      if (protection.ids.count(recording_id) == 0) {
+      if (protection.paths.count(path) == 0) {
         out.protected_bytes += bytes_by_path[path];
       }
       continue;
@@ -1909,7 +1912,7 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
     append_unique(out.unlink_paths, freed(apply(changes).orphaned_paths, recording_by_path, RemovalReason::kQuota));
     dispatch_removals(out.unlink_paths, protection);
   }
-  if (protection.all || !protection.ids.empty()) {
+  if (protection.all || !protection.paths.empty()) {
     logf(log_sink_, LogLevel::kDebug, logger_name_, "quota eviction: skipped %zu protected rosbag row(s)", skipped);
   }
 }

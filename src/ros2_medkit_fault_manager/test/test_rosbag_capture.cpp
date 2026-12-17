@@ -2137,6 +2137,48 @@ TEST_F(RosbagCaptureTest, RemovalRetiresAnIdentityRememberedDuringUnlink) {
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
+TEST_F(RosbagCaptureTest, PendingRemovalRejectsPathSwapAfterIdentitySave) {
+  class SwapOnProgress : public InMemoryFaultStorage {
+   public:
+    std::function<void()> swap;
+    void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
+      InMemoryFaultStorage::set_rosbag_removal_progress(path, id);
+      if (swap) {
+        auto action = std::move(swap);
+        action();
+      }
+    }
+  } storage;
+  const auto path = (temp_dir_ / "pending_swap").string();
+  const auto moved = path + ".moved";
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "keep";
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "SWAPPED";
+  row.file_path = path;
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(path);
+  row.size_bytes = 4;
+  seed_rosbag_rows(storage, {row});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({row.fault_code, path});
+  storage.apply_rosbag_changes(changes);
+  storage.swap = [&]() {
+    std::filesystem::rename(path, moved);
+    std::filesystem::create_directory(path);
+    std::ofstream(std::filesystem::path(path) / "foreign") << "keep";
+  };
+
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const ros2_medkit_fault_manager::core::FreedRecording removal{
+      path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kCleared, ""};
+  EXPECT_FALSE(worker.remove_recording(removal));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "foreign"));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(moved) / "old"));
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_pending_rosbag_removals().front().file_path, path);
+}
+
 TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   class LostEmptyReply : public InMemoryFaultStorage {
    public:

@@ -25,9 +25,11 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import sys
 import threading
 import time
+import unittest
 import urllib.parse
 import uuid
 
@@ -70,6 +72,59 @@ FREED_MIB = 4
 SWEEPER_MIB = 5
 
 
+class EvictionStream:
+    """Recognize a swept path bound to the quota UPDATE across TCP read boundaries."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.startup_done = False
+        self.statements = {}
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        swept = []
+        while True:
+            header = 1 if self.startup_done else 0
+            if len(self.buffer) < header + 4:
+                break
+            size = struct.unpack('!I', self.buffer[header:header + 4])[0]
+            if size < 4 or size > 8 * 1024 * 1024:
+                raise ValueError('invalid PostgreSQL frontend frame length')
+            if len(self.buffer) < header + size:
+                break
+            kind = bytes(self.buffer[:header])
+            body = bytes(self.buffer[header + 4:header + size])
+            del self.buffer[:header + size]
+            self.startup_done = True
+            if kind == b'P':
+                name, _, sql = body.partition(b'\0')
+                self.statements[name] = EVICTION in sql.partition(b'\0')[0]
+            elif kind == b'B':
+                _, sep, rest = body.partition(b'\0')
+                if sep:
+                    statement, sep, params = rest.partition(b'\0')
+                    if sep and self.statements.get(statement, False):
+                        swept.extend(re.findall(rb'fault_SWEPT_[A-Za-z0-9_]+', params))
+        return swept
+
+
+class TestEvictionStream(unittest.TestCase):
+    def test_split_parse_and_bind_select_only_swept_eviction(self):
+        def frame(kind, body):
+            return kind + struct.pack('!I', len(body) + 4) + body
+
+        startup = struct.pack('!II', 8, 196608)
+        parse = frame(b'P', b'quota\0' + EVICTION + b'\0\0')
+        freed = frame(b'B', b'\0quota\0fault_FREED_0000000000000\0')
+        swept = frame(b'B', b'\0quota\0/tmp/fault_SWEPT_03_0000000000000\0')
+        stream = EvictionStream()
+        wire = startup + parse + freed + swept
+        found = []
+        for offset in range(0, len(wire), 3):
+            found.extend(stream.feed(wire[offset:offset + 3]))
+        self.assertEqual(found, [b'fault_SWEPT_03_0000000000000'])
+
+
 class SlowProxy:
     """
     Forward connections to the server; once slow, delay each server reply.
@@ -109,15 +164,17 @@ class SlowProxy:
                              daemon=True).start()
 
     def _pipe(self, source, sink, from_client):
+        stream = EvictionStream() if from_client else None
         try:
             while True:
                 data = source.recv(65536)
                 if not data:
                     break
-                if from_client and EVICTION in data and b'fault_SWEPT_' in data:
-                    with self._lock:
-                        self.evictions.append((time.monotonic(), data))
-                    self.first_eviction.set()
+                if from_client:
+                    for recording_id in stream.feed(data):
+                        with self._lock:
+                            self.evictions.append((time.monotonic(), recording_id))
+                        self.first_eviction.set()
                 if not from_client and self.slow.is_set():
                     # Simulates a slow server.
                     time.sleep(REPLY_DELAY_SEC)
@@ -205,6 +262,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
             self.skipTest('the SQL-inspecting quota proxy requires a local PostgreSQL server')
         query = dict(urllib.parse.parse_qsl(target.query))
         query['sslmode'] = 'disable'
+        query['gssencmode'] = 'disable'
         self.url = urllib.parse.urlunsplit(target._replace(
             netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}',
             query=urllib.parse.urlencode(query)))

@@ -1670,7 +1670,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     not_found.push_back(path);
     if (live_paths.count(path) != 0) {
-      not_found_live.push_back(recording_id);
+      not_found_live.push_back(path);
     }
     if (lookup == DirectoryLookup::kMissing || lookup == DirectoryLookup::kFound) {
       missing.push_back(path);
@@ -1737,7 +1737,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     unavailable_paths_.insert(not_found.begin(), not_found.end());
     // Pending bags use their saved directory identity to decide hidden quota.
     // Protecting them as live rows would exempt a visible, unbound pending bag.
-    rosbag_retention_->protect_recordings({not_found_live.begin(), not_found_live.end()});
+    rosbag_retention_->protect_paths({not_found_live.begin(), not_found_live.end()});
     std::string reason = "no directory of its recordings exists";
     if (store_id) {
       reason = std::string(id_saved_now ? "no directory of its recordings exists and its store marker "
