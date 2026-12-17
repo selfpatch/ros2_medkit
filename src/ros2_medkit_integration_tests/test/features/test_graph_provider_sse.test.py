@@ -48,7 +48,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import requests
@@ -88,8 +87,6 @@ FUNCTION_ID_OVERRIDE_KEY = (
     f'plugins.graph_provider.function_overrides.{FUNCTION_ID}.expected_frequency_hz'
 )
 EXPECTED_FREQUENCY_HZ = 2.0
-
-DEMO_DELAY_SEC = 2.0
 
 
 def _get_graph_plugin_path():
@@ -156,8 +153,6 @@ def generate_test_description():
     plugin_path = _get_graph_plugin_path()
 
     demo_pair = create_demo_nodes(['temp_sensor', 'temp_monitor'])
-    demo_timer = TimerAction(period=DEMO_DELAY_SEC, actions=demo_pair)
-
     # No topics at start: test_01 adds PRIMARY_TOPIC only after it has seen
     # the edge pending, so the pending -> active order is set by the test,
     # not by a start delay.
@@ -176,7 +171,7 @@ def generate_test_description():
 
     launch_description = LaunchDescription([
         gateway_node,
-        demo_timer,
+        *demo_pair,
         greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])

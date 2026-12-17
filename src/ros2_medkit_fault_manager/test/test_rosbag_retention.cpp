@@ -1,0 +1,1125 @@
+// Copyright 2026 bburda
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
+#include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
+#include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "ros2_medkit_fault_manager/retention_worker.hpp"
+#include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
+#include "test_log_sink.hpp"
+#include "test_rosbag_rows.hpp"
+
+namespace {
+
+using ros2_medkit_fault_manager::DebounceConfig;
+using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::RetentionWorker;
+using ros2_medkit_fault_manager::RosbagApplyResult;
+using ros2_medkit_fault_manager::RosbagChangeSet;
+using ros2_medkit_fault_manager::RosbagFileInfo;
+using ros2_medkit_fault_manager::SqliteFaultStorage;
+using ros2_medkit_fault_manager::core::age_exceeds;
+using ros2_medkit_fault_manager::core::RemovalReason;
+using ros2_medkit_fault_manager::core::RetentionMode;
+using ros2_medkit_fault_manager::core::RetentionPolicy;
+using ros2_medkit_fault_manager::core::RosbagRetention;
+using ros2_medkit_fault_manager::core::RosbagRetentionLimits;
+using ros2_medkit_fault_manager::core::SpaceScope;
+using ros2_medkit_fault_manager::core::SpaceStep;
+using ros2_medkit_fault_manager::core::StoreResult;
+
+constexpr const char * kLogger = "test_rosbag_retention";
+constexpr uint8_t kSeverityError = 2;
+
+/// SQLite storage whose fault read holds at a gate after the real read has returned.
+class GatedFaultReadStorage : public SqliteFaultStorage {
+ public:
+  using SqliteFaultStorage::SqliteFaultStorage;
+
+  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override {
+    auto fault = SqliteFaultStorage::get_fault(fault_code);
+    std::unique_lock<std::mutex> lock(gate_mutex_);
+    if (armed_) {
+      entered_ = true;
+      gate_cv_.notify_all();
+      gate_cv_.wait_for(lock, std::chrono::seconds(30), [this]() {
+        return released_;
+      });
+    }
+    return fault;
+  }
+
+  void arm() {
+    std::lock_guard<std::mutex> lock(gate_mutex_);
+    armed_ = true;
+  }
+
+  bool wait_entered(std::chrono::milliseconds timeout) const {
+    std::unique_lock<std::mutex> lock(gate_mutex_);
+    return gate_cv_.wait_for(lock, timeout, [this]() {
+      return entered_;
+    });
+  }
+
+  void release() {
+    std::lock_guard<std::mutex> lock(gate_mutex_);
+    released_ = true;
+    gate_cv_.notify_all();
+  }
+
+ private:
+  mutable std::mutex gate_mutex_;
+  mutable std::condition_variable gate_cv_;
+  bool armed_{false};
+  mutable bool entered_{false};
+  bool released_{false};
+};
+
+/// Opens the gate when the test ends, so a failed assertion cannot leave a store waiting.
+class GateRelease {
+ public:
+  explicit GateRelease(GatedFaultReadStorage & storage) : storage_(storage) {
+  }
+  ~GateRelease() {
+    storage_.release();
+  }
+  GateRelease(const GateRelease &) = delete;
+  GateRelease & operator=(const GateRelease &) = delete;
+  GateRelease(GateRelease &&) = delete;
+  GateRelease & operator=(GateRelease &&) = delete;
+
+ private:
+  GatedFaultReadStorage & storage_;
+};
+
+/// Storage whose per-fault rosbag read fails.
+class FailingCapReadStorage : public InMemoryFaultStorage {
+ public:
+  std::vector<RosbagFileInfo> get_rosbag_files(const std::string & /*fault_code*/) const override {
+    ++reads;
+    throw std::runtime_error("cap read failed");
+  }
+
+  mutable size_t reads = 0;
+};
+
+/// Storage whose rosbag total fails.
+class FailingQuotaReadStorage : public InMemoryFaultStorage {
+ public:
+  size_t get_total_rosbag_storage_bytes() const override {
+    ++reads;
+    throw std::runtime_error("quota read failed");
+  }
+
+  mutable size_t reads = 0;
+};
+
+/// Storage whose removal of one recording fails.
+class FailingEvictionStorage : public InMemoryFaultStorage {
+ public:
+  explicit FailingEvictionStorage(std::string failing_recording) : failing_recording_(std::move(failing_recording)) {
+  }
+
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    const auto & ids = changes.remove_recordings;
+    if (std::find(ids.begin(), ids.end(), failing_recording_) != ids.end()) {
+      ++failures;
+      throw std::runtime_error("eviction failed");
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  size_t failures = 0;
+
+ private:
+  std::string failing_recording_;
+};
+
+/// Storage whose reads the quota decision needs fail on demand.
+class FailingPolicyReadStorage : public InMemoryFaultStorage {
+ public:
+  enum class Fail { kNone, kFault, kAllRows, kTotal };
+
+  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override {
+    if (fail == Fail::kFault) {
+      throw std::runtime_error("fault read failed");
+    }
+    return InMemoryFaultStorage::get_fault(fault_code);
+  }
+
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+    if (fail == Fail::kAllRows) {
+      throw std::runtime_error("all rows read failed");
+    }
+    return InMemoryFaultStorage::get_all_rosbag_files();
+  }
+
+  size_t get_total_rosbag_storage_bytes() const override {
+    if (fail == Fail::kTotal) {
+      throw std::runtime_error("total read failed");
+    }
+    return InMemoryFaultStorage::get_total_rosbag_storage_bytes();
+  }
+
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (fail_apply) {
+      throw std::runtime_error("apply failed");
+    }
+    if (in_doubt_apply) {
+      // The commit went through and its answer was lost.
+      InMemoryFaultStorage::apply_rosbag_changes(changes);
+      throw ros2_medkit_fault_manager::RosbagCommitInDoubt("connection lost");
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  Fail fail{Fail::kNone};
+  bool fail_apply{false};
+  bool in_doubt_apply{false};
+};
+
+/// Counts every fault and rosbag read the retention can make.
+class CountingReadStorage : public InMemoryFaultStorage {
+ public:
+  std::optional<fd::FaultRecord> get_fault(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_fault(fault_code);
+  }
+  bool contains(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::contains(fault_code);
+  }
+  std::vector<fd::FaultRecord> list_faults(bool filter_by_severity, uint8_t severity,
+                                           const std::vector<std::string> & statuses) const override {
+    ++reads;
+    return InMemoryFaultStorage::list_faults(filter_by_severity, severity, statuses);
+  }
+  std::vector<fd::FaultRecord> get_all_faults() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_all_faults();
+  }
+  std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_file(fault_code);
+  }
+  std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_files(fault_code);
+  }
+  std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override {
+    ++reads;
+    return InMemoryFaultStorage::get_rosbag_files_by_recording(recording_id);
+  }
+  size_t get_total_rosbag_storage_bytes() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_total_rosbag_storage_bytes();
+  }
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+    ++reads;
+    return InMemoryFaultStorage::get_all_rosbag_files();
+  }
+  std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override {
+    ++reads;
+    return InMemoryFaultStorage::list_rosbags_for_entity(entity_fqn);
+  }
+
+  mutable size_t reads = 0;
+};
+
+/// Keeps every line it is given.
+class CapturingLogSink : public ros2_medkit_fault_manager::core::LogSink {
+ public:
+  void log(ros2_medkit_fault_manager::core::LogLevel /*level*/, const std::string & /*logger*/,
+           const std::string & message) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lines.push_back(message);
+  }
+
+  bool has(const std::string & text) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(lines.begin(), lines.end(), [&text](const std::string & line) {
+      return line.find(text) != std::string::npos;
+    });
+  }
+
+  std::vector<std::string> lines;
+
+ private:
+  std::mutex mutex_;
+};
+
+/// A configured policy that sets the priority of each fault code.
+std::shared_ptr<const RetentionPolicy> policy_with_priorities(const std::map<std::string, int64_t> & priorities) {
+  ros2_medkit_fault_manager::core::FlatParams params;
+  for (const auto & [code, priority] : priorities) {
+    params["fault_codes." + code + ".priority"] = priority;
+  }
+  auto parsed = RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  return std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+}
+
+std::shared_ptr<const RetentionPolicy> policy_with_over_quota(const std::string & over_quota) {
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.priority"] = int64_t{10};
+  params["defaults.over_quota"] = over_quota;
+  auto parsed = RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  return std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+}
+
+/// A policy that expires every recording of an active fault after one second.
+std::shared_ptr<const RetentionPolicy> policy_with_max_age_active() {
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.max_age_sec.active"] = int64_t{1};
+  auto parsed = RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  return std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+}
+
+constexpr int64_t kSweepNowNs = 100'000'000'000;  // 100 s, far past the one second limit of a fault at 1000 ns
+
+class RosbagRetentionStore : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    dir_ = std::filesystem::temp_directory_path() /
+           ("medkit_retention_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
+    std::filesystem::remove_all(dir_);
+    std::filesystem::create_directories(dir_);
+  }
+
+  void TearDown() override {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  RosbagFileInfo row(const std::string & code, const std::string & bag_name, int64_t created_ns,
+                     size_t size_bytes = 1024) {
+    const auto path = dir_ / bag_name;
+    std::filesystem::create_directories(path);
+    std::ofstream(path / "metadata.yaml") << "version: 9\n";
+    RosbagFileInfo info;
+    info.fault_code = code;
+    info.file_path = path.string();
+    info.recording_id = bag_name;
+    info.format = "mcap";
+    info.duration_sec = 1.0;
+    info.size_bytes = size_bytes;
+    info.created_at_ns = created_ns;
+    return info;
+  }
+
+  static RosbagRetentionLimits limits(size_t max_bags_per_fault, size_t max_total_bytes = 500ULL * 1024 * 1024) {
+    RosbagRetentionLimits limits;
+    limits.max_bags_per_fault = max_bags_per_fault;
+    limits.max_total_bytes = max_total_bytes;
+    return limits;
+  }
+
+  std::filesystem::path dir_;
+};
+
+TEST_F(RosbagRetentionStore, ClearBlocksWhileTheStoreChecks) {
+  // A clear either shows as cleared in the store's check, or its removal runs after the insert
+  // and takes the row. The gate holds the store between the check and the insert.
+  GatedFaultReadStorage storage((dir_ / "faults.db").string(), test_log_sink());
+  storage.report_fault_event("CLEAR_RACE", fd::ReportKind::kFailed, kSeverityError, "race", "/node", 1000,
+                             DebounceConfig{});
+  // auto_cleanup on and a cap of 1: the store reads the fault before it inserts.
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  const auto bag = row("CLEAR_RACE", "fault_CLEAR_RACE_1", 1000);
+
+  storage.arm();
+  auto stored = std::async(std::launch::async, [&retention, &bag]() {
+    return retention.store({bag});
+  });
+  std::future<ros2_medkit_fault_manager::core::RemovalOutcome> cleared;
+  GateRelease release(storage);
+  ASSERT_TRUE(storage.wait_entered(std::chrono::seconds(10))) << "the store never read the fault";
+
+  // The read returned "not cleared". The clear marks the fault first, as the core does.
+  ASSERT_TRUE(storage.clear_fault("CLEAR_RACE"));
+  cleared = std::async(std::launch::async, [&retention]() {
+    return retention.on_fault_cleared("CLEAR_RACE");
+  });
+  // Bounded negative wait: a clear blocked on the retention mutex gives no sign of it, so the
+  // test can only see that it has not returned within the window.
+  EXPECT_EQ(cleared.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
+      << "the clear ran while the store was between its check and its insert";
+
+  storage.release();
+  const auto store_outcome = stored.get();
+  const auto removal = cleared.get();
+  EXPECT_EQ(store_outcome.result, StoreResult::kStored);
+  EXPECT_TRUE(storage.get_rosbag_files("CLEAR_RACE").empty()) << "a cleared fault kept its row";
+  EXPECT_EQ(removal.removed_rows, 1u);
+  expect_unlinkable(removal.unlink_paths);
+  EXPECT_TRUE(listed(removal.unlink_paths, bag.file_path)) << "the clear did not hand over the directory";
+}
+
+TEST_F(RosbagRetentionStore, NoCapReadWhenTheCapIsZero) {
+  FailingCapReadStorage storage;
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  const auto bag = row("NO_CAP", "fault_NO_CAP_1", 1000);
+
+  const auto outcome = retention.store({bag});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored) << outcome.error;
+  EXPECT_EQ(storage.reads, 0u) << "a cap of 0 read the fault's recordings";
+  EXPECT_TRUE(storage.get_rosbag_file("NO_CAP").has_value());
+  EXPECT_TRUE(outcome.unlink_paths.empty());
+}
+
+TEST_F(RosbagRetentionStore, FailingCapReadIsAStoreFailure) {
+  FailingCapReadStorage storage;
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  const auto bag = row("CAP_READ", "fault_CAP_READ_1", 1000);
+
+  const auto outcome = retention.store({bag});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStoreFailed);
+  EXPECT_EQ(storage.reads, 1u) << "a failed cap read is not retried";
+  EXPECT_NE(outcome.error.find("cap read failed"), std::string::npos) << outcome.error;
+  EXPECT_FALSE(storage.get_rosbag_file("CAP_READ").has_value());
+  EXPECT_TRUE(outcome.unlink_paths.empty()) << "the caller discards the bag, not the worker";
+}
+
+TEST_F(RosbagRetentionStore, FailingQuotaReadKeepsTheBag) {
+  FailingQuotaReadStorage storage;
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  const auto bag = row("QUOTA_READ", "fault_QUOTA_READ_1", 1000);
+
+  const auto outcome = retention.store({bag});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_TRUE(outcome.quota_failed);
+  EXPECT_EQ(storage.reads, 1u);
+  EXPECT_NE(outcome.error.find("quota read failed"), std::string::npos) << outcome.error;
+  EXPECT_TRUE(storage.get_rosbag_file("QUOTA_READ").has_value()) << "a failed quota took the stored row";
+  EXPECT_TRUE(outcome.unlink_paths.empty());
+}
+
+TEST_F(RosbagRetentionStore, EvictionStopsAtTheFirstFailure) {
+  FailingEvictionStorage storage("fault_O2_2000");
+  const auto o1 = row("O1", "fault_O1_1000", 1000, 500);
+  const auto o2 = row("O2", "fault_O2_2000", 2000, 500);
+  seed_rosbag_rows(storage, {o1, o2});
+  RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
+  const auto fresh = row("NEW", "fault_NEW_3000", 3000, 500);
+
+  const auto outcome = retention.store({fresh});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_TRUE(outcome.quota_failed);
+  EXPECT_NE(outcome.error.find("eviction failed"), std::string::npos) << outcome.error;
+  EXPECT_EQ(storage.failures, 1u);
+  expect_unlinkable(outcome.unlink_paths);
+  EXPECT_TRUE(storage.get_rosbag_files("O1").empty()) << "the eviction before the failure was undone";
+  EXPECT_TRUE(listed(outcome.unlink_paths, o1.file_path));
+  EXPECT_EQ(storage.get_rosbag_files("O2").size(), 1u);
+  EXPECT_FALSE(listed(outcome.unlink_paths, o2.file_path));
+  EXPECT_EQ(storage.get_rosbag_files("NEW").size(), 1u);
+  EXPECT_FALSE(listed(outcome.unlink_paths, fresh.file_path));
+}
+
+TEST_F(RosbagRetentionStore, QuotaRunsWhenTheCapRemovedEveryNewRow) {
+  InMemoryFaultStorage storage;
+  const auto other = row("OTHER", "fault_OTHER_1000", 1000, 500);
+  const auto newer = row("CAPPED", "fault_CAPPED_9000", 9000, 500);
+  seed_rosbag_rows(storage, {other, newer});
+  RosbagRetention retention(storage, limits(1, 600), test_log_sink(), kLogger);
+  // Older than the stored recording, so it loses the cap of 1.
+  const auto loser = row("CAPPED", "fault_CAPPED_2000", 2000, 500);
+
+  const auto outcome = retention.store({loser});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_FALSE(outcome.quota_failed) << outcome.error;
+  const auto capped = storage.get_rosbag_files("CAPPED");
+  ASSERT_EQ(capped.size(), 1u);
+  EXPECT_EQ(capped[0].file_path, newer.file_path);
+  expect_unlinkable(outcome.unlink_paths);
+  EXPECT_TRUE(listed(outcome.unlink_paths, loser.file_path)) << "no row names the new recording";
+  EXPECT_TRUE(storage.get_rosbag_files("OTHER").empty()) << "the quota did not run";
+  EXPECT_TRUE(listed(outcome.unlink_paths, other.file_path));
+  EXPECT_FALSE(listed(outcome.unlink_paths, newer.file_path));
+  // Each freed directory carries the reason its removal is logged with.
+  for (const auto & recording : outcome.unlink_paths) {
+    if (recording.path == loser.file_path) {
+      EXPECT_EQ(recording.reason, RemovalReason::kCap);
+      EXPECT_EQ(recording.recording_id, "fault_CAPPED_2000");
+    } else {
+      EXPECT_EQ(recording.reason, RemovalReason::kQuota);
+      EXPECT_EQ(recording.recording_id, "fault_OTHER_1000");
+    }
+  }
+}
+
+TEST_F(RosbagRetentionStore, QuotaStopsAtTheLimit) {
+  InMemoryFaultStorage storage;
+  const auto o1 = row("O1", "fault_O1_1000", 1000, 300);
+  const auto o2 = row("O2", "fault_O2_2000", 2000, 300);
+  seed_rosbag_rows(storage, {o1, o2});
+  RosbagRetention retention(storage, limits(0, 1000), test_log_sink(), kLogger);
+
+  // 300 + 300 + 400 is the limit exactly.
+  const auto at_limit = retention.store({row("N1", "fault_N1_3000", 3000, 400)});
+  EXPECT_EQ(at_limit.result, StoreResult::kStored);
+  EXPECT_TRUE(at_limit.unlink_paths.empty()) << "a total equal to the limit evicted a recording";
+  EXPECT_EQ(storage.get_rosbag_files("O1").size(), 1u);
+
+  // 1300 is over: O1 goes, and the eviction stops at the limit with O2 still stored.
+  const auto over = retention.store({row("N2", "fault_N2_4000", 4000, 300)});
+  EXPECT_EQ(over.result, StoreResult::kStored);
+  expect_unlinkable(over.unlink_paths);
+  EXPECT_EQ(paths_of(over.unlink_paths), std::vector<std::string>{o1.file_path});
+  EXPECT_TRUE(storage.get_rosbag_files("O1").empty());
+  EXPECT_EQ(storage.get_rosbag_files("O2").size(), 1u) << "the eviction went past the limit";
+}
+
+TEST_F(RosbagRetentionStore, AutoCleanupCountsRemovedRows) {
+  InMemoryFaultStorage storage;
+  const auto own = row("CLEARED", "fault_CLEARED_1000", 1000);
+  auto shared = row("CLEARED", "fault_SHARED_2000", 2000);
+  seed_rosbag_rows(storage, {own, shared});
+  shared.fault_code = "SIBLING";
+  seed_rosbag_rows(storage, {shared});
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+
+  const auto removal = retention.on_fault_cleared("CLEARED");
+  EXPECT_EQ(removal.removed_rows, 2u);
+  expect_unlinkable(removal.unlink_paths);
+  EXPECT_EQ(paths_of(removal.unlink_paths), std::vector<std::string>{own.file_path})
+      << "SIBLING still names the shared bag";
+  EXPECT_TRUE(storage.get_rosbag_files("CLEARED").empty());
+  EXPECT_EQ(storage.get_rosbag_files("SIBLING").size(), 1u);
+
+  const auto none = retention.on_fault_cleared("NEVER_RECORDED");
+  EXPECT_EQ(none.removed_rows, 0u);
+  EXPECT_TRUE(none.unlink_paths.empty());
+}
+
+TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
+  // The oldest recording Z is the only one the quota may evict. At a limit equal to the total the
+  // store leaves it alone; one byte lower, the prediction is over and Z goes. Either way the
+  // storage then holds exactly the total worked out by hand.
+  struct Case {
+    const char * name;
+    size_t cap;
+    std::vector<RosbagFileInfo> seeded;
+    std::vector<RosbagFileInfo> incoming;
+    size_t total;
+  };
+  const auto z = row("Z", "fault_Z_1000", 1000, 400);
+  const std::vector<Case> cases{
+      {"plain new recording", 0, {z}, {row("N", "fault_N_5000", 5000, 300)}, 700},
+      {"upserted link that grows",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 300)},
+       {row("U", "fault_U_2000", 6000, 500)},
+       900},
+      {"upserted link that shrinks under a larger sibling row",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 500), row("V", "fault_U_2000", 2500, 500)},
+       {row("U", "fault_U_2000", 6000, 300)},
+       900},
+      {"upserted link that shrinks",
+       0,
+       {z, row("U", "fault_U_2000", 2000, 500)},
+       {row("U", "fault_U_2000", 6000, 300)},
+       700},
+      {"the cap removes a path's last link",
+       1,
+       {z, row("O", "fault_O_2000", 2000, 300)},
+       {row("O", "fault_O_6000", 6000, 200)},
+       600},
+      {"the cap removes the largest row of a path another fault links",
+       1,
+       {z, row("O", "fault_S_2000", 2000, 500), row("P", "fault_S_2000", 2500, 300)},
+       {row("O", "fault_O_6000", 6000, 200)},
+       900},
+  };
+  for (const auto & c : cases) {
+    for (const bool at_limit : {true, false}) {
+      SCOPED_TRACE(std::string(c.name) + (at_limit ? ": limit equals the total" : ": limit is one byte lower"));
+      InMemoryFaultStorage storage;
+      seed_rosbag_rows(storage, c.seeded);
+      RosbagRetention retention(storage, limits(c.cap, at_limit ? c.total : c.total - 1), test_log_sink(), kLogger);
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+
+      const auto outcome = retention.store(c.incoming);
+
+      EXPECT_EQ(outcome.result, StoreResult::kStored);
+      EXPECT_FALSE(outcome.quota_failed) << outcome.error;
+      EXPECT_EQ(listed(outcome.unlink_paths, z.file_path), !at_limit);
+      EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), at_limit ? c.total : c.total - z.size_bytes);
+    }
+  }
+
+  // An upserted link is never dropped, also under drop and over the quota.
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {z, row("U", "fault_U_2000", 2000, 300)});
+  RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+  const auto outcome = retention.store({row("U", "fault_U_2000", 6000, 900)});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
+  EXPECT_TRUE(listed(outcome.unlink_paths, z.file_path));
+}
+
+TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {
+  using Fail = FailingPolicyReadStorage::Fail;
+  for (const auto fail : {Fail::kFault, Fail::kAllRows, Fail::kTotal}) {
+    SCOPED_TRACE(static_cast<int>(fail));
+    FailingPolicyReadStorage storage;
+    const auto stored = row("Z", "fault_Z_1000", 1000, 500);
+    seed_rosbag_rows(storage, {stored});
+    RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+    storage.fail = fail;
+    const auto fresh = row("N", "fault_N_2000", 2000, 500);
+
+    const auto outcome = retention.store({fresh});
+
+    EXPECT_EQ(outcome.result, StoreResult::kStored);
+    EXPECT_TRUE(outcome.quota_failed);
+    EXPECT_NE(outcome.error.find("read failed"), std::string::npos) << outcome.error;
+    EXPECT_TRUE(outcome.unlink_paths.empty());
+    storage.fail = Fail::kNone;
+    EXPECT_EQ(storage.get_rosbag_files("N").size(), 1u) << "the rows were not stored";
+    EXPECT_EQ(storage.get_rosbag_files("Z").size(), 1u) << "a recording was evicted without a decision";
+  }
+
+  // The fallback applies the cap with the insert: the stored row of the same fault goes. The cap
+  // leaves the total under the quota, so only the total and the all-rows read are needed.
+  {
+    for (const auto fail : {Fail::kAllRows, Fail::kTotal}) {
+      SCOPED_TRACE(static_cast<int>(fail));
+      FailingPolicyReadStorage storage;
+      const auto old_row = row("Z", "fault_Z_1000", 1000, 500);
+      seed_rosbag_rows(storage, {old_row});
+      RosbagRetention retention(storage, limits(1, 600), test_log_sink(), kLogger);
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+      storage.fail = fail;
+      const auto fresh = row("Z", "fault_Z_2000", 2000, 500);
+
+      const auto outcome = retention.store({fresh});
+
+      EXPECT_EQ(outcome.result, StoreResult::kStored);
+      EXPECT_TRUE(outcome.quota_failed);
+      EXPECT_TRUE(listed(outcome.unlink_paths, old_row.file_path)) << "the cap did not free the old recording";
+      storage.fail = Fail::kNone;
+      const auto rows = storage.get_rosbag_files("Z");
+      ASSERT_EQ(rows.size(), 1u);
+      EXPECT_EQ(rows[0].file_path, fresh.file_path);
+    }
+  }
+
+  // A failing apply is a store failure, and only that is logged.
+  {
+    FailingPolicyReadStorage storage;
+    seed_rosbag_rows(storage, {row("Z", "fault_Z_1000", 1000, 500)});
+    CapturingLogSink sink;
+    RosbagRetention retention(storage, limits(0, 600), sink, kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+    storage.fail = FailingPolicyReadStorage::Fail::kTotal;
+    storage.fail_apply = true;
+
+    const auto outcome = retention.store({row("N", "fault_N_2000", 2000, 500)});
+
+    EXPECT_EQ(outcome.result, StoreResult::kStoreFailed);
+    EXPECT_FALSE(outcome.quota_failed);
+    EXPECT_NE(outcome.error.find("apply failed"), std::string::npos) << outcome.error;
+    EXPECT_FALSE(sink.has("Failed to enforce the rosbag storage limit")) << "a store that failed claimed a fallback";
+  }
+}
+
+TEST_F(RosbagRetentionStore, SweepExpiredFailureGivesOneWarnAndRemovesNothing) {
+  using Fail = FailingPolicyReadStorage::Fail;
+  for (const bool apply : {false, true}) {
+    SCOPED_TRACE(apply ? "apply fails" : "read fails");
+    FailingPolicyReadStorage storage;
+    storage.report_fault_event("OLD", fd::ReportKind::kFailed, kSeverityError, "old", "/node", 1000, DebounceConfig{});
+    const auto old_row = row("OLD", "fault_OLD_1000", 1000);
+    seed_rosbag_rows(storage, {old_row});
+    CapturingLogSink sink;
+    RosbagRetention retention(storage, limits(0), sink, kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy_with_max_age_active());
+    if (apply) {
+      storage.fail_apply = true;
+    } else {
+      storage.fail = Fail::kAllRows;
+    }
+
+    const auto outcome = retention.sweep_expired(kSweepNowNs);
+
+    EXPECT_EQ(outcome.removed_links, 0u);
+    EXPECT_TRUE(outcome.unlink_paths.empty());
+    EXPECT_EQ(sink.lines.size(), 1u) << "one WARN per failed pass";
+    EXPECT_TRUE(sink.has("Rosbag age sweep"));
+    storage.fail = Fail::kNone;
+    EXPECT_EQ(storage.get_rosbag_files("OLD").size(), 1u);
+  }
+}
+
+TEST_F(RosbagRetentionStore, SweepExpiredInDoubtReturnsNoUnlinkPaths) {
+  FailingPolicyReadStorage storage;
+  storage.report_fault_event("OLD", fd::ReportKind::kFailed, kSeverityError, "old", "/node", 1000, DebounceConfig{});
+  const auto old_row = row("OLD", "fault_OLD_1000", 1000);
+  seed_rosbag_rows(storage, {old_row});
+  CapturingLogSink sink;
+  RosbagRetention retention(storage, limits(0), sink, kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_max_age_active());
+  storage.in_doubt_apply = true;
+
+  const auto outcome = retention.sweep_expired(kSweepNowNs);
+
+  EXPECT_EQ(outcome.removed_links, 0u);
+  EXPECT_TRUE(outcome.unlink_paths.empty()) << "a directory was handed over while the commit may have failed";
+  EXPECT_EQ(sink.lines.size(), 1u);
+  EXPECT_TRUE(sink.has("outcome of removing 1 link(s) is unknown"));
+  EXPECT_TRUE(std::filesystem::exists(old_row.file_path));
+}
+
+TEST_F(RosbagRetentionStore, SweepExpiredSkipsARowWithNoFault) {
+  InMemoryFaultStorage storage;
+  storage.report_fault_event("OLD", fd::ReportKind::kFailed, kSeverityError, "old", "/node", 1000, DebounceConfig{});
+  const auto orphan = row("NO_FAULT", "fault_NO_FAULT_1000", 1000);
+  const auto old_row = row("OLD", "fault_OLD_1000", 1000);
+  seed_rosbag_rows(storage, {orphan, old_row});
+  CapturingLogSink sink;
+  RosbagRetention retention(storage, limits(0), sink, kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_max_age_active());
+
+  const auto outcome = retention.sweep_expired(kSweepNowNs);
+
+  EXPECT_EQ(outcome.removed_links, 1u);
+  EXPECT_EQ(paths_of(outcome.unlink_paths), std::vector<std::string>{old_row.file_path});
+  EXPECT_EQ(storage.get_rosbag_files("NO_FAULT").size(), 1u) << "a row with no fault was swept";
+  EXPECT_TRUE(storage.get_rosbag_files("OLD").empty());
+  EXPECT_TRUE(sink.lines.empty());
+}
+
+TEST_F(RosbagRetentionStore, KeepFirstSurvivesAnUpsertOfTheFirstLink) {
+  // In-process: the real process never re-stores a stored link, so only a direct store can upsert one.
+  InMemoryFaultStorage storage;
+  storage.report_fault_event("KF", fd::ReportKind::kFailed, kSeverityError, "keep first", "/node", 1000,
+                             DebounceConfig{});
+  const auto first = row("KF", "fault_KF_1000", 1000);
+  const auto middle = row("KF", "fault_KF_2000", 2000);
+  const auto newest = row("KF", "fault_KF_3000", 3000);
+  seed_rosbag_rows(storage, {first, middle, newest});
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["fault_codes.KF.max_bags"] = int64_t{2};
+  params["fault_codes.KF.keep_first"] = true;
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty()) << parsed.errors.front();
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+
+  // The upsert makes the first link the newest by time. It stays the first: the cap loser is the middle one.
+  auto upsert = first;
+  upsert.created_at_ns = 4000;
+  const auto outcome = retention.store({upsert});
+
+  EXPECT_EQ(outcome.result, StoreResult::kStored) << outcome.error;
+  std::vector<std::string> kept;
+  for (const auto & stored : storage.get_rosbag_files("KF")) {
+    kept.push_back(stored.file_path);
+  }
+  std::sort(kept.begin(), kept.end());
+  EXPECT_EQ(kept, (std::vector<std::string>{first.file_path, newest.file_path}));
+  expect_unlinkable(outcome.unlink_paths);
+  EXPECT_EQ(paths_of(outcome.unlink_paths), std::vector<std::string>{middle.file_path});
+}
+
+TEST_F(RosbagRetentionStore, FloorStepDecidesWithOnePolicy) {
+  // In process: a rules change between the reads of one step cannot be forced in a real fault manager. The gate holds
+  // the step at its first fault read while the test publishes new rules.
+  GatedFaultReadStorage storage((dir_ / "faults.db").string(), test_log_sink());
+  for (const std::string code : {"OLD_CODE", "NEW_CODE"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "floor", "/node", 1000, DebounceConfig{});
+  }
+  const auto old_bag = row("OLD_CODE", "fault_OLD_CODE_1", 1000);
+  const auto new_bag = row("NEW_CODE", "fault_NEW_CODE_2", 2000);
+  seed_rosbag_rows(storage, {old_bag, new_bag});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  // First rules: only the new recording is at or below its own priority, so it goes as the last resort.
+  retention.set_policy(RetentionMode::kConfigured, policy_with_priorities({{"NEW_CODE", 5}, {"OLD_CODE", 10}}));
+  // Second rules: the old recording is below the new one and goes first.
+  const auto second = policy_with_priorities({{"NEW_CODE", 20}, {"OLD_CODE", 10}});
+
+  storage.arm();
+  SpaceScope scope;
+  scope.own_recording_id = new_bag.recording_id;
+  scope.own_created_at_ns = new_bag.created_at_ns;
+  auto stepped = std::async(std::launch::async, [&retention, &scope]() {
+    return retention.evict_one_for_space(scope);
+  });
+  GateRelease release(storage);
+  ASSERT_TRUE(storage.wait_entered(std::chrono::seconds(10))) << "the step never read a fault";
+  retention.set_policy(RetentionMode::kConfigured, second);
+  storage.release();
+  const SpaceStep step = stepped.get();
+
+  // The limit of the first rules with the order of the second removes nothing.
+  ASSERT_EQ(step.result, SpaceStep::Result::kRemoved) << "the step mixed the limit and the order of two policies";
+  ASSERT_TRUE(step.recording.has_value());
+  const std::string removed = step.recording->recording_id;
+  EXPECT_TRUE(removed == new_bag.recording_id || removed == old_bag.recording_id) << removed;
+  const auto rows = storage.get_all_rosbag_files();
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_NE(rows.front().recording_id, removed);
+}
+
+TEST_F(RosbagRetentionStore, FloorStepEndsWhenItsOwnRecordingIsGone) {
+  // In process: a clear that removes the rows of a pass's own recording before its next step cannot be ordered in a
+  // real fault manager.
+  SqliteFaultStorage storage((dir_ / "faults.db").string(), test_log_sink());
+  for (const std::string code : {"LOW_CODE", "OWN_CODE"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "floor", "/node", 1000, DebounceConfig{});
+  }
+  const auto low = row("LOW_CODE", "fault_LOW_CODE_1", 1000);
+  const auto own = row("OWN_CODE", "fault_OWN_CODE_2", 2000);
+  seed_rosbag_rows(storage, {low, own});
+  CapturingLogSink sink;
+  RosbagRetention retention(storage, limits(0), sink, kLogger);
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["fault_codes.LOW_CODE.priority"] = int64_t{1};
+  params["fault_codes.OWN_CODE.priority"] = int64_t{10};
+  params["fault_codes.OWN_CODE.on_cleared"] = std::string("delete");
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+  // The clear removes the rows on its own thread; the directory goes later, behind the pass.
+  ASSERT_TRUE(retention.on_fault_cleared("OWN_CODE").deletes);
+  sink.lines.clear();
+
+  SpaceScope scope;
+  scope.own_recording_id = own.recording_id;
+  scope.own_created_at_ns = own.created_at_ns;
+  const SpaceStep step = retention.evict_one_for_space(scope);
+
+  EXPECT_EQ(step.result, SpaceStep::Result::kOwnGone);
+  EXPECT_FALSE(step.recording.has_value());
+  EXPECT_TRUE(sink.lines.empty()) << sink.lines.front();
+  const auto rows = storage.get_all_rosbag_files();
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front().recording_id, low.recording_id);
+}
+
+TEST_F(RosbagRetentionStore, OpenTimeFloorCheckDecidesWithOnePolicy) {
+  // In process, as FloorStepDecidesWithOnePolicy: the gate holds the check at the read of the new fault.
+  GatedFaultReadStorage storage((dir_ / "faults.db").string(), test_log_sink());
+  for (const std::string code : {"STORED_CODE", "OPENING_CODE"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "floor", "/node", 1000, DebounceConfig{});
+  }
+  seed_rosbag_rows(storage, {row("STORED_CODE", "fault_STORED_CODE_1", 1000)});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  // Under both rules the stored recording is below the opening fault: both answer true.
+  retention.set_policy(RetentionMode::kConfigured, policy_with_priorities({{"OPENING_CODE", 5}, {"STORED_CODE", 3}}));
+  const auto second = policy_with_priorities({{"OPENING_CODE", 20}, {"STORED_CODE", 10}});
+
+  storage.arm();
+  auto checked = std::async(std::launch::async, [&retention]() {
+    return retention.has_space_candidate_for_fault("OPENING_CODE", {}, {}, {});
+  });
+  GateRelease release(storage);
+  ASSERT_TRUE(storage.wait_entered(std::chrono::seconds(10))) << "the check never read the fault";
+  retention.set_policy(RetentionMode::kConfigured, second);
+  storage.release();
+
+  // The priority of the first rules with the order of the second finds no candidate.
+  EXPECT_TRUE(checked.get()) << "the check mixed the priority and the order of two policies";
+}
+
+TEST(RosbagRetention, RecordingPrioritiesReadsDoNotGrowWithRecordings) {
+  // The read count is not observable outside the process: one list call must not cost one
+  // storage transaction per recording.
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["defaults.priority"] = int64_t{10};
+  params["severity.ERROR.priority"] = int64_t{50};
+  params["severity.CRITICAL.priority"] = int64_t{900};
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  const auto policy = std::make_shared<const RetentionPolicy>(std::move(*parsed.policy));
+  const std::vector<std::pair<std::string, uint8_t>> faults = {
+      {"F_WARN", fd::severity::kWarn}, {"F_ERROR", fd::severity::kError}, {"F_CRITICAL", fd::severity::kCritical}};
+
+  // Every fault code is linked in both runs: recording 0 links all of them, the others one each.
+  const auto reads_for = [&](size_t recordings) {
+    CountingReadStorage storage;
+    for (const auto & fault : faults) {
+      storage.report_fault_event(fault.first, fd::ReportKind::kFailed, fault.second, "reads", "/node", 1000,
+                                 DebounceConfig{});
+    }
+    std::vector<RosbagFileInfo> rows;
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < recordings; ++i) {
+      const std::string id = "fault_rec_" + std::to_string(i);
+      ids.push_back(id);
+      for (size_t f = 0; f < faults.size(); ++f) {
+        if (i == 0 || i % faults.size() == f) {
+          RosbagFileInfo row;
+          row.fault_code = faults[f].first;
+          row.file_path = "/bags/" + id;
+          row.recording_id = id;
+          row.format = "mcap";
+          row.size_bytes = 1024;
+          row.created_at_ns = static_cast<int64_t>(1000 + i);
+          rows.push_back(row);
+        }
+      }
+    }
+    seed_rosbag_rows(storage, rows);
+    RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), kLogger);
+    retention.set_policy(RetentionMode::kConfigured, policy);
+
+    storage.reads = 0;
+    const auto priorities = retention.recording_priorities(ids);
+    const size_t reads = storage.reads;
+
+    EXPECT_EQ(priorities.size(), ids.size());
+    for (const auto & id : ids) {
+      const auto found = priorities.find(id);
+      EXPECT_NE(found, priorities.end()) << id;
+      if (found != priorities.end()) {
+        EXPECT_EQ(found->second, retention.recording_priority(id)) << id;
+      }
+    }
+    return reads;
+  };
+
+  const size_t one = reads_for(1);
+  const size_t fifty = reads_for(50);
+  EXPECT_EQ(one, fifty) << "reads grow with the number of recordings";
+  EXPECT_GT(one, 0u);
+}
+
+TEST(RosbagRetention, StatusActionSkipsAFaultActiveAgain) {
+  // In process: a FAILED report between the job's listing and its action cannot be forced in a
+  // real fault manager. The action re-reads the fault and acts only while it is still CLEARED.
+  const auto dir = std::filesystem::temp_directory_path() / ("medkit_status_action_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "fault_AGAIN_1");
+  SqliteFaultStorage storage((dir / "faults.db").string(), test_log_sink());
+  storage.report_fault_event("AGAIN", fd::ReportKind::kFailed, kSeverityError, "again", "/node", 1000,
+                             DebounceConfig{});
+  ASSERT_TRUE(storage.clear_fault("AGAIN"));
+  RosbagFileInfo bag;
+  bag.fault_code = "AGAIN";
+  bag.file_path = (dir / "fault_AGAIN_1").string();
+  bag.recording_id = "fault_AGAIN_1";
+  bag.format = "mcap";
+  bag.size_bytes = 1024;
+  bag.created_at_ns = 1000;
+  seed_rosbag_rows(storage, {bag});
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["fault_codes.AGAIN.on_cleared"] = std::string("delete");
+  auto parsed = RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  RosbagRetentionLimits no_cap;
+  no_cap.max_bags_per_fault = 0;
+  RosbagRetention retention(storage, no_cap, test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
+
+  // Listed as CLEARED by the job, then CONFIRMED again before its action.
+  storage.report_fault_event("AGAIN", fd::ReportKind::kFailed, kSeverityError, "again", "/node", 2000,
+                             DebounceConfig{});
+  ASSERT_EQ(storage.get_fault("AGAIN")->status, fd::fault_status::kConfirmed);
+  const uint64_t generation = retention.delete_generation("AGAIN");
+  const auto skipped = retention.apply_status_action_if_current(RosbagRetention::StatusChange::kCleared, "AGAIN");
+  EXPECT_FALSE(skipped.deletes);
+  EXPECT_EQ(skipped.removed_rows, 0u);
+  EXPECT_TRUE(skipped.unlink_paths.empty());
+  EXPECT_EQ(retention.delete_generation("AGAIN"), generation) << "the generation advanced for an active fault";
+  EXPECT_EQ(storage.get_rosbag_files("AGAIN").size(), 1u) << "the recording of an active fault was removed";
+
+  // Cleared again: the same call acts.
+  ASSERT_TRUE(storage.clear_fault("AGAIN"));
+  const auto applied = retention.apply_status_action_if_current(RosbagRetention::StatusChange::kCleared, "AGAIN");
+  EXPECT_TRUE(applied.deletes);
+  EXPECT_EQ(applied.removed_rows, 1u);
+  EXPECT_EQ(paths_of(applied.unlink_paths), std::vector<std::string>{bag.file_path});
+  EXPECT_EQ(retention.delete_generation("AGAIN"), generation + 1);
+  EXPECT_TRUE(storage.get_rosbag_files("AGAIN").empty());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RetentionAge, SaturatesAndNeverNegative) {
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kSec = 1'000'000'000;
+  constexpr int64_t kNow = 1'800'000'000 * kSec;
+
+  // The limit counts whole seconds: an age of limit + 1 s is over it, one ns less is not.
+  EXPECT_FALSE(age_exceeds(kNow + 6 * kSec - 1, kNow, 5));
+  EXPECT_TRUE(age_exceeds(kNow + 6 * kSec, kNow, 5));
+  // A limit of 0 is no limit.
+  EXPECT_FALSE(age_exceeds(kMax, kMin, 0));
+  // A negative age never expires, also when the difference underflows.
+  EXPECT_FALSE(age_exceeds(kNow, kNow + 1, 1));
+  EXPECT_FALSE(age_exceeds(kNow, kNow + 3600 * kSec, 1));
+  EXPECT_FALSE(age_exceeds(0, kMax, 1));
+  EXPECT_FALSE(age_exceeds(kMin, kMax, 1));
+  EXPECT_FALSE(age_exceeds(kMin, 0, 1));
+  EXPECT_FALSE(age_exceeds(kMin, kMin, 1));
+  EXPECT_FALSE(age_exceeds(kMax, kMax, 1));
+  // A difference past the int64 bound saturates at the largest age instead of wrapping negative.
+  EXPECT_TRUE(age_exceeds(kMax, kMin, 1));
+  EXPECT_TRUE(age_exceeds(kMax, -1, 1));
+  EXPECT_TRUE(age_exceeds(kMax, 0, 1));
+  // The largest limit is never exceeded; the largest age is over the limit one second below it.
+  EXPECT_FALSE(age_exceeds(kMax, kMin, kMax));
+  EXPECT_FALSE(age_exceeds(kMax, kMin, kMax / kSec));
+  EXPECT_TRUE(age_exceeds(kMax, kMin, kMax / kSec - 1));
+}
+
+/// Counts the runs of a job and lets a test wait for the next one.
+class RunLog {
+ public:
+  void record() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      runs_.push_back(std::chrono::steady_clock::now());
+    }
+    cv_.notify_all();
+  }
+
+  /// True once the job ran @p count times, false at the deadline.
+  bool wait_for(size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(60), [&]() {
+      return runs_.size() >= count;
+    });
+  }
+
+  size_t count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runs_.size();
+  }
+
+  std::chrono::steady_clock::time_point at(size_t index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runs_.at(index);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<std::chrono::steady_clock::time_point> runs_;
+};
+
+/// Post a job to @p worker and return once it ran.
+void sync_with(RetentionWorker & worker) {
+  std::promise<void> ran;
+  auto done = ran.get_future();
+  worker.post("sync", [&ran]() {
+    ran.set_value();
+  });
+  ASSERT_EQ(done.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+}
+
+TEST(RetentionWorker, NoPeriodicJobNoWake) {
+  // The wakes of the worker thread are not observable from outside the process. A second
+  // worker's periodic job is the clock the test waits on. The logs outlive the workers.
+  RunLog ticks;
+  RunLog own;
+  RetentionWorker idle(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  clock.set_periodic(std::chrono::seconds(1), [&ticks]() {
+    ticks.record();
+  });
+
+  sync_with(idle);
+  const uint64_t woke = idle.wakes();
+  ASSERT_TRUE(ticks.wait_for(2));
+  EXPECT_EQ(idle.wakes(), woke) << "the worker woke with no job and no periodic job";
+
+  // After clear_periodic() the worker waits for jobs alone again.
+  idle.set_periodic(std::chrono::seconds(1), [&own]() {
+    own.record();
+  });
+  ASSERT_TRUE(own.wait_for(1));
+  idle.clear_periodic();
+  sync_with(idle);
+  const uint64_t cleared = idle.wakes();
+  const size_t runs = own.count();
+  ASSERT_TRUE(ticks.wait_for(ticks.count() + 2));
+  EXPECT_EQ(idle.wakes(), cleared) << "the worker woke after clear_periodic()";
+  EXPECT_EQ(own.count(), runs);
+}
+
+TEST(RetentionWorker, PeriodicJobCoalescesAndStops) {
+  RunLog periodic;
+  RunLog ticks;
+  RunLog last;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  worker.set_periodic(std::chrono::seconds(1), [&periodic]() {
+    periodic.record();
+  });
+
+  // A slow job holds the worker over three periods.
+  std::promise<void> started;
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  worker.post("slow", [&started, released]() {
+    started.set_value();
+    released.wait();
+  });
+  started.get_future().wait();
+  clock.set_periodic(std::chrono::seconds(1), [&ticks]() {
+    ticks.record();
+  });
+  ASSERT_TRUE(ticks.wait_for(3));
+  EXPECT_EQ(periodic.count(), 0u);
+  release.set_value();
+
+  // The missed periods run once; the next run waits a whole period after it.
+  ASSERT_TRUE(periodic.wait_for(2));
+  EXPECT_GE(periodic.at(1) - periodic.at(0), std::chrono::seconds(1));
+
+  // drain_and_stop() ends the wait for a far deadline and runs no periodic job.
+  worker.set_periodic(std::chrono::seconds(3600), [&last]() {
+    last.record();
+  });
+  auto stopped = std::async(std::launch::async, [&worker]() {
+    worker.drain_and_stop();
+  });
+  ASSERT_EQ(stopped.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+  EXPECT_EQ(last.count(), 0u);
+}
+
+}  // namespace

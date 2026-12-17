@@ -71,7 +71,6 @@ from launch.actions import (
     ExecuteProcess,
     RegisterEventHandler,
     SetEnvironmentVariable,
-    TimerAction,
 )
 from launch.event_handlers import OnProcessExit
 import launch_testing
@@ -300,16 +299,13 @@ def generate_test_description():
 
     replacement_gate = _gate_process('peer_replacement_gate', GATE_REPLACEMENT)
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=(
-            create_demo_nodes([LOCAL_APP], lidar_faulty=False)
-            + create_demo_nodes(
-                [PEER_DECLARED_APP, PEER_RUNTIME_NODE],
-                lidar_faulty=False,
-                extra_env=peer_domain_env,
-            )
-        ),
+    started = (
+        create_demo_nodes([LOCAL_APP], lidar_faulty=False)
+        + create_demo_nodes(
+            [PEER_DECLARED_APP, PEER_RUNTIME_NODE],
+            lidar_faulty=False,
+            extra_env=peer_domain_env,
+        )
     )
 
     launch_description = LaunchDescription([
@@ -320,7 +316,7 @@ def generate_test_description():
         RegisterEventHandler(
             OnProcessExit(target_action=replacement_gate, on_exit=[replacement_gateway]),
         ),
-        delayed,
+        *started,
         launch_testing.actions.ReadyToTest(),
     ])
 

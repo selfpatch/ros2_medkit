@@ -382,11 +382,32 @@ class TestSharedEntityId(GatewayTestCase):
         # The changes reach the filters in report order: a later fault under the
         # Component-only id ends what the earlier faults could have sent.
         self._report_fault(PLC, 'PLUGIN_MARKER')
-        changes = self.poll_endpoint_until(
-            FAULT_CHANGES,
-            lambda d: d['changes'] if any(
-                c['code'] == 'PLUGIN_MARKER' for c in d['changes']['untyped']) else None,
-            timeout=30.0)
+        # The plugin records each filter's call on its own, so a read can fall
+        # between the filters of one change: wait until every change that
+        # reached one filter reached all filters that get it.
+        last = {}
+
+        def settled(d):
+            last['changes'] = d['changes']
+
+            def count(name, code):
+                return sum(c['code'] == code for c in d['changes'][name])
+
+            untyped_marker = count('untyped', 'PLUGIN_MARKER')
+            if untyped_marker == 0 or count('component', 'PLUGIN_MARKER') != untyped_marker:
+                return None
+            shared = {
+                count(name, 'PLUGIN_SHARED_FAULT') for name in ('untyped', 'app', 'component')
+            }
+            return d['changes'] if len(shared) == 1 else None
+
+        try:
+            changes = self.poll_endpoint_until(FAULT_CHANGES, settled, timeout=30.0)
+        except AssertionError:
+            # Never settled: check the last read, so the failure shows it.
+            if 'changes' not in last:
+                raise
+            changes = last['changes']
 
         def got(code):
             return {name: [(c['entity_type'], tuple(c['entity_types'])) for c in items

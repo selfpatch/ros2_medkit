@@ -1,0 +1,97 @@
+# Example rosbag retention rules for the fault manager.
+#
+# A field of a fault's rule comes from the first level that sets it:
+#   fault_codes.<CODE>, then the first label of pattern_order whose match covers the whole
+#   fault code, then severity.<SEVERITY> of the fault, then defaults, then the built-in value.
+# Fields: priority (integer 0-1000, built-in 0), over_quota (keep or drop, built-in keep),
+# max_bags (integer 0 or more, built-in snapshots.rosbag.max_bags_per_fault), keep_first (true or
+# false, built-in false), on_healed (keep or delete, built-in keep), on_cleared (keep or delete,
+# built-in: the clear default below) and max_age_sec (keys active, healed, cleared; seconds, built-in
+# 0 = no limit; each key falls through on its own, an explicit 0 wins).
+# max_bags is the number of recordings kept per fault code, 0 = no cap. Over the cap the oldest
+# recording goes; with keep_first and a max_bags of 2 or more the first recording stays and the
+# second oldest goes. "First" is the oldest recording of the fault code still stored. keep_first
+# with a max_bags below 2 is ignored with a warning.
+# on_healed and on_cleared run when the fault becomes HEALED or CLEARED. HEALED needs
+# healing_enabled: true. Without on_cleared a clear deletes the fault's recordings when
+# snapshots.rosbag.auto_cleanup is true and its max_bags is 1. A fault turned from HEALED into
+# CLEARED at startup, because healing is now disabled, loses its recordings only with an explicit
+# on_cleared: delete. A recording shared by a burst loses only the link of that fault.
+# max_age_sec deletes a fault's recordings when the fault is in that status (active: PREFAILED,
+# PREPASSED or CONFIRMED) and its last FAILED report is older than the limit; a new FAILED report
+# starts the age again. A shared recording loses only that fault's link. The periodic job runs every
+# sweep_interval_sec (1-86400, default 60), only when a max_age_sec key or min_free_disk_mb is above
+# 0; the age sweep runs in it only with a max_age_sec key. The age uses the system clock: start the
+# fault manager after time synchronisation.
+# min_free_disk_mb (MiB, default 0 = off) is the free space kept on the filesystem of storage_path.
+# Below it, whole recordings are deleted one at a time in the eviction order below, and the free
+# space is measured again after each one. A recording on another filesystem is never deleted by it,
+# nor one whose directory the fault manager cannot write to or look up. A recording whose
+# directory does not exist loses its rows without a measurement. A pass ends after a removal that
+# failed or that did not raise the free blocks (root reserve included); the next pass carries on.
+# Keep it at 0 where removing a recording frees no space (snapshots that include storage_path,
+# hard links to its files): each pass removes a recording and gains nothing.
+# After a store the new recording deletes only recordings of a lower priority and older ones of its
+# priority, itself last (then it is dropped); the periodic job has no priority limit.
+# A recording below the floor with nothing of its priority or lower to delete is not started.
+# A new recording evicts only recordings of equal or lower priority: lowest priority first, then
+# cleared, healed, active; inside that, a recording kept by keep_first after the others, then
+# oldest first. If it still does not fit, keep stores it over the quota and drop discards it alone.
+# With drop, a recording predicted not to fit is not started.
+# Any other key under retention is an error: the fault manager keeps running without the rules, the
+# quota becomes a hard stop for new recordings (nothing is evicted for it) and it reports the fault
+# ROSBAG_RETENTION_CONFIG_INVALID. A value given here can be changed while the node runs (for example
+# with a PUT on the gateway's configurations of the fault manager app) and applies at once; another
+# key, or removing one, needs a restart. A change is lost at restart.
+#
+# Use with: ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args --params-file <this file>
+# The rules are read only when snapshots.rosbag.enabled is true.
+fault_manager:
+  ros__parameters:
+    snapshots:
+      rosbag:
+        retention:
+          min_free_disk_mb: 1024
+          sweep_interval_sec: 60
+          defaults:
+            priority: 10
+            over_quota: keep
+            max_age_sec:
+              healed: 604800
+              cleared: 86400
+          severity:
+            # Severity names: INFO, WARN, ERROR, CRITICAL.
+            INFO:
+              on_healed: delete
+            ERROR:
+              priority: 50
+            CRITICAL:
+              priority: 100
+              over_quota: keep
+              max_bags: 5
+              max_age_sec:
+                healed: 0
+                cleared: 0
+          fault_codes:
+            # A fault code has no dot here. Hyphens are allowed.
+            MOTOR-STALL:
+              priority: 900
+              max_bags: 10
+              keep_first: true
+            DEBUG_NOISE:
+              priority: 0
+              over_quota: drop
+              on_cleared: delete
+          patterns:
+            # A dotted fault code goes through a pattern whose match escapes the dot.
+            # The match covers the whole fault code (ECMAScript regular expression).
+            gnss_fix:
+              match: 'GNSS\.FIX_LOST'
+              priority: 300
+            lidar:
+              match: 'LIDAR_.*'
+              priority: 200
+              over_quota: drop
+          # The first label whose match covers the code wins. Every pattern is listed here.
+          # With no patterns, leave this key out: an empty list (`[]`) stops the node.
+          pattern_order: [gnss_fix, lidar]

@@ -20,12 +20,17 @@
 # Request fields
 
 # Entity FQN (fully qualified name) to filter rosbags by.
-# Matches against fault reporting_sources using prefix matching.
+# A row is returned when one of its fault's reporting_sources equals it exactly.
 string entity_fqn
+
+# True: every stored recording, whatever reported its faults. entity_fqn is then
+# ignored and may be empty.
+bool all_recordings
 ---
 # Response fields
 
-# True if the request was processed successfully.
+# True if the request was processed successfully. The arrays below are meaningful
+# only when it is true: a failed request may leave them partly filled.
 bool success
 
 # Fault codes for each rosbag (parallel array with other fields).
@@ -48,11 +53,28 @@ float64[] durations_sec
 # Per recording, the same figure as GetRosbag size_bytes.
 uint64[] sizes_bytes
 
+# Retention priority of each recording, parallel to fault_codes. Rows of one
+# recording repeat the same value. The highest priority of every fault linked to
+# the recording, also faults this entity did not report, from each fault's current
+# severity. 0 unless the retention configuration is valid.
+int64[] priorities
+
+# Per row, whether every fault linked to the recording is CLEARED or HEALED, also the
+# faults this entity did not report: the status a DeleteRosbag of the recording needs.
+# Parallel to fault_codes; rows of one recording repeat the same value.
+bool[] deletable
+
 # When each recording was made, nanoseconds since the epoch.
 # One fault keeps several recordings, so this is what separates one occurrence from
 # another; the fault's own first_occurred dates them all the same, and dates them
 # 1970 once the fault is acknowledged and drops out of the default fault listing.
 int64[] created_at_ns
+
+# Recordings left out of the arrays above although their rows are stored: their
+# directory could not be looked up (a permission or I/O error, a link loop), or it
+# is missing while the rosbag storage is unavailable. Each id once. Their absence
+# from the arrays does not mean that they do not exist.
+string[] unavailable_recording_ids
 
 # Error message if success is false.
 string error_message

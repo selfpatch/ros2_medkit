@@ -108,7 +108,6 @@ import sys
 import time
 import unittest
 
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import TransitionEvent
@@ -135,6 +134,7 @@ from harness import (  # noqa: E402, I100
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
     watchdog_detector_status,
+    watchdog_tick,
 )
 
 from ros2_medkit_test_utils.constants import (  # noqa: E402
@@ -402,7 +402,7 @@ def generate_test_description():
         target = _unreadable_node_action(transition_label=LATE_LABEL, advertise_services=False)
     else:
         target = _unreadable_node_action()
-    launch_description.add_action(TimerAction(period=2.0, actions=[target]))
+    launch_description.add_action(target)
     context['target_node'] = target
     return launch_description, context
 
@@ -1013,9 +1013,22 @@ class TestRestartInsideWarmup(unittest.TestCase):
         # The other half of the same defect: with nothing tracked, an empty dead set reads as
         # health and the detector reports PASSED for a node that is lying dead in front of it.
         passed_at_confirmation = after.get('last_passed')
-        deadline = time.monotonic() + SILENCE_WINDOW_SEC
+        # The window ends when the detectors have run the ticks SILENCE_WINDOW_SEC stands for
+        # (50 at 200 ms), not after wall time alone: a slow runner fits fewer ticks into 10 s.
+        # 10 s stays the floor. The tick moves at the start of a tick, so +1 makes the last
+        # pass finish; the tick is read before the store, so the last check sees that pass.
+        silence_ticks = int(SILENCE_WINDOW_SEC * 1000 / TICK_INTERVAL_MS)
+        start_tick = watchdog_tick(PORT)
+        self.assertIsNotNone(start_tick, 'GET /x-medkit-watchdog carries no tick count')
+        target_tick = start_tick + silence_ticks + 1
+        tick = start_tick
+        floor = time.monotonic() + SILENCE_WINDOW_SEC
+        give_up = floor + (silence_ticks + 1) * TICK_INTERVAL_MS / 1000.0 * 3 * TIME_SCALE + 10.0
         polls = 0
-        while time.monotonic() < deadline:
+        while True:
+            read = watchdog_tick(PORT)
+            if read is not None:
+                tick = read
             record = _fault_record(PORT, FAULT_CODE_DISAPPEARED, timeout=5.0)
             self.assertIsNotNone(
                 record, f'{FAULT_CODE_DISAPPEARED} left the store {polls} poll(s) into the '
@@ -1026,8 +1039,14 @@ class TestRestartInsideWarmup(unittest.TestCase):
                 f'confirmed dead again (last_passed moved to {record.get("last_passed")!r}) - '
                 f'{PLAIN_NODE} is still gone, so that is a heal for a node nobody is watching')
             polls += 1
+            now = time.monotonic()
+            if now >= floor and tick >= target_tick:
+                break
+            self.assertLess(
+                now, give_up,
+                f'the watchdog ran only {tick - start_tick} of {silence_ticks + 1} ticks in the '
+                'no-PASSED window')
             time.sleep(0.5)
-        self.assertGreater(polls, 0, 'the no-PASSED window never actually polled the store')
 
 
 class TestProvisionalOwnershipYieldsToARealLabel(unittest.TestCase):

@@ -64,7 +64,6 @@ import unittest
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing
 import launch_testing.actions
@@ -107,9 +106,6 @@ EXPECTED_FREQUENCY_HZ = 2.0
 # degraded ratio (~0.15) clears the threshold with a wide safety margin
 # against greenwave's own measurement noise.
 DEGRADED_PUBLISH_RATE_HZ = 0.3
-
-# Demo nodes start on this timer (matches create_test_launch's default).
-DEMO_DELAY_SEC = 2.0
 
 
 def _get_graph_plugin_path():
@@ -215,11 +211,6 @@ def generate_test_description():
             sigkill_timeout='15',
         ),
     ]
-    demo_timer = TimerAction(
-        period=DEMO_DELAY_SEC,
-        actions=primary_pair + uncovered_pair,
-    )
-
     # Starts with no topics; setUpClass adds PRIMARY_TOPIC once the demo
     # publisher exists (see create_greenwave_node's docstring).
     greenwave_node = create_greenwave_node(name=GREENWAVE_NODE_NAME)
@@ -241,7 +232,8 @@ def generate_test_description():
 
     launch_description = LaunchDescription([
         gateway_node,
-        demo_timer,
+        *primary_pair,
+        *uncovered_pair,
         greenwave_node,
         launch_testing.actions.ReadyToTest(),
     ])

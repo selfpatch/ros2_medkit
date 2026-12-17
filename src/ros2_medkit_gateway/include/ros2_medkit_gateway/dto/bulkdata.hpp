@@ -24,6 +24,7 @@
 
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/entities.hpp"
+#include "ros2_medkit_gateway/dto/errors.hpp"
 
 namespace ros2_medkit_gateway {
 namespace dto {
@@ -61,7 +62,8 @@ inline constexpr std::string_view dto_name<BulkDataCategoryList> = "BulkDataCate
 //   creation_date   - ISO 8601 timestamp string (required)
 //   description     - optional human-readable description
 //   x-medkit        - optional open vendor extension object. For rosbags:
-//                     {fault_codes, duration_sec, format, recording_id}, plus
+//                     {fault_codes, duration_sec, format, priority,
+//                     deletable, recording_id}, plus
 //                     manifest: true when the recording has a manifest, and
 //                     storage_files, how many storage files the recording's
 //                     metadata names, omitted when that metadata cannot be read
@@ -90,10 +92,33 @@ template <>
 inline constexpr std::string_view dto_name<BulkDataDescriptor> = "BulkDataDescriptor";
 
 // =============================================================================
-// Collection<BulkDataDescriptor> - named "BulkDataDescriptorList"
+// BulkDataListXMedkit - x-medkit of the bulk-data descriptor list.
+//
+// Wire keys:
+//   errors - one DataError per rosbag recording the fault manager stores but
+//            cannot look up on disk now. Such a recording is not in items.
 // =============================================================================
+struct BulkDataListXMedkit {
+  std::optional<std::vector<DataError>> errors;
+};
+
 template <>
-inline constexpr std::string_view dto_name<Collection<BulkDataDescriptor>> = "BulkDataDescriptorList";
+inline constexpr auto dto_fields<BulkDataListXMedkit> = std::make_tuple(
+    field("errors", &BulkDataListXMedkit::errors,
+          "Recordings left out of `items`: the fault manager stores them but cannot look up their directory now. "
+          "`path` is `/items`; `error.vendor_code` is `x-medkit-recording-unavailable` and "
+          "`error.parameters.recording_id` names the recording."));
+
+template <>
+inline constexpr std::string_view dto_name<BulkDataListXMedkit> = "BulkDataListXMedkit";
+
+// =============================================================================
+// BulkDataDescriptorList - the list answer of GET .../bulk-data/{category}
+// =============================================================================
+using BulkDataDescriptorList = Collection<BulkDataDescriptor, BulkDataListXMedkit>;
+
+template <>
+inline constexpr std::string_view dto_name<BulkDataDescriptorList> = "BulkDataDescriptorList";
 
 }  // namespace dto
 }  // namespace ros2_medkit_gateway

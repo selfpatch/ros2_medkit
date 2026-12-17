@@ -107,5 +107,19 @@ struct SchemaWriter<GenericError> {
 template <>
 inline constexpr std::string_view dto_name<GenericError> = "GenericError";
 
+// DataError is the SOVD entry for one part of a 200 answer that could not be served.
+struct DataError {
+  std::string path;
+  GenericError error;
+};
+
+template <>
+inline constexpr auto dto_fields<DataError> =
+    std::make_tuple(field("path", &DataError::path, "JSON pointer to the part of the answer the error is about."),
+                    field("error", &DataError::error));
+
+template <>
+inline constexpr std::string_view dto_name<DataError> = "DataError";
+
 }  // namespace dto
 }  // namespace ros2_medkit_gateway

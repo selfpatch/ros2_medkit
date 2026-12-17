@@ -58,6 +58,16 @@
 # CMAKE_CURRENT_LIST_DIR would point at the calling CMakeLists.txt instead.
 set(_MEDKIT_TEST_DOMAIN_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
+# The shared C++ test helpers (medkit_test/wait_until.hpp) are installed next to
+# the modules for the same reason, and every medkit_add_gtest and
+# medkit_add_gmock target gets them on its include path. Any other target (a
+# plain ament_add_gtest, a test node) calls medkit_test_use_helpers(<target>).
+set(MEDKIT_TEST_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/include")
+
+function(medkit_test_use_helpers TARGET)
+  target_include_directories(${TARGET} PRIVATE "${MEDKIT_TEST_INCLUDE_DIR}")
+endfunction()
+
 # The scripts are installed next to the modules, so an installed module finds
 # them beside itself. ros2_medkit_cmake includes this module out of its own
 # source tree, where they are one directory over.
@@ -118,6 +128,7 @@ macro(medkit_add_gtest TARGET)
   ament_add_gtest(${TARGET} ${_MAGT_UNPARSED_ARGUMENTS}
     RUNNER "${MEDKIT_TEST_DOMAIN_RUNNER}")
   if(TARGET ${TARGET})
+    medkit_test_use_helpers(${TARGET})
     _medkit_declare_domains(${TARGET} ${_MAGT_DOMAINS})
   endif()
 endmacro()
@@ -131,6 +142,7 @@ macro(medkit_add_gmock TARGET)
   ament_add_gmock(${TARGET} ${_MAGM_UNPARSED_ARGUMENTS}
     RUNNER "${MEDKIT_TEST_DOMAIN_RUNNER}")
   if(TARGET ${TARGET})
+    medkit_test_use_helpers(${TARGET})
     _medkit_declare_domains(${TARGET} ${_MAGM_DOMAINS})
   endif()
 endmacro()
@@ -475,6 +487,47 @@ function(_medkit_set_domain_wait_budgets)
     endif()
     set_property(TEST ${_mswb_test} APPEND PROPERTY
       ENVIRONMENT "MEDKIT_TEST_DOMAIN_WAIT=${_mswb_wait}")
+  endforeach()
+endfunction()
+
+# Hand every wrapped test its TIMEOUT as the runner's own deadline, and raise
+# ctest's TIMEOUT above it by the time the runner needs to report and clean up.
+#
+# ctest ends a test at its TIMEOUT with SIGKILL to the runner alone: no stack,
+# and every process of the test keeps running into the next one. The runner
+# (medkit_test_watchdog.py) now stops the test itself at the same point, prints
+# the stacks of its processes and kills the whole tree; ctest's TIMEOUT stays as
+# a backstop for a runner that hangs. One path for every distro, where ctest's
+# TIMEOUT_SIGNAL_NAME would need CMake 3.27 (Humble has 3.22).
+#
+# The test keeps exactly the time it had. Deferred like the wait budgets, for
+# the same reason: a set_tests_properties after registration may raise TIMEOUT.
+set(MEDKIT_TEST_KILL_GRACE 30)  # medkit_test_watchdog.KILL_GRACE
+function(_medkit_set_test_deadlines)
+  if(NOT BUILD_TESTING)
+    return()
+  endif()
+  get_property(_mstd_tests DIRECTORY PROPERTY TESTS)
+  foreach(_mstd_test IN LISTS _mstd_tests)
+    get_property(_mstd_env TEST ${_mstd_test} PROPERTY ENVIRONMENT)
+    string(FIND "${_mstd_env}" "MEDKIT_TEST_DOMAINS=" _mstd_wrapped)
+    if(_mstd_wrapped LESS 0)
+      continue()
+    endif()
+    string(FIND "${_mstd_env}" "MEDKIT_TEST_DEADLINE=" _mstd_explicit)
+    if(NOT _mstd_explicit LESS 0)
+      continue()  # a caller said what it wants; leave it alone
+    endif()
+    get_property(_mstd_timeout TEST ${_mstd_test} PROPERTY TIMEOUT)
+    if(NOT _mstd_timeout)
+      # No TIMEOUT property means CTest's own default of 1500 seconds.
+      set(_mstd_timeout 1500)
+    endif()
+    string(REGEX REPLACE "\\..*$" "" _mstd_timeout "${_mstd_timeout}")
+    math(EXPR _mstd_backstop "${_mstd_timeout} + ${MEDKIT_TEST_KILL_GRACE}")
+    set_property(TEST ${_mstd_test} APPEND PROPERTY
+      ENVIRONMENT "MEDKIT_TEST_DEADLINE=${_mstd_timeout}")
+    set_tests_properties(${_mstd_test} PROPERTIES TIMEOUT ${_mstd_backstop})
   endforeach()
 endfunction()
 

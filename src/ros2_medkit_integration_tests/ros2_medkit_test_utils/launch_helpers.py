@@ -77,6 +77,8 @@ DEMO_NODE_REGISTRY = {
     # Regression fixture (#531): parameter services are discoverable
     # (wait_for_service succeeds) but list_parameters never replies.
     'unresponsive_param': ('demo_unresponsive_param_node', 'unresponsive_param', ''),
+    # Array parameters declared with dynamic_typing.
+    'dynamic_params': ('demo_dynamic_param_node', 'dynamic_params', ''),
 }
 
 # Convenience groupings for callers that want subsets of demo nodes.
@@ -577,7 +579,7 @@ def create_test_launch(
     fault_manager=True,
     fault_manager_params=None,
     lidar_faulty=True,
-    demo_delay=2.0,
+    demo_delay=None,
 ):
     """Build a complete ``LaunchDescription`` for an integration test.
 
@@ -599,8 +601,11 @@ def create_test_launch(
         ``{'confirmation_threshold': -2}`` for debounce tuning).
     lidar_faulty : bool
         If True (default), launch lidar_sensor with fault-triggering params.
-    demo_delay : float
-        Seconds to delay demo nodes after gateway start (default: 2.0).
+    demo_delay : float or None
+        Seconds to hold back the demo nodes and the fault manager. ``None``
+        (default) starts them with the gateway: the test waits for what it
+        needs (``GatewayTestCase`` waits for health and discovery). Pass a
+        delay only when a late start is what the test checks.
 
     Returns
     -------
@@ -627,14 +632,13 @@ def create_test_launch(
         delayed_actions.append(fault_manager_node)
         context['fault_manager_node'] = fault_manager_node
 
-    delayed = TimerAction(
-        period=demo_delay,
-        actions=delayed_actions,
-    )
+    if demo_delay is not None:
+        # nosemgrep: medkit-test-timer-action-start-delay -- opt-in late start only
+        delayed_actions = [TimerAction(period=demo_delay, actions=delayed_actions)]
 
     launch_description = LaunchDescription([
         gateway_node,
-        delayed,
+        *delayed_actions,
         launch_testing.actions.ReadyToTest(),
     ])
 

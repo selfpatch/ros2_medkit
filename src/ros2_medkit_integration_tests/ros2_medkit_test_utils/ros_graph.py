@@ -16,7 +16,6 @@
 
 import collections
 import contextlib
-import os
 import subprocess
 import threading
 import time
@@ -72,6 +71,7 @@ def wait_until(condition, *, timeout=30.0, interval=0.1, message=None):
             return value
         if time.monotonic() >= deadline:
             break
+        # nosemgrep: medkit-test-sleep -- the interval of the shared poll
         time.sleep(interval)
     if message is None:
         return None
@@ -175,6 +175,7 @@ def wait_for_graph(node, predicate, *, timeout=30.0, interval=0.2):
         fqns = node_fqns(node)
         if predicate(fqns):
             return fqns
+        # nosemgrep: medkit-test-sleep -- the interval of the shared graph poll
         time.sleep(interval)
     return fqns
 
@@ -221,29 +222,26 @@ def get_bool_parameter(node, fqn, name, *, timeout=10.0):
         node.destroy_client(client)
 
 
-def ros2_param_list(fqn, *, timeout=60.0):
-    """Run ``ros2 param list <fqn>`` and return (parameter names, raw stdout).
-
-    Uses ``--no-daemon`` so the answer comes from this process's own discovery
-    on the test domain, not from a daemon started earlier on another one.
-    """
-    result = subprocess.run(
-        ['ros2', 'param', 'list', fqn, '--no-daemon', '--spin-time', '5'],
-        capture_output=True, text=True, timeout=timeout, env=os.environ.copy(),
-        check=False,
-    )
-    names = [
-        line.strip() for line in result.stdout.splitlines()
-        if line.strip() and not line.rstrip().endswith(':')
-    ]
-    return names, result.stdout + result.stderr
-
-
 # How long `ros2 param` may spend discovering a node.
 PARAM_DISCOVERY_TIMEOUT_SEC = 30
 # Discovery time a `ros2 param` call without `--timeout` spins before it looks for the node.
 PARAM_SPIN_TIME_SEC = 10
 _CLI_WAITS = {}
+
+
+def ros2_param_list(fqn, *, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
+    """Run ``ros2 param list <fqn>`` and return (parameter names, raw output).
+
+    Uses ``--no-daemon`` so the answer comes from this process's own discovery
+    on the test domain, not from a daemon started earlier on another one. Like
+    :func:`ros2_param`, it repeats while the CLI does not find the node.
+    """
+    completed = _run_ros2_param('list', fqn, timeout=timeout)
+    names = [
+        line.strip() for line in completed.stdout.splitlines()
+        if line.strip() and not line.rstrip().endswith(':')
+    ]
+    return names, completed.stdout + completed.stderr
 
 
 def _cli_waits_for_node(verb):
@@ -265,6 +263,12 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
     participant and wait only 5 s for its parameter services. The call repeats while the
     node or its parameter services are missing.
     """
+    completed = _run_ros2_param(verb, *args, timeout=timeout)
+    return completed.returncode, completed.stdout + completed.stderr
+
+
+def _run_ros2_param(verb, *args, timeout):
+    """Run ``ros2 param <verb>`` as :func:`ros2_param` says; return the last CompletedProcess."""
     if _cli_waits_for_node(verb):
         wait = ['--timeout', str(int(timeout))]
     else:
@@ -278,5 +282,6 @@ def ros2_param(verb, *args, timeout=PARAM_DISCOVERY_TIMEOUT_SEC):
         output = completed.stdout + completed.stderr
         missing = 'Node not found' in output or 'Wait for service timed out' in output
         if not missing or time.monotonic() >= deadline:
-            return completed.returncode, output
+            return completed
+        # nosemgrep: medkit-test-sleep -- retry pause until the node exists; deadline above
         time.sleep(1)

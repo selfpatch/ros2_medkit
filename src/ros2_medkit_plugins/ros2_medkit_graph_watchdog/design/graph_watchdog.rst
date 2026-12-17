@@ -129,7 +129,7 @@ Reliability core
 - **Status endpoint.** ``GraphWatchdogPlugin::get_routes()`` registers
   ``GET x-medkit-watchdog`` (mounted at ``/api/v1/x-medkit-watchdog`` by the
   gateway), returning ``ReliabilityGate::status_json()``: schema version,
-  ``warmup_cycles``, a ``global_state`` (``armed``/``warming_up``), and one
+  ``warmup_cycles``, the ``tick`` of the last successful gate update (0 at each start), a ``global_state`` (``armed``/``warming_up``), and one
   entry per known entity (``id``, ``first_seen_tick``, ``armed``, ``state``,
   ``lifecycle``). Returns 503 with ``ERR_SERVICE_UNAVAILABLE`` if the gate has
   not been constructed yet or has already been torn down by ``shutdown()``.

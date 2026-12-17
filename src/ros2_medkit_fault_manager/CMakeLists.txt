@@ -32,6 +32,7 @@ include(ROS2MedkitWarnings)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rcl_yaml_param_parser REQUIRED)
 find_package(ros2_medkit_fault_detection REQUIRED)
 find_package(ros2_medkit_msgs REQUIRED)
 find_package(ros2_medkit_serialization REQUIRED)
@@ -124,6 +125,7 @@ set(FAULT_MANAGER_FILES
     src/capture_thread_pool.cpp
     src/fault_manager_node.cpp
     src/pending_topic_watcher.cpp
+    src/retention_worker.cpp
     src/snapshot_capture.cpp
     src/rosbag_capture.cpp
     src/ros2/fault_msg_conversions.cpp
@@ -141,6 +143,7 @@ target_include_directories(fault_manager_lib PUBLIC
 
 medkit_target_dependencies(fault_manager_lib PUBLIC
   rclcpp
+  rcl_yaml_param_parser
   ros2_medkit_msgs
   ros2_medkit_serialization
   rosbag2_cpp
@@ -220,6 +223,16 @@ endif()
   target_link_libraries(test_rosbag_storage_parity fault_manager_lib)
   medkit_target_dependencies(test_rosbag_storage_parity rclcpp ros2_medkit_msgs)
 
+  # Rosbag retention decisions under failing and gated storage. Creates no ROS node.
+  medkit_add_gtest(test_rosbag_retention test/test_rosbag_retention.cpp)
+  target_link_libraries(test_rosbag_retention fault_manager_lib)
+  medkit_test_needs_no_domain(test_rosbag_retention)
+
+  # Retention rule parsing and resolution. Plain C++ core, no ROS node.
+  medkit_add_gtest(test_retention_policy test/test_retention_policy.cpp)
+  target_link_libraries(test_retention_policy fault_manager_core)
+  medkit_test_needs_no_domain(test_retention_policy)
+
   # Fault audit log tests (hash chain, verify, rotation, reopen)
   medkit_add_gtest(test_fault_audit_log test/test_fault_audit_log.cpp)
   target_link_libraries(test_fault_audit_log fault_manager_lib)
@@ -278,6 +291,67 @@ endif()
   medkit_add_launch_test(test_rosbag_integration test/integration/test_rosbag_integration.test.py TIMEOUT 150
     LABELS "integration")
 
+  # Rosbag retention pins: a real fault_manager_node, sized payloads, SQLite file.
+  medkit_add_launch_test(test_rosbag_quota test/integration/test_rosbag_quota.test.py TIMEOUT 600
+    LABELS "integration")
+
+  # max_bags and keep_first per retention rule: the cap, the clear and the eviction order.
+  medkit_add_launch_test(test_rosbag_max_bags test/integration/test_rosbag_max_bags.test.py TIMEOUT 600
+    LABELS "integration")
+
+  # on_healed and on_cleared per retention rule: the heal, the clear, the delete generation and the
+  # startup reclassification.
+  medkit_add_launch_test(test_rosbag_status_actions test/integration/test_rosbag_status_actions.test.py
+    TIMEOUT 600 LABELS "integration")
+
+  # max_age_sec per retention rule and the age sweep: each status, a new FAILED report, a shared
+  # recording, a time in the future, the invalid values.
+  medkit_add_launch_test(test_rosbag_max_age test/integration/test_rosbag_max_age.test.py
+    TIMEOUT 600 LABELS "integration")
+
+  # min_free_disk_mb: the floor pass after a store and in the periodic job, the open-time check, a
+  # storage path not created yet, the invalid values. The cases set the free space with the test
+  # capacity file; one case measures the real filesystem.
+  medkit_add_launch_test(test_rosbag_free_space test/integration/test_rosbag_free_space.test.py
+    TIMEOUT 600 LABELS "integration")
+
+  # The startup check of the recorded directories: rows of missing recordings, an unavailable storage
+  # path (no recorded directory found), its recovery and an empty store. Two runs per case.
+  medkit_add_launch_test(test_rosbag_storage_availability test/integration/test_rosbag_storage_availability.test.py
+    TIMEOUT 300 LABELS "integration")
+
+  # The capture queue by retention priority: the pick order, the full-queue drop and its WARN, without
+  # rules and with an invalid configuration.
+  medkit_add_launch_test(test_capture_queue_priority test/integration/test_capture_queue_priority.test.py
+    TIMEOUT 300 LABELS "integration")
+
+  if(POSTGRES_SUPPORT)
+    medkit_add_launch_test(test_rosbag_quota_pg test/integration/test_rosbag_quota_pg.test.py TIMEOUT 300
+      LABELS "integration")
+
+    # An invalid retention configuration is reported, and a stored report cleared, once a server that
+    # was unreachable at start answers.
+    medkit_add_launch_test(test_retention_config_pg test/integration/test_retention_config_pg.test.py TIMEOUT 300
+      LABELS "integration")
+
+    # A connection lost during the rosbag store transaction, cut by a protocol-aware proxy.
+    medkit_add_launch_test(test_rosbag_commit_in_doubt_pg test/integration/test_rosbag_commit_in_doubt_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+
+    # A heal whose read after the commit loses the connection deletes its recordings at the next report.
+    medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+
+    # A full capture queue decides its drop without reading the queued faults, at any queue depth.
+    medkit_add_launch_test(test_capture_queue_priority_pg test/integration/test_capture_queue_priority_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+
+    # A runtime retention change whose apply fails while the server is unreachable, and the same value set
+    # again once it answers.
+    medkit_add_launch_test(test_retention_runtime_pg test/integration/test_retention_runtime_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+  endif()
+
   # Launches without snapshots.rosbag.format, so the parameter default (mcap)
   # is what is under test rather than an operator's explicit choice.
   medkit_add_launch_test(test_rosbag_default_format test/integration/test_rosbag_default_format.test.py TIMEOUT 150
@@ -312,6 +386,46 @@ endif()
   medkit_add_launch_test(test_stop_during_startup test/integration/test_stop_during_startup.test.py TIMEOUT 120
     LABELS "integration")
 
+  # A schema setup that fails part way exits 1 and leaves the database as it was.
+  medkit_add_launch_test(test_schema_setup_failed test/integration/test_schema_setup_failed.test.py TIMEOUT 120
+    LABELS "integration")
+
+  # A write the SQLite storage refuses fails that request or timer pass; the node keeps running.
+  # Each refusal waits out the 5 s busy timeout, hence the timeout.
+  medkit_add_launch_test(test_storage_write_refused test/integration/test_storage_write_refused.test.py
+    TIMEOUT 120 LABELS "integration")
+
+  # A read that fails at sqlite3_step answers a storage failure, never "not found".
+  medkit_add_launch_test(test_storage_read_failed test/integration/test_storage_read_failed.test.py
+    TIMEOUT 60 LABELS "integration")
+
+  # A report PostgreSQL committed is accepted when the read after it fails, and announced later.
+  if(POSTGRES_SUPPORT)
+    medkit_add_launch_test(test_report_read_failed_pg test/integration/test_report_read_failed_pg.test.py
+      TIMEOUT 120 LABELS "integration")
+    # A stored report whose fault a clear changed before any read is audited, not announced.
+    medkit_add_launch_test(test_report_changed_before_read_pg test/integration/test_report_changed_before_read_pg.test.py
+      TIMEOUT 120 LABELS "integration")
+    # A report whose commit outcome is unknown is announced only when a later read shows the commit.
+    # Each cut waits out the 5 s reconnection backoff, hence the timeout.
+    medkit_add_launch_test(test_report_commit_in_doubt_pg test/integration/test_report_commit_in_doubt_pg.test.py
+      TIMEOUT 180 LABELS "integration")
+    # A symptom read late is correlated as of its commit.
+    medkit_add_launch_test(test_report_correlation_late_pg test/integration/test_report_correlation_late_pg.test.py
+      TIMEOUT 120 LABELS "integration")
+    # A clear whose commit outcome is unknown is announced only when the storage says it committed.
+    medkit_add_launch_test(test_clear_commit_in_doubt_pg test/integration/test_clear_commit_in_doubt_pg.test.py
+      TIMEOUT 180 LABELS "integration")
+  endif()
+
+  # A read of the audit log that fails at sqlite3_step stops the start, never resumes from genesis.
+  medkit_add_launch_test(test_audit_log_read_failed test/integration/test_audit_log_read_failed.test.py
+    TIMEOUT 120 LABELS "integration")
+
+  # A committed clear gets its audit record and event; a clear whose read failed commits nothing.
+  medkit_add_launch_test(test_clear_storage_failed test/integration/test_clear_storage_failed.test.py
+    TIMEOUT 120 LABELS "integration")
+
   # The only suite running above max_bags_per_fault=1: drives confirm / clear /
   # confirm on one code and asserts both recordings survive and stay separately
   # addressable. Six occurrences plus their post-roll windows, hence the timeout.
@@ -326,6 +440,11 @@ endif()
   # Drives the DEFAULT "entity" topic mode, where a boundary recording carries a
   # filter, over two full post-fault windows plus discovery.
   medkit_add_launch_test(test_rosbag_boundary_scope test/integration/test_rosbag_boundary_scope.test.py TIMEOUT 180
+    LABELS "integration")
+
+  # Retention configuration against a real fault_manager_node: a shifted key, every error class,
+  # the fault the node reports about itself, and the read-only parameters.
+  medkit_add_launch_test(test_retention_config test/integration/test_retention_config.test.py TIMEOUT 600
     LABELS "integration")
 
   # Core orchestration under parallel callers. Plain C++ core, no ROS node.

@@ -53,8 +53,17 @@ FaultResult FaultManager::get_rosbag(const std::string & fault_code) {
   return transport_->get_rosbag(fault_code);
 }
 
-FaultResult FaultManager::list_rosbags(const std::string & entity_fqn) {
-  return transport_->list_rosbags(entity_fqn);
+FaultResult FaultManager::list_rosbags(const std::string & entity_fqn, bool all_recordings) {
+  return transport_->list_rosbags(entity_fqn, all_recordings);
+}
+
+RosbagDeleteResult FaultManager::delete_rosbag(const std::string & recording_id,
+                                               const std::vector<std::string> & scope_fault_codes) {
+  return transport_->delete_rosbag(recording_id, scope_fault_codes);
+}
+
+std::string FaultManager::fault_manager_fqn() const {
+  return transport_->fault_manager_fqn();
 }
 
 bool FaultManager::is_available() const {

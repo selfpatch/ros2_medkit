@@ -109,7 +109,7 @@ class RecordingEventSink : public ros2_medkit_fault_manager::core::EventSink {
 
 class IgnoreCaptureHooks : public ros2_medkit_fault_manager::core::CaptureHooks {
  public:
-  ros2_medkit_fault_manager::core::CaptureResult capture_now(const std::string & code) override {
+  ros2_medkit_fault_manager::core::CaptureResult capture_now(const std::string & code, uint8_t /*severity*/) override {
     captured.push_back(code);
     return {ros2_medkit_fault_manager::core::CaptureEnqueue::kAccepted, {}};
   }
@@ -201,8 +201,11 @@ class NoFaultTransport : public gw::FaultServiceTransport {
   gw::FaultResult get_rosbag(const std::string & /*fault_code*/) override {
     return none();
   }
-  gw::FaultResult list_rosbags(const std::string & /*entity_fqn*/) override {
+  gw::FaultResult list_rosbags(const std::string & /*entity_fqn*/, bool /*all_recordings*/) override {
     return none();
+  }
+  std::string fault_manager_fqn() const override {
+    return "/fault_manager";
   }
   bool wait_for_services(std::chrono::duration<double> /*timeout*/) override {
     return false;

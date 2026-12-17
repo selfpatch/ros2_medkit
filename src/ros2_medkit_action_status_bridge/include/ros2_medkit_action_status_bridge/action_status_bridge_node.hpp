@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -116,6 +118,13 @@ class ActionStatusBridgeNode : public rclcpp::Node {
 
  private:
   void rescan_actions();
+
+  /// Body of the graph watch thread: after every graph change, records the status
+  /// topics that gained a second publisher before their first report. The executor
+  /// can take a status message after the sending node has left the graph.
+  void watch_graph();
+  void note_shared_publishers();
+  bool has_subscription(const std::string & topic);
   void status_callback(const std::string & action_name, const action_msgs::msg::GoalStatusArray::ConstSharedPtr & msg);
 
   /// Store the net state of `msg` as the desired state of the action. Returns
@@ -186,7 +195,19 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // keeping the FaultManager's freeze-frame snapshot as close to the event as the
   // discovery floor allows. See the delivery-latency note in the README.
   rclcpp::TimerBase::SharedPtr retry_timer_;
+  // Written by the executor thread only, under subs_mutex_. The graph watch thread reads it
+  // under the same mutex. subs_mutex_ is a leaf lock.
   std::map<std::string, rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr> subs_;
+  std::mutex subs_mutex_;
+  std::thread graph_watch_thread_;
+  std::atomic<bool> stop_graph_watch_{false};
+  // Held while the graph watch registers with rclcpp's graph listener, and by the pre-shutdown
+  // callback. rclcpp shuts the listener down only after pre-shutdown callbacks return, so the
+  // registration either finishes first or is skipped: a registration that failed against a shut
+  // down listener would make ~NodeGraph throw NodeNotFoundError and abort the process.
+  std::mutex graph_event_mutex_;
+  bool context_shutting_down_{false};
+  rclcpp::PreShutdownCallbackHandle pre_shutdown_handle_;
 
   // Per-action FaultReporter, created lazily on the first report. The source_id is
   // fixed at creation (server FQN if resolved, else the action-name fallback) and
@@ -195,9 +216,9 @@ class ActionStatusBridgeNode : public rclcpp::Node {
   // First time source_pending() found the action's server unresolved. Guarded by
   // reporters_mutex_.
   std::map<std::string, std::chrono::steady_clock::time_point> source_wait_since_;
-  // Actions whose status topic had more than one publisher before their first report.
-  // Their source is the action name, even if one of the nodes leaves first.
-  // Guarded by reporters_mutex_.
+  // Actions whose status topic had more than one publisher before their first report,
+  // seen by the graph watch thread or a status callback. Their source is the action
+  // name, even if one of the nodes leaves first. Guarded by reporters_mutex_.
   std::set<std::string> shared_sources_;
   std::mutex reporters_mutex_;
 

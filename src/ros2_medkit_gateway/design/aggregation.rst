@@ -1258,7 +1258,9 @@ library) to announce and discover gateway instances on the local network.
 
 - **Announce**: A background thread responds to mDNS queries for the configured
   service type (default: ``_medkit._tcp.local``). Other gateways on the network
-  discover this instance automatically.
+  discover this instance automatically. The SRV record carries the port the REST
+  API is bound to: ``GatewayNode`` binds before it starts the announcement, so
+  with ``server.port`` 0 it is the port the kernel picked.
 
 - **Browse**: A background thread periodically sends mDNS queries and processes
   responses. When a new peer is found, ``AggregationManager::add_discovered_peer()``

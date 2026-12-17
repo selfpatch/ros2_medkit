@@ -26,7 +26,6 @@ with another name does not read them from that file.
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import rclpy
@@ -70,14 +69,15 @@ def generate_test_description():
         ],
         extra_params={'use_sim_time': True},
     )
-    delayed = TimerAction(
-        period=2.0,
-        actions=create_demo_nodes(
-            ['temp_sensor', 'managed_lifecycle', 'managed_lifecycle_active'],
-        ) + [create_fault_manager_node(namespace=NAMESPACE)],
-    )
     return (
-        LaunchDescription([gateway, delayed, launch_testing.actions.ReadyToTest()]),
+        LaunchDescription([
+            gateway,
+            *create_demo_nodes(
+                ['temp_sensor', 'managed_lifecycle', 'managed_lifecycle_active'],
+            ),
+            create_fault_manager_node(namespace=NAMESPACE),
+            launch_testing.actions.ReadyToTest(),
+        ]),
         {'gateway_node': gateway},
     )
 

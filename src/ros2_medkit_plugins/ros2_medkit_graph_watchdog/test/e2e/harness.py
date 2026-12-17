@@ -38,7 +38,6 @@ import threading
 import time
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing.actions
 import requests
 from ros2_medkit_test_utils.constants import get_test_port, get_time_scale
@@ -169,7 +168,6 @@ def create_watchdog_test_launch(
     extra_gateway_params=None,
     demo_nodes=None,
     port=None,
-    demo_delay=2.0,
     healing_enabled=True,
     healing_threshold=3,
     gateway_respawn=False,
@@ -194,8 +192,6 @@ def create_watchdog_test_launch(
     port : int or None
         Gateway HTTP port. ``None`` uses ``get_test_port()`` (the
         ``GATEWAY_TEST_PORT`` env var set per-CTest-target by CMake).
-    demo_delay : float
-        Seconds to delay demo nodes + fault_manager after gateway start.
     healing_enabled : bool
         Passed to the fault_manager as ``healing_enabled`` so a detector's
         level-triggered PASSED clears can actually advance the debounce
@@ -239,8 +235,8 @@ def create_watchdog_test_launch(
 
     gateway_node = create_gateway_node(port=port, extra_params=params, respawn=gateway_respawn)
 
-    delayed_actions = create_demo_nodes(demo_nodes if demo_nodes is not None else [])
-    delayed_actions.append(create_fault_manager_node(
+    demo_actions = create_demo_nodes(demo_nodes if demo_nodes is not None else [])
+    demo_actions.append(create_fault_manager_node(
         extra_params={
             'healing_enabled': healing_enabled,
             'healing_threshold': healing_threshold,
@@ -251,11 +247,11 @@ def create_watchdog_test_launch(
         },
     ))
 
-    delayed = TimerAction(period=demo_delay, actions=delayed_actions)
-
+    # Started with the gateway: every scenario waits for the state it reads (an app listed, a
+    # fault raised), not for a fixed delay.
     launch_description = LaunchDescription([
         gateway_node,
-        delayed,
+        *demo_actions,
         launch_testing.actions.ReadyToTest(),
     ])
 
@@ -424,6 +420,60 @@ def watchdog_detector_status(port, detector_id, timeout=5.0):
         return None
     status = response.json().get('x-medkit-watchdog', {})
     return (status.get('detectors') or {}).get(detector_id)
+
+
+def watchdog_tick(port, timeout=5.0):
+    """Return the ``tick`` count ``GET /x-medkit-watchdog`` reports, or ``None``."""
+    base = f'http://127.0.0.1:{port}{API_BASE_PATH}'
+    try:
+        response = requests.get(f'{base}/x-medkit-watchdog', timeout=timeout)
+    except requests.exceptions.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    return response.json().get('x-medkit-watchdog', {}).get('tick')
+
+
+def wait_for_watchdog_ticks(test_case, port, ticks, tick_interval_ms, min_sec=0.0,
+                            interval=0.1):
+    """Block until the watchdog has run at least `ticks` full ticks, and `min_sec` passed.
+
+    A negative check ("no PASSED reached the store") is only as strong as the number of
+    detector passes it lets happen. A fixed sleep sized as ``ticks * tick_interval`` lets
+    fewer passes happen on a slow or loaded machine, and the check then passes without
+    proving anything. This waits on the plugin's own tick count instead.
+
+    The gate's tick moves at the START of a tick, before the detectors of that tick run,
+    so this waits for ``ticks + 1`` steps: then ``ticks`` detector passes have finished.
+    The fault reports those passes send still travel to the fault_manager on their own,
+    with no delivery signal. `min_sec` keeps a wall-clock floor for that travel: a caller
+    that replaced a fixed sleep passes the old sleep, so no window gets shorter than it was.
+
+    ``tick`` counts successful gate updates and starts at 0 on each gateway start, so the
+    caller must have gated on ``wait_until_watchdog_armed`` first: the first read is not
+    retried. The deadline is sized from the ticks, ``(ticks + 1) * tick_interval * 3``
+    scaled by TIME_SCALE, plus 10 s, and no HTTP read runs past it. Fails `test_case` if
+    the route does not answer or the count does not reach its target by then.
+    """
+    start_time = time.monotonic()
+    timeout = (ticks + 1) * tick_interval_ms / 1000.0 * 3 * get_time_scale() + 10.0
+    deadline = start_time + timeout
+    start = watchdog_tick(port)
+    test_case.assertIsNotNone(start, 'GET /x-medkit-watchdog carries no tick count')
+    target = start + ticks + 1
+    now = start
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        read = watchdog_tick(port, timeout=max(0.2, min(5.0, remaining)))
+        if read is not None:
+            now = read
+        if now >= target and time.monotonic() - start_time >= min_sec:
+            return
+        time.sleep(interval)
+    test_case.fail(
+        f'the watchdog ran only {now - start} of {ticks + 1} ticks in {timeout:.1f} s')
 
 
 def poll_detector_status(port, detector_id, field, expected, timeout=30.0, interval=0.5):

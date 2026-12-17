@@ -48,6 +48,10 @@ import alarm_fixture  # noqa: E402
 
 COMMS_LOST = 'PLC_COMMS_LOST'
 HELD_BY_OTHERS = f'{COMMS_LOST} is held by sources this bridge did not report under ['
+NOTHING_STANDS = f'No {COMMS_LOST} stands - nothing to clear.'
+# The connect decision logs exactly one of these three lines (apply_comms_lost_answer).
+CLEARED_OWN = f"OPC-UA connection established, clearing this bridge's {COMMS_LOST}"
+DECISION_LINES = (NOTHING_STANDS, HELD_BY_OTHERS, CLEARED_OWN)
 # Discovery identifies OPC-UA only on this port.
 DISCOVERY_PORT = 4840
 
@@ -94,6 +98,21 @@ def http_json(url, timeout=2):
             return json.loads(resp.read().decode())
     except (urllib.error.URLError, OSError, ValueError):
         return None
+
+
+def wait_log_any(path, needles, deadline):
+    """Poll a log file until one of <needles> appears; return it, or None on timeout."""
+    end = time.monotonic() + deadline * SCALE
+    while time.monotonic() < end:
+        try:
+            text = Path(path).read_text(errors='replace')
+        except OSError:
+            text = ''
+        for needle in needles:
+            if needle in text:
+                return needle
+        time.sleep(0.2)
+    return None
 
 
 def wait_log(path, needle, deadline):
@@ -287,12 +306,15 @@ def scenario_late_nameplate(run):
     if not wait_log(before.log, 'Connected to OPC-UA server', 30):
         raise AssertionError('the first gateway never connected:\n'
                              + tail(before))
-    # No fault stands yet, so the connect decision has nothing to report.
-    settle(3)
-    if HELD_BY_OTHERS in before.log.read_text(errors='replace'):
-        raise AssertionError('a connect with no fault standing reported one '
-                             'held by other sources:\n'
+    # No fault stands yet, so the connect decision has nothing to report. Wait for the
+    # decision itself, then check which of its three lines it logged.
+    decided = wait_log_any(before.log, DECISION_LINES, 30)
+    if decided is None:
+        raise AssertionError('the first gateway never made its connect decision:\n'
                              + tail(before))
+    if decided != NOTHING_STANDS:
+        raise AssertionError('a connect with no fault standing decided otherwise '
+                             f'({decided!r}):\n' + tail(before))
     run.stop(named)
     expect_status(before, 'CONFIRMED', 60, 'the outage of a named device was never reported')
     run.stop(before.proc)

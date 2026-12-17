@@ -64,6 +64,15 @@ All endpoints are prefixed with `/api/v1` for API versioning.
 - `DELETE /api/v1/components/{component_id}/configurations/{param}` - Reset parameter to default value
 - `DELETE /api/v1/components/{component_id}/configurations` - Reset all parameters to default values
 
+A `PUT` converts the JSON value to the type of the parameter's current value, except for a parameter whose
+descriptor allows dynamic typing: that one gets the JSON's own type, so the node validates what the client sent.
+An array of numbers with a float among them is a `double[]` (`[1, 2.5]`).
+An empty array has no type of its own: on such a parameter it keeps a current array type (`byte[]` included) and is
+an empty `string[]` otherwise. A JSON `null` answers 400 for every parameter: a ROS parameter has no null value.
+A rejection answers 403 only when the descriptor says read-only, else 400 with the node's reason; without a
+readable descriptor a reason that says "read-only" answers 403. The same holds for the gateway's own parameters
+(`/apps/ros2_medkit_gateway/configurations`), such as the read-only `plugins.<name>.path`.
+
 ### Bulk Data Endpoints
 
 - `GET /api/v1/{entity}/{id}/bulk-data` - List bulk-data categories (configured, plus `rosbags` when the fault manager serves them)
@@ -72,7 +81,7 @@ All endpoints are prefixed with `/api/v1` for API versioning.
 - `GET /api/v1/{entity}/{id}/bulk-data/rosbags/{recording_id}/manifest` - Manifest of a rosbag recording: its storage files in order, with size and sha256
 - `GET /api/v1/{entity}/{id}/bulk-data/rosbags/{recording_id}/files/{index}` - Download one storage file of a rosbag recording (supports `Range`)
 - `POST /api/v1/{entity}/{id}/bulk-data/{category}` - Upload bulk data (components/apps only)
-- `DELETE /api/v1/{entity}/{id}/bulk-data/{category}/{item_id}` - Delete bulk data (components/apps only)
+- `DELETE /api/v1/{entity}/{id}/bulk-data/{category}/{item_id}` - Delete bulk data (components/apps only); in `rosbags`, one recording once its faults are cleared or healed
 
 ### Logging Endpoints
 
@@ -1223,6 +1232,30 @@ download serves one storage file, verbatim, named `<recording_id>.<format>`
 (`.mcap` or `.sqlite3`). It is not an archive and it does not include the bag's
 `metadata.yaml`.
 
+Each descriptor carries `x-medkit.priority`, the recording's retention priority:
+the highest priority of every fault attached to it, from each fault's current
+severity, and `0` without a valid retention configuration. A client sorts by
+`priority`, then by `creation_date`. The fault manager's own App, and an entity
+that hosts it, lists every recording. A recording downloads under an entity whose
+sources include the fault manager's node, or when one of its faults has a
+reporting source equal to one of the entity's sources (the list's rule) or has
+every reporting source at or below the entity's sources at a `/` boundary (the
+rule of the entity's fault route, which advertises the URL).
+
+`DELETE /api/v1/{entity-path}/bulk-data/rosbags/{recording_id}` deletes a
+recording: every storage file of it, its directory, and every row that links a
+fault to it, also faults of other entities. It answers `204` when every linked
+fault is CLEARED or HEALED, and `409` (`precondition-not-fulfilled`, the active
+codes in `parameters.fault_codes`) while one is PREFAILED, PREPASSED or
+CONFIRMED; nothing is deleted then. `404` when the id is not a recording or the
+entity may not download it, `503` when the fault manager, its store or its
+audit log cannot answer. A `204` means the rows are gone; the fault manager
+removes the directory right after, on its retention worker. The route needs the
+OPERATOR role and answers `409` (`lock-broken`) while another client holds the
+entity's `bulk-data` lock. `x-medkit.deletable` on each
+descriptor says whether every linked fault is CLEARED or HEALED at the time of
+the listing. The delete does not depend on the retention configuration.
+
 For a recording held in a single storage file, which is the normal case, the
 descriptor `size` is that file's length and therefore the length of the
 download. A recording that grew past `snapshots.rosbag.max_bag_size_mb` is split
@@ -1437,7 +1470,7 @@ The gateway can be configured via parameters in `config/gateway_params.yaml` or 
 | ---------------------------- | ------ | ----------- | -------------------------------------------------------------------------------------- |
 | `server.host`                | string | `127.0.0.1` | Host to bind the REST server (`127.0.0.1` for localhost, `0.0.0.0` for all interfaces) |
 | `server.allow_unauthenticated_remote` | bool | `false` | Let a gateway without authentication bind a non-loopback host. Without it (and without `MEDKIT_JWT_SECRET`) such a gateway exits at start; `MEDKIT_AUTH_DISABLED=1` implies it |
-| `server.port`                | int    | `8080`      | Port for the REST API (range: 1024-65535)                                              |
+| `server.port`                | int    | `8080`      | Port for the REST API (0 or 1024-65535). `0` = a free port the kernel picks at bind time; the gateway names it in its `ready on` log line |
 | `refresh_interval_ms`        | int    | `30000`     | Safety-backstop refresh interval in milliseconds. Primary refresh is graph-event driven; this controls only the periodic forced refresh (range: 100-60000) |
 | `data_provider.max_parallel_samples` | int | `8` | Max concurrent topic samples when fetching data (range: 1-256)                                |
 | `topic_sample_timeout_sec`   | float  | `2.0`       | Timeout for sampling topics with active publishers (range: 0.1-30.0)                   |
@@ -1771,7 +1804,7 @@ The file takes a target the including build already defines, else `find_package`
 A program that hosts the core gets the cyclic-subscription samplers and the bulk-data store from the core, and passes the following:
 
 - **Samplers.** `register_builtin_samplers(services)` (`core/builtin_samplers.hpp`) registers `data`, `faults`, `configurations` and `logs` on `services.sampler_registry()`, plus `updates` when `services.update_manager()` is set. Each sampler reads through the same managers and helpers as its GET route. A `data` subscription on an entity a plugin owns reads through that plugin's `DataProvider` (or its `x-plc-data` route), and on any other entity through `services.data_access_manager()` and its `TopicDataProvider`. A collection with no manager behind it answers with the error text of its GET route, not a crash. The host passes `GatewayServices` (it must outlive the samplers) and registers a subscription transport itself, for example `SseTransportProvider`. `GET /` reports `cyclic_subscriptions` true only when a transport and at least one sampler are registered.
-- **Bulk data.** `BulkDataConfig` (`core/config.hpp`: `storage_dir`, `max_upload_size`, `categories`, with the defaults of the `bulk_data.*` parameters) and `make_bulk_data_store(config)` (`core/managers/bulk_data_store.hpp`) build the store. The host returns it from `GatewayServices::bulk_data_store()` before it starts `RESTServer`, which sizes the upload limit from it. The `rosbags` category is listed only when `FaultServiceTransport::serves_rosbags()` is true; otherwise a request for it answers 404 like any unknown category. The default is true; a host whose fault manager records no rosbags overrides it. `GET /` reports `bulk_data` true only when a store exists or rosbags are served.
+- **Bulk data.** `BulkDataConfig` (`core/config.hpp`: `storage_dir`, `max_upload_size`, `categories`, with the defaults of the `bulk_data.*` parameters) and `make_bulk_data_store(config)` (`core/managers/bulk_data_store.hpp`) build the store. The host returns it from `GatewayServices::bulk_data_store()` before it starts `RESTServer`, which sizes the upload limit from it. The `rosbags` category is listed only when `FaultServiceTransport::serves_rosbags()` is true; otherwise a request for it answers 404 like any unknown category. The default is true; a host whose fault manager records no rosbags overrides it. `FaultServiceTransport::delete_rosbag()` has a default that answers unavailable, so a transport without it builds and its rosbag DELETE answers 503. `GET /` reports `bulk_data` true only when a store exists or rosbags are served.
 - **Freeze frames.** `make_freeze_frame_capture(config, events, plugins)` (`core/faults/freeze_frame_capture.hpp`) builds a `FreezeFrameCapture`. On a `fault_confirmed` event it reads the data of each reporting source through the same path as `GET /{entity}/data` (`plugin_data_readers()` in `core/data/data_item_reader.hpp`: the plugin's `DataProvider`, else its `x-plc-data` route) and keeps the frames, so the fault detail's `environment_data` carries a `freeze_frame` with the values from the confirmation. The host passes a `FreezeFrameCaptureConfig` (`enabled` = `entity_freeze_frame.enabled`, default true; `max_faults`, default 256, the frames of the fault captured longest ago are evicted past it; `list_retry_interval`, default 5 s, the wait between two startup fault-list attempts), a `FaultEventSource` (the capture subscribes on construction and its subscription ends on destruction; a source serves several subscribers, so this can be the source the host returns from `GatewayServices::fault_events()`, which the fault SSE stream subscribes to), and the `PluginManager` that owns the entities. The factory returns null when the configuration is disabled or no plugin is loaded. The host returns the capture from `GatewayServices::freeze_frames()` and keeps it alive as long as the services. Optional: a `StandingFaultLister` that lists every fault at start (any status, muted ones flagged; nullopt or a throw when the list could not be read), an `EventsReadyWaiter` that holds the lister until the event feed delivers, and an `EntityFreezeFrameStore` (`core/faults/entity_freeze_frame_store.hpp`; `SqliteEntityFreezeFrameStore` writes a file). With a store, each capture is written through with the fault's occurrence (`occurrence_count` and `first_occurred`), and the stored frames load on construction and count against the bound. With a lister, no reloaded frame is served before a list has succeeded: another occurrence, or a fault the list does not hold, drops the frame, and an empty list keeps every reloaded frame. A list that could not be read is retried every `list_retry_interval`, with one warning, and live confirms are captured in between; a live capture replaces the reloaded frame of its code. With no lister, every reloaded frame is kept and served at once. The catch-up then frames each confirmed, unmuted fault that has no frame, while the bound has room. An entity no plugin serves gets no frame. The ROS 2 node feeds the same class from the fault manager's events topic (`EntityFreezeFrameCapture`) and opens the store from `entity_freeze_frame.storage.path`, or next to `triggers.storage.path` when that is empty.
 - **Lock expiry.** `LockReaper(locks, subscriptions, interval_sec, logger)` (`core/managers/lock_reaper.hpp`) calls `LockManager::cleanup_expired()` every `interval_sec` (`LockConfig::cleanup_interval`, default 30, raised to 1 when lower) on a thread it owns. For each expired lock whose scope is empty or includes `cyclic-subscriptions` it removes the cyclic subscriptions of the locked entity. `subscriptions` may be null. The destructor and `stop()` join the thread. Without a reaper a host keeps expired locks until it calls `cleanup_expired()` itself. The ROS 2 node runs the same class.
 - **Scripts.** `make_script_host(config, plugin_backend)` (`core/managers/script_manager.hpp`) returns a `ScriptManager` and, when no plugin backend is given and `ScriptsConfig::scripts_dir` is not empty, the `DefaultScriptProvider` (fork/execvp) behind it. `ScriptsConfig` (`core/script_types.hpp`) has the defaults of the `scripts.*` parameters, and `entries` carries predefined scripts. The host returns `host.manager` from `GatewayServices::script_manager()` and keeps the `ScriptHost` alive as long as the services. With neither a backend nor a directory scripts are not supported: the script routes answer 404 `x-medkit-resource-not-supported` and are left out of the capabilities and `/docs`.

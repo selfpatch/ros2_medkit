@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 
@@ -66,6 +67,21 @@ struct FaultWithEnvJsonResult {
   std::string error_message;
   json data;
   FaultFailure failure = FaultFailure::Declined;
+};
+
+/// Outcome of a delete of one rosbag recording (`delete_rosbag`).
+struct RosbagDeleteResult {
+  enum class Status : uint8_t {
+    kDeleted,      ///< The rows are gone and the directory is queued for removal
+    kNotFound,     ///< No recording has the id, or none of the scope codes is linked to it
+    kFaultActive,  ///< A linked fault is PREFAILED, PREPASSED or CONFIRMED: nothing was deleted
+    /// No answer, or the fault manager's store or audit log could not answer: nothing was deleted, or the
+    /// outcome of the removal is unknown
+    kUnavailable,
+  };
+  Status status{Status::kUnavailable};
+  std::vector<std::string> active_fault_codes;  ///< With kFaultActive
+  std::string error_message;
 };
 
 }  // namespace ros2_medkit_gateway

@@ -23,7 +23,6 @@
 #include <thread>
 #include <utility>
 
-#include "reserve_local_port.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/http/handlers/docs_handlers.hpp"
 #include "ros2_medkit_gateway/dto/health.hpp"
@@ -77,10 +76,8 @@ class DocsHandlersTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    const int port = test_support::reserve_local_port();
-    ASSERT_NE(port, 0);
     rclcpp::NodeOptions options;
-    options.append_parameter_override("server.port", port);
+    options.append_parameter_override("server.port", 0);
     node_ = std::make_shared<GatewayNode>(options);
 
     CorsConfig cors_config;
@@ -113,9 +110,9 @@ TEST_F(DocsHandlersTest, DocsDisabledReturns501) {
   // Override docs.enabled to false (GatewayNode already declares it as true by default)
   node_->set_parameter(rclcpp::Parameter("docs.enabled", false));
 
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   auto result = docs_handlers.handle_docs_root(http::TypedRequest(req));
@@ -131,9 +128,9 @@ TEST_F(DocsHandlersTest, DocsDisabledReturns501) {
 
 // @verifies REQ_INTEROP_002
 TEST_F(DocsHandlersTest, DocsRootReturnsValidJson) {
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   auto result = docs_handlers.handle_docs_root(http::TypedRequest(req));
@@ -157,9 +154,9 @@ TEST_F(DocsHandlersTest, DocsRootReturnsValidJson) {
 // `dump(2)`. Re-dumping the parse and comparing is the mechanical check:
 // indent width, key order and separators all have to agree.
 TEST_F(DocsHandlersTest, DocsRootBodyIsTheSameBytesADomWouldHaveWritten) {
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   auto result = docs_handlers.handle_docs_root(http::TypedRequest(req));
@@ -171,9 +168,9 @@ TEST_F(DocsHandlersTest, DocsRootBodyIsTheSameBytesADomWouldHaveWritten) {
 // Same contract on the scoped route, which reaches the response through
 // `write_json_text` rather than through the typed router.
 TEST_F(DocsHandlersTest, DocsAnyPathBodyIsTheSameBytesADomWouldHaveWritten) {
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   httplib::Response res;
@@ -198,9 +195,9 @@ TEST_F(DocsHandlersTest, DocsAnyPathBodyIsTheSameBytesADomWouldHaveWritten) {
 
 // @verifies REQ_INTEROP_002
 TEST_F(DocsHandlersTest, DocsAnyPathReturns200ForEntityCollection) {
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   httplib::Response res;
@@ -234,9 +231,9 @@ TEST_F(DocsHandlersTest, DocsAnyPathReturns200ForEntityCollection) {
 
 // @verifies REQ_INTEROP_002
 TEST_F(DocsHandlersTest, DocsAnyPathReturns404ForInvalidPath) {
-  handlers::DocsHandlers docs_handlers(
-      *ctx_, node_->get_plugin_manager(), route_registry_.get(), node_->get_parameter("docs.enabled").as_bool(),
-      node_->get_parameter("server.host").as_string(), node_->get_parameter("server.port").as_int());
+  handlers::DocsHandlers docs_handlers(*ctx_, node_->get_plugin_manager(), route_registry_.get(),
+                                       node_->get_parameter("docs.enabled").as_bool(),
+                                       node_->get_parameter("server.host").as_string(), node_->bound_port());
 
   httplib::Request req;
   httplib::Response res;

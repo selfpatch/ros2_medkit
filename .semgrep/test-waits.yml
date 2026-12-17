@@ -1,0 +1,213 @@
+# Test-code patterns that wait on time instead of on an event.
+#
+# CI runs these on the lines a pull request adds (quality.yml passes
+# --baseline-commit). Semgrep matches a finding to the base by its text, so a
+# sleep that is moved to another file or copied counts as new, and so does an
+# edit to an existing one (a new duration, a renamed variable). A file renamed
+# with `git mv` reports none of its sleeps when git detects the rename. A line that is
+# not a wait, such as a slow fake or a publish rate, carries
+# `nosemgrep: <rule-id> -- <reason>`; exemptions.yml refuses one without a
+# reason.
+rules:
+  # A plain ban: a rule that tries to tell a poll from a fixed wait by the shape
+  # of its loop passes some fixed waits and fails some polls. A poll goes
+  # through a shared helper, whose sleep is exempt with a reason like any other.
+  - id: medkit-test-sleep
+    languages: [python]
+    severity: ERROR
+    paths:
+      # The sleep of the shared poll, ros_graph.wait_until, carries a nosemgrep.
+      include:
+        - '**/test/**'
+        - '**/tests/**'
+        - '**/ros2_medkit_test_utils/**'
+        - 'src/ros2_medkit_cmake/python/medkit_test_harness.py'
+    message: >-
+      A sleep in a test waits a guessed time, which is too short under load and
+      too long everywhere else. When something signals the state, block on the
+      signal: proc_output.waitFor or ManagedProcess.wait_for_line for a line a
+      process prints, `assert event.wait(timeout=...)` for an event a thread
+      sets. For a state nothing signals, poll it:
+      ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...),
+      wait_for_publishers, probe_service, or entity_cache.wait_refresh_passes.
+      A sleep that is not a wait, such as a slow fake or a publish rate, carries
+      `# nosemgrep: medkit-test-sleep -- <reason>`.
+    pattern-either:
+      - pattern: time.sleep(...)
+      - pattern: asyncio.sleep(...)
+      # A wait on a fixed timeout whose result is dropped, as in
+      # `threading.Event().wait(timeout=1)` or `stop.wait(0.02)`: nothing reads
+      # whether the event was set, so it is a sleep. A wait the test reads
+      # (`assert connected.wait(timeout=5)`, `if not ev.wait(5):`) blocks on the
+      # signal and returns when it comes.
+      - patterns:
+          - pattern-either:
+              - pattern: $E.wait($N)
+              - pattern: $E.wait(timeout=$N)
+          - metavariable-regex:
+              metavariable: $N
+              regex: '^[0-9.]+$'
+          - pattern-not-inside: assert ...
+          - pattern-not-inside: $X = ...
+          - pattern-not-inside: return ...
+          - pattern-not-inside: $F(..., $E.wait(...), ...)
+          # Only a wait in the condition is read; one in the body is not.
+          - pattern-not-inside: |
+              if <... $E.wait(...) ...>:
+                ...
+          - pattern-not-inside: |
+              while <... $E.wait(...) ...>:
+                ...
+          # A process wait raises TimeoutExpired rather than return early, so it
+          # never stands in for a sleep. Python has no types here: a process is
+          # one named like one, made by Popen in the same function, or one just
+          # told to stop.
+          - metavariable-regex:
+              metavariable: $E
+              # proc, process or popen as a whole part of the name, so
+              # `server_proc` and `self.process` pass but `processed` does not.
+              regex: '^(?!(?i:.*(?:^|[._])(?:proc|process|popen)(?:[._]|$))).*$'
+          - pattern-not-inside: |
+              $E = subprocess.Popen(...)
+              ...
+          - pattern-not-inside: |
+              with subprocess.Popen(...) as $E:
+                ...
+          - pattern-not-inside: |
+              $E.kill()
+              ...
+          - pattern-not-inside: |
+              $E.terminate()
+              ...
+          - pattern-not-inside: |
+              $E.send_signal(...)
+              ...
+          - pattern-not-inside: |
+              $E.stdin.close()
+              ...
+          - pattern-not-inside: |
+              try:
+                ...
+              except subprocess.TimeoutExpired:
+                ...
+
+  - id: medkit-test-sleep-cpp
+    languages: [cpp]
+    severity: ERROR
+    paths:
+      # The shared poll, medkit_test/wait_until.hpp, lives in ros2_medkit_cmake
+      # outside these paths.
+      include: ['**/test/**', '**/tests/**', '**/test_support/**']
+    message: >-
+      A sleep in a test waits a guessed time, which is too short under load and
+      too long everywhere else. When something signals the state, block on the
+      signal: a std::condition_variable wait_for with a predicate, or a
+      std::future wait_for. For a state nothing signals, poll it with
+      medkit_test::wait_until([&] { return ...; }, timeout) from
+      <medkit_test/wait_until.hpp> (medkit_add_gtest and medkit_add_gmock add
+      it to the include path, medkit_test_use_helpers(<target>) for any other
+      target). Assert on the result of either. A sleep that is not a
+      wait, such as a slow fake or a publish rate, carries
+      `// nosemgrep: medkit-test-sleep-cpp -- <reason>`.
+    pattern-either:
+      - pattern: std::this_thread::sleep_for(...)
+      - pattern: std::this_thread::sleep_until(...)
+      - pattern: this_thread::sleep_for(...)
+      - pattern: this_thread::sleep_until(...)
+      - pattern: rclcpp::sleep_for(...)
+      - pattern: usleep(...)
+      - pattern: nanosleep(...)
+      - pattern: sleep(...)
+      - pattern: ::usleep(...)
+      - pattern: ::nanosleep(...)
+      - pattern: ::sleep(...)
+      - pattern: clock_nanosleep(...)
+      - pattern: ::clock_nanosleep(...)
+      # A clock's own sleep, as in `clock.sleep_for(...)` or
+      # `node->get_clock()->sleep_until(...)`.
+      - pattern: $X.sleep_for(...)
+      - pattern: $X->sleep_for(...)
+      - pattern: $X.sleep_until(...)
+      - pattern: $X->sleep_until(...)
+
+  - id: medkit-test-wait-without-timeout
+    languages: [python]
+    severity: ERROR
+    paths:
+      include:
+        - '**/test/**'
+        - '**/tests/**'
+        - '**/ros2_medkit_test_utils/**'
+        - 'src/ros2_medkit_cmake/python/medkit_test_harness.py'
+    message: >-
+      A wait with no timeout turns a stuck child into a test killed at its ctest
+      TIMEOUT, with nothing printed about why. Pass timeout=, or use
+      medkit_test_harness.ManagedProcess, which bounds every wait.
+    pattern-either:
+      # A process's own wait. Python has no types here: a process is one named
+      # like one (proc, process or popen as a whole part of the name), or one
+      # made by Popen in the same function. Helpers, events and barriers have
+      # wait() methods too, and those are not this rule's business.
+      - patterns:
+          - &process_waits
+            pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: $P.wait()
+                      - pattern: $P.wait(None)
+                      - pattern: $P.wait(timeout=None)
+                  # A child that got SIGKILL is reaped at once: a kill earlier
+                  # in the same block. One inside an if or a try is not seen,
+                  # so that wait still needs a timeout.
+                  - pattern-not-inside: |
+                      $P.kill()
+                      ...
+                  - pattern-not-inside: |
+                      os.killpg($P.pid, signal.SIGKILL)
+                      ...
+                  - pattern-not-inside: |
+                      os.killpg(os.getpgid($P.pid), signal.SIGKILL)
+                      ...
+              # Not exempt after a kill: a grandchild that holds the pipe open
+              # still blocks communicate().
+              - pattern: $P.communicate()
+              - pattern: $P.communicate($I)
+              - pattern: $P.communicate(input=$I)
+              - pattern: $P.communicate(..., timeout=None)
+          - metavariable-regex:
+              metavariable: $P
+              regex: '^(?i:.*(?:^|[._])(?:proc|process|popen)(?:[._]|$))'
+      - patterns:
+          - *process_waits
+          - pattern-either:
+              - pattern-inside: |
+                  $P = subprocess.Popen(...)
+                  ...
+              - pattern-inside: |
+                  with subprocess.Popen(...) as $P:
+                    ...
+      # A Popen waited on in the same expression.
+      - pattern: subprocess.Popen(...).wait()
+      - pattern: subprocess.Popen(...).communicate(...)
+      - pattern: subprocess.$F(..., timeout=None, ...)
+      - patterns:
+          - pattern-either:
+              - pattern: subprocess.run(...)
+              - pattern: subprocess.check_output(...)
+              - pattern: subprocess.check_call(...)
+              - pattern: subprocess.call(...)
+          - pattern-not: subprocess.$F(..., timeout=$T, ...)
+
+  - id: medkit-test-timer-action-start-delay
+    languages: [python]
+    severity: ERROR
+    paths:
+      include: ['**/test/**', '**/tests/**', '**/ros2_medkit_test_utils/**']
+    message: >-
+      A TimerAction start delay guesses when the earlier processes are ready. Start
+      everything with the launch and wait in the test for what it needs: the
+      gateway's /health, wait_for_publishers, probe_service, or for greenwave
+      launch_helpers.add_greenwave_topics.
+    pattern-either:
+      - pattern: TimerAction(period=$P, ...)
+      - pattern: launch.actions.TimerAction(period=$P, ...)

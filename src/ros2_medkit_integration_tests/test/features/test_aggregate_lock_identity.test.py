@@ -41,7 +41,7 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import SetEnvironmentVariable, TimerAction
+from launch.actions import SetEnvironmentVariable
 import launch_testing.actions
 import requests
 
@@ -137,16 +137,11 @@ def generate_test_description():
         extra_env=peer_domain_env,
     )
 
-    delayed = TimerAction(
-        period=2.0,
-        actions=create_demo_nodes(['pressure_sensor'], extra_env=peer_domain_env),
-    )
-
     launch_description = LaunchDescription([
         SetEnvironmentVariable('ROS_DOMAIN_ID', str(PRIMARY_DOMAIN_ID)),
         primary_gateway,
         peer_gateway,
-        delayed,
+        *create_demo_nodes(['pressure_sensor'], extra_env=peer_domain_env),
         launch_testing.actions.ReadyToTest(),
     ])
     return (

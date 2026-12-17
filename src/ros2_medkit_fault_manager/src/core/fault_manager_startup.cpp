@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <filesystem>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -230,12 +231,6 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   // Independent of the cap: max_per_fault 0 means unlimited.
   parts.storage->set_retain_snapshots_on_clear(config.snapshots_retain_on_clear);
 
-  if (config.snapshots_rosbag_enabled) {
-    // The cap lives in the storage backend: it has to be atomic with the insert, and the unlink
-    // has to happen after the backend's commit.
-    parts.storage->set_max_rosbags_per_fault(static_cast<size_t>(config.snapshots_rosbag_max_bags_per_fault));
-  }
-
   // Applying the near-miss bound also trims a series an earlier run left over it, which deletes
   // history for good. Unreachable storage skips the trim; the bound still applies to new entries.
   size_t evicted_near_misses = 0;
@@ -318,11 +313,20 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   return parts;
 }
 
-void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
-                             const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
-                             const std::string & logger, const ReclassifyAuditFn & audit) {
+std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
+                                                 const FaultCodeThresholdResolver * fault_code_resolver,
+                                                 const DebounceConfig & global_debounce, bool audit_enabled,
+                                                 LogSink & sink, const std::string & logger,
+                                                 const ReclassifyAuditFn & audit) {
   try {
-    const auto reclassified =
+    // Read before the commit: a committed reclassification never depends on a later read for its audit record.
+    std::map<std::string, fd::FaultRecord> healed;
+    if (audit_enabled) {
+      for (auto & fault : storage.list_faults(false, 0, {fd::fault_status::kHealed})) {
+        healed.emplace(fault.fault_code, std::move(fault));
+      }
+    }
+    auto reclassified =
         storage.reclassify_healed_as_cleared([fault_code_resolver, &global_debounce](const std::string & fault_code) {
           if (fault_code_resolver) {
             return fault_code_resolver->resolve(fault_code, global_debounce).healing_enabled;
@@ -333,9 +337,11 @@ void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdRes
       if (audit_enabled) {
         const int64_t reclassified_at_ns = wall_clock_ns();
         for (const auto & fault_code : reclassified) {
-          auto fault = storage.get_fault(fault_code);
-          if (fault) {
-            audit(*fault, reclassified_at_ns);
+          // Nothing else writes during startup, so every reclassified code was read above.
+          const auto found = healed.find(fault_code);
+          if (found != healed.end()) {
+            found->second.status = fd::fault_status::kCleared;
+            audit(found->second, reclassified_at_ns);
           }
         }
       }
@@ -343,10 +349,12 @@ void reclassify_stale_healed(FaultStorage & storage, const FaultCodeThresholdRes
            "Reclassified %zu stale HEALED fault(s) as CLEARED, because healing is disabled for their codes",
            reclassified.size());
     }
+    return reclassified;
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     logf(sink, LogLevel::kWarn, logger, "Startup HEALED reclassification not done, fault storage unavailable: %s",
          e.what());
   }
+  return {};
 }
 
 }  // namespace ros2_medkit_fault_manager::core

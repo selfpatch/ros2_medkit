@@ -14,14 +14,10 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
 #include <httplib.h>
-#include <netinet/in.h>
 #include <nlohmann/json.hpp>
-#include <sys/socket.h>
 #include <unistd.h>
 
-#include <cstring>
 #include <fstream>
 #include <memory>
 #include <rclcpp/rclcpp.hpp>
@@ -73,31 +69,6 @@ apps:
     name: "Planner"
     is_located_on: "ecu1"
 )";
-
-int reserve_local_port() {
-  int sock = socket(AF_INET, SOCK_STREAM, 0);
-  if (sock < 0) {
-    return 0;
-  }
-  int opt = 1;
-  setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  if (bind(sock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-    close(sock);
-    return 0;
-  }
-  socklen_t addr_len = sizeof(addr);
-  if (getsockname(sock, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-    close(sock);
-    return 0;
-  }
-  int port = ntohs(addr.sin_port);
-  close(sock);
-  return port;
-}
 
 // PR-403 commit 18: typed handlers take TypedRequest, which wraps an
 // httplib::Request. Populate the request's `path` + `matches` via
@@ -157,16 +128,11 @@ TEST(LockHandlersStaticTest, LockingDisabledReturns501) {
 class LockHandlersTest : public ::testing::Test {
  protected:
   static inline std::shared_ptr<GatewayNode> suite_node_;
-  static inline int suite_server_port_ = 0;
-
   static void SetUpTestSuite() {
-    suite_server_port_ = reserve_local_port();
-    ASSERT_NE(suite_server_port_, 0);
-
     std::vector<std::string> args = {"test_lock_handlers",
                                      "--ros-args",
                                      "-p",
-                                     "server.port:=" + std::to_string(suite_server_port_),
+                                     "server.port:=0",
                                      "-p",
                                      "refresh_interval_ms:=60000",
                                      "-p",

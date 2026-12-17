@@ -162,6 +162,10 @@ constexpr const char * ERR_X_MEDKIT_UNSUPPORTED_PROTOCOL = "x-medkit-unsupported
 /// other 404 from them proves nothing about the recording.
 constexpr const char * ERR_X_MEDKIT_RECORDING_NOT_FOUND = "x-medkit-recording-not-found";
 
+/// The fault manager stores the recording but cannot look up its directory now. Sent in the
+/// `x-medkit.errors` entries of the bulk-data rosbag listing, never as an HTTP status.
+constexpr const char * ERR_X_MEDKIT_RECORDING_UNAVAILABLE = "x-medkit-recording-unavailable";
+
 /// SOVD standard: client's lock was broken by another client (409)
 constexpr const char * ERR_LOCK_BROKEN = "lock-broken";
 

@@ -81,7 +81,7 @@ using AllDtos = std::tuple<
     // SSE frame DTOs - the JSON document inside a frame's `data:` field
     SubscriptionEventFrame, TriggerEventFrame, FaultStreamXMedkit, FaultStreamEvent,
     // Bulk-data domain DTOs
-    BulkDataCategoryList, BulkDataDescriptor, Collection<BulkDataDescriptor>,
+    BulkDataCategoryList, BulkDataDescriptor, DataError, BulkDataListXMedkit, BulkDataDescriptorList,
     // Log domain DTOs
     LogContext, LogEntry, LogListXMedkit, Collection<LogEntry, LogListXMedkit>, LogConfiguration,
     // Script domain DTOs

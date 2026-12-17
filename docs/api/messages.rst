@@ -120,7 +120,8 @@ prefix (for example ``/robot1/fault_manager/events``).
    # The fault data (current state after the event)
    Fault fault
 
-   # Timestamp when this event was generated
+   # Time of the change this event reports. An event published late, after the storage
+   # could not be read, carries the commit time of the change.
    builtin_interfaces/Time timestamp
 
    # Symptom codes auto-cleared with root cause (correlation feature)

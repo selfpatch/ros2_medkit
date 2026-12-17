@@ -15,16 +15,21 @@
 #include "ros2_medkit_fault_manager/rosbag_capture.hpp"
 
 #include <rcutils/types/uint8_array.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -33,7 +38,9 @@
 #include <rosbag2_storage/storage_options.hpp>
 #include <set>
 #include <sstream>
-#include <unordered_map>
+#include <stdexcept>
+#include <string>
+#include <system_error>
 #include <utility>
 
 #include "ros2_medkit_fault_manager/core/recording_manifest.hpp"
@@ -166,6 +173,92 @@ void destroy_writer_under_plugin_lock(std::unique_ptr<rosbag2_cpp::Writer> & wri
   writer.reset();
 }
 
+/// @p mib MiB in bytes, saturating at the largest uint64_t.
+uint64_t mib_to_bytes(uint64_t mib) {
+  constexpr uint64_t kMib = 1024ULL * 1024ULL;
+  return mib > std::numeric_limits<uint64_t>::max() / kMib ? std::numeric_limits<uint64_t>::max() : mib * kMib;
+}
+
+/// Names the test capacity file. Read once, when the capture is built; never a parameter.
+constexpr const char * kTestCapacityEnv = "ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE";
+
+/// The absolute effective storage path: @p storage_path, or the system temp directory when it is empty.
+std::filesystem::path storage_root(const std::string & storage_path, std::error_code & ec) {
+  std::filesystem::path path(storage_path);
+  if (storage_path.empty()) {
+    path = std::filesystem::temp_directory_path(ec);
+  }
+  if (!ec) {
+    path = std::filesystem::absolute(path, ec);
+  }
+  return path;
+}
+
+/// The nearest existing directory of @p path: a path not created yet is on the file system of its parent.
+std::filesystem::path nearest_existing(std::filesystem::path path, std::error_code & ec) {
+  while (!ec && !std::filesystem::exists(path, ec) && !ec && path.has_relative_path()) {
+    path = path.parent_path();
+  }
+  return path;
+}
+
+/// @p value as int64_t, saturating at its largest value.
+int64_t saturated_int64(uint64_t value) {
+  return static_cast<int64_t>(std::min<uint64_t>(value, std::numeric_limits<int64_t>::max()));
+}
+
+/// Free bytes as the test capacity file sets them: the decimal capacity in @p capacity_file, read
+/// now, less the sizes of the regular files under @p storage (symlinks not followed), below 0 when
+/// they exceed it. Nothing when it fails; @p error then says why.
+std::optional<int64_t> test_capacity_free_bytes(const std::string & capacity_file,
+                                                const std::filesystem::path & storage, std::string & error) {
+  std::ifstream in(capacity_file);
+  if (!in) {
+    error = "the file cannot be read";
+    return std::nullopt;
+  }
+  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto first = text.find_first_not_of(" \t\r\n");
+  const auto last = text.find_last_not_of(" \t\r\n");
+  text = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
+  const bool digits = !text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char c) {
+    return std::isdigit(c) != 0;
+  });
+  uint64_t capacity = 0;
+  try {
+    capacity = digits ? std::stoull(text) : 0;
+  } catch (const std::out_of_range &) {
+    error = "'" + text + "' does not fit 64 bits";
+    return std::nullopt;
+  }
+  if (!digits) {
+    error = "'" + text + "' is not a decimal integer";
+    return std::nullopt;
+  }
+
+  uint64_t used = 0;
+  std::error_code ec;
+  if (std::filesystem::exists(storage, ec)) {
+    for (auto it = std::filesystem::recursive_directory_iterator(storage, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      std::error_code entry_ec;
+      if (it->is_symlink(entry_ec) || !it->is_regular_file(entry_ec)) {
+        continue;
+      }
+      // A file removed since the listing counts as gone.
+      const auto size = it->file_size(entry_ec);
+      if (!entry_ec) {
+        used += size;
+      }
+    }
+  }
+  if (ec) {
+    error = "the storage path cannot be walked: " + ec.message();
+    return std::nullopt;
+  }
+  return saturated_int64(capacity) - saturated_int64(used);
+}
+
 /// Bound the probe reason so a verbose pluginlib error does not flood the log.
 std::string truncate_reason(const std::string & reason, size_t max_len = 200) {
   if (reason.size() <= max_len) {
@@ -238,6 +331,45 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
     throw std::invalid_argument("RosbagCapture requires a valid storage pointer");
   }
 
+  core::RosbagRetentionLimits limits;
+  limits.max_bags_per_fault = config_.max_bags_per_fault;
+  limits.max_total_bytes = config_.max_total_storage_mb * 1024 * 1024;
+  limits.auto_cleanup = config_.auto_cleanup;
+  own_log_sink_ = std::make_unique<ros2::RosLogSink>();
+  const std::string logger_name = node_->get_logger().get_name();
+  retention_ = std::make_shared<core::RosbagRetention>(*storage_, limits, *own_log_sink_, logger_name);
+  retention_worker_ = std::make_shared<RetentionWorker>(*own_log_sink_, logger_name, RetentionWorker::Mode::kInline);
+  init(std::move(storage_probe));
+}
+
+RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const RosbagConfig & config,
+                             const SnapshotConfig & snapshot_config, std::shared_ptr<core::RosbagRetention> retention,
+                             std::shared_ptr<RetentionWorker> retention_worker, StorageProbeFn storage_probe)
+  : node_(node)
+  , storage_(storage)
+  , config_(config)
+  , snapshot_config_(snapshot_config)
+  , retention_(std::move(retention))
+  , retention_worker_(std::move(retention_worker)) {
+  if (!node_) {
+    throw std::invalid_argument("RosbagCapture requires a valid node pointer");
+  }
+  if (!storage_) {
+    throw std::invalid_argument("RosbagCapture requires a valid storage pointer");
+  }
+  if (!retention_ || !retention_worker_) {
+    throw std::invalid_argument("RosbagCapture requires a retention and a retention worker");
+  }
+  if (const char * capacity_file = std::getenv(kTestCapacityEnv); capacity_file != nullptr && *capacity_file != '\0') {
+    capacity_file_ = capacity_file;
+    RCLCPP_WARN(node_->get_logger(),
+                "Free space is computed from %s (%s), not measured. This is a test setting; never set it on a robot.",
+                capacity_file_.c_str(), kTestCapacityEnv);
+  }
+  init(std::move(storage_probe));
+}
+
+void RosbagCapture::init(StorageProbeFn storage_probe) {
   storage_probe_ = storage_probe ? std::move(storage_probe) : [this](const std::string & f) {
     return default_storage_probe(f);
   };
@@ -417,6 +549,10 @@ void RosbagCapture::store_worker_loop() {
     store_busy_ = true;
     lock.unlock();
     store_closed_recording(recording);
+    {
+      std::lock_guard<std::mutex> plock(pending_mutex_);
+      pending_bytes_.erase(recording.bag_path);
+    }
     lock.lock();
     store_busy_ = false;
     store_cv_.notify_all();
@@ -441,12 +577,15 @@ bool RosbagCapture::is_current_recording_primary(const std::string & fault_code)
 }
 
 bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
-                                               const std::set<std::string> & entity_topics) {
+                                               const std::set<std::string> & entity_topics, uint64_t generation) {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
     return false;
   }
-  if (fault_code == current_fault_code_) {
+  // A code already in the recording confirms a new episode: a delete action whose detach missed it
+  // (a removal that threw, a heal before the post-roll was published) must not drop that row.
+  if (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0) {
+    recording_generations_[fault_code] = generation;
     return true;
   }
   // Cap the attachment set: a flapping detector must not grow it without bound
@@ -462,12 +601,24 @@ bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
     widen_capture_filter_for(fault_code, entity_topics);
     return true;
   }
-  if (attached_fault_codes_.insert(fault_code).second) {
-    RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
-                fault_code.c_str(), current_fault_code_.empty() ? "<cleared primary>" : current_fault_code_.c_str());
-    widen_capture_filter_for(fault_code, entity_topics);
-  }
+  attached_fault_codes_.insert(fault_code);
+  recording_generations_[fault_code] = generation;
+  RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
+              fault_code.c_str(), current_fault_code_.empty() ? "<cleared primary>" : current_fault_code_.c_str());
+  widen_capture_filter_for(fault_code, entity_topics);
   return true;
+}
+
+void RosbagCapture::detach_from_active_recording(const std::string & fault_code) {
+  std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
+  if (!recording_post_fault_.load()) {
+    return;
+  }
+  attached_fault_codes_.erase(fault_code);
+  recording_generations_.erase(fault_code);
+  if (fault_code == current_fault_code_) {
+    current_fault_code_.clear();
+  }
 }
 
 void RosbagCapture::widen_capture_filter_for(const std::string & fault_code, const std::set<std::string> & topics) {
@@ -503,6 +654,9 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     return;
   }
 
+  // Read before the code joins a recording: a delete action from now on releases its row.
+  const uint64_t generation = retention_->delete_generation(fault_code);
+
   // Resolved before any lock is taken, and once for both users below. It reads the
   // fault store - whose busy timeout is five seconds - and enumerates the ROS graph
   // per topic. Done while holding post_fault_timer_mutex_, as the attach path used
@@ -518,7 +672,12 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
-  if (attach_to_active_recording(fault_code, entity_topics)) {
+  if (attach_to_active_recording(fault_code, entity_topics, generation)) {
+    return;
+  }
+
+  // A recording the store would drop anyway must not take the history the next fault needs.
+  if (!quota_admits_recording(fault_code, entity_topics) || !floor_admits_recording(fault_code)) {
     return;
   }
 
@@ -579,6 +738,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
       current_fault_code_ = fault_code;
       current_bag_path_ = bag_path;
       attached_fault_codes_.clear();
+      recording_generations_ = {{fault_code, generation}};
       recording_post_fault_.store(true);
       arm_post_fault_timer();
     }
@@ -633,7 +793,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     info.size_bytes = bag_size;
     info.created_at_ns = created_at_ns;
 
-    if (store_rows_or_discard_bag({info}, bag_path)) {
+    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}})) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
@@ -644,45 +804,88 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
 }
 
 void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
-  if (!config_.enabled || !config_.auto_cleanup) {
+  if (!config_.enabled) {
     return;
   }
 
-  // Acknowledging a fault must not destroy a history the operator asked to keep.
-  // auto_cleanup deletes EVERY recording of the fault, so with a history configured
-  // the first acknowledgement wiped the whole trail that max_bags_per_fault had just
-  // been raised to collect - one default silently cancelling another. When a
-  // history is configured the cap governs retention and acknowledgement leaves the
-  // evidence alone; at the default cap of 1 this is exactly the old behaviour.
-  if (keeps_history()) {
-    RCLCPP_DEBUG(node_->get_logger(),
-                 "Fault '%s' cleared; keeping its recordings because max_bags_per_fault is %zu, not 1",
-                 fault_code.c_str(), config_.max_bags_per_fault);
-    return;
-  }
-
-  // A fault of the in-flight burst has no row yet: drop it from the recording
-  // state so the finalize never writes one. A leftover row for a cleared fault
-  // would keep the shared bag referenced forever and break the burst's cleanup.
-  {
-    std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-    if (recording_post_fault_.load()) {
-      attached_fault_codes_.erase(fault_code);
-      if (fault_code == current_fault_code_) {
-        current_fault_code_.clear();
-      }
-    }
-  }
-
-  // Delete the bag file for this fault. Called from the clear service, where a throw terminates the process.
-  // Under clear_rows_mutex_: a row the store worker is inserting lands before this delete, never after.
+  // Called from the clear service, where a throw terminates the process. The retention orders this
+  // removal against a store in progress and makes the only decision of this clear. The directories
+  // go on the retention worker: one line per removed recording, then one line for the fault once all
+  // of them are gone.
   try {
-    std::lock_guard<std::mutex> rows_lock(clear_rows_mutex_);
-    if (storage_->delete_rosbag_file(fault_code)) {
-      RCLCPP_INFO(node_->get_logger(), "Auto-cleanup: deleted bag file for fault '%s'", fault_code.c_str());
+    auto removal = retention_->on_fault_cleared(fault_code);
+    if (!removal.deletes) {
+      RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings", fault_code.c_str());
+      return;
     }
+    // A fault of the in-flight burst has no row yet: drop it from the recording
+    // state so the finalize never writes one. A leftover row for a cleared fault
+    // would keep the shared bag referenced forever and break the burst's cleanup.
+    detach_from_active_recording(fault_code);
+    if (removal.removed_rows == 0) {
+      return;
+    }
+    if (removal.unlink_paths.empty()) {
+      // A sibling of the burst still names the bag: the rows are gone and no directory is.
+      RCLCPP_INFO(node_->get_logger(), "Auto-cleanup: deleted bag file for fault '%s'", fault_code.c_str());
+      return;
+    }
+    // The job runs on the worker, so the worker outlives it.
+    retention_worker_->post("clear", [worker = retention_worker_.get(), logger = node_->get_logger(), fault_code,
+                                      freed = std::move(removal.unlink_paths)]() {
+      bool removed_all = true;
+      for (const auto & recording : freed) {
+        removed_all = worker->remove_recording(recording) && removed_all;
+      }
+      if (removed_all) {
+        RCLCPP_INFO(logger, "Auto-cleanup: deleted bag file for fault '%s'", fault_code.c_str());
+      }
+    });
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Auto-cleanup of the bag for fault '%s' failed: %s", fault_code.c_str(), e.what());
+  }
+}
+
+bool RosbagCapture::on_fault_healed(const std::string & fault_code) {
+  if (!config_.enabled) {
+    return false;
+  }
+
+  // Called from the report service under the core mutex: no throw, and the directories go on the worker.
+  // The retention makes the only decision of this heal.
+  try {
+    auto removal = retention_->on_fault_healed(fault_code);
+    if (!removal.deletes) {
+      RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' healed; keeping its recordings", fault_code.c_str());
+      return false;
+    }
+    // As the clear: a fault that heals inside its post-fault window gets no row in that recording.
+    detach_from_active_recording(fault_code);
+    if (removal.removed_rows == 0) {
+      return true;
+    }
+    if (removal.unlink_paths.empty()) {
+      // A sibling of the burst still names each recording: the rows are gone and no directory is.
+      RCLCPP_INFO(node_->get_logger(), "Heal cleanup: deleted the recordings of fault '%s'", fault_code.c_str());
+      return true;
+    }
+    // The job runs on the worker, so the worker outlives it.
+    retention_worker_->post("heal", [worker = retention_worker_.get(), logger = node_->get_logger(), fault_code,
+                                     freed = std::move(removal.unlink_paths)]() {
+      bool removed_all = true;
+      for (const auto & recording : freed) {
+        removed_all = worker->remove_recording(recording) && removed_all;
+      }
+      if (removed_all) {
+        RCLCPP_INFO(logger, "Heal cleanup: deleted the recordings of fault '%s'", fault_code.c_str());
+      }
+    });
+    return true;
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Heal cleanup of the recordings of fault '%s' failed: %s", fault_code.c_str(),
+                e.what());
+    // The retention catches a failed decision itself, so a throw comes after the decision to delete.
+    return true;
   }
 }
 
@@ -866,6 +1069,7 @@ void RosbagCapture::message_callback(const std::string & topic, const std::strin
         auto bag_msg = create_bag_message(topic, timestamp_ns, msg->get_rcl_serialized_message(), node_->get_logger());
         if (bag_msg) {
           active_writer_->write(bag_msg);
+          recording_bytes_ += msg->size();
         }
         // Memory is automatically cleaned up by RAII when bag_msg goes out of scope
       } catch (const std::exception & e) {
@@ -1223,6 +1427,7 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     std::lock_guard<std::mutex> wlock(writer_mutex_);
     active_writer_ = std::move(writer);
     created_topics_.clear();
+    recording_bytes_.store(0);
     return bag_path;
 
   } catch (const std::exception & e) {
@@ -1237,6 +1442,46 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     release_bag_path_claim(bag_path);
     return std::nullopt;
   }
+}
+
+void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    for (const auto & message : messages) {
+      buffer_bytes_ += message.serialized_data->size();
+    }
+    messages.insert(messages.end(), std::make_move_iterator(message_buffer_.begin()),
+                    std::make_move_iterator(message_buffer_.end()));
+    message_buffer_ = std::move(messages);
+  }
+  prune_buffer();
+}
+
+bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
+                                           const std::set<std::string> & entity_topics) {
+  // Only what the flush writes: the entity topics when resolved, else the whole buffer.
+  size_t buffered_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    if (entity_topics.empty()) {
+      buffered_bytes = buffer_bytes_;
+    } else {
+      for (const auto & message : message_buffer_) {
+        if (entity_topics.count(message.topic) > 0) {
+          buffered_bytes += message.serialized_data->size();
+        }
+      }
+    }
+  }
+  // Recordings closed but not stored yet: the retention counts those it does not hold yet.
+  std::vector<std::pair<std::string, size_t>> pending;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    pending.assign(pending_bytes_.begin(), pending_bytes_.end());
+  }
+  const double window = config_.duration_sec > 0.0 ? config_.duration_after_sec / config_.duration_sec : 0.0;
+  const auto reserve = static_cast<size_t>(static_cast<double>(buffered_bytes) * (1.0 + std::max(0.0, window)));
+  return retention_->admits_new_recording(fault_code, reserve, pending);
 }
 
 RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault_code) {
@@ -1257,6 +1502,8 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
 
   auto opened = open_bag_writer(fault_code);
   if (!opened) {
+    // The next fault within duration_sec needs this history.
+    restore_buffer(std::move(messages_to_write));
     return {FlushStatus::kIoError, ""};
   }
   const std::string bag_path = *opened;
@@ -1299,6 +1546,7 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
                                         node_->get_logger());
       if (bag_msg) {
         active_writer_->write(bag_msg);
+        recording_bytes_ += msg.serialized_data->size();
         if (msg_count == 0) {
           first_written_ns = msg.timestamp_ns;
         }
@@ -1469,57 +1717,6 @@ size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
   return total_size;
 }
 
-std::vector<std::string> RosbagCapture::evict_bags_over_quota(FaultStorage * storage, size_t max_bytes,
-                                                              const std::string & keep_recording_id) {
-  size_t current_bytes = storage->get_total_rosbag_storage_bytes();
-  if (current_bytes <= max_bytes) {
-    return {};
-  }
-
-  // get_all_rosbag_files() is one row per (fault, recording) link: a burst of
-  // correlated faults shares one recording, and one fault can hold several. Group
-  // the rows back into bags first: deleting a single row of a shared bag leaves the
-  // directory on disk (a sibling still points at it), so freeing its bytes per row
-  // would drop the running total below the real one and stop the eviction while the
-  // quota is still blown.
-  std::vector<std::string> paths_oldest_first;
-  std::unordered_map<std::string, std::string> recording_by_path;
-  std::unordered_map<std::string, size_t> bytes_by_path;
-  for (const auto & bag : storage->get_all_rosbag_files()) {
-    // First row for this path decides its position in the oldest-first order; the
-    // rows arrive sorted, so that is the recording's own age.
-    if (recording_by_path.emplace(bag.file_path, bag.recording_id).second) {
-      paths_oldest_first.push_back(bag.file_path);
-    }
-    // Mirror the storage accounting, which takes the largest row per path.
-    auto & bytes = bytes_by_path[bag.file_path];
-    bytes = std::max(bytes, bag.size_bytes);
-  }
-
-  std::vector<std::string> evicted;
-  for (const auto & path : paths_oldest_first) {
-    if (current_bytes <= max_bytes) {
-      break;
-    }
-    if (!keep_recording_id.empty() && recording_by_path[path] == keep_recording_id) {
-      continue;
-    }
-
-    // By RECORDING, not by fault code. The unit being evicted is a bag, and a
-    // fault can now hold several: deleting by code would take this fault's other,
-    // newer recordings with it, and their directories would never be unlinked
-    // because their paths were never collected - invisible to the quota from then
-    // on. One call per bag, so the SQLite backend still removes the whole burst's
-    // rows in one transaction and unlinks after the commit.
-    storage->delete_rosbag_recording(recording_by_path[path]);
-    // Saturate rather than wrap: the quota must never be satisfied by underflow.
-    current_bytes -= std::min(current_bytes, bytes_by_path[path]);
-    evicted.push_back(path);
-  }
-
-  return evicted;
-}
-
 int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_msg_wall_ns, int64_t now_steady_ns,
                                           int64_t capture_started_steady_ns) {
   // Saturating, not wrapping. Signed overflow is undefined, and this is a public
@@ -1543,20 +1740,6 @@ int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_ms
   return std::clamp<int64_t>(difference(now_wall_ns, oldest_msg_wall_ns), 0, uptime_ns);
 }
 
-void RosbagCapture::enforce_storage_limits(const std::string & keep_recording_id) {
-  const size_t max_bytes = config_.max_total_storage_mb * 1024 * 1024;
-  for (const auto & path : evict_bags_over_quota(storage_, max_bytes, keep_recording_id)) {
-    RCLCPP_INFO(node_->get_logger(), "Deleted old bag '%s' to enforce storage limit", path.c_str());
-  }
-  // Everything older is gone by now, so what is left over the quota is the kept recording alone.
-  if (!keep_recording_id.empty() && storage_->get_total_rosbag_storage_bytes() > max_bytes) {
-    RCLCPP_WARN(node_->get_logger(),
-                "Recording '%s' alone exceeds snapshots.rosbag.max_total_storage_mb (%zu MB); it is kept, and the "
-                "storage stays over the limit until a newer recording replaces it",
-                keep_recording_id.c_str(), config_.max_total_storage_mb);
-  }
-}
-
 void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created_at_ns) {
   try {
     if (const auto error = core::write_recording_manifest(bag_path, created_at_ns)) {
@@ -1567,65 +1750,17 @@ void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created
   }
 }
 
-bool RosbagCapture::row_still_wanted(const std::string & code) {
-  // Same rule as on_fault_cleared: without auto_cleanup, or with a history
-  // configured, a cleared fault keeps its black box. Checking only auto_cleanup
-  // here let an acknowledgement arriving during the post-roll drop every row and
-  // delete the bag, while on_fault_cleared had just decided to keep it.
-  if (!config_.auto_cleanup || keeps_history()) {
-    return true;
-  }
-  // A throw terminates the store worker's process. A store that cannot answer keeps
-  // the row: the bag stays referenced.
-  std::optional<fd::FaultRecord> fault;
-  try {
-    fault = storage_->get_fault(code);
-  } catch (const std::exception & e) {
-    RCLCPP_WARN(node_->get_logger(), "Could not read fault '%s' before storing its bag, keeping its row: %s",
-                code.c_str(), e.what());
-    return true;
-  }
-  // Absent is not cleared. A caller driving the capture directly, or a fault the
-  // store never saw, must keep its row - only a fault the store still holds AND
-  // reports as cleared loses one.
-  return !fault.has_value() || fault->status != fd::fault_status::kCleared;
-}
-
-bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path) {
-  // Reported rather than logged inside the handler, because a handler cannot throw
-  // here and building the message is the one part that could.
-  const char * store_error = nullptr;
-  std::string store_error_text;
-  {
-    // A fault cleared meanwhile gets no row. The store is asked, not a flag captured
-    // earlier: on_fault_cleared() drops a code from the recording state only when the
-    // guard was published at the moment the clear arrived. The check and the insert
-    // hold clear_rows_mutex_, which on_fault_cleared() holds for its delete, and the
-    // store marks a fault cleared before on_fault_cleared() runs. So a clear either
-    // shows here as cleared, or its delete runs after the insert and takes the row.
-    std::lock_guard<std::mutex> lock(clear_rows_mutex_);
-    rows.erase(std::remove_if(rows.begin(), rows.end(),
-                              [this](const RosbagFileInfo & row) {
-                                return !row_still_wanted(row.fault_code);
-                              }),
-               rows.end());
-    if (!rows.empty()) {
-      try {
-        storage_->store_rosbag_files(rows);
-      } catch (const std::exception & e) {
-        store_error_text = e.what();
-        store_error = store_error_text.c_str();
-      } catch (...) {
-        // The storage interface promises nothing about what a backend throws, and this
-        // function is called from a path that reaches ~RosbagCapture through stop().
-        // An escape there terminates the process during shutdown.
-        store_error_text = "unknown exception";
-        store_error = store_error_text.c_str();
-      }
-    }
+bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
+                                              const core::DeleteGenerations & joined) {
+  // Every row of one recording carries its created_at_ns.
+  const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
+  auto outcome = retention_->store(std::move(rows), joined);
+  // On this thread, with the retention mutex released, and before the caller logs the stored bag.
+  for (const auto & recording : outcome.unlink_paths) {
+    retention_worker_->remove_recording(recording);
   }
 
-  if (rows.empty()) {
+  if (outcome.result == core::StoreResult::kAllFaultsCleared) {
     // Every fault of the recording was cleared before its row was stored; nothing
     // references the bag, so it goes the way auto-cleanup would have taken it.
     std::error_code ec;
@@ -1635,7 +1770,36 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     return false;
   }
 
-  if (store_error != nullptr) {
+  if (outcome.result == core::StoreResult::kDroppedOverQuota) {
+    const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
+                              ? "the retention configuration is invalid, so the quota is a hard stop"
+                              : "over_quota is drop";
+    std::error_code ec;
+    std::filesystem::remove_all(bag_path, ec);
+    if (ec) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
+                  "It could not be removed (%s); the directory stays, unreachable and uncounted",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason, ec.message().c_str());
+    } else {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
+                  "(%zu bytes): %s",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
+    }
+    return false;
+  }
+
+  if (outcome.result == core::StoreResult::kInDoubt) {
+    // The row may be committed: removing the directory could lose a stored recording.
+    RCLCPP_WARN(node_->get_logger(),
+                "Recording '%s' kept: the commit outcome of its rosbag metadata is unknown (%s). If its row was not "
+                "stored, the directory is not listed and not counted against the quota",
+                bag_path.c_str(), outcome.error.c_str());
+    return false;
+  }
+
+  if (outcome.result == core::StoreResult::kStoreFailed) {
     // Without a row nothing can ever reach this bag: retrieval is keyed by fault
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
@@ -1648,31 +1812,247 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s), and the bag could not be removed either (%s); "
                   "it is now unreachable and uncounted on disk",
-                  bag_path.c_str(), store_error, ec.message().c_str());
+                  bag_path.c_str(), outcome.error.c_str(), ec.message().c_str());
     } else {
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s); discarded the bag, nothing could reference it",
-                  bag_path.c_str(), store_error);
+                  bag_path.c_str(), outcome.error.c_str());
     }
     return false;
   }
 
-  // Separate handler, and deliberately outside the discard above. store_rosbag_files()
-  // commits before it returns, so from here the rows are durable: eviction sweeps the
-  // whole store and a failure here says nothing about this bag. Removing the directory
-  // on that failure would strand the rows just written - unreadable for good, and still
-  // charged against max_total_storage_mb, which sums rows. A missed sweep costs a late
-  // quota, and the next capture runs it again.
-  try {
-    enforce_storage_limits(rows.empty() ? std::string() : rows.front().recording_id);
-  } catch (const std::exception & e) {
-    RCLCPP_WARN(node_->get_logger(), "Failed to enforce the rosbag storage limit after storing '%s': %s",
-                bag_path.c_str(), e.what());
-  } catch (...) {
-    RCLCPP_WARN(node_->get_logger(), "Failed to enforce the rosbag storage limit after storing '%s': unknown exception",
-                bag_path.c_str());
+  // A failed quota leaves the rows stored, so the bag stays: the retention has logged it. A store whose cap
+  // removed every new row kept nothing, and has no pass of its own.
+  if (outcome.new_rows_stored) {
+    post_floor_pass(rosbag_recording_id(bag_path), created_at_ns);
   }
   return true;
+}
+
+uint64_t RosbagCapture::floor_bytes() const {
+  const auto state = retention_->policy_state();
+  return state->policy ? mib_to_bytes(static_cast<uint64_t>(state->policy->min_free_disk_mb())) : uint64_t{0};
+}
+
+void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns) {
+  if (floor_bytes() == 0) {
+    return;
+  }
+  // The worker is drained before this capture is destroyed (see the constructor).
+  retention_worker_->post("floor", [this, recording_id, created_at_ns]() {
+    run_floor_pass(recording_id, created_at_ns);
+  });
+}
+
+bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
+  const uint64_t floor = floor_bytes();
+  if (floor == 0) {
+    return true;
+  }
+  const auto space = measure_free_space();
+  if (!space || space->available >= floor) {
+    return true;
+  }
+  core::SpaceScope unreclaimable;
+  try {
+    list_unreclaimable(unreclaimable);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(),
+                "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
+                fault_code.c_str(), e.what());
+    return true;
+  } catch (...) {
+    RCLCPP_WARN(node_->get_logger(),
+                "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: unknown "
+                "exception",
+                fault_code.c_str());
+    return true;
+  }
+  if (retention_->has_space_candidate_for_fault(fault_code, unreclaimable.other_device_paths,
+                                                unreclaimable.unremovable_paths, unreclaimable.missing_paths)) {
+    return true;
+  }
+  RCLCPP_INFO(node_->get_logger(),
+              "Not recording fault '%s': the free space under the storage path is %llu bytes, below "
+              "snapshots.rosbag.retention.min_free_disk_mb (%llu bytes), and no recording of its priority or lower "
+              "on that file system can be deleted; the buffered history stays for the next fault",
+              fault_code.c_str(), static_cast<unsigned long long>(space->available),
+              static_cast<unsigned long long>(floor));
+  return false;
+}
+
+void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
+  std::error_code ec;
+  const auto measured = nearest_existing(storage_root(config_.storage_path, ec), ec);
+  struct stat measured_stat {};
+  const bool measured_known = !ec && ::stat(measured.c_str(), &measured_stat) == 0;
+  for (const auto & row : storage_->get_all_rosbag_files()) {
+    // lstat: a removal deletes the entry itself, not the target of a link.
+    struct stat recording {};
+    if (::lstat(row.file_path.c_str(), &recording) != 0) {
+      // After another error (EACCES, ELOOP, EIO) the directory may exist: its rows stay.
+      if (errno == ENOENT || errno == ENOTDIR) {
+        scope.missing_paths.insert(row.file_path);
+      } else {
+        scope.unremovable_paths.insert(row.file_path);
+      }
+      continue;
+    }
+    if (measured_known && recording.st_dev != measured_stat.st_dev) {
+      scope.other_device_paths.insert(row.file_path);
+      continue;
+    }
+    // remove_all() empties the directory, then unlinks it from its parent.
+    const auto parent = std::filesystem::path(row.file_path).parent_path();
+    if ((S_ISDIR(recording.st_mode) && ::access(row.file_path.c_str(), W_OK | X_OK) != 0) ||
+        ::access(parent.c_str(), W_OK | X_OK) != 0) {
+      scope.unremovable_paths.insert(row.file_path);
+    }
+  }
+}
+
+std::optional<RosbagCapture::FreeSpace> RosbagCapture::measure_free_space() const {
+  std::error_code ec;
+  std::filesystem::path path = storage_root(config_.storage_path, ec);
+  if (!ec && !capacity_file_.empty()) {
+    std::string error;
+    const auto free_bytes = test_capacity_free_bytes(capacity_file_, path, error);
+    if (!free_bytes) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Could not compute the free space from %s (%s): %s; this min_free_disk_mb check is skipped",
+                  capacity_file_.c_str(), kTestCapacityEnv, error.c_str());
+      return std::nullopt;
+    }
+    return FreeSpace{static_cast<uint64_t>(std::max<int64_t>(*free_bytes, 0)), *free_bytes};
+  }
+  path = nearest_existing(path, ec);
+  std::filesystem::space_info space{};
+  if (!ec) {
+    space = std::filesystem::space(path, ec);
+  }
+  if (ec) {
+    RCLCPP_WARN(node_->get_logger(),
+                "Could not read the free space under the rosbag storage path ('%s'): %s; this min_free_disk_mb check "
+                "is skipped",
+                path.string().c_str(), ec.message().c_str());
+    return std::nullopt;
+  }
+  return FreeSpace{static_cast<uint64_t>(space.available), saturated_int64(static_cast<uint64_t>(space.free))};
+}
+
+bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns) {
+  uint64_t floor = floor_bytes();
+  if (floor == 0) {
+    return true;
+  }
+  // Measured after each removal, never estimated: the listed size of a recording is not what deleting it frees.
+  size_t removed = 0;
+  bool exhausted = false;
+  bool storage_failed = false;
+  core::SpaceScope scope;
+  scope.own_recording_id = new_recording_id;
+  scope.own_created_at_ns = new_created_at_ns;
+  auto space = measure_free_space();
+  // Read at each step: a runtime change of min_free_disk_mb applies to the next step of this pass.
+  const auto below_floor = [this, &floor, &space]() {
+    floor = floor_bytes();
+    return space && space->available < floor;
+  };
+  if (below_floor()) {
+    // Once per pass: a recording stored during the pass is written under the storage path.
+    try {
+      list_unreclaimable(scope);
+    } catch (const std::exception & e) {
+      storage_failed = true;
+      RCLCPP_WARN(node_->get_logger(),
+                  "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: %s",
+                  e.what());
+    } catch (...) {
+      storage_failed = true;
+      RCLCPP_WARN(node_->get_logger(),
+                  "Rosbag free-space pass could not read the storage; nothing is removed until the next pass: "
+                  "unknown exception");
+    }
+  }
+  while (!storage_failed && below_floor()) {
+    const auto step = retention_->evict_one_for_space(scope);
+    if (step.result == core::SpaceStep::Result::kFailed) {
+      storage_failed = true;
+      break;  // the step logged its WARN
+    }
+    if (step.result == core::SpaceStep::Result::kNoCandidate) {
+      exhausted = true;
+      break;
+    }
+    if (step.result == core::SpaceStep::Result::kOwnGone) {
+      RCLCPP_DEBUG(node_->get_logger(), "Rosbag free-space pass ended: no row names recording '%s' any more",
+                   new_recording_id.c_str());
+      break;
+    }
+    ++removed;
+    const auto & freed = step.recording;
+    const bool gone = freed && scope.missing_paths.count(freed->path) != 0;
+    bool unlinked = true;
+    if (freed && freed->recording_id != new_recording_id) {
+      unlinked = retention_worker_->remove_recording(*freed);
+    } else if (freed) {
+      // The new recording itself: nothing of the same or a lower priority was left.
+      const size_t bytes = calculate_bag_size(freed->path);
+      std::error_code ec;
+      std::filesystem::remove_all(freed->path, ec);
+      if (ec) {
+        unlinked = false;
+        RCLCPP_WARN(node_->get_logger(),
+                    "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.retention.min_free_disk_mb (%llu "
+                    "bytes free, the floor is %llu bytes). It could not be removed (%s); the directory stays, "
+                    "unreachable and uncounted",
+                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
+                    static_cast<unsigned long long>(floor), ec.message().c_str());
+      } else {
+        RCLCPP_WARN(node_->get_logger(),
+                    "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
+                    "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
+                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
+                    static_cast<unsigned long long>(floor));
+      }
+    }
+    // The failed removal logged its WARN, and its rows are gone. The pass ends, so no other row goes.
+    if (!unlinked) {
+      break;
+    }
+    // Its directory did not exist before the pass: the removal freed nothing to measure.
+    if (gone) {
+      continue;
+    }
+    const int64_t before = space->free;
+    space = measure_free_space();
+    // Space freed late (btrfs, ZFS) or held by an open file does not show yet: the next pass carries on.
+    // free, not available: below the root reserve available stays 0 while a removal frees blocks.
+    if (space && space->free <= before) {
+      RCLCPP_INFO(node_->get_logger(),
+                  "Rosbag free-space pass ended below snapshots.rosbag.retention.min_free_disk_mb (%llu bytes) with "
+                  "%llu bytes free: the measured free space did not go up after removing a recording; the next "
+                  "pass carries on",
+                  static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
+      break;
+    }
+  }
+  const bool met = space && space->available >= floor;
+  if (met) {
+    exhausted_logged_ = false;
+  }
+  if (exhausted && !exhausted_logged_) {
+    exhausted_logged_ = true;
+    RCLCPP_WARN(node_->get_logger(),
+                "Rosbag free-space pass stopped below snapshots.rosbag.retention.min_free_disk_mb (%llu bytes) with "
+                "%llu bytes free: no recording that this pass may delete is left",
+                static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
+  }
+  const std::string free_text = space ? std::to_string(space->available) : "unknown";
+  RCLCPP_DEBUG(node_->get_logger(), "floor pass: removed=%zu free=%s floor=%llu met=%s source=%s", removed,
+               free_text.c_str(), static_cast<unsigned long long>(floor), met ? "true" : "false",
+               capacity_file_.empty() ? "filesystem" : "test-capacity");
+  return !storage_failed && space.has_value();
 }
 
 void RosbagCapture::arm_post_fault_timer() {
@@ -1707,6 +2087,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   // lock also settles a timer firing concurrently with stop() - the loser sees the
   // recording already claimed and returns.
   std::set<std::string> attached;
+  core::DeleteGenerations generations;
   std::string fault_code;
   std::string bag_path;
   int64_t started_at_ns = 0;
@@ -1724,6 +2105,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     }
     recording_post_fault_.store(false);
     attached.swap(attached_fault_codes_);
+    generations.swap(recording_generations_);
     fault_code.swap(current_fault_code_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
@@ -1741,6 +2123,12 @@ void RosbagCapture::finalize_post_fault_recording() {
       std::lock_guard<std::mutex> wlock(writer_mutex_);
       closing_writer = std::move(active_writer_);
       created_topics_.clear();
+      {
+        // Taken after the last write, which needs this lock, and registered under the lock that
+        // cleared the guard: a confirmation that sees the guard down also sees this recording.
+        std::lock_guard<std::mutex> plock(pending_mutex_);
+        pending_bytes_[bag_path] = recording_bytes_.exchange(0);
+      }
       // Measured here, with the writer already out of reach of message_callback, and
       // not further down: closing the bag flushes it and writes metadata.yaml, and
       // the size walk recurses the directory. Both are the fault manager's own time
@@ -1791,10 +2179,13 @@ void RosbagCapture::finalize_post_fault_recording() {
   // and the capture subscriptions for as long as it takes, so the rest is the store
   // worker's. The row is stored only after the manifest is written, so a recording
   // is never listed before its manifest exists.
+  RCLCPP_DEBUG(node_->get_logger(), "Post-fault window of '%s' closed, recording '%s' waits for the store",
+               fault_code.c_str(), bag_path.c_str());
   ClosedRecording recording;
   recording.bag_path = std::move(bag_path);
   recording.fault_code = std::move(fault_code);
   recording.attached_fault_codes = std::move(attached);
+  recording.delete_generations = std::move(generations);
   recording.duration_sec = recording_span_sec;
   recording.created_at_ns = get_wall_clock_ns();
   enqueue_closed_recording(std::move(recording));
@@ -1829,7 +2220,7 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
       rows.push_back(info);
     }
 
-    if (store_rows_or_discard_bag(std::move(rows), bag_path)) {
+    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file completed: %s (%.2f MB, %.1fs, %zu attached fault(s))",
                   bag_path.c_str(), static_cast<double>(bag_size) / (1024.0 * 1024.0), info.duration_sec,
                   recording.attached_fault_codes.size());

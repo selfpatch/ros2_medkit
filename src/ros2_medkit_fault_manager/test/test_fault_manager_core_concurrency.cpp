@@ -64,7 +64,7 @@ class CountingEventSink : public core::EventSink {
 
 class NoCaptureHooks : public core::CaptureHooks {
  public:
-  core::CaptureResult capture_now(const std::string & /*code*/) override {
+  core::CaptureResult capture_now(const std::string & /*code*/, uint8_t /*severity*/) override {
     return {};
   }
   void on_prefailed(const std::string & /*code*/) override {

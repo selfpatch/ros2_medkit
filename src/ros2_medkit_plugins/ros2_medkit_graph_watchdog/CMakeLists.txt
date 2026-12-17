@@ -493,14 +493,15 @@ if(BUILD_TESTING)
   #   test_02: CONFIGURE (30 service wait + 30 across the call attempts + 10 for the
   #            already-applied check a retry can need) + still-raised poll (30)       = 100
   #   test_02b: pre-restart record (30) + port-down wait (60) + post-restart arming
-  #             gate (90) + heal-sequence settle (4) + post record (30) + poll (30)   = 244
+  #             gate (90) + heal-sequence tick wait (18) + post record (30) + poll (30)
+  #                                                                                   = 258
   #   test_03: heal precondition (30) + ACTIVATE (30 + 30 + 10) + per-entity gate (60)
   #            + heal poll (60)                                                       = 220
-  # 714 in total, and the run that exhausts it is the slow-but-PASSING run - every poll
+  # 728 in total, and the run that exhausts it is the slow-but-PASSING run - every poll
   # succeeding near its deadline. On top of that, teardown runs inside the same CTest
   # budget: every launched process carries sigterm_timeout 30 + sigkill_timeout 15
   # (launch_helpers.py), so a process that sits out SIGTERM costs up to ~45 s AFTER the last
-  # assertion. 714 + 45 = 759, and a passing run that reached the teardown would otherwise
+  # assertion. 728 + 45 = 773, and a passing run that reached the teardown would otherwise
   # be flipped into a timeout with no output.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_main
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 780
@@ -552,7 +553,7 @@ if(BUILD_TESTING)
   # inside the tracker's absence grace, against a sensitive healing_threshold of 1 - the
   # value this package's own README recommends. 360 s: arming gate (60) + label poll (30)
   # + raise poll (60) + two blinks (SIGTERM + up to 15 s rediscovery poll each, ~35 total)
-  # + settle (3) + post-blink record poll (30) + final label poll (15) = 233 internal,
+  # + one-tick wait (28) + post-blink record poll (30) + final label poll (15) = 258 internal,
   # plus the launch's own teardown for TWO processes (sigterm 30 + sigkill 15 each, not
   # fully serial) - the same generous margin the other scenarios budget.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_healing_threshold
@@ -571,8 +572,8 @@ if(BUILD_TESTING)
   # 420 s: arming gate (60) + faults-live gate (30) + unread-label poll (30) = 120
   # (test_01); raise poll (60, same UNREADABLE_RAISE_TIMEOUT_SEC arithmetic as the
   # "unreadable" scenario above) + mutual-exclusion window (3) = 63 (test_02); departure
-  # poll (30) + settle (10) + record poll (30) + still-active poll (30) + description
-  # poll (10) + mutual-exclusion window (3) = 113 (test_03) - 296 internal, plus the
+  # poll (30) + settle tick wait (33) + record poll (30) + still-active poll (30) +
+  # description poll (10) + mutual-exclusion window (3) = 136 (test_03) - 319 internal, plus the
   # launch's own teardown for TWO processes (sigterm 30 + sigkill 15 each, not fully
   # serial) - the same generous margin healing_threshold budgets for the same launch shape.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_departure_keeps
@@ -589,8 +590,8 @@ if(BUILD_TESTING)
   # as the "unreadable" scenario's UNREADABLE_RAISE_TIMEOUT_SEC - if anything cheaper, since
   # there is no blocking GetState round trip to pay for) + two mutual-exclusion windows (6) +
   # entity-scoped poll (30) = 96 (test_02); raise precondition (60) + departure poll (30) +
-  # settle (10) + record poll (30) + still-active poll (30) + description poll (10) +
-  # mutual-exclusion window (3) = 173 (test_03) - 364 internal is already over 300, so this
+  # settle tick wait (33) + record poll (30) + still-active poll (30) + description poll (10) +
+  # mutual-exclusion window (3) = 196 (test_03) - 387 internal is already over 300, so this
   # budgets from the same internal-deadline-sum discipline as the sibling scenarios but
   # rounds the target up to 480 s to also cover the launch's own teardown for TWO processes
   # (sigterm 30 + sigkill 15 each, not fully serial).
@@ -622,7 +623,7 @@ if(BUILD_TESTING)
   # 420 s: arming gate (60) + fault-surface gate (30) + two presence polls (60) + label poll
   # (30) + raise poll (60) + saturation poll (30) = 270 (test_01); record poll (30) +
   # SetParameters (30) + not-managed raise poll (60) + saturation re-check (15) + withhold
-  # window (10) + record poll (30) = 175 (test_02); departure poll (30) + presence poll (30)
+  # tick wait (41) + record poll (30) = 206 (test_02); departure poll (30) + presence poll (30)
   # + admission poll (60) + saturation poll (30) + two record polls (60) = 210 (test_03).
   # The sum is the SLOW-but-passing run, in which every poll succeeds near its deadline;
   # the expected run is a small fraction of it, and CI slowness is what the margin is for.
@@ -639,8 +640,9 @@ if(BUILD_TESTING)
   # Runs at a deliberately slow 500 ms cadence so the test can place its actions between
   # ticks rather than race them. 480 s: arming gate (60) + fault-surface gate (30) + two
   # label polls (60) = 150 (test_01); null-label poll (15) + departure poll (30) = 45
-  # (test_02); null-label poll (15) + the deliberate settled hold (5) + departure poll (30) +
-  # raise poll (90) = 140 (test_03); three record polls (15) = 15 (test_04) - 350 internal,
+  # (test_02); null-label poll (15) + the deliberate settled hold, in ticks (27) + departure
+  # poll (30) + raise poll (90) = 162 (test_03); three record polls (15) = 15 (test_04) - 372
+  # internal,
   # plus the launch's own teardown for THREE processes.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_unsettled_departure
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 480
@@ -661,10 +663,10 @@ if(BUILD_TESTING)
   # Records where "a departure never heals a fault" ends: it holds within one gateway
   # lifetime, and a restart re-baselines because the restarted detector cannot tell an entry
   # for a departed node from a misspelt one. Restarts the gateway by PID, like the "main"
-  # scenario. 420 s: arming gate (60) + label poll (30) + raise poll (60) + departure poll
-  # (30) + settle (4) + record poll (30) = 214 (test_01); port-down wait (60) + arming gate
-  # (90) + heal poll (90) + record poll (30) = 270 (test_02) - 484 internal is already over
-  # 420, so this budgets 600 and also covers the launch's own teardown for TWO processes.
+  # scenario. arming gate (60) + label poll (30) + raise poll (60) + departure poll
+  # (30) + settle tick wait (14) + record poll (30) = 224 (test_01); port-down wait (60) +
+  # arming gate (90) + heal poll (90) + record poll (30) = 270 (test_02) - 494 internal, so
+  # this budgets 600 and also covers the launch's own teardown for TWO processes.
   medkit_add_launch_test(test_lifecycle_expectation_e2e_restart_departed
     test/e2e/test_lifecycle_expectation_e2e.test.py TIMEOUT 600
     LABELS "integration;e2e"
@@ -989,11 +991,12 @@ if(BUILD_TESTING)
   # re-warming. 60 (arming, app_id-scoped, at RESTART_WARMUP_CYCLES) + 30 (faults-live) + 30
   # (first departure poll) + 60 (first raise poll) + 60 (return poll,
   # RESTART_RESPAWN_DELAY_SEC + 30) + 30 (un-armed state poll) + 30 (record poll) + 30 (second
-  # departure poll) + 60 (second raise poll) + 10 (no-PASSED window, SILENCE_WINDOW_SEC) = 400
-  # internal - ten independent budgets, not merged. Rounded to 540 to also cover the launch's
+  # departure poll) + 61 (no-PASSED window: SILENCE_WINDOW_SEC floor, ends after 51 ticks; it
+  # gives up at 10 + 51 * 0.2 s * 3 + 10 = 50.6 s, plus one last pair of 5 s reads) = 451
+  # internal - ten independent budgets, not merged. Rounded to 600 to also cover the launch's
   # own teardown for TWO processes (sigterm 30 + sigkill 15 each, not fully serial).
   medkit_add_launch_test(test_presence_ownership_e2e_restart_inside_warmup
-    test/e2e/test_presence_ownership_e2e.test.py TIMEOUT 540
+    test/e2e/test_presence_ownership_e2e.test.py TIMEOUT 600
     LABELS "integration;e2e"
     ENV "GATEWAY_TEST_PORT=19600" "WATCHDOG_E2E_SCENARIO=restart_inside_warmup"
       "${_WATCHDOG_E2E_ENV}")

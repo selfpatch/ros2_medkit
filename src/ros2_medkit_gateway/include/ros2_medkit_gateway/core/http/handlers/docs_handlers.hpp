@@ -51,6 +51,10 @@ class DocsHandlers {
                bool docs_enabled, std::string server_host, int64_t server_port, ServerIdentity identity = {});
   ~DocsHandlers();
 
+  /// The port the server URL in the documents names. Call before the first document is built: a cached document
+  /// keeps the port it was built with.
+  void set_server_port(int64_t server_port);
+
   /// GET /docs - Root capability description.
   ///
   /// Answers with the document already serialized. The generator caches

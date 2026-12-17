@@ -118,12 +118,13 @@ watcher before measuring the clear.
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 import unittest
 
-from launch.actions import TimerAction
+from ament_index_python.packages import get_package_prefix
 import launch_ros.actions
 import launch_testing
 from lifecycle_msgs.msg import Transition
@@ -147,6 +148,7 @@ from harness import (  # noqa: E402, I100
     poll_entity_faults,
     poll_faults,
     prove_silence_proof_catches_a_dead_fault_surface,
+    wait_for_watchdog_ticks,
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
     watchdog_detector_status,
@@ -176,14 +178,13 @@ PORT = get_test_port()
 #
 # Deliberately NOT scaled, and each for its own reason: the sustained-observation windows
 # (SILENT_WINDOW_SEC, UNREADABLE_INACTIVE_SILENCE_SEC, MUTUAL_EXCLUSION_WINDOW_SEC,
-# CAP_WITHHOLD_WINDOW_SEC), because watching for silence longer buys no confidence; the enforced
-# launch delays (HEALING_RESPAWN_DELAY_SEC, RESTART_LOOP_RESPAWN_DELAY_SEC,
-# CAP_REFUSED_NODE_DELAY_SEC), because they are floors the launch imposes rather than bounds
-# this file waits out; the deliberate settles (DEPARTURE_SETTLE_SEC); the HTTP per-request
-# timeouts inside this file's own helpers, which bound one call and not a wait; and every
-# quantity that MEASURES a detector window rather than budgeting for one - the absence-grace
-# arithmetic in _blink() above all, since scaling that would stop the blink proving it stayed
-# inside the grace at all.
+# CAP_WITHHOLD_TICKS), because watching for silence longer buys no confidence; the enforced launch
+# delays (HEALING_RESPAWN_DELAY_SEC, RESTART_LOOP_RESPAWN_DELAY_SEC), because they are floors the
+# launch imposes rather than bounds this file waits out; the deliberate settles
+# (DEPARTURE_SETTLE_TICKS); the HTTP per-request timeouts inside this file's own helpers, which
+# bound one call and not a wait; and every quantity that MEASURES a detector window rather than
+# budgeting for one - the absence-grace arithmetic in _blink() above all, since scaling that would
+# stop the blink proving it stayed inside the grace at all.
 TIME_SCALE = get_time_scale()
 
 # Fast tick cadence + short warmup so the whole story (gateway/fault_manager startup,
@@ -295,7 +296,7 @@ UNREADABLE_INACTIVE_SILENCE_SEC = 10.0
 # block happens INSIDE tick() itself, so it adds to the gap before the NEXT tick rather
 # than eating into UNREADABLE_TICK_INTERVAL_MS. Budget: 6.1 + 3 * 0.5 = 7.6 s of
 # tick-driven work, plus the same generous bringup margin (gateway/fault_manager start,
-# demo_delay, DDS discovery, entity-cache debounce) the sibling scenarios' 60 s "raise
+# node startup, DDS discovery, entity-cache debounce) the sibling scenarios' 60 s "raise
 # poll" budgets already carry for a MUCH smaller expected cost - kept here rather than
 # tightened, since CI slowness is the variable this margin exists for, not the tick math.
 UNREADABLE_RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
@@ -315,12 +316,17 @@ UNREADABLE_RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
 # departed node keeps being listed".
 ABSENCE_DEPARTURE_TIMEOUT_SEC = 30.0 * TIME_SCALE
 ABSENCE_CLEAR_TIMEOUT_SEC = 30.0 * TIME_SCALE
-# Slept after a departure has been CONFIRMED on GET /apps, before asserting the fault
-# survived it. Long enough to cover every horizon that could have discarded the node's
-# evidence at this scenario's 100 ms cadence: the tracker's absence grace (3 ticks),
-# its unmeasured hold (60 ticks) and a level-triggered clear reaching the fault_manager's
-# healing threshold - so "the fault is still here" is a measurement, not a race won.
-DEPARTURE_SETTLE_SEC = 10.0
+# Watchdog ticks waited after a departure has been CONFIRMED on GET /apps, before asserting
+# the fault survived it. Covers every horizon that could have discarded the node's
+# evidence: the tracker's absence grace (3 ticks), its unmeasured hold (60 ticks), a
+# level-triggered clear reaching the fault_manager's healing threshold (3 reports) and a
+# margin of 8 ticks for those reports to travel - so "the fault is still here" is a
+# measurement, not a race won. Counted in ticks, not seconds, so a slow runner cannot
+# shrink the number of detector passes the check covers.
+DEPARTURE_SETTLE_TICKS = 3 + 60 + 3 + 8
+# Never shorter than the fixed 10 s this replaced: the reports still travel to the
+# fault_manager after the last tick, with no delivery signal to wait on.
+DEPARTURE_SETTLE_MIN_SEC = 10.0
 # A `prune_grace` at the widest accepted value (kMaxPruneGrace, 3600 ticks - 360 s at this
 # cadence), which also exercises that key's upper endpoint through the real config-delivery
 # path. It can no longer change any outcome in these scenarios: the age horizon reaches
@@ -398,19 +404,16 @@ CAP_TRACKED_NODE = 'cap_droppable'
 CAP_REFUSED_NODE = 'cap_stuck'
 # One node, one slot.
 CAP_NODE_CAP = 1
-# When the REFUSED node is started, against the tracked one's own 2.0 s. The slot goes to
-# whichever required node is matched first, so the two must not race: eight seconds is 80
-# ticks at this scenario's cadence, far longer than discovery plus the grace the tracked node
-# needs to be carrying evidence by the time the second node exists at all.
-CAP_REFUSED_NODE_DELAY_SEC = 10.0
 # Long enough for the unmeasured hold (60 ticks, fixed) to run out after the tracked node's
 # lifecycle services are dropped, plus the usual CI-slowness margin every raise poll here
 # carries: 61 * 0.1 = 6.1 s of tick cadence.
 CAP_NOT_MANAGED_RAISE_TIMEOUT_SEC = 60.0 * TIME_SCALE
-# How long GRAPH_NODE_INACTIVE's clear must stay withheld while a required node is refused.
-# ~100 ticks at this cadence, and the fault_manager runs at healing_threshold 1 here, so a
-# single spurious PASSED anywhere in the window is enough to fail the assertion.
-CAP_WITHHOLD_WINDOW_SEC = 10.0
+# Watchdog ticks GRAPH_NODE_INACTIVE's clear must stay withheld while a required node is
+# refused. The fault_manager runs at healing_threshold 1 here, so a single spurious PASSED
+# anywhere in the window is enough to fail the assertion.
+CAP_WITHHOLD_TICKS = 100
+# Never shorter than the fixed 10 s this replaced (see DEPARTURE_SETTLE_MIN_SEC).
+CAP_WITHHOLD_MIN_SEC = 10.0
 # Budget for the refused node to be admitted and confirmed once the departed entry is
 # collapsed: absence grace (3 ticks) + grace (3 ticks) + the report reaching the store.
 CAP_ADMISSION_TIMEOUT_SEC = 60.0 * TIME_SCALE
@@ -610,7 +613,7 @@ def generate_test_description():
             respawn=True,
             respawn_delay=HEALING_RESPAWN_DELAY_SEC,
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'departure_keeps':
@@ -628,7 +631,7 @@ def generate_test_description():
             # fixture PERMANENTLY - the whole point is proving the clear that follows a
             # real, sustained departure, never a bounce back.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'not_managed':
@@ -645,7 +648,7 @@ def generate_test_description():
             # No respawn=True: same permanent-kill shape as "departure_keeps", proving the
             # fault survives a real, sustained departure rather than a bounce back.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'restart_loop':
@@ -665,7 +668,7 @@ def generate_test_description():
             respawn=True,
             respawn_delay=RESTART_LOOP_RESPAWN_DELAY_SEC,
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO in ('wide_grace', 'restart_departed'):
@@ -682,32 +685,23 @@ def generate_test_description():
             # No respawn: both scenarios kill it permanently and then measure what happens
             # to the fault it left behind.
         )
-        launch_description.add_action(TimerAction(period=2.0, actions=[target_node_action]))
+        launch_description.add_action(target_node_action)
         context['target_node'] = target_node_action
 
     if SCENARIO == 'cap_pressure':
-        # Only the tracked one is ever driven (its lifecycle services are dropped, then it is
-        # killed); the refused one just has to exist and stay stuck.
-        #
-        # STAGGERED, not launched together: with a cap of one, the single slot goes to
-        # whichever required node the detector matches FIRST, and two nodes started at the
-        # same instant are discovered in whatever order DDS and the entity cache happen to
-        # settle on. That would make which node is tracked and which is refused a coin flip,
-        # and every assertion below names one of them. The gap is many ticks at this
-        # scenario's 100 ms cadence, so the first node is tracked and carrying evidence long
-        # before the second one exists to be refused.
+        # Only the tracked one is launched. With a cap of one, the single slot goes to
+        # whichever required node the detector matches FIRST, so two nodes started together
+        # would make which one is refused a coin flip. test_01 starts the refused one itself,
+        # once the detector has measured the tracked one: the slot is taken by then.
         tracked = _droppable_node(CAP_TRACKED_NODE, 'unconfigured')
-        refused = _droppable_node(CAP_REFUSED_NODE, 'unconfigured')
-        launch_description.add_action(TimerAction(period=2.0, actions=[tracked]))
-        launch_description.add_action(
-            TimerAction(period=CAP_REFUSED_NODE_DELAY_SEC, actions=[refused]))
+        launch_description.add_action(tracked)
         context['tracked_node'] = tracked
-        context['refused_node'] = refused
 
     if SCENARIO == 'unsettled_departure':
         blink = _droppable_node(UNSETTLED_BLINK_NODE, 'active')
         settled = _droppable_node(UNSETTLED_SETTLED_NODE, 'active')
-        launch_description.add_action(TimerAction(period=2.0, actions=[blink, settled]))
+        launch_description.add_action(blink)
+        launch_description.add_action(settled)
         context['blink_node'] = blink
         context['settled_node'] = settled
 
@@ -893,8 +887,8 @@ def _poll_apps_absent(port, app_id, timeout=30.0 * TIME_SCALE, interval=0.5):
 def _poll_apps_present(port, app_id, timeout=30.0 * TIME_SCALE, interval=0.5):
     """Poll ``GET /apps`` until `app_id` IS listed. ``True`` once it appears.
 
-    The "not_managed" scenario's own gate: `calibration` is launched via a delayed
-    ``TimerAction`` (2 s) plus its own process startup and DDS discovery, so at the moment
+    The "not_managed" scenario's own gate: `calibration` needs its own process startup and
+    DDS discovery after the launch, so at the moment
     test_01 runs it may genuinely not have appeared yet. `_poll_apps_absent` above cannot
     stand in for this the other way round with a short timeout: it returns True on the
     FIRST poll that does not see the node, which on a fresh launch is every early poll
@@ -1155,10 +1149,10 @@ class TestLifecycleExpectationMain(unittest.TestCase):
             'the gateway process id did not change, so this test never restarted anything',
         )
 
-        # Long enough for the whole spurious-heal sequence to have played out: the
+        # Ticks enough for the whole spurious-heal sequence to have played out: the
         # detector needs GRACE ticks to walk its fresh streak back up, and the
         # fault_manager needs healing_threshold (default 3) PASSED reports to heal.
-        time.sleep(max(4.0, (GRACE + 8) * TICK_INTERVAL_MS / 1000.0))
+        wait_for_watchdog_ticks(self, PORT, GRACE + 8, TICK_INTERVAL_MS, min_sec=4.0)
 
         after = _fault_record(PORT, FAULT_CODE, timeout=30.0 * TIME_SCALE)
         self.assertIsNotNone(
@@ -1697,10 +1691,12 @@ class TestLifecycleExpectationHealingThreshold(unittest.TestCase):
                     'status-code check at open time cannot catch',
                 )
 
-            # A settle window past the last blink: any spurious PASSED the blinks produced
-            # has long since reached the fault_manager and been folded into the debounce
-            # counter by now, and any SSE frame it would have produced has been pumped.
-            time.sleep(3.0)
+            # A settle window past the last blink: one more full detector pass, so any
+            # spurious PASSED the blinks produced has reached the fault_manager and been
+            # folded into the debounce counter, and any SSE frame it would have produced
+            # has been pumped. In ticks: a fixed 3 s was less than one tick once TIME_SCALE
+            # stretched HEALING_TICK_INTERVAL_MS past it.
+            wait_for_watchdog_ticks(self, PORT, 1, HEALING_TICK_INTERVAL_MS, min_sec=3.0)
         finally:
             sse_stop.set()
             sse_response.close()
@@ -1882,7 +1878,9 @@ class TestLifecycleExpectationDepartureKeeps(unittest.TestCase):
         # Well past the absence grace (3 ticks at this scenario's 100 ms cadence) and past
         # the detector's own 60-tick hold, so a mechanism that discarded the node's
         # evidence on absence has had every opportunity to do so.
-        time.sleep(DEPARTURE_SETTLE_SEC)
+        wait_for_watchdog_ticks(
+            self, PORT, DEPARTURE_SETTLE_TICKS, UNREADABLE_TICK_INTERVAL_MS,
+            min_sec=DEPARTURE_SETTLE_MIN_SEC)
 
         record = _fault_record(PORT, FAULT_CODE_UNREADABLE, timeout=30.0 * TIME_SCALE)
         self.assertIsNotNone(
@@ -2023,7 +2021,9 @@ class TestLifecycleExpectationNotManaged(unittest.TestCase):
             'SIGTERM - it never actually left the graph, so nothing below would prove '
             'anything about a DEPARTED node',
         )
-        time.sleep(DEPARTURE_SETTLE_SEC)
+        wait_for_watchdog_ticks(
+            self, PORT, DEPARTURE_SETTLE_TICKS, NOT_MANAGED_TICK_INTERVAL_MS,
+            min_sec=DEPARTURE_SETTLE_MIN_SEC)
 
         record = _fault_record(PORT, FAULT_CODE_NOT_MANAGED, timeout=30.0 * TIME_SCALE)
         self.assertIsNotNone(
@@ -2204,11 +2204,31 @@ class TestLifecycleExpectationCapPressure(unittest.TestCase):
     def setUpClass(cls):
         rclpy.init()
         cls._client_node = Node('lifecycle_expectation_cap_e2e_client')
+        cls._refused = None
 
     @classmethod
     def tearDownClass(cls):
+        # Only on a failed run: test_04 stops it otherwise.
+        if cls._refused is not None and cls._refused.poll() is None:
+            cls._refused.kill()
+            cls._refused.wait()
         cls._client_node.destroy_node()
         rclpy.shutdown()
+
+    @classmethod
+    def _start_refused_node(cls):
+        """Start the second required node, the one the full cap must refuse.
+
+        The installed binary directly, not ``ros2 run``, so the Popen pid is the node's pid
+        and a SIGTERM reaches the node (see test_node_death_e2e's _spawn_renamed_node).
+        """
+        exe = os.path.join(
+            get_package_prefix('ros2_medkit_graph_watchdog'), 'lib',
+            'ros2_medkit_graph_watchdog', 'droppable_lifecycle_node')
+        cls._refused = subprocess.Popen(
+            [exe, '--ros-args', '-r', f'__node:={CAP_REFUSED_NODE}',
+             '-p', 'state_label:=unconfigured'],
+            env={**os.environ, **get_coverage_env('ros2_medkit_graph_watchdog')})
 
     def test_01_the_refused_node_is_reported_as_saturation(self):
         self.assertTrue(
@@ -2222,19 +2242,23 @@ class TestLifecycleExpectationCapPressure(unittest.TestCase):
             'GET /faults never answered 200 - the gateway never reached the fault_manager '
             'in this launch',
         )
-        # Both required nodes must actually be present and matched, or "one of them was
-        # refused" would just be "one of them never came up".
-        for node_id in (CAP_TRACKED_NODE, CAP_REFUSED_NODE):
-            self.assertTrue(
-                _poll_apps_present(PORT, node_id, timeout=30.0 * TIME_SCALE),
-                f'{node_id} never appeared on GET /apps - with only one required node '
-                'present the cap of one is not full and nothing is refused',
-            )
+        self.assertTrue(
+            _poll_apps_present(PORT, CAP_TRACKED_NODE, timeout=30.0 * TIME_SCALE),
+            f'{CAP_TRACKED_NODE} never appeared on GET /apps')
+        # Measured means tracked: the one slot is taken before the second node exists.
         self.assertIsNotNone(
             _poll_watchdog_entity(PORT, CAP_TRACKED_NODE, 'unconfigured',
                                   timeout=30.0 * TIME_SCALE),
             f'{CAP_TRACKED_NODE} never read "unconfigured" - the node that must win the '
             'single slot was never measured as a violation at all',
+        )
+        type(self)._start_refused_node()
+        # Both required nodes must actually be present and matched, or "one of them was
+        # refused" would just be "one of them never came up".
+        self.assertTrue(
+            _poll_apps_present(PORT, CAP_REFUSED_NODE, timeout=30.0 * TIME_SCALE),
+            f'{CAP_REFUSED_NODE} never appeared on GET /apps - with only one required node '
+            'present the cap of one is not full and nothing is refused',
         )
 
         fault = poll_faults(PORT, FAULT_CODE, timeout=60.0 * TIME_SCALE)
@@ -2285,7 +2309,8 @@ class TestLifecycleExpectationCapPressure(unittest.TestCase):
             'lifecycle services were dropped - its unmeasured clock never matured, so '
             f'{FAULT_CODE} still has content and the withhold below would prove nothing',
         )
-        time.sleep(CAP_WITHHOLD_WINDOW_SEC)
+        wait_for_watchdog_ticks(
+            self, PORT, CAP_WITHHOLD_TICKS, CAP_TICK_INTERVAL_MS, min_sec=CAP_WITHHOLD_MIN_SEC)
         after = _fault_record(PORT, FAULT_CODE, timeout=30.0 * TIME_SCALE)
         self.assertIsNotNone(after, f'{FAULT_CODE} vanished from the store entirely')
         self.assertIsNone(
@@ -2360,6 +2385,17 @@ class TestLifecycleExpectationCapPressure(unittest.TestCase):
             f'(last_passed={final.get("last_passed")!r}) - a required node was refused or '
             'stuck for the whole of it',
         )
+
+    def test_04_the_refused_node_exits_cleanly(self):
+        # Started by test_01, not by the launch, so the post-shutdown exit check never sees it.
+        refused = type(self)._refused
+        self.assertIsNotNone(refused, 'test_01 never started the refused node')
+        refused.send_signal(signal.SIGTERM)
+        try:
+            code = refused.wait(timeout=30.0 * TIME_SCALE)
+        except subprocess.TimeoutExpired:
+            self.fail(f'{CAP_REFUSED_NODE} did not exit within 30 s of SIGTERM')
+        self.assertIn(code, ALLOWED_EXIT_CODES, f'{CAP_REFUSED_NODE} exited with {code}')
 
 
 class TestLifecycleExpectationUnsettledDeparture(unittest.TestCase):
@@ -2465,7 +2501,8 @@ class TestLifecycleExpectationUnsettledDeparture(unittest.TestCase):
         )
         # Held well past the settling budget, so the observation is corroborated before the
         # node leaves - the difference, and the only difference, from the blink leg above.
-        time.sleep((UNSETTLED_SETTLED_HOLD_TICKS * UNSETTLED_TICK_INTERVAL_MS) / 1000.0)
+        wait_for_watchdog_ticks(
+            self, PORT, UNSETTLED_SETTLED_HOLD_TICKS, UNSETTLED_TICK_INTERVAL_MS)
         os.kill(settled_node.process_details['pid'], signal.SIGTERM)
         assert_process_exited(self, settled_node.process_details['pid'], UNSETTLED_SETTLED_NODE)
         self.assertTrue(
@@ -2613,7 +2650,8 @@ class TestLifecycleExpectationRestartDeparted(unittest.TestCase):
         self.assertTrue(
             _poll_apps_absent(PORT, TARGET_NODE, timeout=30.0 * TIME_SCALE),
             f'{TARGET_NODE} never left GET /apps after SIGTERM')
-        time.sleep(max(4.0, (GRACE + 8) * RESTART_TICK_INTERVAL_MS / 1000.0))
+        wait_for_watchdog_ticks(
+            self, PORT, GRACE + 8, RESTART_TICK_INTERVAL_MS, min_sec=4.0)
         record = _fault_record(PORT, FAULT_CODE, timeout=30.0 * TIME_SCALE)
         self.assertIsNotNone(record, f'{FAULT_CODE} vanished from the store')
         self.assertIsNone(
