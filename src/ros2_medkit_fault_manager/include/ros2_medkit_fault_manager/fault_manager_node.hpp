@@ -239,6 +239,25 @@ class FaultManagerNode : public rclcpp::Node {
   /// The \`snapshots.rosbag.retention.*\` overrides, keyed relative to that prefix. Declares nothing.
   core::FlatParams read_retention_overrides();
 
+  /// A call of an own-fault core hook, handed from the writer thread to the executor.
+  struct HookEntry {
+    enum class Kind { kConfirmed, kConfirmCandidate, kClearCommitted };
+    Kind kind;
+    /// The record the hook named. A confirmation and a clear are handled by its code only.
+    FaultId id;
+    /// Commit time of a confirmation or a clear.
+    std::chrono::steady_clock::time_point at;
+    bool covers_retention_fault{false};
+    bool covers_storage_fault{false};
+  };
+
+  /// Append @p entry to the inbox and wake the executor. Core hooks only: runs under the core mutex, takes the
+  /// inbox mutex after it.
+  void post_to_inbox(HookEntry entry);
+
+  /// Run the inbox entries in the order the core posted them, with the handlers of the own faults. Executor only.
+  void drain_inbox();
+
   /// The writes of one own fault code in the writer. Executor only.
   struct OwnFaultWrites {
     /// The writer holds a report or clear of the code. One at a time, so no own report merges into another.
@@ -379,7 +398,9 @@ class FaultManagerNode : public rclcpp::Node {
   /// Parsed retention rules. Null when none are configured, when rosbag is off or when degraded. Executor only; the
   /// worker reads the snapshot RosbagRetention publishes.
   std::shared_ptr<const core::RetentionPolicy> retention_policy_;
-  bool retention_degraded_{false};  ///< The retention parameters are invalid: the rules are not used.
+  /// The retention parameters are invalid: the rules are not used. This and the own-fault members below are
+  /// executor only; the core hooks reach them through the inbox.
+  bool retention_degraded_{false};
   std::string retention_fault_description_;
   /// The report (degraded) or clear (valid or no rules) of the own fault is not done yet: set at startup and by a
   /// change that ends degrade.
@@ -397,7 +418,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// is registered, then only on the worker.
   std::optional<int64_t> periodic_interval_sec_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr retention_params_handle_;
-  /// Records noted under the core mutex by on_confirm_candidate; the timer reads their status and re-reports.
+  /// Records noted by on_confirm_candidate; the timer reads their status and re-reports.
   std::set<FaultId> retention_candidates_;
   /// A confirmation happened (or a candidate read as CONFIRMED) and the own fault is not reported yet.
   bool retention_reraise_{false};
@@ -408,6 +429,10 @@ class FaultManagerNode : public rclcpp::Node {
   std::chrono::steady_clock::time_point retention_cleared_at_{};
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
+  /// Leaf lock of inbox_: taken after the core mutex; nothing is called while it is held.
+  std::mutex inbox_mutex_;
+  /// Own-fault hook calls in commit order, not yet run on the executor.
+  std::vector<HookEntry> inbox_;
   /// Set by the startup check. While true, GetRosbag and ListRosbags keep the rows of missing directories.
   bool storage_unavailable_{false};
   /// Guards stored_before_check_ and storage_check_ran_; the store hook takes it on a capture thread.

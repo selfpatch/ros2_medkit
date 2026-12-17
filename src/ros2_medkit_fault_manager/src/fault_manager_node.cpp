@@ -381,12 +381,14 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
           rosbag_capture_->on_fault_cleared(id);
         }
       },
-      // The own faults are shared records, so the hooks that serve them go by code.
+      // The three own-fault hooks run on the writer thread under the core mutex: they only post to the inbox.
       [this](const FaultId & id, std::chrono::steady_clock::time_point committed_at) {
-        on_confirmed(id.fault_code, committed_at);
+        if (id.fault_code != kRetentionConfigFaultCode) {
+          post_to_inbox(HookEntry{HookEntry::Kind::kConfirmed, id, committed_at, false, false});
+        }
       },
       [this](const FaultId & id) {
-        on_confirm_candidate(id);
+        post_to_inbox(HookEntry{HookEntry::Kind::kConfirmCandidate, id, {}, false, false});
       },
       [this](const FaultId & id, const std::vector<FaultId> & auto_cleared,
              std::chrono::steady_clock::time_point cleared_at) {
@@ -395,11 +397,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
         for (const auto & cleared : auto_cleared) {
           auto_cleared_codes.push_back(cleared.fault_code);
         }
-        if (clear_covers(kRetentionConfigFaultCode, id.fault_code, auto_cleared_codes)) {
-          retention_config_fault_cleared(cleared_at);
-        }
-        if (clear_covers(kStorageUnavailableFaultCode, id.fault_code, auto_cleared_codes)) {
-          storage_fault_cleared();
+        HookEntry entry{HookEntry::Kind::kClearCommitted, id, cleared_at,
+                        clear_covers(kRetentionConfigFaultCode, id.fault_code, auto_cleared_codes),
+                        clear_covers(kStorageUnavailableFaultCode, id.fault_code, auto_cleared_codes)};
+        if (entry.covers_retention_fault || entry.covers_storage_fault) {
+          post_to_inbox(std::move(entry));
         }
       },
       [this](const FaultId & id) {
@@ -911,18 +913,7 @@ void FaultManagerNode::on_clear_fault(const std::shared_ptr<rmw_request_id_t> & 
   using ros2_medkit_msgs::srv::ClearFault;
   try {
     writer_->submit_clear(request->fault_code, request->source_id, request->skip_correlation_auto_clear,
-                          [this, header, request](const core::ClearOutcome & outcome) {
-                            // A confirmation before a successful clear of the own fault, or of a root cause
-                            // that auto-clears it, must not bring it back. A clear announced late does the same
-                            // through CaptureHooks::on_cleared_late.
-                            if (outcome.success && clear_covers(kRetentionConfigFaultCode, request->fault_code,
-                                                                outcome.auto_cleared_codes)) {
-                              retention_config_fault_cleared(std::chrono::steady_clock::now());
-                            }
-                            if (outcome.success && clear_covers(kStorageUnavailableFaultCode, request->fault_code,
-                                                                outcome.auto_cleared_codes)) {
-                              storage_fault_cleared();
-                            }
+                          [this, header](const core::ClearOutcome & outcome) {
                             ClearFault::Response response;
                             response.success = outcome.success;
                             response.message = outcome.message;
@@ -955,9 +946,11 @@ bool FaultManagerNode::passed_changes_nothing(const fd::FaultReport & report) {
 }
 
 void FaultManagerNode::send_answers() {
-  // Canceled first: an answer posted while this runs resets the timer again.
+  // Canceled first: an answer or entry posted while this runs resets the timer again.
   answer_timer_->cancel();
   auto answers = writer_->take_answers();
+  // After the take: each answer is sent after the entries of the commits before it ran.
+  drain_inbox();
   for (auto & send : answers) {
     try {
       send();
@@ -971,6 +964,55 @@ void FaultManagerNode::send_answers() {
     retention_pass_after_answers_ = false;
     if (!retention_timer_->is_canceled()) {
       retention_tick();
+    }
+  }
+}
+
+void FaultManagerNode::post_to_inbox(HookEntry entry) {
+  {
+    std::lock_guard<std::mutex> lock(inbox_mutex_);
+    // Only the order against a clear entry matters. After the last one, one confirmation with the latest time and
+    // one entry per candidate record decide the same.
+    const auto last_clear = std::find_if(inbox_.rbegin(), inbox_.rend(), [](const HookEntry & queued) {
+      return queued.kind == HookEntry::Kind::kClearCommitted;
+    });
+    const auto same = std::find_if(inbox_.rbegin(), last_clear, [&entry](const HookEntry & queued) {
+      return entry.kind != HookEntry::Kind::kClearCommitted && queued.kind == entry.kind &&
+             (entry.kind == HookEntry::Kind::kConfirmed || queued.id == entry.id);
+    });
+    if (same == last_clear) {
+      inbox_.push_back(std::move(entry));
+    } else if (entry.at > same->at) {
+      *same = std::move(entry);
+    }
+  }
+  if (answer_timer_) {
+    answer_timer_->reset();
+  }
+}
+
+void FaultManagerNode::drain_inbox() {
+  std::vector<HookEntry> entries;
+  {
+    std::lock_guard<std::mutex> lock(inbox_mutex_);
+    entries.swap(inbox_);
+  }
+  for (const auto & entry : entries) {
+    switch (entry.kind) {
+      case HookEntry::Kind::kConfirmed:
+        on_confirmed(entry.id.fault_code, entry.at);
+        break;
+      case HookEntry::Kind::kConfirmCandidate:
+        on_confirm_candidate(entry.id);
+        break;
+      case HookEntry::Kind::kClearCommitted:
+        if (entry.covers_retention_fault) {
+          retention_config_fault_cleared(entry.at);
+        }
+        if (entry.covers_storage_fault) {
+          storage_fault_cleared();
+        }
+        break;
     }
   }
 }
@@ -1673,6 +1715,8 @@ bool FaultManagerNode::retention_pass() {
     RCLCPP_DEBUG(get_logger(), "Retention config fault pass: writes still queued, retrying");
     return true;
   }
+  // After the check: the entries of the decision that emptied the queue are posted before the flag reads false.
+  drain_inbox();
   RCLCPP_DEBUG(get_logger(), "Retention config fault pass: startup=%d candidates=%zu",
                static_cast<int>(retention_startup_pending_), retention_candidates_.size());
   // An own write in flight keeps its action pending until the writer answers it.

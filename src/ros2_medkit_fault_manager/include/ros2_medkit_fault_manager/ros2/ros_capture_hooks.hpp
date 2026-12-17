@@ -33,19 +33,19 @@ class RosCaptureHooks : public core::CaptureHooks {
   using SeverityFn = std::function<void(const FaultId &, uint8_t)>;
   using RecordFn = std::function<void(const FaultId &)>;
   using ConfirmedFn = std::function<void(const FaultId &, std::chrono::steady_clock::time_point)>;
-  using ClearedLateFn =
+  using ClearCommittedFn =
       std::function<void(const FaultId &, const std::vector<FaultId> &, std::chrono::steady_clock::time_point)>;
   using HealFn = std::function<bool(const FaultId &)>;
 
   RosCaptureHooks(CaptureFn capture_now, RecordFn on_prefailed, RecordFn on_cleared, ConfirmedFn on_confirmed,
-                  RecordFn on_confirm_candidate, ClearedLateFn on_cleared_late, HealFn on_healed,
+                  RecordFn on_confirm_candidate, ClearCommittedFn on_clear_committed, HealFn on_healed,
                   SeverityFn on_severity_changed)
     : capture_now_(std::move(capture_now))
     , on_prefailed_(std::move(on_prefailed))
     , on_cleared_(std::move(on_cleared))
     , on_confirmed_(std::move(on_confirmed))
     , on_confirm_candidate_(std::move(on_confirm_candidate))
-    , on_cleared_late_(std::move(on_cleared_late))
+    , on_clear_committed_(std::move(on_clear_committed))
     , on_healed_(std::move(on_healed))
     , on_severity_changed_(std::move(on_severity_changed)) {
   }
@@ -68,9 +68,9 @@ class RosCaptureHooks : public core::CaptureHooks {
   void on_confirm_candidate(const FaultId & id) override {
     on_confirm_candidate_(id);
   }
-  void on_cleared_late(const FaultId & id, const std::vector<FaultId> & auto_cleared,
-                       std::chrono::steady_clock::time_point cleared_at) override {
-    on_cleared_late_(id, auto_cleared, cleared_at);
+  void on_clear_committed(const FaultId & id, const std::vector<FaultId> & auto_cleared,
+                          std::chrono::steady_clock::time_point cleared_at) override {
+    on_clear_committed_(id, auto_cleared, cleared_at);
   }
   bool on_healed(const FaultId & id) override {
     return on_healed_(id);
@@ -82,7 +82,7 @@ class RosCaptureHooks : public core::CaptureHooks {
   RecordFn on_cleared_;
   ConfirmedFn on_confirmed_;
   RecordFn on_confirm_candidate_;
-  ClearedLateFn on_cleared_late_;
+  ClearCommittedFn on_clear_committed_;
   HealFn on_healed_;
   SeverityFn on_severity_changed_;
 };

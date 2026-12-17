@@ -112,11 +112,12 @@ class CaptureHooks {
   virtual void on_confirm_candidate(const FaultId & id) {
     (void)id;
   }
-  /// A clear of unknown commit outcome that the storage later reported committed was announced, with
-  /// the records it auto-cleared, @p auto_cleared. @p cleared_at is the steady-clock time of the clear. Not called
-  /// when its symptom clears failed: the direct clear answers success=false then.
-  virtual void on_cleared_late(const FaultId & id, const std::vector<FaultId> & auto_cleared,
-                               std::chrono::steady_clock::time_point cleared_at) {
+  /// A clear of the record @p id committed, with the records it auto-cleared, @p auto_cleared: a direct clear, or one
+  /// of unknown commit outcome that the storage later reported committed. @p cleared_at is the steady-clock time
+  /// right after its commit. Called under the core mutex, in commit order with on_confirmed. Not called when its
+  /// symptom clears failed: the clear answers success=false then.
+  virtual void on_clear_committed(const FaultId & id, const std::vector<FaultId> & auto_cleared,
+                                  std::chrono::steady_clock::time_point cleared_at) {
     (void)id;
     (void)auto_cleared;
     (void)cleared_at;

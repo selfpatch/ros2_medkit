@@ -377,12 +377,12 @@ class FaultManagerClient:
         request.source_id = source_id
         return self._call(ReportFault, 'report_fault', request)
 
-    def report_async(self, code):
+    def report_async(self, code, severity=SEVERITY_ERROR):
         """Send one FAILED report for `code` and return its future."""
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
-        request.severity = 2
+        request.severity = severity
         request.description = 'pin'
         request.source_id = SOURCE_ID
         return self._client(ReportFault, 'report_fault').call_async(request)
