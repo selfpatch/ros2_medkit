@@ -28,6 +28,7 @@ import threading
 import time
 
 from ament_index_python.packages import get_package_prefix
+from rclpy.node import NodeNameNonExistentError
 
 from ros2_medkit_test_utils.ros_graph import wait_until
 
@@ -66,6 +67,36 @@ def wait_observed(node, fqn, predicate, timeout):
     """
     return bool(wait_until(lambda: predicate(observed_enclaves(node, fqn)),
                            timeout=max(0.0, timeout), interval=0.05, scale=False))
+
+
+def wait_marker_listed(node, fqn, timeout):
+    """Wait until `node`'s graph lists the leftover marker of `fqn`; return whether it does.
+
+    The marker is the last endpoint LeftoverNode creates, and the sample that lists it is
+    the participant's last one before the announce (``capture_leftover_message()`` in the
+    injector finds that sample by the same endpoint). A sample that only lists the node
+    can be an earlier one, and the last can still arrive after the announce and replace it.
+    """
+    name, namespace = split_fqn(fqn)
+    marker = f'{fqn}/leftover_marker'
+
+    def listed():
+        try:
+            topics = node.get_publisher_names_and_types_by_node(name, namespace)
+        except NodeNameNonExistentError:
+            return False
+        return any(topic == marker for topic, _ in topics)
+
+    wait_until(listed, timeout=max(0.0, timeout), interval=0.05, scale=False)
+    return listed()
+
+
+def wait_running(node, fqns, timeout):
+    """Wait until `node`'s graph lists every node in `fqns` running; return those it does not."""
+    deadline = time.monotonic() + timeout
+    return [fqn for fqn in fqns
+            if not wait_observed(node, fqn, lambda enclaves: '/' in enclaves,
+                                 deadline - time.monotonic())]
 
 
 def participant_listed(node, participant_gid):

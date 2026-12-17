@@ -45,8 +45,10 @@ from ros2_medkit_test_utils.graph_fixtures import (
     split_fqn,
     stop_process,
     wait_departed,
+    wait_marker_listed,
     wait_observed,
     wait_participant_listed,
+    wait_running,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
 
@@ -180,6 +182,11 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
 
     def test_more_nodes_than_discovery_remembers(self, proc_output, gateway_node):
         cap = self._leftover(CAP_FQN, PUBLISH_ON_COMMAND_DELAY_SEC, announce=ANNOUNCED)
+        # Announce after this process's graph lists the node's last endpoint, else the
+        # participant's last own sample can arrive after the announce and replace it.
+        self.assertTrue(wait_marker_listed(self.observer, CAP_FQN, APPEAR_TIMEOUT_SEC),
+                        'the test process graph never listed the leftover marker before the '
+                        'announce')
         self.assertTrue(cap.announce_nodes(INJECTION_TIMEOUT_SEC), cap.output())
         cap_fqns = [CAP_FQN] + cap.announced_fqns()
         cap_ids = {split_fqn(fqn)[0] for fqn in cap_fqns}
@@ -206,6 +213,11 @@ class TestGraphLeftoverNodesScale(unittest.TestCase):
         self.assertTrue(wait_participant_listed(self.observer, cap.participant_gid,
                                                 APPEAR_TIMEOUT_SEC),
                         'the test process graph never saw the fixture participant')
+        # The announce sample can reach this process after the gateway. Arriving after the
+        # departure, it would leave every announced node listed here, and wait_departed()
+        # below would fail.
+        self.assertEqual(wait_running(self.observer, cap_fqns, APPEAR_TIMEOUT_SEC), [],
+                         'the test process graph never listed these nodes running')
         cap.leave()
         self.assertIsNotNone(
             self._wait_ids(lambda ids: not (ids & cap_ids),
