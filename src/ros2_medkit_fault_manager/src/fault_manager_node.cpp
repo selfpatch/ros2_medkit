@@ -1983,17 +1983,6 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   }
   retention_worker_->post_removals("resume", std::move(startup_removals_));
   release_pending_ = false;
-  // GetRosbag and ListRosbags can finish release before the timer callback.
-  // Complete the transition here, exactly once for every successful release.
-  storage_fault_action_ = StorageFaultAction::kClear;
-  arm_retention_timer();
-  try {
-    storage_fault_step();
-  } catch (const core::AuditFailClosedError &) {
-    throw;
-  } catch (const std::exception & e) {
-    RCLCPP_WARN(get_logger(), "Rosbag storage fault clear failed, retrying: %s", e.what());
-  }
   post_retention_reapply();
   return missing.size();
 }

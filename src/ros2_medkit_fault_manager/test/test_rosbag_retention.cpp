@@ -1786,11 +1786,16 @@ TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob)
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
   ASSERT_TRUE(worker.journal_unstored(bag));
-  EXPECT_FALSE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
   EXPECT_TRUE(storage.injected);
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_TRUE(worker.has_removal_retry(path, pending.front().removal_progress));
+  const auto next = (dir_ / "unrelated_after_marker_failure").string();
+  std::filesystem::create_directory(next);
+  worker.remember_directory(next, true);
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "UNRELATED"), RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved);
   std::filesystem::remove_all(storage.marker);
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));

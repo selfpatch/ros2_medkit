@@ -1067,6 +1067,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
     return !ec;
   }
   bool all_charged = true;
+  bool marker_cleanup_pending = false;
   for (std::filesystem::directory_iterator it(root_path, ec), end; !ec && it != end; it.increment(ec)) {
     const auto marker = it->path();
     const auto name = marker.filename().string();
@@ -1130,7 +1131,13 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         }
         if (!isolated) {
           // The original path is gone and no durable isolation owns it.
-          remove_unstored_journal(journal.row.file_path);
+          try {
+            remove_unstored_journal(journal.row.file_path);
+          } catch (const std::exception & e) {
+            marker_cleanup_pending = true;
+            core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                       "Cannot clear charged unstored recording journal '%s': %s", marker.c_str(), e.what());
+          }
           continue;
         }
       }
@@ -1178,7 +1185,13 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       }
       // Even if unlinking the marker or syncing its parent fails, the pending
       // removal already has an owner; never leave charged bytes without a job.
-      remove_unstored_journal(journal.row.file_path);
+      try {
+        remove_unstored_journal(journal.row.file_path);
+      } catch (const std::exception & e) {
+        marker_cleanup_pending = true;
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                   "Cannot clear charged unstored recording journal '%s': %s", marker.c_str(), e.what());
+      }
     } catch (const std::exception & e) {
       all_charged = false;
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover unstored recording journal '%s': %s",
@@ -1190,7 +1203,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot enumerate unstored recordings in '%s': %s",
                root_path.c_str(), ec.message().c_str());
   }
-  if (all_charged) {
+  if (all_charged && !marker_cleanup_pending) {
     std::lock_guard<std::mutex> lock(mutex_);
     journal_roots_.erase(root_path);
     if (journal_roots_.empty()) {
