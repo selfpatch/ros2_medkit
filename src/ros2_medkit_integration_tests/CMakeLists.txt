@@ -420,6 +420,8 @@ if(BUILD_TESTING)
     test_protected_mode 900
     # One gateway per case, each over TLS, plus a rate limit crossed with real requests.
     test_secure_profile 600
+    # Four ros2 param calls; on Humble a lost response costs one 50 s attempt (30 s plus two 10 s spins).
+    test_tls_floor_mtls 180
     test_rosbag_boundary_download 180
     test_rosbag_history_download 180
     test_grouping_entity_aggregation 300
