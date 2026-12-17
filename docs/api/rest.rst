@@ -3319,12 +3319,19 @@ Trigger Events (SSE Stream)
 
    .. code-block:: text
 
-      id: 1
+      id: 2873301455120
       data: {"timestamp":"2026-03-19T10:30:00.250Z","payload":{"data":{"data":85.5}}}
 
-   The id counts events on this connection from 1, and unlike the fault stream
-   this route does not read ``Last-Event-ID`` - so the id is a position within
-   one connection, not a replay cursor, and reconnecting restarts it at 1.
+   The id is the trigger's own sequence, not a count on this connection: it
+   starts at a random point for each trigger in each gateway run and goes up
+   by one per event delivered, on any connection. A stream opened without
+   ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a blank
+   line; no event fires in an ``EventSource``), ``n`` being the newest id
+   delivered, so a client has a cursor before the first event. A stream opened
+   with ``Last-Event-ID`` resumes only from that newest id. Any other id - one
+   from an earlier gateway run, or one below events a connection that dropped
+   had taken - starts the stream with an events-lost frame (below): events the
+   client never got are gone, so re-read the resource for its current value.
 
    A brief disconnect does not by itself lose events. Each trigger holds a
    queue of up to 100 pending events, filled as conditions fire whether or not
@@ -3333,12 +3340,14 @@ Trigger Events (SSE Stream)
 
    The queue is in memory and belongs to the trigger's lifetime, not to the
    connection, so anything that ends or resets the trigger takes the queue with
-   it. Known cases: overflow past 100 discards the oldest; a single-shot
+   it. Known cases: overflow past 100 discards the oldest (the stream then
+   sends an events-lost frame with the count); a single-shot
    trigger terminates on firing, after which its stream answers ``404``; the
    ``lifetime`` expiring discards the trigger's whole state; deleting the
    trigger, or restarting the gateway, does the same. Restart loses the queue
    even for a ``persistent`` trigger - persistence stores the trigger and its
-   last observed value, never its pending events. Treat the buffer as a
+   last observed value, never its pending events; a client reconnecting with
+   its old ``Last-Event-ID`` gets an events-lost frame. Treat the buffer as a
    convenience across a reconnect, not as a delivery guarantee; if you need
    one, poll the underlying resource rather than relying on the stream.
 
@@ -3354,14 +3363,32 @@ Trigger Events (SSE Stream)
    - ``timestamp`` (string) - ISO 8601 timestamp of when the event was generated
    - ``payload`` (object) - The observed resource's value at the moment the
      condition fired - the whole value, not the ``path`` sub-document the
-     condition was evaluated against
+     condition was evaluated against. Absent when ``error`` is present.
+   - ``error`` (object) - Events were lost. Absent when ``payload`` is
+     present. ``error_code`` is ``vendor-error``, ``vendor_code``
+     ``x-medkit-events-lost``, and ``message`` says how: the queue overflowed
+     (with the count), the ``Last-Event-ID`` is not the newest id, or another
+     connection on the same trigger took events. The frame has no ``id:`` and
+     the stream stays open.
 
-   There is no ``error`` member. A trigger frame exists only because a
-   condition fired, so there is no failed-evaluation case to report; a
-   resource that cannot be read simply produces no frame. The *cyclic
-   subscription* stream is the one that reports a failed sample inline - see
-   ``SubscriptionEventFrame`` - and the two are easy to confuse because they
-   are otherwise the same shape.
+   The queue belongs to the trigger, so each event goes to one connection.
+   Two connections on one trigger split its events, and so can a client and
+   the handler of its own connection that dropped but has not yet noticed (up
+   to the 15 s keepalive). Ids are consecutive, so a connection that misses
+   one gets an events-lost frame with the count before the next event.
+
+   .. code-block:: text
+
+      data: {"timestamp":"2026-03-19T10:31:00.000Z","error":{"error_code":"vendor-error","vendor_code":"x-medkit-events-lost","message":"5 event(s) lost: more fired than the 100 the queue holds before the client read them."}}
+
+   A condition that fired gives a ``payload`` frame; a resource that cannot
+   be read simply produces no frame. The *cyclic subscription* stream reports
+   a failed sample inline instead - see ``SubscriptionEventFrame``.
+
+   Breaking changes: the ``id:`` no longer counts from 1 on each connection
+   (it is the trigger's sequence, from a random start); the route now reads
+   ``Last-Event-ID``; a stream opened without it starts with an id-only block;
+   and a frame can now carry ``error`` instead of ``payload``.
 
    The stream closes when:
 
@@ -4226,6 +4253,12 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
      - A cyclic subscription's sampler could not read the resource on this
        tick. Delivered inside the SSE frame's ``error`` object, never as an
        HTTP status; the stream stays open and the next tick is retried.
+   * - ``x-medkit-events-lost``
+     - n/a
+     - A trigger event stream lost events: its queue overflowed, or the
+       client's ``Last-Event-ID`` is not the newest id. Delivered inside the
+       SSE frame's ``error`` object, never as an HTTP status; the stream stays
+       open. Re-read the resource for its current value.
    * - ``x-medkit-cold-wait-cap-exceeded``
      - 503
      - Too many concurrent /data callers are waiting on cold (publisher-but-no-data)
@@ -4661,7 +4694,15 @@ Other extensions beyond SOVD:
   so consumers can hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly
   without enumerating entities - that address serves the fault's newest recording. To reach an
   older one, list ``/bulk-data/rosbags`` and use the descriptor ``id``. Resolution is snapshotted at event arrival; the entire
-  ``x-medkit`` object is omitted when no entity can be resolved.
+  ``x-medkit`` object is omitted when no entity can be resolved. Each gateway run starts
+  numbering events at a random id, so a run does not know an id from an earlier one. When
+  the stream cannot resume from ``Last-Event-ID`` (the id was not issued by this run, or the
+  events after it were evicted), the first frame is a ``stream_reset`` event with an empty
+  ``fault`` and a ``reason`` (``id_unknown`` or ``events_evicted``): events were lost, so
+  re-read ``GET /faults``. What is still buffered after the loss is replayed after it. A
+  stream opened without ``Last-Event-ID`` starts with an id-only block, so a client that
+  then gets only keepalives still has a cursor to reconnect with.
+  Breaking changes: event ids are no longer 1, 2, 3 from each start: each run starts at a random id in [1, 2^52], so an id is not comparable with one from an earlier run; a ``Last-Event-ID`` above the newest id issued, which the stream used to treat as caught up, now gets ``stream_reset``; ``stream_reset`` is a new event type whose ``fault`` is empty; and a stream opened without ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a blank line), which fires no event in an ``EventSource``.
 - ``/health`` - Health check with discovery pipeline diagnostics
 - ``/version-info`` - Gateway version information
 - ``/docs`` - OpenAPI capability description
@@ -4807,7 +4848,11 @@ is open only while a client is attached, because it holds one SSE client slot
 on each peer and ``sse.max_clients`` defaults to 2. Replay via
 ``Last-Event-ID`` covers this gateway's own ids: two peers number their events
 independently, so a reconnecting client resumes from what the aggregator has
-buffered rather than from each peer's own history. A request carrying
+buffered rather than from each peer's own history. A ``stream_reset`` a peer
+sends (it restarted, so the relay's cursor was unknown to it) is relayed like
+its fault events, with ``x-medkit.peer``: that peer's events were lost, so
+re-read ``GET /faults``. It is buffered, so it can arrive mid-stream or in a
+later replay, and its ``reason`` describes the peer's stream. A request carrying
 ``X-Medkit-No-Fan-Out`` is served from the local graph only, which is what
 stops a chain of aggregating gateways relaying one event round the loop.
 

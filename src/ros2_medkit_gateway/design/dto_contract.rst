@@ -1032,18 +1032,22 @@ remain compile-time-checked at their boundary.
        - Built by
        - Shape
      * - ``TriggerEventFrame``
-       - ``TriggerManager``
-       - ``{timestamp, payload}``; no error branch, because a frame exists only
-         when the condition fired
+       - ``TriggerManager``, ``TriggerManager::events_lost_frame``
+       - ``{timestamp, payload | error}``; ``error`` (vendor_code
+         ``x-medkit-events-lost``) only reports lost events, since a payload
+         frame exists only when the condition fired
      * - ``SubscriptionEventFrame``
        - ``SubscriptionTransportProvider::make_sse_stream``
        - ``{timestamp, payload | error}``; a failed sample reports and the
          stream stays open
      * - ``FaultStreamEvent``
-       - ``SSEFaultHandler::format_sse_event``
-       - ``{event_type, fault, timestamp, x-medkit?}``; no ``payload`` key at
-         all, and ``timestamp`` is epoch seconds where the other two send an
-         ISO 8601 string
+       - ``SSEFaultHandler::format_sse_event``,
+         ``SSEFaultHandler::format_reset_frame``
+       - ``{event_type, fault, timestamp, x-medkit?, reason?}``; no ``payload``
+         key at all, and ``timestamp`` is epoch seconds where the other two
+         send an ISO 8601 string. ``reason`` (``id_unknown`` or
+         ``events_evicted``) only on a ``stream_reset``, whose ``fault`` is
+         empty
 
   A schema against ``text/event-stream`` is legitimate because a ``data:``
   field *is* a JSON document. ``response()`` decides that per media type

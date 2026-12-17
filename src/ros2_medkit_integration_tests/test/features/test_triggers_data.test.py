@@ -325,6 +325,74 @@ class TestTriggersData(GatewayTestCase):
             self.assertIn('timestamp', event, 'EventEnvelope must have timestamp')
             self.assertIn('payload', event, 'EventEnvelope must have payload')
 
+    def _read_stream_lines(self, events_url, headers, want_data_lines):
+        """Read the stream's lines until want_data_lines `data:` lines arrived."""
+        lines = []
+        data_lines = 0
+        with requests.get(events_url, headers=headers, stream=True,
+                          timeout=20) as resp:
+            self.assertEqual(resp.status_code, 200)
+            for line in resp.iter_lines(decode_unicode=True):
+                lines.append(line)
+                if line.startswith('data: '):
+                    data_lines += 1
+                    if data_lines >= want_data_lines:
+                        break
+        return lines
+
+    def test_11b_sse_stream_ids_resume_and_report_lost_events(self):
+        """Stream ids carry across connections; a lost cursor is reported.
+
+        With no Last-Event-ID the stream opens with an id-only block, so a
+        client has a cursor before any event. Ids continue across
+        connections, and an id a connection skips comes with a lost frame.
+        An id this stream did not hand out last gets an
+        `x-medkit-events-lost` error frame first: here an older id of this
+        run; after a restart, any id of the earlier run (each trigger draws a
+        new random start, see test_trigger_manager).
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = (
+            f'{self.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
+        )
+
+        lines = self._read_stream_lines(events_url, {}, 1)
+        self.assertRegex(lines[0], r'^id: \d+$', lines)
+        self.assertEqual(lines[1], '', f'the id block must carry no data: {lines}')
+        event_ids = [int(line[4:]) for line in lines[2:] if line.startswith('id: ')]
+        self.assertEqual(event_ids, [int(lines[0][4:]) + 1], lines)
+
+        # Ids continue the trigger's sequence on a new connection. The closed
+        # connection's handler may still take an event before it sees the
+        # close; that event is gone, and the new connection must say so: its
+        # first event is the next id, or a lost frame comes before it.
+        resumed = self._read_stream_lines(
+            events_url, {'Last-Event-ID': str(event_ids[-1])}, 2)
+        first_id_at = next(i for i, line in enumerate(resumed) if line.startswith('id: '))
+        first_id = int(resumed[first_id_at][4:])
+        self.assertGreater(first_id, event_ids[-1], resumed)
+        if first_id != event_ids[-1] + 1:
+            before = [json.loads(line[6:]) for line in resumed[:first_id_at]
+                      if line.startswith('data: ')]
+            self.assertTrue(
+                any(f.get('error', {}).get('vendor_code') == 'x-medkit-events-lost'
+                    for f in before),
+                f'id {first_id} skipped {first_id - event_ids[-1] - 1} event(s) '
+                f'with no lost frame before it: {resumed}')
+
+        # The first frame reports the stale cursor. The previous connection's
+        # handler may take one more event before it sees the close, so a gap
+        # report can come next; an event follows either way.
+        lost = self._read_stream_lines(
+            events_url, {'Last-Event-ID': str(event_ids[-1] - 1)}, 3)
+        frames = [json.loads(line[6:]) for line in lost if line.startswith('data: ')]
+        self.assertNotIn('payload', frames[0], lost)
+        self.assertEqual(frames[0]['error']['error_code'], 'vendor-error', lost)
+        self.assertEqual(frames[0]['error']['vendor_code'], 'x-medkit-events-lost', lost)
+        self.assertIn('Last-Event-ID', frames[0]['error']['message'], lost)
+        self.assertTrue(any('payload' in f for f in frames[1:]), lost)
+
     # @verifies REQ_INTEROP_032
     # @verifies REQ_INTEROP_097
     def test_12_sse_stream_closes_on_trigger_delete(self):

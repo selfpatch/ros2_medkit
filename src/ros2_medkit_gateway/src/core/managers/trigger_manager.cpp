@@ -20,6 +20,7 @@
 #include <sstream>
 #include <utility>
 
+#include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/managers/log_manager.hpp"
 
 namespace ros2_medkit_gateway {
@@ -732,6 +733,14 @@ bool TriggerManager::is_active(const std::string & trigger_id) {
 }
 
 std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::string & trigger_id) {
+  auto event = consume_stream_event(trigger_id);
+  if (!event) {
+    return std::nullopt;
+  }
+  return std::move(event->frame);
+}
+
+std::optional<TriggerManager::StreamEvent> TriggerManager::consume_stream_event(const std::string & trigger_id) {
   std::shared_ptr<TriggerState> state;
   {
     std::lock_guard<std::mutex> lock(triggers_mutex_);
@@ -747,9 +756,46 @@ std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::s
     return std::nullopt;
   }
 
-  auto event = std::move(state->pending_events.front());
+  StreamEvent event{++state->newest_stream_id, std::move(state->pending_events.front())};
   state->pending_events.pop_front();
   return event;
+}
+
+std::optional<uint64_t> TriggerManager::newest_stream_id(const std::string & trigger_id) {
+  std::shared_ptr<TriggerState> state;
+  {
+    std::lock_guard<std::mutex> lock(triggers_mutex_);
+    auto it = triggers_.find(trigger_id);
+    if (it == triggers_.end()) {
+      return std::nullopt;
+    }
+    state = it->second;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  return state->newest_stream_id;
+}
+
+nlohmann::json TriggerManager::events_lost_frame(const std::string & message) {
+  nlohmann::json frame;
+  frame["timestamp"] = to_iso8601(std::chrono::system_clock::now());
+  frame["error"] = {{"error_code", ERR_VENDOR_ERROR}, {"vendor_code", ERR_X_MEDKIT_EVENTS_LOST}, {"message", message}};
+  return frame;
+}
+
+uint64_t TriggerManager::take_lost_events(const std::string & trigger_id) {
+  std::shared_ptr<TriggerState> state;
+  {
+    std::lock_guard<std::mutex> lock(triggers_mutex_);
+    auto it = triggers_.find(trigger_id);
+    if (it == triggers_.end()) {
+      return 0;
+    }
+    state = it->second;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  const uint64_t lost = state->lost_events;
+  state->lost_events = 0;
+  return lost;
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +1143,8 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
       state->pending_events.push_back(std::move(envelope));
       if (state->pending_events.size() > TriggerState::kMaxPendingEvents) {
         state->pending_events.pop_front();
+        // Counted, so the stream tells its client instead of a silent gap.
+        ++state->lost_events;
       }
 
       // I6 fix: capture data under lock, then release before doing I/O.

@@ -107,7 +107,7 @@ readable descriptor a reason that says "read-only" answers 403. The same holds f
 - `GET /api/v1/{entity}/{id}/triggers/{trigger_id}` - Get trigger details
 - `PUT /api/v1/{entity}/{id}/triggers/{trigger_id}` - Update trigger conditions
 - `DELETE /api/v1/{entity}/{id}/triggers/{trigger_id}` - Delete a trigger
-- `GET /api/v1/{entity}/{id}/triggers/{trigger_id}/events` - SSE stream of trigger events
+- `GET /api/v1/{entity}/{id}/triggers/{trigger_id}/events` - SSE stream of trigger events. Ids are the trigger's own sequence (random start per run); a stream without `Last-Event-ID` opens with an id-only block, and lost events (queue overflow past 100, or a `Last-Event-ID` that is not the newest id, e.g. after a restart) get a frame whose `error.vendor_code` is `x-medkit-events-lost`. Breaking changes: ids no longer count from 1 per connection, the route reads `Last-Event-ID`, and a frame can carry `error` instead of `payload`.
 
 ### Fault-Trigger Endpoints (threshold rules)
 
@@ -1117,6 +1117,7 @@ Real-time fault event stream using Server-Sent Events (SSE). Clients receive ins
 - `fault_confirmed` - Fault transitioned to CONFIRMED status
 - `fault_updated` - Fault data changed without a status transition (`last_occurred`, severity, reporting sources). Not `occurrence_count`, which only changes on an occurrence edge
 - `fault_cleared` - Fault ended: cleared via ClearFault service, or auto-healed by PASSED events (check `fault.status` for `CLEARED` vs `HEALED`)
+- `stream_reset` - The stream could not resume from the client's `Last-Event-ID`; re-read `GET /api/v1/faults` (see Reconnection below)
 
 **Example:**
 ```bash
@@ -1127,11 +1128,11 @@ curl -N http://localhost:8080/api/v1/faults/stream
 ```
 :keepalive
 
-id: 1
+id: 1765432100000001
 event: fault_confirmed
 data: {"event_type":"fault_confirmed","fault":{"fault_code":"MOTOR_OVERHEAT",...},"timestamp":1735830000.123,"x-medkit":{"entity_type":"apps","entity_id":"motor_controller"}}
 
-id: 2
+id: 1765432100000002
 event: fault_cleared
 data: {"event_type":"fault_cleared","fault":{"fault_code":"MOTOR_OVERHEAT",...},"timestamp":1735830060.456,"x-medkit":{"entity_type":"apps","entity_id":"motor_controller"}}
 ```
@@ -1147,10 +1148,12 @@ data: {"event_type":"fault_cleared","fault":{"fault_code":"MOTOR_OVERHEAT",...},
 
 **Reconnection with Last-Event-ID:**
 ```bash
-curl -N -H "Last-Event-ID: 5" http://localhost:8080/api/v1/faults/stream
+curl -N -H "Last-Event-ID: 3801776051205" http://localhost:8080/api/v1/faults/stream
 ```
 
-This replays any buffered events with ID > 5, then continues streaming new events. Replayed `id` sequences may contain holes (e.g. 41, 43, 44) where buffer eviction removed superseded events; ids are monotonically increasing but never guaranteed contiguous. A `Last-Event-ID` beyond the newest issued id is treated as "caught up": the client receives only events published after it connected.
+This replays any buffered events with an id above 3801776051205, then continues streaming new events. Replayed `id` sequences may contain holes (e.g. 3801776051241, 3801776051243, 3801776051244) where buffer eviction removed superseded events; ids increase within a run but are never guaranteed contiguous. Each run starts numbering at a random id in [1, 2^52] (below 2^53, so JavaScript reads ids exactly), so a run does not know an id from an earlier one. When the stream cannot resume from `Last-Event-ID` - the id was not issued by this run (the gateway restarted, or the id is bogus) or the events after it were evicted from the buffer - the first frame is a `stream_reset` event with an empty `fault` and a `reason` of `id_unknown` or `events_evicted`. Events the client never received are gone, so its view of the faults is out of date: re-read `GET /api/v1/faults`. The frames after the reset replay what is still buffered after the newest lost event (for example the faults that confirmed after a restart), and the reset's `id` is a cursor the gateway can resume from. Without a `Last-Event-ID` header the whole buffer is replayed, after an id-only block (`id: <n>` and a blank line; it fires no event in an `EventSource`) whose `n` is the id just before the first replayed frame, or the newest id when the buffer is empty. A client that then gets only keepalives still has a cursor, so its reconnect after a gateway restart gets the `stream_reset` rather than a silent empty replay. On an aggregating gateway a peer's own `stream_reset` (that peer restarted) is relayed with `x-medkit.peer`; it can arrive mid-stream or in a later replay, and means that peer's events were lost: re-read `GET /api/v1/faults`.
+
+Breaking changes: event ids are no longer 1, 2, 3 from each start: each run starts at a random id in [1, 2^52], so an id is not comparable with one from an earlier run; a `Last-Event-ID` above the newest id issued, which the stream used to treat as caught up, now gets `stream_reset`; `stream_reset` is a new event type whose `fault` is empty; and a stream opened without `Last-Event-ID` starts with an id-only block (`id: <n>` and a blank line), which fires no event in an `EventSource`.
 
 #### GET /api/v1/components/{component_id}/faults
 

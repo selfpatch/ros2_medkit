@@ -857,7 +857,11 @@ std::string ActionStatusBridgeNode::fault_code_for(const std::string & action_na
 
 void ActionStatusBridgeTestAccess::add_watched(const std::string & action_name) {
   // nullptr subscription is sufficient: prune keys off the topic name only.
-  node_->subs_.emplace(action_name + kStatusSuffix, nullptr);
+  // Under subs_mutex_ like every other write: the graph watch thread reads subs_.
+  {
+    std::lock_guard<std::mutex> subs_lock(node_->subs_mutex_);
+    node_->subs_.emplace(action_name + kStatusSuffix, nullptr);
+  }
   std::lock_guard<std::mutex> lock(node_->state_mutex_);
   node_->last_reported_state_[action_name] = ActionStatusBridgeNode::ActionState::kFailed;
 }

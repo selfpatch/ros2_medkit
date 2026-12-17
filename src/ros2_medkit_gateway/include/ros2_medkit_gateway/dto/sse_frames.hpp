@@ -75,13 +75,17 @@ inline constexpr std::string_view dto_name<SubscriptionEventFrame> = "Subscripti
 // Built by TriggerManager (core/managers/trigger_manager.cpp), drained by
 // TriggerHandlers::sse_trigger_events.
 //
-// No `error` member, unlike the subscription frame: a trigger frame is only
-// produced when the condition fired, so there is no failed-sample case to
-// report. An idle stream sends `:keepalive` comment lines instead.
+// Exactly one of `payload` / `error` is present per frame. A fired condition
+// gives `payload`. `error` reports lost events (vendor_code
+// `x-medkit-events-lost`; built by TriggerManager::events_lost_frame, sent by
+// TriggerHandlers::sse_trigger_events): the pending queue overflowed, the
+// client's Last-Event-ID is not the newest event of this trigger's stream (a
+// gateway restart), or another connection on the trigger took events. An idle stream sends `:keepalive` comment lines.
 // -----------------------------------------------------------------------------
 struct TriggerEventFrame {
   std::string timestamp;
-  nlohmann::json payload;
+  std::optional<nlohmann::json> payload;
+  std::optional<GenericError> error;
 };
 
 template <>
@@ -89,7 +93,13 @@ inline constexpr auto dto_fields<TriggerEventFrame> =
     std::make_tuple(field("timestamp", &TriggerEventFrame::timestamp, "Fire time, ISO 8601 UTC."),
                     field("payload", &TriggerEventFrame::payload,
                           "The observed resource's value at the moment the condition fired - the whole value, not the "
-                          "`path` sub-document the condition was evaluated against."));
+                          "`path` sub-document the condition was evaluated against. Absent when `error` is present."),
+                    field("error", &TriggerEventFrame::error,
+                          "Events were lost. Absent when `payload` is present. `error_code` is `vendor-error`, "
+                          "`vendor_code` `x-medkit-events-lost`, and `message` says how: more events fired than the "
+                          "queue holds before the client read them, or the client's Last-Event-ID is not the newest "
+                          "event of this trigger's stream (the gateway restarted, or a connection that dropped had "
+                          "taken them). The frame has no `id:`; the stream stays open."));
 
 template <>
 inline constexpr std::string_view dto_name<TriggerEventFrame> = "TriggerEventFrame";
@@ -131,22 +141,30 @@ struct FaultStreamEvent {
   nlohmann::json fault;
   double timestamp{0.0};
   std::optional<FaultStreamXMedkit> x_medkit;  // wire key: "x-medkit"
+  std::optional<std::string> reason;
 };
 
 template <>
 inline constexpr auto dto_fields<FaultStreamEvent> = std::make_tuple(
     field("event_type", &FaultStreamEvent::event_type,
           "What happened to the fault. Also sent as the frame's SSE `event:` field, so a client can "
-          "subscribe per type."),
+          "subscribe per type. `stream_reset` means the stream could not resume from the client's "
+          "`Last-Event-ID` and events were lost: re-read `GET /faults`. The frames that follow replay what "
+          "is still buffered. On an aggregator a peer's own `stream_reset` is relayed too, with "
+          "`x-medkit.peer`, and can arrive mid-stream: that peer's events were lost."),
     field("fault", &FaultStreamEvent::fault,
           "The fault, in the flat `FaultListItem` shape the fault list uses (fault_code, severity, status, "
-          "reporting_sources, ...)."),
+          "reporting_sources, ...). Empty in a `stream_reset` frame."),
     field("timestamp", &FaultStreamEvent::timestamp,
           "Event time as seconds since the Unix epoch, with nanosecond precision in the fraction. Note this "
           "is a number, where the subscription and trigger frames send an ISO 8601 string."),
     field("x-medkit", &FaultStreamEvent::x_medkit,
           "Where to fetch this fault's bulk-data. Absent when the reporting source resolves to no known "
-          "entity."));
+          "entity."),
+    field("reason", &FaultStreamEvent::reason,
+          "Only in a `stream_reset` frame. `id_unknown`: the id was not issued by this gateway run "
+          "(it restarted, or the id is bogus). `events_evicted`: the events after it are no longer "
+          "buffered. In a reset relayed from a peer, both describe that peer's stream."));
 
 template <>
 inline constexpr std::string_view dto_name<FaultStreamEvent> = "FaultStreamEvent";

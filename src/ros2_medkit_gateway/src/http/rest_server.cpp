@@ -1561,10 +1561,19 @@ void RESTServer::setup_routes() {
           .summary(std::string("SSE events stream for trigger on ") + et.singular)
           .description(std::string("Server-Sent Events stream for trigger notifications on this ") + et.singular +
                        ". Each frame's `data:` field is a TriggerEventFrame. An idle stream sends "
-                       "`:keepalive` comment lines every 15s, which carry no JSON.")
-          // The frame TriggerManager builds - {timestamp, payload}, no error
-          // branch, unlike the subscription stream beside it.
+                       "`:keepalive` comment lines every 15s, which carry no JSON. The `id:` is the "
+                       "trigger's own sequence from a random start; a stream opened without "
+                       "`Last-Event-ID` starts with an id-only block. Lost events (queue overflow, or a "
+                       "`Last-Event-ID` that is not the newest id, or events another connection on the trigger "
+                       "took) are reported by a frame whose `error` has vendor_code `x-medkit-events-lost`.")
+          // {timestamp, payload | error}: TriggerManager builds both frames
+          // (events_lost_frame for the error one); TriggerHandlers sends them.
           .success_schema<dto::TriggerEventFrame>()
+          .header_param("Last-Event-ID",
+                        "Id of the last frame the client received. The stream resumes if it is the newest id "
+                        "delivered; any other id gets an `x-medkit-events-lost` frame first. Omit to start "
+                        "with an id-only block that gives the client its cursor.",
+                        /*required=*/false)
           // TriggerHandlers::sse_trigger_events answers 503 once the SSE
           // client limit is reached. The recorder cannot reach it: the fixture
           // never opens enough concurrent streams.
@@ -2285,7 +2294,12 @@ void RESTServer::setup_routes() {
       .description(
           "Server-Sent Events stream for real-time fault notifications. Each frame's `data:` field is a "
           "FaultStreamEvent, and the frame also carries `id:` (a monotonic event id) and `event:` (the "
-          "event type), so a client can resume after a drop rather than restart.")
+          "event type), so a client can resume after a drop rather than restart. Each gateway run starts "
+          "its ids at a random point, so it does not know an id from an earlier run. When the stream "
+          "cannot resume from `Last-Event-ID` (a restart, or the events after it were evicted), the first "
+          "frame is `stream_reset`: events were lost, so re-read `GET /faults`. What is still buffered "
+          "after the loss is replayed after it. A stream opened without `Last-Event-ID` starts with an "
+          "id-only block (`id:` and a blank line, no event), so the client has a cursor from the start.")
       // SSEFaultHandler::format_sse_event's shape - a third one, with no
       // `payload` key at all.
       .success_schema<dto::FaultStreamEvent>()
@@ -2295,7 +2309,8 @@ void RESTServer::setup_routes() {
       // gaps or duplicates - it is the only reason the `id:` field is there.
       .header_param("Last-Event-ID",
                     "Id of the last frame the client received. The stream resumes after it, replaying "
-                    "whatever is still buffered. Omit to start from the next new event.",
+                    "whatever is still buffered. Omit to replay the whole buffer. An id the stream cannot "
+                    "resume from gets a `stream_reset` frame, then what is still buffered after the loss.",
                     /*required=*/false)
       .operation_id("streamFaults");
 

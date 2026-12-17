@@ -30,6 +30,7 @@
 #include "ros2_medkit_gateway/core/faults/freeze_frame_source.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
+#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
@@ -537,6 +538,33 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
   auto & mgr = trigger_mgr_;
   auto tracker = client_tracker_;
 
+  // Ids are the trigger's stream ids (TriggerManager::consume_stream_event),
+  // not a per-connection count, so a reconnect can be checked. A client that
+  // sends Last-Event-ID resumes only if it is the newest id handed out: an id
+  // from an earlier run, or below events a dropped connection consumed,
+  // means events it never got are gone, and it is told so first. A client
+  // that sends none gets an id-only block (no event fires in an EventSource),
+  // so a quiet trigger still leaves it a cursor to reconnect with.
+  std::string opening_frame;
+  // The id this connection's client holds once the opening frame is through:
+  // the newest id either way, since a client told of a loss resumes from now.
+  uint64_t last_sent = 0;
+  if (auto newest = mgr.newest_stream_id(trigger_id)) {
+    last_sent = *newest;
+    const auto header = req.header("Last-Event-ID");
+    if (!header) {
+      opening_frame = "id: " + std::to_string(*newest) + "\n\n";
+    } else if (parse_last_event_id(*header) != *newest) {
+      opening_frame = "data: " +
+                      TriggerManager::events_lost_frame(
+                          "Events may have been lost: Last-Event-ID '" + *header +
+                          "' is not the newest event of this trigger's stream (the gateway restarted, or a "
+                          "connection that dropped had taken them). Re-read the resource for its current value.")
+                          .dump() +
+                      "\n\n";
+    }
+  }
+
   // The SseStream's next_event closure is invoked once per cpp-httplib chunked
   // content tick. We keep the loop semantics of the legacy implementation:
   // wait for an event up to the keepalive timeout, then either write a
@@ -552,10 +580,17 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
   });
 
   http::SseStream stream;
-  stream.next_event = [&mgr, tid = trigger_id, tracker_guard,
-                       sse_event_counter = static_cast<std::uint64_t>(0)](httplib::DataSink & sink) mutable -> bool {
+  stream.next_event = [&mgr, tid = trigger_id, tracker_guard, opening_frame = std::move(opening_frame),
+                       last_sent](httplib::DataSink & sink) mutable -> bool {
     if (!mgr.is_active(tid)) {
       return false;
+    }
+
+    if (!opening_frame.empty()) {
+      if (!sink.write(opening_frame.data(), opening_frame.size())) {
+        return false;
+      }
+      opening_frame.clear();
     }
 
     // Wait for event or timeout (15 seconds for keepalive).
@@ -572,16 +607,54 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
       return sink.write(":keepalive\n\n", 12);
     }
 
+    // Events lost to a full queue. No id: a lost frame does not move the
+    // client's cursor.
+    auto report_overflow = [&mgr, &tid, &sink]() {
+      const uint64_t lost = mgr.take_lost_events(tid);
+      if (lost == 0) {
+        return true;
+      }
+      const std::string frame =
+          "data: " +
+          TriggerManager::events_lost_frame(std::to_string(lost) + " event(s) lost: more fired than the " +
+                                            std::to_string(TriggerManager::kMaxPendingEventsPerTrigger) +
+                                            " the queue holds before the client read them.")
+              .dump() +
+          "\n\n";
+      return sink.write(frame.data(), frame.size());
+    };
+
     // Drain all pending events per wakeup (C2 fix: bounded queue can
     // accumulate multiple events between wakeups for multishot triggers).
-    while (auto event = mgr.consume_pending_event(tid)) {
-      ++sse_event_counter;
-      std::string frame = "id: " + std::to_string(sse_event_counter) + "\n" + "data: " + event->dump() + "\n\n";
+    // The overflow is checked before and after: one that lands during the
+    // drain is reported on this wakeup, not the next.
+    if (!report_overflow()) {
+      return false;
+    }
+    while (auto event = mgr.consume_stream_event(tid)) {
+      // The queue is the trigger's, not this connection's: another connection
+      // on the same trigger - a second client, or the handler of one that
+      // dropped and has not yet seen the close - takes events too, and one
+      // taken by a closed connection is gone. Ids are consecutive, so a gap
+      // is exactly what this client missed: tell it.
+      if (event->id != last_sent + 1) {
+        const std::string lost_frame =
+            "data: " +
+            TriggerManager::events_lost_frame(std::to_string(event->id - last_sent - 1) +
+                                              " event(s) lost: another connection on this trigger took them.")
+                .dump() +
+            "\n\n";
+        if (!sink.write(lost_frame.data(), lost_frame.size())) {
+          return false;
+        }
+      }
+      last_sent = event->id;
+      std::string frame = "id: " + std::to_string(event->id) + "\n" + "data: " + event->frame.dump() + "\n\n";
       if (!sink.write(frame.c_str(), frame.size())) {
         return false;
       }
     }
-    return true;
+    return report_overflow();
   };
 
   return stream;
