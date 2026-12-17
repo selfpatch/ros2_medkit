@@ -135,6 +135,44 @@ class TestRosbagStatusActions(RetentionCase):
         self.assertEqual(len(fresh), 1, fresh)
         return os.path.join(self.storage, fresh[0])
 
+    def test_detached_postroll_bag_stays_pending_after_failed_discard(self):
+        """Clear and heal detach the last code, but failed unlink must remain charged."""
+        cases = {
+            'clear': ({'snapshots.rosbag.auto_cleanup': False,
+                       **rules({'defaults.on_cleared': 'delete'})},
+                      lambda: self.assertTrue(self.client.clear('DETACHED').success)),
+            'heal': ({**HEALING, **rules({'defaults.on_healed': 'delete'})},
+                     lambda: self.heal('DETACHED')),
+        }
+        for action, (params, detach) in cases.items():
+            with self.subTest(action):
+                self.new_scratch()
+                with self.fm_run(without_permission_override=True,
+                                 **{'snapshots.rosbag.duration_after_sec': 3.0,
+                                    **params}) as fm:
+                    path = self.open_window(fm, 'DETACHED')
+                    child = os.path.join(path, 'held')
+                    os.mkdir(child)
+                    with open(os.path.join(child, 'data'), 'wb') as handle:
+                        handle.write(b'keep')
+                    os.chmod(child, 0o555)
+                    self.addCleanup(lambda p=child: os.chmod(p, 0o755)
+                                    if os.path.isdir(p) else None)
+                    detach()
+                    self.assertIsNotNone(
+                        fm.wait_line('could not be discarded after all its faults cleared'),
+                        fm.output()[-3000:])
+                    self.assertEqual(self.row_paths('DETACHED'), [path])
+                    self.assertFalse(self.client.get_rosbag('DETACHED').success)
+                    listing = self.client.list_rosbags(all_recordings=True)
+                    self.assertTrue(listing.success, listing.error_message)
+                    self.assertNotIn(os.path.basename(path), listing.recording_ids)
+                os.chmod(child, 0o755)
+                with self.fm_run() as fm:
+                    self.assertTrue(poll(lambda: not self.row_paths('DETACHED')),
+                                    fm.output()[-3000:])
+                    self.assertFalse(os.path.exists(path))
+
     def assert_window_open(self, fm, code, mark):
         self.assertEqual(fm.count_lines(WINDOW_CLOSED.format(code), since=mark), 0,
                          'the post-fault window closed too early:\n' + fm.output()[-3000:])

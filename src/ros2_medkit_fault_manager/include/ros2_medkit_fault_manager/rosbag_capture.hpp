@@ -378,6 +378,8 @@ class RosbagCapture {
     std::string bag_path;
     /// Empty when the primary fault was cleared during the post-roll.
     std::string fault_code;
+    /// Original code for a pending row when every fault detaches before store.
+    std::string origin_fault_code;
     std::set<std::string> attached_fault_codes;
     /// Per code of the recording, the delete generation it read at its latest confirmation.
     core::DeleteGenerations delete_generations;
@@ -425,7 +427,7 @@ class RosbagCapture {
   ///
   /// @return True when the rows are known to be durable.
   bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
-                                 const core::DeleteGenerations & joined);
+                                 const core::DeleteGenerations & joined, const RosbagFileInfo & pending_fallback);
 
   /// Start the post-fault window: re-arm the timer, creating it the first time.
   ///
@@ -539,6 +541,7 @@ class RosbagCapture {
 
   /// Post-fault recording state
   std::string current_fault_code_;
+  std::string current_origin_fault_code_;
   std::string current_bag_path_;
   /// Faults confirmed while the post-roll was already running. They share the
   /// recording window (one root cause, one burst), so each gets a metadata row

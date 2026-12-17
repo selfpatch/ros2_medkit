@@ -1645,8 +1645,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   size_t in_path = 0;        // recordings whose directory is in storage_path, found or not
   size_t found_in_path = 0;  // found directly in storage_path
   std::set<std::string> found_live_paths;
-  std::vector<std::string> missing;    // proven gone
-  std::vector<std::string> not_found;  // gone or not looked up
+  std::vector<std::string> missing;         // proven gone
+  std::vector<std::string> not_found;       // gone or not looked up
+  std::vector<std::string> not_found_live;  // only live rows need retention protection
   std::string first_failure;
   const auto storage_dir = std::filesystem::path(rosbag_storage_path_).lexically_normal() / "";
   for (const auto & [recording_id, path] : directories) {
@@ -1666,6 +1667,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       continue;
     }
     not_found.push_back(recording_id);
+    if (live_paths.count(path) != 0) {
+      not_found_live.push_back(recording_id);
+    }
     if (lookup == DirectoryLookup::kMissing || lookup == DirectoryLookup::kFound) {
       missing.push_back(recording_id);
     } else if (first_failure.empty()) {
@@ -1729,7 +1733,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     unavailable_store_id_new_ = id_saved_now;
     // A recording stored later is written under the path as it is and proves nothing.
     unavailable_recordings_.insert(not_found.begin(), not_found.end());
-    rosbag_retention_->protect_recordings({not_found.begin(), not_found.end()});
+    // Pending bags use their saved directory identity to decide hidden quota.
+    // Protecting them as live rows would exempt a visible, unbound pending bag.
+    rosbag_retention_->protect_recordings({not_found_live.begin(), not_found_live.end()});
     std::string reason = "no directory of its recordings exists";
     if (store_id) {
       reason = std::string(id_saved_now ? "no directory of its recordings exists and its store marker "

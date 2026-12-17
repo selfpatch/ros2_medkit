@@ -740,6 +740,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     {
       std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
       current_fault_code_ = fault_code;
+      current_origin_fault_code_ = fault_code;
       current_bag_path_ = bag_path;
       attached_fault_codes_.clear();
       recording_generations_ = {{fault_code, generation}};
@@ -797,7 +798,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     info.size_bytes = bag_size;
     info.created_at_ns = created_at_ns;
 
-    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}})) {
+    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}}, info)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
@@ -1772,10 +1773,11 @@ void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created
 }
 
 bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
-                                              const core::DeleteGenerations & joined) {
+                                              const core::DeleteGenerations & joined,
+                                              const RosbagFileInfo & pending_fallback) {
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
-  const auto pending_row = rows.empty() ? std::optional<RosbagFileInfo>{} : std::make_optional(rows.front());
+  const auto pending_row = rows.empty() ? pending_fallback : rows.front();
   retention_worker_->retry_removals();
   refresh_hidden_removals();
   auto outcome = retention_->store(std::move(rows), joined);
@@ -1784,14 +1786,11 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     retention_worker_->remove_recording(recording);
   }
 
-  enum class UnstoredRemoval { kRemoved, kPending, kNoRow, kInDoubt };
+  enum class UnstoredRemoval { kRemoved, kPending, kInDoubt };
   const auto remove_unstored = [&](core::RemovalReason reason) {
-    if (!pending_row) {
-      return UnstoredRemoval::kNoRow;
-    }
     RosbagChangeSet changes;
     changes.defer_removal = true;
-    changes.pending_insert.push_back(*pending_row);
+    changes.pending_insert.push_back(pending_row);
     try {
       const auto applied = storage_->apply_rosbag_changes(changes);
       if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), bag_path) ==
@@ -1808,8 +1807,8 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       RCLCPP_WARN(node_->get_logger(), "Could not stage recording '%s' for removal: %s", bag_path.c_str(), e.what());
       return UnstoredRemoval::kInDoubt;
     }
-    core::FreedRecording removal{bag_path, pending_row->recording_id, reason, ""};
-    return retention_worker_->remove_recording(removal) ? UnstoredRemoval::kRemoved : UnstoredRemoval::kPending;
+    core::FreedRecording removal{bag_path, pending_row.recording_id, reason, ""};
+    return retention_worker_->remove_recording(removal, false) ? UnstoredRemoval::kRemoved : UnstoredRemoval::kPending;
   };
 
   if (outcome.result == core::StoreResult::kAllFaultsCleared) {
@@ -1824,16 +1823,6 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       RCLCPP_WARN(node_->get_logger(),
                   "Bag file '%s' could not be discarded after all its faults cleared; removal is pending and charged",
                   bag_path.c_str());
-    } else if (removal == UnstoredRemoval::kNoRow) {
-      if (retention_worker_->discard_recording(bag_path)) {
-        RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
-                    bag_path.c_str());
-      } else {
-        RCLCPP_WARN(
-            node_->get_logger(),
-            "Bag file '%s' could not be discarded after all its faults cleared; it is unreachable and uncounted",
-            bag_path.c_str());
-      }
     }
     return false;
   }
@@ -1855,12 +1844,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                   "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
                   "Its partial directory remains pending and charged",
                   bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
-    } else if (removal == UnstoredRemoval::kNoRow && !retention_worker_->discard_recording(bag_path)) {
-      RCLCPP_WARN(node_->get_logger(),
-                  "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
-                  "It could not be removed; the directory stays unreachable and uncounted",
-                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
-    } else if (removal == UnstoredRemoval::kRemoved || removal == UnstoredRemoval::kNoRow) {
+    } else if (removal == UnstoredRemoval::kRemoved) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
                   "(%zu bytes): %s",
@@ -2154,6 +2138,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   std::set<std::string> attached;
   core::DeleteGenerations generations;
   std::string fault_code;
+  std::string origin_fault_code;
   std::string bag_path;
   int64_t started_at_ns = 0;
   double recording_span_sec = 0.0;
@@ -2172,6 +2157,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     attached.swap(attached_fault_codes_);
     generations.swap(recording_generations_);
     fault_code.swap(current_fault_code_);
+    origin_fault_code.swap(current_origin_fault_code_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
     // finalise opens its own recording the moment the guard drops, and would
@@ -2249,6 +2235,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   ClosedRecording recording;
   recording.bag_path = std::move(bag_path);
   recording.fault_code = std::move(fault_code);
+  recording.origin_fault_code = std::move(origin_fault_code);
   recording.attached_fault_codes = std::move(attached);
   recording.delete_generations = std::move(generations);
   recording.duration_sec = recording_span_sec;
@@ -2285,7 +2272,9 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
       rows.push_back(info);
     }
 
-    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations)) {
+    auto pending_fallback = info;
+    pending_fallback.fault_code = recording.origin_fault_code;
+    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations, pending_fallback)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file completed: %s (%.2f MB, %.1fs, %zu attached fault(s))",
                   bag_path.c_str(), static_cast<double>(bag_size) / (1024.0 * 1024.0), info.duration_sec,
                   recording.attached_fault_codes.size());

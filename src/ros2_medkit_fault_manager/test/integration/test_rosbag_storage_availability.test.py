@@ -652,6 +652,27 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
             self.wait_storage_fault('CLEARED')
 
+    def test_visible_unbound_pending_still_costs_quota_when_store_unavailable(self):
+        """A missing marker does not exempt a visible pending bag from the quota."""
+        with self.fm_run() as fm:
+            path = self.record(fm, 'PENDING', 2)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE rosbag_files SET removal_pending = 'pending' WHERE file_path = ?",
+                       (path,))
+        markers = store_markers(self.storage)
+        self.assertEqual(len(markers), 1)
+        os.remove(os.path.join(self.storage, STORE_MARKER_PREFIX + markers[0]))
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3,
+                            **rules({'fault_codes.NEW.over_quota': 'drop'})}) as fm:
+            self.assert_started_unavailable(fm, [('PENDING', path)])
+            mark = fm.mark()
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW').accepted)
+            self.assertIsNotNone(fm.wait_line("Not recording fault 'NEW'", since=mark),
+                                 fm.output()[-3000:])
+            self.assertFalse(self.row_paths('NEW'))
+            self.assertTrue(os.path.isdir(path))
+
     def test_pending_removal_under_mount_does_not_evict_on_returned_disk(self):
         """A blocked bare-mount recording belongs to the hidden filesystem after recovery."""
         rows = self.start_with_protected(2)
