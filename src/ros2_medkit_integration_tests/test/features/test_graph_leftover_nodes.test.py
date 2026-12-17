@@ -160,12 +160,20 @@ class TestGraphLeftoverNodes(unittest.TestCase):
                 f'{cls.after_hold.output()}')
         if _poll_app_listed(_app_id(AFTER_HOLD_FQN), APPEAR_TIMEOUT_SEC) is None:
             raise AssertionError(f'{AFTER_HOLD_FQN} runs but never appeared in GET /apps')
-        cls.after_hold.leave()
+        # Remove the node while its participant stays, and let the participant leave only
+        # once the gateway dropped the node. A departure with both at once can leave an
+        # entry of its own: the node's last discovery sample can reach the gateway after
+        # its participant left. With the participant still there, a later sample without
+        # the node replaces it.
+        if not cls.after_hold.remove_node(INJECTION_TIMEOUT_SEC):
+            raise AssertionError(
+                f'ghost_node_injector never removed {AFTER_HOLD_FQN}:\n{cls.after_hold.output()}')
         cls.after_hold_departed = _poll_app_listed(
             _app_id(AFTER_HOLD_FQN), LISTED_AFTER_OBSERVED_SEC + PROCESS_EXIT_TIMEOUT_SEC,
             listed=False)
         if cls.after_hold_departed is None:
-            raise AssertionError(f'{AFTER_HOLD_FQN} left, but GET /apps kept listing it')
+            raise AssertionError(f'{AFTER_HOLD_FQN} was removed, but GET /apps kept listing it')
+        cls.after_hold.leave()
 
     @classmethod
     def tearDownClass(cls):
