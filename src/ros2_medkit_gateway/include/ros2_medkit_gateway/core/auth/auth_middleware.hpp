@@ -23,6 +23,7 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
+#include "ros2_medkit_gateway/core/auth/caller_identity.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -46,6 +47,7 @@ struct AuthMiddlewareResult {
   int status_code{0};
   std::string error_body;
   std::string www_authenticate_header;
+  std::optional<CallerIdentity> caller;
 };
 
 /**

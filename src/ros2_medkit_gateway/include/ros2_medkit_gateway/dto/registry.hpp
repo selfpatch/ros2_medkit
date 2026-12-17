@@ -94,7 +94,7 @@ using AllDtos = std::tuple<
     AuthCredentials, AuthTokenResponse, AuthRevokeRequest, AuthRevokeResponse, OAuth2Error,
     // Health / Root domain DTOs
     HealthDiscoveryLinking, HealthDiscoveryRefresh, HealthDiscovery, HealthWarning, Health, VersionInfoVendor,
-    VersionInfoEntry, XMedkitVersionInfo, VersionInfo, RootCapabilities, RootAuth, RootTls, RootOverview,
+    VersionInfoEntry, XMedkitVersionInfo, VersionInfo, RootCapabilities, RootAuth, RootTls, RootOverview, HealthAudit,
     // Lifecycle domain DTOs
     LifecycleStatusResponse>;
 

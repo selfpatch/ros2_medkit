@@ -150,6 +150,25 @@ inline constexpr auto dto_fields<HealthWarning> =
 template <>
 inline constexpr std::string_view dto_name<HealthWarning> = "HealthWarning";
 
+struct HealthAudit {
+  std::uint64_t dropped;
+  bool healthy;
+};
+
+template <>
+inline constexpr auto dto_fields<HealthAudit> = std::make_tuple(
+    field("dropped", &HealthAudit::dropped,
+          "Counts observed losses since startup during filter evaluation, entry preparation, enqueueing "
+          "(including queue and size limits), or sink writes. Requests excluded by mode or path do not count. "
+          "The default sink rejects entries when INFO is filtered and cannot detect losses after handoff to ROS.",
+          FieldConstraints{/*minimum=*/0.0, {}, {}, {}, {}}),
+    field("healthy", &HealthAudit::healthy,
+          "True until the first sink rejection or exception, then false until restart. Failures before the sink and "
+          "output failures after handoff to ROS do not affect this flag."));
+
+template <>
+inline constexpr std::string_view dto_name<HealthAudit> = "HealthAudit";
+
 // =============================================================================
 // Health - response for GET /health.
 //
@@ -188,6 +207,7 @@ struct Health {
   /// watching its own fault stream. Without this an operator has no way to see
   /// why a peer refused their stream with 503.
   std::optional<nlohmann::json> x_medkit_sse;
+  std::optional<HealthAudit> x_medkit_audit;
   std::optional<nlohmann::json> peers;  // free-form array of peer status objects
   /// Random id of this gateway process, present when aggregation is on. Wire
   /// key: "x-medkit-instance-id". An aggregating peer reads it in its health
@@ -213,7 +233,7 @@ inline constexpr auto dto_fields<Health> = std::make_tuple(
     field("discovery", &Health::discovery), field("x-medkit-data-provider", &Health::x_medkit_data_provider),
     field("x-medkit-subscription-executor", &Health::x_medkit_subscription_executor),
     field("x-medkit-entity-cache", &Health::x_medkit_entity_cache), field("x-medkit-sse", &Health::x_medkit_sse),
-    field("peers", &Health::peers),
+    field("x-medkit-audit", &Health::x_medkit_audit), field("peers", &Health::peers),
     field("x-medkit-instance-id", &Health::x_medkit_instance_id,
           "Random id of this gateway process, present when aggregation is enabled. Generated at startup and "
           "carried on X-Medkit-Fan-Out-Visited by the global fault list, so a gateway already asked is not asked "

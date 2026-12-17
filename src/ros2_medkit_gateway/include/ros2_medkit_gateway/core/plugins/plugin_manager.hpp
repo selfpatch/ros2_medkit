@@ -239,7 +239,8 @@ class PluginManager : public LogProviderRegistry {
    *         not a plugin-owned App, no route matches, or the handler fails.
    */
   std::optional<nlohmann::json> fetch_entity_data_via_route(SovdEntityType entity_type, const std::string & entity_id,
-                                                            const std::string & item = "");
+                                                            const std::string & item = "",
+                                                            const CallerIdentity * caller = nullptr);
 
   /// Whether the entity's owning plugin registered a GET data route
   /// (x-plc-data) that fetch_entity_data_via_route() could dispatch. Cheap

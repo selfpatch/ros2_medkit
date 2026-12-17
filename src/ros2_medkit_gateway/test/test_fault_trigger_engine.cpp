@@ -166,6 +166,7 @@ TEST(FaultTriggerEngineTest, EvaluateFiresOnCrossAndClearsOnRecover) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -203,6 +204,7 @@ TEST(FaultTriggerEngineTest, UnreadableValueHoldsState) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -268,6 +270,42 @@ TEST(FaultTriggerEngineTest, RejectsRuleOnUnknownApp) {
   EXPECT_TRUE(engine.create("tank", make_body("level", ">", 10.0, "F2", "ERROR")));
 }
 
+TEST(FaultTriggerEngineTest, DeleteReturnsOnlyConfirmedClearEffects) {
+  auto fetcher = [](const std::string &, const std::string &) {
+    return 95.0;
+  };
+  std::vector<std::string> clear_requests;
+  auto clear = [&](const std::string &, const std::string & code) -> std::optional<nlohmann::json> {
+    clear_requests.push_back(code);
+    if (code == "CONFIRMED") {
+      return nlohmann::json{{"auto_cleared_codes", {"RELATED"}}};
+    }
+    return std::nullopt;
+  };
+  FaultTriggerEngine engine("", fetcher, nullptr, clear);
+  const auto confirmed = engine.create("tank", make_body("level", ">", 80.0, "CONFIRMED", "ERROR"));
+  const auto declined = engine.create("tank", make_body("level", ">", 80.0, "DECLINED", "ERROR"));
+  const auto uncrossed = engine.create("tank", make_body("level", ">", 100.0, "UNCROSSED", "ERROR"));
+  ASSERT_TRUE(confirmed);
+  ASSERT_TRUE(declined);
+  ASSERT_TRUE(uncrossed);
+  engine.evaluate_once();
+
+  std::optional<FaultTriggerEngine::ClearedFault> effect;
+  ASSERT_TRUE(engine.remove("tank", confirmed->id, &effect));
+  ASSERT_TRUE(effect);
+  EXPECT_EQ(effect->code, "CONFIRMED");
+  EXPECT_EQ(effect->data.at("auto_cleared_codes"), nlohmann::json::array({"RELATED"}));
+
+  EXPECT_TRUE(engine.remove("tank", declined->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_TRUE(engine.remove("tank", uncrossed->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_FALSE(engine.remove("tank", confirmed->id, &effect));
+  EXPECT_FALSE(effect);
+  EXPECT_EQ(clear_requests, (std::vector<std::string>{"CONFIRMED", "DECLINED"}));
+}
+
 TEST(FaultTriggerEngineTest, DeleteRacingEvaluateDoesNotResurrectFault) {
   // Reproduce the TOCTOU: a DELETE lands between evaluate_once()'s rule snapshot
   // and its report_. The fetcher runs in evaluate's lock-free fetch phase, so
@@ -289,6 +327,7 @@ TEST(FaultTriggerEngineTest, DeleteRacingEvaluateDoesNotResurrectFault) {
   };
   auto clear = [&rec](const std::string & app, const std::string & code) {
     rec.clears.push_back(app + "/" + code);
+    return std::nullopt;
   };
 
   FaultTriggerEngine engine("", fetcher, report, clear, nullptr);
@@ -324,6 +363,7 @@ TEST(FaultTriggerEngineTest, CrossedLatchSurvivesReloadAndClearsOnFallingEdge) {
     };
     auto clear = [&rec](const std::string & app, const std::string & code) {
       rec.clears.push_back(app + "/" + code);
+      return std::nullopt;
     };
     FaultTriggerEngine engine(path, fetcher, report, clear, nullptr);
     ASSERT_TRUE(engine.create("tank", make_body("level", ">", 80.0, "TANK_OVERFILL", "ERROR")));
@@ -338,6 +378,7 @@ TEST(FaultTriggerEngineTest, CrossedLatchSurvivesReloadAndClearsOnFallingEdge) {
     };
     auto clear = [&rec](const std::string & app, const std::string & code) {
       rec.clears.push_back(app + "/" + code);
+      return std::nullopt;
     };
     live = 50.0;  // recovered before the reloaded engine's first poll
     FaultTriggerEngine reloaded(path, fetcher, report, clear, nullptr);

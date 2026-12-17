@@ -76,6 +76,8 @@ class TestDataProviderPlugin : public GatewayPlugin,
     app_id_ = config.value("app_id", std::string(kAppId));
     app_component_id_ = config.value("app_component_id", std::string("test_plc"));
     record_fault_changes_ = config.value("record_fault_changes", false);
+    fault_code_ = config.value("fault_code", std::string{});
+    auto_cleared_codes_ = config.value("auto_cleared_codes", std::vector<std::string>{});
   }
 
   std::vector<PluginRoute> get_routes() override {
@@ -208,7 +210,9 @@ class TestDataProviderPlugin : public GatewayPlugin,
   // record with environment_data) ---
   tl::expected<dto::FaultListResult, FaultProviderErrorInfo> list_faults(const std::string & entity_id) override {
     nlohmann::json items = nlohmann::json::array();
-    if (ctx_ != nullptr) {
+    if (!fault_code_.empty()) {
+      items.push_back({{"code", fault_code_}});
+    } else if (ctx_ != nullptr) {
       auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
       if (faults.is_array()) {
         for (const auto & f : faults) {
@@ -229,7 +233,11 @@ class TestDataProviderPlugin : public GatewayPlugin,
 
   tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> clear_fault(const std::string & /*entity_id*/,
                                                                           const std::string & fault_code) override {
-    return dto::FaultClearResult{nlohmann::json{{"code", fault_code}, {"cleared", true}}};
+    nlohmann::json result = {{"code", fault_code}, {"cleared", true}};
+    if (!auto_cleared_codes_.empty()) {
+      result["auto_cleared_codes"] = auto_cleared_codes_;
+    }
+    return dto::FaultClearResult{std::move(result)};
   }
 
  private:
@@ -316,6 +324,8 @@ class TestDataProviderPlugin : public GatewayPlugin,
   std::string app_id_{kAppId};
   std::string app_component_id_{"test_plc"};
   bool record_fault_changes_{false};
+  std::string fault_code_;
+  std::vector<std::string> auto_cleared_codes_;
   /// Guards notifier_ and fault_subscriptions_.
   std::mutex subscribe_mutex_;
   ResourceChangeNotifier * notifier_{nullptr};

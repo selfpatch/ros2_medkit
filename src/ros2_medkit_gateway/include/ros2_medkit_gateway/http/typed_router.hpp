@@ -26,9 +26,16 @@
 // typed_router.hpp keep seeing Result/NoContent/Forwarded/ValidatorResult/
 // ResponseAttachments. The markers themselves live in this leaf header, which
 // the DTO/provider chain includes WITHOUT pulling <httplib.h>.
+#include "ros2_medkit_gateway/http/detail/request_context.hpp"
 #include "ros2_medkit_gateway/http/handler_result.hpp"
 
 namespace ros2_medkit_gateway {
+class RESTServer;
+
+namespace handlers {
+class FaultHandlers;
+}
+
 namespace http {
 
 /// Thin, type-safe wrapper around `const httplib::Request &` so handlers do
@@ -41,6 +48,11 @@ class TypedRequest {
   /// Wraps the framework-provided request reference. The TypedRequest does
   /// not own the request; the request must outlive the wrapper.
   explicit TypedRequest(const httplib::Request & req) : req_(req) {
+  }
+
+  /// Verified caller, if any. The returned pointer is valid during the handler call.
+  const CallerIdentity * caller() const {
+    return detail::verified_caller(req_);
   }
 
   /// Returns the value of the named path parameter, or an `ErrorInfo` if the
@@ -130,6 +142,10 @@ class TypedRequest {
     return req_.has_header("X-Medkit-No-Fan-Out");
   }
 
+  const std::string & method() const {
+    return req_.method;
+  }
+
   /// Returns the request path exactly as the client sent it, **including the
   /// `/api/v1` prefix**: routes are registered with the prefix already
   /// concatenated (`RouteRegistry::register_all`) and nothing rewrites
@@ -162,6 +178,13 @@ class TypedRequest {
   }
 
  private:
+  friend class handlers::FaultHandlers;
+  friend class ::ros2_medkit_gateway::RESTServer;
+  bool fault_audit_active() const noexcept;
+  void record_fault_clear(std::optional<std::string_view> confirmed_code,
+                          const nlohmann::json & clear_result) const noexcept;
+  void record_forwarded_fault_clear(const httplib::Response & answer) const noexcept;
+
   const httplib::Request & req_;
 };
 
