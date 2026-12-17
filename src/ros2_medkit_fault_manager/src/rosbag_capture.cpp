@@ -1461,8 +1461,23 @@ void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
   prune_buffer();
 }
 
+void RosbagCapture::refresh_hidden_removals() {
+  try {
+    retention_->set_hidden_removals(RetentionWorker::hidden_removals(storage_->get_pending_rosbag_removals()));
+  } catch (const std::exception & e) {
+    // A stale exclusion would undercount the quota. Charge all pending rows until
+    // the inventory can be read again.
+    retention_->set_hidden_removals({});
+    RCLCPP_WARN(node_->get_logger(), "Could not refresh hidden rosbag removals: %s", e.what());
+  } catch (...) {
+    retention_->set_hidden_removals({});
+    RCLCPP_WARN(node_->get_logger(), "Could not refresh hidden rosbag removals: unknown error");
+  }
+}
+
 bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
                                            const std::set<std::string> & entity_topics) {
+  refresh_hidden_removals();
   // Only what the flush writes: the entity topics when resolved, else the whole buffer.
   size_t buffered_bytes = 0;
   {
@@ -1759,6 +1774,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
   retention_worker_->retry_removals();
+  refresh_hidden_removals();
   auto outcome = retention_->store(std::move(rows), joined);
   // On this thread, with the retention mutex released, and before the caller logs the stored bag.
   for (const auto & recording : outcome.unlink_paths) {

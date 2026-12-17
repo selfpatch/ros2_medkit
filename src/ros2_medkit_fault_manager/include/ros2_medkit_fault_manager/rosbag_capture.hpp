@@ -317,6 +317,10 @@ class RosbagCapture {
   /// the buffer under buffer_mutex_ and releases it before the retention is asked.
   bool quota_admits_recording(const std::string & fault_code, const std::set<std::string> & entity_topics);
 
+  /// Refresh which pending removals are hidden by a different mounted volume before
+  /// each quota decision. A volume can disappear again after storage recovery.
+  void refresh_hidden_removals();
+
   /// The open-time floor check: false when the free space is already below the floor and no
   /// recording at the priority of @p fault_code can be deleted. A failed read lets it start.
   bool floor_admits_recording(const std::string & fault_code);

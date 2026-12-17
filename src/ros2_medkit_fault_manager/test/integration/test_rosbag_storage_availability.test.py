@@ -655,6 +655,51 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assert_recording_present('OLD', old)
             self.assertEqual(self.row_paths('NEW_A'), [path])
 
+    def test_visible_pending_removal_counts_after_second_unmount(self):
+        """A pending bag on the bare mount point costs quota when exposed again."""
+        rows = self.start_with_protected(2)
+        ((_, old),) = rows
+        params = {'snapshots.rosbag.max_total_storage_mb': 3,
+                  **rules({'fault_codes.OLD.priority': 100,
+                           'fault_codes.NEW_C.priority': 100,
+                           'fault_codes.NEW_D.priority': 10,
+                           'fault_codes.NEW_D.over_quota': 'drop'})}
+        with self.fm_run(without_permission_override=True, **params) as fm:
+            self.assert_started_unavailable(fm, rows)
+            pending_path = self.record(fm, 'NEW_A', 0.75)
+            held = os.path.join(pending_path, 'held')
+            os.mkdir(held)
+            with open(os.path.join(held, 'data'), 'wb') as stream:
+                stream.write(b'x')
+            os.chmod(held, 0o555)
+            self.addCleanup(os.chmod, held, 0o755)
+            self.assertTrue(self.client.clear('NEW_A').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            os.rename(self.storage, self.storage + '.hidden')
+            self.mount()
+            self.assertTrue(self.client.get_rosbag('OLD').success)
+            self.wait_storage_fault('CLEARED')
+            current = self.record(fm, 'NEW_C', 0.75)
+            self.assert_recording_present('OLD', old)
+
+            self.unmount()
+            os.rename(self.storage + '.hidden', self.storage)
+            with sqlite3.connect(self.db) as db:
+                pending = db.execute(
+                    'SELECT removal_pending FROM rosbag_files WHERE file_path = ?',
+                    (pending_path,)).fetchall()
+            self.assertEqual(len(pending), 1)
+            self.assertNotEqual(pending[0][0], '')
+            self.assertTrue(os.path.isdir(pending_path))
+            self.assertFalse(os.path.exists(current))
+
+            mark = fm.mark()
+            self.client.publish_bytes(1, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW_D').accepted)
+            refused = fm.wait_line("Not recording fault 'NEW_D'", since=mark)
+            self.assertIsNotNone(refused, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('NEW_D'), [])
+
     def test_quota_counts_every_recording_once_the_disk_is_back(self):
         # The call that finds the storage again: a listing of every recording, or a GetRosbag
         # that meets only OLD.
