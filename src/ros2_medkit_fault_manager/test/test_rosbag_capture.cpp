@@ -1795,6 +1795,29 @@ TEST_F(RosbagCaptureIntegrationTest, AClearWhileTheRowIsStoredTakesTheRowWithIt)
   capture.stop();
 }
 
+TEST_F(RosbagCaptureTest, RemovalFollowsTheConfiguredParentBeforeDotDot) {
+  namespace fs = std::filesystem;
+  fs::create_directories(temp_dir_ / "actual/child");
+  fs::create_directory_symlink(temp_dir_ / "actual/child", temp_dir_ / "link");
+  const auto path = temp_dir_ / "link/../bag";
+  fs::create_directory(path);
+  std::ofstream(path / "data") << "recording";
+  fs::create_directory(temp_dir_ / "bag");
+  std::ofstream(temp_dir_ / "bag/keep") << "unrelated";
+  InMemoryFaultStorage storage;
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "MOVE";
+  row.file_path = path.string();
+  seed_rosbag_rows(storage, {row});
+  RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto removal = retention.on_fault_cleared(row.fault_code);
+  ASSERT_EQ(removal.unlink_paths.size(), 1u);
+  EXPECT_TRUE(worker.remove_recording(removal.unlink_paths.front()));
+  EXPECT_FALSE(fs::exists(path));
+  EXPECT_TRUE(fs::exists(temp_dir_ / "bag/keep"));
+}
+
 TEST_F(RosbagCaptureTest, RemovalKeepsItsDirectoryAcrossStorageFailuresAndMoves) {
   namespace fs = std::filesystem;
   enum class Fault { kBinding, kTraversal, kRmdir, kVolume };

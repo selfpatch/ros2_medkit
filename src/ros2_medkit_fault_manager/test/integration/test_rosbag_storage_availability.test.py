@@ -581,6 +581,35 @@ class TestRosbagStorageAvailability(RetentionCase):
                              sorted(rows + [('NEW_A', first), ('NEW_B', second)]))
             self.assertEqual(fm.count_lines(QUOTA_LINE, since=mark), 0, fm.output()[-3000:])
 
+    def test_pending_removal_under_mount_does_not_evict_on_returned_disk(self):
+        """A blocked bare-mount recording belongs to the hidden filesystem after recovery."""
+        rows = self.start_with_protected(2)
+        ((_, old),) = rows
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            path = self.record(fm, 'NEW_A', 0.75)
+            os.chmod(path, 0)
+            try:
+                self.assertTrue(self.client.clear('NEW_A').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            finally:
+                os.chmod(path, 0o755)
+            os.rename(path, path + '.original')
+            os.mkdir(path)
+            sentinel = os.path.join(path, 'keep')
+            with open(sentinel, 'wb') as handle:
+                handle.write(b'keep')
+            self.record(fm, 'NEW_B', 0.75)
+            self.assertTrue(os.path.isfile(sentinel))
+            os.rename(self.storage, self.storage + '.hidden')
+            self.mount()
+            self.assertTrue(self.client.get_rosbag('OLD').success)
+            self.wait_storage_fault('CLEARED')
+            self.record(fm, 'NEW_C', 0.75)
+            self.assert_recording_present('OLD', old)
+            self.assertEqual(self.row_paths('NEW_A'), [path])
+
     def test_quota_counts_every_recording_once_the_disk_is_back(self):
         # The call that finds the storage again: a listing of every recording, or a GetRosbag
         # that meets only OLD.

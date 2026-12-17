@@ -86,26 +86,34 @@ Directory open_directory(int parent, const char * name) {
   return dir;
 }
 
-std::string directory_id(int fd) {
-  struct stat info {};
-  check(::fstat(fd, &info));
+std::string directory_id(const struct stat & info, int parent, const char * name) {
   auto id = std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino);
 #if defined(__linux__) && defined(STATX_BTIME)
   struct statx extra {};
-  if (::statx(fd, "", AT_EMPTY_PATH, STATX_BTIME, &extra) == 0 && (extra.stx_mask & STATX_BTIME) != 0) {
+  if (::statx(parent, name, AT_SYMLINK_NOFOLLOW, STATX_BTIME, &extra) == 0 && (extra.stx_mask & STATX_BTIME) != 0) {
     id += ":" + std::to_string(extra.stx_btime.tv_sec) + ":" + std::to_string(extra.stx_btime.tv_nsec);
   }
-#elif defined(__APPLE__)
+#else
+  (void)parent;
+  (void)name;
+#ifdef __APPLE__
   id += ":" + std::to_string(info.st_birthtimespec.tv_sec) + ":" + std::to_string(info.st_birthtimespec.tv_nsec);
 #endif
+#endif
   return id;
+}
+
+std::string directory_id(int fd) {
+  struct stat info {};
+  check(::fstat(fd, &info));
+  return directory_id(info, fd, ".");
 }
 
 // Never resolve the original absolute path again during traversal. A rename can
 // move an open directory, but cannot redirect these operations to its replacement.
 void remove_empty(int parent, const char * name, int opened) {
-  struct stat expected {
-  }, actual{};
+  struct stat expected {};
+  struct stat actual {};
   check(::fstat(opened, &expected));
   check(::fstatat(parent, name, &actual, AT_SYMLINK_NOFOLLOW));
   if (actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) {
@@ -147,7 +155,8 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (progress == "missing") {
     return false;
   }
-  const auto root = std::filesystem::path(path).lexically_normal();
+  // Let the kernel resolve the configured parent, including symlinks followed by "..".
+  const std::filesystem::path root(path);
   const auto name = root.filename().string();
   if (name.empty() || name == "." || name == "..") {
     throw std::runtime_error("invalid recording directory");
@@ -171,9 +180,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
     throw std::runtime_error("no saved directory identity after restart; check and remove the recording manually");
   }
-  auto dir = open_directory(base, name.c_str());
-  const int fd = ::dirfd(dir.get());
-  const auto id = prefix + directory_id(fd);
+  const auto id = prefix + directory_id(entry, base, name.c_str());
   if (emptied) {
     if (progress != "empty:" + id) {
       return false;  // already removed and replaced before database finalization
@@ -185,6 +192,15 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     // Remember the observed identity even when the first database write fails.
     progress = id;
     storage.set_rosbag_removal_progress(path, id);
+  }
+  // Bind even a directory that cannot yet be opened for reading. A rename during
+  // the database write must not redirect traversal to a newly installed directory.
+  auto dir = open_directory(base, name.c_str());
+  const int fd = ::dirfd(dir.get());
+  if (prefix + directory_id(fd) != id) {
+    throw std::runtime_error("recording directory changed during removal");
+  }
+  if (!emptied) {
     empty_directory(dir.get());
     storage.set_rosbag_removal_progress(path, "empty:" + id);
     progress = "empty:" + id;
@@ -223,6 +239,27 @@ const char * removal_reason_name(core::RemovalReason reason) {
 }
 
 }  // namespace
+
+std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vector<RosbagFileInfo> & pending) {
+  std::unordered_set<std::string> hidden;
+  for (const auto & row : pending) {
+    const auto & progress = row.removal_progress;
+    if (progress.empty() || progress == "missing") {
+      continue;
+    }
+    try {
+      const StorageDirectory parent(std::filesystem::path(row.file_path).parent_path());
+      const auto prefix = directory_id(parent.fd()) + "/";
+      const auto expected = progress.rfind("empty:", 0) == 0 ? "empty:" + prefix : prefix;
+      if (progress.rfind(expected, 0) != 0) {
+        hidden.insert(row.recording_id);
+      }
+    } catch (const std::system_error &) {
+      // An inaccessible parent is not proof of a different volume. Keep the charge.
+    }
+  }
+  return hidden;
+}
 
 RetentionWorker::RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage)
   : log_sink_(log_sink), logger_name_(std::move(logger_name)), mode_(mode), storage_(storage) {
@@ -421,6 +458,9 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to remove recording '%s' (%s): %s",
                recording.path.c_str(), removal_reason_name(recording.reason), e.what());
     if (pending) {
+      if (current.removal_progress.empty()) {
+        current.reason = core::RemovalReason::kRetry;
+      }
       schedule_retry(current, false);
     }
     return false;

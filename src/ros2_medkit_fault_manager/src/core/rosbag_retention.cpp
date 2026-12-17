@@ -264,6 +264,11 @@ void RosbagRetention::protect_recordings(std::unordered_set<std::string> recordi
   protect_all_ = false;
 }
 
+void RosbagRetention::set_hidden_removals(std::unordered_set<std::string> ids) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  hidden_removals_ = std::move(ids);
+}
+
 void RosbagRetention::protect_all_recordings() {
   std::lock_guard<std::mutex> lock(mutex_);
   protect_all_ = true;
@@ -322,7 +327,7 @@ bool RosbagRetention::outside_quota(const std::string & recording_id) const {
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows) const {
-  return quota_bytes(rows, protected_);
+  return quota_bytes(rows, protection().ids);
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
@@ -350,7 +355,9 @@ size_t RosbagRetention::quota_total(const std::unordered_set<std::string> & outs
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
-  return Protection{protect_all_, protected_};
+  Protection result{protect_all_, protected_};
+  result.ids.insert(hidden_removals_.begin(), hidden_removals_.end());
+  return result;
 }
 
 void RosbagRetention::log_protected(const char * decision, size_t skipped) const {
@@ -661,9 +668,7 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
 
   if (state.mode == RetentionMode::kDegraded) {
     if (!upserted) {
-      decision.drop = predicted > limit;
-      decision.check_remaining = !decision.drop;
-      decision.drop_if_over = true;
+      decision.drop = true;
       decision.reason = StoreOutcome::DropReason::kDegradedQuota;
     }
     return decision;

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,9 @@ class RetentionWorker {
   /// error.
   /// @return true when the directory is gone
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
+
+  /// After a verified remount, identify pending removals on the hidden backing directory.
+  static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 
   /// Retry each failed unlink or finalization once, without holding the queue mutex during I/O.
   void retry_removals();

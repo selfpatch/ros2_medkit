@@ -1711,6 +1711,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
+  rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(pending));
   rosbag_retention_->release_recordings();
   forget_recordings(missing);
   retention_worker_->post_removals("resume", std::move(startup_removals_));
@@ -1811,7 +1812,9 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   }
   std::vector<RosbagFileInfo> rows;
   try {
-    rows = storage_->get_all_rosbag_files();
+    auto inventory = storage_->rosbag_inventory();
+    rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(inventory.pending));
+    rows = std::move(inventory.live);
   } catch (const std::exception & e) {
     RCLCPP_WARN(get_logger(),
                 "Failed to read the rosbag rows; the recordings stay protected and the rows of missing directories "

@@ -929,7 +929,9 @@ and the fault manager retries the clear on a one-second timer until it succeeds.
 removes the rows of every recording whose directory is missing, as a start that finds the storage
 available does. This includes the recordings written while the disk was not mounted: the mount hides
 them, so they cannot be served and do not take space on the disk. Their directories stay on the
-filesystem under the mount point, named by no row. The protection of the recordings the start did
+filesystem under the mount point, named by no row. A recording already pending removal
+on that hidden filesystem keeps its retry state, but no longer counts against the returned
+disk's quota. The protection of the recordings the start did
 not find ends in the same step. When the rows cannot be read or removed, the protection stays, and
 the next ``GetRosbag`` or ``ListRosbags`` call or the one-second timer tries again. A start that finds the storage available clears
 the fault too. Clearing the fault by hand keeps the rows.

@@ -233,6 +233,10 @@ class RosbagRetention {
   /// protection of every recording, held before. While a set is held, each decision logs the rows it skipped at DEBUG.
   void protect_recordings(std::unordered_set<std::string> recording_ids);
 
+  /// These pending paths still belong to the directory under a remounted disk.
+  /// Keep them for retry but do not charge them to the visible volume.
+  void set_hidden_removals(std::unordered_set<std::string> ids);
+
   /// Keep every row from each removal decision until protect_recordings() or release_recordings(). The quota still
   /// counts their sizes.
   void protect_all_recordings();
@@ -566,6 +570,7 @@ class RosbagRetention {
   std::unordered_map<std::string, uint64_t> delete_generations_;
   /// Recordings no removal decision removes. Guarded by mutex_.
   std::unordered_set<std::string> protected_;
+  std::unordered_set<std::string> hidden_removals_;
   /// Set by protect_all_recordings(). Guarded by mutex_.
   bool protect_all_{false};
   StoreHook store_hook_;
