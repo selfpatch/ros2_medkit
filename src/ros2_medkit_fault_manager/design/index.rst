@@ -1073,18 +1073,28 @@ change reaches them without a copy to refresh.
 
 An invalid retention configuration degrades the node: the policy stays unset and the node reports
 ``ROSBAG_RETENTION_CONFIG_INVALID`` through the writer. The core calls
-``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report after its re-read, or the tick), not
-gated by muting or the capture cooldown: the node records the request and arms a wall timer, which
-re-reports. When the re-read of a FAILED report fails, with any error, the core calls ``on_confirm_candidate``
-instead and the timer reads that fault's status first; a report whose commit outcome is unknown counts as such a
-candidate too. A successful clear of the own fault, or of a root cause that auto-clears it,
-drops both and records the clear's steady-clock time. A clear of unknown commit outcome does the same
-when the queue announces it, through ``CaptureHooks::on_cleared_late``, with the time of the clear. A
-timer pass that finds writes of unknown commit outcome in the core (``has_queued_writes``) queues a
-writer tick and retries, so a queued clear drops the flag and the candidates before the pass reads them.
-``on_confirmed`` carries the steady-clock time of the
-commit that confirmed the fault, also when the core announces it later; a confirmation committed at or before
-the last clear does not set the flag. The timer is created cancelled and runs on the
+``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report, or the tick), not gated by muting
+or the capture cooldown: the node records the request and arms a wall timer, which re-reports. When the
+commit outcome of a FAILED report of a fault that was not CONFIRMED is unknown (PostgreSQL), the core calls
+``on_confirm_candidate`` instead and the timer reads that fault's status first. A successful clear of the own
+fault, or of a root cause that auto-clears it, drops both and records the clear's steady-clock time: the core
+calls ``CaptureHooks::on_clear_committed`` with the time read right after the commit, for a direct clear in
+``clear_locked`` and for a clear of unknown commit outcome when the queue announces it. ``on_confirmed``
+carries the steady-clock time of the commit that confirmed the fault, also when the core announces it later;
+a confirmation committed at or before the last clear does not set the flag.
+
+These three hooks run on the writer thread under the core mutex, so they only append to an inbox
+(``post_to_inbox``) under ``inbox_mutex_``, a leaf lock taken after the core mutex, and reset the answer
+timer. The executor runs the entries in the order the core posted them (``drain_inbox``) with the
+handlers ``on_confirmed``, ``on_confirm_candidate``, ``retention_config_fault_cleared`` and
+``storage_fault_cleared``: ``send_answers`` after it takes the answers, and each timer pass first. Every
+own-fault member, ``retention_degraded_`` included, is read and written on the executor only. Only the order
+against a clear entry matters, so after the last clear entry one confirmation entry with the latest time and
+one entry per candidate code decide the same: later ones merge into them. A confirmation of the own code and a
+clear that covers neither own fault post nothing. A timer pass that finds writes of unknown commit outcome in
+the core (``has_queued_writes``) queues a writer tick and retries; once the flag reads false, the entries of
+the decision that emptied the queue are in the inbox, so a queued clear drops the flag and the candidates
+before the pass reads them. The timer is created cancelled and runs on the
 executor thread only while something is pending: the flag, or the startup report or clear not answered
 as done yet. A pass that a storage error stops logs a warning and leaves the timer armed: what was
 pending stays pending, and the next pass tries again.
@@ -1165,8 +1175,9 @@ throws ``InvalidParameterTypeException`` for a ``storage_path`` override that is
 string, as ``declare_parameter`` does with capture on. The
 report or clear runs in the first own-fault pass of the constructor; one not answered as done stays
 pending for the own-fault timer, and a successful clear of the fault drops a pending report not yet in
-the writer (``storage_fault_cleared``). A clear of unknown commit outcome does the same when the queue announces
-it, through ``CaptureHooks::on_cleared_late``; the pass decides the queue before its storage fault step.
+the writer (``storage_fault_cleared``, from the inbox entry of ``CaptureHooks::on_clear_committed``, also
+for a clear of unknown commit outcome that the queue announces); the pass decides the queue before its storage
+fault step.
 
 The unavailable state lives on the executor thread. While ``storage_unavailable_`` is set,
 ``GetRosbag`` and ``ListRosbags`` do not call ``forget_recording`` for a missing directory. Each

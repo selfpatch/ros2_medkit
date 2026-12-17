@@ -66,6 +66,8 @@ LOCK_ATTEMPTS = 3
 OWN_QUEUED = rf'Report {OWN_CODE} queued behind \d+ job\(s\)'
 QUEUE_FULL = r'ReportFault queue full'
 RESUMED_LINE = r'Fault storage writes resumed'
+# Above the time the tests hold the write lock with a clear queued: two sends and one log line.
+CLEAR_TIMEOUT_SEC = 10.0
 OWN_CONFIRMED = f'Published fault event: fault_confirmed for fault_code={OWN_CODE}'
 CORRELATION_OWN = """correlation:
   enabled: true
@@ -695,6 +697,60 @@ class TestRetentionConfig(RetentionCase):
                 break
             else:
                 self.fail(f'every pass wrote before the lock was taken: {fm.output()[-3000:]}')
+
+    def answered(self, future):
+        rclpy.spin_until_future_complete(self.client.node, future, timeout_sec=EVENT_TIMEOUT_SEC)
+        self.assertTrue(future.done(), 'a request got no answer')
+        return future.result()
+
+    def test_clear_time_is_its_commit(self):
+        """
+        A confirmation committed right after a clear of the own fault raises it again.
+
+        One committed right before the clear does not.
+
+        The test holds the write lock while it sends both requests, so the writer commits them back
+        to back once it releases the lock, with no executor turn needed between them.
+        """
+        invalid = self.write_params({'defaults': {'priority': -1}})
+        with self.subTest('clear, then a confirmation'):
+            with self.fm_run(params_file=invalid, clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
+                before = self.wait_own_fault().occurrence_count
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE), fm.output()[-3000:])
+                mark = fm.mark()
+                with write_locked(self.db):
+                    # Each request is in the writer before the next is sent: the writer keeps
+                    # their order, the executor need not.
+                    clear = self.client.clear_async(OWN_CODE)
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
+                                         fm.output()[-3000:])
+                    report = self.client.report_async('AFTER_CLEAR', SEVERITY_CRITICAL)
+                    self.assertIsNotNone(fm.wait_line(r'Report AFTER_CLEAR queued behind \d+ job',
+                                                      since=mark), fm.output()[-3000:])
+                self.assertTrue(self.answered(clear).success)
+                self.assertTrue(self.answered(report).accepted)
+                own = self.wait_own_fault()
+                self.assertEqual(own.occurrence_count, before + 1)
+                self.assertEqual(fm.count_lines(OWN_CONFIRMED, since=mark), 1, fm.output()[-3000:])
+
+        with self.subTest('confirmation, then a clear'):
+            self.new_scratch()
+            with self.fm_run(params_file=invalid, clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
+                self.wait_own_fault()
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE), fm.output()[-3000:])
+                mark = fm.mark()
+                with write_locked(self.db):
+                    report = self.client.report_async('BEFORE_CLEAR', SEVERITY_CRITICAL)
+                    self.assertIsNotNone(fm.wait_line(OUTAGE_LINE, since=mark),
+                                         fm.output()[-3000:])
+                    clear = self.client.clear_async(OWN_CODE)
+                    queued = rf'ClearFault of {OWN_CODE} queued behind \d+ job'
+                    self.assertIsNotNone(fm.wait_line(queued, since=mark), fm.output()[-3000:])
+                released = fm.mark()
+                self.assertTrue(self.answered(report).accepted)
+                self.assertTrue(self.answered(clear).success)
+                self.assertIsNotNone(fm.wait_line(IDLE_LINE, since=released), fm.output()[-3000:])
+                self.assertEqual([fault.status for fault in self.own_faults()], ['CLEARED'])
 
     def test_start_retries_a_clear_the_storage_refuses(self):
         """A clear the storage refuses at start does not stop the node; the timer retries it."""
