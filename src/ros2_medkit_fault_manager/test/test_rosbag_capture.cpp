@@ -2009,6 +2009,49 @@ TEST_F(RosbagCaptureTest, UnboundPendingRemovalIsNotFinalizedOnAnotherVolume) {
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
 }
 
+TEST_F(RosbagCaptureTest, PendingRetryDoesNotConsumeANewBagsDirectoryIdentity) {
+  InMemoryFaultStorage storage;
+  const auto path = (temp_dir_ / "reused_pending_path").string();
+  std::filesystem::create_directory(path);
+  ros2_medkit_fault_manager::RosbagFileInfo old;
+  old.fault_code = "OLD_PENDING";
+  old.file_path = path;
+  old.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(path);
+  old.size_bytes = 12;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(old);
+  storage.apply_rosbag_changes(changes);
+  storage.set_rosbag_removal_progress(path, "original-directory-identity");
+  std::filesystem::remove(path);
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path);
+  ros2_medkit_fault_manager::core::FreedRecording retry{
+      path, old.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry, "original-directory-identity"};
+  EXPECT_FALSE(worker.remove_recording(retry));
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().removal_progress, "original-directory-identity");
+  EXPECT_TRUE(worker.discard_recording(path)) << "the old retry consumed the new directory's identity";
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(RosbagCaptureTest, DiscardRetiresTheIdentityBeforePathReuse) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto path = (temp_dir_ / "reused_discard_path").string();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::filesystem::create_directory(path);
+    std::ofstream(std::filesystem::path(path) / "data") << attempt;
+    worker.remember_directory(path);
+    EXPECT_TRUE(worker.discard_recording(path));
+    EXPECT_FALSE(std::filesystem::exists(path));
+  }
+}
+
 TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   class FailOnce : public InMemoryFaultStorage {
    public:

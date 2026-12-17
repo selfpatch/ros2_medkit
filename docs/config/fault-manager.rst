@@ -1297,7 +1297,9 @@ contents. If the path now names another directory, it warns and leaves the repla
 Restore the original directory and storage volume to resume a partial removal. If the directory
 was never accessible or the process stopped before it could save the identity, the manager
 cannot safely identify the directory on retry. It keeps the charge and warns until the operator verifies and
-removes the directory. If the final database update fails after removal, recovery never
+removes the original directory and the matching pending rows from fault storage while the manager
+is stopped. Back up the database before that manual cleanup; deleting only the directory and
+restarting does not release the charge. If the final database update fails after removal, recovery never
 recursively deletes that path again. The in-memory backend loses all records on restart.
 
 A configuration that sets only ``min_free_disk_mb`` (or only ``sweep_interval_sec``) is a configured

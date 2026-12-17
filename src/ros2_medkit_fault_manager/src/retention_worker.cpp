@@ -182,7 +182,9 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   if (progress.empty() && recording.reason == core::RemovalReason::kRetry) {
     // The parent could be a different mounted volume. An absent path there does
     // not prove that the original directory was removed before the restart.
-    throw std::runtime_error("no saved directory identity; check and remove the recording manually");
+    throw std::runtime_error(
+        "no saved directory identity; verify the original volume and remove its directory and pending metadata "
+        "manually");
   }
   struct stat entry {};
   if (::fstatat(base, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
@@ -542,10 +544,13 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   auto current = recording;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto known = live_directories_.extract(recording.path);
-    if (pending && !known.empty() && current.removal_progress.empty() &&
-        current.reason != core::RemovalReason::kRetry) {
-      current.removal_progress = std::move(known.mapped());
+    if (!pending) {
+      live_directories_.erase(recording.path);
+    } else if (current.removal_progress.empty() && current.reason != core::RemovalReason::kRetry) {
+      auto known = live_directories_.extract(recording.path);
+      if (!known.empty()) {
+        current.removal_progress = std::move(known.mapped());
+      }
     }
   }
   bool removed = false;

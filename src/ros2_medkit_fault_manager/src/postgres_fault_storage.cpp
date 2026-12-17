@@ -1444,7 +1444,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removals() const 
                                         ", removal_pending FROM rosbag_files WHERE removal_pending <> '' "
                                         "ORDER BY created_at_ns ASC, id ASC");
     std::vector<RosbagFileInfo> pending;
-    pending.reserve(result.size());
+    pending.reserve(static_cast<size_t>(result.size()));
     for (const auto & row : result) {
       auto info = read_rosbag_row(row);
       const auto state = row["removal_pending"].as<std::string>();

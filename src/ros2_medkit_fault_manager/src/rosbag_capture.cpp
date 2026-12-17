@@ -1392,8 +1392,7 @@ void RosbagCapture::discard_active_writer(const std::string & bag_path) {
   }
   destroy_writer_under_plugin_lock(closing_writer);
 
-  std::error_code ec;
-  std::filesystem::remove_all(bag_path, ec);
+  retention_worker_->discard_recording(bag_path);
 }
 
 std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fault_code) {
@@ -1440,13 +1439,10 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
 
   } catch (const std::exception & e) {
     RCLCPP_ERROR(node_->get_logger(), "Failed to open bag file '%s': %s", bag_path.c_str(), e.what());
-    // Both guards above are gone by the time this runs (unwinding destroyed
-    // them), so discard_active_writer() is free to take them again in its own
-    // order. active_writer_ is untouched by a failed open - the writer only
-    // reaches the member once open() has returned - so this is here for the
-    // partial directory on disk. The path was free when it was claimed, so
-    // whatever is there now is this capture's.
-    discard_active_writer(bag_path);
+    // The writer never reached active_writer_, and its directory identity was
+    // not yet remembered. Clean up the partial directory left by a failed open.
+    std::error_code ec;
+    std::filesystem::remove_all(bag_path, ec);
     release_bag_path_claim(bag_path);
     return std::nullopt;
   }
