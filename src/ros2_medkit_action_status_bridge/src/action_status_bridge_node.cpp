@@ -875,6 +875,8 @@ void ActionStatusBridgeTestAccess::prune_to(const std::vector<std::string> & pre
 }
 
 bool ActionStatusBridgeTestAccess::is_watched(const std::string & action_name) const {
+  // Under subs_mutex_: the executor thread writes subs_ while a test reads it here.
+  std::lock_guard<std::mutex> subs_lock(node_->subs_mutex_);
   return node_->subs_.find(action_name + kStatusSuffix) != node_->subs_.end();
 }
 
