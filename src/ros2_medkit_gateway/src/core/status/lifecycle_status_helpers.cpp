@@ -20,20 +20,4 @@ std::string lifecycle_status_from_state(const std::optional<std::string> & state
   return (state_label.has_value() && *state_label == "active") ? "ready" : "notReady";
 }
 
-std::optional<std::string> find_lifecycle_get_state_path(const std::vector<ServiceInfo> & services) {
-  std::optional<std::string> get_state_path;
-  bool has_change_state = false;
-  for (const auto & svc : services) {
-    if (svc.type == "lifecycle_msgs/srv/GetState") {
-      get_state_path = svc.full_path;
-    } else if (svc.type == "lifecycle_msgs/srv/ChangeState") {
-      has_change_state = true;
-    }
-  }
-  if (get_state_path.has_value() && has_change_state) {
-    return get_state_path;
-  }
-  return std::nullopt;
-}
-
 }  // namespace ros2_medkit_gateway

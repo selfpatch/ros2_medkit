@@ -23,11 +23,9 @@ transport they use counts CALLS, so not one of them can tell whether the TRANSPO
 what those numbers say. Add a fourth service call inside ``Ros2ParameterTransport`` and the
 whole suite stays green while the load bound this feature sells quietly becomes a lie.
 
-This test measures the transport. It runs the REAL one - the gateway compiles the same
-``ros2_parameter_transport.cpp`` the plugin does (see ``PARAMETER_TRANSPORT_SOURCES`` in
-CMakeLists.txt) - against a node that answers the parameter services BY HAND and counts every
-request it is asked to serve. The counts are what the node paid, not what anything claims it
-paid.
+This test measures the real transport that the gateway and the plugin share through
+``ros2_medkit_gateway::plugin_support``. A node answers the parameter services by hand
+and counts every request it is asked to serve.
 
 What it does NOT do, and must not be relied on for, is check the detector's own literals. It
 never reads them: ``param_drift`` is switched OFF here and the reads are driven over HTTP, so

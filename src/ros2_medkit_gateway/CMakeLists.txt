@@ -70,6 +70,26 @@ include_directories(include)
 # scripts/check_cores_without_ros both include it.
 include(cmake/gateway_core.cmake)
 
+# The gateway and plugins share these ROS adapters. Keep gateway_core ROS-free
+# and keep the rest of gateway_ros2 private to the gateway.
+add_library(gateway_plugin_support SHARED
+  src/ros2/status/ros2_lifecycle_state_reader.cpp
+  src/ros2/transports/ros2_parameter_transport.cpp
+  src/ros2_common/helper_node.cpp
+)
+set_target_properties(gateway_plugin_support PROPERTIES
+  OUTPUT_NAME ${PROJECT_NAME}_plugin_support
+  EXPORT_NAME plugin_support
+)
+target_compile_features(gateway_plugin_support PUBLIC cxx_std_17)
+target_include_directories(gateway_plugin_support PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  $<INSTALL_INTERFACE:include/ros2_medkit_gateway/vendored>
+)
+medkit_target_dependencies(gateway_plugin_support rclcpp rcl_interfaces lifecycle_msgs)
+target_link_libraries(gateway_plugin_support nlohmann_json::nlohmann_json)
+
 # ─── ROS adapter static library ────────────────────────────────────────────
 # Files that depend on rclcpp / rcl_interfaces / message-package interfaces.
 # Layered atop gateway_core via PUBLIC link so the executable and tests
@@ -81,11 +101,9 @@ add_library(gateway_ros2 STATIC
   src/ros2/transports/ros2_action_transport.cpp
   src/ros2/transports/ros2_fault_service_transport.cpp
   src/ros2/transports/ros2_log_source.cpp
-  src/ros2/transports/ros2_parameter_transport.cpp
   src/ros2/transports/ros2_service_transport.cpp
   src/ros2/transports/ros2_topic_subscription_transport.cpp
   src/ros2/transports/ros2_topic_transport.cpp
-  src/ros2/status/ros2_lifecycle_state_reader.cpp
   src/ros2/ros2_fault_event_source.cpp
   src/ros2/ros2_log_sink.cpp
   src/ros2/ros2_type_schema_provider.cpp
@@ -103,7 +121,6 @@ add_library(gateway_ros2 STATIC
   src/gateway_node.cpp
   src/plugins/plugin_context.cpp
   src/ros2_common/callback_groups.cpp
-  src/ros2_common/helper_node.cpp
   src/ros2_common/ros2_subscription_executor.cpp
   src/ros2_common/ros2_subscription_slot.cpp
   src/trigger_fault_subscriber.cpp
@@ -117,7 +134,7 @@ target_include_directories(gateway_ros2 PRIVATE
 # Link gateway_core first using plain signature (before medkit_target_dependencies
 # calls ament_target_dependencies which also uses the plain signature). This avoids
 # the CMake "mixed plain/keyword target_link_libraries" error.
-target_link_libraries(gateway_ros2 gateway_core)
+target_link_libraries(gateway_ros2 gateway_core gateway_plugin_support)
 
 medkit_target_dependencies(gateway_ros2
   rclcpp
@@ -1133,6 +1150,15 @@ if(BUILD_TESTING)
 
   ros2_medkit_relax_vendor_warnings()
 endif()
+
+install(TARGETS gateway_plugin_support
+  EXPORT gateway_plugin_supportTargets
+  LIBRARY DESTINATION lib
+  ARCHIVE DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+ament_export_targets(gateway_plugin_supportTargets HAS_LIBRARY_TARGET)
+ament_export_dependencies(rclcpp rcl_interfaces lifecycle_msgs nlohmann_json)
 
 # Export include directories for downstream packages (plugins)
 install(DIRECTORY include/ DESTINATION include)
