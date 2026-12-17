@@ -1117,12 +1117,13 @@ void sync_with(RetentionWorker & worker) {
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {
+  InMemoryFaultStorage storage;
   // The wakes of the worker thread are not observable from outside the process. A second
   // worker's periodic job is the clock the test waits on. The logs outlive the workers.
   RunLog ticks;
   RunLog own;
-  RetentionWorker idle(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
-  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker idle(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
   clock.set_periodic(std::chrono::seconds(1), [&ticks]() {
     ticks.record();
   });
@@ -1146,12 +1147,18 @@ TEST(RetentionWorker, NoPeriodicJobNoWake) {
   EXPECT_EQ(own.count(), runs);
 }
 
+TEST(RetentionWorker, RequiresStorageBeforeStartingThread) {
+  EXPECT_THROW(RetentionWorker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, nullptr),
+               std::invalid_argument);
+}
+
 TEST(RetentionWorker, PeriodicJobCoalescesAndStops) {
+  InMemoryFaultStorage storage;
   RunLog periodic;
   RunLog ticks;
   RunLog last;
-  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
-  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
+  RetentionWorker clock(test_log_sink(), kLogger, RetentionWorker::Mode::kThread, &storage);
   worker.set_periodic(std::chrono::seconds(1), [&periodic]() {
     periodic.record();
   });

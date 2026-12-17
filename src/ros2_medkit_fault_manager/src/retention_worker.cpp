@@ -300,6 +300,9 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
 
 RetentionWorker::RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage)
   : log_sink_(log_sink), logger_name_(std::move(logger_name)), mode_(mode), storage_(storage) {
+  if (storage_ == nullptr) {
+    throw std::invalid_argument("RetentionWorker requires fault storage");
+  }
   if (mode_ == Mode::kThread) {
     thread_ = std::thread([this]() {
       thread_loop();

@@ -1927,16 +1927,19 @@ TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   row.file_path = path.string();
   row.size_bytes = 12;
   seed_rosbag_rows(storage, {row});
-  RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
-  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
-  const auto removal = retention.on_fault_cleared(row.fault_code);
+  auto retention =
+      std::make_shared<RosbagRetention>(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  auto worker =
+      std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  RosbagCapture capture(node_.get(), &storage, create_rosbag_config(), create_snapshot_config(), retention, worker);
+  const auto removal = retention->on_fault_cleared(row.fault_code);
   ASSERT_EQ(removal.unlink_paths.size(), 1u);
-  EXPECT_TRUE(worker.remove_recording(removal.unlink_paths.front()));
+  EXPECT_TRUE(worker->remove_recording(removal.unlink_paths.front()));
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
 
   std::filesystem::create_directory(path);
-  worker.retry_removals();
+  worker->retry_removals();
   EXPECT_TRUE(std::filesystem::exists(path));
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 0u);
 }
@@ -1947,8 +1950,9 @@ TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
   auto rosbag_config = create_rosbag_config();
   rosbag_config.duration_after_sec = 0.0;  // stored inside on_fault_confirmed()
   auto snapshot_config = create_snapshot_config();
-  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture",
-                                                  RetentionWorker::Mode::kThread, storage_.get());
+  auto worker =
+      std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kThread,
+                                        storage_.get());
   auto retention =
       std::make_shared<RosbagRetention>(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config, retention, worker);

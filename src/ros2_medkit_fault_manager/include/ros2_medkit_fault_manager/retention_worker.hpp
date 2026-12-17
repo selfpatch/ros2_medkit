@@ -44,7 +44,7 @@ class RetentionWorker {
  public:
   enum class Mode { kThread, kInline };
 
-  RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage = nullptr);
+  RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage);
   /// Runs drain_and_stop().
   ~RetentionWorker();
 
@@ -116,7 +116,7 @@ class RetentionWorker {
   using Clock = std::chrono::steady_clock;
 
   const Mode mode_;
-  FaultStorage * const storage_;  ///< Outlives the worker. Null for standalone file operations.
+  FaultStorage * const storage_;  ///< Required and outlives the worker.
   std::vector<Retry> retries_;
   std::unordered_map<std::string, std::string> live_directories_;
   Clock::time_point retry_due_{Clock::time_point::max()};

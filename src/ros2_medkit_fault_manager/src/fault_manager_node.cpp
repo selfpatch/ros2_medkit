@@ -406,6 +406,20 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   retention_worker_ =
       std::make_shared<RetentionWorker>(log_sink_, config_.logger_name, RetentionWorker::Mode::kThread, storage_);
+  // A failed constructor does not run ~FaultManagerNode. Join the worker before
+  // member cleanup destroys core_ and its storage.
+  struct DrainOnFailure {
+    RetentionWorker * worker;
+    ~DrainOnFailure() noexcept {
+      if (worker != nullptr) {
+        try {
+          worker->drain_and_stop();
+        } catch (...) {
+        }
+      }
+    }
+  };
+  DrainOnFailure stop_worker_on_failure{retention_worker_.get()};
   core::RosbagRetentionLimits retention_limits;
   retention_limits.max_bags_per_fault = static_cast<size_t>(config_.snapshots_rosbag_max_bags_per_fault);
   retention_limits.max_total_bytes = static_cast<size_t>(config_.snapshots_rosbag_max_total_storage_mb) * 1024 * 1024;
@@ -687,6 +701,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       guarded_parameters(get_logger(), [this](const std::vector<rclcpp::Parameter> & parameters) {
         return on_retention_params_set(parameters);
       }));
+  stop_worker_on_failure.worker = nullptr;
 }
 
 FaultManagerNode::~FaultManagerNode() {
