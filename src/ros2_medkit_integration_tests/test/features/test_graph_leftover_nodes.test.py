@@ -51,8 +51,10 @@ from ros2_medkit_test_utils.graph_fixtures import (
     split_fqn,
     stop_process,
     wait_departed,
+    wait_marker_listed,
     wait_observed,
     wait_participant_listed,
+    wait_running,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, get_coverage_env
 
@@ -472,7 +474,13 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         leftover = self._start_leftover(
             '/leftover_many_ns/leftover_many', delay_sec=PUBLISH_ON_COMMAND_DELAY_SEC,
             announce=MANY_LEFTOVERS - 1)
-        # Announce after GET /apps lists the node, or its own discovery message can replace it.
+        # Announce after this process's graph lists the node's last endpoint. The
+        # participant's own discovery message lists only that node; arriving after the
+        # announce (another writer, so no order between them), it replaces it. Seen here
+        # under ASan.
+        self.assertTrue(wait_marker_listed(self.observer, leftover.fqn, APPEAR_TIMEOUT_SEC),
+                        'the test process graph never listed the leftover marker before the '
+                        'announce')
         self.assertTrue(leftover.announce_nodes(INJECTION_TIMEOUT_SEC), leftover.output())
         fqns = [leftover.fqn] + leftover.announced_fqns()
         ids = {_app_id(fqn) for fqn in fqns}
@@ -490,11 +498,8 @@ class TestGraphLeftoverNodes(unittest.TestCase):
         # The announce sample can reach this process after the gateway. Arriving after the
         # departure, it would leave every announced node listed here, and wait_departed()
         # below would fail (seen under TSan).
-        deadline = time.monotonic() + APPEAR_TIMEOUT_SEC
-        unseen = [fqn for fqn in fqns
-                  if not wait_observed(self.observer, fqn, lambda enclaves: '/' in enclaves,
-                                       deadline - time.monotonic())]
-        self.assertEqual(unseen, [], 'the test process graph never listed these nodes running')
+        self.assertEqual(wait_running(self.observer, fqns, APPEAR_TIMEOUT_SEC), [],
+                         'the test process graph never listed these nodes running')
         leftover.leave()
         # This process's graph can show the leftovers before the late sample goes out, so it
         # does not show that the gateway read the departure. GET /apps does.
