@@ -2,6 +2,13 @@
 Changelog for package ros2_medkit_sovd_service_interface
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.8.0 (2026-12-15)
+------------------
+* **Breaking:** Built for plugin API version 8. The three entity services (``list_entity_faults``, ``get_entity_data``, ``get_capabilities``) take an ``entity_id`` with no entity type. An id held by more than one entity (an app and a component that share it, for example) is now refused: ``success`` is false and ``error_message`` names the types that hold it. An id held by one entity is answered for that entity. To reach each of them, use the REST API, which names the type in its routes (`#830 <https://github.com/selfpatch/ros2_medkit/pull/830>`_)
+* The plugin module links on macOS (`#878 <https://github.com/selfpatch/ros2_medkit/pull/878>`_)
+* Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
+* Contributors: @bburda, @idesign0
+
 0.7.2 (2026-11-19)
 ------------------
 * No changes. Version aligned with the rest of the stack

@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>ros2_medkit_action_status_bridge</name>
-  <version>0.7.2</version>
+  <version>0.8.0</version>
   <description>Bridge node turning terminal ROS2 action goal states (aborted) into FaultManager faults</description>
 
   <maintainer email="michal.faferek@selfpatch.ai">mfaferek93</maintainer>
@@ -15,6 +15,9 @@
   <depend>action_msgs</depend>
   <depend>ros2_medkit_msgs</depend>
   <depend>ros2_medkit_fault_reporter</depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

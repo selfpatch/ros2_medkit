@@ -1350,7 +1350,7 @@ fault code beats ``priority: 50`` on its severity.
 escapes the dot (``GNSS\.FIX_LOST``), not as a ``fault_codes`` key.
 
 **Keys the loader moves.** The ROS YAML loader mishandles some files: after an empty mapping or after
-a dotted mapping key it moves the keys that follow, so ``defaults`` becomes ``fault_codes.defaults`` or
+a dotted key that holds a mapping inside another mapping it moves the keys that follow, so ``defaults`` becomes ``fault_codes.defaults`` or
 ``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
 manager reads each parameters file that ROS applied to the process or to the node a second time with
 its own YAML reader, which names the parameters of every node section the way a correct loader does

@@ -2,6 +2,12 @@
 Changelog for package ros2_medkit_param_beacon
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.8.0 (2026-12-15)
+------------------
+* In hybrid discovery the plugin's parameter client node ``_param_beacon_node`` is no longer listed as an unmanifested node in the linking report (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
+* Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_), and the package documentation builds without rosdoc2 warnings (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
+* Contributors: @bburda
+
 0.7.2 (2026-11-19)
 ------------------
 * No changes. Version aligned with the rest of the stack
