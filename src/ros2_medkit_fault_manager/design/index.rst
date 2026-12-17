@@ -716,7 +716,9 @@ bytes count immediately. If the inventory cannot be read, every pending row rema
 Traversal uses open directory descriptors. After restart an unbound ``pending`` row
 requires manual verification even if its path is absent, since a different mounted volume can
 hide the original directory. Before the final ``rmdir`` the
-worker saves ``empty:`` followed by the identity (or a unique ``missing:`` token if already absent).
+worker saves ``empty:`` followed by the identity (or ``missing:`` with the parent identity
+and a unique token if already absent). A missing-phase retry checks that the same parent
+still has no directory before it finalizes the pending row.
 It advances its in-memory phase before the database write: a lost commit reply cannot make
 the same process recurse into the directory again. A retry persists the empty phase before
 ``rmdir``. From then on it can only remove that empty directory. The worker calls
@@ -793,7 +795,8 @@ except the quota sweep and ``capture_priorities``:
   ``deletable`` is the status rule of ``decide_delete``: every linked fault stored and CLEARED or
   HEALED. It leaves out the scope and the protection. ``ListRosbags`` reads them before its
   stale-row cleanup, so a cleanup that loses the connection does not fail the listing. A failure of
-  this read still does.
+  this read still does. If removal races with the listing, it revalidates both served rows and
+  ``unavailable_recording_ids`` against the remaining live links.
 - ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(rows)``: the two halves
   of ``DeleteRosbag``, see below.
 - ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a

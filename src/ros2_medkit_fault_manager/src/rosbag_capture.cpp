@@ -1421,8 +1421,8 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     // The directory exists now and keeps the name by itself.
     release_bag_path_claim(bag_path);
     // Bind its identity while this is still the directory opened for capture.
-    // A cap or quota decision can release it before the successful-store path
-    // remembers the directory, and a replacement at the same path must survive.
+    // A cap or quota decision can release it before the store returns, and a
+    // replacement at the same path must survive.
     retention_worker_->remember_directory(bag_path);
 
     // Published into the member only once it is open, under writer_mutex_ and
@@ -1854,7 +1854,6 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // A failed quota leaves the rows stored, so the bag stays: the retention has logged it. A store whose cap
   // removed every new row kept nothing, and has no pass of its own.
   if (outcome.new_rows_stored) {
-    retention_worker_->remember_directory(bag_path);
     post_floor_pass(rosbag_recording_id(bag_path), created_at_ns);
   }
   return true;

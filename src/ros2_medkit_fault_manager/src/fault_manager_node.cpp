@@ -2442,12 +2442,7 @@ void FaultManagerNode::handle_list_rosbags(
   size_t failed_lookups = 0;
   std::string first_failure;
   // Stored, but neither listed nor removed: named so that a client does not read them as absent.
-  std::set<std::string> unavailable;
-  const auto left_out = [&](const std::string & recording_id) {
-    if (unavailable.insert(recording_id).second) {
-      response->unavailable_recording_ids.push_back(recording_id);
-    }
-  };
+  std::vector<RosbagFileInfo> unavailable_rows;
   std::vector<RosbagFileInfo> available;
   for (auto & info : rosbags) {
     std::string lookup_error;
@@ -2456,13 +2451,13 @@ void FaultManagerNode::handle_list_rosbags(
       if (failed_lookups++ == 0) {
         first_failure.append("'").append(info.file_path).append("': ").append(lookup_error);
       }
-      left_out(info.recording_id);
+      unavailable_rows.push_back(info);
       continue;
     }
     // Skip rosbags whose files no longer exist on disk
     if (lookup == DirectoryLookup::kMissing) {
       if (keep_missing) {
-        left_out(info.recording_id);
+        unavailable_rows.push_back(info);
         continue;
       }
       // BY RECORDING: the bytes are gone for every fault that referenced them, so
@@ -2495,13 +2490,33 @@ void FaultManagerNode::handle_list_rosbags(
     available.push_back(std::move(info));
   }
   try {
-    if (!available.empty() && revision != rosbag_retention_->removal_revision()) {
-      facts = rosbag_retention_->recording_list_facts(recording_ids, &available);
+    if (revision != rosbag_retention_->removal_revision() && (!available.empty() || !unavailable_rows.empty())) {
+      // Revalidate both groups. A concurrent clear can move the sole listed row
+      // to pending while its directory lookup fails, leaving available empty.
+      auto live = available;
+      live.insert(live.end(), unavailable_rows.begin(), unavailable_rows.end());
+      facts = rosbag_retention_->recording_list_facts(recording_ids, &live);
+      std::set<std::pair<std::string, std::string>> surviving;
+      for (const auto & row : live) {
+        surviving.emplace(row.fault_code, row.file_path);
+      }
+      const auto released = [&](const RosbagFileInfo & row) {
+        return surviving.count({row.fault_code, row.file_path}) == 0;
+      };
+      available.erase(std::remove_if(available.begin(), available.end(), released), available.end());
+      unavailable_rows.erase(std::remove_if(unavailable_rows.begin(), unavailable_rows.end(), released),
+                             unavailable_rows.end());
     }
   } catch (const std::exception & e) {
     response->success = false;
     response->error_message = storage_unavailable(e);
     return;
+  }
+  std::set<std::string> unavailable;
+  for (const auto & row : unavailable_rows) {
+    if (unavailable.insert(row.recording_id).second) {
+      response->unavailable_recording_ids.push_back(row.recording_id);
+    }
   }
   for (const auto & info : available) {
     response->fault_codes.push_back(info.fault_code);

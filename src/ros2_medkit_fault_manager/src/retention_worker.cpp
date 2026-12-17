@@ -158,15 +158,33 @@ std::filesystem::path recording_path(const std::string & path) {
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
-  if (progress == "missing" || progress.rfind("missing:", 0) == 0) {
-    storage.set_rosbag_removal_progress(path, progress);
-    return false;
-  }
   // Let the kernel resolve the configured parent, including symlinks followed by "..".
   const auto root = recording_path(path);
   const auto name = root.filename().string();
   if (name.empty() || name == "." || name == "..") {
     throw std::runtime_error("invalid recording directory");
+  }
+  if (progress == "missing" || progress.rfind("missing:", 0) == 0) {
+    // A lost commit reply must not downgrade this terminal phase and revisit
+    // children. If the original parent changed or a directory returned, keep
+    // the pending charge for manual verification.
+    storage.set_rosbag_removal_progress(path, progress);
+    if (progress == "missing") {
+      throw std::runtime_error("missing recording directory has no saved parent identity");
+    }
+    const StorageDirectory parent(root.parent_path());
+    const auto expected = "missing:" + directory_id(parent.fd()) + "/";
+    if (progress.rfind(expected, 0) != 0) {
+      throw std::runtime_error("recording storage directory changed after it was missing");
+    }
+    struct stat returned {};
+    if (::fstatat(parent.fd(), name.c_str(), &returned, AT_SYMLINK_NOFOLLOW) == 0) {
+      throw std::runtime_error("recording directory returned after it was missing");
+    }
+    if (errno != ENOENT) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    return false;
   }
   const bool emptied = progress.rfind("empty:", 0) == 0;
   if (!progress.empty()) {
@@ -195,10 +213,10 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
       throw std::system_error(errno, std::generic_category());
     }
     std::random_device random;
-    const auto missing = "missing:" + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
+    const auto missing = "missing:" + prefix + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
                          std::to_string(random()) + ":" + std::to_string(random());
-    storage.set_rosbag_removal_progress(path, missing);
     progress = missing;
+    storage.set_rosbag_removal_progress(path, progress);
     return false;
   }
   const auto id = prefix + directory_id(entry, base, name.c_str());

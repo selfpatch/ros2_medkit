@@ -2097,6 +2097,50 @@ TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
+TEST_F(RosbagCaptureTest, LostMissingMarkerReplyNeverRecursesIntoRestoredDirectory) {
+  class LostMissingReply : public InMemoryFaultStorage {
+   public:
+    void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
+      InMemoryFaultStorage::set_rosbag_removal_progress(path, id);
+      if (id.rfind("missing:", 0) == 0 && !lost_) {
+        lost_ = true;
+        throw std::runtime_error("missing marker commit reply lost");
+      }
+    }
+
+   private:
+    bool lost_{false};
+  } storage;
+  const auto path = temp_dir_ / "missing_reply_lost";
+  const auto saved = temp_dir_ / "missing_reply_saved";
+  std::filesystem::create_directory(path);
+  std::ofstream(path / "old") << "keep";
+  ros2_medkit_fault_manager::RosbagFileInfo row;
+  row.fault_code = "MISSING_REPLY";
+  row.file_path = path.string();
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(row.file_path);
+  row.size_bytes = 12;
+  seed_rosbag_rows(storage, {row});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({row.fault_code, row.file_path});
+  storage.apply_rosbag_changes(changes);
+
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(row.file_path);
+  std::filesystem::rename(path, saved);
+  ros2_medkit_fault_manager::core::FreedRecording removal{row.file_path, row.recording_id,
+                                                          ros2_medkit_fault_manager::core::RemovalReason::kCleared, ""};
+  EXPECT_FALSE(worker.remove_recording(removal));
+  std::filesystem::rename(saved, path);
+  const auto sentinel = path / "new";
+  std::ofstream(sentinel) << "keep";
+
+  worker.retry_removals();
+  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+}
+
 TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   class FailOnce : public InMemoryFaultStorage {
    public:
