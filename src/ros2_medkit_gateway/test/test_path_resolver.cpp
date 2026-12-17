@@ -57,6 +57,14 @@ TEST(PathResolverTest, ResourceCollection) {
   EXPECT_EQ(result.resource_collection, "data");
 }
 
+TEST(PathResolverTest, RootOperationIdIsDistinctFromShortName) {
+  EXPECT_EQ(PathResolver::resolve("/apps/app/operations//reset").resource_id, "/reset");
+  EXPECT_EQ(PathResolver::resolve("/apps/app/operations/reset").resource_id, "reset");
+  EXPECT_EQ(PathResolver::resolve("/components/ecu/apps/app/operations//reset").resource_id, "/reset");
+  EXPECT_EQ(PathResolver::resolve("/components/ecu/operations/app:/reset").resource_id, "app:/reset");
+  EXPECT_EQ(PathResolver::resolve("/apps/operations//data//reading").resource_id, "reading");
+}
+
 TEST(PathResolverTest, SpecificResource) {
   // @verifies REQ_INTEROP_002
   auto result = PathResolver::resolve("/apps/my_app/data/temperature");
@@ -229,6 +237,14 @@ TEST(PathResolverTest, SpecificResourcePreservesEntityInfo) {
 TEST(PathResolverTest, PathTooDeepReturnsError) {
   auto result = PathResolver::resolve("/areas/a/components/b/apps/c/data/d/extra1/extra2/extra3");
   EXPECT_EQ(result.category, PathCategory::kError);
+}
+
+TEST(PathResolverTest, OperationIdIsOneSegmentOfTheEntityHierarchy) {
+  const std::string id = "a/b/c/d/e/f/g/reset";
+  EXPECT_EQ(PathResolver::resolve("/apps/app/operations/" + id).resource_id, id);
+  EXPECT_EQ(PathResolver::resolve("/areas/a/components/b/apps/c/operations/app:" + id).resource_id, "app:" + id);
+  EXPECT_EQ(PathResolver::resolve("/areas/a/areas/b/areas/c/components/d/apps/e/operations/" + id).category,
+            PathCategory::kError);
 }
 
 TEST(PathResolverTest, MultiSegmentResourceId) {

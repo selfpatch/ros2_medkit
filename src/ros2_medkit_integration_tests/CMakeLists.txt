@@ -167,7 +167,8 @@ if(BUILD_TESTING)
   find_package(ros2_medkit_gateway REQUIRED)
   add_library(topics_test_plugin MODULE test_plugins/topics_test_plugin.cpp)
   medkit_target_dependencies(topics_test_plugin ros2_medkit_gateway rclcpp std_msgs)
-  target_link_options(topics_test_plugin PRIVATE "$<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup,-Wl$<COMMA>--unresolved-symbols=ignore-all>")
+  target_link_options(topics_test_plugin PRIVATE
+    "$<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup,-Wl$<COMMA>--unresolved-symbols=ignore-all>")
   set_target_properties(topics_test_plugin PROPERTIES OUTPUT_NAME "topics_test_plugin")
   install(TARGETS topics_test_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
@@ -306,6 +307,7 @@ if(BUILD_TESTING)
   # otherwise have started alongside it.
   set(_TWO_GATEWAY_TESTS
     test_aggregated_function_hosts
+    test_missing_ros_types
     test_peer_cycle_one_worker
     test_fan_out_unhealthy_peer
     test_peer_recovery

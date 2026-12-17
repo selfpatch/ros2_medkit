@@ -36,11 +36,14 @@
 #include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/area.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/http/handlers/data_handlers.hpp"
 #include "ros2_medkit_gateway/core/http/handlers/operation_handlers.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/operation_provider.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
+#include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 using json = nlohmann::json;
@@ -527,6 +530,768 @@ TEST_F(OperationHandlersFixtureTest, ListOperationsReturnsServiceAndActionItems)
     ids.insert(item.id);
   }
   EXPECT_EQ(ids, std::set<std::string>({"calibrate", "long_calibration"}));
+}
+
+TEST_F(OperationHandlersFixtureTest, MixedOwnersUseTheirOwnTypesAtTheSamePath) {
+  using namespace ros2_medkit_gateway::handlers;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  ros2_medkit_gateway::App local;
+  local.id = "local";
+  local.source = "manifest";
+  local.services = {ServiceInfo{"calibrate", "/powertrain/engine/calibrate", "std_srvs/srv/Trigger", std::nullopt}};
+  local.topics.publishes = {"/reading"};
+  auto peer = local;
+  peer.id = "remote";
+  peer.source = "peer:owner";
+  peer.services.front().type = "absent_pkg/srv/Reset";
+  local.topics.publishes.clear();
+  local.topics.subscribes = {"/reading"};
+  ros2_medkit_gateway::Function function;
+  function.id = "measure";
+  function.hosts = {local.id, peer.id};
+  DataHandlers data(*ctx_);
+  for (int order = 0; order < 2; ++order) {
+    SCOPED_TRACE(function.hosts.front());
+    cache.update_all({}, {}, {local, peer}, {function});
+    cache.update_topic_types({{"/reading", "absent_pkg/msg/Reading"}});
+    const auto caps = served_capabilities(SovdEntityType::FUNCTION, function.id, *ctx_);
+    EXPECT_TRUE(has_capability(caps, "data"));
+    auto list_req = make_request_with_match("/api/v1/functions/measure/data", R"(/api/v1/functions/([^/]+)/data)");
+    auto list = data.list_data(http::TypedRequest(list_req));
+    ASSERT_TRUE(list.has_value());
+    const auto & items = list->content.at("items");
+    EXPECT_EQ(items.size(), 1u);
+    if (!items.empty()) {
+      EXPECT_EQ(items.at(0).at("id"), "remote:/reading");
+      EXPECT_EQ(items.at(0).at("x-medkit").at("ros2").at("direction"), "publish");
+    }
+    auto ops_req =
+        make_request_with_match("/api/v1/functions/measure/operations", R"(/api/v1/functions/([^/]+)/operations)");
+    auto ops = handlers_->list_operations(http::TypedRequest(ops_req));
+    ASSERT_TRUE(ops.has_value());
+    EXPECT_EQ(ops->items.size(), 2u);
+    for (const auto & app : {local, peer}) {
+      auto req = make_request_with_match("/api/v1/functions/measure/operations/" + app.id + ":calibrate",
+                                         R"(/api/v1/functions/([^/]+)/operations/([^/]+))");
+      auto detail = handlers_->get_operation(http::TypedRequest(req));
+      EXPECT_TRUE(detail.has_value()) << detail.error().code;
+      if (detail) {
+        EXPECT_EQ(detail->item.x_medkit->ros2->type, app.services.front().type);
+      }
+    }
+    auto run_req = make_request_with_match("/api/v1/functions/measure/operations/local:calibrate/executions",
+                                           R"(/api/v1/functions/([^/]+)/operations/([^/]+)/executions)");
+    auto run = handlers_->create_execution(http::TypedRequest(run_req), {});
+    EXPECT_TRUE(run.has_value()) << run.error().code;
+    std::reverse(function.hosts.begin(), function.hosts.end());
+  }
+}
+
+TEST_F(OperationHandlersFixtureTest, LiveMemberVisibilityAppliesOnlyToTheObservedGroupingAndMerge) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  App app;
+  app.id = "controller";
+  app.source = "peer:owner";
+  app.services = {ServiceInfo{"reset", "/supported/reset", "std_srvs/srv/Trigger", std::nullopt}};
+  app.topics.publishes = {"/alarm"};
+  auto other = app;
+  other.id = "second";
+  other.services.front().full_path = "/other/reset";
+  other.topics.publishes.clear();
+  Function group;
+  group.id = "monitor";
+  group.hosts = {app.id, other.id};
+  auto sibling = group;
+  sibling.id = "sibling";
+  const auto merge = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {app, other}, {group, sibling}, {}, merge);
+  const MemberRef owner{SovdEntityType::APP, app.id};
+  const MemberRef target{SovdEntityType::FUNCTION, group.id};
+  auto addresses = PeerCollectionChanges::begin();
+  addresses.qualified[owner].insert("/supported/reset");
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", addresses}});
+  const auto generation = cache.generation();
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", addresses}});
+  EXPECT_EQ(generation, cache.generation());
+  EXPECT_FALSE(cache.get_function_operations(sibling.id).peer_requires_path(owner, "/supported/reset"));
+  auto request = make_request_with_match("/api/v1/functions/monitor/operations/reset",
+                                         R"(/api/v1/functions/([^/]+)/operations/(.+))");
+  auto result = handlers_->get_operation(http::TypedRequest(request));
+  ASSERT_FALSE(result.has_value());
+  ASSERT_EQ(result.error().http_status, 400);
+  EXPECT_EQ(result.error().params.at("operation_ids"), json::array({"controller:supported/reset", "second:reset"}));
+  auto missing = PeerCollectionChanges::begin();
+  missing.withdrawn[owner].insert("/supported/reset");
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", missing}});
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", addresses}});
+  result = handlers_->get_operation(http::TypedRequest(request));
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().params.at("operation_ids"), json::array({"second:reset"}));
+  auto withdrawn = make_request_with_match("/api/v1/functions/monitor/operations/controller:reset",
+                                           R"(/api/v1/functions/([^/]+)/operations/(.+))");
+  auto detail = handlers_->get_operation(http::TypedRequest(withdrawn));
+  ASSERT_FALSE(detail.has_value());
+  EXPECT_EQ(detail.error().http_status, 404);
+  auto topics = PeerCollectionChanges::begin();
+  topics.withdrawn[owner].insert("/alarm");
+  cache.observe_peer_collection(merge, target, PeerCollection::Data, {{"owner", topics}});
+  const auto snapshot = cache.snapshot();
+  EXPECT_TRUE(handlers::topic_owners(snapshot->get_function_data(group.id), "/alarm").peers.empty());
+  EXPECT_TRUE(snapshot->get_function_operations(group.id).peer_changes.excludes(owner, "/supported/reset"));
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", PeerCollectionChanges::begin()}});
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", missing}});
+  EXPECT_FALSE(cache.get_function_operations(group.id).peer_changes.excludes(owner, "/supported/reset"));
+  cache.update_all({}, {}, {app, other}, {group, sibling}, {}, std::make_shared<PeerIdIndex>());
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", addresses}});
+  const auto ops = cache.get_function_operations(group.id);
+  EXPECT_FALSE(ops.peer_requires_path(owner, "/supported/reset"));
+  EXPECT_FALSE(ops.peer_changes.excludes(owner, "/supported/reset"));
+  EXPECT_EQ(handlers::topic_owners(cache.get_function_data(group.id), "/alarm").peers.size(), 1u);
+
+  // The owner filtered a collision when discovery took this snapshot.
+  app.peer_operation_paths.insert("/supported/reset");
+  auto updated = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {app, other}, {group, sibling}, {}, updated);
+  ASSERT_TRUE(cache.get_function_operations(group.id).peer_requires_path(owner, "/supported/reset"));
+  auto release = PeerCollectionChanges::begin();
+  release.unqualified[owner].insert("/supported/reset");
+  cache.observe_peer_collection(updated, target, PeerCollection::Operations, {{"owner", release}});
+  EXPECT_FALSE(cache.get_function_operations(group.id).peer_requires_path(owner, "/supported/reset"));
+  EXPECT_TRUE(cache.get_function_operations(sibling.id).peer_requires_path(owner, "/supported/reset"));
+}
+
+TEST_F(OperationHandlersFixtureTest, PartialRepliesCannotUndoACompleteObservationOnAnotherRequest) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  auto merge = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {}, {}, {}, merge);
+  const MemberRef target{SovdEntityType::AREA, "vehicle"};
+  const MemberRef first{SovdEntityType::APP, "first"};
+  const MemberRef second{SovdEntityType::APP, "second"};
+  const auto operations = PeerCollection::Operations;
+  for (bool reverse : {false, true}) {
+    merge = std::make_shared<PeerIdIndex>();
+    cache.update_all({}, {}, {}, {}, {}, merge);
+    auto earlier = cache.begin_peer_collection(merge);
+    earlier.qualified[first].insert("/old/reset");
+    earlier.withdrawn[first].insert("/old/start");
+    auto later = cache.begin_peer_collection(merge);
+    later.unqualified[second].insert("/other/reset");
+    const PeerObservations a{{"one", earlier}};
+    const PeerObservations b{{"two", later}};
+    cache.observe_peer_collection(merge, target, operations, reverse ? b : a);
+    cache.observe_peer_collection(merge, target, operations, reverse ? a : b);
+    const auto generation = cache.generation();
+    cache.observe_peer_collection(merge, target, operations, {});
+    EXPECT_EQ(generation, cache.generation());
+    const auto retained = cache.retained_peer_changes(merge, target, operations, {});
+    EXPECT_TRUE(retained.excludes(first, "/old/start"));
+    EXPECT_EQ(retained.qualified.at(first).count("/old/reset"), 1u);
+    EXPECT_EQ(retained.unqualified.at(second).count("/other/reset"), 1u);
+    EXPECT_FALSE(cache.retained_peer_changes(merge, target, operations, {"one"}).excludes(first, "/old/start"));
+    cache.observe_peer_collection(merge, target, operations, {{"one", PeerCollectionChanges::begin()}});
+    cache.observe_peer_collection(merge, target, operations, a);
+    const auto current = cache.retained_peer_changes(merge, target, operations, {});
+    EXPECT_TRUE(current.qualified.empty());
+    EXPECT_TRUE(current.withdrawn.empty());
+    EXPECT_EQ(current.unqualified.at(second).count("/other/reset"), 1u);
+  }
+}
+
+TEST_F(OperationHandlersFixtureTest, NewPeerOperationIdsFollowCompleteListsWithoutChangingDiscoveredDetails) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  auto merge = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {}, {}, {}, merge);
+  const auto generation = cache.generation();
+  const MemberRef target{SovdEntityType::AREA, "vehicle"};
+  const auto operations = PeerCollection::Operations;
+  auto visible = PeerCollectionChanges::begin();
+  visible.additional_operations["observer"]["/old/reset"] = "reset";
+  cache.observe_peer_collection(merge, target, operations, {{"owner", visible}});
+  const auto recovered = cache.retained_peer_changes(merge, target, operations, {});
+  EXPECT_EQ(recovered.additional_operations.at("observer").at("/old/reset"), "reset");
+  AggregatedOperations filtered;
+  filtered.peer_filtered_operations = true;
+  EXPECT_TRUE(filtered.hidden_by_owner());
+  filtered.peer_changes = recovered;
+  EXPECT_FALSE(filtered.hidden_by_owner());
+  cache.observe_peer_collection(merge, target, operations, {{"owner", PeerCollectionChanges::begin()}});
+  cache.observe_peer_collection(merge, target, operations, {{"owner", visible}});
+  const auto withdrawn = cache.retained_peer_changes(merge, target, operations, {});
+  EXPECT_EQ(withdrawn.confirmed_peers.count("owner"), 1u);
+  EXPECT_TRUE(withdrawn.additional_operations.empty());
+  EXPECT_EQ(cache.generation(), generation);
+}
+
+TEST_F(OperationHandlersFixtureTest, RecoveredPeerOperationQualifiesTheLocalCopyBeforeDiscovery) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  App local;
+  local.id = "controller";
+  local.services = {ServiceInfo{"reset", "/local/reset", "std_srvs/srv/Trigger", std::nullopt}};
+  App peer;
+  peer.id = "observer";
+  peer.source = "peer:owner";
+  Function group;
+  group.id = "monitor";
+  group.hosts = {local.id, peer.id};
+  auto merge = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {local, peer}, {group}, {}, merge);
+  const MemberRef target{SovdEntityType::FUNCTION, group.id};
+  // The complete empty reply orders outstanding requests, but is no
+  // longer authoritative after a fresh, identical discovery snapshot.
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", PeerCollectionChanges::begin()}});
+  cache.update_all({}, {}, {local, peer}, {group}, {}, merge);
+  const auto generation = cache.generation();
+  auto live = PeerCollectionChanges::begin();
+  live.positive_only = true;
+  live.additional_operations["observer"]["/old/reset"] = "reset";
+  live.shared_operations["reset"]["observer:reset"] = "/old/reset";
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", live}});
+  EXPECT_GT(cache.generation(), generation);
+  EXPECT_TRUE(cache.get_function_operations(group.id).peer_changes.confirmed_peers.empty());
+  auto get = make_request_with_match("/api/v1/functions/monitor/operations/reset",
+                                     R"(/api/v1/functions/([^/]+)/operations/(.+))");
+  auto post = make_request_with_match("/api/v1/functions/monitor/operations/reset/executions",
+                                      R"(/api/v1/functions/([^/]+)/operations/(.+)/executions)");
+  auto detail = handlers_->get_operation(http::TypedRequest(get));
+  ASSERT_FALSE(detail.has_value());
+  EXPECT_EQ(detail.error().http_status, 400);
+  EXPECT_EQ(detail.error().params.at("operation_ids"), json::array({"controller:reset", "observer:reset"}));
+  auto start = handlers_->create_execution(http::TypedRequest(post), {});
+  ASSERT_FALSE(start.has_value());
+  EXPECT_EQ(start.error().http_status, 400);
+  EXPECT_EQ(start.error().params.at("operation_ids"), detail.error().params.at("operation_ids"));
+  auto executions = handlers_->list_executions(http::TypedRequest(post));
+  ASSERT_FALSE(executions.has_value());
+  EXPECT_EQ(executions.error().http_status, 400);
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", PeerCollectionChanges::begin()}});
+  live.request = PeerCollectionChanges::begin().request;
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", live}});
+  EXPECT_TRUE(handlers_->get_operation(http::TypedRequest(get)).has_value());
+}
+
+TEST(PeerCollectionTest, AreaUsesTheServingComponentsOperations) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  Area area;
+  area.id = "vehicle";
+  Component unit;
+  unit.id = "ecu";
+  unit.area = area.id;
+  unit.source = "manifest";
+  unit.services = {ServiceInfo{"reset", "/local/reset", "std_srvs/srv/Trigger", std::nullopt}};
+  unit.routed_to = "owner";
+  unit.peer_serves_operations = false;
+  const MemberRef member{SovdEntityType::COMPONENT, unit.id};
+  cache.update_all({area}, {unit}, {}, {});
+  EXPECT_EQ(handlers::peer_source_of_member(cache, member), "peer:owner");
+  EXPECT_TRUE(cache.get_area_operations(area.id).hidden_by_owner());
+
+  // An empty discovery inventory cannot rule out a direct operation or
+  // topic at another peer component. Its area list supplies those paths.
+  unit.peer_serves_data = false;
+  Component other = unit;
+  other.id = "sibling";
+  other.routed_to = "second";
+  for (const auto visible : {std::optional<bool>{true}, std::optional<bool>{}, std::optional<bool>{false}}) {
+    other.peer_serves_operations = visible;
+    other.peer_serves_data = visible;
+    cache.update_all({area}, {unit, other}, {}, {});
+    EXPECT_EQ(cache.get_area_operations(area.id).hidden_by_owner(), visible == false);
+    EXPECT_EQ(cache.get_area_data(area.id).hidden_by_owner(), visible == false);
+  }
+
+  App app;
+  app.id = "controller";
+  app.component_id = unit.id;
+  app.source = "peer:owner";
+  app.routed_to = "owner";
+  app.services = {ServiceInfo{"reset", "/peer/reset", "std_srvs/srv/Trigger", std::nullopt}};
+  unit.peer_serves_operations = true;
+  cache.update_all({area}, {unit}, {app}, {});
+  const auto remote = cache.get_area_operations(area.id);
+  ASSERT_EQ(remote.services.size(), 1u);
+  EXPECT_EQ(remote.services.front().full_path, "/peer/reset");
+  EXPECT_EQ(remote.area_component_peers.at(unit.id), "owner");
+  EXPECT_EQ(remote.expected_peer({SovdEntityType::APP, app.id}), "owner");
+
+  // An App has its own route, independent of the leaf's direct operations.
+  app.source = "manifest";
+  app.routed_to.clear();
+  app.services.front().full_path = "/app/reset";
+  unit.peer_serves_operations = false;
+  cache.update_all({area}, {unit}, {app}, {});
+  EXPECT_TRUE(cache.get_component_operations(unit.id).empty());
+  const auto independent = cache.get_area_operations(area.id);
+  ASSERT_EQ(independent.services.size(), 1u);
+  EXPECT_EQ(independent.services.front().full_path, "/app/reset");
+  EXPECT_EQ(independent.expected_peer({SovdEntityType::APP, app.id}), "");
+  EXPECT_EQ(remote.expected_peer({SovdEntityType::APP, app.id}), "owner");
+
+  // The merge serves a parent here even if a peer also declared it.
+  unit.routed_to.clear();
+  unit.peer_serves_operations = false;
+  cache.update_all({area}, {unit}, {}, {});
+  EXPECT_TRUE(handlers::peer_source_of_member(cache, member).empty());
+  const auto local = cache.get_area_operations(area.id);
+  ASSERT_EQ(local.services.size(), 1u);
+  EXPECT_EQ(local.services.front().full_path, "/local/reset");
+}
+
+TEST_F(OperationHandlersFixtureTest, AResolvedPeerTopicCannotFallBackToALocalMember) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  App local;
+  local.id = "sensor";
+  local.source = "manifest";
+  local.topics.subscribes = {"/alarm"};
+  cache.update_all({}, {}, {local}, {});
+  const MemberRef member{SovdEntityType::APP, local.id};
+  auto request = make_request_with_match("/api/v1/apps/sensor/data/alarm", R"(/api/v1/apps/([^/]+)/data/(.+))");
+  auto dispatch = ctx_->dispatch_to_member(http::TypedRequest(request), member, "data/alarm", json::object(), nullptr,
+                                           std::string{"owner"});
+  ASSERT_FALSE(dispatch.has_value());
+  EXPECT_EQ(dispatch.error().http_status, 404);
+}
+
+TEST_F(OperationHandlersFixtureTest, AreaAttributesDirectTopicsToTheirComponentWithoutAnApp) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  Area area;
+  area.id = "vehicle";
+  Component direct;
+  direct.id = "brake";
+  direct.area = area.id;
+  direct.topics.publishes = {"/alarm"};
+  direct.topics.subscribes = {"/alarm"};
+  cache.update_all({area}, {direct}, {}, {});
+  cache.update_topic_types({{"/alarm", "std_msgs/msg/String"}});
+  handlers::DataHandlers data(*ctx_);
+  auto request = make_request_with_match("/api/v1/areas/vehicle/data", R"(/api/v1/areas/([^/]+)/data)");
+  auto response = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(response.has_value());
+  const auto & items = response->content.at("items");
+  ASSERT_EQ(items.size(), 1u);
+  EXPECT_EQ(items.at(0).at("x-medkit").at("member_ids"), json::array({"brake"}));
+  EXPECT_EQ(items.at(0).at("x-medkit").at("ros2").at("direction"), "both");
+
+  Area unrelated_area;
+  unrelated_area.id = "elsewhere";
+  Component host;
+  host.id = "engine";
+  host.area = unrelated_area.id;
+  App colliding;
+  colliding.id = direct.id;
+  colliding.component_id = host.id;
+  cache.update_all({area, unrelated_area}, {direct, host}, {colliding}, {});
+  const auto with_collision = cache.get_area_data(area.id);
+  EXPECT_EQ(with_collision.area_component_topics.at("/alarm"), (std::vector<std::string>{direct.id}));
+  EXPECT_EQ(with_collision.member_directions.at(direct.id).at("/alarm"), "both");
+  auto same_list = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(same_list.has_value());
+  EXPECT_EQ(same_list->content.at("items").at(0).at("x-medkit").at("member_ids"), json::array({"brake"}));
+
+  App sensor;
+  sensor.id = "sensor";
+  sensor.component_id = direct.id;
+  sensor.topics.publishes = {"/alarm"};
+  direct.topics.publishes.clear();
+  cache.update_all({area}, {direct}, {sensor}, {});
+  request.headers.emplace("X-Medkit-No-Fan-Out", "1");
+  auto combined = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(combined.has_value());
+  const auto & ext = combined->content.at("items").at(0).at("x-medkit");
+  EXPECT_EQ(ext.at("member_ids"), json::array({"sensor", "brake"}));
+  EXPECT_EQ(ext.at("member_directions"), json::array({"publish", "subscribe"}));
+  EXPECT_EQ(ext.at("ros2").at("direction"), "both");
+
+  direct.routed_to = "one";
+  sensor.source = "peer:one";
+  cache.update_all({area}, {direct}, {sensor}, {});
+  const auto routed = cache.get_area_data(area.id);
+  EXPECT_FALSE(handlers::topic_owners(routed, "/alarm").local);
+  ASSERT_EQ(routed.topics.size(), 1u);
+  EXPECT_EQ(routed.topics.front().direction, "publish");
+  EXPECT_EQ(routed.area_component_peers.at(direct.id), "one");
+
+  // The receiving gateway discovers the component but not its direct
+  // topics. Refreshing that same declaration must not lose the area route.
+  direct.topics = {};
+  direct.source = "peer:one";
+  direct.routed_to = "one";
+  area.contributors = {"peer:one"};
+  const MemberRef group{SovdEntityType::AREA, area.id};
+  auto merge = std::make_shared<PeerIdIndex>();
+  merge->peers["one"].areas.admitted.insert(area.id);
+  merge->peers["one"].components.admitted.insert(direct.id);
+  merge->peers["one"].apps.admitted.insert(sensor.id);
+  sensor.source = "peer:one";
+  cache.update_all({area}, {direct}, {sensor}, {}, {}, merge);
+  auto mixed = PeerCollectionChanges::begin();
+  mixed.additional_topics[direct.id]["/alarm"] = "subscribe";
+  mixed.bare_topics["/alarm"] = {"both", {sensor.id, direct.id}, true};
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", mixed}});
+  merge = std::make_shared<PeerIdIndex>(*merge);
+  cache.update_all({area}, {direct}, {sensor}, {}, {}, merge);
+  const auto shared = cache.get_area_data(area.id);
+  ASSERT_EQ(shared.topics.size(), 1u);
+  EXPECT_EQ(shared.bare_direction(shared.topics.front()), "both");
+  EXPECT_EQ(shared.peer_changes.bare_topics.at("/alarm").members, (std::vector<std::string>{sensor.id, direct.id}));
+  EXPECT_EQ(shared.member_directions.at(sensor.id).at("/alarm"), "publish");
+  EXPECT_EQ(shared.peer_changes.additional_topics.at(direct.id).at("/alarm"), "subscribe");
+  EXPECT_TRUE(shared.peer_changes.listed_in_bare_topic("/alarm", direct.id));
+  EXPECT_FALSE(shared.peer_changes.listed_in_bare_topic("/alarm", "second"));
+  Component unrelated;
+  unrelated.id = "unrelated";
+  auto added_peer = std::make_shared<PeerIdIndex>(*merge);
+  added_peer->peers["one"].components.admitted.insert(unrelated.id);
+  cache.update_all({area}, {direct, unrelated}, {sensor}, {}, {}, added_peer);
+  const auto after_addition = cache.get_area_data(area.id);
+  ASSERT_EQ(after_addition.topics.size(), 1u);
+  EXPECT_EQ(after_addition.bare_direction(after_addition.topics.front()), "both");
+  EXPECT_EQ(after_addition.peer_changes.bare_topics, mixed.bare_topics);
+  cache.update_all({area}, {direct}, {sensor}, {}, {}, merge);
+  // The same graph can also expose a shared topic before its App copy
+  // has entered discovery, or a legacy topic with no member declaration.
+  auto area_routes = PeerCollectionChanges::begin();
+  area_routes.bare_topics["/legacy"] = {"subscribe", {}, false, "one"};
+  area_routes.bare_topics["/new"] = {"both", {sensor.id, direct.id}, true, "one"};
+  area_routes.additional_topics[sensor.id]["/new"] = "publish";
+  area_routes.additional_topics[direct.id]["/new"] = "subscribe";
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", area_routes}});
+  const auto routes_generation = cache.generation();
+  merge = std::make_shared<PeerIdIndex>(*merge);
+  cache.update_all({area}, {direct}, {sensor}, {}, {}, merge);
+  const auto routes = cache.get_area_data(area.id).peer_changes;
+  EXPECT_EQ(routes.bare_topics, area_routes.bare_topics);
+  EXPECT_EQ(routes.additional_topics, area_routes.additional_topics);
+  EXPECT_EQ(routes_generation, cache.generation());
+  auto pending = cache.begin_peer_collection(merge);
+  pending.bare_topics["/pending"] = {"subscribe", {}, false, "one"};
+  auto updated = std::make_shared<PeerIdIndex>(*merge);
+  cache.update_all({area}, {direct, unrelated}, {sensor}, {}, {}, updated);
+  EXPECT_EQ(cache.get_area_data(area.id).peer_changes.bare_topics, area_routes.bare_topics);
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", pending}});
+  EXPECT_EQ(cache.get_area_data(area.id).peer_changes.bare_topics, pending.bare_topics);
+  unrelated.area = area.id;
+  unrelated.topics.publishes = {"/pending"};
+  cache.update_all({area}, {direct, unrelated}, {sensor}, {}, {}, updated);
+  EXPECT_TRUE(cache.get_area_data(area.id).peer_changes.bare_topics.empty());
+  merge = updated;
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", PeerCollectionChanges::begin()}});
+  EXPECT_TRUE(cache.get_area_data(area.id).peer_changes.bare_topics.empty());
+  cache.update_all({area}, {direct}, {}, {}, {}, merge);
+  auto live = PeerCollectionChanges::begin();
+  live.additional_topics[direct.id]["/alarm"] = "both";
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", live}});
+  const auto generation = cache.generation();
+  merge = std::make_shared<PeerIdIndex>(*merge);
+  cache.update_all({area}, {direct}, {}, {}, {}, merge);
+  const auto refreshed = cache.get_area_data(area.id);
+  EXPECT_EQ(refreshed.peer_changes.additional_topics.at(direct.id).at("/alarm"), "both");
+  EXPECT_TRUE(refreshed.peer_changes.confirmed_peers.empty());
+  EXPECT_EQ(generation, cache.generation());
+  auto in_flight = cache.begin_peer_collection(merge);
+  in_flight.additional_topics[direct.id]["/alarm"] = "publish";
+  auto added = std::make_shared<PeerIdIndex>(*merge);
+  added->peers["one"].components.admitted.insert("other");
+  Component other;
+  other.id = "other";
+  cache.update_all({area}, {direct, other}, {}, {}, {}, added);
+  EXPECT_EQ(cache.get_area_data(area.id).peer_changes.additional_topics.at(direct.id).at("/alarm"), "both");
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", in_flight}});
+  EXPECT_EQ(cache.get_area_data(area.id).peer_changes.additional_topics.at(direct.id).at("/alarm"), "publish");
+  merge = added;
+  auto stale_reply = cache.begin_peer_collection(merge);
+  stale_reply.additional_topics = live.additional_topics;
+  direct.peer_serves_data = false;
+  auto next = std::make_shared<PeerIdIndex>(*merge);
+  cache.update_all({area}, {direct}, {}, {}, {}, next);
+  EXPECT_TRUE(cache.get_area_data(area.id).hidden_by_owner());
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", stale_reply}});
+  EXPECT_TRUE(cache.get_area_data(area.id).hidden_by_owner());
+  direct.peer_serves_data = true;
+  merge = std::make_shared<PeerIdIndex>(*next);
+  cache.update_all({area}, {direct}, {}, {}, {}, merge);
+  EXPECT_FALSE(cache.get_area_data(area.id).hidden_by_owner());
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", PeerCollectionChanges::begin()}});
+  EXPECT_TRUE(cache.get_area_data(area.id).peer_changes.additional_topics.empty());
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", live}});
+  EXPECT_TRUE(cache.get_area_data(area.id).peer_changes.additional_topics.empty());
+  auto delayed = cache.begin_peer_collection(merge);
+  delayed.additional_topics = live.additional_topics;
+  direct.routed_to = "two";
+  cache.update_all({area}, {direct}, {}, {}, {}, std::make_shared<PeerIdIndex>(*merge));
+  cache.observe_peer_collection(merge, group, PeerCollection::Data, {{"one", delayed}});
+  EXPECT_TRUE(cache.get_area_data(area.id).peer_changes.additional_topics.empty());
+}
+
+TEST_F(OperationHandlersFixtureTest, InFlightOperationsSurviveOnlyEquivalentRefreshesInRequestOrder) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  auto index = std::make_shared<PeerIdIndex>();
+  const MemberRef group{SovdEntityType::AREA, "vehicle"};
+  const MemberRef member{SovdEntityType::APP, "brake"};
+  const auto operations = PeerCollection::Operations;
+  cache.update_all({}, {}, {}, {}, {}, index);
+  auto earlier = cache.begin_peer_collection(index);
+  earlier.qualified[member].insert("/old/reset");
+  auto later = cache.begin_peer_collection(index);
+  later.withdrawn[member].insert("/old/reset");
+  auto next = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {}, {}, {}, next);
+  cache.observe_peer_collection(index, group, operations, {{"owner", later}});
+  const auto retained = cache.retained_peer_changes(next, group, operations, {});
+  EXPECT_TRUE(retained.excludes(member, "/old/reset"));
+  auto pending = cache.begin_peer_collection(next);
+  pending.qualified = earlier.qualified;
+  auto refreshed = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {}, {}, {}, {}, refreshed);
+  cache.observe_peer_collection(index, group, operations, {{"owner", earlier}});
+  EXPECT_TRUE(cache.retained_peer_changes(refreshed, group, operations, {}).qualified.empty());
+  auto dropped = std::make_shared<PeerIdIndex>();
+  dropped->peers["owner"].apps.dropped.insert("brake");
+  cache.update_all({}, {}, {}, {}, {}, dropped);
+  cache.observe_peer_collection(next, group, operations, {{"owner", pending}});
+  EXPECT_TRUE(cache.retained_peer_changes(dropped, group, operations, {}).qualified.empty());
+}
+
+TEST_F(OperationHandlersFixtureTest, LocalPublisherDoesNotInheritTheRemoteSubscriberDirection) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  App local;
+  local.id = "speaker";
+  local.topics.publishes = {"/alarm"};
+  App peer;
+  peer.id = "listener";
+  peer.source = "peer:one";
+  peer.topics.subscribes = {"/alarm"};
+  Function group;
+  group.id = "monitor";
+  group.hosts = {local.id, peer.id};
+  cache.update_all({}, {}, {local, peer}, {group});
+  cache.update_topic_types({{"/alarm", "std_msgs/msg/String"}});
+  handlers::DataHandlers data(*ctx_);
+  auto request = make_request_with_match("/api/v1/functions/monitor/data", R"(/api/v1/functions/([^/]+)/data)");
+  auto response = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(response.has_value());
+  const auto & items = response->content.at("items");
+  ASSERT_EQ(items.size(), 2u);
+  EXPECT_EQ(items.at(0).at("id"), "/alarm");
+  EXPECT_EQ(items.at(0).at("x-medkit").at("member_ids"), json::array({"speaker"}));
+  EXPECT_EQ(items.at(0).at("x-medkit").at("ros2").at("direction"), "publish");
+  EXPECT_EQ(items.at(1).at("id"), "listener:/alarm");
+  EXPECT_EQ(items.at(1).at("x-medkit").at("ros2").at("direction"), "subscribe");
+}
+
+TEST_F(OperationHandlersFixtureTest, SameTopicOnSeparateGraphsKeepsEachMemberAddressable) {
+  using namespace ros2_medkit_gateway;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  App left;
+  left.id = "left";
+  left.source = "peer:one";
+  left.topics.subscribes = {"/alarm"};
+  auto right = left;
+  right.id = "right";
+  Function group;
+  group.id = "monitor";
+  group.hosts = {left.id, right.id};
+  handlers::DataHandlers data(*ctx_);
+  auto request = make_request_with_match("/api/v1/functions/monitor/data", R"(/api/v1/functions/([^/]+)/data)");
+  cache.update_all({}, {}, {left, right}, {group});
+  auto same = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(same.has_value());
+  ASSERT_EQ(same->content.at("items").size(), 1u);
+  EXPECT_EQ(same->content.at("items").at(0).at("id"), "/alarm");
+  right.source = "peer:two";
+  cache.update_all({}, {}, {left, right}, {group});
+  auto separate = data.list_data(http::TypedRequest(request));
+  ASSERT_TRUE(separate.has_value());
+  ASSERT_EQ(separate->content.at("items").size(), 2u);
+  EXPECT_EQ(separate->content.at("items").at(0).at("id"), "left:/alarm");
+  EXPECT_EQ(separate->content.at("items").at(1).at("id"), "right:/alarm");
+}
+
+TEST_F(OperationHandlersFixtureTest, HiddenSiblingKeepsRootPathAddressableWithoutSuggestingUnavailableIds) {
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  ros2_medkit_gateway::App app;
+  app.id = "controller";
+  app.services = {ServiceInfo{"reset", "/reset", "std_srvs/srv/Trigger", std::nullopt},
+                  ServiceInfo{"reset", "/legacy/reset", "absent_pkg/srv/Reset", std::nullopt}};
+  cache.update_all({}, {}, {app}, {});
+  const std::string base = "/api/v1/apps/controller/operations";
+  auto req = make_request_with_match(base, R"(/api/v1/apps/([^/]+)/operations)");
+  auto list = handlers_->list_operations(http::TypedRequest(req));
+  ASSERT_TRUE(list.has_value());
+  ASSERT_EQ(list->items.size(), 1u);
+  EXPECT_EQ(list->items.front().id, "/reset");
+  auto exact = make_request_with_match(base + "//reset", R"(/api/v1/apps/([^/]+)/operations/(.+))");
+  EXPECT_TRUE(handlers_->get_operation(http::TypedRequest(exact)).has_value());
+  auto bare = make_request_with_match(base + "/reset", R"(/api/v1/apps/([^/]+)/operations/(.+))");
+  auto ambiguous = handlers_->get_operation(http::TypedRequest(bare));
+  ASSERT_FALSE(ambiguous.has_value());
+  EXPECT_EQ(ambiguous.error().http_status, 400);
+  EXPECT_EQ(ambiguous.error().params.at("operation_ids"), json::array({"/reset"}));
+  EXPECT_EQ(ambiguous.error().params.at("ros2_paths"), json::array({"/reset"}));
+
+  // Only the visible operation reached discovery, already addressed by path.
+  app.source = "peer:owner";
+  app.services.pop_back();
+  app.peer_operation_paths.insert("/reset");
+  ros2_medkit_gateway::Function function;
+  function.id = "monitor";
+  function.hosts = {app.id};
+  cache.update_all({}, {}, {app}, {function});
+  auto group =
+      make_request_with_match("/api/v1/functions/monitor/operations", R"(/api/v1/functions/([^/]+)/operations)");
+  auto grouped = handlers_->list_operations(http::TypedRequest(group));
+  ASSERT_TRUE(grouped.has_value());
+  ASSERT_EQ(grouped->items.size(), 1u);
+  EXPECT_EQ(grouped->items.front().id, "controller:/reset");
+  for (const auto & id : {std::string{"reset"}, std::string{"controller:reset"}}) {
+    const auto path = "/api/v1/functions/monitor/operations/" + id;
+    auto get_req = make_request_with_match(path, R"(/api/v1/functions/([^/]+)/operations/(.+))");
+    auto get = handlers_->get_operation(http::TypedRequest(get_req));
+    ASSERT_FALSE(get.has_value());
+    EXPECT_EQ(get.error().http_status, 400);
+    EXPECT_EQ(get.error().params.at("operation_ids"), json::array({"controller:/reset"}));
+    auto post_req =
+        make_request_with_match(path + "/executions", R"(/api/v1/functions/([^/]+)/operations/(.+)/executions)");
+    auto post = handlers_->create_execution(http::TypedRequest(post_req), {});
+    ASSERT_FALSE(post.has_value());
+    EXPECT_EQ(post.error().http_status, 400);
+    EXPECT_EQ(post.error().params.at("operation_ids"), get.error().params.at("operation_ids"));
+  }
+  auto usable = make_request_with_match("/api/v1/functions/monitor/operations/controller:/reset",
+                                        R"(/api/v1/functions/([^/]+)/operations/(.+))");
+  EXPECT_TRUE(handlers_->get_operation(http::TypedRequest(usable)).has_value());
+}
+
+TEST_F(OperationHandlersFixtureTest, StandaloneComponentPublishesOnlyUsableUnprefixedPaths) {
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  Component component;
+  component.id = "ecu";
+  component.services = {ServiceInfo{"calibrate", "/powertrain/engine/calibrate", "std_srvs/srv/Trigger", std::nullopt},
+                        ServiceInfo{"calibrate", "/legacy/calibrate", "absent_pkg/srv/Calibrate", std::nullopt},
+                        ServiceInfo{"start", "/engine/start", "std_srvs/srv/Trigger", std::nullopt}};
+  component.actions = {ActionInfo{"start", "/engine/start", "absent_pkg/action/Start", std::nullopt}};
+  cache.update_all({}, {component}, {}, {});
+  const std::string base = "/api/v1/components/ecu/operations";
+  auto req = make_request_with_match(base, R"(/api/v1/components/([^/]+)/operations)");
+  auto list = handlers_->list_operations(http::TypedRequest(req));
+  ASSERT_TRUE(list.has_value());
+  ASSERT_EQ(list->items.size(), 1u);
+  const auto & id = list->items.front().id;
+  EXPECT_EQ(id, "powertrain/engine/calibrate");
+  auto read = make_request_with_match(base + "/" + id, R"(/api/v1/components/([^/]+)/operations/(.+))");
+  EXPECT_TRUE(handlers_->get_operation(http::TypedRequest(read)).has_value());
+  auto run = make_request_with_match(base + "/" + id + "/executions",
+                                     R"(/api/v1/components/([^/]+)/operations/(.+)/executions)");
+  EXPECT_TRUE(handlers_->create_execution(http::TypedRequest(run), {}).has_value());
+  for (const std::string name : {"calibrate", "start"}) {
+    auto bare = make_request_with_match(base + "/" + name, R"(/api/v1/components/([^/]+)/operations/(.+))");
+    auto ambiguous = handlers_->get_operation(http::TypedRequest(bare));
+    ASSERT_FALSE(ambiguous.has_value());
+    EXPECT_EQ(ambiguous.error().http_status, 400);
+    EXPECT_EQ(ambiguous.error().params.at("operation_ids"), name == "start" ? json::array() : json::array({id}));
+  }
+}
+
+TEST_F(OperationHandlersFixtureTest, SamePathServiceAndActionHaveNoUsableIdAfterTypeFiltering) {
+  using namespace ros2_medkit_gateway::handlers;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  ros2_medkit_gateway::App app;
+  app.id = "controller";
+  for (bool supported_service : {true, false}) {
+    const auto srv = supported_service ? "std_srvs/srv/Trigger" : "absent_pkg/srv/Start";
+    const auto action = supported_service ? "absent_pkg/action/Start" : "example_interfaces/action/Fibonacci";
+    app.services = {ServiceInfo{"start", "/engine/start", srv, std::nullopt}};
+    app.actions = {ActionInfo{"start", "/engine/start", action, std::nullopt}};
+    cache.update_all({}, {}, {app}, {});
+    EXPECT_FALSE(has_capability(served_capabilities(SovdEntityType::APP, app.id, *ctx_), "operations"));
+    const std::string base = "/api/v1/apps/controller/operations";
+    auto req = make_request_with_match(base, R"(/api/v1/apps/([^/]+)/operations)");
+    auto list = handlers_->list_operations(http::TypedRequest(req));
+    ASSERT_TRUE(list.has_value());
+    EXPECT_TRUE(list->items.empty());
+    auto get_req = make_request_with_match(base + "/engine/start", R"(/api/v1/apps/([^/]+)/operations/(.+))");
+    auto get = handlers_->get_operation(http::TypedRequest(get_req));
+    ASSERT_FALSE(get.has_value());
+    EXPECT_EQ(get.error().http_status, 400);
+    EXPECT_TRUE(get.error().params.at("operation_ids").empty());
+    EXPECT_TRUE(get.error().params.at("ros2_paths").empty());
+  }
+}
+
+TEST_F(OperationHandlersFixtureTest, MissingLocalTypesAreNotAdvertisedButKeepTheirOwnError) {
+  using namespace ros2_medkit_gateway::handlers;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(gateway_node_->get_thread_safe_cache());
+  Component ecu;
+  ecu.id = "ecu";
+  ecu.name = "ECU";
+  ecu.source = "manifest";
+  ecu.services = {ServiceInfo{"reset", "/reset", "absent_pkg/srv/Reset", std::nullopt}};
+  ecu.actions = {ActionInfo{"move", "/move", "example_interfaces/action/Absent", std::nullopt}};
+  ecu.topics.publishes = {"/reading"};
+  cache.update_all({}, {ecu}, {}, {});
+  cache.update_topic_types({{"/reading", "absent_pkg/msg/Reading"}});
+
+  const auto caps = served_capabilities(SovdEntityType::COMPONENT, ecu.id, *ctx_);
+  EXPECT_FALSE(has_capability(caps, "operations"));
+  EXPECT_FALSE(has_capability(caps, "data"));
+  auto ops_req =
+      make_request_with_match("/api/v1/components/ecu/operations", R"(/api/v1/components/([^/]+)/operations)");
+  auto ops = handlers_->list_operations(http::TypedRequest(ops_req));
+  ASSERT_TRUE(ops.has_value());
+  EXPECT_TRUE(ops->items.empty());
+  for (const auto & id : {std::string{"reset"}, std::string{"move"}}) {
+    const auto path = "/api/v1/components/ecu/operations/" + id;
+    auto detail_req = make_request_with_match(path, R"(/api/v1/components/([^/]+)/operations/([^/]+))");
+    auto detail = handlers_->get_operation(http::TypedRequest(detail_req));
+    ASSERT_FALSE(detail.has_value());
+    EXPECT_EQ(detail.error().http_status, 404);
+    EXPECT_EQ(detail.error().code, ros2_medkit_gateway::ERR_X_MEDKIT_ROS2_TYPE_INTROSPECTION_FAILED);
+
+    auto exec_req =
+        make_request_with_match(path + "/executions", R"(/api/v1/components/([^/]+)/operations/([^/]+)/executions)");
+    auto execution = handlers_->create_execution(http::TypedRequest(exec_req), {});
+    ASSERT_FALSE(execution.has_value());
+    EXPECT_EQ(execution.error().http_status, 404);
+    EXPECT_EQ(execution.error().code, detail.error().code);
+    EXPECT_EQ(execution.error().params.at("type"),
+              id == "reset" ? ecu.services.front().type : ecu.actions.front().type);
+  }
+
+  DataHandlers data(*ctx_);
+  auto read_req =
+      make_request_with_match("/api/v1/components/ecu/data/reading", R"(/api/v1/components/([^/]+)/data/(.+))");
+  auto read = data.get_data_item(http::TypedRequest(read_req));
+  ASSERT_FALSE(read.has_value());
+  // This fixture has no sampling provider. Its 503 must win over the
+  // cached type. The HTTP test exercises reads with a live provider.
+  EXPECT_EQ(read.error().http_status, 503);
+  EXPECT_EQ(read.error().code, ros2_medkit_gateway::ERR_SERVICE_UNAVAILABLE);
+
+  // A single usable item brings back the link.
+  ecu.services.push_back(ServiceInfo{"ping", "/ping", "std_srvs/srv/Trigger", std::nullopt});
+  ecu.topics.publishes.push_back("/idle");
+  cache.update_all({}, {ecu}, {}, {});
+  cache.update_topic_types({{"/reading", "absent_pkg/msg/Reading"}, {"/idle", "std_msgs/msg/String"}});
+  const auto mixed = served_capabilities(SovdEntityType::COMPONENT, ecu.id, *ctx_);
+  EXPECT_TRUE(has_capability(mixed, "operations"));
+  EXPECT_TRUE(has_capability(mixed, "data"));
+  auto available = handlers_->list_operations(http::TypedRequest(ops_req));
+  ASSERT_TRUE(available.has_value());
+  ASSERT_EQ(available->items.size(), 1u);
+  EXPECT_EQ(available->items.front().id, "ping");
+  auto list_req = make_request_with_match("/api/v1/components/ecu/data", R"(/api/v1/components/([^/]+)/data)");
+  auto list = data.list_data(http::TypedRequest(list_req));
+  ASSERT_TRUE(list.has_value());
+  ASSERT_EQ(list->content.at("items").size(), 1u);
+  EXPECT_EQ(list->content.at("items").at(0).at("id"), "/idle");
 }
 
 TEST_F(OperationHandlersFixtureTest, ListOperationsUnknownEntityReturns404) {
@@ -1016,6 +1781,58 @@ TEST_F(OperationHandlersFixtureTest, UpdateExecutionStopReturnsAcceptedAndLocati
     EXPECT_EQ(result.error().http_status, 504);
     EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_NOT_RESPONDING);
   }
+}
+
+TEST(PeerCollectionTest, LocalOnlyReplyCannotWithdrawForwardedMembers) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  App app;
+  app.id = "sensor";
+  app.source = "peer:middle";
+  app.declared_source = "peer:leaf";
+  Component component;
+  component.id = app.id;
+  component.source = app.source;
+  component.declared_source = "manifest";
+  PeerObservations complete{{"middle", PeerCollectionChanges::begin()}};
+  cache.update_all({}, {component}, {app}, {});
+  const MemberRef sensor{SovdEntityType::APP, app.id};
+  const MemberRef unit{SovdEntityType::COMPONENT, component.id};
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete), nullptr);
+  EXPECT_EQ(handlers::owner_observation(cache, unit, complete), &complete.at("middle"));
+  std::swap(app.declared_source, component.declared_source);
+  cache.update_all({}, {component}, {app}, {});
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete), &complete.at("middle"));
+  EXPECT_EQ(handlers::owner_observation(cache, unit, complete), nullptr);
+}
+
+TEST(PeerCollectionTest, MergedGroupingCannotWithdrawMembersOutsideThePeersGrouping) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  App app;
+  app.id = "sensor";
+  app.source = "peer:owner";
+  app.peer_areas = {"child", "root"};
+  app.peer_functions = {"status"};
+  Area root;
+  root.id = "root";
+  Area other;
+  other.id = "other";
+  Function function;
+  function.id = "status";
+  cache.update_all({root, other}, {}, {app}, {function});
+  PeerObservations complete{{"owner", PeerCollectionChanges::begin()}};
+  const MemberRef sensor{SovdEntityType::APP, app.id};
+  const MemberRef area{SovdEntityType::AREA, root.id};
+  const MemberRef outside{SovdEntityType::AREA, other.id};
+  const MemberRef check{SovdEntityType::FUNCTION, function.id};
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete, outside), nullptr);
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete, area), &complete.at("owner"));
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete, area, PeerCollection::Operations), nullptr);
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete, check), &complete.at("owner"));
+  app.peer_functions.clear();
+  cache.update_all({root, other}, {}, {app}, {function});
+  EXPECT_EQ(handlers::owner_observation(cache, sensor, complete, check), nullptr);
 }
 
 TEST_F(OperationHandlersFixtureTest, UpdateExecutionMissingCapabilityReturns400AtFrameworkLevel) {

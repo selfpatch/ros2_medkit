@@ -57,6 +57,33 @@ inline constexpr auto dto_fields<XMedkitRos2> =
 template <>
 inline constexpr std::string_view dto_name<XMedkitRos2> = "XMedkitRos2";
 
+/// Only the fields used by the OpenAPI operation builder. The owner resolves the ID.
+struct OperationDescription {
+  std::string id;
+  std::string name;
+  std::string type;
+  bool asynchronous{false};
+};
+
+template <>
+inline constexpr auto dto_fields<OperationDescription> =
+    std::make_tuple(field("id", &OperationDescription::id), field("name", &OperationDescription::name),
+                    field("type", &OperationDescription::type),
+                    field("asynchronous_execution", &OperationDescription::asynchronous));
+
+template <>
+inline constexpr std::string_view dto_name<OperationDescription> = "OperationDescription";
+
+using OperationDescriptions = std::optional<std::vector<OperationDescription>>;
+using TopicDescriptions = std::optional<std::vector<XMedkitRos2>>;
+
+/// At most one collection is requested per document. An absent value
+/// preserves discovery fallback for plugins and previous peer versions.
+struct ResourceDescriptions {
+  OperationDescriptions operations;
+  TopicDescriptions topics;
+};
+
 // ---------------------------------------------------------------------------
 // XMedkitArea - x-medkit payload for Area entities.
 //
@@ -82,6 +109,10 @@ struct XMedkitArea {
   std::optional<std::vector<std::string>> contributors;
   std::optional<bool> missing;                      // broken reference sentinel
   std::optional<std::string> unresolved_component;  // belongs-to: unresolvable parent component id
+  TopicDescriptions data_descriptions;
+  std::optional<bool> data_id_unavailable;
+  OperationDescriptions operation_descriptions;
+  std::optional<bool> operation_id_unavailable;
 };
 
 template <>
@@ -89,7 +120,11 @@ inline constexpr auto dto_fields<XMedkitArea> =
     std::make_tuple(field("source", &XMedkitArea::source), field("available", &XMedkitArea::available),
                     field("ros2", &XMedkitArea::ros2), field("parent_area_id", &XMedkitArea::parent_area_id),
                     field("contributors", &XMedkitArea::contributors), field("missing", &XMedkitArea::missing),
-                    field("unresolved_component", &XMedkitArea::unresolved_component));
+                    field("unresolved_component", &XMedkitArea::unresolved_component),
+                    field("data_descriptions", &XMedkitArea::data_descriptions),
+                    field("data_id_unavailable", &XMedkitArea::data_id_unavailable),
+                    field("operation_descriptions", &XMedkitArea::operation_descriptions),
+                    field("operation_id_unavailable", &XMedkitArea::operation_id_unavailable));
 
 template <>
 inline constexpr std::string_view dto_name<XMedkitArea> = "XMedkitArea";
@@ -137,6 +172,10 @@ struct XMedkitComponent {
   std::optional<bool> external;  // non-ROS external asset classification (#516)
   // Emitted only when false; an absent field means reachable.
   std::optional<bool> available;
+  TopicDescriptions data_descriptions;
+  std::optional<bool> data_id_unavailable;
+  OperationDescriptions operation_descriptions;
+  std::optional<bool> operation_id_unavailable;
 };
 
 template <>
@@ -147,7 +186,11 @@ inline constexpr auto dto_fields<XMedkitComponent> = std::make_tuple(
     field("variant", &XMedkitComponent::variant), field("description", &XMedkitComponent::description),
     field("contributors", &XMedkitComponent::contributors), field("capabilities", &XMedkitComponent::capabilities),
     field("identity", &XMedkitComponent::identity), field("missing", &XMedkitComponent::missing),
-    field("external", &XMedkitComponent::external), field("available", &XMedkitComponent::available));
+    field("external", &XMedkitComponent::external), field("available", &XMedkitComponent::available),
+    field("data_descriptions", &XMedkitComponent::data_descriptions),
+    field("data_id_unavailable", &XMedkitComponent::data_id_unavailable),
+    field("operation_descriptions", &XMedkitComponent::operation_descriptions),
+    field("operation_id_unavailable", &XMedkitComponent::operation_id_unavailable));
 
 template <>
 inline constexpr std::string_view dto_name<XMedkitComponent> = "XMedkitComponent";
@@ -179,6 +222,10 @@ struct XMedkitApp {
   /// a peer's last known declaration while that peer is not answering, so a
   /// client can tell "declared but unreachable" from "gone".
   std::optional<bool> available;
+  TopicDescriptions data_descriptions;
+  std::optional<bool> data_id_unavailable;
+  OperationDescriptions operation_descriptions;
+  std::optional<bool> operation_id_unavailable;
 };
 
 template <>
@@ -186,7 +233,11 @@ inline constexpr auto dto_fields<XMedkitApp> =
     std::make_tuple(field("ros2", &XMedkitApp::ros2), field("source", &XMedkitApp::source),
                     field("is_online", &XMedkitApp::is_online), field("component_id", &XMedkitApp::component_id),
                     field("contributors", &XMedkitApp::contributors), field("missing", &XMedkitApp::missing),
-                    field("external", &XMedkitApp::external), field("available", &XMedkitApp::available));
+                    field("external", &XMedkitApp::external), field("available", &XMedkitApp::available),
+                    field("data_descriptions", &XMedkitApp::data_descriptions),
+                    field("data_id_unavailable", &XMedkitApp::data_id_unavailable),
+                    field("operation_descriptions", &XMedkitApp::operation_descriptions),
+                    field("operation_id_unavailable", &XMedkitApp::operation_id_unavailable));
 
 template <>
 inline constexpr std::string_view dto_name<XMedkitApp> = "XMedkitApp";
@@ -208,6 +259,10 @@ struct XMedkitFunction {
   std::optional<std::string> description;
   std::optional<std::vector<std::string>> contributors;
   std::optional<bool> available;
+  TopicDescriptions data_descriptions;
+  std::optional<bool> data_id_unavailable;
+  OperationDescriptions operation_descriptions;
+  std::optional<bool> operation_id_unavailable;
 };
 
 template <>
@@ -215,7 +270,11 @@ inline constexpr auto dto_fields<XMedkitFunction> =
     std::make_tuple(field("ros2", &XMedkitFunction::ros2), field("source", &XMedkitFunction::source),
                     field("hosts", &XMedkitFunction::hosts), field("description", &XMedkitFunction::description),
                     field("contributors", &XMedkitFunction::contributors),
-                    field("available", &XMedkitFunction::available));
+                    field("available", &XMedkitFunction::available),
+                    field("data_descriptions", &XMedkitFunction::data_descriptions),
+                    field("data_id_unavailable", &XMedkitFunction::data_id_unavailable),
+                    field("operation_descriptions", &XMedkitFunction::operation_descriptions),
+                    field("operation_id_unavailable", &XMedkitFunction::operation_id_unavailable));
 
 template <>
 inline constexpr std::string_view dto_name<XMedkitFunction> = "XMedkitFunction";

@@ -18,9 +18,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -36,7 +38,9 @@
 #include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
+#include "ros2_medkit_gateway/core/http/type_support_error.hpp"
 #include "ros2_medkit_gateway/core/managers/data_access_manager.hpp"
+#include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
@@ -44,6 +48,7 @@
 #include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -90,11 +95,13 @@ struct AddressedDataItem {
   /// sharing its id, because a topic is an App's.
   SovdEntityType member_type{SovdEntityType::APP};
   bool provided_by_named_member{false};  ///< Meaningful only when member_id is set.
-  std::string owner_member_id;           ///< The member a bare id is dispatched through; empty means serve here.
+  bool unowned{false};                   ///< The group did not declare this bare topic.
+  std::string area_peer;
+  std::optional<std::string> expected_peer;  ///< Owner at resolution, before any concurrent discovery refresh.
+  std::string owner_member_id;               ///< The member a bare id is dispatched through; empty means serve here.
 };
 
-/// The member a BARE id is dispatched through, or empty when this gateway is the
-/// one that serves it.
+/// Resolve the graph a bare topic path is dispatched to.
 ///
 /// A topic with a single provider keeps its bare id in the collection -
 /// qualification follows ambiguity, not aggregation - so the bare form is the id
@@ -109,31 +116,67 @@ struct AddressedDataItem {
 /// addresses it there. So the declarations decide:
 ///
 ///   * an owner this gateway runs - the topic is on this graph, serve it here;
-///   * every owner on one peer - the topic is on that peer, and any of its
+///   * every owner on one peer's graph - the topic is on that peer, and any of its
 ///     members reaches it;
-///   * owners spread across gateways - the bare id names no single place, and
-///     the local walk answers, which is what it has always done.
+///   * only remote owners, spread across graphs - require a member id.
 ///
 /// A leaf has no members at all: it is its own sole contributor, and there is
 /// nothing to hand the request to.
-std::string serving_member_for_topic(const ThreadSafeEntityCache & cache, const AggregatedData & aggregated,
-                                     const std::string & full_topic_path) {
-  if (!aggregated.is_aggregated) {
-    return {};
+tl::expected<AddressedDataItem, ErrorInfo> address_bare_topic(const AggregatedData & aggregated,
+                                                              AddressedDataItem addressed) {
+  const auto & full_topic_path = addressed.full_topic_path;
+  const auto live = aggregated.peer_changes.bare_topics.find(full_topic_path);
+  if (live != aggregated.peer_changes.bare_topics.end() && !live->second.area_peer.empty()) {
+    addressed.area_peer = live->second.area_peer;
+    return addressed;
   }
-  auto owners = aggregated.owners_by_topic.find(full_topic_path);
-  if (owners == aggregated.owners_by_topic.end() || owners->second.empty()) {
-    return {};
+  if (!aggregated.is_aggregated && aggregated.aggregation_level == "app") {
+    return addressed;
   }
-  std::string peer;
-  for (const auto & owner : owners->second) {
-    const std::string owner_peer = peer_source_of_member(cache, MemberRef{SovdEntityType::APP, owner});
-    if (owner_peer.empty() || (!peer.empty() && owner_peer != peer)) {
-      return {};
+  const auto owners = topic_owners(aggregated, full_topic_path);
+  if (owners.local) {
+    // This group can outlive its last peer App. Only a positive local
+    // declaration permits a read or a write on this graph.
+    addressed.unowned = !aggregated.local_directions.count(full_topic_path);
+    return addressed;
+  }
+  if (owners.multiple_peers) {
+    return tl::make_unexpected(make_error(400, ERR_INVALID_REQUEST, "Ambiguous topic path: use a member-qualified id",
+                                          json{{"topic_name", full_topic_path}, {"member_ids", owners.peers}}));
+  }
+  // Only an App on this route can serve the read. A complete reply can
+  // remove the first App before discovery refreshes.
+  for (const auto & member : owners.peers) {
+    if (const auto app = aggregated.peer_sources.find(member); app != aggregated.peer_sources.end()) {
+      addressed.owner_member_id = member;
+      addressed.expected_peer = app->second.substr(5);
+      return addressed;
     }
-    peer = owner_peer;
   }
-  return owners->second.front();
+  if (!owners.peers.empty()) {
+    const auto & member = owners.peers.front();
+    const auto component = aggregated.area_component_peers.find(member);
+    if (component != aggregated.area_component_peers.end()) {
+      addressed.member_type = SovdEntityType::COMPONENT;
+      addressed.member_id = member;
+      addressed.area_peer = component->second;
+      return addressed;
+    }
+  }
+  // When the whole graph has stopped listing the topic, an explicit
+  // request must still reach its owner for the actual error response.
+  const auto declared = aggregated.owners_by_topic.find(full_topic_path);
+  if (owners.peers.empty() && declared != aggregated.owners_by_topic.end() && !declared->second.empty()) {
+    for (const auto & member : declared->second) {
+      if (const auto app = aggregated.peer_sources.find(member); app != aggregated.peer_sources.end()) {
+        addressed.owner_member_id = member;
+        addressed.expected_peer = app->second.substr(5);
+        return addressed;
+      }
+    }
+  }
+  return tl::make_unexpected(
+      make_error(404, ERR_RESOURCE_NOT_FOUND, "Topic owner changed", json{{"topic_name", full_topic_path}}));
 }
 
 /// Resolve the id in the route against the entity, for reads and writes alike.
@@ -164,8 +207,7 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
 
   if (topic_name.find(':') == std::string::npos) {
     if (resolve_owner) {
-      addressed.owner_member_id =
-          serving_member_for_topic(cache, cache.get_entity_data(entity_type, entity_id), addressed.full_topic_path);
+      return address_bare_topic(cache.get_entity_data(entity_type, entity_id), std::move(addressed));
     }
     return addressed;
   }
@@ -174,7 +216,7 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
   auto parsed = http::parse_member_qualified_id(topic_name, aggregated.is_aggregated);
   if (!parsed.has_member) {
     if (resolve_owner) {
-      addressed.owner_member_id = serving_member_for_topic(cache, aggregated, addressed.full_topic_path);
+      return address_bare_topic(aggregated, std::move(addressed));
     }
     return addressed;
   }
@@ -204,11 +246,30 @@ tl::expected<AddressedDataItem, ErrorInfo> address_data_item(const ThreadSafeEnt
 
   addressed.member_id = parsed.member_id;
   addressed.member_type = *named_type;
+  if (*named_type == SovdEntityType::APP) {
+    const auto peer = aggregated.peer_sources.find(parsed.member_id);
+    addressed.expected_peer = peer == aggregated.peer_sources.end() ? std::string{} : peer->second.substr(5);
+  }
   addressed.full_topic_path = to_full_topic_path(parsed.item_id);
   auto owners = aggregated.owners_by_topic.find(addressed.full_topic_path);
   addressed.provided_by_named_member =
       owners != aggregated.owners_by_topic.end() &&
       std::find(owners->second.begin(), owners->second.end(), parsed.member_id) != owners->second.end();
+  if (*named_type == SovdEntityType::COMPONENT && entity_type == SovdEntityType::AREA) {
+    const auto direct = aggregated.area_component_topics.find(addressed.full_topic_path);
+    addressed.provided_by_named_member =
+        direct != aggregated.area_component_topics.end() &&
+        std::find(direct->second.begin(), direct->second.end(), parsed.member_id) != direct->second.end();
+    const auto peer = aggregated.area_component_peers.find(parsed.member_id);
+    if (peer != aggregated.area_component_peers.end()) {
+      addressed.expected_peer = peer->second;
+    }
+    const auto live = aggregated.peer_changes.additional_topics.find(parsed.member_id);
+    if (peer != aggregated.area_component_peers.end() && live != aggregated.peer_changes.additional_topics.end() &&
+        live->second.count(addressed.full_topic_path)) {
+      addressed.area_peer = peer->second;
+    }
+  }
 
   addressed.item_id = http::make_member_qualified_id(parsed.member_id, addressed.full_topic_path);
   return addressed;
@@ -238,16 +299,45 @@ std::string member_data_resource_path(const std::string & full_topic_path) {
 /// single-provider item is listed under reaches the same gateway the qualified
 /// form does. Where neither applies the entity serves it itself.
 std::optional<ErrorInfo> dispatch_data_item(const HandlerContext & ctx, const http::TypedRequest & req,
-                                            const std::string & entity_id, const std::string & topic_name,
+                                            const EntityInfo & entity, const std::string & topic_name,
                                             const AddressedDataItem & addressed) {
+  const auto & entity_id = entity.id;
+  if (addressed.unowned) {
+    return make_error(404, ERR_RESOURCE_NOT_FOUND, "Topic has no known owner in this group",
+                      json{{"topic_name", addressed.full_topic_path}});
+  }
   // The member the id named, by the type it was resolved to, or else the owner
   // the tree records for the topic, which is an App: topics are collected from
   // Apps.
   const MemberRef serving_member = addressed.member_id.empty()
                                        ? MemberRef{SovdEntityType::APP, addressed.owner_member_id}
                                        : MemberRef{addressed.member_type, addressed.member_id};
-  auto dispatch = ctx.dispatch_to_member(req, serving_member, member_data_resource_path(addressed.full_topic_path),
-                                         json{{"entity_id", entity_id}, {"id", topic_name}});
+  // Use the area that actually advertised a direct component topic. Its
+  // plugin-owned component need not have a data provider of its own.
+  if (!addressed.area_peer.empty() && (addressed.member_id.empty() || ctx.is_member_available(serving_member))) {
+    const auto target = std::find_if(entity.peer_targets.begin(), entity.peer_targets.end(), [&](const auto & entry) {
+      return entry.peer == addressed.area_peer;
+    });
+    if (target == entity.peer_targets.end()) {
+      return make_error(404, ERR_RESOURCE_NOT_FOUND, "Area topic owner changed");
+    }
+    auto path = member_data_resource_path(addressed.full_topic_path);
+    if (!addressed.member_id.empty()) {
+      const auto component = ctx.peer_route_of_member(serving_member);
+      if (!component || component->peer != target->peer) {
+        return make_error(404, ERR_RESOURCE_NOT_FOUND, "Area topic owner changed");
+      }
+      path = "data/" + http::make_member_qualified_id(component->member_id, addressed.full_topic_path);
+    }
+    auto answer = ctx.dispatch_to_peer_route(req, {target->peer, "areas", target->id}, path);
+    if (!answer) {
+      return answer.error();
+    }
+    return HandlerContext::forwarded_sentinel_error();
+  }
+  auto dispatch =
+      ctx.dispatch_to_member(req, serving_member, member_data_resource_path(addressed.full_topic_path),
+                             json{{"entity_id", entity_id}, {"id", topic_name}}, nullptr, addressed.expected_peer);
   if (!dispatch) {
     return dispatch.error();
   }
@@ -449,22 +539,12 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // Use unified cache method to get aggregated data.
     const auto & cache = ctx_.services().entity_cache();
     auto aggregated = cache.get_entity_data(entity_info.sovd_type(), entity_id);
+    // Re-evaluate the whole declaration, including copies that can recover
+    // or fall back to their last known metadata when a peer goes silent.
+    aggregated.peer_changes = {};
 
     auto & type_schemas = *ctx_.services().type_schemas();
-
-    // True for a topic every one of whose providers is a member another gateway
-    // runs. The owners are a list because a topic can be published by one member
-    // and subscribed by another, and a single local provider is enough to make
-    // this gateway's walk the account of the item - so it is "all", not "any".
-    const auto served_only_by_peers = [&aggregated, &cache](const std::string & topic_name) {
-      auto owners = aggregated.owners_by_topic.find(topic_name);
-      if (owners == aggregated.owners_by_topic.end() || owners->second.empty()) {
-        return false;
-      }
-      return std::all_of(owners->second.begin(), owners->second.end(), [&cache](const std::string & member_id) {
-        return member_is_peer_contributed(cache, MemberRef{SovdEntityType::APP, member_id});
-      });
-    };
+    RequestTypes types;
 
     dto::Collection<dto::DataItem, dto::DataListXMedkit> response;
     // A peer's topics are held here so ownership can be settled without asking
@@ -474,21 +554,69 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // are set aside and only fall back into the list below, when the fan-out
     // that should have carried them did not.
     std::vector<dto::DataItem> retained_from_peers;
+    struct BarePeer {
+      std::string source;
+      std::string direction;
+    };
+    std::unordered_map<std::string, BarePeer> bare_peer;
     for (const auto & topic : aggregated.topics) {
       dto::DataItem di;
       di.id = topic.name;
       di.name = topic.name;
       di.category = "currentData";
-      const std::string topic_type = cache.get_topic_type(topic.name);
-      di.x_medkit = build_list_item_xmedkit(topic.name, topic.direction, topic_type, type_schemas);
+      const auto owners = topic_owners(aggregated, topic.name);
+      const auto topic_type = owners.local ? cache.get_topic_type(topic.name) : std::string{};
+      if (owners.local || owners.multiple_peers) {
+        // A bare id routes here. Retain each remote copy separately.
+        for (const auto & member : owners.peers) {
+          const auto direction = member_topic_direction(aggregated, member, topic.name);
+          if (direction.empty()) {
+            continue;
+          }
+          di.id = http::make_member_qualified_id(member, topic.name);
+          di.x_medkit = build_list_item_xmedkit(topic.name, direction, {}, type_schemas);
+          di.x_medkit->member_ids = std::vector<std::string>{member};
+          retained_from_peers.push_back(di);
+        }
+        if (!owners.local || !types.available(type_schemas, topic_type)) {
+          continue;
+        }
+        di.id = topic.name;
+      } else if (!owners.peers.empty()) {
+        // A forwarded copy still needs qualification if a second graph
+        // appears. No local-only reply can replace it.
+        const auto & member = owners.peers.front();
+        const auto source =
+            aggregated.forwarded_sources.count(member) ? std::string{} : aggregated.peer_sources.at(member);
+        bare_peer.emplace(topic.name, BarePeer{source, topic.direction});
+      }
+      di.x_medkit = build_list_item_xmedkit(topic.name, aggregated.bare_direction(topic), topic_type, type_schemas);
       // Attribute the item to the members that contribute it. Only a grouping
       // has members to name; on a leaf the entity is the sole contributor and
       // the field stays absent rather than repeating the entity id.
-      if (auto owners = aggregated.owners_by_topic.find(topic.name);
-          owners != aggregated.owners_by_topic.end() && aggregated.is_aggregated) {
-        di.x_medkit->member_ids = owners->second;
+      if (auto declared = aggregated.owners_by_topic.find(topic.name);
+          declared != aggregated.owners_by_topic.end() && aggregated.is_aggregated) {
+        std::vector<std::string> members;
+        for (const auto & member : declared->second) {
+          if (!owners.local || !aggregated.peer_sources.count(member)) {
+            members.push_back(member);
+          }
+        }
+        if (!members.empty()) {
+          di.x_medkit->member_ids = std::move(members);
+        }
       }
-      (served_only_by_peers(topic.name) ? retained_from_peers : response.items).push_back(std::move(di));
+      if (owners.local) {
+        const auto direct = aggregated.area_component_topics.find(topic.name);
+        if (direct != aggregated.area_component_topics.end()) {
+          auto & members = di.x_medkit->member_ids;
+          if (!members) {
+            members.emplace();
+          }
+          members->insert(members->end(), direct->second.begin(), direct->second.end());
+        }
+      }
+      (owners.local ? response.items : retained_from_peers).push_back(std::move(di));
     }
 
     // Typed fan-out for the data list. Replaces the legacy raw-JSON
@@ -511,8 +639,27 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     // back without them means the peer is not answering, and the tree still
     // knows what it declared.
     const bool fan_out_suppressed = raw_req.has_header("X-Medkit-No-Fan-Out");
+    // Components without an App have no independent topic inventory in
+    // peer discovery. Keep their roles when a topic is shared.
+    if (fan_out_suppressed) {
+      for (auto & item : response.items) {
+        auto & ext = *item.x_medkit;
+        if (ext.member_ids && ext.member_ids->size() > 1 && ext.ros2 && ext.ros2->direction == "both") {
+          auto & directions = ext.member_directions.emplace();
+          for (const auto & member : *ext.member_ids) {
+            directions.push_back(member_topic_direction(aggregated, member, item.id));
+          }
+        }
+      }
+    }
     auto * agg = ctx_.aggregation_manager();
+    const auto request = cache.begin_peer_collection(entity_info.peer_ids);
     auto fan_out = fan_out_collection<dto::DataItem>(agg, raw_req, &entity_info.peer_targets);
+    const MemberRef group{entity_info.sovd_type(), entity_id};
+    auto observations = complete_observations(request, fan_out.complete_collections);
+    aggregated.peer_changes = cache.retained_peer_changes(entity_info.peer_ids, group, PeerCollection::Data,
+                                                          fan_out.complete_collections, request.declaration);
+    const auto & previous = aggregated.peer_changes;
 
     // The ROS topic an item names. Empty when the item names none, which is
     // what a peer's malformed item - or a plugin's data point - looks like.
@@ -534,8 +681,20 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
     std::unordered_set<std::string> topics_from_peers;
     for (size_t index = 0; index < fan_out.items.size(); ++index) {
       auto & item = fan_out.items[index];
+      bool combined = item.x_medkit && item.x_medkit->member_ids && item.x_medkit->member_ids->size() > 1;
+      std::unordered_map<std::string, std::string> directions;
       const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
       if (agg != nullptr && !peer_name.empty()) {
+        const auto topic = topic_of(item);
+        const auto in_group = [&](const std::string & member) {
+          if (!aggregated.is_aggregated || topic.empty()) {
+            return true;
+          }
+          const auto app = aggregated.peer_sources.find(member);
+          const auto component = aggregated.area_component_peers.find(member);
+          return (app != aggregated.peer_sources.end() && app->second == "peer:" + peer_name) ||
+                 (component != aggregated.area_component_peers.end() && component->second == peer_name);
+        };
         // A member the merge dropped, or one the peer never declared, is not
         // served here, and its id names whatever holds it here: it is removed,
         // not re-addressed, and an item none of whose members is served here
@@ -544,37 +703,308 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
         // against, which is the one the fan-out targeted.
         if (item.x_medkit.has_value() && item.x_medkit->member_ids.has_value()) {
           std::vector<std::string> members;
-          for (const auto & member_id : *item.x_medkit->member_ids) {
-            if (auto served = served_member_id(entity_info.peer_ids, peer_name, member_id)) {
+          const auto & ids = *item.x_medkit->member_ids;
+          const auto & roles = item.x_medkit->member_directions;
+          for (size_t i = 0; i < ids.size(); ++i) {
+            const auto & member_id = ids[i];
+            if (auto served = served_member_id(entity_info.peer_ids, peer_name, member_id);
+                served && in_group(*served)) {
+              if (combined && roles && roles->size() == ids.size()) {
+                const auto & role = roles->at(i);
+                if (role == "publish" || role == "subscribe" || role == "both") {
+                  directions.emplace(*served, role);
+                }
+              }
               members.push_back(std::move(*served));
             }
           }
           if (members.empty() && !item.x_medkit->member_ids->empty()) {
             continue;
           }
+          // A merged area may contain only the publisher or only the
+          // subscriber. The peer's combined role covered both of them.
+          if (members.size() != ids.size() && !topic.empty() && item.x_medkit->ros2->direction == "both") {
+            std::string direction;
+            for (const auto & member : members) {
+              const auto role = directions.find(member);
+              const auto value =
+                  role != directions.end() ? role->second : member_topic_direction(aggregated, member, topic);
+              if (!value.empty()) {
+                direction = direction.empty() || value == direction ? value : "both";
+              }
+            }
+            if (direction.empty()) {
+              item.x_medkit->ros2->direction.reset();
+            } else {
+              item.x_medkit->ros2->direction = direction;
+            }
+          }
+          combined = members.size() > 1;
           item.x_medkit->member_ids = std::move(members);
         }
         auto id = served_member_qualified_id(entity_info.peer_ids, peer_name, item.id);
         if (!id) {
           continue;
         }
+        const auto parsed = http::parse_member_qualified_id(*id, aggregated.is_aggregated);
+        if (parsed.has_member && !in_group(parsed.member_id)) {
+          continue;
+        }
         item.id = std::move(*id);
       }
+      if (item.x_medkit) {
+        item.x_medkit->member_directions.reset();
+      }
       if (auto topic = topic_of(item); !topic.empty()) {
-        topics_from_peers.insert(std::move(topic));
+        // Recovery can precede discovery. The bare ID would then route to
+        // this gateway or a different graph that still owns a cached copy.
+        const auto bare = bare_peer.find(topic);
+        auto observed = observations.find(peer_name);
+        // The bare route was discovered through an App. A complete
+        // component-only list cannot keep that App as its address. Use
+        // the direct area route and let the normal fallback reconciliation
+        // withdraw the missing App. Older peers can omit membership.
+        const auto & contributors = item.x_medkit->member_ids;
+        const auto direct_member = [&](const auto & id) {
+          const auto component = aggregated.area_component_peers.find(id);
+          return component != aggregated.area_component_peers.end() && component->second == peer_name;
+        };
+        const bool direct_only = contributors && !contributors->empty() &&
+                                 std::all_of(contributors->begin(), contributors->end(), direct_member);
+        // The area route may be the only known address. Older gateways
+        // omitted membership for direct components, and a shared topic
+        // can appear on that graph before discovery sees the App's copy.
+        if (entity_info.sovd_type() == SovdEntityType::AREA && entity_info.peer_targets.size() == 1 &&
+            entity_info.peer_targets.front().peer == peer_name && !aggregated.local_directions.count(topic) &&
+            !aggregated.owners_by_topic.count(topic) && item.id == topic) {
+          if (previous.bare_topics.count(topic)) {
+            continue;  // A partial reply cannot split the last complete route.
+          }
+          const auto & direction = item.x_medkit->ros2->direction;
+          const bool mixed =
+              contributors && !direct_only && std::any_of(contributors->begin(), contributors->end(), direct_member) &&
+              std::all_of(contributors->begin(), contributors->end(), [&](const auto & id) {
+                const auto source = aggregated.peer_sources.find(id);
+                return direct_member(id) ||
+                       (source != aggregated.peer_sources.end() && source->second == "peer:" + peer_name);
+              });
+          if (observed != observations.end() && (!contributors || mixed) &&
+              (direction == "publish" || direction == "subscribe" || direction == "both")) {
+            auto & change = observed->second;
+            auto & route = change.bare_topics[topic];
+            route.direction = *direction;
+            route.area_peer = peer_name;
+            if (mixed) {
+              route.members = *contributors;
+              route.combined = true;
+              for (const auto & member : route.members) {
+                const auto role = directions.find(member);
+                change.additional_topics[member][topic] = direction != "both" ? *direction
+                                                          : role != directions.end()
+                                                              ? role->second
+                                                              : member_topic_direction(aggregated, member, topic);
+              }
+            }
+            topics_from_peers.insert(topic);
+            response.items.push_back(std::move(item));
+            continue;
+          }
+        }
+        if (aggregated.is_aggregated && !peer_name.empty() &&
+            (direct_only || bare == bare_peer.end() || bare->second.source != "peer:" + peer_name)) {
+          // A live answer may combine publishers and subscribers on
+          // one graph. Qualify each copy with its own direction, just as
+          // the fallback and /docs do for a peer without this grouping.
+          if (item.id == topic) {
+            const auto & members = item.x_medkit->member_ids;
+            if (!members) {
+              continue;
+            }
+            for (const auto & member : *members) {
+              const auto source = aggregated.peer_sources.find(member);
+              const auto component = aggregated.area_component_peers.find(member);
+              const bool direct = component != aggregated.area_component_peers.end() && component->second == peer_name;
+              if (direct && observed == observations.end()) {
+                // Only a complete reply can establish an area route. The
+                // fallback below supplies previously confirmed copies.
+                continue;
+              }
+              if (!direct && (source == aggregated.peer_sources.end() || source->second != "peer:" + peer_name)) {
+                continue;
+              }
+              if (previous.excludes({SovdEntityType::APP, member}, topic)) {
+                continue;
+              }
+              // A stale partial can still name a copy that appeared and
+              // disappeared entirely between two discovery refreshes.
+              if (previous.confirmed_peers.count(peer_name) &&
+                  (direct || !aggregated.member_directions.count(member) ||
+                   !aggregated.member_directions.at(member).count(topic)) &&
+                  !(previous.additional_topics.count(member) && previous.additional_topics.at(member).count(topic))) {
+                continue;
+              }
+              auto copy = item;
+              copy.id = http::make_member_qualified_id(member, topic);
+              copy.x_medkit->member_ids = std::vector<std::string>{member};
+              // A single role is authoritative even before cache refresh.
+              // Only a merged "both" needs per-member disambiguation.
+              if ((combined && copy.x_medkit->ros2->direction == "both") || previous.confirmed_peers.count(peer_name)) {
+                const auto role = directions.find(member);
+                const auto direction = observed != observations.end() && role != directions.end()
+                                           ? role->second
+                                           : member_topic_direction(aggregated, member, topic);
+                if (direction.empty()) {
+                  copy.x_medkit->ros2->direction.reset();
+                } else {
+                  copy.x_medkit->ros2->direction = direction;
+                }
+              }
+              // A new member's direction can be unknown when the live
+              // item combines a publisher and subscriber. Keep its GET
+              // visible without inferring that this member accepts PUT.
+              const auto known = member_topic_direction(aggregated, member, topic);
+              if (observed != observations.end() &&
+                  (known.empty() || known != copy.x_medkit->ros2->direction.value_or(""))) {
+                observed->second.additional_topics[member][topic] = copy.x_medkit->ros2->direction.value_or("");
+              }
+              topics_from_peers.insert(copy.id);
+              response.items.push_back(std::move(copy));
+            }
+            continue;
+          }
+          topics_from_peers.insert(item.id);
+        } else {
+          if (bare != bare_peer.end() && previous.bare_topics.count(topic)) {
+            continue;  // A partial reply cannot split confirmed mixed membership.
+          }
+          if (bare != bare_peer.end() && previous.confirmed_peers.count(peer_name)) {
+            // The retained copy below carries the last complete membership
+            // and direction, or is omitted if that peer withdrew it.
+            const auto & declared = aggregated.owners_by_topic.at(topic);
+            if (item.x_medkit->ros2->direction != bare->second.direction ||
+                (item.x_medkit->member_ids && *item.x_medkit->member_ids != declared) ||
+                std::any_of(declared.begin(), declared.end(), [&](const auto & id) {
+                  return previous.excludes({SovdEntityType::APP, id}, topic);
+                })) {
+              continue;
+            }
+          }
+          if (bare != bare_peer.end() && observed != observations.end() && item.x_medkit->ros2->direction) {
+            std::vector<std::string> members;
+            if (item.x_medkit->member_ids) {
+              for (const auto & member : *item.x_medkit->member_ids) {
+                auto source = aggregated.peer_sources.find(member);
+                const auto component = aggregated.area_component_peers.find(member);
+                const auto role = directions.find(member);
+                if (component != aggregated.area_component_peers.end() && component->second == peer_name) {
+                  members.push_back(member);
+                  const auto & direction = *item.x_medkit->ros2->direction;
+                  observed->second.additional_topics[member][topic] =
+                      combined && direction == "both" ? (role == directions.end() ? "" : role->second) : direction;
+                }
+                if (source != aggregated.peer_sources.end() && source->second == bare->second.source) {
+                  members.push_back(member);
+                  // Preserve this member's role before adding contributors
+                  // from other groups on the same graph. Only a merged
+                  // "both" needs the optional per-member breakdown.
+                  const auto & direction = *item.x_medkit->ros2->direction;
+                  if (combined && direction == "both" && role == directions.end()) {
+                    continue;
+                  }
+                  const auto & current = combined && direction == "both" ? role->second : direction;
+                  if (current != member_topic_direction(aggregated, member, topic)) {
+                    observed->second.additional_topics[member][topic] = current;
+                  }
+                }
+              }
+            }
+            const auto & declared = aggregated.owners_by_topic.at(topic);
+            auto & direction = *item.x_medkit->ros2->direction;
+            if (!members.empty() && members != declared) {
+              const std::unordered_set<std::string> present(members.begin(), members.end());
+              for (const auto & member : declared) {
+                if (present.count(member)) {
+                  continue;
+                }
+                const MemberRef owner{SovdEntityType::APP, member};
+                if (auto * reply = owner_observation(cache, owner, observations, group)) {
+                  reply->withdrawn[owner].insert(topic);
+                } else {
+                  // A contributor in a different grouping on the same
+                  // graph still shares the topic and keeps its role.
+                  members.push_back(member);
+                  item.x_medkit->member_ids->push_back(member);
+                  const auto role = member_topic_direction(aggregated, member, topic);
+                  if (!role.empty() && role != direction) {
+                    direction = "both";
+                  }
+                }
+              }
+            }
+            if (direction != bare->second.direction || (!members.empty() && members != declared) ||
+                (combined && declared.size() == 1)) {
+              observed->second.bare_topics.emplace(
+                  topic, PeerCollectionChanges::BareTopic{direction, std::move(members), combined});
+            }
+          }
+          topics_from_peers.insert(std::move(topic));
+        }
       }
       response.items.push_back(std::move(item));
     }
 
-    // The full ROS topic path is the key, because that is what makes two copies
-    // one item: the wire id is that same path, and a topic is held once per ROS
-    // graph, so a path arriving from the owner and a path held here from its
-    // declaration describe the same topic. Without it both are listed, and the
-    // duplicate ids are then qualified into two items that address one topic.
+    // An ordinary retained id is the full topic path. When an unavailable
+    // local copy forced qualification, the member is part of the key too.
     if (!fan_out_suppressed) {
+      for (const auto & [topic, route] : previous.bare_topics) {
+        if (route.area_peer.empty() || topics_from_peers.count(topic)) {
+          continue;
+        }
+        dto::DataItem item;
+        item.id = topic;
+        item.name = topic;
+        item.category = "currentData";
+        item.x_medkit = build_list_item_xmedkit(topic, route.direction, {}, type_schemas);
+        if (!route.members.empty()) {
+          item.x_medkit->member_ids = route.members;
+        } else if (agg) {
+          const auto peers = agg->healthy_peer_endpoints();
+          if (std::none_of(peers.begin(), peers.end(), [&](const auto & peer) {
+                return peer.name == route.area_peer;
+              })) {
+            item.x_medkit->available = false;
+          }
+        }
+        retained_from_peers.push_back(std::move(item));
+      }
+      // Include topics that appeared on an existing route after discovery.
+      // Their last complete role remains authoritative during a partial read.
+      for (const auto & [member, topics] : previous.additional_topics) {
+        for (const auto & [topic, direction] : topics) {
+          // A bare item on a different ROS graph does not cover this member.
+          if (previous.listed_in_bare_topic(topic, member)) {
+            continue;
+          }
+          auto id = http::make_member_qualified_id(member, topic);
+          const auto declared = aggregated.member_directions.find(member);
+          if (topics_from_peers.count(id) ||
+              (declared != aggregated.member_directions.end() && declared->second.count(topic))) {
+            continue;
+          }
+          dto::DataItem item;
+          item.id = std::move(id);
+          item.name = topic;
+          item.category = "currentData";
+          item.x_medkit = build_list_item_xmedkit(topic, direction, {}, type_schemas);
+          if (direction.empty()) {
+            item.x_medkit->ros2->direction.reset();
+          }
+          item.x_medkit->member_ids = std::vector<std::string>{member};
+          retained_from_peers.push_back(std::move(item));
+        }
+      }
       for (auto & item : retained_from_peers) {
-        const std::string topic = topic_of(item);
-        if (!topic.empty() && topics_from_peers.count(topic) > 0u) {
+        if (topics_from_peers.count(item.id) > 0u) {
           continue;  // the owner answered for itself, which is the better copy
         }
         // `available` is a statement about the MEMBER, not about the fan-out:
@@ -585,16 +1015,104 @@ http::Result<dto::DataListResult> DataHandlers::list_data(const http::TypedReque
         // is what a request for the item will meet, and it is the same reading
         // `dispatch_to_member` acts on, so the listing and the read cannot
         // disagree.
-        if (auto owners = aggregated.owners_by_topic.find(topic); owners != aggregated.owners_by_topic.end()) {
+        if (auto & members = item.x_medkit->member_ids; members && !members->empty()) {
+          const auto topic = topic_of(item);
+          if (const auto live = previous.bare_topics.find(item.id); live != previous.bare_topics.end()) {
+            item.x_medkit->ros2->direction = live->second.direction;
+            if (!live->second.members.empty()) {
+              *members = live->second.members;
+            }
+          } else if (members->size() == 1) {
+            const auto & member = members->front();
+            if (auto extra = previous.additional_topics.find(member);
+                extra != previous.additional_topics.end() && extra->second.count(topic)) {
+              item.x_medkit->ros2->direction = extra->second.at(topic);
+              if (item.x_medkit->ros2->direction->empty()) {
+                item.x_medkit->ros2->direction.reset();
+              }
+            }
+          }
+          PeerCollectionChanges * withdrawal = nullptr;
+          members->erase(std::remove_if(members->begin(), members->end(),
+                                        [&](const std::string & id) {
+                                          const MemberRef owner{aggregated.area_component_peers.count(id)
+                                                                    ? SovdEntityType::COMPONENT
+                                                                    : SovdEntityType::APP,
+                                                                id};
+                                          if (previous.excludes(owner, topic)) {
+                                            return true;
+                                          }
+                                          if (auto * observed = owner_observation(cache, owner, observations, group);
+                                              observed && !topic.empty()) {
+                                            observed->withdrawn[owner].insert(topic);
+                                            withdrawal = observed;
+                                            return true;
+                                          }
+                                          return false;
+                                        }),
+                         members->end());
+          if (members->empty()) {
+            continue;
+          }
+          // Other members on this graph may be in a different group at the
+          // peer. Keep their roles for this list, partial reads and documents.
+          if (withdrawal && item.id == topic) {
+            const auto direction = remaining_topic_direction(aggregated, *members, topic);
+            item.x_medkit->ros2->direction = direction;
+            withdrawal->bare_topics[topic] = {direction, *members, members->size() > 1};
+          }
           const bool any_unreachable =
-              std::any_of(owners->second.begin(), owners->second.end(), [this](const std::string & member_id) {
-                return !ctx_.is_member_available(MemberRef{SovdEntityType::APP, member_id});
+              std::any_of(members->begin(), members->end(), [this, &aggregated](const std::string & member_id) {
+                return !ctx_.is_member_available(MemberRef{
+                    aggregated.area_component_peers.count(member_id) ? SovdEntityType::COMPONENT : SovdEntityType::APP,
+                    member_id});
               });
           if (any_unreachable) {
             item.x_medkit->available = false;
           }
         }
         response.items.push_back(std::move(item));
+      }
+      // A late second graph can make a previously bare peer path
+      // ambiguous. Qualify its original copy too, using the same snapshot
+      // of the replies that subsequent reads and documents will use.
+      if (!bare_peer.empty()) {
+        auto & changes = aggregated.peer_changes;
+        for (const auto & entry : observations) {
+          const auto & change = entry.second;
+          changes.additional_topics.insert(change.additional_topics.begin(), change.additional_topics.end());
+          changes.bare_topics.insert(change.bare_topics.begin(), change.bare_topics.end());
+        }
+        std::vector<dto::DataItem> extra;
+        for (auto & item : response.items) {
+          if (!bare_peer.count(item.id) || !item.x_medkit || !item.x_medkit->ros2 || !item.x_medkit->member_ids ||
+              item.x_medkit->member_ids->empty() || !topic_owners(aggregated, item.id).multiple_peers) {
+            continue;
+          }
+          const auto topic = item.id;
+          auto members = std::move(*item.x_medkit->member_ids);
+          const auto qualify = [&](dto::DataItem & copy, const std::string & member) {
+            copy.id = http::make_member_qualified_id(member, topic);
+            if (members.size() > 1 && copy.x_medkit->ros2->direction == "both") {
+              const auto role = member_topic_direction(aggregated, member, topic);
+              if (role.empty()) {
+                copy.x_medkit->ros2->direction.reset();
+              } else {
+                copy.x_medkit->ros2->direction = role;
+              }
+            }
+            copy.x_medkit->member_ids = std::vector<std::string>{member};
+          };
+          for (size_t i = 1; i < members.size(); ++i) {
+            qualify(extra.emplace_back(item), members[i]);
+          }
+          qualify(item, members.front());
+        }
+        response.items.insert(response.items.end(), std::make_move_iterator(extra.begin()),
+                              std::make_move_iterator(extra.end()));
+      }
+      if (!entity_info.peer_targets.empty()) {
+        cache.observe_peer_collection(entity_info.peer_ids, group, PeerCollection::Data, std::move(observations));
       }
     }
 
@@ -665,7 +1183,23 @@ http::Result<dto::DataValue> DataHandlers::get_data_item(const http::TypedReques
       return tl::make_unexpected(addressed.error());
     }
 
-    if (auto answered = dispatch_data_item(ctx_, req, entity_id, topic_name, *addressed)) {
+    // A bare typo returns empty metadata. Discovery can lag behind the
+    // graph, so check for an unrelated local topic without sampling it.
+    if (addressed->unowned && ctx_.services().entity_cache().get_topic_type(addressed->full_topic_path).empty()) {
+      auto * provider = ctx_.services().data_access_manager()->get_topic_data_provider();
+      if (!provider) {
+        return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Topic sampling is not configured"));
+      }
+      auto lookup = provider->lookup_topic_info(addressed->full_topic_path);
+      if (!lookup) {
+        return tl::make_unexpected(lookup.error());
+      }
+      if (!lookup->has_value()) {
+        return build_read_response(addressed->item_id, addressed->full_topic_path, TopicSampleResult{}, entity_id,
+                                   *ctx_.services().type_schemas());
+      }
+    }
+    if (auto answered = dispatch_data_item(ctx_, req, entity_info, topic_name, *addressed)) {
       return tl::make_unexpected(*answered);
     }
     const std::string & full_topic_path = addressed->full_topic_path;
@@ -686,7 +1220,17 @@ http::Result<dto::DataValue> DataHandlers::get_data_item(const http::TypedReques
       return tl::make_unexpected(make_error(status, code, err.message, std::move(params)));
     }
 
-    return build_read_response(addressed->item_id, full_topic_path, *r, entity_id, *ctx_.services().type_schemas());
+    auto & schemas = *ctx_.services().type_schemas();
+    // A publisher may have disappeared since discovery. Use the cached
+    // declaration only when the live graph has no type for this read.
+    if (r->message_type.empty()) {
+      r->message_type = ctx_.services().entity_cache().get_topic_type(full_topic_path);
+      if (!schemas.type_available(r->message_type)) {
+        return tl::make_unexpected(
+            type_support_error(r->message_type, {{"entity_id", entity_id}, {"topic_name", topic_name}}));
+      }
+    }
+    return build_read_response(addressed->item_id, full_topic_path, *r, entity_id, schemas);
   } catch (const TopicNotAvailableException & e) {
     MEDKIT_LOG_DEBUG(HandlerContext::logger(), "Topic not available for entity '%s', topic '%s': %s", entity_id.c_str(),
                      topic_name.c_str(), e.what());
@@ -819,11 +1363,7 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     const json & data = body.data;
 
     // Validate message type format (e.g., std_msgs/msg/Float32).
-    auto slash_count = static_cast<size_t>(std::count(msg_type.begin(), msg_type.end(), '/'));
-    size_t msg_pos = msg_type.find("/msg/");
-    bool valid_format =
-        (slash_count == 2) && (msg_pos != std::string::npos) && (msg_pos > 0) && (msg_pos + 5 < msg_type.length());
-    if (!valid_format) {
+    if (msg_type.find("/msg/") == std::string::npos || !OperationManager::is_valid_message_type(msg_type)) {
       return tl::make_unexpected(
           make_error(400, ERR_INVALID_PARAMETER, "Invalid message type format",
                      json{{"details", "Message type should be in format: package/msg/Type"}, {"type", msg_type}}));
@@ -838,10 +1378,14 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
       return tl::make_unexpected(addressed.error());
     }
 
-    if (auto answered = dispatch_data_item(ctx_, req, entity_id, topic_name, *addressed)) {
+    if (auto answered = dispatch_data_item(ctx_, req, entity_info, topic_name, *addressed)) {
       return tl::make_unexpected(*answered);
     }
     const std::string & full_topic_path = addressed->full_topic_path;
+
+    if (!ctx_.services().type_schemas()->type_available(msg_type)) {
+      return tl::make_unexpected(type_support_error(msg_type, {{"entity_id", entity_id}, {"topic_name", topic_name}}));
+    }
 
     // Publish data using DataAccessManager.
     auto data_access_mgr = ctx_.services().data_access_manager();

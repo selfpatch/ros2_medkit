@@ -142,6 +142,11 @@ const TypeInfo_Cpp * get_type_info(const InterfaceTypeName & interface_type);
  */
 const TypeInfo_Cpp * get_type_info(const FullInterfaceTypeName & interface_type);
 
+/// When library_load_failed is supplied, report a dlopen failure separately
+/// and leave diagnostics for a missing library or symbol to the caller.
+const TypeInfo_Cpp * get_type_info(
+  const FullInterfaceTypeName & interface_type, bool * library_load_failed);
+
 /// C++ version of dynmsg::c::ros_message_with_typeinfo_init()
 /**
  * \see dynmsg::c::ros_message_with_typeinfo_init()

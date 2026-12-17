@@ -1273,6 +1273,46 @@ TEST(AggregationManager, forward_to_target_path_addresses_the_path_the_caller_ch
   EXPECT_EQ(seen_path, "/api/v1/apps/pressure_sensor/data/chassis/brakes/pressure");
 }
 
+TEST(AggregationManager, root_operation_address_tracks_owner_support_without_retrying_a_start) {
+  MockPeerServer mock;
+  std::atomic<bool> exact{false};
+  std::atomic<int> starts{0};
+  mock.server().Get("/api/v1/health", [&](const httplib::Request &, httplib::Response & res) {
+    if (exact.load()) {
+      res.set_header("X-Medkit-Root-Operation-Paths", "1");
+    }
+    res.set_content("{}", "application/json");
+  });
+  mock.server().Post(R"(/api/v1/(.+))", [&](const httplib::Request & req, httplib::Response & res) {
+    ++starts;
+    res.set_content(req.path, "text/plain");
+  });
+  auto config = make_config(1);
+  config.timeout_ms = 5000;
+  config.peers.front().url = "http://127.0.0.1:" + std::to_string(mock.start());
+  AggregationManager manager(config);
+  httplib::Request req;
+  req.method = "POST";
+  req.path = "/api/v1/areas/vehicle/operations/controller:reset/executions";
+  int expected = 0;
+  for (bool supported : {false, true, false}) {
+    exact.store(supported);
+    manager.check_all_health();
+    ASSERT_EQ(manager.healthy_peer_count(), 1u);
+    httplib::Response res;
+    manager.forward_request("peer_0", req, res, "/api/v1/apps/controller/operations//reset/executions");
+    EXPECT_EQ(res.body, supported ? "/api/v1/apps/controller/operations//reset/executions"
+                                  : "/api/v1/apps/controller/operations/reset/executions");
+    EXPECT_EQ(starts.load(), ++expected);
+    auto transit = req;
+    transit.path = "/api/v1/apps/controller/operations//reset/executions";
+    httplib::Response forwarded;
+    manager.forward_request("peer_0", transit, forwarded);
+    EXPECT_EQ(forwarded.body, res.body);
+    EXPECT_EQ(starts.load(), ++expected);
+  }
+}
+
 TEST(AggregationManager, forward_to_target_path_sends_the_target_as_given) {
   // A member renamed on collision is known to its own gateway by the original
   // id, and the caller builds the target path from the rename recorded on the
@@ -2147,6 +2187,8 @@ TEST(AggregationManager, fan_out_get_partial_results_one_peer_fails) {
   EXPECT_TRUE(result.is_partial);
   ASSERT_EQ(result.failed_peers.size(), 1u);
   EXPECT_EQ(result.failed_peers[0], "peer_bad");
+  EXPECT_EQ(result.complete_collections.count("peer_ok"), 1u);
+  EXPECT_EQ(result.complete_collections.count("peer_bad"), 0u);
 }
 
 TEST(AggregationManager, fan_out_get_counts_a_peer_that_does_not_serve_the_resource_as_an_answer) {
@@ -2194,6 +2236,14 @@ TEST(AggregationManager, fan_out_get_counts_a_peer_that_does_not_serve_the_resou
   ASSERT_EQ(result.merged_items.size(), 1u);
   EXPECT_FALSE(result.is_partial);
   EXPECT_TRUE(result.failed_peers.empty());
+
+  EXPECT_EQ(result.complete_collections.count("peer_off"), 0u);
+  MockPeerServer mock_empty;
+  make_peer(mock_empty, 200, R"({"items":[]})");
+  AggregationManager empty(config_for("peer_empty", mock_empty.start(), port_ok));
+  empty.check_all_health();
+  auto answered = empty.fan_out_get("/api/v1/faults", "");
+  EXPECT_EQ(answered.complete_collections.count("peer_empty"), 1u);
 
   AggregationManager other(config_for("peer_404", port_404, port_ok));
   other.check_all_health();

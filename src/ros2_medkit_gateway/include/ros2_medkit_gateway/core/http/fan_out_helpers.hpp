@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -274,6 +275,7 @@ run_fan_out(AggregationManager & agg, const std::vector<FanOutRequest> & request
       }
     }
     merged.is_partial = merged.is_partial || result.is_partial;
+    merged.complete_collections.insert(result.complete_collections.begin(), result.complete_collections.end());
     merged.failed_peers.insert(merged.failed_peers.end(), result.failed_peers.begin(), result.failed_peers.end());
     merged.peer_failures.insert(merged.peer_failures.end(), result.peer_failures.begin(), result.peer_failures.end());
   }
@@ -352,6 +354,9 @@ struct FanOutResult {
   /// Surfaces "invisible drift" - malformed peer items used to disappear silently;
   /// now callers can fold these into x-medkit.peer_dropped_items for observability.
   std::vector<dto::DroppedItem> dropped_items;
+  /// Complete responses to the grouping request, excluding individual
+  /// member reads made on behalf of an unavailable grouping.
+  std::unordered_set<std::string> complete_collections;
 };
 
 /// Typed fan-out for collection endpoints. Replacement for merge_peer_items
@@ -395,6 +400,9 @@ inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httpli
     return result;
   }
   auto fan_result = run_fan_out(*agg, requests, req.get_header_value("Authorization"));
+  if (!member_routes || member_routes->empty()) {
+    result.complete_collections = std::move(fan_result.complete_collections);
+  }
 
   if (fan_result.merged_items.is_array()) {
     for (size_t index = 0; index < fan_result.merged_items.size(); ++index) {
@@ -404,6 +412,7 @@ inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httpli
       // rather than reading past the end.
       const std::string peer_name = index < fan_result.item_peers.size() ? fan_result.item_peers[index] : std::string{};
       if (!item.is_object()) {
+        result.complete_collections.erase(peer_name);
         continue;
       }
       auto parsed = dto::JsonReader<T>::read(item);
@@ -414,6 +423,7 @@ inline FanOutResult<T> fan_out_collection(AggregationManager * agg, const httpli
                                                                                : nullptr);
         continue;
       }
+      result.complete_collections.erase(peer_name);
       dto::DroppedItem dropped;
       // The wire key is a peer URL and what the fan-out carries is a peer name,
       // so the two are not interchangeable. Left empty rather than filled with

@@ -32,6 +32,20 @@ const TypeInfo_Cpp * TypeCache::get_message_type_info(const std::string & packag
 const TypeInfo_Cpp * TypeCache::get_message_type_info(const std::string & package_name,
                                                       const std::string & interface_type,
                                                       const std::string & type_name) {
+  return lookup({package_name, interface_type, type_name}, nullptr);
+}
+
+TypeCache::TypeStatus TypeCache::probe_message_type(const std::string & full_type) {
+  const auto parsed = parse_type_string(full_type);
+  bool library_load_failed = false;
+  if (parsed && lookup(*parsed, &library_load_failed)) {
+    return TypeStatus::Available;
+  }
+  return library_load_failed ? TypeStatus::LibraryLoadFailed : TypeStatus::TypeUnavailable;
+}
+
+const TypeInfo_Cpp * TypeCache::lookup(const FullInterfaceTypeName & interface, bool * library_load_failed) {
+  const auto & [package_name, interface_type, type_name] = interface;
   const std::string key = make_key(package_name, interface_type, type_name);
 
   // Try read lock first (fast path for cache hits)
@@ -44,8 +58,7 @@ const TypeInfo_Cpp * TypeCache::get_message_type_info(const std::string & packag
   }
 
   // Load the type info using dynmsg with full interface type
-  FullInterfaceTypeName full_interface_type{package_name, interface_type, type_name};
-  const TypeInfo_Cpp * type_info = dynmsg::cpp::get_type_info(full_interface_type);
+  const TypeInfo_Cpp * type_info = dynmsg::cpp::get_type_info(interface, library_load_failed);
 
   if (type_info != nullptr) {
     std::unique_lock<std::shared_mutex> lock(mutex_);

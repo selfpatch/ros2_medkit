@@ -192,6 +192,12 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
    */
   DataAccessManager * get_data_access_manager() const;
 
+  /// The sampling pool and PUT share a DDS participant. A type transition
+  /// may require retiring a cached writer before subscribing again.
+  std::weak_ptr<ros2::Ros2TopicTransport> get_topic_transport() const {
+    return topic_transport_;
+  }
+
   /**
    * @brief Attach a TopicDataProvider to route topic sampling through.
    *

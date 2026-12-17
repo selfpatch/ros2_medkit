@@ -41,6 +41,27 @@ namespace handlers {
 
 namespace {
 
+ResourceDiscovery resource_discovery(const http::TypedRequest & req, const HandlerContext & ctx) {
+  ResourceDiscovery result;
+  result.collection = ctx.described_collection(req);
+  if (!result.collection.empty()) {
+    const auto & query = req.query<dto::ResourceAvailabilityQuery>();
+    result.requested_id = (result.collection == "data" ? query.data_id : query.operation_id).value_or("");
+  }
+  return result;
+}
+
+template <typename Extension>
+void set_x_medkit_resources(Extension & extension, ResourceDiscovery && resources) {
+  if (resources.collection == "data") {
+    extension.data_descriptions = std::move(resources.items.topics);
+    extension.data_id_unavailable = resources.unavailable;
+  } else if (resources.collection == "operations") {
+    extension.operation_descriptions = std::move(resources.items.operations);
+    extension.operation_id_unavailable = resources.unavailable;
+  }
+}
+
 /// Emit the x-medkit `external` flag only when the entity is effectively
 /// external (tri-state true). Explicit false and unset both leave the field
 /// absent, so the "absence == not external" wire contract holds. Centralised
@@ -268,7 +289,8 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     detail.bulk_data = base_uri + "/bulk-data";
     detail.triggers = base_uri + "/triggers";
 
-    auto area_caps = served_capabilities(SovdEntityType::AREA, area.id, ctx_);
+    auto resources = resource_discovery(req, ctx_);
+    auto area_caps = served_capabilities(SovdEntityType::AREA, area.id, ctx_, &resources);
     // Each URI only while its capability is listed: the list the entity's /docs is built from.
     keep_if_served(area_caps, detail.data, "data");
     keep_if_served(area_caps, detail.data_categories, "data-categories");
@@ -295,6 +317,7 @@ http::Result<dto::AreaDetail> DiscoveryHandlers::get_area(const http::TypedReque
     if (!area.contributors.empty()) {
       x_medkit_area.contributors = sorted_contributors(area.contributors);
     }
+    set_x_medkit_resources(x_medkit_area, std::move(resources));
     detail.x_medkit = x_medkit_area;
 
     return detail;
@@ -724,7 +747,9 @@ http::Result<dto::ComponentDetail> DiscoveryHandlers::get_component(const http::
     }
     set_x_medkit_external(x_medkit_comp, comp.external);
 
-    auto comp_caps = served_capabilities(SovdEntityType::COMPONENT, comp.id, ctx_);
+    auto resources = resource_discovery(req, ctx_);
+    auto comp_caps = served_capabilities(SovdEntityType::COMPONENT, comp.id, ctx_, &resources);
+    set_x_medkit_resources(x_medkit_comp, std::move(resources));
     // Each URI only while its capability is listed: the list the entity's /docs is built from.
     keep_if_served(comp_caps, detail.status, "status");
     keep_if_served(comp_caps, detail.data, "data");
@@ -1104,7 +1129,8 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
       detail.depends_on = base_uri + "/depends-on";
     }
 
-    auto app_caps = served_capabilities(SovdEntityType::APP, app.id, ctx_);
+    auto resources = resource_discovery(req, ctx_);
+    auto app_caps = served_capabilities(SovdEntityType::APP, app.id, ctx_, &resources);
     // Each URI only while its capability is listed: the list the entity's /docs is built from.
     keep_if_served(app_caps, detail.status, "status");
     keep_if_served(app_caps, detail.data, "data");
@@ -1140,6 +1166,7 @@ http::Result<dto::AppDetail> DiscoveryHandlers::get_app(const http::TypedRequest
     detail.links = links_json;
 
     dto::XMedkitApp x_medkit_app;
+    set_x_medkit_resources(x_medkit_app, std::move(resources));
     if (!app.source.empty()) {
       x_medkit_app.source = app.source;
     }
@@ -1523,7 +1550,8 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     detail.cyclic_subscriptions = base_uri + "/cyclic-subscriptions";
     detail.triggers = base_uri + "/triggers";
 
-    auto func_caps = served_capabilities(SovdEntityType::FUNCTION, func.id, ctx_);
+    auto resources = resource_discovery(req, ctx_);
+    auto func_caps = served_capabilities(SovdEntityType::FUNCTION, func.id, ctx_, &resources);
     // Each URI only while its capability is listed: the list the entity's /docs is built from.
     keep_if_served(func_caps, detail.data, "data");
     keep_if_served(func_caps, detail.data_categories, "data-categories");
@@ -1576,6 +1604,7 @@ http::Result<dto::FunctionDetail> DiscoveryHandlers::get_function(const http::Ty
     if (!func.available) {
       x_medkit_func.available = false;
     }
+    set_x_medkit_resources(x_medkit_func, std::move(resources));
     detail.x_medkit = x_medkit_func;
 
     return detail;

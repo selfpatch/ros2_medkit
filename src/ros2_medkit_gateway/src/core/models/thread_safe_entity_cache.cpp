@@ -14,6 +14,8 @@
 
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <mutex>
@@ -197,6 +199,195 @@ void ThreadSafeEntityCache::reserve(size_t capacity) {
 // Writer methods (exclusive lock)
 // ============================================================================
 
+namespace {
+// A merge can change only a drop, without changing any served entity.
+// Compare the actual peer ID mappings before accepting in-flight lists.
+bool same_peer_routes(const PeerIdIndex & a, const PeerIdIndex & b) {
+  if (a.peers.size() != b.peers.size()) {
+    return false;
+  }
+  const auto same = [](const PeerIdIndex::Ids & left, const PeerIdIndex::Ids & right) {
+    return left.admitted == right.admitted && left.dropped == right.dropped &&
+           left.renamed.size() == right.renamed.size() &&
+           std::all_of(left.renamed.begin(), left.renamed.end(), [&](const auto & pair) {
+             const auto found = right.renamed.find(pair.first);
+             return found != right.renamed.end() && found->second.id == pair.second.id;
+           });
+  };
+  for (const auto & [name, left] : a.peers) {
+    const auto it = b.peers.find(name);
+    if (it == b.peers.end() || !same(left.areas, it->second.areas) || !same(left.functions, it->second.functions) ||
+        !same(left.components, it->second.components) || !same(left.apps, it->second.apps)) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+// Called under mutex_. Only direct area contributions have no replacement
+// inventory in discovery. Validate the specific route on both sides of
+// the refresh, including renames and subarea membership.
+bool ThreadSafeEntityCache::same_area_component_owner(const std::shared_ptr<const PeerIdIndex> & previous,
+                                                      const MemberRef & group, const std::string & peer,
+                                                      const std::string & member, PeerCollection collection) const {
+  const auto area_slot = area_index_.find(group.id);
+  const auto component_slot = component_index_.find(member);
+  if (!previous || !peer_id_index_ || !area_slot || !component_slot) {
+    return false;
+  }
+  // An App with the same id in another area is not a member of this
+  // component's area and cannot displace its direct resources.
+  if (const auto app_slot = app_index_.find(member)) {
+    const auto host_slot = component_index_.find(apps_[*app_slot].component_id);
+    if (host_slot) {
+      std::unordered_set<std::string> seen_areas;
+      auto host_area = components_[*host_slot].area;
+      while (!host_area.empty() && seen_areas.insert(host_area).second) {
+        if (host_area == group.id) {
+          return false;
+        }
+        const auto parent_slot = area_index_.find(host_area);
+        host_area = parent_slot ? areas_[*parent_slot].parent_area_id : std::string{};
+      }
+    }
+  }
+  const auto & area = areas_[*area_slot];
+  const auto & component = components_[*component_slot];
+  // An explicit withdrawal supersedes the last list and any reply
+  // still outstanding from that discovery interval.
+  if (collection == PeerCollection::Operations) {
+    if (component.area != group.id || component.peer_serves_operations == false) {
+      return false;
+    }
+  } else if (component.peer_serves_data == false) {
+    return false;
+  }
+  if (component.routed_to != peer ||
+      std::find(area.contributors.begin(), area.contributors.end(), "peer:" + peer) == area.contributors.end()) {
+    return false;
+  }
+  const auto area_name = peer_entity_id(area, peer);
+  const auto component_name = peer_entity_id(component, peer);
+  for (const auto & index : {previous, peer_id_index_}) {
+    if (served_entity_id(index, SovdEntityType::AREA, peer, area_name) != group.id ||
+        served_entity_id(index, SovdEntityType::COMPONENT, peer, component_name) != member) {
+      return false;
+    }
+  }
+  std::unordered_set<std::string> seen;
+  auto parent = component.area;
+  while (!parent.empty() && seen.insert(parent).second) {
+    if (parent == group.id) {
+      return true;
+    }
+    const auto slot = area_index_.find(parent);
+    if (!slot) {
+      break;
+    }
+    parent = areas_[*slot].parent_area_id;
+  }
+  return false;
+}
+
+// A legacy area list can be the sole declaration of a component topic.
+// Check the specific area and its current inventory, including subareas,
+// both when refreshing and when a request spans a refresh. Called under mutex_.
+bool ThreadSafeEntityCache::reconcile_area_routes(const std::shared_ptr<const PeerIdIndex> & previous,
+                                                  const MemberRef & group, const std::string & peer,
+                                                  const PeerCollectionChanges & observed,
+                                                  PeerCollectionChanges & retained) const {
+  const auto routes_here = [&](const auto & entry) {
+    const auto & route = entry.second;
+    return route.area_peer == peer || std::any_of(route.members.begin(), route.members.end(), [&](const auto & id) {
+             return same_area_component_owner(previous, group, peer, id);
+           });
+  };
+  if (std::none_of(observed.bare_topics.begin(), observed.bare_topics.end(), routes_here) &&
+      std::none_of(retained.bare_topics.begin(), retained.bare_topics.end(), routes_here)) {
+    return false;
+  }
+  const auto slot = area_index_.find(group.id);
+  if (!slot || !previous || !peer_id_index_) {
+    return false;
+  }
+  const auto targets = peer_targets_of(areas_[*slot]);
+  const auto target = std::find_if(targets.begin(), targets.end(), [&](const auto & entry) {
+    return entry.peer == peer;
+  });
+  if (target == targets.end() || served_entity_id(previous, group.type, peer, target->id) != group.id ||
+      served_entity_id(peer_id_index_, group.type, peer, target->id) != group.id) {
+    return false;
+  }
+  bool changed = false;
+  for (auto it = retained.bare_topics.begin(); it != retained.bare_topics.end();) {
+    if (!routes_here(*it)) {
+      ++it;
+      continue;
+    }
+    for (const auto & member : it->second.members) {
+      auto extra = retained.additional_topics.find(member);
+      if (extra != retained.additional_topics.end()) {
+        extra->second.erase(it->first);
+        if (extra->second.empty()) {
+          retained.additional_topics.erase(extra);
+        }
+      }
+    }
+    it = retained.bare_topics.erase(it);
+    changed = true;
+  }
+  const auto data = area_declaration_locked(group.id);
+  const auto same_member = [&](const auto & member) {
+    const auto source = data.peer_sources.find(member);
+    if (source == data.peer_sources.end()) {
+      return same_area_component_owner(previous, group, peer, member);
+    }
+    const auto app = app_index_.find(member);
+    if (!app || source->second != "peer:" + peer) {
+      return false;
+    }
+    const auto name = peer_entity_id(apps_[*app], peer);
+    return served_member_id(previous, peer, name) == member && served_member_id(peer_id_index_, peer, name) == member;
+  };
+  for (const auto & entry : observed.bare_topics) {
+    const auto & [topic, route] = entry;
+    if (!routes_here(entry) || data.local_directions.count(topic) ||
+        !std::all_of(route.members.begin(), route.members.end(), same_member)) {
+      continue;
+    }
+    const auto owners = data.owners_by_topic.find(topic);
+    if (!route.area_peer.empty()) {
+      if (targets.size() != 1 || owners != data.owners_by_topic.end() || data.peer_filtered_data) {
+        continue;
+      }
+    } else {
+      // The App inventory has no direct component topics. Keep that
+      // component's role together with the same set of declared Apps.
+      if (owners == data.owners_by_topic.end() ||
+          !std::all_of(owners->second.begin(), owners->second.end(),
+                       [&](const auto & id) {
+                         return entry.second.includes(id);
+                       }) ||
+          std::any_of(route.members.begin(), route.members.end(), [&](const auto & id) {
+            return data.peer_sources.count(id) &&
+                   std::find(owners->second.begin(), owners->second.end(), id) == owners->second.end();
+          })) {
+        continue;
+      }
+    }
+    retained.bare_topics[topic] = route;
+    for (const auto & member : route.members) {
+      if (auto it = observed.additional_topics.find(member);
+          it != observed.additional_topics.end() && it->second.count(topic)) {
+        retained.additional_topics[member][topic] = it->second.at(topic);
+      }
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Component> components,
                                        std::vector<App> apps, std::vector<Function> functions,
                                        std::unordered_map<std::string, std::string> node_to_app,
@@ -204,25 +395,269 @@ void ThreadSafeEntityCache::update_all(std::vector<Area> areas, std::vector<Comp
   std::unique_lock lock(mutex_);
   // Replaced whether or not the entities changed: a drop alone is a change the
   // entity comparison below cannot see.
+  const bool same_routes =
+      peer_ids == peer_id_index_ || (peer_ids && peer_id_index_ && same_peer_routes(*peer_ids, *peer_id_index_));
+  auto previous_index = std::move(peer_id_index_);
   peer_id_index_ = std::move(peer_ids);
 
-  bool changed = false;
-  changed |= reconcile(areas_, area_index_, std::move(areas));
-  changed |= reconcile(components_, component_index_, std::move(components));
+  const auto has_changes = [](const PeerChanges & records) {
+    return std::any_of(records.begin(), records.end(), [](const auto & entry) {
+      return std::any_of(entry.second.begin(), entry.second.end(), [](const auto & peer) {
+        return !peer.second.empty();
+      });
+    });
+  };
+  const bool areas_changed = reconcile(areas_, area_index_, std::move(areas));
+  const bool components_changed = reconcile(components_, component_index_, std::move(components));
+  bool changed = areas_changed || components_changed;
   changed |= reconcile(apps_, app_index_, std::move(apps));
   changed |= reconcile(functions_, function_index_, std::move(functions));
   changed |= patch_map(node_to_app_, std::move(node_to_app));
+  if (changed || !same_routes) {
+    ++declaration_;
+  }
+  if (changed) {
+    rebuild_relationship_indexes();
+  }
+  // App inventories are replaced by discovery. A peer component's direct
+  // ROS topics are learned only from its area list. Preserve those routes
+  // while the same area and component declarations remain in force.
+  PeerChanges direct;
+  if (peer_id_index_ && previous_index) {
+    for (auto & [group, peers] : data_changes_) {
+      if (group.type != SovdEntityType::AREA) {
+        continue;
+      }
+      for (auto & [peer, change] : peers) {
+        const auto area = area_index_.find(group.id);
+        if (!area || !served_entity_id(peer_id_index_, group.type, peer, peer_entity_id(areas_[*area], peer))) {
+          continue;
+        }
+        auto & retained = direct[group][peer];
+        retained.request = change.request;
+        retained.carried = true;
+        reconcile_area_routes(previous_index, group, peer, change, retained);
+        for (const auto & [member, topics] : change.additional_topics) {
+          if (same_area_component_owner(previous_index, group, peer, member)) {
+            retained.additional_topics[member] = topics;
+          }
+        }
+        // Only discarded changes should invalidate the document generation.
+        if (retained.additional_topics == change.additional_topics && retained.bare_topics == change.bare_topics) {
+          change.additional_topics.clear();
+          change.bare_topics.clear();
+        }
+      }
+    }
+  }
+  PeerChanges operations;
+  // Component discovery does not replace a direct operation learned
+  // through an area. Keep the listed paths and collisions on that route.
+  for (auto & [group, peers] : operation_changes_) {
+    if (group.type != SovdEntityType::AREA) {
+      continue;
+    }
+    for (auto & [peer, change] : peers) {
+      PeerCollectionChanges retained;
+      for (const auto & [member, paths] : change.additional_operations) {
+        if (!same_area_component_owner(previous_index, group, peer, member, PeerCollection::Operations)) {
+          continue;
+        }
+        retained.additional_operations[member] = paths;
+      }
+      if (retained.additional_operations.empty()) {
+        continue;
+      }
+      retained.request = change.request;
+      retained.carried = true;
+      retained.restores_operation_link = change.restores_operation_link;
+      for (const auto & [name, providers] : change.shared_operations) {
+        for (const auto & [id, path] : providers) {
+          const auto it = retained.additional_operations.find(id.substr(0, id.find(':')));
+          if (it != retained.additional_operations.end() && it->second.count(path)) {
+            retained.shared_operations[name][id] = path;
+          }
+        }
+      }
+      if (retained.shared_operations == change.shared_operations) {
+        change.shared_operations.clear();
+        change.restores_operation_link = false;
+      }
+      operations[group][peer] = std::move(retained);
+    }
+  }
+  // An unchanged refresh must not let an older outstanding request
+  // overwrite a more recent complete answer, even an empty one.
+  if (!changed && same_routes) {
+    const auto keep_order = [](const PeerChanges & previous, PeerChanges & next) {
+      for (const auto & [group, peers] : previous) {
+        for (const auto & [peer, change] : peers) {
+          auto & retained = next[group][peer];
+          retained.request = change.request;
+          retained.carried = true;
+        }
+      }
+    };
+    keep_order(data_changes_, direct);
+    keep_order(operation_changes_, operations);
+  }
+  changed |= has_changes(data_changes_) || has_changes(operation_changes_);
+  data_changes_ = std::move(direct);
+  operation_changes_ = std::move(operations);
 
   if (!changed) {
     refresh_grew();
     return;
   }
 
-  rebuild_relationship_indexes();
   rebuild_operation_index();
   last_update_ = std::chrono::system_clock::now();
   refresh_grew();
   generation_.fetch_add(1, std::memory_order_release);
+}
+
+PeerCollectionChanges PeerCollectionChanges::begin() {
+  static std::atomic<uint64_t> next{1};
+  PeerCollectionChanges changes;
+  changes.request = next.fetch_add(1, std::memory_order_relaxed);
+  return changes;
+}
+
+PeerCollectionChanges
+ThreadSafeEntityCache::begin_peer_collection(const std::shared_ptr<const PeerIdIndex> & merge) const {
+  std::shared_lock lock(mutex_);
+  auto request = PeerCollectionChanges::begin();
+  if (merge && merge == peer_id_index_) {
+    request.declaration = declaration_;
+  }
+  return request;
+}
+
+namespace {
+// A peer-only parent is served from the merged view. After discovery a
+// filtered collection can be empty, with the owner's explicit capability
+// decision the only remaining distinction from a genuinely empty list.
+bool single_peer_parent(const Component & component) {
+  return component.routed_to.empty() && component.source.rfind("peer:", 0) == 0 && component.contributors.size() == 1 &&
+         component.contributors.front() == component.source;
+}
+
+// Members have already been retargeted to this merge's unique IDs. Bare
+// topic names occur only on a single graph, so these keys are disjoint.
+PeerCollectionChanges combine_observations(const PeerObservations & observations,
+                                           const std::unordered_set<std::string> & answered = {}) {
+  PeerCollectionChanges result;
+  for (const auto & [peer, change] : observations) {
+    if (answered.count(peer)) {
+      continue;
+    }
+    // Carried component routes alone do not confirm a new App list.
+    if (change.request != 0 && !change.carried) {
+      result.confirmed_peers.insert(peer);
+    }
+    result.withdrawn.insert(change.withdrawn.begin(), change.withdrawn.end());
+    result.qualified.insert(change.qualified.begin(), change.qualified.end());
+    result.unqualified.insert(change.unqualified.begin(), change.unqualified.end());
+    result.bare_topics.insert(change.bare_topics.begin(), change.bare_topics.end());
+    result.additional_topics.insert(change.additional_topics.begin(), change.additional_topics.end());
+    result.additional_operations.insert(change.additional_operations.begin(), change.additional_operations.end());
+    for (const auto & [name, providers] : change.shared_operations) {
+      result.shared_operations[name].insert(providers.begin(), providers.end());
+    }
+  }
+  return result;
+}
+}  // namespace
+
+PeerCollectionChanges ThreadSafeEntityCache::retained_peer_changes(const std::shared_ptr<const PeerIdIndex> & merge,
+                                                                   const MemberRef & group, PeerCollection collection,
+                                                                   const std::unordered_set<std::string> & answered,
+                                                                   uint64_t declaration) const {
+  std::shared_lock lock(mutex_);
+  if (!merge || (declaration ? declaration != declaration_ : merge != peer_id_index_)) {
+    return {};
+  }
+  const auto & records = collection == PeerCollection::Data ? data_changes_ : operation_changes_;
+  const auto it = records.find(group);
+  return it == records.end() ? PeerCollectionChanges{} : combine_observations(it->second, answered);
+}
+
+void ThreadSafeEntityCache::observe_peer_collection(const std::shared_ptr<const PeerIdIndex> & merge,
+                                                    const MemberRef & group, PeerCollection collection,
+                                                    PeerObservations observations) const {
+  if (observations.empty()) {
+    return;
+  }
+  std::unique_lock lock(mutex_);
+  if (!merge) {
+    return;
+  }
+  auto & records = collection == PeerCollection::Data ? data_changes_ : operation_changes_;
+  auto & by_peer = records[group];
+  bool changed = false;
+  for (auto & [peer, changes] : observations) {
+    auto & current = by_peer[peer];
+    if (current.request >= changes.request && current.request != 0) {
+      continue;
+    }
+    const bool stale = changes.declaration ? changes.declaration != declaration_ : merge != peer_id_index_;
+    if (stale) {
+      // Revalidate area routes against the new declaration. Never
+      // replay other changes against a different App inventory.
+      if (group.type == SovdEntityType::AREA && collection == PeerCollection::Data) {
+        changed |= reconcile_area_routes(merge, group, peer, changes, current);
+        auto & live = current.additional_topics;
+        for (auto it = live.begin(); it != live.end();) {
+          if (same_area_component_owner(merge, group, peer, it->first) && !changes.additional_topics.count(it->first)) {
+            it = live.erase(it);
+            changed = true;
+          } else {
+            ++it;
+          }
+        }
+        for (auto & [member, topics] : changes.additional_topics) {
+          if (same_area_component_owner(merge, group, peer, member) && live[member] != topics) {
+            live[member] = std::move(topics);
+            changed = true;
+          }
+        }
+        current.carried = current.carried || current.request == 0;
+        current.request = changes.request;
+      }
+      continue;
+    }
+    if (changes.positive_only) {
+      // Partial replies can reveal a collision before the first complete
+      // list. Neither replace a complete observation nor advance its order.
+      // An unchanged refresh carries only the request ordering barrier,
+      // not a complete list for the new discovery interval.
+      if (current.request == 0 || current.carried) {
+        for (const auto & [member, paths] : changes.additional_operations) {
+          current.additional_operations[member].insert(paths.begin(), paths.end());
+        }
+        for (const auto & [name, providers] : changes.shared_operations) {
+          auto & known = current.shared_operations[name];
+          const auto size = known.size();
+          known.insert(providers.begin(), providers.end());
+          changed |= known.size() != size;
+        }
+        changed |= changes.restores_operation_link && !current.restores_operation_link;
+        current.restores_operation_link |= changes.restores_operation_link;
+      }
+      continue;
+    }
+    // Keep order and live IDs even if no document changes. Details for
+    // an operation new to a visible group still come from discovery.
+    changed |= current.withdrawn != changes.withdrawn || current.qualified != changes.qualified ||
+               current.unqualified != changes.unqualified || current.additional_topics != changes.additional_topics ||
+               current.bare_topics != changes.bare_topics || current.shared_operations != changes.shared_operations ||
+               current.restores_operation_link != changes.restores_operation_link;
+    current = std::move(changes);
+  }
+  // Scoped OpenAPI documents share this generation with the declaration.
+  if (changed) {
+    generation_.fetch_add(1, std::memory_order_release);
+  }
 }
 
 std::shared_ptr<const PeerIdIndex> ThreadSafeEntityCache::get_peer_id_index() const {
@@ -236,6 +671,7 @@ void ThreadSafeEntityCache::update_areas(std::vector<Area> areas) {
     refresh_grew();
     return;
   }
+  ++declaration_;
   rebuild_relationship_indexes();
   last_update_ = std::chrono::system_clock::now();
   refresh_grew();
@@ -248,6 +684,7 @@ void ThreadSafeEntityCache::update_components(std::vector<Component> components)
     refresh_grew();
     return;
   }
+  ++declaration_;
   rebuild_relationship_indexes();
   rebuild_operation_index();
   last_update_ = std::chrono::system_clock::now();
@@ -261,6 +698,7 @@ void ThreadSafeEntityCache::update_apps(std::vector<App> apps) {
     refresh_grew();
     return;
   }
+  ++declaration_;
   rebuild_relationship_indexes();
   rebuild_operation_index();
   last_update_ = std::chrono::system_clock::now();
@@ -274,6 +712,7 @@ void ThreadSafeEntityCache::update_functions(std::vector<Function> functions) {
     refresh_grew();
     return;
   }
+  ++declaration_;
   rebuild_relationship_indexes();
   last_update_ = std::chrono::system_clock::now();
   refresh_grew();
@@ -318,6 +757,8 @@ std::unique_ptr<const ThreadSafeEntityCache> ThreadSafeEntityCache::snapshot() c
   std::unordered_map<std::string, std::string> node_to_app;
   std::unordered_map<std::string, std::string> topic_types;
   std::shared_ptr<const PeerIdIndex> peer_ids;
+  PeerChanges data_changes;
+  PeerChanges operation_changes;
   uint64_t generation;
   std::chrono::system_clock::time_point last_update;
   {
@@ -335,6 +776,8 @@ std::unique_ptr<const ThreadSafeEntityCache> ThreadSafeEntityCache::snapshot() c
       topic_types.emplace(topic, type);
     });
     peer_ids = peer_id_index_;
+    data_changes = data_changes_;
+    operation_changes = operation_changes_;
     generation = generation_.load(std::memory_order_relaxed);
     last_update = last_update_;
   }
@@ -346,6 +789,8 @@ std::unique_ptr<const ThreadSafeEntityCache> ThreadSafeEntityCache::snapshot() c
   result->update_all(std::move(areas), std::move(components), std::move(apps), std::move(functions),
                      std::move(node_to_app), std::move(peer_ids));
   result->update_topic_types(std::move(topic_types));
+  result->data_changes_ = std::move(data_changes);
+  result->operation_changes_ = std::move(operation_changes);
   result->generation_.store(generation, std::memory_order_relaxed);
   result->last_update_ = last_update;
   return result;
@@ -406,6 +851,43 @@ std::optional<App> ThreadSafeEntityCache::get_app(const std::string & id) const 
     return apps_[*slot];
   }
   return std::nullopt;
+}
+
+ThreadSafeEntityCache::MemberStatus ThreadSafeEntityCache::get_member_status(const MemberRef & member,
+                                                                             const MemberRef & group,
+                                                                             PeerCollection collection) const {
+  std::shared_lock lock(mutex_);
+  if (member.type == SovdEntityType::APP) {
+    const auto * slot = app_index_.find(member.id);
+    if (slot && apps_.is_live(*slot)) {
+      const auto & app = apps_[*slot];
+      MemberStatus status{app.source, app.available, app.declared_source.rfind("peer:", 0) == 0};
+      if (group.type == SovdEntityType::AREA && app.source.rfind("peer:", 0) == 0) {
+        const auto area = area_index_.find(group.id);
+        status.in_peer_group = false;
+        if (area && !app.peer_areas.empty()) {
+          const auto id = peer_entity_id(areas_[*area], app.source.substr(5));
+          status.in_peer_group =
+              collection == PeerCollection::Operations
+                  ? app.peer_areas.front() == id
+                  : std::find(app.peer_areas.begin(), app.peer_areas.end(), id) != app.peer_areas.end();
+        }
+      } else if (group.type == SovdEntityType::FUNCTION && app.source.rfind("peer:", 0) == 0) {
+        const auto function = function_index_.find(group.id);
+        status.in_peer_group =
+            function && app.peer_functions.count(peer_entity_id(functions_[*function], app.source.substr(5)));
+      }
+      return status;
+    }
+  } else if (member.type == SovdEntityType::COMPONENT) {
+    const auto * slot = component_index_.find(member.id);
+    if (slot && components_.is_live(*slot)) {
+      const auto & component = components_[*slot];
+      const auto source = component.routed_to.empty() ? component.source : "peer:" + component.routed_to;
+      return {source, component.available, component.declared_source.rfind("peer:", 0) == 0};
+    }
+  }
+  return {};
 }
 
 ThreadSafeEntityCache::AppLinksSnapshot ThreadSafeEntityCache::get_app_with_links(const std::string & id) const {
@@ -627,15 +1109,38 @@ AggregatedOperations ThreadSafeEntityCache::get_app_operations(const std::string
   const auto & app = apps_[*slot];
   result.services = app.services;
   result.actions = app.actions;
+  if (!app.routed_to.empty()) {
+    result.app_peers.emplace(app.id, app.routed_to);
+  }
+  if (!app.peer_operation_paths.empty()) {
+    result.peer_operation_paths.emplace(MemberRef{}, app.peer_operation_paths);
+  }
   result.source_ids.push_back(app_id);
   result.source_types.push_back(SovdEntityType::APP);
 
   return result;
 }
 
+std::vector<uint32_t> ThreadSafeEntityCache::routed_apps(const Component & component) const {
+  std::vector<uint32_t> slots;
+  if (const auto * hosted = component_to_apps_.find(component.id)) {
+    const auto source = "peer:" + component.routed_to;
+    for (const auto slot : *hosted) {
+      if (apps_.is_live(slot) && apps_[slot].source == source) {
+        slots.push_back(slot);
+      }
+    }
+  }
+  return slots;
+}
+
 AggregatedOperations ThreadSafeEntityCache::get_component_operations(const std::string & component_id) const {
   std::shared_lock lock(mutex_);
   AggregatedOperations result;
+  if (const auto it = operation_changes_.find({SovdEntityType::COMPONENT, component_id});
+      it != operation_changes_.end()) {
+    result.peer_changes = combine_observations(it->second);
+  }
   result.aggregation_level = "component";
 
   const uint32_t * comp_slot = component_index_.find(component_id);
@@ -646,6 +1151,19 @@ AggregatedOperations ThreadSafeEntityCache::get_component_operations(const std::
   std::unordered_set<std::string> seen_service_paths;
   std::unordered_set<std::string> seen_action_paths;
 
+  // A merged component keeps its local declarations for discovery, but
+  // requests for a routed component go entirely to the serving peer.
+  const auto & component = components_[*comp_slot];
+  result.peer_filtered_operations = single_peer_parent(component) && component.peer_serves_operations == false;
+  if (!component.routed_to.empty()) {
+    if (component.source == "peer:" + component.routed_to) {
+      collect_operations_from_component(*comp_slot, seen_service_paths, seen_action_paths, result);
+    }
+    const auto slots = routed_apps(component);
+    collect_operations_from_apps(slots, seen_service_paths, seen_action_paths, result, true);
+    result.is_aggregated = !slots.empty();
+    return result;
+  }
   // Add component's own operations first
   collect_operations_from_component(*comp_slot, seen_service_paths, seen_action_paths, result);
 
@@ -665,6 +1183,9 @@ AggregatedOperations ThreadSafeEntityCache::get_component_operations(const std::
 AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::string & area_id) const {
   std::shared_lock lock(mutex_);
   AggregatedOperations result;
+  if (const auto it = operation_changes_.find({SovdEntityType::AREA, area_id}); it != operation_changes_.end()) {
+    result.peer_changes = combine_observations(it->second);
+  }
   result.aggregation_level = "area";
   result.is_aggregated = true;  // Area operations are always aggregated
 
@@ -686,10 +1207,24 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
 
       const auto & comp = components_[comp_slot];
 
-      // Add component's own operations
-      collect_operations_from_component(comp_slot, seen_service_paths, seen_action_paths, result);
+      // A local declaration of a routed component does not describe the
+      // serving peer's operations. Keep the member addressable, and take
+      // its inventory from the peer's Apps and live area response.
+      if (!comp.routed_to.empty() && comp.source != "peer:" + comp.routed_to) {
+        result.source_ids.push_back(comp.id);
+        result.source_types.push_back(SovdEntityType::COMPONENT);
+      } else {
+        collect_operations_from_component(comp_slot, seen_service_paths, seen_action_paths, result);
+      }
+      if (!comp.routed_to.empty()) {
+        result.area_component_peers.emplace(comp.id, comp.routed_to);
+        if (comp.peer_serves_operations != false) {
+          result.possible_component_peers.insert(comp.routed_to);
+        }
+      }
 
-      // Add operations from component's apps
+      // Areas group the Apps themselves. A local App's operations still
+      // run here even if its hosting Component's own requests go to a peer.
       const std::vector<uint32_t> * app_slots = component_to_apps_.find(comp.id);
       if (app_slots) {
         collect_operations_from_apps(*app_slots, seen_service_paths, seen_action_paths, result);
@@ -697,12 +1232,17 @@ AggregatedOperations ThreadSafeEntityCache::get_area_operations(const std::strin
     }
   }
 
+  result.peer_filtered_operations = !result.area_component_peers.empty() && result.possible_component_peers.empty();
   return result;
 }
 
 AggregatedOperations ThreadSafeEntityCache::get_function_operations(const std::string & function_id) const {
   std::shared_lock lock(mutex_);
   AggregatedOperations result;
+  if (const auto it = operation_changes_.find({SovdEntityType::FUNCTION, function_id});
+      it != operation_changes_.end()) {
+    result.peer_changes = combine_observations(it->second);
+  }
   result.aggregation_level = "function";
   result.is_aggregated = true;  // Function operations are always aggregated
 
@@ -1235,13 +1775,22 @@ void ThreadSafeEntityCache::rebuild_operation_index() {
 void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
                                                          std::unordered_set<std::string> & seen_service_paths,
                                                          std::unordered_set<std::string> & seen_action_paths,
-                                                         AggregatedOperations & result) const {
+                                                         AggregatedOperations & result, bool use_peer_ids) const {
   for (uint32_t slot : app_slots) {
     if (!apps_.is_live(slot)) {
       continue;
     }
     const auto & app = apps_[slot];
-    result.source_ids.push_back(app.id);
+    // A wholly forwarded operation keeps the member ID used by the owner.
+    // Only the aggregator's own collections use collision-renamed IDs.
+    const auto & id = use_peer_ids && !app.original_id.empty() ? app.original_id : app.id;
+    if (!app.routed_to.empty()) {
+      result.app_peers.emplace(id, app.routed_to);
+    }
+    if (!app.peer_operation_paths.empty()) {
+      result.peer_operation_paths.emplace(MemberRef{SovdEntityType::APP, id}, app.peer_operation_paths);
+    }
+    result.source_ids.push_back(id);
     result.source_types.push_back(SovdEntityType::APP);
 
     // A path another member already listed for the same kind is listed once,
@@ -1251,13 +1800,13 @@ void ThreadSafeEntityCache::collect_operations_from_apps(const std::vector<uint3
       if (seen_service_paths.insert(svc.full_path).second) {
         result.services.push_back(svc);
       }
-      result.add_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::APP, app.id});
+      result.add_typed_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::APP, id}, svc.type);
     }
     for (const auto & act : app.actions) {
       if (seen_action_paths.insert(act.full_path).second) {
         result.actions.push_back(act);
       }
-      result.add_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::APP, app.id});
+      result.add_typed_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::APP, id}, act.type);
     }
   }
 }
@@ -1278,13 +1827,15 @@ void ThreadSafeEntityCache::collect_operations_from_component(uint32_t comp_slot
     if (seen_service_paths.insert(svc.full_path).second) {
       result.services.push_back(svc);
     }
-    result.add_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id});
+    result.add_typed_owner(OperationKind::SERVICE, svc.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id},
+                           svc.type);
   }
   for (const auto & act : comp.actions) {
     if (seen_action_paths.insert(act.full_path).second) {
       result.actions.push_back(act);
     }
-    result.add_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id});
+    result.add_typed_owner(OperationKind::ACTION, act.full_path, MemberRef{SovdEntityType::COMPONENT, comp.id},
+                           act.type);
   }
 }
 
@@ -1337,10 +1888,24 @@ AggregatedData ThreadSafeEntityCache::get_component_data(const std::string & com
   }
 
   AggregatedData result;
+  if (const auto it = data_changes_.find({SovdEntityType::COMPONENT, component_id}); it != data_changes_.end()) {
+    result.peer_changes = combine_observations(it->second);
+  }
   result.aggregation_level = "component";
 
   std::unordered_set<std::string> seen_topics;
 
+  const auto & component = components_[*comp_slot];
+  result.peer_filtered_data = single_peer_parent(component) && component.peer_serves_data == false;
+  if (!component.routed_to.empty()) {
+    if (component.source == "peer:" + component.routed_to) {
+      collect_topics_from_component(*comp_slot, seen_topics, result);
+    }
+    const auto slots = routed_apps(component);
+    collect_topics_from_apps(slots, seen_topics, result);
+    result.is_aggregated = !slots.empty();
+    return result;
+  }
   // Collect from component itself
   collect_topics_from_component(*comp_slot, seen_topics, result);
 
@@ -1356,7 +1921,16 @@ AggregatedData ThreadSafeEntityCache::get_component_data(const std::string & com
 
 AggregatedData ThreadSafeEntityCache::get_area_data(const std::string & area_id) const {
   std::shared_lock lock(mutex_);
+  auto result = area_declaration_locked(area_id);
+  if (result.is_aggregated) {
+    if (const auto it = data_changes_.find({SovdEntityType::AREA, area_id}); it != data_changes_.end()) {
+      result.peer_changes = combine_observations(it->second);
+    }
+  }
+  return result;
+}
 
+AggregatedData ThreadSafeEntityCache::area_declaration_locked(const std::string & area_id) const {
   const uint32_t * area_slot = area_index_.find(area_id);
   if (!area_slot || !areas_.is_live(*area_slot)) {
     return {};
@@ -1402,11 +1976,48 @@ AggregatedData ThreadSafeEntityCache::get_area_data(const std::string & area_id)
     }
   }
 
+  bool has_peer = false;
   for (uint32_t comp_slot : component_slots) {
-    collect_topics_from_component(comp_slot, seen_topics, result);
-
-    // Also collect from apps hosted on each component
     if (components_.is_live(comp_slot)) {
+      const auto & component = components_[comp_slot];
+      // A local declaration of a routed component supplies no topics to
+      // this graph. Otherwise it would take precedence over a peer App
+      // on the same topic and redirect a bare PUT to a local subscriber.
+      if (component.routed_to.empty() || component.source == "peer:" + component.routed_to) {
+        collect_topics_from_component(comp_slot, seen_topics, result);
+      } else {
+        result.source_ids.push_back(component.id);
+        result.source_types.push_back(SovdEntityType::COMPONENT);
+      }
+      if (!component.routed_to.empty()) {
+        has_peer = true;
+        if (component.peer_serves_data != false) {
+          result.possible_component_peers.insert(component.routed_to);
+        }
+      }
+      // App IDs take precedence when parsing a qualified data ID.
+      const auto app_slot = app_index_.find(component.id);
+      const bool app_in_this_area =
+          app_slot && std::any_of(component_slots.begin(), component_slots.end(), [&](uint32_t slot) {
+            return components_[slot].id == apps_[*app_slot].component_id;
+          });
+      if (!app_in_this_area) {
+        if (!component.routed_to.empty()) {
+          result.area_component_peers.emplace(component.id, component.routed_to);
+        } else if (component.source.rfind("peer:", 0) != 0) {
+          for (const auto & topic : component.topics.publishes) {
+            result.area_component_topics[topic].push_back(component.id);
+            result.record_member_direction(component.id, topic, "publish");
+          }
+          for (const auto & topic : component.topics.subscribes) {
+            result.record_member_direction(component.id, topic, "subscribe");
+            auto & members = result.area_component_topics[topic];
+            if (std::find(members.begin(), members.end(), component.id) == members.end()) {
+              members.push_back(component.id);
+            }
+          }
+        }
+      }
       const std::vector<uint32_t> * app_slots = component_to_apps_.find(components_[comp_slot].id);
       if (app_slots) {
         collect_topics_from_apps(*app_slots, seen_topics, result);
@@ -1414,6 +2025,7 @@ AggregatedData ThreadSafeEntityCache::get_area_data(const std::string & area_id)
     }
   }
 
+  result.peer_filtered_data = has_peer && result.possible_component_peers.empty();
   return result;
 }
 
@@ -1426,6 +2038,9 @@ AggregatedData ThreadSafeEntityCache::get_function_data(const std::string & func
   }
 
   AggregatedData result;
+  if (const auto it = data_changes_.find({SovdEntityType::FUNCTION, function_id}); it != data_changes_.end()) {
+    result.peer_changes = combine_observations(it->second);
+  }
   result.aggregation_level = "function";
   result.is_aggregated = true;
   result.source_ids.push_back(function_id);
@@ -1459,7 +2074,18 @@ void ThreadSafeEntityCache::collect_topics_from_app(uint32_t app_slot, std::unor
   // Record this app against every topic it touches, whichever side it is on.
   // A topic seen from both sides stays one item, so its owner list is what
   // tells a caller that addressing it names more than one member.
-  const auto attribute = [&result, &app](const std::string & topic) {
+  const bool peer = app.source.rfind("peer:", 0) == 0;
+  if (peer) {
+    result.peer_sources.emplace(app.id, app.source);
+    if (app.declared_source.rfind("peer:", 0) == 0) {
+      result.forwarded_sources.emplace(app.id, app.declared_source);
+    }
+  }
+  const auto attribute = [&result, &app, peer](const std::string & topic, const char * direction) {
+    result.record_member_direction(app.id, topic, direction);
+    if (!peer) {
+      result.record_local_direction(topic, direction);
+    }
     auto & owners = result.owners_by_topic[topic];
     if (std::find(owners.begin(), owners.end(), app.id) == owners.end()) {
       owners.push_back(app.id);
@@ -1468,7 +2094,7 @@ void ThreadSafeEntityCache::collect_topics_from_app(uint32_t app_slot, std::unor
 
   // Publishers
   for (const auto & topic : app.topics.publishes) {
-    attribute(topic);
+    attribute(topic, "publish");
     auto [_, inserted] = seen_topics.insert(topic);
     if (inserted) {
       result.topics.push_back({topic, "", "publish"});
@@ -1485,7 +2111,7 @@ void ThreadSafeEntityCache::collect_topics_from_app(uint32_t app_slot, std::unor
 
   // Subscribers
   for (const auto & topic : app.topics.subscribes) {
-    attribute(topic);
+    attribute(topic, "subscribe");
     auto [_, inserted] = seen_topics.insert(topic);
     if (inserted) {
       result.topics.push_back({topic, "", "subscribe"});
@@ -1522,6 +2148,9 @@ void ThreadSafeEntityCache::collect_topics_from_component(uint32_t comp_slot,
 
   // Publishers
   for (const auto & topic : comp.topics.publishes) {
+    if (comp.source.rfind("peer:", 0) != 0) {
+      result.record_local_direction(topic, "publish");
+    }
     auto [_, inserted] = seen_topics.insert(topic);
     if (inserted) {
       result.topics.push_back({topic, "", "publish"});
@@ -1538,6 +2167,9 @@ void ThreadSafeEntityCache::collect_topics_from_component(uint32_t comp_slot,
 
   // Subscribers
   for (const auto & topic : comp.topics.subscribes) {
+    if (comp.source.rfind("peer:", 0) != 0) {
+      result.record_local_direction(topic, "subscribe");
+    }
     auto [_, inserted] = seen_topics.insert(topic);
     if (inserted) {
       result.topics.push_back({topic, "", "subscribe"});

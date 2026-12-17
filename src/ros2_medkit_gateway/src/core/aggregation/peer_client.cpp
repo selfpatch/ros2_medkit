@@ -29,11 +29,13 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "ros2_medkit_gateway/core/aggregation/peer_test_seams.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
+#include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
 
 namespace ros2_medkit_gateway {
@@ -179,6 +181,42 @@ class FetchBudget {
   size_t records_{0};
   size_t text_{0};
 };
+
+// A merged component keeps its local area, and a merged function may
+// acquire hosts. Only the original grouping can report an App's absence.
+void remember_peer_groups(PeerEntities & entities, FetchBudget & budget) {
+  std::unordered_map<std::string, const Area *> areas;
+  std::unordered_map<std::string, const Component *> components;
+  std::unordered_map<std::string, App *> apps;
+  for (const auto & area : entities.areas) {
+    areas.emplace(area.id, &area);
+  }
+  for (const auto & component : entities.components) {
+    components.emplace(component.id, &component);
+  }
+  for (auto & app : entities.apps) {
+    apps.emplace(app.id, &app);
+    const auto component = components.find(app.component_id);
+    if (component == components.end()) {
+      continue;
+    }
+    std::unordered_set<std::string> seen;
+    auto area = areas.find(component->second->area);
+    while (area != areas.end() && seen.insert(area->first).second) {
+      budget.take({1, area->first.size()});
+      app.peer_areas.push_back(area->first);
+      area = areas.find(area->second->parent_area_id);
+    }
+  }
+  for (const auto & function : entities.functions) {
+    for (const auto & host : function.hosts) {
+      if (const auto app = apps.find(host); app != apps.end()) {
+        budget.take({1, function.id.size()});
+        app->second->peer_functions.insert(function.id);
+      }
+    }
+  }
+}
 
 /**
  * @brief Percent-encode a query parameter key or value (RFC 3986)
@@ -420,6 +458,17 @@ Component parse_component(const nlohmann::json & j) {
   comp.id = j.value("id", "");
   comp.name = j.value("name", "");
   comp.description = description_of(j);
+  // An empty collection and one filtered down to zero items look identical
+  // in the app listings. Only the serving component knows which links it offers.
+  if (const auto caps = j.find("capabilities"); caps != j.end() && caps->is_array()) {
+    const auto offers = [&](const char * name) {
+      return std::any_of(caps->begin(), caps->end(), [name](const auto & cap) {
+        return cap.contains("name") && cap["name"] == name;
+      });
+    };
+    comp.peer_serves_data = offers("data");
+    comp.peer_serves_operations = offers("operations");
+  }
   if (j.contains("x-medkit") && j["x-medkit"].is_object()) {
     const auto & xm = j["x-medkit"];
     comp.namespace_path = ros2_field(xm, "namespace", "namespace");
@@ -584,7 +633,14 @@ void parse_operations_into(const nlohmann::json & j, App & app, FetchBudget & bu
       throw PeerFetchRefused("reports more than " + std::to_string(MAX_PEER_ENTRIES_PER_APP) + " operations for App '" +
                              app.id + "'");
     }
-    budget.take({1, name.size() + full_path.size() + type.size()});
+    // A hidden sibling can force the peer to address this operation by path.
+    // Keep only that fact, verified against the declared ROS path.
+    const auto id = item.find("id");
+    const bool by_path = id != item.end() && id->is_string() && *id != name && *id == http::path_item_id(full_path);
+    budget.take({1, name.size() + full_path.size() + type.size() + (by_path ? full_path.size() : 0u)});
+    if (by_path) {
+      app.peer_operation_paths.insert(full_path);
+    }
     if (is_action) {
       app.actions.push_back(ActionInfo{name, full_path, type, std::nullopt});
     } else {
@@ -1306,6 +1362,8 @@ void PeerClient::check_health() {
   bool full = false;
   // A failed check keeps the id: a fan-out still knows the peer on a visited path.
   if (healthy) {
+    root_operation_paths_.store(result->get_header_value("X-Medkit-Root-Operation-Paths") == "1",
+                                std::memory_order_relaxed);
     std::string instance_id;
     auto body = nlohmann::json::parse(result->body, nullptr, false);
     if (body.is_object() && body.contains("x-medkit-instance-id") && body["x-medkit-instance-id"].is_string()) {
@@ -1760,6 +1818,7 @@ tl::expected<PeerEntities, std::string> PeerClient::fetch_entities() try {
     entities.functions = std::move(func_list);
   }
 
+  remember_peer_groups(entities, budget);
   return entities;
 } catch (const nlohmann::json::exception & e) {
   return tl::unexpected<std::string>("Response from peer '" + name_ + "' could not be read: " + e.what());

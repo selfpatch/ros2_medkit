@@ -41,6 +41,7 @@
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/resource_switches.hpp"
+#include "ros2_medkit_gateway/dto/x_medkit.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 namespace ros2_medkit_gateway {
@@ -211,6 +212,10 @@ class HandlerContext {
     return auth_manager_;
   }
 
+  /// Both local and forwarded entity details must enforce the collection's
+  /// read policy before including the optional resource descriptions.
+  std::string described_collection(const http::TypedRequest & req) const;
+
   /// Get bulk data store (may be nullptr if not configured)
   BulkDataStore * bulk_data_store() const {
     return bulk_data_store_;
@@ -269,9 +274,15 @@ class HandlerContext {
    * no longer answers for, and when the peer does not answer with a detail.
    * @param entity Entity information (from get_entity_info)
    * @param auth_header Authorization value presented to the peer (empty to omit)
+   * @param peer_items Optional output for the owner's current OpenAPI items.
+   * @param resource_id Check availability for this individual resource document.
+   * @param resource Collection that the document describes.
    */
   std::optional<std::vector<std::string>> peer_capability_names(const EntityInfo & entity,
-                                                                const std::string & auth_header) const;
+                                                                const std::string & auth_header,
+                                                                dto::ResourceDescriptions * peer_items = nullptr,
+                                                                const std::string & resource_id = {},
+                                                                const std::string & resource = {}) const;
 
   /**
    * @brief Validate that entity supports a resource collection (typed variant).
@@ -388,13 +399,16 @@ class HandlerContext {
    *        caller learns which request could not be served.
    * @param forwarded_to When not null and kForwarded is returned, set to the
    *        peer route the request went to, read with the member it forwarded.
+   * @param expected_peer When supplied, refuse a change of owner between
+   *        resource lookup and dispatch. An empty name denotes a local member.
    * @return kServeLocally when the handler must carry on, kForwarded when the
-   *         peer's response is already on the wire, or a 504 ErrorInfo when the
-   *         member's gateway is silent.
+   *         peer's response is already on the wire, 404 when the owner changed
+   *         or 504 when the member's gateway is silent.
    */
-  http::Result<MemberDispatch> dispatch_to_member(const http::TypedRequest & req, const MemberRef & member,
-                                                  const std::string & member_resource_path, nlohmann::json error_params,
-                                                  PeerMemberRoute * forwarded_to = nullptr) const;
+  http::Result<MemberDispatch>
+  dispatch_to_member(const http::TypedRequest & req, const MemberRef & member, const std::string & member_resource_path,
+                     nlohmann::json error_params, PeerMemberRoute * forwarded_to = nullptr,
+                     const std::optional<std::string> & expected_peer = std::nullopt) const;
 
   /// The answer a forward of the current request put on the wire, as this
   /// gateway serves it. Nullptr when the framework installed no response sink.

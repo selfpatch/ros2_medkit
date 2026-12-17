@@ -45,7 +45,7 @@ from ros2_medkit_test_utils.constants import (
     get_test_port,
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
-from ros2_medkit_test_utils.entity_cache import run_while_cache_unchanged
+from ros2_medkit_test_utils.entity_cache import cache_generation
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
 
 PRIMARY_PORT = get_test_port(0)
@@ -431,6 +431,10 @@ class PostBeforeCacheRefreshTest(unittest.TestCase):
         def phase():
             cls.peer_proc = _spawn_action_server(PEER_DOMAIN_ID, PEER_NAMESPACE)
             _poll(listed_through_fan_out, 'peer operation listed on the Function', 90.0)
+            # The first live list legitimately records the peer's operation
+            # and advances the document generation. Guard only the requests
+            # whose behavior depends on an unchanged discovery snapshot.
+            before = cache_generation(PRIMARY_URL)
             got = {'item': requests.get(peer_item, timeout=20)}
             got['post'] = requests.post(
                 _executions_url(PRIMARY_URL, function_path, PEER_QUALIFIED),
@@ -441,7 +445,7 @@ class PostBeforeCacheRefreshTest(unittest.TestCase):
             got['unknown'] = requests.post(
                 _executions_url(PRIMARY_URL, function_path, f'{PEER_APP}:no_such_operation'),
                 json={'parameters': {}}, timeout=20)
-            return got
+            return before, got
 
         def back_to_the_phase():
             _terminate(cls.peer_proc)
@@ -452,7 +456,17 @@ class PostBeforeCacheRefreshTest(unittest.TestCase):
             _poll(local_cached, 'local operation held by the cache', 90.0)
             _poll(peer_not_held, 'aggregator cache drops the peer operation', 90.0)
 
-        cls.answers = run_while_cache_unchanged(PRIMARY_URL, phase, back_to_the_phase)
+        changes = []
+        for _ in range(5):
+            before, answers = phase()
+            after = cache_generation(PRIMARY_URL)
+            if before == after:
+                cls.answers = answers
+                break
+            changes.append((before, after))
+            back_to_the_phase()
+        else:
+            raise AssertionError(f'the cache changed during every run of the phase: {changes}')
 
     @classmethod
     def tearDownClass(cls):

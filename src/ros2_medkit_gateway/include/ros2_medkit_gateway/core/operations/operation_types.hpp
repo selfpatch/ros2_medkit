@@ -148,8 +148,9 @@ struct ForwardedGoalInfo {
   std::string member_id;  ///< The member the start was forwarded to.
   /// The type of that member: an App and a Component may share an id.
   SovdEntityType member_type{SovdEntityType::UNKNOWN};
-  std::string operation_name;  ///< Short name of the operation.
-  std::string action_path;     ///< ROS path of the action; empty when the start named none.
+  std::string operation_name;     ///< Short name of the operation.
+  std::string action_path;        ///< ROS path of the action; empty when the start named none.
+  std::string peer_operation_id;  ///< Item id the owner accepted when the goal started.
   /// Where the member is served on its peer: the peer's name, `apps` or
   /// `components`, and the member's id there. A runtime peer's App leaves this
   /// gateway's cache with its node, and its goal is still on that peer.

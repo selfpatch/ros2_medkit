@@ -91,6 +91,11 @@ class TopicDataProvider {
   // ---- Discovery / graph queries (synchronous, metadata only) ----
 
   [[nodiscard]] virtual std::optional<TopicInfo> get_topic_info(const std::string & topic) = 0;
+  /// A successful lookup may still find no topic. Providers with fallible
+  /// graph queries should preserve their errors for callers making that distinction.
+  [[nodiscard]] virtual tl::expected<std::optional<TopicInfo>, ErrorInfo> lookup_topic_info(const std::string & topic) {
+    return get_topic_info(topic);
+  }
   [[nodiscard]] virtual bool has_publishers(const std::string & topic) = 0;
   [[nodiscard]] virtual std::vector<TopicInfo> discover(const std::string & namespace_prefix) = 0;
   [[nodiscard]] virtual std::vector<TopicInfo> discover_all() = 0;

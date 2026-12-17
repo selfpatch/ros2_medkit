@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -40,41 +41,48 @@ namespace handlers {
 /// request for it goes to. Two collections reading it apart would list an item
 /// from one place and address it to another.
 ///
-/// The declared source rather than the routing table: a member whose gateway has
-/// gone quiet is retained under the same source, and a request for its items has
-/// to keep resolving to it in order to be answered "not responding" rather than
-/// sampled here and reported absent.
+/// A merged Component keeps its local declaration but its stamped route
+/// identifies the serving peer. A retained member whose gateway has gone
+/// quiet must still resolve to that peer to report "not responding".
 ///
 /// The member is looked up by its type: an App and a Component may share an id.
 inline std::string peer_source_of_member(const ThreadSafeEntityCache & cache, const MemberRef & member) {
-  static constexpr std::string_view kPeerPrefix = "peer:";
-  const auto peer_source = [](const std::string & source) {
-    return source.rfind(kPeerPrefix, 0) == 0 ? source : std::string{};
-  };
-  switch (member.type) {
-    case SovdEntityType::APP:
-      if (auto app = cache.get_app(member.id)) {
-        return peer_source(app->source);
-      }
-      return {};
-    case SovdEntityType::COMPONENT:
-      if (auto component = cache.get_component(member.id)) {
-        return peer_source(component->source);
-      }
-      return {};
-    case SovdEntityType::SERVER:
-    case SovdEntityType::AREA:
-    case SovdEntityType::FUNCTION:
-    case SovdEntityType::UNKNOWN:
-      return {};
-  }
-  return {};
+  const auto source = cache.get_member_status(member).source;
+  return source.rfind("peer:", 0) == 0 ? source : std::string{};
 }
 
 /// True for a member whose declaration reached this gateway from a peer, and so
 /// whose items another gateway serves.
 inline bool member_is_peer_contributed(const ThreadSafeEntityCache & cache, const MemberRef & member) {
   return !peer_source_of_member(cache, member).empty();
+}
+
+/// Only a complete grouping response can change the last confirmed state.
+/// Include empty replies: a peer may have withdrawn its last resource.
+inline PeerObservations complete_observations(const PeerCollectionChanges & request,
+                                              const std::unordered_set<std::string> & complete) {
+  PeerObservations observations;
+  for (const auto & peer : complete) {
+    observations.emplace(peer, request);
+  }
+  return observations;
+}
+
+inline PeerCollectionChanges * owner_observation(const ThreadSafeEntityCache & cache, const MemberRef & member,
+                                                 PeerObservations & observations, const MemberRef & group = {},
+                                                 PeerCollection collection = PeerCollection::Data) {
+  if (observations.empty()) {
+    return nullptr;
+  }
+  // X-Medkit-No-Fan-Out limits the grouping reply to that gateway's
+  // own graph. It cannot withdraw items it forwards to another peer.
+  // The merged grouping may include members the peer places elsewhere.
+  const auto status = cache.get_member_status(member, group, collection);
+  if (status.forwarded_by_peer || !status.in_peer_group || status.source.rfind("peer:", 0) != 0) {
+    return nullptr;
+  }
+  const auto it = observations.find(status.source.substr(5));
+  return it == observations.end() ? nullptr : &it->second;
 }
 
 /// Build a SOVD-shaped ErrorInfo. Empty `params` are dropped so the wire body

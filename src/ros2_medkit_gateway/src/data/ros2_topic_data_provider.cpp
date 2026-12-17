@@ -26,8 +26,11 @@
 #include <rclcpp/qos.hpp>
 #include <rclcpp/version.h>
 
+#include "ros2_medkit_gateway/core/exceptions.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
-#include "ros2_medkit_serialization/serialization_error.hpp"
+#include "ros2_medkit_gateway/core/http/type_support_error.hpp"
+#include "ros2_medkit_gateway/ros2/ros2_type_schema_provider.hpp"
+#include "ros2_medkit_gateway/ros2/transports/ros2_topic_transport.hpp"
 
 // Lock order (must be observed by every member function and helper):
 //   1. pool_mtx_
@@ -42,6 +45,52 @@
 namespace ros2_medkit_gateway {
 
 namespace {
+
+// A subscription from GET or a publisher retained after PUT can keep an
+// obsolete type in the graph. Prefer external publishers, then external
+// subscribers. Single-type topics need no extra graph query.
+TopicInfo resolve_topic(rclcpp::Node & node, const Ros2TopicDataProvider::Config & config, const std::string & topic,
+                        const std::vector<std::string> & types) {
+  TopicInfo info;
+  info.name = topic;
+  if (types.size() <= 1) {
+    info.type = types.empty() ? std::string{} : types.front();
+    info.publisher_count = node.count_publishers(topic);
+    info.subscriber_count = node.count_subscribers(topic);
+    return info;
+  }
+  const auto publishers = node.get_publishers_info_by_topic(topic);
+  const auto subscribers = node.get_subscriptions_info_by_topic(topic);
+  const auto external_type = [&](const auto & endpoints, const std::string & name, const std::string & ns) {
+    return std::find_if(types.begin(), types.end(), [&](const std::string & type) {
+      return std::any_of(endpoints.begin(), endpoints.end(), [&](const auto & endpoint) {
+        return (endpoint.node_name() != name || endpoint.node_namespace() != ns) && endpoint.topic_type() == type;
+      });
+    });
+  };
+  auto selected = external_type(publishers, config.gateway_name, config.gateway_namespace);
+  if (selected == types.end()) {
+    selected = external_type(subscribers, node.get_name(), node.get_namespace());
+  }
+  info.type = selected == types.end() ? types.front() : *selected;
+  // A stale PUT publisher cannot supply a sample for another type.
+  const auto matches = [&](const auto & endpoint) {
+    return endpoint.topic_type() == info.type;
+  };
+  info.publisher_count = static_cast<std::size_t>(std::count_if(publishers.begin(), publishers.end(), matches));
+  info.subscriber_count = static_cast<std::size_t>(std::count_if(subscribers.begin(), subscribers.end(), matches));
+  return info;
+}
+
+void retain_type(std::vector<TopicEndpoint> & endpoints, const std::string & type) {
+  if (!type.empty()) {
+    endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(),
+                                   [&](const auto & endpoint) {
+                                     return endpoint.topic_type != type;
+                                   }),
+                    endpoints.end());
+  }
+}
 
 std::string reliability_to_string(rclcpp::ReliabilityPolicy policy) {
   switch (policy) {
@@ -152,6 +201,16 @@ Ros2TopicDataProvider::Ros2TopicDataProvider(std::shared_ptr<ros2_common::Ros2Su
     on_graph_change();
   });
 
+  // The graph listener on the subscription node need not see the main
+  // node release its own publisher. Check delayed retirements even when
+  // idle subscription eviction is disabled. Never capture the provider.
+  if (!cfg_.write_transport.expired()) {
+    retirement_timer_ = exec_->node()->create_wall_timer(std::chrono::seconds(1), [weak = cfg_.write_transport] {
+      if (auto transport = weak.lock()) {
+        transport->reap_retired_publishers();
+      }
+    });
+  }
   if (cfg_.idle_sweep_tick.count() > 0 && cfg_.idle_safety_net.count() > 0) {
     // Capture `alive_` alongside `this` for the same reason the graph callback
     // does: timer->cancel() does not wait for in-flight callbacks, so a
@@ -175,6 +234,10 @@ Ros2TopicDataProvider::~Ros2TopicDataProvider() {
   // callback tasks sitting on the worker queue will observe this and no-op
   // instead of dereferencing `this` through the shared alive flag.
   alive_->store(false, std::memory_order_release);
+  if (retirement_timer_) {
+    retirement_timer_->cancel();
+    retirement_timer_.reset();
+  }
   if (idle_sweep_timer_) {
     idle_sweep_timer_->cancel();
     idle_sweep_timer_.reset();
@@ -198,18 +261,13 @@ Ros2TopicDataProvider::~Ros2TopicDataProvider() {
   }
   for (auto & [topic, entry] : taken) {
     (void)topic;
-    entry->shutdown.store(true, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> bl(entry->buf_mtx);
-      entry->buf_cv.notify_all();
-    }
-    entry->slot.reset();
+    entry->retire();
   }
 }
 
 // ---- Sampling ---------------------------------------------------------------
 
-rclcpp::QoS Ros2TopicDataProvider::qos_for(const std::string & topic) const {
+rclcpp::QoS Ros2TopicDataProvider::qos_for(const std::string & topic, const std::string & type) const {
   // Derive a subscriber QoS that is compatible with the topic's publishers.
   // - If any publisher is Reliable, use Reliable (best-effort would still
   //   connect but is narrower on delivery semantics).
@@ -243,6 +301,9 @@ rclcpp::QoS Ros2TopicDataProvider::qos_for(const std::string & topic) const {
   bool mixed_lifespan = false;
   bool mixed_liveliness = false;
   for (const auto & pub : pubs) {
+    if (pub.topic_type() != type) {
+      continue;
+    }
     const auto & q = pub.qos_profile();
     if (q.reliability() == rclcpp::ReliabilityPolicy::Reliable) {
       any_reliable = true;
@@ -315,6 +376,101 @@ rclcpp::QoS Ros2TopicDataProvider::qos_for(const std::string & topic) const {
   return qos;
 }
 
+Ros2TopicDataProvider::TopicTransition::TopicTransition(Ros2TopicDataProvider & provider, const std::string & name)
+  : owner(provider), topic(name) {
+  std::unique_lock<std::mutex> lock(owner.pool_mtx_);
+  owner.transition_cv_.wait(lock, [&] {
+    return owner.transitions_.count(topic) == 0;
+  });
+  ++owner.transitions_[topic];
+}
+
+Ros2TopicDataProvider::TopicTransition::~TopicTransition() {
+  owner.finish_transition(topic);
+}
+
+void Ros2TopicDataProvider::finish_transition(const std::string & topic) {
+  {
+    std::lock_guard<std::mutex> lock(pool_mtx_);
+    if (--transitions_.at(topic) == 0) {
+      transitions_.erase(topic);
+    }
+  }
+  transition_cv_.notify_all();
+}
+
+Ros2TopicDataProvider::WriteTargets Ros2TopicDataProvider::prepare_write(const std::string & topic,
+                                                                         const std::string & type) {
+  // The graph outlives the LRU entry. Neither our retained publisher nor
+  // our sampling subscription is evidence for an old PUT's type.
+  const auto node = exec_->node();
+  const auto subs = node->get_subscriptions_info_by_topic(topic);
+  const auto external_reader = [&](const auto & sub) {
+    return sub.node_name() != node->get_name() || sub.node_namespace() != node->get_namespace();
+  };
+  WriteTargets targets;
+  for (const auto & sub : subs) {
+    if (sub.topic_type() == type && external_reader(sub)) {
+      targets.readers.push_back(sub.qos_profile());
+    }
+  }
+  if (targets.readers.empty()) {
+    const auto pubs = node->get_publishers_info_by_topic(topic);
+    const auto external = [&](const auto & pub) {
+      return pub.node_name() != cfg_.gateway_name || pub.node_namespace() != cfg_.gateway_namespace;
+    };
+    if ((std::any_of(pubs.begin(), pubs.end(), external) || std::any_of(subs.begin(), subs.end(), external_reader)) &&
+        std::none_of(pubs.begin(), pubs.end(), [&](const auto & pub) {
+          return external(pub) && pub.topic_type() == type;
+        })) {
+      throw InvalidMessageDataException("Write type conflicts with the active endpoints",
+                                        {{{"field", "type"}, {"message", "No matching external endpoint"}}});
+    }
+  }
+  std::shared_ptr<PoolEntry> reader;
+  {
+    std::unique_lock<std::mutex> lock(pool_mtx_);
+    transition_cv_.wait(lock, [&] {
+      return transitions_.at(topic) == 1;
+    });
+    const auto it = pool_.find(topic);
+    targets.sampled = it != pool_.end();
+    if (!targets.sampled || it->second->cached_type == type) {
+      return targets;
+    }
+    reader = std::move(it->second);
+    pool_.erase(it);
+    lru_order_.erase(lru_pos_.at(topic));
+    lru_pos_.erase(topic);
+    type_change_events_.fetch_add(1, std::memory_order_relaxed);
+    evictions_total_.fetch_add(1, std::memory_order_relaxed);
+  }
+  reader->retire();
+  return targets;
+}
+
+size_t Ros2TopicDataProvider::internal_matches(const std::string & topic, const std::string & type,
+                                               const rclcpp::QoS & offered) const {
+  const auto node = exec_->node();
+  const auto subs = node->get_subscriptions_info_by_topic(topic);
+  return static_cast<size_t>(std::count_if(subs.begin(), subs.end(), [&](const auto & sub) {
+    return sub.node_name() == node->get_name() && sub.node_namespace() == node->get_namespace() &&
+           sub.topic_type() == type &&
+           rclcpp::qos_check_compatible(offered, sub.qos_profile()).compatibility != rclcpp::QoSCompatibility::Error;
+  }));
+}
+
+void Ros2TopicDataProvider::PoolEntry::retire() {
+  shutdown.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> bl(buf_mtx);
+    buf_cv.notify_all();
+  }
+  // A reader may still hold the buffer. Release the incompatible DDS slot
+  // now, outside both pool and buffer locks, before the next creation.
+  slot.reset();
+}
+
 tl::expected<TopicSampleResult, ErrorInfo> Ros2TopicDataProvider::sample(const std::string & topic,
                                                                          std::chrono::milliseconds timeout) {
   if (shutdown_.load(std::memory_order_acquire)) {
@@ -322,7 +478,11 @@ tl::expected<TopicSampleResult, ErrorInfo> Ros2TopicDataProvider::sample(const s
         ErrorInfo{ERR_X_MEDKIT_GATEWAY_SHUTDOWN, "gateway shutting down", 503, nlohmann::json::object()});
   }
 
-  auto info = get_topic_info(topic);
+  auto lookup = lookup_topic_info(topic);
+  if (!lookup) {
+    return tl::unexpected(lookup.error());
+  }
+  auto info = std::move(*lookup);
   TopicSampleResult result;
   result.topic_name = topic;
   result.timestamp_ns = now_ns_epoch();
@@ -330,35 +490,97 @@ tl::expected<TopicSampleResult, ErrorInfo> Ros2TopicDataProvider::sample(const s
     result.has_data = false;
     return result;
   }
+  // The graph listener can lag the read. Retire a stale slot even when
+  // the replacement is subscriber-only or has no local type support.
+  std::shared_ptr<PoolEntry> entry;
+  std::shared_ptr<PoolEntry> evicted;
+  std::optional<TopicTransition> transition;
+  bool needs_slot_change = info->publisher_count > 0;
+  auto find_entry = [&] {
+    std::unique_lock<std::mutex> lk(pool_mtx_);
+    if (transition) {
+      transition_cv_.wait(lk, [&] {
+        return transitions_.at(topic) == 1;
+      });
+    }
+    auto it = pool_.find(topic);
+    if (it != pool_.end()) {
+      const auto pos = lru_pos_.at(topic);
+      if (it->second->cached_type == info->type) {
+        entry = it->second;
+        lru_order_.splice(lru_order_.begin(), lru_order_, pos);
+      } else if (transition) {
+        evicted = std::move(it->second);
+        pool_.erase(it);
+        lru_order_.erase(pos);
+        lru_pos_.erase(topic);
+        type_change_events_.fetch_add(1, std::memory_order_relaxed);
+        evictions_total_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        needs_slot_change = true;
+      }
+    }
+  };
+  find_entry();
+  if (!entry && needs_slot_change) {
+    // Another reader may have completed a replacement since our first
+    // graph lookup, even if the change lock is already free again.
+    transition.emplace(*this, topic);
+    auto live = lookup_topic_info(topic);
+    if (!live) {
+      return tl::unexpected(live.error());
+    }
+    info = std::move(*live);
+    if (!info) {
+      result.has_data = false;
+      return result;
+    }
+    find_entry();
+  }
+  if (evicted) {
+    evicted->retire();
+    evicted.reset();
+  }
+  auto unsupported = [this, &topic](const std::string & type) {
+    bool first_seen = false;
+    {
+      std::lock_guard<std::mutex> lk(unsupported_types_mtx_);
+      if (unsupported_types_.size() < kMaxUnsupportedTypes) {
+        first_seen = unsupported_types_.insert(type).second;
+      }
+    }
+    if (first_seen) {
+      RCLCPP_WARN(exec_->node()->get_logger(), "Missing type support for '%s' on '%s'", type.c_str(), topic.c_str());
+    }
+    return tl::unexpected(type_support_error(type));
+  };
+  // Check the graph type selected for this read, even for a subscriber-only
+  // topic. Without introspection there is no metadata template to return.
+  try {
+    if (!ros2::has_type_support(info->type, TypeUse::Message)) {
+      return unsupported(info->type);
+    }
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(exec_->node()->get_logger(), "Type lookup failed on '%s': %s", topic.c_str(), e.what());
+    return tl::unexpected(ErrorInfo{ERR_INTERNAL_ERROR, "Failed to load topic type support", 500});
+  }
   result.message_type = info->type;
   result.publisher_count = info->publisher_count;
   result.subscriber_count = info->subscriber_count;
   result.publishers = get_topic_publishers(topic);
   result.subscribers = get_topic_subscribers(topic);
+  retain_type(result.publishers, result.message_type);
+  retain_type(result.subscribers, result.message_type);
 
   if (info->publisher_count == 0) {
     result.has_data = false;
     return result;
   }
 
-  // Phase 1: look up existing pool entry; on hit, promote to MRU.
-  std::shared_ptr<PoolEntry> entry;
-  {
-    std::lock_guard<std::mutex> lk(pool_mtx_);
-    auto it = pool_.find(topic);
-    if (it != pool_.end()) {
-      entry = it->second;
-      auto pos_it = lru_pos_.find(topic);
-      if (pos_it != lru_pos_.end()) {
-        lru_order_.splice(lru_order_.begin(), lru_order_, pos_it->second);
-      }
-    }
-  }
-
   if (entry) {
     pool_hits_.fetch_add(1, std::memory_order_relaxed);
   } else {
-    // Phase 2: build entry + callback, create slot outside pool_mtx_.
+    // Build the callback and create the slot outside pool_mtx_.
     auto new_entry = std::make_shared<PoolEntry>();
     new_entry->topic = topic;
     new_entry->cached_type = info->type;
@@ -376,54 +598,51 @@ tl::expected<TopicSampleResult, ErrorInfo> Ros2TopicDataProvider::sample(const s
       e->buf_cv.notify_all();
     };
 
-    auto slot_or_err = ros2_common::Ros2SubscriptionSlot::create_generic(*exec_, topic, info->type, qos_for(topic), cb);
+    // Fast DDS cannot create a reader of another type while a PUT writer
+    // for the previous type is retained on this participant.
+    try {
+      if (auto transport = cfg_.write_transport.lock()) {
+        transport->retire_incompatible_publisher(topic, info->type);
+      }
+    } catch (const std::exception & e) {
+      return tl::unexpected(ErrorInfo{ERR_X_MEDKIT_SUBSCRIBE_FAILED, e.what(), 500});
+    }
+    auto slot_or_err =
+        ros2_common::Ros2SubscriptionSlot::create_generic(*exec_, topic, info->type, qos_for(topic, info->type), cb);
     if (!slot_or_err) {
       return tl::unexpected(
           ErrorInfo{ERR_X_MEDKIT_SUBSCRIBE_FAILED, slot_or_err.error(), 500, nlohmann::json::object()});
     }
     new_entry->slot = std::move(*slot_or_err);
 
-    // Phase 3: insert. Drop ours if another thread raced us; otherwise evict
-    // the LRU entry when the pool is already at cap.
-    std::shared_ptr<PoolEntry> evicted;
+    // No other caller can create an endpoint on this topic until release.
     {
       std::lock_guard<std::mutex> lk(pool_mtx_);
-      auto it = pool_.find(topic);
-      if (it != pool_.end()) {
-        entry = it->second;
-        auto pos_it = lru_pos_.find(topic);
-        if (pos_it != lru_pos_.end()) {
-          lru_order_.splice(lru_order_.begin(), lru_order_, pos_it->second);
+      if (pool_.size() >= cfg_.max_pool_size && !lru_order_.empty()) {
+        const std::string lru_topic = lru_order_.back();
+        lru_order_.pop_back();
+        auto lru_it = pool_.find(lru_topic);
+        if (lru_it != pool_.end()) {
+          evicted = lru_it->second;
+          ++transitions_[lru_topic];
+          pool_.erase(lru_it);
         }
-      } else {
-        if (pool_.size() >= cfg_.max_pool_size && !lru_order_.empty()) {
-          const std::string lru_topic = lru_order_.back();
-          lru_order_.pop_back();
-          auto lru_it = pool_.find(lru_topic);
-          if (lru_it != pool_.end()) {
-            evicted = lru_it->second;
-            pool_.erase(lru_it);
-          }
-          lru_pos_.erase(lru_topic);
-          evictions_total_.fetch_add(1, std::memory_order_relaxed);
-        }
-        pool_[topic] = new_entry;
-        lru_order_.push_front(topic);
-        lru_pos_[topic] = lru_order_.begin();
-        entry = new_entry;
+        lru_pos_.erase(lru_topic);
+        evictions_total_.fetch_add(1, std::memory_order_relaxed);
       }
+      pool_[topic] = new_entry;
+      lru_order_.push_front(topic);
+      lru_pos_[topic] = lru_order_.begin();
+      entry = new_entry;
     }
     pool_misses_.fetch_add(1, std::memory_order_relaxed);
     if (evicted) {
-      // Drop the evicted entry outside the lock; its slot destructor posts to
-      // the worker (or takes the shutdown fast path).
-      evicted->shutdown.store(true, std::memory_order_release);
-      std::lock_guard<std::mutex> bl(evicted->buf_mtx);
-      evicted->buf_cv.notify_all();
+      evicted->retire();
+      finish_transition(evicted->topic);
     }
   }
+  transition.reset();
 
-  // Phase 5: wait for latest message on the per-entry CV.
   std::unique_lock<std::mutex> bl(entry->buf_mtx);
   entry->last_sample_time = std::chrono::steady_clock::now();
   const bool cold = !entry->latest.has_value();
@@ -479,48 +698,23 @@ tl::expected<TopicSampleResult, ErrorInfo> Ros2TopicDataProvider::sample(const s
 
   rclcpp::SerializedMessage serialized_copy = *entry->latest;
   const std::int64_t msg_ns = entry->latest_ns;
-  const std::string type_name = entry->cached_type.empty() ? info->type : entry->cached_type;
   bl.unlock();
 
   if (!serializer_) {
     result.has_data = false;
     return result;
   }
-  {
-    std::lock_guard<std::mutex> lk(unsupported_types_mtx_);
-    if (unsupported_types_.count(type_name) != 0) {
-      result.has_data = false;
-      return result;
-    }
-  }
   try {
-    result.data = serializer_->deserialize(type_name, serialized_copy);
+    result.data = serializer_->deserialize(result.message_type, serialized_copy);
     result.has_data = true;
     if (msg_ns != 0) {
       result.timestamp_ns = msg_ns;
     }
-  } catch (const ros2_medkit_serialization::TypeNotFoundError & e) {
-    bool first_seen = false;
-    {
-      std::lock_guard<std::mutex> lk(unsupported_types_mtx_);
-      // Cap the cache: past the bound stop tracking (and stop warning) rather
-      // than grow memory without limit on a graph with many unknown types.
-      if (unsupported_types_.size() < kMaxUnsupportedTypes) {
-        first_seen = unsupported_types_.insert(type_name).second;
-      }
-    }
-    if (first_seen) {
-      RCLCPP_WARN(exec_->node()->get_logger(),
-                  "Unknown type '%s' for topic '%s': %s (skipping further samples of this type)", type_name.c_str(),
-                  topic.c_str(), e.what());
-    }
-    result.has_data = false;
-  } catch (const ros2_medkit_serialization::SerializationError & e) {
-    RCLCPP_WARN(exec_->node()->get_logger(), "Deserialize failed on '%s': %s", topic.c_str(), e.what());
-    result.has_data = false;
   } catch (const std::exception & e) {
-    RCLCPP_WARN(exec_->node()->get_logger(), "Exception processing '%s': %s", topic.c_str(), e.what());
-    result.has_data = false;
+    // Introspection succeeded. A later loader or decoding failure is a
+    // gateway error, even when the serializer wraps it as TypeNotFoundError.
+    RCLCPP_WARN(exec_->node()->get_logger(), "Deserialize failed on '%s': %s", topic.c_str(), e.what());
+    return tl::unexpected(ErrorInfo{ERR_INTERNAL_ERROR, "Failed to decode topic sample", 500});
   }
   return result;
 }
@@ -596,6 +790,12 @@ void Ros2TopicDataProvider::on_graph_change() {
   std::map<std::string, std::vector<std::string>> current;
   try {
     current = exec_->node()->get_topic_names_and_types();
+    // Resolve ambiguous names just as sample() does, before taking pool_mtx_.
+    for (auto & [topic, types] : current) {
+      if (types.size() > 1) {
+        types = {resolve_topic(*exec_->node(), cfg_, topic, types).type};
+      }
+    }
   } catch (const std::runtime_error &) {
     return;
   }
@@ -609,6 +809,7 @@ void Ros2TopicDataProvider::on_graph_change() {
       const bool gone = (graph_it == current.end());
       const bool type_changed = (!gone && !graph_it->second.empty() && graph_it->second[0] != it->second->cached_type);
       if (gone || type_changed) {
+        ++transitions_[topic];
         if (type_changed) {
           type_change_events_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -628,11 +829,9 @@ void Ros2TopicDataProvider::on_graph_change() {
   // Release slots outside pool_mtx_ so the slot destructor's run_sync does not
   // deadlock against any sample() thread waiting on pool_mtx_.
   for (auto & entry : to_drop) {
-    entry->shutdown.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> bl(entry->buf_mtx);
-    entry->buf_cv.notify_all();
+    entry->retire();
+    finish_transition(entry->topic);
   }
-  // shared_ptrs go out of scope here, triggering slot destruction.
 }
 
 void Ros2TopicDataProvider::sweep_idle_entries() {
@@ -661,6 +860,7 @@ void Ros2TopicDataProvider::sweep_idle_entries() {
         last_sample = it->second->last_sample_time;
       }
       if (now - last_sample >= threshold) {
+        ++transitions_[topic];
         to_drop.push_back(it->second);
         it = pool_.erase(it);
         auto pos_it = lru_pos_.find(topic);
@@ -675,9 +875,8 @@ void Ros2TopicDataProvider::sweep_idle_entries() {
     }
   }
   for (auto & entry : to_drop) {
-    entry->shutdown.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> bl(entry->buf_mtx);
-    entry->buf_cv.notify_all();
+    entry->retire();
+    finish_transition(entry->topic);
   }
 }
 
@@ -688,38 +887,36 @@ void Ros2TopicDataProvider::sweep_idle_entries() {
 // late HTTP discovery calls that race SIGINT. Callers already tolerate empty
 // results, so swallow the throw rather than aborting the teardown path.
 std::optional<TopicInfo> Ros2TopicDataProvider::get_topic_info(const std::string & topic) {
+  auto lookup = lookup_topic_info(topic);
+  return lookup ? std::move(*lookup) : std::nullopt;
+}
+
+tl::expected<std::optional<TopicInfo>, ErrorInfo> Ros2TopicDataProvider::lookup_topic_info(const std::string & topic) {
+  if (!exec_->node()->get_node_base_interface()->get_context()->is_valid()) {
+    return tl::unexpected(ErrorInfo{ERR_X_MEDKIT_GATEWAY_SHUTDOWN, "gateway shutting down", 503});
+  }
   std::map<std::string, std::vector<std::string>> topic_names_and_types;
   try {
     topic_names_and_types = exec_->node()->get_topic_names_and_types();
   } catch (const std::runtime_error & ex) {
-    RCLCPP_DEBUG(exec_->node()->get_logger(), "get_topic_names_and_types threw during shutdown: %s", ex.what());
-    return std::nullopt;
+    RCLCPP_DEBUG(exec_->node()->get_logger(), "Topic lookup failed: %s", ex.what());
+    return tl::unexpected(ErrorInfo{ERR_INTERNAL_ERROR, "Failed to query the ROS graph", 500});
   }
   auto it = topic_names_and_types.find(topic);
   if (it == topic_names_and_types.end()) {
     return std::nullopt;
   }
-  TopicInfo info;
-  info.name = topic;
-  if (!it->second.empty()) {
-    info.type = it->second[0];
-  }
   try {
-    info.publisher_count = exec_->node()->count_publishers(topic);
-    info.subscriber_count = exec_->node()->count_subscribers(topic);
+    return resolve_topic(*exec_->node(), cfg_, topic, it->second);
   } catch (const std::runtime_error & ex) {
-    RCLCPP_DEBUG(exec_->node()->get_logger(), "count_{publishers,subscribers} threw during shutdown: %s", ex.what());
+    RCLCPP_DEBUG(exec_->node()->get_logger(), "Endpoint count failed: %s", ex.what());
+    return tl::unexpected(ErrorInfo{ERR_INTERNAL_ERROR, "Failed to query the ROS graph", 500});
   }
-  return info;
 }
 
 bool Ros2TopicDataProvider::has_publishers(const std::string & topic) {
-  try {
-    return exec_->node()->count_publishers(topic) > 0;
-  } catch (const std::runtime_error & ex) {
-    RCLCPP_DEBUG(exec_->node()->get_logger(), "count_publishers threw during shutdown: %s", ex.what());
-    return false;
-  }
+  const auto info = get_topic_info(topic);
+  return info && info->publisher_count > 0;
 }
 
 std::vector<TopicInfo> Ros2TopicDataProvider::discover_all() {
@@ -734,13 +931,8 @@ std::vector<TopicInfo> Ros2TopicDataProvider::discover_all() {
   result.reserve(topic_names_and_types.size());
   for (const auto & [topic_name, types] : topic_names_and_types) {
     TopicInfo info;
-    info.name = topic_name;
-    if (!types.empty()) {
-      info.type = types[0];
-    }
     try {
-      info.publisher_count = exec_->node()->count_publishers(topic_name);
-      info.subscriber_count = exec_->node()->count_subscribers(topic_name);
+      info = resolve_topic(*exec_->node(), cfg_, topic_name, types);
     } catch (const std::runtime_error & ex) {
       RCLCPP_DEBUG(exec_->node()->get_logger(), "count_{publishers,subscribers} threw on '%s': %s", topic_name.c_str(),
                    ex.what());
@@ -810,14 +1002,8 @@ std::vector<TopicEndpoint> Ros2TopicDataProvider::get_topic_subscribers(const st
 TopicConnection Ros2TopicDataProvider::get_topic_connection(const std::string & topic) {
   TopicConnection conn;
   conn.topic_name = topic;
-  try {
-    auto topic_names_and_types = exec_->node()->get_topic_names_and_types();
-    auto it = topic_names_and_types.find(topic);
-    if (it != topic_names_and_types.end() && !it->second.empty()) {
-      conn.topic_type = it->second[0];
-    }
-  } catch (const std::runtime_error & ex) {
-    RCLCPP_DEBUG(exec_->node()->get_logger(), "get_topic_names_and_types threw during shutdown: %s", ex.what());
+  if (const auto info = get_topic_info(topic)) {
+    conn.topic_type = info->type;
   }
   conn.publishers = get_topic_publishers(topic);
   conn.subscribers = get_topic_subscribers(topic);
