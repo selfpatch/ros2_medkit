@@ -67,6 +67,52 @@ def wait_observed(node, fqn, predicate, timeout):
     return False
 
 
+def participant_listed(node, participant_gid):
+    """Whether `node`'s graph still has the participant with GID `participant_gid` (hex).
+
+    rclpy lists no participants, so this looks for the participant's own
+    ``ros_discovery_info`` writer: every participant has one, it lives until the
+    participant is destroyed, and its endpoint GID starts with the participant's
+    12-byte GUID prefix.
+    """
+    prefix = participant_gid[:24]
+    return any(
+        bytes(info.endpoint_gid[:12]).hex() == prefix
+        for info in node.get_publishers_info_by_topic('ros_discovery_info', no_mangle=True))
+
+
+def wait_participant_listed(node, participant_gid, timeout):
+    """Wait until `node`'s graph lists the participant; return whether it does.
+
+    GET /apps listing a node shows the gateway discovered it, not this process: under
+    sanitizers this process can see the participant seconds later.
+    """
+    deadline = time.monotonic() + timeout
+    while not participant_listed(node, participant_gid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return participant_listed(node, participant_gid)
+
+
+def wait_departed(node, fqns, timeout, participant_gid):
+    """Wait until `node`'s graph lists neither `fqns` nor their participant; return what is left.
+
+    A late discovery sample must reach a graph after the participant's departure did. One
+    that arrives first is filed under the participant that is still there, and the departure
+    then drops it with the rest, so that graph never shows the leftover. The nodes going
+    missing is not enough: the fixture destroys its node before its context, so the node
+    removal can arrive while the participant is still known.
+    """
+    deadline = time.monotonic() + timeout
+    for fqn in fqns:
+        wait_observed(node, fqn, lambda enclaves: not enclaves, deadline - time.monotonic())
+    while participant_listed(node, participant_gid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    left = [fqn for fqn in fqns if observed_enclaves(node, fqn)]
+    if participant_listed(node, participant_gid):
+        left.append(f'participant {participant_gid}')
+    return left
+
+
 def stop_process(proc, timeout):
     """SIGTERM `proc` and wait for it, killing it if it outlives `timeout`."""
     if proc is None or proc.poll() is not None:
@@ -116,7 +162,27 @@ class _FixtureProcess:
         self.proc.stdin.flush()
 
     def output(self):
-        return ''.join(self._output)
+        """Return what the process printed, then whether it runs and where its threads wait."""
+        return f"{''.join(self._output) or '(no output)'}\n[ghost_node_injector {self.status()}]"
+
+    def status(self):
+        """Return the exit code, or each thread's name, state and kernel wait channel."""
+        code = self.proc.poll()
+        if code is not None:
+            return f'exited with code {code}'
+        threads = []
+        task_dir = f'/proc/{self.proc.pid}/task'
+        try:
+            for tid in sorted(os.listdir(task_dir), key=int):
+                with open(f'{task_dir}/{tid}/stat') as stat:
+                    name_end = stat.read().rpartition(')')
+                name = name_end[0].partition('(')[2]
+                state = name_end[2].split()[0]
+                with open(f'{task_dir}/{tid}/wchan') as wchan:
+                    threads.append(f'{name}:{state}:{wchan.read().strip() or "-"}')
+        except OSError as error:
+            threads.append(f'({error})')
+        return f'runs, pid {self.proc.pid}, threads {" ".join(threads)}'
 
     def stop(self, timeout=30.0):
         stop_process(self.proc, timeout)
@@ -162,14 +228,19 @@ class LeftoverNode(_FixtureProcess):
         super().__init__(args, env)
         self.fqn = fqn
         self.announce = announce
+        self.participant_gid = None
 
     def announced_fqns(self):
         return [f'{self.fqn}_{index:05d}' for index in range(self.announce)]
 
     def wait_ready(self, timeout):
         """Whether the node runs and its participant's discovery message was captured."""
-        match = self.wait_line(r'ghost_node_injector: leftover_ready participant_gid=', timeout)
-        return match is not None
+        match = self.wait_line(r'ghost_node_injector: leftover_ready participant_gid=([0-9a-f]+)',
+                               timeout)
+        if match is None:
+            return False
+        self.participant_gid = match.group(1)
+        return True
 
     def announce_nodes(self, timeout):
         """Publish the announced nodes; whether every matched reader acknowledged them."""
