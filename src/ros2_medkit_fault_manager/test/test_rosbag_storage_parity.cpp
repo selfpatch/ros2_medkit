@@ -431,6 +431,32 @@ TYPED_TEST(RosbagRetentionParityTest, SharedCapLoserCreatesOnePendingRecording) 
             future_a.size_bytes + future_b.size_bytes + loser_b.size_bytes);
 }
 
+TYPED_TEST(RosbagRetentionParityTest, PendingCapLoserCannotReplaceAnEarlierRemoval) {
+  const auto original = this->row("REUSE", "fault_REUSE_1", 1000);
+  seed_rosbag_rows(*this->storage_, {original});
+  RosbagChangeSet release;
+  release.defer_removal = true;
+  release.remove.push_back({original.fault_code, original.file_path});
+  EXPECT_EQ(this->storage_->apply_rosbag_changes(release).orphaned_paths, std::vector<std::string>{original.file_path});
+  this->storage_->set_rosbag_removal_progress(original.file_path, "saved-progress");
+
+  auto replacement = original;
+  replacement.created_at_ns = 2000;
+  replacement.size_bytes = 4096;
+  RosbagChangeSet reuse;
+  reuse.defer_removal = true;
+  reuse.pending_insert.push_back(replacement);
+  EXPECT_THROW(this->storage_->apply_rosbag_changes(reuse), std::exception);
+
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, original.file_path);
+  EXPECT_EQ(pending.front().size_bytes, original.size_bytes);
+  EXPECT_EQ(pending.front().removal_progress, "saved-progress");
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), original.size_bytes);
+  EXPECT_TRUE(std::filesystem::exists(original.file_path));
+}
+
 TYPED_TEST(RosbagRetentionParityTest, ZeroMeansUnlimited) {
   this->use_retention(this->cap(0));
   for (int i = 1; i <= 6; ++i) {

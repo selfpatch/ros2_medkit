@@ -610,6 +610,14 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
   check_rosbag_change_set(changes);
   std::lock_guard<std::mutex> lock(mutex_);
 
+  for (const auto & in : changes.pending_insert) {
+    if (std::any_of(pending_removals_.begin(), pending_removals_.end(), [&in](const auto & row) {
+          return row.file_path == in.file_path;
+        })) {
+      throw std::runtime_error("Rosbag removal already pending for " + in.file_path);
+    }
+  }
+
   // Built beside the live vector and swapped in, so a throw leaves the rows as they were.
   auto updated = rosbag_files_;
   auto pending = pending_removals_;

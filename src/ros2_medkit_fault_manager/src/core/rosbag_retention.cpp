@@ -533,11 +533,7 @@ bool RosbagRetention::apply_store(const RosbagChangeSet & changes,
     return false;
   }
 
-  std::set<std::string> inserted_paths;
-  for (const auto & row : changes.insert) {
-    inserted_paths.insert(row.file_path);
-  }
-  outcome.new_rows_stored = !inserted_paths.empty();
+  outcome.new_rows_stored = !changes.insert.empty();
   return true;
 }
 

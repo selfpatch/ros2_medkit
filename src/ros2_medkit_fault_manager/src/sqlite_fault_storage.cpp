@@ -1482,6 +1482,13 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
         throw std::runtime_error("Rosbag removal pending for " + in.file_path);
       }
     }
+    for (const auto & in : changes.pending_insert) {
+      SqliteStatement pending(db_, "SELECT 1 FROM rosbag_files WHERE file_path = ? AND removal_pending <> ''");
+      pending.bind_text(1, in.file_path);
+      if (pending.step_row()) {
+        throw std::runtime_error("Rosbag removal already pending for " + in.file_path);
+      }
+    }
     for (const auto & link : changes.remove) {
       SqliteStatement del(
           db_, changes.defer_removal
@@ -1546,10 +1553,13 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       if (path_referenced(in.file_path)) {
         continue;
       }
-      candidates.insert(in.file_path);
+      const bool released_here = candidates.count(in.file_path) != 0;
       SqliteStatement existing(db_, "SELECT 1 FROM rosbag_files WHERE file_path = ? AND removal_pending <> ''");
       existing.bind_text(1, in.file_path);
       if (existing.step_row()) {
+        if (!released_here) {
+          throw std::runtime_error("Rosbag removal already pending for " + in.file_path);
+        }
         SqliteStatement refresh(db_,
                                 "UPDATE rosbag_files SET size_bytes = max(size_bytes, ?) "
                                 "WHERE file_path = ? AND removal_pending <> ''");
@@ -1558,6 +1568,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
         if (refresh.step() != SQLITE_DONE) {
           throw std::runtime_error(std::string("Failed to refresh pending rosbag size: ") + sqlite3_errmsg(db_));
         }
+        candidates.insert(in.file_path);
         continue;
       }
       const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
@@ -1577,6 +1588,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       if (stmt.step() != SQLITE_DONE) {
         throw std::runtime_error(std::string("Failed to store pending rosbag file: ") + sqlite3_errmsg(db_));
       }
+      candidates.insert(in.file_path);
     }
     // A failed check throws: the change set rolls back and no path is reported orphaned.
     for (const auto & path : candidates) {

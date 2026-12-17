@@ -686,7 +686,9 @@ For retention, ``defer_removal`` makes release of the last live links a transiti
 removal. SQLite and PostgreSQL add ``rosbag_files.removal_pending``. The default empty string
 means live, including existing rows. The value ``pending`` marks a new removal.
 Memory keeps pending links in a separate vector. A cap loser that refreshes an existing pending
-path raises its charged size to the larger observed size. The same transaction removes
+path created by the same transaction raises its charged size to the larger observed size. A path
+already pending before the transaction is rejected, so a new bag cannot replace the earlier
+removal's saved identity and progress. The same transaction removes
 released links outright when a live sibling remains. It rejects a new link to a pending path.
 Stale-row cleanup and explicit client deletes retain their immediate row deletion semantics.
 
