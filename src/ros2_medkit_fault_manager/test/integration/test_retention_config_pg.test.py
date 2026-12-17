@@ -41,7 +41,8 @@ import rclpy
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 # pg_cut_proxy is importable only after the sys.path line above.
-from pg_cut_proxy import CommitCutProxy, CUT_COMMIT_REPLY  # noqa: E402, I100
+from pg_cut_proxy import (  # noqa: E402, I100
+    CommitCutProxy, CUT_AT_STATEMENT, CUT_COMMIT_REPLY)
 from rosbag_fm_harness import (  # noqa: E402
     EVENT_TIMEOUT_SEC, poll, RetentionCase, STORAGE_CHECK, STORAGE_CHECK_SKIPPED, STORAGE_CODE,
     STORE_MARKER_PREFIX, STORE_MARKER_STATE, store_markers,
@@ -53,11 +54,22 @@ ALL_STATUSES = ('PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED')
 # The fault whose confirmation the test cannot read back.
 UNREAD_CODE = 'RETENTION_PIN_UNREAD'
 OTHER_CODE = 'RETENTION_PIN_OTHER'
-QUEUE_READ_FAILED = r'1 queued write\(s\) not announced yet, the read failed'
 OWN_CLEARED = f'Fault cleared: {OWN_CODE} '
 UNREAD_CONFIRMED = f'Published fault event: fault_confirmed for fault_code={UNREAD_CODE}$'
 CLEAR_UPDATE = b'UPDATE faults SET status'
-RETENTION_PASS_DONE = r'Retention config fault pass: nothing pending'
+FAILED_UPDATE = b'UPDATE faults SET severity'
+# Sent at the start of each bounded transaction, before its statements.
+TRANSACTION_START = b'statement_timeout'
+# The clear reads the fault in its own transaction, after the transaction id.
+CLEAR_TRANSACTION = b'txid_current'
+# Only FaultStorage reads of one fault end their column list so.
+FAULT_READ = b'confirmed_at_ns FROM faults WHERE fault_code'
+# A clear that cannot reach the server.
+CLEAR_UNREACHABLE = 'Failed to connect with the fault storage server'
+# Above the storage's 5 s reconnect backoff after a cut connection plus one 1 s writer retry step.
+CLEAR_TIMEOUT_SEC = 10.0
+RETENTION_PASS_RETRY = r'Retention config fault pass: retrying'
+TIMER_STATE = re.compile(r'Retention config fault timer (armed|cancelled)')
 # Logged when a confirmation raises the fault again, or when it is too old to.
 RAISE_DECIDED = (f'Published fault event: fault_confirmed for fault_code={OWN_CODE}$'
                  f"|the confirmation of '{UNREAD_CODE}' was committed before")
@@ -66,89 +78,6 @@ REPORT_STATEMENT = 'UPDATE faults SET severity'
 CLEAR_STATEMENT = 'UPDATE faults SET status'
 PASS_FAILED = r'Retention config fault pass failed, retrying'
 STORAGE_CLEARED = f'Fault cleared: {STORAGE_CODE} '
-
-
-class ReadAfterCommitCanceller:
-    """
-    Cancel the read that follows the commit of one report, on a live connection.
-
-    The test holds the fault's row, so the report's UPDATE waits. It queues an ACCESS EXCLUSIVE
-    lock on the faults table behind that UPDATE and releases the row. The report commits, the
-    lock is granted, and the read after the commit waits on it until the test cancels it.
-    """
-
-    def __init__(self, url):
-        self._monitor = psycopg2.connect(url)
-        self._monitor.autocommit = True
-        self._row_holder = psycopg2.connect(url)
-        self._table_locker = psycopg2.connect(url)
-        self._own_pids = []
-        for conn in (self._monitor, self._row_holder, self._table_locker):
-            with conn.cursor() as cur:
-                cur.execute('SELECT pg_backend_pid()')
-                self._own_pids.append(cur.fetchone()[0])
-        self._granted = threading.Event()
-        self._locker = threading.Thread(target=self._lock_table, daemon=True)
-
-    def _lock_table(self):
-        with self._table_locker.cursor() as cur:
-            cur.execute('LOCK TABLE faults IN ACCESS EXCLUSIVE MODE')
-        self._granted.set()
-
-    def _waiting_on_lock(self, query_prefix, pids=None):
-        """Return the pid of a backend that waits on a lock in a query with this prefix."""
-        with self._monitor.cursor() as cur:
-            if pids is None:
-                cur.execute(
-                    'SELECT pid FROM pg_stat_activity WHERE datname = current_database() '
-                    "AND wait_event_type = 'Lock' AND query LIKE %s AND NOT (pid = ANY(%s))",
-                    (query_prefix + '%', self._own_pids))
-            else:
-                cur.execute(
-                    'SELECT pid FROM pg_stat_activity '
-                    "WHERE wait_event_type = 'Lock' AND query LIKE %s AND pid = ANY(%s)",
-                    (query_prefix + '%', pids))
-            row = cur.fetchone()
-        return row[0] if row else None
-
-    def hold_row(self, code):
-        with self._row_holder.cursor() as cur:
-            cur.execute('SELECT 1 FROM faults WHERE fault_code = %s FOR UPDATE', (code,))
-
-    def cancel_read_after_commit(self, before_cancel=None):
-        """
-        Release the row once the report waits on it; cancel its read after the commit.
-
-        `before_cancel` runs while that read waits; its result is returned.
-        """
-        assert poll(lambda: self._waiting_on_lock('UPDATE faults')), \
-            'the report UPDATE never waited on the held row'
-        self._locker.start()
-        assert poll(lambda: self._waiting_on_lock('LOCK TABLE faults', [self._own_pids[2]])), \
-            'the table lock never queued behind the report'
-        self._row_holder.commit()
-        assert self._granted.wait(timeout=EVENT_TIMEOUT_SEC), \
-            'the table lock was never granted after the report committed'
-        assert poll(lambda: self._waiting_on_lock('SELECT fault_code, severity')), \
-            'the read after the commit never waited on the table lock'
-        result = before_cancel() if before_cancel is not None else None
-        self.cancel_waiting_read()
-        return result
-
-    def cancel_waiting_read(self):
-        """Cancel the next fault read that waits on the table lock."""
-        assert poll(lambda: self._waiting_on_lock('SELECT fault_code, severity')), \
-            'no fault read waited on the table lock'
-        with self._monitor.cursor() as cur:
-            cur.execute('SELECT pg_cancel_backend(%s)',
-                        (self._waiting_on_lock('SELECT fault_code, severity'),))
-
-    def release(self):
-        self._table_locker.rollback()
-        if self._locker.is_alive() or self._granted.is_set():
-            self._locker.join()
-        for conn in (self._monitor, self._row_holder, self._table_locker):
-            conn.close()
 
 
 class RowHolder:
@@ -339,9 +268,34 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.proxy.accept_connections()
             self.wait_own_status('CLEARED')
 
-    def test_cleared_fault_raised_again_when_a_confirmation_read_fails(self):
-        """A confirming report whose read fails with an SQL error still raises the fault again."""
-        self.proxy.accept_connections()
+    def wait_timer_idle(self, fm):
+        """Wait until the own-fault timer is cancelled: no own-fault action is pending."""
+        def idle():
+            states = [m.group(1) for m in map(TIMER_STATE.search, fm.output().splitlines()) if m]
+            return bool(states) and states[-1] == 'cancelled'
+        self.assertTrue(poll(idle), fm.output()[-3000:])
+
+    def use_cut_proxy(self):
+        """Route the fault manager through a CommitCutProxy that accepts connections; return it."""
+        parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
+        cut_proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
+        cut_proxy.accept_connections()
+        self.addCleanup(cut_proxy.refuse_connections)
+        netloc = f'{parts.username}:{parts.password}@127.0.0.1:{cut_proxy.port}'
+        self.url = urllib.parse.urlunsplit(parts._replace(netloc=netloc, path='/' + self.database))
+        return cut_proxy
+
+    def confirm_in_doubt(self, cut_proxy):
+        """Send the confirming FAILED of UNREAD_CODE; the server commits it, its reply is lost."""
+        cut_proxy.arm((FAILED_UPDATE, UNREAD_CODE.encode()), CUT_COMMIT_REPLY)
+        response = self.client.report(UNREAD_CODE)
+        self.assertTrue(cut_proxy.cut.is_set(), 'the proxy never cut the confirming report')
+        self.assertFalse(response.accepted,
+                         'a report whose commit outcome is unknown was answered accepted=true')
+
+    def test_cleared_fault_raised_again_when_a_confirmation_commit_is_in_doubt(self):
+        """A confirming report whose commit outcome is unknown still raises the fault again."""
+        cut_proxy = self.use_cut_proxy()
         invalid = self.write_params({'defaults': {'priority': -1}})
         with self.fm_run(params_file=invalid, confirmation_threshold=-2):
             self.wait_own_status('CONFIRMED')
@@ -350,54 +304,41 @@ class TestRetentionConfigPostgres(RetentionCase):
             # PREFAILED: the row exists, and the next FAILED confirms it.
             self.assertTrue(self.client.report(UNREAD_CODE).accepted)
 
-            canceller = ReadAfterCommitCanceller(self.direct_url)
-            canceller.hold_row(UNREAD_CODE)
-            future = self.client.report_async(UNREAD_CODE)
-            try:
-                canceller.cancel_read_after_commit()
-                rclpy.spin_until_future_complete(self.client.node, future,
-                                                 timeout_sec=EVENT_TIMEOUT_SEC)
-                self.assertTrue(future.done(), 'the confirming report got no answer')
-            finally:
-                canceller.release()
+            self.confirm_in_doubt(cut_proxy)
+            cut_proxy.accept_connections()
             self.wait_own_status('CONFIRMED')
 
     def test_confirmation_committed_before_a_clear_does_not_raise_again(self):
         """
         A confirmation committed before a clear, and announced after it, does not raise it again.
 
-        The read after the confirming report fails, so the report waits in the queue. The test
-        sends the clear while that read still waits, so the node serves the clear next, before
-        any timer. The clear reads the queue first; the test cancels that read too, then lets the
-        clear through. The confirmation is announced after the clear.
+        The confirming report's commit reply is lost, so the report waits in the core's queue. The
+        clear is sent while the server is unreachable, so the writer retries it in place. Once the
+        server answers, the proxy cuts the read of the queued report that the clear makes first,
+        then lets the clear through. The confirmation is announced after the clear.
         """
-        self.proxy.accept_connections()
+        cut_proxy = self.use_cut_proxy()
         invalid = self.write_params({'defaults': {'priority': -1}})
-        with self.fm_run(params_file=invalid, confirmation_threshold=-2) as fm:
+        with self.fm_run(params_file=invalid, confirmation_threshold=-2,
+                         clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
             self.wait_own_status('CONFIRMED')
             # PREFAILED: the row exists, and the next FAILED confirms it.
             self.assertTrue(self.client.report(UNREAD_CODE).accepted)
 
             mark = fm.mark()
-            canceller = ReadAfterCommitCanceller(self.direct_url)
-            canceller.hold_row(UNREAD_CODE)
-            report = self.client.report_async(UNREAD_CODE)
-            try:
-                clear = canceller.cancel_read_after_commit(
-                    before_cancel=lambda: self.client.clear_async(OWN_CODE))
-                rclpy.spin_until_future_complete(self.client.node, report,
-                                                 timeout_sec=EVENT_TIMEOUT_SEC)
-                self.assertTrue(report.done(), 'the confirming report got no answer')
-                self.assertTrue(report.result().accepted)
-                canceller.cancel_waiting_read()
-                self.assertIsNotNone(fm.wait_line(QUEUE_READ_FAILED, since=mark),
-                                     fm.output()[-3000:])
-            finally:
-                canceller.release()
+            self.confirm_in_doubt(cut_proxy)
+            clear = self.client.clear_async(OWN_CODE)
+            # The clear itself failed once: the writer retries it in place, nothing runs before it.
+            self.assertIsNotNone(fm.wait_line(CLEAR_UNREACHABLE, since=mark),
+                                 fm.output()[-3000:])
+            cut_proxy.arm(TRANSACTION_START, CUT_AT_STATEMENT, at=FAULT_READ,
+                          unless=CLEAR_TRANSACTION, keep_accepting=True)
+            cut_proxy.accept_connections()
             rclpy.spin_until_future_complete(self.client.node, clear,
                                              timeout_sec=EVENT_TIMEOUT_SEC)
             self.assertTrue(clear.done(), 'the clear got no answer')
             self.assertTrue(clear.result().success, clear.result().message)
+            self.assertTrue(cut_proxy.cut.is_set(), 'the proxy never cut the read of the queue')
 
             # A report of another fault reads the queue again, if no timer did.
             self.assertTrue(self.client.report(OTHER_CODE).accepted)
@@ -415,41 +356,24 @@ class TestRetentionConfigPostgres(RetentionCase):
         """
         A confirmation queued before a clear whose commit reply is lost does not raise it again.
 
-        The read after the confirming report fails, so the report waits in the queue. The clear
-        reads the queue first; the test cancels that read too. The server commits the clear, and
-        the proxy drops its reply, so the clear waits in the queue behind the report. Once the
-        server answers again, both are announced in commit order: the confirmation, then the
-        clear.
+        The confirming report's commit reply is lost, so the report waits in the core's queue. The
+        server commits the clear of the own fault and the proxy drops its reply, so the clear waits
+        in the queue too. Once the server answers again, both are announced in commit order: the
+        confirmation, then the clear.
         """
-        parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
-        cut_proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
-        cut_proxy.accept_connections()
-        self.addCleanup(cut_proxy.refuse_connections)
-        netloc = f'{parts.username}:{parts.password}@127.0.0.1:{cut_proxy.port}'
-        self.url = urllib.parse.urlunsplit(parts._replace(netloc=netloc, path='/' + self.database))
+        cut_proxy = self.use_cut_proxy()
         invalid = self.write_params({'defaults': {'priority': -1}})
-        with self.fm_run(params_file=invalid, confirmation_threshold=-2) as fm:
+        with self.fm_run(params_file=invalid, confirmation_threshold=-2,
+                         clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
             self.wait_own_status('CONFIRMED')
             # PREFAILED: the row exists, and the next FAILED confirms it.
             self.assertTrue(self.client.report(UNREAD_CODE).accepted)
 
             mark = fm.mark()
-            canceller = ReadAfterCommitCanceller(self.direct_url)
-            canceller.hold_row(UNREAD_CODE)
-            report = self.client.report_async(UNREAD_CODE)
-            try:
-                clear = canceller.cancel_read_after_commit(
-                    before_cancel=lambda: self.client.clear_async(OWN_CODE))
-                rclpy.spin_until_future_complete(self.client.node, report,
-                                                 timeout_sec=EVENT_TIMEOUT_SEC)
-                self.assertTrue(report.done(), 'the confirming report got no answer')
-                self.assertTrue(report.result().accepted)
-                canceller.cancel_waiting_read()
-                self.assertIsNotNone(fm.wait_line(QUEUE_READ_FAILED, since=mark),
-                                     fm.output()[-3000:])
-                cut_proxy.arm(CLEAR_UPDATE, CUT_COMMIT_REPLY)
-            finally:
-                canceller.release()
+            self.confirm_in_doubt(cut_proxy)
+            cut_proxy.arm((CLEAR_UPDATE, OWN_CODE.encode()), CUT_COMMIT_REPLY)
+            clear = self.client.clear_async(OWN_CODE)
+            cut_proxy.accept_connections()
             rclpy.spin_until_future_complete(self.client.node, clear,
                                              timeout_sec=EVENT_TIMEOUT_SEC)
             self.assertTrue(clear.done(), 'the clear got no answer')
@@ -458,8 +382,8 @@ class TestRetentionConfigPostgres(RetentionCase):
                              'a clear whose commit outcome is unknown was answered success=true')
             cut_proxy.accept_connections()
 
-            self.assertIsNotNone(fm.wait_line(RETENTION_PASS_DONE, since=mark),
-                                 fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(OWN_CLEARED, since=mark), fm.output()[-3000:])
+            self.wait_timer_idle(fm)
             lines = fm.output().splitlines()[mark:]
             confirmed_at = next(i for i, line in enumerate(lines)
                                 if re.search(UNREAD_CONFIRMED, line))
@@ -571,21 +495,17 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.wait_storage_fault('CONFIRMED')
             self.assertEqual(sorted(self.stored_rows()), sorted(rows + [('FRESH', fresh)]))
 
-    def test_late_clear_of_the_storage_fault_drops_its_pending_report(self):
+    def test_late_clear_of_the_storage_fault_follows_its_queued_report(self):
         """
-        A clear of the storage fault whose commit reply is lost drops the report still pending.
+        A clear of the storage fault that arrives behind its queued report is applied after it.
 
-        The test holds the fault's row and cancels each report of it that waits there, so the
-        report of the storage check stays pending. The clear waits on the row too. The server
-        commits it and the proxy drops its reply. Once the server answers again, the clear is
-        announced, and the pending report must not raise the fault again.
+        The test holds the fault's row, so the report of the storage check waits in the writer and
+        each pass keeps it pending without failing. The clear queues behind it. Once the row is
+        released the report is written, then the clear; the server commits the clear and the
+        proxy drops its reply. Once the server answers again, the clear is announced and the
+        fault stays CLEARED.
         """
-        parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
-        cut_proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
-        cut_proxy.accept_connections()
-        self.addCleanup(cut_proxy.refuse_connections)
-        netloc = f'{parts.username}:{parts.password}@127.0.0.1:{cut_proxy.port}'
-        self.url = urllib.parse.urlunsplit(parts._replace(netloc=netloc, path='/' + self.database))
+        cut_proxy = self.use_cut_proxy()
         with self.fm_run() as fm:
             self.record(fm, 'FIRST', 0.25)
         self.unmount()
@@ -594,24 +514,23 @@ class TestRetentionConfigPostgres(RetentionCase):
         holder = RowHolder(self.direct_url, STORAGE_CODE)
         self.addCleanup(holder.close)
         cut_proxy.refuse_connections()
-        with self.fm_run() as fm:
+        with self.fm_run(clear_timeout_sec=CLEAR_TIMEOUT_SEC) as fm:
             self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
             cut_proxy.accept_connections()
             self.assertTrue(poll(lambda: holder.waiting(REPORT_STATEMENT)),
                             'the report of the storage check never waited on the held row\n'
                             + fm.output()[-3000:])
-            cut_proxy.arm(CLEAR_UPDATE, CUT_COMMIT_REPLY)
-            clear = self.client.clear_async(STORAGE_CODE)
-
-            def clear_waits():
-                report = holder.waiting(REPORT_STATEMENT)
-                if report is not None:
-                    holder.cancel(report)
-                return holder.waiting(CLEAR_STATEMENT) is not None
-            self.assertTrue(poll(clear_waits), 'the clear never waited on the held row\n'
-                            + fm.output()[-3000:])
-            self.assertIsNotNone(fm.wait_line(PASS_FAILED), fm.output()[-3000:])
             mark = fm.mark()
+            cut_proxy.arm((CLEAR_UPDATE, STORAGE_CODE.encode()), CUT_COMMIT_REPLY)
+            clear = self.client.clear_async(STORAGE_CODE)
+            # Two passes while the report waits: the timer stays armed and no pass fails.
+            retry = fm.wait_line_at(RETENTION_PASS_RETRY, since=mark)[1]
+            self.assertIsNotNone(retry, fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(RETENTION_PASS_RETRY, since=retry + 1),
+                                 fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(PASS_FAILED), 0, fm.output()[-3000:])
+            self.assertIsNone(holder.waiting(CLEAR_STATEMENT),
+                              'the clear reached the row before the report queued ahead of it')
             holder.release()
             rclpy.spin_until_future_complete(self.client.node, clear,
                                              timeout_sec=EVENT_TIMEOUT_SEC)
@@ -621,11 +540,11 @@ class TestRetentionConfigPostgres(RetentionCase):
                              'a clear whose commit outcome is unknown was answered success=true')
             cut_proxy.accept_connections()
 
-            self.assertIsNotNone(fm.wait_line(RETENTION_PASS_DONE, since=mark),
-                                 fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(STORAGE_CLEARED, since=mark), fm.output()[-3000:])
+            self.wait_timer_idle(fm)
             self.assertEqual(fm.count_lines(STORAGE_CLEARED, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(self.storage_fault_statuses(), ['CLEARED'],
-                             'the pending report raised the cleared fault again:\n'
+                             'the report queued before the clear was applied after it:\n'
                              + fm.output()[-3000:])
 
     def test_delete_refused_while_the_server_is_unreachable(self):

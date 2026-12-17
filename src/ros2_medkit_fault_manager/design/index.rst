@@ -1072,27 +1072,37 @@ per pass) and the periodic job (``run_retention_passes``) read the snapshot ``se
 change reaches them without a copy to refresh.
 
 An invalid retention configuration degrades the node: the policy stays unset and the node reports
-``ROSBAG_RETENTION_CONFIG_INVALID`` through ``FaultManagerCore::report``. The core calls
+``ROSBAG_RETENTION_CONFIG_INVALID`` through the writer. The core calls
 ``CaptureHooks::on_confirmed`` when a fault moved to CONFIRMED (a report after its re-read, or the tick), not
 gated by muting or the capture cooldown: the node records the request and arms a wall timer, which
 re-reports. When the re-read of a FAILED report fails, with any error, the core calls ``on_confirm_candidate``
 instead and the timer reads that fault's status first; a report whose commit outcome is unknown counts as such a
 candidate too. A successful clear of the own fault, or of a root cause that auto-clears it,
 drops both and records the clear's steady-clock time. A clear of unknown commit outcome does the same
-when the queue announces it, through ``CaptureHooks::on_cleared_late``, with the time of the clear. Each
-timer pass first decides the queued writes (``announce_queued_writes``) and retries while some stay
-queued, so a queued clear drops the flag and the candidates before the pass reads them.
+when the queue announces it, through ``CaptureHooks::on_cleared_late``, with the time of the clear. A
+timer pass that finds writes of unknown commit outcome in the core (``has_queued_writes``) queues a
+writer tick and retries, so a queued clear drops the flag and the candidates before the pass reads them.
 ``on_confirmed`` carries the steady-clock time of the
 commit that confirmed the fault, also when the core announces it later; a confirmation committed at or before
 the last clear does not set the flag. The timer is created cancelled and runs on the
-executor thread only while something is pending: the flag, or the startup report or clear that the core
-has not accepted yet. A pass that a storage error stops logs a warning and leaves the timer armed: what
-was pending stays pending, and the next pass tries again. The node's own report of the fault starts the
-announce timer, as a ``ReportFault`` call does, and so does its own clear.
+executor thread only while something is pending: the flag, or the startup report or clear not answered
+as done yet. A pass that a storage error stops logs a warning and leaves the timer armed: what was
+pending stays pending, and the next pass tries again.
 
-The report and the clear of the own faults go through ``report_own_fault``, ``ensure_own_fault`` and
-``clear_own_fault``, which take the fault code (the first two also the description). Both own faults
-record nothing.
+The report and the clear of the own faults go through the writer, as a ``ReportFault`` and a
+``ClearFault`` call do: ``submit_own_report`` and ``submit_own_clear`` (which reads the fault first and
+queues nothing for a fault not stored or CLEARED). The pass is two-phase. Each own action keeps its
+pending state (``retention_startup_pending_``, ``retention_reraise_``, ``storage_fault_action_``) and a
+request counter; each own fault code has one ``OwnFaultWrites::in_flight`` flag, so the writer holds
+at most one write per own code and no own report merges into another. A pass queues what is pending
+and not in flight. The answer runs on the executor (``send_answers``), clears the flag, and ends the
+action on accepted, success or not found, unless a newer request of the action came since. An own write
+that is accepted or applied makes ``send_answers`` run one pass after the answers it took while the
+timer is armed, so the timer stops as soon as nothing is pending. A full
+queue or a stopping writer never answers: the flag is cleared at once and the next pass retries. The
+constructor's first pass, the timer and ``storage_found_again`` all use these steps. A report of an
+own fault that the pass queues while an operator's clear of that fault waits in the writer or is
+being written is written after the clear: the fault is CONFIRMED again. Both own faults record nothing.
 
 **Startup storage check.** ``FaultManagerNode::check_rosbag_storage_at_startup()`` runs once in the
 constructor, after the retention and the worker and before the startup reclassification and the
@@ -1153,9 +1163,9 @@ check that runs ends the protection of every recording (``release_recordings`` w
 ``protect_recordings`` when not) and arms the own-fault timer. With capture off, the parameter block
 throws ``InvalidParameterTypeException`` for a ``storage_path`` override that is set and is not a
 string, as ``declare_parameter`` does with capture on. The
-report or clear runs in the first own-fault pass of the constructor; one the core does not accept
-stays pending for the own-fault timer, and a successful clear of the fault drops a pending report
-(``storage_fault_cleared``). A clear of unknown commit outcome does the same when the queue announces
+report or clear runs in the first own-fault pass of the constructor; one not answered as done stays
+pending for the own-fault timer, and a successful clear of the fault drops a pending report not yet in
+the writer (``storage_fault_cleared``). A clear of unknown commit outcome does the same when the queue announces
 it, through ``CaptureHooks::on_cleared_late``; the pass decides the queue before its storage fault step.
 
 The unavailable state lives on the executor thread. While ``storage_unavailable_`` is set,
@@ -1175,8 +1185,8 @@ protection gone while those rows still count. That also removes the rows of the 
 written onto the bare mount point, which the mount hides; their rows would otherwise count toward
 the quota of the disk that came back. A read or a removal that throws logs one WARN, keeps the
 protection and ``release_pending_``, and each ``GetRosbag``, ``ListRosbags`` and own-fault pass
-tries again. Then it arms the own-fault timer and clears the fault at once; a clear that the core
-does not accept or that throws stays pending for the timer. A recording stored
+tries again. Then it arms the own-fault timer and queues the clear of the fault at once; a clear not
+answered as done stays pending for the timer. A recording stored
 while the storage is unavailable never ends that state, also not at the next start: the marker is
 never written while it lasts, and a store from before the marker has a saved id from that start on.
 
