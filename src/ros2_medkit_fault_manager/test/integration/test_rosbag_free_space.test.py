@@ -954,9 +954,18 @@ class TestRosbagFreeSpace(RetentionCase):
         with open(replacement, 'wb') as handle:
             handle.write(b'keep')
         with self.fm_run(**COMMON) as fm:
-            self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('WARN_1'), [first], fm.output()[-3000:])
             self.assert_recording_present('WARN_2', second)
             with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+            # The old empty phase cannot claim that this new directory was removed.
+            self.assertFalse(poll(lambda: not self.row_paths('WARN_1'), timeout=2),
+                             fm.output()[-3000:])
+            moved = first + '.replacement'
+            os.rename(first, moved)
+            self.assertTrue(poll(lambda: not self.row_paths('WARN_1'), timeout=70),
+                            fm.output()[-3000:])
+            with open(os.path.join(moved, 'new-data'), 'rb') as handle:
                 self.assertEqual(handle.read(), b'keep')
 
     def test_failed_removal_keeps_its_rows_and_continues(self):

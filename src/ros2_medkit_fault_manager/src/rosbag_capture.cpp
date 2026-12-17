@@ -1856,7 +1856,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       if (!retention_worker_->journal_unstored(pending_row)) {
         return UnstoredRemoval::kInDoubt;
       }
-      if (retention_worker_->discard_recording(bag_path)) {
+      if (retention_worker_->discard_recording(bag_path, true)) {
         retention_worker_->clear_unstored_journal(bag_path);
         return UnstoredRemoval::kRemoved;
       }
@@ -1929,7 +1929,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                   "Failed to store rosbag metadata for '%s' (%s); discard journal could not be "
                   "saved, so the directory is preserved",
                   bag_path.c_str(), outcome.error.c_str());
-    } else if (!retention_worker_->discard_recording(bag_path)) {
+    } else if (!retention_worker_->discard_recording(bag_path, true)) {
       RCLCPP_WARN(node_->get_logger(), "Failed to store rosbag metadata for '%s' (%s); the bag awaits journal recovery",
                   bag_path.c_str(), outcome.error.c_str());
     } else {

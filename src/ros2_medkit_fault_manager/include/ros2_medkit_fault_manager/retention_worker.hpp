@@ -91,7 +91,7 @@ class RetentionWorker {
   /// Discard a newly captured bag that gained no durable row. Only the directory
   /// remembered at capture open may be emptied; a replacement at its path is left
   /// intact. Returns false and logs a warning if identity or removal fails.
-  bool discard_recording(const std::string & path);
+  bool discard_recording(const std::string & path, bool journaled = false);
 
   /// Persist a writer-bound, unstored bag before attempting a discard that may
   /// fail partway through. The journal survives a restart and prevents another

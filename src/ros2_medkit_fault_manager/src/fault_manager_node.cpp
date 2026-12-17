@@ -1602,11 +1602,13 @@ bool FaultManagerNode::recover_unstored_recordings() {
 }
 
 bool FaultManagerNode::run_rosbag_storage_check(bool first) {
-  if (!recover_unstored_recordings()) {
+  const bool journals_recovered = recover_unstored_recordings();
+  if (!journals_recovered) {
     if (first) {
       RCLCPP_WARN(get_logger(), "Rosbag storage check waits for an unstored recording journal to recover");
     }
-    return false;
+    // Still inspect the inventory and marker. An unreadable storage root must
+    // report ROSBAG_STORAGE_UNAVAILABLE while removal remains protected.
   }
   std::vector<RosbagFileInfo> rows;
   std::optional<std::string> store_id;
@@ -1786,7 +1788,10 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
     storage_fault_action_ = StorageFaultAction::kReport;
-    return true;
+    return journals_recovered;
+  }
+  if (!journals_recovered) {
+    return false;
   }
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;

@@ -895,6 +895,20 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(poll(lambda: not os.path.exists(fresh)), fm.output()[-3000:])
             self.assertFalse(any(code == 'FRESH' for code, _ in self.stored_rows()))
 
+    def test_unreadable_marked_root_reports_storage_fault_until_recovery(self):
+        """A failed journal scan must still let the availability check report the storage fault."""
+        with self.fm_run() as fm:
+            recorded = self.record(fm, 'FIRST', 0.25)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.wait_storage_fault('CONFIRMED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+
     def test_store_from_before_the_marker_names_a_marker_to_create(self):
         rows = self.legacy_with_directories_removed(('FIRST',))
         with self.fm_run() as fm:

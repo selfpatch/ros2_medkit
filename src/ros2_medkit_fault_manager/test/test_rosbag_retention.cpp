@@ -147,12 +147,13 @@ class FailingQuotaReadStorage : public InMemoryFaultStorage {
 /// Storage whose removal of one recording fails.
 class FailingEvictionStorage : public InMemoryFaultStorage {
  public:
-  explicit FailingEvictionStorage(std::string failing_recording) : failing_recording_(std::move(failing_recording)) {
+  explicit FailingEvictionStorage(std::string failing_path) : failing_path_(std::move(failing_path)) {
   }
 
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
-    const auto & ids = changes.remove_recordings;
-    if (std::find(ids.begin(), ids.end(), failing_recording_) != ids.end()) {
+    if (std::any_of(changes.remove.begin(), changes.remove.end(), [this](const auto & link) {
+          return link.file_path == failing_path_;
+        })) {
       ++failures;
       throw std::runtime_error("eviction failed");
     }
@@ -162,7 +163,7 @@ class FailingEvictionStorage : public InMemoryFaultStorage {
   size_t failures = 0;
 
  private:
-  std::string failing_recording_;
+  std::string failing_path_;
 };
 
 class RecoveringUnstoredStorage : public InMemoryFaultStorage {
@@ -502,9 +503,9 @@ TEST_F(RosbagRetentionStore, FailingQuotaReadKeepsTheBag) {
 }
 
 TEST_F(RosbagRetentionStore, EvictionStopsAtTheFirstFailure) {
-  FailingEvictionStorage storage("fault_O2_2000");
   const auto o1 = row("O1", "fault_O1_1000", 1000, 500);
   const auto o2 = row("O2", "fault_O2_2000", 2000, 500);
+  FailingEvictionStorage storage(o2.file_path);
   seed_rosbag_rows(storage, {o1, o2});
   RosbagRetention retention(storage, limits(0, 600), test_log_sink(), kLogger);
   const auto fresh = row("NEW", "fault_NEW_3000", 3000, 500);
@@ -524,7 +525,7 @@ TEST_F(RosbagRetentionStore, EvictionStopsAtTheFirstFailure) {
   EXPECT_FALSE(listed(outcome.unlink_paths, fresh.file_path));
 }
 
-TEST_F(RosbagRetentionStore, QuotaRunsWhenTheCapRemovedEveryNewRow) {
+TEST_F(RosbagRetentionStore, CapLoserDoesNotEvictAnotherBagForQuota) {
   InMemoryFaultStorage storage;
   const auto other = row("OTHER", "fault_OTHER_1000", 1000, 500);
   const auto newer = row("CAPPED", "fault_CAPPED_9000", 9000, 500);
@@ -541,18 +542,16 @@ TEST_F(RosbagRetentionStore, QuotaRunsWhenTheCapRemovedEveryNewRow) {
   ASSERT_EQ(capped.size(), 1u);
   EXPECT_EQ(capped[0].file_path, newer.file_path);
   expect_unlinkable(outcome.unlink_paths);
+  ASSERT_EQ(outcome.unlink_paths.size(), 1u);
   EXPECT_TRUE(listed(outcome.unlink_paths, loser.file_path)) << "no row names the new recording";
-  EXPECT_TRUE(storage.get_rosbag_files("OTHER").empty()) << "the quota did not run";
-  EXPECT_TRUE(listed(outcome.unlink_paths, other.file_path));
+  EXPECT_EQ(storage.get_rosbag_files("OTHER").size(), 1u) << "the cap loser evicted an unrelated recording";
+  EXPECT_FALSE(listed(outcome.unlink_paths, other.file_path));
   EXPECT_FALSE(listed(outcome.unlink_paths, newer.file_path));
   // Each freed directory carries the reason its removal is logged with.
   for (const auto & recording : outcome.unlink_paths) {
     if (recording.path == loser.file_path) {
       EXPECT_EQ(recording.reason, RemovalReason::kCap);
       EXPECT_EQ(recording.recording_id, "fault_CAPPED_2000");
-    } else {
-      EXPECT_EQ(recording.reason, RemovalReason::kQuota);
-      EXPECT_EQ(recording.recording_id, "fault_OTHER_1000");
     }
   }
 }

@@ -17,14 +17,22 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <linux/fs.h>
+#elif defined(__APPLE__)
+#include <sys/stdio.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -124,6 +132,61 @@ void remove_empty(int parent, const char * name, int opened) {
   check(::unlinkat(parent, name, AT_REMOVEDIR));
 }
 
+void rename_no_replace(int from_parent, const char * from, int to_parent, const char * to) {
+#ifdef __linux__
+  check(::renameat2(from_parent, from, to_parent, to, RENAME_NOREPLACE));
+#elif defined(__APPLE__)
+  check(::renameatx_np(from_parent, from, to_parent, to, RENAME_EXCL));
+#else
+  throw std::runtime_error("atomic directory isolation is unavailable on this platform");
+#endif
+}
+
+// Move a finished recording into a private directory before the final rmdir.
+// The original public name can be reused between an inode check and unlinkat;
+// the held private directory descriptor cannot redirect the final removal.
+void remove_bound_root(int parent, const char * name, int opened) {
+  constexpr auto quarantine_name = ".ros2_medkit_removing";
+  if (::mkdirat(parent, quarantine_name, 0700) == -1 && errno != EEXIST) {
+    throw std::system_error(errno, std::generic_category());
+  }
+  const int quarantine = ::openat(parent, quarantine_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  check(quarantine);
+  try {
+    struct stat qinfo {};
+    check(::fstat(quarantine, &qinfo));
+    if (qinfo.st_uid != ::geteuid() || (qinfo.st_mode & 0777) != 0700) {
+      throw std::runtime_error("recording removal quarantine is not private to this process owner");
+    }
+    struct stat expected {};
+    check(::fstat(opened, &expected));
+    std::random_device random;
+    const auto isolated = "bag_" + std::to_string(random()) + "_" + std::to_string(random()) + "_" +
+                          std::to_string(random()) + "_" + std::to_string(random());
+    rename_no_replace(parent, name, quarantine, isolated.c_str());
+    try {
+      struct stat actual {};
+      check(::fstatat(quarantine, isolated.c_str(), &actual, AT_SYMLINK_NOFOLLOW));
+      if (actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) {
+        throw std::runtime_error("recording directory changed during final removal");
+      }
+      check(::unlinkat(quarantine, isolated.c_str(), AT_REMOVEDIR));
+    } catch (...) {
+      // A replacement may have been moved instead. Restore it only when the
+      // original name is vacant; never overwrite another new recording.
+      try {
+        rename_no_replace(quarantine, isolated.c_str(), parent, name);
+      } catch (...) {
+      }
+      throw;
+    }
+  } catch (...) {
+    ::close(quarantine);
+    throw;
+  }
+  ::close(quarantine);
+}
+
 void empty_directory(DIR * dir) {
   const int parent = ::dirfd(dir);
   for (;;) {
@@ -217,6 +280,7 @@ struct UnstoredJournal {
   RosbagFileInfo row;
   std::string directory_id;
   std::string owner_id;
+  bool emptied = false;
 };
 
 std::string random_owner_id() {
@@ -245,22 +309,25 @@ std::string journal_owner(FaultStorage & storage) {
   return storage.get_or_create_rosbag_journal_owner_id(random_owner_id());
 }
 
-UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
-  File file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+UnstoredJournal read_unstored_journal(const std::filesystem::path & marker, int fd) {
   struct stat info {};
-  check(::fstat(file.fd(), &info));
-  if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 65536) {
+  check(::fstat(fd, &info));
+  if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 65537) {
     throw std::runtime_error("invalid unstored recording journal size or type");
   }
   std::string contents(static_cast<size_t>(info.st_size), '\0');
   size_t offset = 0;
   while (offset != contents.size()) {
-    const auto count = ::read(file.fd(), contents.data() + offset, contents.size() - offset);
+    const auto count = ::read(fd, contents.data() + offset, contents.size() - offset);
     check(static_cast<int>(count));
     if (count == 0) {
       throw std::runtime_error("truncated unstored recording journal");
     }
     offset += static_cast<size_t>(count);
+  }
+  const bool emptied = !contents.empty() && contents.back() == 'E';
+  if (emptied) {
+    contents.pop_back();
   }
   const auto parsed = nlohmann::json::parse(contents);
   if (parsed.at("version").get<int>() != 1) {
@@ -276,6 +343,7 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
   result.row.created_at_ns = parsed.at("created_at_ns").get<int64_t>();
   result.directory_id = parsed.at("directory_id").get<std::string>();
   result.owner_id = parsed.at("owner_id").get<std::string>();
+  result.emptied = emptied;
   std::error_code journal_error;
   std::error_code marker_error;
   const auto expected = std::filesystem::absolute(unstored_journal_path(result.row.file_path), journal_error);
@@ -284,6 +352,28 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
     throw std::runtime_error("unstored recording journal names a different path");
   }
   return result;
+}
+
+UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
+  File file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  return read_unstored_journal(marker, file.fd());
+}
+
+void mark_unstored_journal_empty(const std::string & path, const std::string & expected_id) {
+  const auto marker = unstored_journal_path(path);
+  File file(::open(marker.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+  const auto journal = read_unstored_journal(marker, file.fd());
+  if (journal.row.file_path != path || journal.directory_id != expected_id) {
+    throw std::runtime_error("unstored recording journal changed before final removal");
+  }
+  if (journal.emptied) {
+    return;
+  }
+  if (::lseek(file.fd(), 0, SEEK_END) == -1) {
+    throw std::system_error(errno, std::generic_category());
+  }
+  write_all(file.fd(), "E");
+  check(::fsync(file.fd()));
 }
 
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
@@ -382,11 +472,12 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     progress = "empty:" + id;
     storage.set_rosbag_removal_progress(path, progress);
   }
-  remove_empty(base, name.c_str(), fd);
+  remove_bound_root(base, name.c_str(), fd);
   return true;
 }
 
-void remove_bound_directory(const std::string & path, const std::string & expected_id) {
+void remove_bound_directory(const std::string & path, const std::string & expected_id,
+                            const std::function<void()> & after_empty) {
   const auto root = recording_path(path);
   const auto name = root.filename().string();
   if (name.empty() || name == "." || name == "..") {
@@ -410,7 +501,8 @@ void remove_bound_directory(const std::string & path, const std::string & expect
     throw std::runtime_error("recording directory changed during discard");
   }
   empty_directory(dir.get());
-  remove_empty(base, name.c_str(), fd);
+  after_empty();
+  remove_bound_root(base, name.c_str(), fd);
 }
 
 /// Why a recording went, as its log lines name it.
@@ -502,7 +594,8 @@ void RetentionWorker::forget_directory(const std::string & path) {
   }
 }
 
-bool RetentionWorker::discard_recording(const std::string & path) {
+bool RetentionWorker::discard_recording(const std::string & path, bool journaled) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
   std::string expected_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -517,7 +610,13 @@ bool RetentionWorker::discard_recording(const std::string & path) {
     return false;
   }
   try {
-    remove_bound_directory(path, expected_id);
+    remove_bound_directory(path, expected_id, [&]() {
+      if (journaled) {
+        // The journal inode already exists and is synced. Append and sync the
+        // terminal phase before rmdir, without replacing the marker's name.
+        mark_unstored_journal_empty(path, expected_id);
+      }
+    });
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to discard recording '%s': %s", path.c_str(),
                e.what());
@@ -691,9 +790,11 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           throw std::runtime_error("journaled recording was not staged as pending");
         }
       }
-      if (progress.empty()) {
-        storage_->set_rosbag_removal_progress(journal.row.file_path, journal.directory_id);
-        progress = journal.directory_id;
+      if (progress.empty() || (journal.emptied && progress == journal.directory_id)) {
+        // A failed final rmdir must never turn a journaled empty directory
+        // back into a recursive retry, even after a process restart.
+        progress = journal.emptied ? "empty:" + journal.directory_id : journal.directory_id;
+        storage_->set_rosbag_removal_progress(journal.row.file_path, progress);
       }
       // The durable pending row now charges the bytes and carries the bound identity.
       core::FreedRecording removal{journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry,
