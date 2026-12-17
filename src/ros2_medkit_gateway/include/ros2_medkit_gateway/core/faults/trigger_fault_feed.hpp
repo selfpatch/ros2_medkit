@@ -26,17 +26,15 @@ namespace ros2_medkit_gateway {
 
 /// Turns the events of a `FaultEventSource` into "faults" notifications for the trigger manager.
 ///
-/// Which triggers a change reaches is decided from the record's owner (its first reporting source) by the trigger
-/// manager's "faults" scope function, not from the change's entity id. The entity id is the app the resolver maps the
-/// owner to. An owner no app owns that is itself an entity id is one change of the types the entity-types lookup names
-/// for it (ResourceChangeNotifier::notify_shared_id()), so a plugin filter of a type holding the id gets it. Any other
-/// owner gives an empty entity id and no type. The entity id and types are informational for triggers. The resource
-/// path is "/" plus the fault code; the value is the fault JSON plus `event_type`. An event without an owner is
-/// dropped. The feed holds one subscription on the source, so other consumers can subscribe to the same source.
+/// The trigger manager matches the record's reporting sources by fault scope. Plugin filters use the change's
+/// entity type and id. A bare id delivers one change to all its holders. Otherwise the first reporting source
+/// names the same app or external component as the fault stream, or no entity if neither owns it.
+/// The resource path is "/" plus the fault code and the value is the fault JSON plus `event_type`.
+/// An event without a reporting source is dropped.
 class TriggerFaultFeed {
  public:
-  /// Maps a record's owner (its reporting source) to the id of the app whose scope holds it, or "" when no app does.
-  using FaultOwnerFn = std::function<std::string(const std::string & owner)>;
+  /// Maps a reporting source to its entity, or an empty MemberRef when unknown.
+  using FaultOwnerFn = std::function<MemberRef(const std::string & owner)>;
   /// The types of the entities that hold an id (ThreadSafeEntityCache::entity_types_of() in the gateway).
   using EntityTypesFn = std::function<std::vector<SovdEntityType>(const std::string &)>;
 

@@ -1280,6 +1280,25 @@ TEST_F(SSEFaultHandlerTest, StreamOmitsXMedkitForAnOwnerNoAppHolds) {
   release_stream(res);
 }
 
+TEST_F(SSEFaultHandlerTest, UnknownFirstSourceDoesNotBorrowTheLeafNameOrAnotherReporter) {
+  App app;
+  app.id = "camera";
+  app.bound_fqn = "/b/camera";
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_apps({app});
+
+  auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "UNKNOWN_FIRST", 70);
+  event.fault.reporting_sources = {"/a/camera", "/b/camera"};
+  enqueue_event(event);
+
+  httplib::Response res;
+  handler_->handle_stream(make_stream_request("127.0.0.1"), res);
+  const auto payload = parse_sse_payload(read_stream_once(res, 1));
+  release_stream(res);
+  EXPECT_FALSE(payload.contains("x-medkit")) << payload.dump();
+  EXPECT_EQ(payload.at("fault").at("reporting_sources"), event.fault.reporting_sources);
+}
+
 TEST_F(SSEFaultHandlerTest, StreamResolvesRuntimeCollisionRenamedApp) {
   // Runtime discovery renames collision-prone nodes to <ns_prefix>_<name>
   // (see ros2_runtime_introspection.cpp). The owner is found by its bound

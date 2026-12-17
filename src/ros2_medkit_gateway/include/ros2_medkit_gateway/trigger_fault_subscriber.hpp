@@ -41,11 +41,10 @@ class TriggerFaultSubscriber {
    */
   TriggerFaultSubscriber(rclcpp::Node * node, ResourceChangeNotifier & notifier);
 
-  /// Maps a record's owner (its reporting source) to the id of the app whose
-  /// scope holds it, or "" when no app does.
+  /// Maps a reporting source to the app or external component that owns it.
   using FaultOwnerFn = TriggerFaultFeed::FaultOwnerFn;
 
-  /// Set the fault owner resolver used for the change's entity id.
+  /// Set the fault owner resolver used for the change's entity type and id.
   /// Write-once: call it before the ROS executor starts spinning.
   void set_fault_owner_resolver(FaultOwnerFn resolver);
 

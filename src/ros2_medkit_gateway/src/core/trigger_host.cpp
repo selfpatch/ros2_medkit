@@ -120,7 +120,7 @@ void register_builtin_conditions(ConditionRegistry & conditions) {
 TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityCache & cache) {
   auto owners = std::make_shared<faults::AppSourceIndex>();
   return [&cache, owners](const std::string & owner) {
-    return owners->find_owner(cache, owner);
+    return owners->find_reporter(cache, owner);
   };
 }
 

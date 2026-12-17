@@ -45,6 +45,7 @@
 using namespace std::chrono_literals;
 using ros2_medkit_gateway::FaultFailure;
 using ros2_medkit_gateway::FaultManager;
+using ros2_medkit_gateway::MemberRef;
 using ros2_medkit_gateway::ResourceChange;
 using ros2_medkit_gateway::ResourceChangeNotifier;
 using ros2_medkit_gateway::SovdEntityType;
@@ -516,9 +517,9 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberOwnerResolverGetsTheRecordOwner) 
 
   std::promise<std::string> owner_promise;
   auto owner_future = owner_promise.get_future();
-  subscriber.set_fault_owner_resolver([&owner_promise](const std::string & owner) -> std::string {
+  subscriber.set_fault_owner_resolver([&owner_promise](const std::string & owner) {
     owner_promise.set_value(owner);
-    return "detector-app";
+    return MemberRef{SovdEntityType::APP, "detector-app"};
   });
 
   auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
@@ -543,6 +544,7 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberOwnerResolverGetsTheRecordOwner) 
   ASSERT_EQ(change_future.wait_for(2s), std::future_status::ready);
   auto change = change_future.get();
   EXPECT_EQ(change.entity_id, "detector-app");
+  EXPECT_EQ(change.entity_type, SovdEntityType::APP);
   EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::UPDATED);
   ASSERT_EQ(owner_future.wait_for(0s), std::future_status::ready);
   EXPECT_EQ(owner_future.get(), "/x/detector/goal_status");
@@ -560,8 +562,8 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsClearAndHealAsDeleted) {
 
   ResourceChangeNotifier notifier;
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
-  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) -> std::string {
-    return "detector-app";
+  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) {
+    return MemberRef{SovdEntityType::APP, "detector-app"};
   });
 
   auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
@@ -610,19 +612,21 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsClearAndHealAsDeleted) {
   notifier.unsubscribe(subscription_id);
 }
 
-TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsFaultNoAppOwns) {
-  // A record no app owns can still be listed by an external component, so it
-  // is forwarded with an empty entity id instead of being dropped.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsFaultWithoutKnownEntity) {
+  // Scope matching still needs the record even when the first source is unknown.
   node_ = std::make_shared<rclcpp::Node>("test_trigger_no_owner",
                                          rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
   executor_->add_node(node_);
 
+  ros2_medkit_gateway::ThreadSafeEntityCache cache;
+  ros2_medkit_gateway::App camera;
+  camera.id = "camera";
+  camera.bound_fqn = "/b/camera";
+  cache.update_apps({camera});
   ResourceChangeNotifier notifier;
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
-  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) -> std::string {
-    return "";
-  });
+  subscriber.set_fault_owner_resolver(ros2_medkit_gateway::make_fault_owner_resolver(cache));
 
   auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
 
@@ -638,13 +642,15 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsFaultNoAppOwns) {
   ros2_medkit_msgs::msg::FaultEvent event;
   event.event_type = "fault_confirmed";
   event.fault.fault_code = "RACK_FAULT";
-  event.fault.reporting_sources = {"plc-rack/slot_1"};
+  event.fault.reporting_sources = {"/a/camera", "/b/camera"};
   event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
   publisher->publish(event);
 
   ASSERT_EQ(change_future.wait_for(2s), std::future_status::ready);
   auto change = change_future.get();
   EXPECT_EQ(change.entity_id, "");
+  EXPECT_EQ(change.entity_type, SovdEntityType::UNKNOWN);
+  EXPECT_EQ(change.value["reporting_sources"], event.fault.reporting_sources);
   EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::CREATED);
 
   stop_spinning();
@@ -661,8 +667,8 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberSendsFaultUnderSharedIdAsOneChang
 
   ResourceChangeNotifier notifier;
   TriggerFaultSubscriber subscriber(node_.get(), notifier);
-  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) -> std::string {
-    return "";
+  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) {
+    return MemberRef{};
   });
   subscriber.set_entity_types_resolver([](const std::string & id) {
     return id == "temp_sensor" ? std::vector<SovdEntityType>{SovdEntityType::COMPONENT, SovdEntityType::APP}

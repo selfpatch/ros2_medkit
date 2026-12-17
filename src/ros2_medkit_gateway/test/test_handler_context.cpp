@@ -2620,6 +2620,25 @@ TEST(AppSourceIndexTest, ExternalAppOwnsItsBareId) {
   EXPECT_EQ(index.find_owner(cache, "plc-app-2"), "");
 }
 
+TEST(AppSourceIndexTest, ReporterFollowsTheExternalComponentOnlyWhenNoAppOwnsTheSource) {
+  ThreadSafeEntityCache cache;
+  Component plc;
+  plc.id = "plc";
+  plc.external = true;
+  cache.update_components({plc});
+  cache.update_apps({make_app_with_binding("plc", "plc", "/cell")});
+  faults::AppSourceIndex index;
+
+  EXPECT_EQ(index.find_reporter(cache, "plc/slot"), (MemberRef{SovdEntityType::COMPONENT, "plc"}));
+  EXPECT_EQ(index.find_reporter(cache, "/cell/plc/slot"), (MemberRef{SovdEntityType::APP, "plc"}));
+  EXPECT_EQ(index.find_reporter(cache, "plc2/slot"), MemberRef{});
+  EXPECT_EQ(index.find_reporter(cache, "/other/plc"), MemberRef{});
+
+  cache.update_apps({make_external_app("plc", "plc")});
+  EXPECT_EQ(index.find_reporter(cache, "plc/slot"), (MemberRef{SovdEntityType::APP, "plc"}));
+  EXPECT_EQ(index.find_reporter(cache, "plc"), (MemberRef{SovdEntityType::APP, "plc"}));
+}
+
 TEST(AppSourceIndexTest, FollowsCacheChanges) {
   ThreadSafeEntityCache cache;
   cache.update_apps({make_app_with_binding("first", "detector", "/x")});

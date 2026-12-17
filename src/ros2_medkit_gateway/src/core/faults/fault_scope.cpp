@@ -407,5 +407,22 @@ std::string AppSourceIndex::find_owner(const ThreadSafeEntityCache & cache, cons
   return best != nullptr ? best->second : "";
 }
 
+MemberRef AppSourceIndex::find_reporter(const ThreadSafeEntityCache & cache, const std::string & source) {
+  if (auto app_id = find_owner(cache, source); !app_id.empty()) {
+    return {SovdEntityType::APP, std::move(app_id)};
+  }
+
+  // Entity ids cannot contain '/'. Only the first segment can name an
+  // external component, never the leaf of an unrelated ROS node path.
+  if (source.empty() || source.front() == '/') {
+    return {};
+  }
+  auto id = source.substr(0, source.find('/'));
+  if (auto component = cache.get_component(id); component && component->external.value_or(false)) {
+    return {SovdEntityType::COMPONENT, std::move(id)};
+  }
+  return {};
+}
+
 }  // namespace faults
 }  // namespace ros2_medkit_gateway

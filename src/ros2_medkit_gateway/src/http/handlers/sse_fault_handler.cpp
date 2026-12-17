@@ -882,20 +882,9 @@ SSEFaultHandler::resolve_entity_context(const fd::FaultRecord & fault) const {
   const auto & owner = fault.reporting_sources.front();
   const auto & cache = ctx_.services().entity_cache();
 
-  // The documented use of x-medkit is the rosbag address under the named
-  // entity, whose download is authorized by the fault scope rule. So the named
-  // app is the one whose scope holds the owner, never a namesake of a segment.
-  auto entity_id = app_sources_.find_owner(cache, owner);
-  if (!entity_id.empty()) {
-    return EntityContext{"apps", std::move(entity_id)};
-  }
-
-  // A protocol bridge raises its faults under an external component's bare id
-  // or a path below it. Entity ids hold no '/', so the first segment is the
-  // only candidate. A runtime host component claims no bare id.
-  const auto head = owner.substr(0, owner.find('/'));
-  if (auto component = cache.get_component(head); component && component->external.value_or(false)) {
-    return EntityContext{"components", head};
+  auto reporter = app_sources_.find_reporter(cache, owner);
+  if (reporter.type != SovdEntityType::UNKNOWN) {
+    return EntityContext{reporter.type == SovdEntityType::APP ? "apps" : "components", std::move(reporter.id)};
   }
 
   MEDKIT_LOG_DEBUG(HandlerContext::logger(),
