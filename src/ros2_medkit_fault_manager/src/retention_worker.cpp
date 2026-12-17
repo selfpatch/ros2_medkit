@@ -326,8 +326,41 @@ void RetentionWorker::remember_directory(const std::string & path, bool opened_f
 }
 
 void RetentionWorker::forget_directory(const std::string & path) {
+  std::string remembered;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(path);
+    if (known == live_directories_.end()) {
+      return;
+    }
+    remembered = known->second;
+  }
+  // A stale cleanup may have waited behind a new capture at the same path.
+  // Retire only the identity that was cached before the lookup; a registered
+  // replacement and its directory remain available to that capture.
+  try {
+    const auto root = recording_path(path);
+    const StorageDirectory parent(root.parent_path());
+    const auto name = root.filename().string();
+    struct stat entry {};
+    if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+      const auto current = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
+      if (current == remembered) {
+        return;
+      }
+    } else if (errno != ENOENT && errno != ENOTDIR) {
+      return;  // An inaccessible path is not proof that its cached directory is gone.
+    }
+  } catch (const std::system_error & e) {
+    if (e.code().value() != ENOENT && e.code().value() != ENOTDIR) {
+      return;
+    }
+  }
   std::lock_guard<std::mutex> lock(mutex_);
-  live_directories_.erase(path);
+  const auto known = live_directories_.find(path);
+  if (known != live_directories_.end() && known->second == remembered) {
+    live_directories_.erase(known);
+  }
 }
 
 bool RetentionWorker::discard_recording(const std::string & path) {
@@ -587,6 +620,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   // Stale rows were removed only after the directory was found missing. A new
   // recording may have appeared at that path while this worker job was queued.
   if (recording.reason == core::RemovalReason::kStale) {
+    forget_directory(recording.path);
     return true;
   }
   const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&

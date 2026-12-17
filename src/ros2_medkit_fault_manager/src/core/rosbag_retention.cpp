@@ -234,11 +234,11 @@ RosbagRetention::RosbagRetention(FaultStorage & storage, RosbagRetentionLimits l
 }
 
 RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
-  if (!changes.defer_removal ||
-      (changes.remove.empty() && changes.remove_recordings.empty() && changes.pending_insert.empty())) {
+  if (changes.remove.empty() && changes.remove_recordings.empty() && changes.pending_insert.empty()) {
     return storage_.apply_rosbag_changes(changes);
   }
-  // Publish before the worker can touch any directory. Include an uncertain commit.
+  // Every committed link removal invalidates listing facts, including metadata-only
+  // stale cleanup. Publish before the worker can touch a directory; include an uncertain commit.
   try {
     auto result = storage_.apply_rosbag_changes(changes);
     ++removal_revision_;

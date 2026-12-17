@@ -2179,6 +2179,42 @@ TEST_F(RosbagCaptureTest, PendingRemovalRejectsPathSwapAfterIdentitySave) {
   EXPECT_EQ(storage.get_pending_rosbag_removals().front().file_path, path);
 }
 
+TEST_F(RosbagCaptureTest, StaleRemovalRetiresOldCachedIdentityForLaterDiscovery) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto path = (temp_dir_ / "externally_removed_bag").string();
+  std::filesystem::create_directory(path);
+  worker.remember_directory(path);
+  std::filesystem::remove(path);
+  const ros2_medkit_fault_manager::core::FreedRecording stale{
+      path, "externally_removed_bag", ros2_medkit_fault_manager::core::RemovalReason::kStale, ""};
+  ASSERT_TRUE(worker.remove_recording(stale));
+
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+  worker.remember_directory(path);
+  EXPECT_TRUE(worker.discard_recording(path)) << "stale cache entry blocked discovery of the new directory";
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(RosbagCaptureTest, DelayedStaleRemovalPreservesNewCachedIdentity) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  const auto path = (temp_dir_ / "reused_stale_path").string();
+  std::filesystem::create_directory(path);
+  worker.remember_directory(path);
+  std::filesystem::remove(path);
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+  worker.remember_directory(path, true);
+
+  const ros2_medkit_fault_manager::core::FreedRecording stale{
+      path, "reused_stale_path", ros2_medkit_fault_manager::core::RemovalReason::kStale, ""};
+  ASSERT_TRUE(worker.remove_recording(stale));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "new"));
+  EXPECT_TRUE(worker.discard_recording(path)) << "delayed stale cleanup retired a new capture's identity";
+}
+
 TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   class LostEmptyReply : public InMemoryFaultStorage {
    public:
