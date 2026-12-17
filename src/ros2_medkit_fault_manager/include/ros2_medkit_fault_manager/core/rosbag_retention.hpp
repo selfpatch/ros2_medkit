@@ -441,10 +441,10 @@ class RosbagRetention {
   QuotaDecision decide_quota(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                              const RetentionPolicyState & state, FactsCache & cache);
 
-  /// Apply @p changes of a store. Lists the directories no row names any more in @p outcome.
+  /// Apply @p changes of a store. Lists the directories with no live links in @p outcome.
   /// False when the apply throws: kInDoubt in @p outcome for RosbagCommitInDoubt, else kStoreFailed.
-  bool apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
-                   const std::unordered_map<std::string, std::string> & recording_ids, StoreOutcome & outcome);
+  bool apply_store(const RosbagChangeSet & changes, const std::unordered_map<std::string, std::string> & recording_ids,
+                   StoreOutcome & outcome);
 
   /// Rule and status of a fault as the storage holds it now, read once per @p cache. A fault the
   /// storage does not hold counts as cleared with severity INFO. Without a policy the rule is the

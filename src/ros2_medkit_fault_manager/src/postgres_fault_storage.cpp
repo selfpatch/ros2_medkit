@@ -1254,6 +1254,29 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
               in.fault_code, recording_id, in.file_path, in.format, in.duration_sec,
               static_cast<int64_t>(in.size_bytes), in.created_at_ns);
     }
+    for (const auto & in : changes.pending_insert) {
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = '' LIMIT 1", in.file_path)
+               .empty()) {
+        continue;
+      }
+      candidates.insert(in.file_path);
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending <> '' LIMIT 1",
+                   in.file_path)
+               .empty()) {
+        execute(tx,
+                "UPDATE rosbag_files SET size_bytes = GREATEST(size_bytes, $2) "
+                "WHERE file_path = $1 AND removal_pending <> ''",
+                in.file_path, static_cast<int64_t>(in.size_bytes));
+        continue;
+      }
+      const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
+      execute(tx,
+              "INSERT INTO rosbag_files "
+              "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+              "removal_pending) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')",
+              in.fault_code, recording_id, in.file_path, in.format, in.duration_sec,
+              static_cast<int64_t>(in.size_bytes), in.created_at_ns);
+    }
     std::vector<std::string> orphaned;
     for (const auto & path : candidates) {
       if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = '' LIMIT 1", path)

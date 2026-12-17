@@ -211,7 +211,10 @@ struct RosbagLink {
 
 /// Rosbag row changes applied together by FaultStorage::apply_rosbag_changes().
 struct RosbagChangeSet {
-  std::vector<RosbagFileInfo> insert;          ///< Upsert on (fault_code, file_path)
+  std::vector<RosbagFileInfo> insert;  ///< Upsert on (fault_code, file_path)
+  /// New recordings rejected by the cap. Persist one pending row per orphaned path before unlinking it.
+  /// A path with a surviving live link is neither marked pending nor unlinked.
+  std::vector<RosbagFileInfo> pending_insert;
   std::vector<RosbagLink> remove;              ///< Remove these links
   std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
   /// Keep the last links pending until finish_rosbag_removal() confirms the directory is gone.
@@ -221,8 +224,8 @@ struct RosbagChangeSet {
 
 /// What apply_rosbag_changes() reports back.
 struct RosbagApplyResult {
-  /// Each path whose last link the call removed, once, in ascending order. A path another link
-  /// still references is not listed. The caller decides what to do with the directory.
+  /// Each path left with no live link, including a rejected new recording persisted as pending,
+  /// once, in ascending order. The caller decides what to do with the directory.
   std::vector<std::string> orphaned_paths;
 };
 

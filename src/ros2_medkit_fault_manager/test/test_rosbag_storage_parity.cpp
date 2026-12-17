@@ -353,6 +353,84 @@ TYPED_TEST(RosbagRetentionParityTest, ACapOfOneIsTheDefaultWithoutConfiguringAny
   EXPECT_TRUE(this->unlinked(first.file_path));
 }
 
+TYPED_TEST(RosbagRetentionParityTest, NewCapLoserIsPendingUntilItsDirectoryIsRemoved) {
+  this->use_retention(this->cap(1));
+  const auto future = this->row("CAP_LOSER", "fault_CAP_LOSER_future", 9000);
+  const auto loser = this->row("CAP_LOSER", "fault_CAP_LOSER_new", 2000);
+  this->store({future});
+
+  this->store({loser});
+
+  EXPECT_TRUE(this->unlinked(loser.file_path));
+  ASSERT_EQ(this->storage_->get_rosbag_files("CAP_LOSER").size(), 1u);
+  EXPECT_EQ(this->storage_->get_rosbag_files("CAP_LOSER").front().file_path, future.file_path);
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, loser.file_path);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), future.size_bytes + loser.size_bytes);
+
+  this->storage_->set_rosbag_removal_progress(loser.file_path, "retry");
+  ASSERT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove_all(loser.file_path);
+  this->storage_->finish_rosbag_removal(loser.file_path);
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), future.size_bytes);
+}
+
+TYPED_TEST(RosbagRetentionParityTest, NewCapLoserDoesNotUnlinkAStoredSibling) {
+  this->use_retention(this->cap(1));
+  const auto future = this->row("CAP_LOSER", "fault_CAP_LOSER_future", 9000);
+  auto shared = this->row("OTHER", "fault_CAP_LOSER_shared", 2000);
+  this->store({future});
+  this->store({shared});
+  shared.fault_code = "CAP_LOSER";
+
+  this->store({shared});
+
+  EXPECT_FALSE(this->unlinked(shared.file_path));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+  EXPECT_EQ(this->storage_->get_rosbag_files("CAP_LOSER").size(), 1u);
+  EXPECT_EQ(this->storage_->get_rosbag_files("OTHER").size(), 1u);
+}
+
+TYPED_TEST(RosbagRetentionParityTest, CapLoserUpsertChargesTheLatestSize) {
+  this->use_retention(this->cap(1));
+  const auto future = this->row("CAP_UPSERT", "fault_CAP_UPSERT_future", 9000);
+  auto older = this->row("CAP_UPSERT", "fault_CAP_UPSERT_old", 2000);
+  seed_rosbag_rows(*this->storage_, {future, older});
+  older.size_bytes = 4096;
+
+  this->store({older});
+
+  EXPECT_TRUE(this->unlinked(older.file_path));
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, older.file_path);
+  EXPECT_EQ(pending.front().size_bytes, older.size_bytes);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), future.size_bytes + older.size_bytes);
+}
+
+TYPED_TEST(RosbagRetentionParityTest, SharedCapLoserCreatesOnePendingRecording) {
+  this->use_retention(this->cap(1));
+  const auto future_a = this->row("CAP_A", "fault_CAP_A_future", 9000);
+  const auto future_b = this->row("CAP_B", "fault_CAP_B_future", 9000);
+  this->store({future_a, future_b});
+  auto loser_a = this->row("CAP_A", "fault_CAP_shared_new", 2000);
+  auto loser_b = loser_a;
+  loser_b.fault_code = "CAP_B";
+  loser_b.size_bytes = 2048;
+
+  this->store({loser_a, loser_b});
+
+  EXPECT_TRUE(this->unlinked(loser_a.file_path));
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, loser_a.file_path);
+  EXPECT_EQ(pending.front().size_bytes, loser_b.size_bytes);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(),
+            future_a.size_bytes + future_b.size_bytes + loser_b.size_bytes);
+}
+
 TYPED_TEST(RosbagRetentionParityTest, ZeroMeansUnlimited) {
   this->use_retention(this->cap(0));
   for (int i = 1; i <= 6; ++i) {

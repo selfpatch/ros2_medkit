@@ -1542,6 +1542,42 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
         throw std::runtime_error(std::string("Failed to store rosbag file: ") + sqlite3_errmsg(db_));
       }
     }
+    for (const auto & in : changes.pending_insert) {
+      if (path_referenced(in.file_path)) {
+        continue;
+      }
+      candidates.insert(in.file_path);
+      SqliteStatement existing(db_, "SELECT 1 FROM rosbag_files WHERE file_path = ? AND removal_pending <> ''");
+      existing.bind_text(1, in.file_path);
+      if (existing.step_row()) {
+        SqliteStatement refresh(db_,
+                                "UPDATE rosbag_files SET size_bytes = max(size_bytes, ?) "
+                                "WHERE file_path = ? AND removal_pending <> ''");
+        refresh.bind_int64(1, static_cast<int64_t>(in.size_bytes));
+        refresh.bind_text(2, in.file_path);
+        if (refresh.step() != SQLITE_DONE) {
+          throw std::runtime_error(std::string("Failed to refresh pending rosbag size: ") + sqlite3_errmsg(db_));
+        }
+        continue;
+      }
+      const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
+      SqliteStatement stmt(db_,
+                           "INSERT INTO rosbag_files "
+                           "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+                           "removal_pending) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')");
+      stmt.bind_text(1, in.fault_code);
+      stmt.bind_text(2, recording_id);
+      stmt.bind_text(3, in.file_path);
+      stmt.bind_text(4, in.format);
+      if (sqlite3_bind_double(stmt.get(), 5, in.duration_sec) != SQLITE_OK) {
+        throw std::runtime_error(std::string("Failed to bind duration_sec: ") + sqlite3_errmsg(db_));
+      }
+      stmt.bind_int64(6, static_cast<int64_t>(in.size_bytes));
+      stmt.bind_int64(7, in.created_at_ns);
+      if (stmt.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to store pending rosbag file: ") + sqlite3_errmsg(db_));
+      }
+    }
     // A failed check throws: the change set rolls back and no path is reported orphaned.
     for (const auto & path : candidates) {
       if (!path_referenced(path)) {

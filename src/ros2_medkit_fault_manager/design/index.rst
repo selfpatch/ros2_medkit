@@ -663,9 +663,12 @@ Rosbag storage primitive
 
 ``FaultStorage::apply_rosbag_changes(RosbagChangeSet)`` changes the rosbag rows of every backend
 in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`` drops links, and
-``remove_recordings`` drops every link of a recording id. It applies no per-fault cap and never
-unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
-removed, once, so the caller decides what happens to the directory. A throw leaves every row as
+``remove_recordings`` drops every link of a recording id. ``pending_insert`` records a newly captured
+bag whose links all lost to the per-fault cap as pending before it is handed to the removal worker.
+It adds one charged, hidden row only when no live link still names the path. It applies no per-fault
+cap itself and never unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path left
+without a live link, including a new pending bag, once, so the caller decides what happens to the
+directory. A throw leaves every row as
 it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
 under the mutex in memory. One exception: PostgreSQL throws ``RosbagCommitInDoubt`` when libpqxx
 does not know the outcome of the commit (``pqxx::in_doubt_error``, for example a connection lost
@@ -682,7 +685,8 @@ orphaned paths.
 For retention, ``defer_removal`` makes release of the last live links a transition to pending
 removal. SQLite and PostgreSQL add ``rosbag_files.removal_pending``. The default empty string
 means live, including existing rows. The value ``pending`` marks a new removal.
-Memory keeps pending links in a separate vector. The same transaction removes
+Memory keeps pending links in a separate vector. A cap loser that refreshes an existing pending
+path raises its charged size to the larger observed size. The same transaction removes
 released links outright when a live sibling remains. It rejects a new link to a pending path.
 Stale-row cleanup and explicit client deletes retain their immediate row deletion semantics.
 

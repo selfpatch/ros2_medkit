@@ -71,7 +71,8 @@ std::vector<FreedRecording> freed(const std::vector<std::string> & paths,
 }
 
 bool is_empty(const RosbagChangeSet & changes) {
-  return changes.insert.empty() && changes.remove.empty() && changes.remove_recordings.empty();
+  return changes.insert.empty() && changes.pending_insert.empty() && changes.remove.empty() &&
+         changes.remove_recordings.empty();
 }
 
 constexpr int kStatusCleared = 0;
@@ -220,7 +221,8 @@ RosbagRetention::RosbagRetention(FaultStorage & storage, RosbagRetentionLimits l
 }
 
 RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
-  if (!changes.defer_removal || (changes.remove.empty() && changes.remove_recordings.empty())) {
+  if (!changes.defer_removal ||
+      (changes.remove.empty() && changes.remove_recordings.empty() && changes.pending_insert.empty())) {
     return storage_.apply_rosbag_changes(changes);
   }
   // Publish before the worker can touch any directory. Include an uncertain commit.
@@ -457,7 +459,7 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
     outcome.error = "unknown exception";
     return outcome;
   }
-  if (!apply_store(rows, changes, recording_ids, outcome)) {
+  if (!apply_store(changes, recording_ids, outcome)) {
     return outcome;
   }
 
@@ -509,7 +511,7 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
   return outcome;
 }
 
-bool RosbagRetention::apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
+bool RosbagRetention::apply_store(const RosbagChangeSet & changes,
                                   const std::unordered_map<std::string, std::string> & recording_ids,
                                   StoreOutcome & outcome) {
   try {
@@ -531,17 +533,11 @@ bool RosbagRetention::apply_store(const std::vector<RosbagFileInfo> & rows, cons
     return false;
   }
 
-  // A path the cap left without any new row has no row at all: nothing else names a new recording.
   std::set<std::string> inserted_paths;
   for (const auto & row : changes.insert) {
     inserted_paths.insert(row.file_path);
   }
   outcome.new_rows_stored = !inserted_paths.empty();
-  for (const auto & row : rows) {
-    if (inserted_paths.count(row.file_path) == 0) {
-      append_unique(outcome.unlink_paths, freed({row.file_path}, recording_ids, RemovalReason::kCap));
-    }
-  }
   return true;
 }
 
@@ -590,7 +586,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
     return outcome;
   }
 
-  if (!apply_store(rows, changes, recording_ids, outcome)) {
+  if (!apply_store(changes, recording_ids, outcome)) {
     return outcome;
   }
   if (!read_error.empty()) {
@@ -1784,6 +1780,24 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
   for (const auto & row : rows) {
     if (dropped.count({row.fault_code, row.file_path}) == 0) {
       changes.insert.push_back(row);
+    }
+  }
+  // Persist cap losers in the same transaction that chooses paths for the removal worker.
+  // A shared path with a surviving incoming link stays live; the backend also checks stored links.
+  std::set<std::string> live_incoming_paths;
+  std::map<std::string, size_t> pending_index;
+  for (const auto & row : changes.insert) {
+    live_incoming_paths.insert(row.file_path);
+  }
+  for (const auto & row : rows) {
+    if (dropped.count({row.fault_code, row.file_path}) != 0 && live_incoming_paths.count(row.file_path) == 0) {
+      const auto [it, added] = pending_index.emplace(row.file_path, changes.pending_insert.size());
+      if (added) {
+        changes.pending_insert.push_back(row);
+      } else {
+        auto & pending = changes.pending_insert[it->second];
+        pending.size_bytes = std::max(pending.size_bytes, row.size_bytes);
+      }
     }
   }
   return changes;

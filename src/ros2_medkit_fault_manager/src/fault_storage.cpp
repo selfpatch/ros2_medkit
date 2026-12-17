@@ -584,6 +584,9 @@ std::vector<NearMissRecord> InMemoryFaultStorage::get_near_misses(const std::str
 }
 
 void check_rosbag_change_set(const RosbagChangeSet & changes) {
+  if (!changes.pending_insert.empty() && !changes.defer_removal) {
+    throw std::invalid_argument("pending rosbag insert requires deferred removal");
+  }
   std::set<std::pair<std::string, std::string>> inserted_links;
   std::set<std::string> inserted_recordings;
   for (const auto & in : changes.insert) {
@@ -654,6 +657,10 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
     }
   }
 
+  for (const auto & in : changes.pending_insert) {
+    candidates.insert(in.file_path);
+  }
+
   RosbagApplyResult result;
   for (const auto & path : candidates) {
     const bool referenced = std::any_of(updated.begin(), updated.end(), [&path](const RosbagRow & r) {
@@ -669,6 +676,26 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
       if (std::binary_search(result.orphaned_paths.begin(), result.orphaned_paths.end(), row.info.file_path)) {
         pending.push_back(row.info);
       }
+    }
+    for (const auto & in : changes.pending_insert) {
+      if (!std::binary_search(result.orphaned_paths.begin(), result.orphaned_paths.end(), in.file_path)) {
+        continue;
+      }
+      bool already_pending = false;
+      for (auto & row : pending) {
+        if (row.file_path == in.file_path) {
+          row.size_bytes = std::max(row.size_bytes, in.size_bytes);
+          already_pending = true;
+        }
+      }
+      if (already_pending) {
+        continue;
+      }
+      RosbagFileInfo row = in;
+      if (row.recording_id.empty()) {
+        row.recording_id = rosbag_recording_id(row.file_path);
+      }
+      pending.push_back(std::move(row));
     }
   }
   pending_removals_.swap(pending);
