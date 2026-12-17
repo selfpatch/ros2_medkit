@@ -136,6 +136,17 @@ inline constexpr size_t kMaxFaultCodeLength = 256;
 /// Empty when @p fault_code is well formed, else the reason it is not.
 std::string validate_fault_code(const std::string & fault_code);
 
+/// Why a report would be rejected before it reaches the store.
+struct ReportRejection {
+  std::string reason;  ///< Returned to the caller.
+  std::string detail;  ///< Logged, with the offending value.
+};
+
+/// Empty when @p report passes every check the core makes before acting on it
+/// (code, event type, severity of a FAILED, source), else the first failing one.
+std::optional<ReportRejection> validate_report(const fd::FaultReport & report);
+
+/// Response text for a request the fault storage server could not serve.
 /// Response text for a request the fault storage could not serve.
 std::string storage_unavailable(const std::exception & e);
 

@@ -114,6 +114,7 @@ medkit_find_yaml_cpp()
 # rosbag2 for time-window snapshot recording
 find_package(rosbag2_cpp REQUIRED)
 find_package(rosbag2_storage REQUIRED)
+find_package(std_msgs REQUIRED)
 
 medkit_detect_compat_defs()
 
@@ -136,6 +137,11 @@ add_library(fault_manager_lib STATIC
   ${FAULT_MANAGER_FILES}
 )
 
+# The package version goes into every recording's /medkit/config record.
+ament_package_xml()
+target_compile_definitions(fault_manager_lib PRIVATE
+  MEDKIT_FAULT_MANAGER_VERSION="${ros2_medkit_fault_manager_VERSION}")
+
 target_include_directories(fault_manager_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -148,6 +154,7 @@ medkit_target_dependencies(fault_manager_lib PUBLIC
   ros2_medkit_serialization
   rosbag2_cpp
   rosbag2_storage
+  std_msgs
 )
 
 target_link_libraries(fault_manager_lib PUBLIC
@@ -179,7 +186,6 @@ if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(launch_testing_ament_cmake REQUIRED)
-  find_package(std_msgs REQUIRED)
 
   medkit_lint_config(.clang-format ament_cmake_clang_format_CONFIG_FILE)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_uncrustify ament_cmake_cpplint ament_cmake_clang_tidy)
@@ -257,6 +263,7 @@ endif()
   medkit_add_gtest(test_rosbag_capture test/test_rosbag_capture.cpp TIMEOUT 180)
   target_link_libraries(test_rosbag_capture fault_manager_lib)
   medkit_target_dependencies(test_rosbag_capture rclcpp ros2_medkit_msgs std_msgs)
+  medkit_apply_compat_defs(test_rosbag_capture)
 
   # Correlation config parser tests
   medkit_add_gtest(test_correlation_config_parser test/test_correlation_config_parser.cpp)
@@ -435,6 +442,12 @@ endif()
   # Parametrized over both storage formats (sqlite3 + mcap), so the launch
   # runs twice inside one ctest invocation.
   medkit_add_launch_test(test_rosbag_boundary test/integration/test_rosbag_boundary.test.py TIMEOUT 240
+    LABELS "integration")
+
+  # Reads the /medkit/* channels back out of a bag the node wrote after ReportFault calls.
+  # Worst case: 3 x 15 s service/discovery waits + 3 x 10 s report calls + 15 s rosbag
+  # poll + 10 s one call overrun + 30 s sigterm = 130 s, plus launch start-up.
+  medkit_add_launch_test(test_rosbag_medkit_channels test/integration/test_rosbag_medkit_channels.test.py TIMEOUT 160
     LABELS "integration")
 
   # Drives the DEFAULT "entity" topic mode, where a boundary recording carries a

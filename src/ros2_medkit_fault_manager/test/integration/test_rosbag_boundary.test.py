@@ -229,11 +229,15 @@ class TestRosbagBoundary(unittest.TestCase):
             rosbag2_py.StorageOptions(uri=bag_path, storage_id=storage_format),
             rosbag2_py.ConverterOptions('', ''),
         )
-        topics = {t.name for t in reader.get_all_topics_and_types()}
+        # The /medkit/ channels (reports, freeze-frame, topology, config) are written into every
+        # recording; the claims here are about the captured topics only.
+        topics = {t.name for t in reader.get_all_topics_and_types()
+                  if not t.name.startswith('/medkit/')}
         count = 0
         while reader.has_next():
-            reader.read_next()
-            count += 1
+            topic, _, _ = reader.read_next()
+            if not topic.startswith('/medkit/'):
+                count += 1
         return topics, count
 
     def _publish_for(self, duration_sec, rate_hz=20.0):

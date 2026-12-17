@@ -1069,7 +1069,8 @@ class TestRosbagQuota(RetentionCase):
         topics = set()
         while reader.has_next():
             topics.add(reader.read_next()[0])
-        return topics
+        # The /medkit/* records go into every recording; the claim is about the captured topics.
+        return {topic for topic in topics if not topic.startswith('/medkit/')}
 
     def test_open_check_counts_only_the_entity_topics(self):
         """

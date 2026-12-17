@@ -790,6 +790,52 @@ Capture continuous rosbag recordings around fault events.
    ``max_bags_per_fault`` or, with a valid retention configuration, a rule's
    ``max_bags`` other than 1 (the line names one such rule).
 
+.. _rosbag-medkit-channels:
+
+What a Recording Carries Besides the Topics
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Every recording also holds the fault manager's own context, so a bag copied off the
+robot can be analysed without the fault store. Each channel is ``std_msgs/msg/String``
+with a JSON payload, on the same timeline as the captured topics. They are written in
+every topic mode (the ``entity`` filter does not apply to them).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 20 55
+
+   * - Topic
+     - When
+     - Content
+   * - ``/medkit/config``
+     - once, when the bag opens
+     - ``fault_code``, ``node``, ``versions`` (``ros2_medkit_fault_manager``,
+       ``ros_distro``, ``rmw``), ``rosbag`` (the effective capture settings) and
+       ``parameters`` (every parameter of the fault manager node; a credential such as
+       ``database_url`` is written as ``***``).
+   * - ``/medkit/fault_events``
+     - every accepted report
+     - One per ``ReportFault`` call the fault manager accepts, for every fault code:
+       ``fault_code``, ``event`` (``FAILED``/``PASSED``), ``severity``, ``description``
+       (cut to 1024 bytes), ``source_id`` (cut to 256 bytes), ``stamp_ns``. Reports from the
+       ``duration_sec`` before the confirmation are included (at most 64 per code and
+       128 codes, held outside ``max_buffer_mb``, about 12 MiB at worst), then every
+       report during the window.
+   * - ``/medkit/freeze_frame``
+     - each confirmation
+     - The fault as stored at confirmation (``severity``, ``status``, occurrence times
+       and count, ``reporting_sources``) and its freeze-frame snapshot. A part the store
+       could not return is ``null``. One per fault the recording serves, attached faults
+       included.
+   * - ``/medkit/topology``
+     - each confirmation, and window end
+     - ``phase`` (``confirm`` or ``window_end``), ``nodes`` (name, publishers,
+       subscribers, services) and ``topics`` (name to types), as the fault manager sees
+       the ROS graph. Comparing the two phases shows nodes that left during the window.
+
+The fault manager's view of the graph is what these record: SOVD apps and components
+are the gateway's model and are not part of the recording.
+
 .. _rosbag-recording-lifecycle:
 
 Recording Lifecycle and the Window Boundary
@@ -1323,7 +1369,10 @@ that join the recording later are not known yet) and what the fault's priority a
 the bytes of recordings that are closed but not stored yet, plus the buffered bytes the recording
 writes times ``1 + duration_after_sec / duration_sec``. With ``topics: entity`` and a resolved scope
 those are the bytes of the faulting node's topics only, so a busy topic of another node does not refuse
-the fault. The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
+the fault. The ``/medkit/*`` records the recording carries (config, held reports, freeze frame,
+topology) are not in this estimate either: they are small next to the topics on most systems, but a
+quiet system with an empty buffer and a large graph can open a recording that the estimate counted as
+nearly zero. The term for recordings not stored yet is an estimate of their payload (container and metadata overhead
 are not included), counted only while no stored row names them; the store still decides with the
 measured size. A refused fault logs one INFO line and leaves
 the ring buffer in place for the next fault. The prediction is an estimate: a recording that grows past
