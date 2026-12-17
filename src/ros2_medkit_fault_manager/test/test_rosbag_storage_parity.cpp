@@ -525,12 +525,24 @@ TYPED_TEST(RosbagRetentionParityTest, PendingRemovalKeepsQuotaAndCannotBeReclaim
   seed_rosbag_rows(*this->storage_, {a, b});
   this->use_retention(RosbagRetentionLimits{});
 
+  const auto revision = this->retention_->removal_revision();
+  auto listing = this->storage_->get_all_rosbag_files();
+  auto download = this->storage_->get_rosbag_files_by_recording(a.recording_id);
+  ASSERT_EQ(listing.size(), 2u);
+  ASSERT_EQ(download.size(), 2u);
   EXPECT_TRUE(this->retention_->on_fault_cleared("A").unlink_paths.empty());
+  this->retention_->discard_released(revision, listing);
+  ASSERT_EQ(listing.size(), 1u);
+  EXPECT_EQ(listing.front().fault_code, "B");
   EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
   ASSERT_TRUE(this->storage_->get_rosbag_file("B").has_value());
 
   const auto removed = this->retention_->on_fault_cleared("B");
   ASSERT_EQ(removed.unlink_paths.size(), 1u);
+  this->retention_->discard_released(revision, listing);
+  this->retention_->discard_released(revision, download);
+  EXPECT_TRUE(listing.empty());
+  EXPECT_TRUE(download.empty());
   EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
   EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), a.size_bytes);
   EXPECT_TRUE(this->storage_->get_all_rosbag_files().empty());

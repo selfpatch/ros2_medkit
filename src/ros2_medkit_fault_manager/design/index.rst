@@ -686,7 +686,11 @@ Memory keeps pending links in a separate vector. The same transaction removes
 released links outright when a live sibling remains. It rejects a new link to a pending path.
 Stale-row cleanup and explicit client deletes retain their immediate row deletion semantics.
 
-Pending rows are invisible to normal reads, including clear, heal and download. The quota counts
+Pending rows are invisible to normal reads, including clear, heal and download. Retention
+advances a revision after a removal decision and before the worker can touch any directory.
+A concurrent listing, snapshot or download checks that revision again after filesystem work.
+If it changed, the response is filtered against live rows. Lookup misses still check for the
+return of an unavailable store, even when its only recording is pending. The quota counts
 their bytes once per path. A single inventory read covers both states so a concurrent release
 cannot count a recording twice. Before removing any children the worker replaces
 ``pending`` with the device, inode and birth time (where available) of the parent and

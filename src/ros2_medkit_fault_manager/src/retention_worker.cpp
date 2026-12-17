@@ -149,6 +149,11 @@ void empty_directory(DIR * dir) {
   }
 }
 
+std::filesystem::path recording_path(const std::string & path) {
+  const std::filesystem::path root(path);
+  return root.has_filename() ? root : root.parent_path();
+}
+
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
@@ -156,7 +161,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     return false;
   }
   // Let the kernel resolve the configured parent, including symlinks followed by "..".
-  const std::filesystem::path root(path);
+  const auto root = recording_path(path);
   const auto name = root.filename().string();
   if (name.empty() || name == "." || name == "..") {
     throw std::runtime_error("invalid recording directory");
@@ -248,7 +253,7 @@ std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vect
       continue;
     }
     try {
-      const std::filesystem::path path(row.file_path);
+      const auto path = recording_path(row.file_path);
       const StorageDirectory parent(path.parent_path());
       const auto prefix = directory_id(parent.fd()) + "/";
       const auto expected = progress.rfind("empty:", 0) == 0 ? "empty:" + prefix : prefix;

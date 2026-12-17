@@ -1754,10 +1754,25 @@ bool FaultManagerNode::write_store_marker(const std::optional<std::string> & sto
 }
 
 void FaultManagerNode::recheck_store_marker() {
-  if (!storage_unavailable_ || !unavailable_store_id_) {
+  if (!storage_unavailable_) {
     return;
   }
   std::string error;
+  // A legacy store may have only pending recordings. They never reach the
+  // public listing or download loop, but can still prove that the disk returned.
+  if (!unavailable_store_id_ || unavailable_store_id_new_) {
+    for (const auto & recording : startup_removals_) {
+      if (unavailable_recordings_.count(recording.recording_id) != 0 &&
+          look_up_directory(recording.path, error) == DirectoryLookup::kFound) {
+        const auto id = recording.recording_id;
+        recorded_directory_found(id);
+        return;
+      }
+    }
+  }
+  if (!unavailable_store_id_) {
+    return;
+  }
   const auto name = store_marker_name(*unavailable_store_id_);
   if (look_up_directory(store_marker_path(rosbag_storage_path_, *unavailable_store_id_), error) ==
       DirectoryLookup::kFound) {
@@ -2103,9 +2118,19 @@ void FaultManagerNode::handle_get_snapshots(
   result["topics"] = topics_json;
 
   // No download_url: rosbags are addressed per entity by the gateway.
+  const auto revision = rosbag_retention_->removal_revision();
   std::optional<RosbagFileInfo> rosbag_info;
   try {
     rosbag_info = storage_->get_rosbag_file(request->fault_code);
+    if (rosbag_info) {
+      rosbag_info->size_bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
+      if (revision != rosbag_retention_->removal_revision()) {
+        const auto current = storage_->get_rosbag_file(request->fault_code);
+        if (!current || current->file_path != rosbag_info->file_path) {
+          rosbag_info.reset();
+        }
+      }
+    }
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
     response->success = false;
@@ -2116,7 +2141,7 @@ void FaultManagerNode::handle_get_snapshots(
     nlohmann::json rosbag_json;
     rosbag_json["available"] = true;
     rosbag_json["duration_sec"] = rosbag_info->duration_sec;
-    rosbag_json["size_bytes"] = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
+    rosbag_json["size_bytes"] = rosbag_info->size_bytes;
     rosbag_json["format"] = rosbag_info->format;
     result["rosbag"] = rosbag_json;
   } else {
@@ -2140,8 +2165,15 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
   // that may be either - sets both to the same string and relies on this fallthrough.
   // An id that names no recording is therefore not an answer yet, only a miss.
   std::optional<RosbagFileInfo> rosbag_info;
-  std::vector<std::string> attached_codes;
+  const auto revision = rosbag_retention_->removal_revision();
+  std::vector<RosbagFileInfo> links;
+  bool by_recording = false;
   std::string subject;
+  const auto recover_on_miss = [this]() {
+    retry_rosbag_storage_check();
+    forget_missing_and_release();
+    recheck_store_marker();
+  };
 
   if (!request->recording_id.empty()) {
     // Validation stays a hard failure: a traversal-shaped id is malformed on
@@ -2165,10 +2197,10 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     if (!rows.empty()) {
       subject = "recording " + request->recording_id;
       rosbag_info = rows.front();
-      for (const auto & row : rows) {
-        attached_codes.push_back(row.fault_code);
-      }
+      by_recording = true;
+      links = std::move(rows);
     } else if (request->fault_code.empty()) {
+      recover_on_miss();
       response->success = false;
       response->error_message = "No rosbag file available for recording: " + request->recording_id;
       return;
@@ -2195,6 +2227,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       return;
     }
     if (!fault) {
+      recover_on_miss();
       response->success = false;
       response->error_message = "Fault not found: " + request->fault_code;
       return;
@@ -2209,6 +2242,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       return;
     }
     if (!rosbag_info) {
+      recover_on_miss();
       response->success = false;
       response->error_message = "No rosbag file available for fault: " + request->fault_code;
       return;
@@ -2216,17 +2250,16 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     // Report every fault the recording covers, not only the one asked about: the
     // caller authorizes the download against this set.
     try {
-      for (const auto & row : storage_->get_rosbag_files_by_recording(rosbag_info->recording_id)) {
-        attached_codes.push_back(row.fault_code);
+      if (rosbag_info->recording_id.empty()) {
+        links.push_back(*rosbag_info);
+      } else {
+        links = storage_->get_rosbag_files_by_recording(rosbag_info->recording_id);
       }
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
       response->success = false;
       response->error_message = storage_unavailable(e);
       return;
-    }
-    if (attached_codes.empty()) {
-      attached_codes.push_back(request->fault_code);
     }
   }
 
@@ -2273,13 +2306,30 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
   }
   recorded_directory_found(rosbag_info->recording_id);
 
+  const auto bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
+  try {
+    rosbag_retention_->discard_released(revision, links);
+  } catch (const std::exception & e) {
+    response->success = false;
+    response->error_message = storage_unavailable(e);
+    return;
+  }
+  if (links.empty() || (!by_recording && std::none_of(links.begin(), links.end(), [&](const auto & row) {
+        return row.fault_code == request->fault_code && row.file_path == rosbag_info->file_path;
+      }))) {
+    response->success = false;
+    response->error_message = "No rosbag file available for " + subject;
+    return;
+  }
   response->success = true;
   response->file_path = rosbag_info->file_path;
   response->recording_id = rosbag_info->recording_id;
-  response->fault_codes = attached_codes;
+  for (const auto & row : links) {
+    response->fault_codes.push_back(row.fault_code);
+  }
   response->format = rosbag_info->format;
   response->duration_sec = rosbag_info->duration_sec;
-  response->size_bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
+  response->size_bytes = bytes;
 
   RCLCPP_DEBUG(get_logger(), "GetRosbag returned file '%s' for %s", rosbag_info->file_path.c_str(), subject.c_str());
 }
@@ -2296,6 +2346,7 @@ void FaultManagerNode::handle_list_rosbags(
     return;
   }
 
+  const auto revision = rosbag_retention_->removal_revision();
   std::vector<RosbagFileInfo> rosbags = {};
   try {
     if (request->all_recordings) {
@@ -2345,7 +2396,8 @@ void FaultManagerNode::handle_list_rosbags(
       response->unavailable_recording_ids.push_back(recording_id);
     }
   };
-  for (const auto & info : rosbags) {
+  std::vector<RosbagFileInfo> available;
+  for (auto & info : rosbags) {
     std::string lookup_error;
     const auto lookup = look_up_directory(info.file_path, lookup_error);
     if (lookup == DirectoryLookup::kFailed) {
@@ -2387,13 +2439,23 @@ void FaultManagerNode::handle_list_rosbags(
       continue;
     }
     recorded_directory_found(info.recording_id);
-
+    info.size_bytes = core::rosbag_served_bytes(info.file_path, info.size_bytes);
+    available.push_back(std::move(info));
+  }
+  try {
+    rosbag_retention_->discard_released(revision, available);
+  } catch (const std::exception & e) {
+    response->success = false;
+    response->error_message = storage_unavailable(e);
+    return;
+  }
+  for (const auto & info : available) {
     response->fault_codes.push_back(info.fault_code);
     response->recording_ids.push_back(info.recording_id);
     response->file_paths.push_back(info.file_path);
     response->formats.push_back(info.format);
     response->durations_sec.push_back(info.duration_sec);
-    response->sizes_bytes.push_back(core::rosbag_served_bytes(info.file_path, info.size_bytes));
+    response->sizes_bytes.push_back(info.size_bytes);
     response->created_at_ns.push_back(info.created_at_ns);
     const auto & fact = facts.at(info.recording_id);
     response->priorities.push_back(fact.priority);

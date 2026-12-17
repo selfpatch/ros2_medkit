@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -211,6 +212,13 @@ class RosbagRetention {
 
   /// A status change that may delete a fault's recordings.
   enum class StatusChange { kCleared, kHealed, kReclassified };
+
+  /// Take before a client lookup. Revalidate links after filesystem work only if a
+  /// retention change could have made the result stale during the lookup.
+  uint64_t removal_revision() const {
+    return removal_revision_.load();
+  }
+  void discard_released(uint64_t revision, std::vector<RosbagFileInfo> & rows) const;
 
   /// Publish the rules. @p policy is null unless @p mode is kConfigured. Safe to call while
   /// decisions run: each decision uses the snapshot it loaded.
@@ -558,6 +566,8 @@ class RosbagRetention {
   RemovalOutcome remove(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                         RemovalReason reason);
 
+  RosbagApplyResult apply(const RosbagChangeSet & changes);
+  std::atomic<uint64_t> removal_revision_{0};
   FaultStorage & storage_;
   const RosbagRetentionLimits limits_;
   LogSink & log_sink_;

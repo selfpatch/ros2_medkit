@@ -581,6 +581,35 @@ class TestRosbagStorageAvailability(RetentionCase):
                              sorted(rows + [('NEW_A', first), ('NEW_B', second)]))
             self.assertEqual(fm.count_lines(QUOTA_LINE, since=mark), 0, fm.output()[-3000:])
 
+    def test_pending_only_store_recovers_on_a_hidden_lookup(self):
+        """A lookup miss still detects the return of a disk with only a pending removal."""
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.new_scratch()
+                with self.fm_run(without_permission_override=True) as fm:
+                    path = self.record(fm, 'ONLY', 0.25)
+                    os.chmod(path, 0)
+                    try:
+                        self.assertTrue(self.client.clear('ONLY').success)
+                        failed = fm.wait_line('Failed to remove recording')
+                        self.assertIsNotNone(failed, fm.output()[-3000:])
+                    finally:
+                        os.chmod(path, 0o755)
+                if legacy:
+                    self.make_legacy(self.storage)
+                self.unmount()
+                with self.fm_run() as fm:
+                    self.assert_started_unavailable(fm, [('ONLY', path)])
+                    self.mount()
+                    if legacy:
+                        self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
+                    else:
+                        rid = os.path.basename(path)
+                        self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
+                    self.assertTrue(poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
+                    self.assert_recording_gone('ONLY', path)
+                    self.wait_storage_fault('CLEARED')
+
     def test_pending_removal_under_mount_does_not_evict_on_returned_disk(self):
         """A blocked bare-mount recording belongs to the hidden filesystem after recovery."""
         rows = self.start_with_protected(2)

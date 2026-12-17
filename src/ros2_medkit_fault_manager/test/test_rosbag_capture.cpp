@@ -1807,7 +1807,7 @@ TEST_F(RosbagCaptureTest, RemovalFollowsTheConfiguredParentBeforeDotDot) {
   InMemoryFaultStorage storage;
   ros2_medkit_fault_manager::RosbagFileInfo row;
   row.fault_code = "MOVE";
-  row.file_path = path.string();
+  row.file_path = path.string() + "/";
   seed_rosbag_rows(storage, {row});
   RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
   RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
