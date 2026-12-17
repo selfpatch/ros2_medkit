@@ -165,6 +165,26 @@ class FailingEvictionStorage : public InMemoryFaultStorage {
   std::string failing_recording_;
 };
 
+class RecoveringUnstoredStorage : public InMemoryFaultStorage {
+ public:
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (fail_stage && !changes.pending_insert.empty()) {
+      throw std::runtime_error("pending insert unavailable");
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  void set_rosbag_removal_progress(const std::string & path, const std::string & progress) override {
+    if (fail_progress) {
+      throw std::runtime_error("pending progress unavailable");
+    }
+    InMemoryFaultStorage::set_rosbag_removal_progress(path, progress);
+  }
+
+  bool fail_stage{true};
+  bool fail_progress{false};
+};
+
 /// Storage whose reads the quota decision needs fail on demand.
 class FailingPolicyReadStorage : public InMemoryFaultStorage {
  public:
@@ -1317,6 +1337,46 @@ TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) 
   worker.remember_directory(path);
   EXPECT_FALSE(worker.discard_recording(path));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
+}
+
+TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart) {
+  RecoveringUnstoredStorage storage;
+  const auto path = (dir_ / "unstored_partial").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "already_removed") << "old";
+  std::ofstream(std::filesystem::path(path) / "remaining") << "keep until charged";
+  RosbagFileInfo row;
+  row.fault_code = "UNSTORED";
+  row.recording_id = "unstored_partial";
+  row.file_path = path;
+  row.format = "mcap";
+  row.size_bytes = 128;
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    first.remember_directory(path, true);
+    ASSERT_TRUE(first.journal_unstored(row));
+    std::filesystem::remove(std::filesystem::path(path) / "already_removed");
+    EXPECT_FALSE(first.recover_unstored(dir_.string())) << "a failed stage must block another capture";
+  }
+  const auto marker = path + ".ros2_medkit_unstored";
+  ASSERT_TRUE(std::filesystem::exists(marker));
+  ASSERT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "remaining"));
+
+  storage.fail_stage = false;
+  storage.fail_progress = true;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_FALSE(restarted.recover_unstored(dir_.string()));
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().size_bytes, 128u);
+  EXPECT_TRUE(std::filesystem::exists(marker));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "remaining"));
+
+  storage.fail_progress = false;
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_FALSE(std::filesystem::exists(marker));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

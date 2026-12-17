@@ -16,6 +16,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <nlohmann/json.hpp>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -153,6 +154,108 @@ void empty_directory(DIR * dir) {
 std::filesystem::path recording_path(const std::string & path) {
   const std::filesystem::path root(path);
   return root.has_filename() ? root : root.parent_path();
+}
+
+std::filesystem::path unstored_journal_path(const std::string & path) {
+  return recording_path(path).string() + RetentionWorker::kUnstoredJournalSuffix;
+}
+
+void sync_parent(const std::filesystem::path & path);
+
+void remove_unstored_journal(const std::string & path) {
+  std::error_code ec;
+  const auto marker = unstored_journal_path(path);
+  std::filesystem::remove(marker, ec);
+  if (ec) {
+    throw std::system_error(ec);
+  }
+  sync_parent(marker);
+}
+
+void write_all(int fd, const std::string & data) {
+  size_t offset = 0;
+  while (offset != data.size()) {
+    const auto count = ::write(fd, data.data() + offset, data.size() - offset);
+    check(static_cast<int>(count));
+    if (count == 0) {
+      throw std::runtime_error("short write of unstored recording journal");
+    }
+    offset += static_cast<size_t>(count);
+  }
+}
+
+void sync_parent(const std::filesystem::path & path) {
+  const int fd = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  check(fd);
+  const int result = ::fsync(fd);
+  const int error = errno;
+  ::close(fd);
+  if (result != 0) {
+    throw std::system_error(error, std::generic_category());
+  }
+}
+
+class File {
+ public:
+  explicit File(int fd) : fd_(fd) {
+    check(fd_);
+  }
+  File(const File &) = delete;
+  File & operator=(const File &) = delete;
+  ~File() {
+    ::close(fd_);
+  }
+  int fd() const {
+    return fd_;
+  }
+
+ private:
+  int fd_;
+};
+
+struct UnstoredJournal {
+  RosbagFileInfo row;
+  std::string directory_id;
+};
+
+UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
+  File file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  struct stat info {};
+  check(::fstat(file.fd(), &info));
+  if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 65536) {
+    throw std::runtime_error("invalid unstored recording journal size or type");
+  }
+  std::string contents(static_cast<size_t>(info.st_size), '\0');
+  size_t offset = 0;
+  while (offset != contents.size()) {
+    const auto count = ::read(file.fd(), contents.data() + offset, contents.size() - offset);
+    check(static_cast<int>(count));
+    if (count == 0) {
+      throw std::runtime_error("truncated unstored recording journal");
+    }
+    offset += static_cast<size_t>(count);
+  }
+  const auto parsed = nlohmann::json::parse(contents);
+  if (parsed.at("version").get<int>() != 1) {
+    throw std::runtime_error("unsupported unstored recording journal version");
+  }
+  UnstoredJournal result;
+  result.row.fault_code = parsed.at("fault_code").get<std::string>();
+  result.row.recording_id = parsed.at("recording_id").get<std::string>();
+  result.row.file_path = parsed.at("file_path").get<std::string>();
+  result.row.format = parsed.at("format").get<std::string>();
+  result.row.duration_sec = parsed.at("duration_sec").get<double>();
+  result.row.size_bytes = parsed.at("size_bytes").get<size_t>();
+  result.row.created_at_ns = parsed.at("created_at_ns").get<int64_t>();
+  result.directory_id = parsed.at("directory_id").get<std::string>();
+  std::error_code journal_error;
+  std::error_code marker_error;
+  const auto expected = std::filesystem::absolute(unstored_journal_path(result.row.file_path), journal_error);
+  const auto actual = std::filesystem::absolute(marker, marker_error);
+  if (journal_error || marker_error || expected != actual || result.directory_id.empty()) {
+    throw std::runtime_error("unstored recording journal names a different path");
+  }
+  return result;
 }
 
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
@@ -385,6 +488,139 @@ bool RetentionWorker::discard_recording(const std::string & path) {
     return false;
   }
   return true;
+}
+
+bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  std::string expected_id;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(row.file_path);
+    if (known != live_directories_.end()) {
+      expected_id = known->second;
+    }
+  }
+  if (expected_id.empty()) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+               "Cannot journal unstored recording '%s': no writer-bound directory identity", row.file_path.c_str());
+    return false;
+  }
+  const auto marker = unstored_journal_path(row.file_path);
+  try {
+    const nlohmann::json contents = {{"version", 1},
+                                     {"fault_code", row.fault_code},
+                                     {"recording_id", row.recording_id},
+                                     {"file_path", row.file_path},
+                                     {"format", row.format},
+                                     {"duration_sec", row.duration_sec},
+                                     {"size_bytes", row.size_bytes},
+                                     {"created_at_ns", row.created_at_ns},
+                                     {"directory_id", expected_id}};
+    File file(::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    write_all(file.fd(), contents.dump());
+    check(::fsync(file.fd()));
+    sync_parent(marker);
+    return true;
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot journal unstored recording '%s': %s",
+               row.file_path.c_str(), e.what());
+    return false;
+  }
+}
+
+void RetentionWorker::clear_unstored_journal(const std::string & path) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  try {
+    remove_unstored_journal(path);
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
+               path.c_str(), e.what());
+  }
+}
+
+bool RetentionWorker::recover_unstored(const std::string & storage_root) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  std::error_code ec;
+  if (!std::filesystem::exists(storage_root, ec)) {
+    return !ec;
+  }
+  bool all_charged = true;
+  for (std::filesystem::directory_iterator it(storage_root, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto marker = it->path();
+    const auto name = marker.filename().string();
+    const auto suffix_size = std::strlen(kUnstoredJournalSuffix);
+    if (name.size() <= suffix_size ||
+        name.compare(name.size() - suffix_size, suffix_size, kUnstoredJournalSuffix) != 0) {
+      continue;
+    }
+    try {
+      auto journal = read_unstored_journal(marker);
+      const auto root = recording_path(journal.row.file_path);
+      const StorageDirectory parent(root.parent_path());
+      const auto prefix = directory_id(parent.fd()) + "/";
+      if (journal.directory_id.rfind(prefix, 0) != 0) {
+        throw std::runtime_error("recording storage directory changed since journal was written");
+      }
+      struct stat entry {};
+      if (::fstatat(parent.fd(), root.filename().c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
+        if (errno != ENOENT) {
+          throw std::system_error(errno, std::generic_category());
+        }
+        // The original path is gone. Nothing remains there to charge or unlink.
+        remove_unstored_journal(journal.row.file_path);
+        continue;
+      }
+      if (prefix + directory_id(entry, parent.fd(), root.filename().c_str()) != journal.directory_id) {
+        throw std::runtime_error("recording was replaced since journal was written");
+      }
+
+      const auto pending = storage_->get_pending_rosbag_removals();
+      const auto known = std::find_if(pending.begin(), pending.end(), [&](const RosbagFileInfo & row) {
+        return row.file_path == journal.row.file_path;
+      });
+      std::string progress;
+      if (known != pending.end()) {
+        progress = known->removal_progress;
+        if (!progress.empty() && progress != journal.directory_id && progress != "empty:" + journal.directory_id) {
+          throw std::runtime_error("pending recording identity differs from journal");
+        }
+      } else {
+        const auto live = storage_->get_rosbag_files_by_recording(journal.row.recording_id);
+        if (std::any_of(live.begin(), live.end(), [&](const RosbagFileInfo & row) {
+              return row.file_path == journal.row.file_path;
+            })) {
+          throw std::runtime_error("a live row now owns the journaled path");
+        }
+        RosbagChangeSet changes;
+        changes.defer_removal = true;
+        changes.pending_insert.push_back(journal.row);
+        const auto applied = storage_->apply_rosbag_changes(changes);
+        if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), journal.row.file_path) ==
+            applied.orphaned_paths.end()) {
+          throw std::runtime_error("journaled recording was not staged as pending");
+        }
+      }
+      if (progress.empty()) {
+        storage_->set_rosbag_removal_progress(journal.row.file_path, journal.directory_id);
+        progress = journal.directory_id;
+      }
+      // The durable pending row now charges the bytes and carries the bound identity.
+      remove_unstored_journal(journal.row.file_path);
+      core::FreedRecording removal{journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry,
+                                   progress};
+      remove_recording(removal, false);
+    } catch (const std::exception & e) {
+      all_charged = false;
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover unstored recording journal '%s': %s",
+                 marker.c_str(), e.what());
+    }
+  }
+  if (ec) {
+    all_charged = false;
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot enumerate unstored recordings in '%s': %s",
+               storage_root.c_str(), ec.message().c_str());
+  }
+  return all_charged;
 }
 
 std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vector<RosbagFileInfo> & pending) {

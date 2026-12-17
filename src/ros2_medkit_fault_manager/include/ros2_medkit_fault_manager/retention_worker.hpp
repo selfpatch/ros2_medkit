@@ -42,6 +42,7 @@ namespace ros2_medkit_fault_manager {
 /// logs a WARN and drops the job.
 class RetentionWorker {
  public:
+  static constexpr const char * kUnstoredJournalSuffix = ".ros2_medkit_unstored";
   enum class Mode { kThread, kInline };
 
   RetentionWorker(core::LogSink & log_sink, std::string logger_name, Mode mode, FaultStorage * storage);
@@ -90,6 +91,15 @@ class RetentionWorker {
   /// intact. Returns false and logs a warning if identity or removal fails.
   bool discard_recording(const std::string & path);
 
+  /// Persist a writer-bound, unstored bag before attempting a discard that may
+  /// fail partway through. The journal survives a restart and prevents another
+  /// capture from ignoring bytes that the database could not yet charge.
+  bool journal_unstored(const RosbagFileInfo & row);
+  void clear_unstored_journal(const std::string & path);
+  /// Stage journaled bags as pending when storage recovers, then retry removal.
+  /// False means at least one bag is still uncharged and new captures must wait.
+  bool recover_unstored(const std::string & storage_root);
+
   /// After a verified remount, identify exact pending paths on the hidden backing directory.
   static std::unordered_set<std::string> hidden_removals(const std::vector<RosbagFileInfo> & pending);
 
@@ -133,6 +143,7 @@ class RetentionWorker {
   FaultStorage * const storage_;  ///< Required and outlives the worker.
   std::vector<Retry> retries_;
   std::unordered_map<std::string, std::string> live_directories_;
+  std::mutex journal_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};
   mutable std::mutex mutex_;
   std::condition_variable cv_;

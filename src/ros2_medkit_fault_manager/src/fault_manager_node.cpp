@@ -2458,6 +2458,8 @@ void FaultManagerNode::handle_list_rosbags(
   std::set<std::string> reaped;  // one cleanup per path, not per row
   // After one refused removal the listing tries no other, so it waits on a failing storage once.
   bool removal_refused = false;
+  bool stale_cleanup_succeeded = false;
+  bool uncertain_cleanup_only = false;
   retry_rosbag_storage_check();
   forget_missing_and_release();
   // Read once, before the marker check: storage_found_again removes the rows of every missing directory itself.
@@ -2488,10 +2490,16 @@ void FaultManagerNode::handle_list_rosbags(
       // leaving the sibling rows would keep charging the quota for nothing. Deleting
       // by fault code would instead take that fault's healthy recordings with it.
       if (!removal_refused && reaped.insert(info.file_path).second) {
+        const auto before_cleanup_revision = rosbag_retention_->removal_revision();
         try {
           auto removal = rosbag_retention_->forget_path(info.file_path);
+          stale_cleanup_succeeded |= removal.removed_rows != 0;
           retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
         } catch (const RosbagCommitInDoubt & e) {
+          // A healthy sibling may still be served from the facts read before this
+          // request's own uncertain cleanup, but only if no other removal raced it.
+          uncertain_cleanup_only = !stale_cleanup_succeeded && before_cleanup_revision == revision &&
+                                   rosbag_retention_->removal_revision() == revision + 1;
           // A read does not fail for its cleanup: the entry is left out, the rows may stay.
           RCLCPP_WARN(get_logger(),
                       "Stale rows of recording '%s' may still be stored; the remaining stale rows wait for the next "
@@ -2514,10 +2522,7 @@ void FaultManagerNode::handle_list_rosbags(
     available.push_back(std::move(info));
   }
   try {
-    // An uncertain cleanup can leave PostgreSQL in reconnect backoff. Its own
-    // revision change must not force another read just to serve healthy bags.
-    if (!removal_refused && revision != rosbag_retention_->removal_revision() &&
-        (!available.empty() || !unavailable_rows.empty())) {
+    if (revision != rosbag_retention_->removal_revision() && (!available.empty() || !unavailable_rows.empty())) {
       // Revalidate both groups. A concurrent clear can move the sole listed row
       // to pending while its directory lookup fails, leaving available empty.
       auto live = available;
@@ -2533,6 +2538,14 @@ void FaultManagerNode::handle_list_rosbags(
       available.erase(std::remove_if(available.begin(), available.end(), released), available.end());
       unavailable_rows.erase(std::remove_if(unavailable_rows.begin(), unavailable_rows.end(), released),
                              unavailable_rows.end());
+    }
+  } catch (const FaultStorage::IgnorableConnectionException & e) {
+    if (uncertain_cleanup_only && rosbag_retention_->removal_revision() == revision + 1) {
+      RCLCPP_WARN(get_logger(), "ListRosbags could not revalidate after its uncertain stale cleanup: %s", e.what());
+    } else {
+      response->success = false;
+      response->error_message = storage_unavailable(e);
+      return;
     }
   } catch (const std::exception & e) {
     response->success = false;

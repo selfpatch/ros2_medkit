@@ -1200,6 +1200,19 @@ TEST_F(RosbagCaptureTest, PendingMetadataReservesAPathWhoseDirectoryIsGone) {
   RosbagCapture::release_bag_path_claim(*claimed);
 }
 
+TEST_F(RosbagCaptureTest, UnstoredJournalReservesAPathWhoseDirectoryIsGone) {
+  constexpr int64_t kTimestampMs = 1785441426087;
+  const auto original = (temp_dir_ / "fault_UNSTORED_1785441426087").string();
+  const auto marker = original + RetentionWorker::kUnstoredJournalSuffix;
+  std::ofstream(marker) << "recovery pending";
+
+  const auto claimed = RosbagCapture::claim_bag_path(temp_dir_.string(), "UNSTORED", kTimestampMs);
+  ASSERT_TRUE(claimed.has_value());
+  EXPECT_EQ(*claimed, (temp_dir_ / "fault_UNSTORED_1785441426088").string());
+  EXPECT_TRUE(std::filesystem::exists(marker));
+  RosbagCapture::release_bag_path_claim(*claimed);
+}
+
 // @verifies REQ_INTEROP_088
 TEST_F(RosbagCaptureTest, TwoCapturesOpeningOnTheSameMillisecondGetDistinctPaths) {
   // Neither writer has created its directory yet: the claim alone keeps them apart.

@@ -1484,6 +1484,13 @@ void RosbagCapture::refresh_hidden_removals() {
 
 bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
                                            const std::set<std::string> & entity_topics) {
+  std::error_code root_error;
+  const auto root = storage_root(config_.storage_path, root_error);
+  if (root_error || !retention_worker_->recover_unstored(root.string())) {
+    RCLCPP_WARN(node_->get_logger(), "Cannot start recording '%s' while an unstored bag awaits recovery",
+                fault_code.c_str());
+    return false;
+  }
   if (retention_->policy_state()->mode != core::RetentionMode::kUnconfigured) {
     refresh_hidden_removals();
   }
@@ -1708,7 +1715,12 @@ std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & bas
           reserved = std::any_of(live.begin(), live.end(), names_path) ||
                      std::any_of(pending.begin(), pending.end(), names_path);
         }
-        if (!reserved) {
+        const auto marker = std::filesystem::symlink_status(candidate + RetentionWorker::kUnstoredJournalSuffix, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+          throw std::system_error(ec);
+        }
+        ec.clear();
+        if (!reserved && !std::filesystem::exists(marker)) {
           return candidate;
         }
       } catch (...) {
@@ -1831,14 +1843,17 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       return UnstoredRemoval::kInDoubt;
     } catch (const std::exception & e) {
       RCLCPP_WARN(node_->get_logger(), "Could not stage recording '%s' for removal: %s", bag_path.c_str(), e.what());
-      // The storage contract says this is a definite rollback. No row can
-      // reach the bag, so remove only the directory bound at writer open.
+      // The stage definitely rolled back. Journal before touching the directory:
+      // a partially failed discard must be found after a restart and charged
+      // when the database recovers.
+      if (!retention_worker_->journal_unstored(pending_row)) {
+        return UnstoredRemoval::kInDoubt;
+      }
       if (retention_worker_->discard_recording(bag_path)) {
+        retention_worker_->clear_unstored_journal(bag_path);
         return UnstoredRemoval::kRemoved;
       }
-      RCLCPP_WARN(node_->get_logger(),
-                  "Recording '%s' has no pending row and its directory could not be discarded; it is unreachable "
-                  "and uncounted",
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits journal recovery after a failed discard",
                   bag_path.c_str());
       return UnstoredRemoval::kInDoubt;
     }
@@ -1902,14 +1917,16 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
     // be able to evict it.
-    if (!retention_worker_->discard_recording(bag_path)) {
-      // Say so rather than claim a discard that did not happen: what is left is the
-      // unreachable, uncounted directory the discard exists to prevent.
+    if (!retention_worker_->journal_unstored(pending_row)) {
       RCLCPP_WARN(node_->get_logger(),
-                  "Failed to store rosbag metadata for '%s' (%s), and the bag could not be removed either; "
-                  "it is now unreachable and uncounted on disk",
+                  "Failed to store rosbag metadata for '%s' (%s); discard journal could not be "
+                  "saved, so the directory is preserved",
+                  bag_path.c_str(), outcome.error.c_str());
+    } else if (!retention_worker_->discard_recording(bag_path)) {
+      RCLCPP_WARN(node_->get_logger(), "Failed to store rosbag metadata for '%s' (%s); the bag awaits journal recovery",
                   bag_path.c_str(), outcome.error.c_str());
     } else {
+      retention_worker_->clear_unstored_journal(bag_path);
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s); discarded the bag, nothing could reference it",
                   bag_path.c_str(), outcome.error.c_str());
