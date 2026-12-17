@@ -368,13 +368,13 @@ class FaultManagerClient:
             raise AssertionError(f'{name} did not answer\n' + self.failure_context())
         return answer
 
-    def report(self, code, severity=SEVERITY_ERROR):
+    def report(self, code, severity=SEVERITY_ERROR, source_id=SOURCE_ID):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
         request.severity = severity
         request.description = 'pin'
-        request.source_id = SOURCE_ID
+        request.source_id = source_id
         return self._call(ReportFault, 'report_fault', request)
 
     def report_async(self, code):

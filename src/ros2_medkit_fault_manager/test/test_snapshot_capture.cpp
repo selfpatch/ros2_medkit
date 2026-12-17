@@ -26,6 +26,7 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
@@ -366,6 +367,43 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureReadsALatchedTopicPublishedOnce) {
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/setpoint"));
   EXPECT_DOUBLE_EQ(parsed["/plc/setpoint"]["data"].get<double>(), 18.5);
+}
+
+// A per_source record keeps its own readings: the capture for {code, source} is stored under that
+// owner, so GetFault on the record lists them and clearing the record removes them. Nothing may
+// land on the shared record of the code, which does not exist for a per_source code.
+TEST_F(SnapshotCaptureTest, CaptureForAPerSourceRecordIsStoredUnderItsOwner) {
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>("/plc/flow", rclcpp::QoS(1).reliable().transient_local());
+  std_msgs::msg::Float64 msg;
+  msg.data = 7.25;
+  pub->publish(msg);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 5.0;
+  config.fault_specific["PLC_FLOW_LOW"] = {"/plc/flow"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return node_->count_publishers("/plc/flow") > 0;
+      },
+      std::chrono::seconds(5)));
+
+  const FaultId record{"PLC_FLOW_LOW", "/line_a/plc"};
+  capture.capture(record);
+
+  auto frame = storage_->get_freeze_frame(record);
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->owner, "/line_a/plc");
+  EXPECT_DOUBLE_EQ(nlohmann::json::parse(frame->data)["/plc/flow"]["data"].get<double>(), 7.25);
+  auto snapshots = storage_->get_snapshots(record);
+  ASSERT_EQ(snapshots.size(), 1u);
+  EXPECT_EQ(snapshots[0].owner, "/line_a/plc");
+
+  const FaultId shared{"PLC_FLOW_LOW", kSharedOwner};
+  EXPECT_FALSE(storage_->get_freeze_frame(shared).has_value());
+  EXPECT_TRUE(storage_->get_snapshots(shared).empty());
 }
 
 // A latched publisher with a history depth above one retains several samples and replays them
