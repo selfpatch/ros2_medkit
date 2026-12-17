@@ -44,6 +44,7 @@ catches a regression back to that.
 """
 
 import pathlib
+import shutil
 import sys
 
 import pytest
@@ -74,9 +75,15 @@ def test_guard_does_not_break_a_real_configure(tmp_path):
     See ros2_medkit_test_utils.cmake_guard for what "suppresses the right
     tests" asserts.
     """
+    # Match a package build even in a full checkout. Neither configure may
+    # depend on gateway sources next to the watchdog (issue #796).
+    source = shutil.copytree(
+        PACKAGE_ROOT, tmp_path / 'src' / PACKAGE_ROOT.name,
+        ignore=shutil.ignore_patterns('build', 'install', 'log', '.git', '__pycache__'),
+    )
     baseline_build = tmp_path / 'baseline_build'
     baseline_install = tmp_path / 'baseline_install'
-    baseline = configure(PACKAGE_ROOT, baseline_build, baseline_install)
+    baseline = configure(source, baseline_build, baseline_install)
     assert baseline.returncode == 0, (
         f'ros2_medkit_graph_watchdog: baseline configure failed, so the system-package '
         f'configure below cannot be compared against anything:\n{baseline.stderr}'
@@ -85,7 +92,7 @@ def test_guard_does_not_break_a_real_configure(tmp_path):
 
     guarded_build = tmp_path / 'guarded_build'
     guarded = configure(
-        PACKAGE_ROOT, guarded_build, SYSTEM_INSTALL_PREFIX, localstatedir='/var'
+        source, guarded_build, SYSTEM_INSTALL_PREFIX, localstatedir='/var'
     )
     assert_guard_suppressed_launch_tests(
         'ros2_medkit_graph_watchdog', baseline_tests, guarded, guarded_build, baseline_build
