@@ -29,6 +29,7 @@ import textwrap
 import time
 
 import medkit_domain
+from medkit_test_harness import pidfd_open
 import medkit_test_watchdog
 import pytest
 
@@ -91,7 +92,7 @@ def wait_until_gone(pids, timeout=10):
     left = []
     for pid in pids:
         try:
-            fd = os.pidfd_open(pid)
+            fd = pidfd_open(pid)
         except ProcessLookupError:
             continue
         try:

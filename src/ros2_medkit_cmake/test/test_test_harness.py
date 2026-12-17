@@ -26,7 +26,7 @@ import sys
 import textwrap
 import time
 
-from medkit_test_harness import ManagedProcess
+from medkit_test_harness import ManagedProcess, pidfd_open
 import pytest
 
 # Far above what each step needs on an idle machine, far below the ctest TIMEOUT.
@@ -49,7 +49,7 @@ def _alive(pid):
 def _wait_gone(pid, timeout=BOUND_SEC):
     """Block until pid exits, also when it is not our child; a zombie is left unreaped."""
     try:
-        fd = os.pidfd_open(pid)
+        fd = pidfd_open(pid)
     except ProcessLookupError:
         return True
     try:
