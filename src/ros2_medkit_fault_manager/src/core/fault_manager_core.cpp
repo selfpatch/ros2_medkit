@@ -981,7 +981,7 @@ void FaultManagerCore::announce_queued_writes_locked() {
       announce_clear(clear.id, clear.before, symptoms, clear.cleared_at_ns, true, outcome, &auto_cleared,
                      clear.symptom ? kAuditSourceCorrelationAutoClear : kAuditSourceClearService);
       if (outcome.success) {
-        hooks_.on_cleared_late(clear.id, auto_cleared, clear.cleared_at_steady);
+        hooks_.on_clear_committed(clear.id, auto_cleared, clear.cleared_at_steady);
       }
     });
   }
@@ -1083,8 +1083,10 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
   // the clear's own transaction: its event and audit record need no later read.
   std::optional<fd::FaultRecord> fault;
   bool cleared = false;
+  std::chrono::steady_clock::time_point cleared_at;
   try {
     cleared = storage_->clear_fault(id, &fault);
+    cleared_at = std::chrono::steady_clock::now();
   } catch (const FaultStorage::CommitInDoubtException & e) {
     // Answered as failed. FaultStorage::commit_status() decides later whether it is announced. storage_unavailable
     // stays false: the writer does not send it again.
@@ -1130,7 +1132,11 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
     return outcome;
   }
 
-  announce_clear(id, fault, symptoms, 0, false, outcome, nullptr, kAuditSourceClearService);
+  std::vector<FaultId> auto_cleared;
+  announce_clear(id, fault, symptoms, 0, false, outcome, &auto_cleared, kAuditSourceClearService);
+  if (outcome.success) {
+    hooks_.on_clear_committed(id, auto_cleared, cleared_at);
+  }
   return outcome;
 }
 
