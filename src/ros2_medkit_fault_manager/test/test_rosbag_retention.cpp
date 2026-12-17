@@ -1364,7 +1364,8 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
 
   storage.fail_stage = false;
   storage.fail_progress = true;
-  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  CapturingLogSink log;
+  RetentionWorker restarted(log, kLogger, RetentionWorker::Mode::kInline, &storage);
   EXPECT_FALSE(restarted.recover_unstored(dir_.string()));
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
@@ -1372,11 +1373,69 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   EXPECT_TRUE(std::filesystem::exists(marker));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "remaining"));
 
+  // Model an old startup retry queued after staging but before progress was
+  // persisted. The journal's later recovery becomes the sole removal owner.
+  ros2_medkit_fault_manager::core::FreedRecording stale{path, row.recording_id, RemovalReason::kRetry, ""};
+  EXPECT_FALSE(restarted.remove_recording(stale));
+
   storage.fail_progress = false;
   EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  log.lines.clear();
+  restarted.retry_removals();
+  restarted.retry_removals();
+  EXPECT_TRUE(log.lines.empty()) << "an unbound retry continued after journal recovery";
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_FALSE(std::filesystem::exists(marker));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, JournalBelongsToTheStorageThatCreatedIt) {
+  RecoveringUnstoredStorage first_storage;
+  InMemoryFaultStorage second_storage;
+  const auto path = (dir_ / "shared_tmp_bag").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "first manager";
+  RosbagFileInfo row;
+  row.fault_code = "FIRST";
+  row.recording_id = "shared_tmp_bag";
+  row.file_path = path;
+  row.format = "mcap";
+  row.size_bytes = 13;
+  RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
+  first.remember_directory(path, true);
+  ASSERT_TRUE(first.journal_unstored(row));
+
+  RetentionWorker second(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &second_storage);
+  EXPECT_TRUE(second.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "data"));
+  EXPECT_TRUE(second_storage.get_pending_rosbag_removals().empty());
+
+  first_storage.fail_stage = false;
+  EXPECT_TRUE(first.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(RosbagRetentionStore, JournalPublicationDoesNotReplaceAnExistingMarker) {
+  InMemoryFaultStorage storage;
+  const auto path = (dir_ / "existing_journal_bag").string();
+  std::filesystem::create_directory(path);
+  const auto marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  std::ofstream(marker) << "original marker";
+  RosbagFileInfo row;
+  row.fault_code = "FIRST";
+  row.recording_id = "existing_journal_bag";
+  row.file_path = path;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  EXPECT_FALSE(worker.journal_unstored(row));
+  std::ifstream saved(marker);
+  std::string contents;
+  std::getline(saved, contents);
+  EXPECT_EQ(contents, "original marker");
+  for (const auto & entry : std::filesystem::directory_iterator(dir_)) {
+    EXPECT_EQ(entry.path().filename().string().find(".ros2_medkit_unstored_tmp_"), std::string::npos)
+        << "failed journal publication left an incomplete temp file";
+  }
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

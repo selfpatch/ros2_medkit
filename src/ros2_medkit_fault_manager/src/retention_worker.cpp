@@ -216,7 +216,18 @@ class File {
 struct UnstoredJournal {
   RosbagFileInfo row;
   std::string directory_id;
+  std::string owner_id;
 };
+
+std::string random_owner_id() {
+  std::random_device random;
+  return std::to_string(random()) + ":" + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
+         std::to_string(random());
+}
+
+std::string journal_owner(FaultStorage & storage) {
+  return storage.get_or_create_rosbag_journal_owner_id(random_owner_id());
+}
 
 UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
   File file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -248,11 +259,12 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
   result.row.size_bytes = parsed.at("size_bytes").get<size_t>();
   result.row.created_at_ns = parsed.at("created_at_ns").get<int64_t>();
   result.directory_id = parsed.at("directory_id").get<std::string>();
+  result.owner_id = parsed.at("owner_id").get<std::string>();
   std::error_code journal_error;
   std::error_code marker_error;
   const auto expected = std::filesystem::absolute(unstored_journal_path(result.row.file_path), journal_error);
   const auto actual = std::filesystem::absolute(marker, marker_error);
-  if (journal_error || marker_error || expected != actual || result.directory_id.empty()) {
+  if (journal_error || marker_error || expected != actual || result.directory_id.empty() || result.owner_id.empty()) {
     throw std::runtime_error("unstored recording journal names a different path");
   }
   return result;
@@ -322,7 +334,9 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
   const auto id = prefix + directory_id(entry, base, name.c_str());
   if (emptied) {
     if (progress != "empty:" + id) {
-      return false;  // already removed and replaced before database finalization
+      // The old directory may have been renamed away and replaced. A visible
+      // replacement does not prove that the original bytes were freed.
+      throw std::runtime_error("recording directory changed after it was emptied");
     }
   } else {
     if (!progress.empty() && progress != id) {
@@ -506,7 +520,9 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
     return false;
   }
   const auto marker = unstored_journal_path(row.file_path);
+  const auto temporary = marker.parent_path() / (".ros2_medkit_unstored_tmp_" + random_owner_id());
   try {
+    const auto owner = journal_owner(*storage_);
     const nlohmann::json contents = {{"version", 1},
                                      {"fault_code", row.fault_code},
                                      {"recording_id", row.recording_id},
@@ -515,13 +531,22 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
                                      {"duration_sec", row.duration_sec},
                                      {"size_bytes", row.size_bytes},
                                      {"created_at_ns", row.created_at_ns},
-                                     {"directory_id", expected_id}};
-    File file(::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+                                     {"directory_id", expected_id},
+                                     {"owner_id", owner}};
+    File file(::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
     write_all(file.fd(), contents.dump());
     check(::fsync(file.fd()));
+    // A hard link publishes a fully synced inode without replacing a previous
+    // journal. An interrupted or short write leaves only an unpublished temp.
+    check(::linkat(AT_FDCWD, temporary.c_str(), AT_FDCWD, marker.c_str(), 0));
     sync_parent(marker);
+    std::error_code cleanup_error;
+    std::filesystem::remove(temporary, cleanup_error);
+    schedule_journal_retry(marker.parent_path().string());
     return true;
   } catch (const std::exception & e) {
+    std::error_code cleanup_error;
+    std::filesystem::remove(temporary, cleanup_error);
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot journal unstored recording '%s': %s",
                row.file_path.c_str(), e.what());
     return false;
@@ -541,11 +566,16 @@ void RetentionWorker::clear_unstored_journal(const std::string & path) {
 bool RetentionWorker::recover_unstored(const std::string & storage_root) {
   std::lock_guard<std::mutex> journal_lock(journal_mutex_);
   std::error_code ec;
-  if (!std::filesystem::exists(storage_root, ec)) {
+  const auto absolute_root = std::filesystem::absolute(storage_root, ec);
+  if (ec) {
+    return false;
+  }
+  const auto root_path = absolute_root.string();
+  if (!std::filesystem::exists(root_path, ec)) {
     return !ec;
   }
   bool all_charged = true;
-  for (std::filesystem::directory_iterator it(storage_root, ec), end; !ec && it != end; it.increment(ec)) {
+  for (std::filesystem::directory_iterator it(root_path, ec), end; !ec && it != end; it.increment(ec)) {
     const auto marker = it->path();
     const auto name = marker.filename().string();
     const auto suffix_size = std::strlen(kUnstoredJournalSuffix);
@@ -555,6 +585,11 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
     }
     try {
       auto journal = read_unstored_journal(marker);
+      if (journal.owner_id != journal_owner(*storage_)) {
+        // The default storage root can be the shared system temp directory.
+        // Another manager's database owns this recording and its journal.
+        continue;
+      }
       const auto root = recording_path(journal.row.file_path);
       const StorageDirectory parent(root.parent_path());
       const auto prefix = directory_id(parent.fd()) + "/";
@@ -618,7 +653,16 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
   if (ec) {
     all_charged = false;
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot enumerate unstored recordings in '%s': %s",
-               storage_root.c_str(), ec.message().c_str());
+               root_path.c_str(), ec.message().c_str());
+  }
+  if (all_charged) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    journal_roots_.erase(root_path);
+    if (journal_roots_.empty()) {
+      journal_due_ = Clock::time_point::max();
+    }
+  } else {
+    schedule_journal_retry(root_path);
   }
   return all_charged;
 }
@@ -758,8 +802,9 @@ void RetentionWorker::thread_loop() {
   };
   while (true) {
     // Even a one-shot clear must be retried if no floor or age sweep is configured.
-    if (periodic_ || !retries_.empty()) {
-      cv_.wait_until(lock, periodic_ ? std::min(periodic_due_, retry_due_) : retry_due_, ready);
+    if (periodic_ || !retries_.empty() || !journal_roots_.empty()) {
+      cv_.wait_until(lock, std::min({periodic_ ? periodic_due_ : Clock::time_point::max(), retry_due_, journal_due_}),
+                     ready);
     } else {
       cv_.wait(lock, ready);
     }
@@ -780,6 +825,18 @@ void RetentionWorker::thread_loop() {
       lock.unlock();
       run_job({"removal retry", [this]() {
                  retry_removals();
+               }});
+      lock.lock();
+      continue;
+    }
+    if (Clock::now() >= journal_due_) {
+      const std::vector<std::string> roots(journal_roots_.begin(), journal_roots_.end());
+      journal_due_ = Clock::now() + std::chrono::minutes(1);
+      lock.unlock();
+      run_job({"unstored recovery", [this, &roots]() {
+                 for (const auto & root : roots) {
+                   recover_unstored(root);
+                 }
                }});
       lock.lock();
       continue;
@@ -822,6 +879,24 @@ void RetentionWorker::schedule_retry(const core::FreedRecording & recording, boo
   }
 }
 
+void RetentionWorker::schedule_journal_retry(const std::string & root) {
+  if (mode_ != Mode::kThread) {
+    return;
+  }
+  std::error_code ec;
+  const auto absolute_root = std::filesystem::absolute(root, ec);
+  if (ec) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot schedule unstored recovery in '%s': %s",
+               root.c_str(), ec.message().c_str());
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  journal_roots_.insert(absolute_root.string());
+  journal_due_ = std::min(journal_due_, Clock::now() + std::chrono::minutes(1));
+  periodic_changed_ = true;
+  cv_.notify_one();
+}
+
 void RetentionWorker::retry_removals() {
   std::vector<Retry> batch;
   {
@@ -830,6 +905,22 @@ void RetentionWorker::retry_removals() {
     retry_due_ = Clock::time_point::max();
   }
   for (const auto & retry : batch) {
+    try {
+      const auto pending = storage_->get_pending_rosbag_removals();
+      const auto row = std::find_if(pending.begin(), pending.end(), [&](const RosbagFileInfo & info) {
+        return info.file_path == retry.recording.path;
+      });
+      if (row == pending.end() || (retry.recording.removal_progress.empty() && !row->removal_progress.empty())) {
+        // A journal recovery may have bound or finalized the path since an
+        // earlier startup retry was queued. Never restart that unbound work.
+        continue;
+      }
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not inspect retry '%s': %s",
+                 retry.recording.path.c_str(), e.what());
+      schedule_retry(retry.recording, retry.directory_gone);
+      continue;
+    }
     if (retry.directory_gone) {
       // The commit response might have been lost. Never unlink a path twice on a database retry.
       finish_removal(retry.recording);

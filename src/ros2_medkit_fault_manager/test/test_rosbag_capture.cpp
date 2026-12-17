@@ -2031,6 +2031,13 @@ TEST_F(RosbagCaptureTest, RemovalKeepsItsDirectoryAcrossStorageFailuresAndMoves)
       EXPECT_TRUE(fs::is_directory(path));
       if (fault != Fault::kRmdir) {
         EXPECT_TRUE(fs::exists(path / "replacement"));
+      } else {
+        // The empty-phase commit succeeded, then a different empty directory
+        // took the path. Retrying now must not finalize the old pending charge.
+        worker.retry_removals();
+        EXPECT_TRUE(fs::is_directory(path));
+        EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+        EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
       }
       fs::rename(path, volume / "untouched");
       fs::rename(volume / "bag.saved", path);

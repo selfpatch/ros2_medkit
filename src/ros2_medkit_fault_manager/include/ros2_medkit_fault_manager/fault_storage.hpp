@@ -523,6 +523,12 @@ class FaultStorage {
   /// @throws a storage failure
   virtual void set_rosbag_store_id(const std::string & store_id) = 0;
 
+  /// A stable database owner for unstored-bag recovery journals. This is separate
+  /// from the storage-volume marker: a shared temp directory can hold journals
+  /// for several managers, while a volume marker may not exist yet.
+  /// Insert @p proposed only if no owner exists; return the persisted value.
+  virtual std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) = 0;
+
   /// Predicate for reclassify_healed_as_cleared: true keeps that fault code HEALED.
   using KeepHealedFn = std::function<bool(const std::string & fault_code)>;
 
@@ -599,6 +605,7 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
+  std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
  private:
@@ -642,6 +649,7 @@ class InMemoryFaultStorage : public FaultStorage {
   bool retain_snapshots_on_clear_{false};
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
   std::optional<std::string> rosbag_store_id_;
+  std::optional<std::string> rosbag_journal_owner_id_;
 };
 
 }  // namespace ros2_medkit_fault_manager

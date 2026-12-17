@@ -601,7 +601,7 @@ def sqlite_store_ids(db_path):
     """Return the saved store ids of a SQLite database."""
     conn = sqlite3.connect(db_path, timeout=30)
     try:
-        return [row[0] for row in conn.execute('SELECT store_id FROM rosbag_store')]
+        return [row[0] for row in conn.execute('SELECT store_id FROM rosbag_store WHERE id = 1')]
     finally:
         conn.close()
 

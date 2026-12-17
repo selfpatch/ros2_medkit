@@ -1862,4 +1862,18 @@ void SqliteFaultStorage::set_rosbag_store_id(const std::string & store_id) {
   }
 }
 
+std::string SqliteFaultStorage::get_or_create_rosbag_journal_owner_id(const std::string & proposed) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement insert(db_, "INSERT OR IGNORE INTO rosbag_store (id, store_id) VALUES (2, ?)");
+  insert.bind_text(1, proposed);
+  if (insert.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("Failed to save rosbag journal owner: ") + sqlite3_errmsg(db_));
+  }
+  SqliteStatement read(db_, "SELECT store_id FROM rosbag_store WHERE id = 2");
+  if (!read.step_row()) {
+    throw std::runtime_error("Rosbag journal owner was not saved");
+  }
+  return read.column_text(0);
+}
+
 }  // namespace ros2_medkit_fault_manager

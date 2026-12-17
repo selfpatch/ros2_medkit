@@ -267,6 +267,16 @@ using SqlBackends = ::testing::Types<SqliteFaultStorage>;
 #endif
 TYPED_TEST_SUITE(RosbagRetentionParityTest, Backends);
 
+TYPED_TEST(RosbagRetentionParityTest, JournalOwnerIsStableAndSeparateFromVolumeMarker) {
+  EXPECT_FALSE(this->storage_->get_rosbag_store_id().has_value());
+  EXPECT_EQ(this->storage_->get_or_create_rosbag_journal_owner_id("journal-first"), "journal-first");
+  EXPECT_EQ(this->storage_->get_or_create_rosbag_journal_owner_id("journal-second"), "journal-first");
+  EXPECT_FALSE(this->storage_->get_rosbag_store_id().has_value());
+  this->storage_->set_rosbag_store_id("volume-marker");
+  EXPECT_EQ(this->storage_->get_rosbag_store_id(), "volume-marker");
+  EXPECT_EQ(this->storage_->get_or_create_rosbag_journal_owner_id("journal-third"), "journal-first");
+}
+
 TYPED_TEST(RosbagRetentionParityTest, RecordingIdIsTheBasenameOfEveryStoredRow) {
   // The gateway addresses a recording by this string and the fault_manager resolves it
   // back to rows, so a backend that stored anything else would break the URL silently.

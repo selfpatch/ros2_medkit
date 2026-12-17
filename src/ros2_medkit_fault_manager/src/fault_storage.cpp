@@ -893,6 +893,14 @@ void InMemoryFaultStorage::set_rosbag_store_id(const std::string & store_id) {
   rosbag_store_id_ = store_id;
 }
 
+std::string InMemoryFaultStorage::get_or_create_rosbag_journal_owner_id(const std::string & proposed) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!rosbag_journal_owner_id_) {
+    rosbag_journal_owner_id_ = proposed;
+  }
+  return *rosbag_journal_owner_id_;
+}
+
 std::vector<std::string> InMemoryFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
   std::lock_guard<std::mutex> lock(mutex_);
   // The codes are picked before anything changes, so a throwing keep_healed flips nothing.

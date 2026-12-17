@@ -131,6 +131,7 @@ class RetentionWorker {
   };
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
+  void schedule_journal_retry(const std::string & root);
   void finish_removal(const core::FreedRecording & recording);
   void thread_loop();
   void run_job(const Job & job);
@@ -142,9 +143,11 @@ class RetentionWorker {
   const Mode mode_;
   FaultStorage * const storage_;  ///< Required and outlives the worker.
   std::vector<Retry> retries_;
+  std::unordered_set<std::string> journal_roots_;
   std::unordered_map<std::string, std::string> live_directories_;
   std::mutex journal_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};
+  Clock::time_point journal_due_{Clock::time_point::max()};
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<Job> queue_;

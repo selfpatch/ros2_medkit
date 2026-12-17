@@ -1537,4 +1537,16 @@ void PgFaultStorage::set_rosbag_store_id(const std::string & store_id) {
   });
 }
 
+std::string PgFaultStorage::get_or_create_rosbag_journal_owner_id(const std::string & proposed) {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_or_create_rosbag_journal_owner_id", [&](pqxx::work & tx) {
+    execute(tx, "INSERT INTO rosbag_store (id, store_id) VALUES (2, $1) ON CONFLICT(id) DO NOTHING", proposed);
+    const auto rows = execute(tx, "SELECT store_id FROM rosbag_store WHERE id = 2");
+    if (rows.empty()) {
+      throw std::runtime_error("Rosbag journal owner was not saved");
+    }
+    return rows[0]["store_id"].as<std::string>();
+  });
+}
+
 }  // namespace ros2_medkit_fault_manager

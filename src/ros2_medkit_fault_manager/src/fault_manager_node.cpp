@@ -1591,6 +1591,18 @@ void FaultManagerNode::retry_rosbag_storage_check() {
 }
 
 bool FaultManagerNode::run_rosbag_storage_check(bool first) {
+  std::error_code root_error;
+  auto root = rosbag_storage_path_.empty() ? std::filesystem::temp_directory_path(root_error)
+                                           : std::filesystem::path(rosbag_storage_path_);
+  if (!root_error) {
+    root = std::filesystem::absolute(root, root_error);
+  }
+  if (root_error || !retention_worker_->recover_unstored(root.string())) {
+    if (first) {
+      RCLCPP_WARN(get_logger(), "Rosbag storage check waits for an unstored recording journal to recover");
+    }
+    return false;
+  }
   std::vector<RosbagFileInfo> rows;
   std::optional<std::string> store_id;
   std::vector<RosbagFileInfo> pending;
