@@ -916,6 +916,11 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
   try {
     auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
     if (!entity_result) {
+      if (std::holds_alternative<http::Forwarded>(entity_result.error())) {
+        if (const auto * answer = ctx_.forwarded_answer()) {
+          req.record_forwarded_fault_clear(*answer);
+        }
+      }
       return tl::make_unexpected(flatten_validator_error(entity_result.error()));
     }
     const auto entity_info = *entity_result;
@@ -977,6 +982,7 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
             return tl::make_unexpected(
                 make_plugin_error(result.error().http_status, result.error().message, json{{"entity_id", entity_id}}));
           }
+          req.record_fault_clear(std::nullopt, result->content);
           return Outcome{std::move(*result)};
         } catch (const std::exception & e) {
           MEDKIT_LOG_ERROR(HandlerContext::logger(), "Plugin FaultProvider threw for entity '%s': %s",
@@ -1020,6 +1026,7 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
       return tl::make_unexpected(classify_fault_failure(result.failure, result.error_message, "Failed to clear fault",
                                                         entity_info.id_field, entity_id, fault_code));
     }
+    req.record_fault_clear(fault_code, result.data);
     return Outcome{http::NoContent{}};
   } catch (const std::exception & e) {
     MEDKIT_LOG_ERROR(HandlerContext::logger(), "Error in clear_fault for entity '%s', fault '%s': %s",
@@ -1076,6 +1083,8 @@ http::Result<http::NoContent> FaultHandlers::clear_all_faults(const http::TypedR
               auto clear_result = fault_prov->clear_fault(entity_id, code);
               if (!clear_result) {
                 failed_codes.push_back(code);
+              } else {
+                req.record_fault_clear(std::nullopt, clear_result->content);
               }
             }
             if (!failed_codes.empty()) {
@@ -1127,6 +1136,8 @@ http::Result<http::NoContent> FaultHandlers::clear_all_faults(const http::TypedR
         if (!clear_result.success) {
           MEDKIT_LOG_WARN(HandlerContext::logger(), "Failed to clear fault '%s' for entity '%s': %s", code.c_str(),
                           entity_id.c_str(), clear_result.error_message.c_str());
+        } else {
+          req.record_fault_clear(code, clear_result.data);
         }
       }
     }
@@ -1212,6 +1223,8 @@ FaultHandlers::clear_all_faults_global(const http::TypedRequest & req) {
         if (!clear_result.success) {
           MEDKIT_LOG_WARN(HandlerContext::logger(), "Failed to clear fault '%s': %s", code.c_str(),
                           clear_result.error_message.c_str());
+        } else {
+          req.record_fault_clear(code, clear_result.data);
         }
       }
     }

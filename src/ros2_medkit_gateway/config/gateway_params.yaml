@@ -370,6 +370,13 @@ ros2_medkit_gateway:
             status: ""
             metadata: ""
 
+    # Request auditing works independently of authentication.
+    audit:
+      enabled: false
+      record_for: "write"  # Options: none, write, all
+      # No paths are excluded by default.
+      # exclude_paths: ["/api/v1/health", "/api/v1/docs", "/api/v1/**/docs"]
+
     # Authentication Configuration (REQ_INTEROP_086, REQ_INTEROP_087)
     # JWT-based authentication with Role-Based Access Control (RBAC)
     auth:

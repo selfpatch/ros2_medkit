@@ -97,7 +97,7 @@ class NullGatewayServices : public GatewayServices {
     return nullptr;
   }
 
- private:
+ protected:
   ThreadSafeEntityCache cache_;
 };
 

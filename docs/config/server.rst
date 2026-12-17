@@ -1157,6 +1157,35 @@ means one with a non-empty value; an empty one counts as absent.
 
 See :doc:`/api/rest` for rate limiting response headers and 429 behavior.
 
+Request Auditing
+----------------
+
+Request auditing works independently of authentication. For log fields and
+audit health reporting, see :doc:`/tutorials/authentication`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 10 25 30
+
+   * - Parameter
+     - Type
+     - Default
+     - Description
+   * - ``audit.enabled``
+     - bool
+     - ``false``
+     - Enable request auditing.
+   * - ``audit.record_for``
+     - string
+     - ``"write"``
+     - Select ``none``, ``write`` (POST, PUT, PATCH and DELETE), or ``all``.
+   * - ``audit.exclude_paths``
+     - string list
+     - ``[]``
+     - Omit matching paths, for example ``/api/v1/health``.
+       To omit documentation, use both ``/api/v1/docs`` and ``/api/v1/**/docs``.
+       Use ``*`` for one path segment and ``**`` across segments.
+
 Authentication
 --------------
 
