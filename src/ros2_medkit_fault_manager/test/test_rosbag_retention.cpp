@@ -1025,6 +1025,26 @@ TEST(RosbagRetention, EmptyStoreStillTracksItsCompletedRecording) {
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
+TEST(RosbagRetention, EarlyTrackedStoreDoesNotNotifyStartupTwice) {
+  InMemoryFaultStorage storage;
+  RosbagRetention retention(storage, RosbagRetentionLimits{}, test_log_sink(), kLogger);
+  size_t calls = 0;
+  retention.set_store_hook([&calls](const std::vector<RosbagFileInfo> &) {
+    ++calls;
+  });
+  RosbagFileInfo fallback;
+  fallback.fault_code = "CLEARED";
+  fallback.file_path = "/bags/fault_CLEARED_1000";
+  fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
+  retention.track_new_recording(fallback);
+  retention.store({}, {}, fallback, true);
+  EXPECT_EQ(calls, 1u);
+  fallback.file_path = "/bags/fault_CLEARED_2000";
+  fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
+  retention.store({}, {}, fallback);
+  EXPECT_EQ(calls, 2u) << "direct store callers must still notify the startup hook";
+}
+
 TEST_F(RosbagRetentionStore, HiddenPendingPathDoesNotExemptSameNamedVisibleBag) {
   constexpr size_t kMiB = 1024 * 1024;
   const std::string name = "fault_COLLIDE_1000";
@@ -1836,6 +1856,14 @@ TEST_F(RosbagRetentionStore, CompletedRetryKeepsChargeUntilObstructedMarkerIsCle
     EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u)
         << "the obstructed marker still needs a durable charged row";
     EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+    const auto unmounted = std::filesystem::path(dir_.string() + ".unmounted");
+    std::filesystem::rename(dir_, unmounted);
+    std::filesystem::create_directory(dir_);
+    worker.retry_removals();
+    EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u)
+        << "a different mounted directory cannot release the old disk's charge";
+    std::filesystem::remove(dir_);
+    std::filesystem::rename(unmounted, dir_);
   }
   {
     RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
@@ -1850,6 +1878,57 @@ TEST_F(RosbagRetentionStore, CompletedRetryKeepsChargeUntilObstructedMarkerIsCle
     restarted.retry_removals();
     EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
   }
+}
+
+TEST_F(RosbagRetentionStore, SuccessfulJournalRecoveryFinalizesChargeBeforeNextCapture) {
+  constexpr size_t kMiB = 1024 * 1024;
+  InMemoryFaultStorage storage;
+  const auto path = (dir_ / "journal_clean_handoff").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  auto abandoned = unstored_row(path, "CLEAN");
+  abandoned.size_bytes = kMiB;
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, abandoned));
+  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_FALSE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty())
+      << "successful marker cleanup must release quota before another capture";
+  const auto healthy = row("HEALTHY", "fault_HEALTHY_1000", 1000, kMiB);
+  seed_rosbag_rows(storage, {healthy});
+  RosbagRetention retention(storage, limits(0, 2 * kMiB), test_log_sink(), kLogger);
+  const auto incoming = row("INCOMING", "fault_INCOMING_2000", 2000, kMiB);
+  const auto outcome = retention.store({incoming});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_TRUE(outcome.unlink_paths.empty()) << "a stale journal charge evicted a healthy recording";
+  EXPECT_EQ(storage.get_rosbag_files("HEALTHY").size(), 1u);
+}
+
+TEST_F(RosbagRetentionStore, RelativeRootFindsTheBoundChargeForAnObstructedMarker) {
+  struct RestoreCurrentPath {
+    std::filesystem::path saved = std::filesystem::current_path();
+    ~RestoreCurrentPath() {
+      std::filesystem::current_path(saved);
+    }
+  } restore;
+  std::filesystem::create_directory(dir_ / "bags");
+  std::filesystem::current_path(dir_);
+  MarkerRemovalFailureStorage storage;
+  storage.fail_stage = false;
+  const std::string path = "bags/relative_marker";
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  storage.marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, unstored_row(path, "RELATIVE")));
+  ASSERT_TRUE(worker.recover_unstored("bags"));
+  ASSERT_TRUE(storage.injected);
+  EXPECT_TRUE(worker.recover_unstored("bags"))
+      << "the absolute scan path must find the charged row stored under a relative key";
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, PreparedJournalOwnerAllowsPublicationAfterDatabaseOutage) {

@@ -488,6 +488,19 @@ std::filesystem::path recording_path(const std::string & path) {
   return root.has_filename() ? root : root.parent_path();
 }
 
+bool same_recording_path(const std::string & stored, const std::string & scanned) {
+  const auto stored_path = recording_path(stored);
+  const auto scanned_path = recording_path(scanned);
+  if (stored_path.filename() != scanned_path.filename()) {
+    return false;
+  }
+  // Compare the directories the kernel actually opens. Normalizing strings
+  // across a symlink followed by ".." could name a different directory.
+  const StorageDirectory stored_parent(stored_path.parent_path());
+  const StorageDirectory scanned_parent(scanned_path.parent_path());
+  return directory_id(stored_parent.fd()) == directory_id(scanned_parent.fd());
+}
+
 std::filesystem::path unstored_journal_path(const std::string & path) {
   return recording_path(path).string() + RetentionWorker::kUnstoredJournalSuffix;
 }
@@ -1163,13 +1176,35 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       // The durable pending row now charges the bytes and carries the bound identity.
       core::FreedRecording removal{journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry,
                                    progress};
+      bool removed = false;
       if (!has_removal_retry(removal.path, removal.removal_progress)) {
-        remove_recording(removal, false);
+        removed = remove_recording(removal, false);
       }
       // Even if unlinking the marker or syncing its parent fails, the pending
       // removal already has an owner; never leave charged bytes without a job.
       try {
         remove_unstored_journal(journal.row.file_path);
+        for (const auto & current : storage_->get_pending_rosbag_removals()) {
+          if (current.file_path != journal.row.file_path) {
+            continue;
+          }
+          core::FreedRecording final{current.file_path, current.recording_id, core::RemovalReason::kRetry,
+                                     current.removal_progress};
+          bool completed_retry = false;
+          if (!removed) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            completed_retry = std::any_of(retries_.begin(), retries_.end(), [&](const Retry & retry) {
+              return retry.directory_gone && retry.recording.path == final.path &&
+                     retry_owns_progress(retry.recording.removal_progress, final.removal_progress);
+            });
+          }
+          if (removed || completed_retry) {
+            // The marker is durably gone: release its charged row before quota
+            // admission or the next queued store reads the inventory.
+            finish_removal(final);
+          }
+          break;
+        }
       } catch (const std::exception & e) {
         marker_cleanup_pending = true;
         core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
@@ -1184,7 +1219,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       try {
         const auto original = (marker.parent_path() / name.substr(0, name.size() - suffix_size)).string();
         for (const auto & row : storage_->get_pending_rosbag_removals()) {
-          if (row.file_path != original || row.removal_progress.find('/') == std::string::npos) {
+          if (row.removal_progress.find('/') == std::string::npos || !same_recording_path(row.file_path, original)) {
             continue;
           }
           std::error_code path_error;
@@ -1194,8 +1229,8 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           if (!public_name_gone && !pending_directory_found(original, row.removal_progress)) {
             continue;  // A replacement bag at this path cannot borrow the old row's charge.
           }
-          if (!has_removal_retry(original, row.removal_progress)) {
-            schedule_retry({original, row.recording_id, core::RemovalReason::kRetry, row.removal_progress}, false);
+          if (!has_removal_retry(row.file_path, row.removal_progress)) {
+            schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress}, false);
           }
           charged = true;
           break;
@@ -1543,19 +1578,33 @@ void RetentionWorker::retry_removals() {
 void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
   if (storage_ && recording.reason != core::RemovalReason::kStale &&
       recording.reason != core::RemovalReason::kClientDelete) {
-    if (recording.reason == core::RemovalReason::kRetry) {
-      // The pending row is the only durable charge for a journal whose marker
-      // cannot yet be cleared. A later recovery scan must still recognize that
-      // marker after this directory has been removed, including after restart.
-      std::error_code marker_error;
-      const auto marker_status = std::filesystem::symlink_status(unstored_journal_path(recording.path), marker_error);
-      if ((marker_error && marker_error != std::errc::no_such_file_or_directory) ||
-          (!marker_error && marker_status.type() != std::filesystem::file_type::not_found)) {
-        schedule_retry(recording, true);
-        return;
-      }
-    }
     try {
+      const auto root = recording_path(recording.path);
+      const StorageDirectory parent(root.parent_path());
+      auto identity = recording.removal_progress;
+      if (identity.rfind("empty:", 0) == 0) {
+        identity.erase(0, 6);
+      } else if (identity.rfind("missing:", 0) == 0) {
+        identity.erase(0, 8);
+      }
+      // An absent name on a different mounted volume says nothing about the
+      // original directory. Hold this parent descriptor for the marker check.
+      if (identity.rfind(directory_id(parent.fd()) + "/", 0) != 0) {
+        throw std::runtime_error("recording storage directory changed before removal finalization");
+      }
+      if (recording.reason == core::RemovalReason::kRetry) {
+        const auto marker_name = root.filename().string() + kUnstoredJournalSuffix;
+        struct stat marker {};
+        if (::fstatat(parent.fd(), marker_name.c_str(), &marker, AT_SYMLINK_NOFOLLOW) == 0) {
+          // The pending row is the only durable charge for this marker. Keep it
+          // until marker cleanup, including through a process restart.
+          schedule_retry(recording, true);
+          return;
+        }
+        if (errno != ENOENT) {
+          throw std::system_error(errno, std::generic_category());
+        }
+      }
       storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
     } catch (const std::exception & e) {
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to finalize removal of '%s': %s",

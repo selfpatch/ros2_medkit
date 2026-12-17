@@ -326,9 +326,12 @@ class RosbagRetention {
   /// reads the total again and stops at the quota.
   /// Precondition: no stored row names the recording's path, except links that @p rows upsert.
   /// Precondition: every row carries `recording_id == rosbag_recording_id(file_path)`, not empty.
+  /// `already_tracked` is true only when the caller notified the startup hook
+  /// before an earlier recovery or discard decision for this same capture.
   /// Never throws.
   StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {},
-                     const std::optional<RosbagFileInfo> & tracked_recording = std::nullopt);
+                     const std::optional<RosbagFileInfo> & tracked_recording = std::nullopt,
+                     bool already_tracked = false);
 
   /// The delete generation of @p fault_code: how many deleting clears, heals and startup
   /// reclassifications it had in this process. A code reads it when it joins a recording.

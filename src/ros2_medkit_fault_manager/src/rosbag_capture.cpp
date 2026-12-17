@@ -1895,7 +1895,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     return false;
   }
   refresh_hidden_removals();
-  auto outcome = retention_->store(std::move(rows), joined, pending_fallback);
+  auto outcome = retention_->store(std::move(rows), joined, pending_fallback, true);
   // On this thread, with the retention mutex released, and before the caller logs the stored bag.
   for (const auto & recording : outcome.unlink_paths) {
     retention_worker_->remove_recording(recording);
