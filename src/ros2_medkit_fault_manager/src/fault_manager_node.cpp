@@ -1785,23 +1785,27 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     storage_fault_description_ = "Rosbag storage path '" + rosbag_storage_path_ + "' is unavailable: " + reason + "; " +
                                  std::to_string(rows.size()) + " stored rosbag rows are kept";
     std::string advice =
-        "No row is removed until GetRosbag or ListRosbags finds a recorded directory; check that the "
+        "No row is removed until a later check finds a recorded directory; check that the "
         "disk is mounted.";
     if (id_saved_now) {
       advice =
-          "No row is removed until GetRosbag or ListRosbags finds a recorded directory or that marker; check that "
+          "No row is removed until a later check finds a recorded directory or that marker; check that "
           "the disk is mounted, or create the marker to take the disk as it is: touch " +
           store_marker_path(rosbag_storage_path_, *store_id);
     } else if (store_id) {
       advice =
-          "No row is removed until GetRosbag or ListRosbags finds that marker; check that the disk is mounted, or "
+          "No row is removed until a later check finds that marker; check that the disk is mounted, or "
           "create the marker to take a replaced disk or a storage_path whose old recordings are gone.";
     }
     if (!was_unavailable || previous_description != storage_fault_description_) {
       RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
     }
     storage_fault_action_ = StorageFaultAction::kReport;
-    return journals_recovered;
+    // A failed lookup can recover when search permission returns, without a
+    // client request. A genuinely missing marker instead identifies a disk
+    // that is still absent; leave its normal lookup-triggered recovery intact.
+    const bool lookup_failed = marker == DirectoryLookup::kFailed || !first_failure.empty();
+    return journals_recovered && !lookup_failed;
   }
   if (!journals_recovered) {
     return false;

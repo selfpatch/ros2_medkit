@@ -88,10 +88,6 @@ class RetentionWorker {
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
 
-  /// Persist a writer-bound, unstored bag before attempting a discard that may
-  /// fail partway through. The journal survives a restart and prevents another
-  /// capture from ignoring bytes that the database could not yet charge.
-  bool journal_unstored(const RosbagFileInfo & row);
   enum class UnstoredDiscardResult { kJournalFailed, kDiscardFailed, kRemoved };
   /// Keep the journal and directory handoff exclusive of recovery, including
   /// recovery in another process using the same storage root.
@@ -103,7 +99,6 @@ class RetentionWorker {
   /// Resolve the durable journal owner while storage is healthy, before a
   /// writer opens. A later metadata failure can then publish its journal offline.
   bool prepare_journal_owner();
-  void clear_unstored_journal(const std::string & path);
   /// Stage journaled bags as pending when storage recovers, then retry removal.
   /// False means at least one bag is still uncharged and new captures must wait.
   bool recover_unstored(const std::string & storage_root);
@@ -131,6 +126,8 @@ class RetentionWorker {
   void drain_and_stop();
 
  private:
+  friend class RetentionWorkerTestAccess;
+
   struct Job {
     std::string kind;
     std::function<void()> run;
@@ -143,7 +140,7 @@ class RetentionWorker {
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
   bool discard_recording_locked(const std::string & path);
-  bool journal_unstored_locked(const RosbagFileInfo & row, int * held_fd);
+  bool journal_unstored_locked(const RosbagFileInfo & row, int & held_fd);
   void schedule_journal_retry(const std::string & root);
   void finish_removal(const core::FreedRecording & recording);
   void thread_loop();

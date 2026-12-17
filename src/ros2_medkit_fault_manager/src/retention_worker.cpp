@@ -907,12 +907,7 @@ bool RetentionWorker::discard_recording_locked(const std::string & path) {
   return true;
 }
 
-bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
-  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
-  return journal_unstored_locked(row, nullptr);
-}
-
-bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int * held_fd) {
+bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & held_fd) {
   std::string expected_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -954,10 +949,8 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int * 
     // an idle recovery job even though this call must refuse to discard.
     schedule_journal_retry(marker.parent_path().string());
     sync_parent(marker);
-    if (held_fd != nullptr) {
-      *held_fd = ::dup(file.fd());
-      check(*held_fd);
-    }
+    held_fd = ::dup(file.fd());
+    check(held_fd);
     std::error_code cleanup_error;
     std::filesystem::remove(temporary, cleanup_error);
     return true;
@@ -973,7 +966,7 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int * 
 RetentionWorker::UnstoredDiscardResult RetentionWorker::journal_and_discard_unstored(const RosbagFileInfo & row) {
   std::lock_guard<std::mutex> journal_lock(journal_mutex_);
   int held_fd = -1;
-  if (!journal_unstored_locked(row, &held_fd)) {
+  if (!journal_unstored_locked(row, held_fd)) {
     return UnstoredDiscardResult::kJournalFailed;
   }
   File journal_lease(held_fd);
@@ -1042,16 +1035,6 @@ bool RetentionWorker::prepare_journal_owner() {
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot prepare rosbag journal owner: %s", e.what());
     return false;
-  }
-}
-
-void RetentionWorker::clear_unstored_journal(const std::string & path) {
-  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
-  try {
-    remove_unstored_journal(path);
-  } catch (const std::exception & e) {
-    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
-               path.c_str(), e.what());
   }
 }
 
@@ -1193,9 +1176,45 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
                    "Cannot clear charged unstored recording journal '%s': %s", marker.c_str(), e.what());
       }
     } catch (const std::exception & e) {
-      all_charged = false;
-      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover unstored recording journal '%s': %s",
-                 marker.c_str(), e.what());
+      // The marker can be replaced or obstructed after a successful handoff.
+      // Its contents are then unreadable, but a bound pending row in our own
+      // database already carries the charge and removal identity. Keep its
+      // removal scheduled without letting marker maintenance block a new bag.
+      bool charged = false;
+      try {
+        const auto original = (marker.parent_path() / name.substr(0, name.size() - suffix_size)).string();
+        for (const auto & row : storage_->get_pending_rosbag_removals()) {
+          if (row.file_path != original || row.removal_progress.find('/') == std::string::npos) {
+            continue;
+          }
+          std::error_code path_error;
+          const auto status = std::filesystem::symlink_status(original, path_error);
+          const bool public_name_gone = path_error == std::errc::no_such_file_or_directory ||
+                                        (!path_error && status.type() == std::filesystem::file_type::not_found);
+          if (!public_name_gone && !pending_directory_found(original, row.removal_progress)) {
+            continue;  // A replacement bag at this path cannot borrow the old row's charge.
+          }
+          if (!has_removal_retry(original, row.removal_progress)) {
+            schedule_retry({original, row.recording_id, core::RemovalReason::kRetry, row.removal_progress}, false);
+          }
+          charged = true;
+          break;
+        }
+      } catch (const std::exception & lookup_error) {
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                   "Cannot inspect pending charge for unstored recording journal '%s': %s", marker.c_str(),
+                   lookup_error.what());
+      }
+      if (charged) {
+        marker_cleanup_pending = true;
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                   "Cannot clear charged unstored recording journal '%s'; retrying marker cleanup: %s", marker.c_str(),
+                   e.what());
+      } else {
+        all_charged = false;
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover unstored recording journal '%s': %s",
+                   marker.c_str(), e.what());
+      }
     }
   }
   if (ec) {

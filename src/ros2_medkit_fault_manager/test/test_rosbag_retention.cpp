@@ -37,6 +37,7 @@
 #include <thread>
 #include <vector>
 
+#include "retention_worker_test_access.hpp"
 #include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
@@ -50,6 +51,7 @@ namespace {
 using ros2_medkit_fault_manager::DebounceConfig;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
 using ros2_medkit_fault_manager::RetentionWorker;
+using ros2_medkit_fault_manager::RetentionWorkerTestAccess;
 using ros2_medkit_fault_manager::RosbagApplyResult;
 using ros2_medkit_fault_manager::RosbagChangeSet;
 using ros2_medkit_fault_manager::RosbagFileInfo;
@@ -1423,7 +1425,7 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   {
     RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
     first.remember_directory(path, true);
-    ASSERT_TRUE(first.journal_unstored(row));
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, row));
     std::filesystem::remove(std::filesystem::path(path) / "already_removed");
     EXPECT_FALSE(first.recover_unstored(dir_.string())) << "a failed stage must block another capture";
   }
@@ -1509,7 +1511,7 @@ TEST_F(RosbagRetentionStore, RecoveryWaitsForJournalLeaseAndRechecksItsName) {
   row.size_bytes = 40;
   RetentionWorker publisher(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   publisher.remember_directory(path, true);
-  ASSERT_TRUE(publisher.journal_unstored(row));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(publisher, row));
 
   const auto marker = path + RetentionWorker::kUnstoredJournalSuffix;
   const int fd = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -1551,7 +1553,7 @@ TEST_F(RosbagRetentionStore, JournalBelongsToTheStorageThatCreatedIt) {
   row.size_bytes = 13;
   RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
   first.remember_directory(path, true);
-  ASSERT_TRUE(first.journal_unstored(row));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, row));
 
   RetentionWorker second(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &second_storage);
   EXPECT_TRUE(second.recover_unstored(dir_.string()));
@@ -1575,7 +1577,7 @@ TEST_F(RosbagRetentionStore, JournalPublicationDoesNotReplaceAnExistingMarker) {
   row.file_path = path;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  EXPECT_FALSE(worker.journal_unstored(row));
+  EXPECT_FALSE(RetentionWorkerTestAccess::publish_journal(worker, row));
   std::ifstream saved(marker);
   std::string contents;
   std::getline(saved, contents);
@@ -1600,7 +1602,7 @@ TEST_F(RosbagRetentionStore, JournalOwnedByAnotherOsAccountDoesNotBlockRecovery)
   bag.file_path = path;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   const auto marker = path + RetentionWorker::kUnstoredJournalSuffix;
   ASSERT_EQ(::chown(marker.c_str(), 65534, 65534), 0);
   EXPECT_TRUE(worker.recover_unstored(dir_.string()));
@@ -1669,7 +1671,7 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   bag.file_path = path;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   ASSERT_TRUE(worker.recover_unstored(dir_.string()));
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
@@ -1716,7 +1718,7 @@ TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewCont
   bag.file_path = path;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   ASSERT_TRUE(worker.recover_unstored(dir_.string()));
   std::ofstream(std::filesystem::path(path) / "new") << "keep";
   worker.retry_removals();
@@ -1785,17 +1787,29 @@ TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob)
   storage.marker = path + RetentionWorker::kUnstoredJournalSuffix;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   EXPECT_TRUE(worker.recover_unstored(dir_.string()));
   EXPECT_TRUE(storage.injected);
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
+  EXPECT_TRUE(worker.has_removal_retry(path, pending.front().removal_progress));
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()))
+      << "an obstructed marker cannot make a charged removal block the next scan";
   EXPECT_TRUE(worker.has_removal_retry(path, pending.front().removal_progress));
   const auto next = (dir_ / "unrelated_after_marker_failure").string();
   std::filesystem::create_directory(next);
   worker.remember_directory(next, true);
   EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "UNRELATED"), RemovalReason::kRetry),
             RetentionWorker::UnstoredRemoval::kRemoved);
+  const auto held_original = dir_ / "held_marker_failure_original";
+  std::filesystem::rename(path, held_original);
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "sentinel") << "foreign";
+  EXPECT_FALSE(worker.recover_unstored(dir_.string()))
+      << "a replacement recording cannot inherit the old pending row's charge";
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
+  std::filesystem::remove_all(path);
+  std::filesystem::rename(held_original, path);
   std::filesystem::remove_all(storage.marker);
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
@@ -1815,7 +1829,7 @@ TEST_F(RosbagRetentionStore, PreparedJournalOwnerAllowsPublicationAfterDatabaseO
   ASSERT_TRUE(worker.prepare_journal_owner());
   worker.remember_directory(path, true);
   storage.owner_unavailable = true;
-  EXPECT_TRUE(worker.journal_unstored(bag));
+  EXPECT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
   storage.owner_unavailable = false;
   EXPECT_TRUE(worker.recover_unstored(dir_.string()));

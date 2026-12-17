@@ -44,6 +44,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "rcutils/logging.h"
+#include "retention_worker_test_access.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/recording_manifest.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_served_size.hpp"
@@ -58,6 +59,7 @@
 using ros2_medkit_fault_manager::FaultStorage;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
 using ros2_medkit_fault_manager::RetentionWorker;
+using ros2_medkit_fault_manager::RetentionWorkerTestAccess;
 using ros2_medkit_fault_manager::RosbagApplyResult;
 using ros2_medkit_fault_manager::RosbagCapture;
 using ros2_medkit_fault_manager::RosbagChangeSet;
@@ -1234,9 +1236,9 @@ TEST_F(RosbagCaptureTest, LongestFaultCodeCanClaimAPathAndPublishItsJournal) {
   bag.fault_code = code;
   bag.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(*claimed);
   bag.file_path = *claimed;
-  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
   EXPECT_TRUE(std::filesystem::exists(*claimed + RetentionWorker::kUnstoredJournalSuffix));
-  worker.clear_unstored_journal(*claimed);
+  std::filesystem::remove(*claimed + RetentionWorker::kUnstoredJournalSuffix);
   RosbagCapture::release_bag_path_claim(*claimed);
 }
 
@@ -3586,7 +3588,7 @@ TEST_F(RosbagCaptureIntegrationTest, StoreTimeQuotaWaitsForAnUnchargedEarlierJou
   a.size_bytes = 1024 * 1024;
   RetentionWorker first(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
   first.remember_directory(a_path, true);
-  ASSERT_TRUE(first.journal_unstored(a));
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, a));
 
   spin_for(std::chrono::milliseconds(1000));
   capture.wait_for_stored_recordings();

@@ -781,7 +781,17 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
 
     const int64_t created_at_ns = get_wall_clock_ns();
     write_manifest(bag_path, created_at_ns);
-    size_t bag_size = calculate_bag_size(bag_path);
+    const auto measured = measure_bag_size(bag_path);
+    if (!measured) {
+      // An estimate must not become permanent metadata for a live recording.
+      // Stage the unreadable bag as charged pending and retry its removal.
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' cannot be measured and is staged for removal", bag_path.c_str());
+      discard_partial_recording(bag_path, fault_code);
+      std::lock_guard<std::mutex> lock(capture_topics_mutex_);
+      active_capture_topics_.clear();
+      return;
+    }
+    const size_t bag_size = *measured;
 
     RosbagFileInfo info;
     info.fault_code = fault_code;
@@ -1796,11 +1806,11 @@ size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
   if (measured) {
     return *measured;
   }
-  // The same helper serves immediate and detached recordings. A partial scan
-  // cannot prove the remaining bytes are zero, so reserve at least a whole
-  // quota until the directory is accessible or its removal completes.
-  constexpr size_t kMiB = 1024 * 1024;
-  return std::max({recording_bytes_.load(), config_.max_total_storage_mb * kMiB, config_.max_bag_size_mb * kMiB});
+  // A partial scan cannot prove the remaining bytes are zero, so reserve at
+  // least a whole quota until the directory's removal completes.
+  const auto bound =
+      mib_to_bytes(static_cast<uint64_t>(std::max(config_.max_total_storage_mb, config_.max_bag_size_mb)));
+  return std::min<uint64_t>(bound, std::numeric_limits<size_t>::max());
 }
 
 std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_path) const {
@@ -2325,7 +2335,16 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
   try {
     const std::string & bag_path = recording.bag_path;
     write_manifest(bag_path, recording.created_at_ns);
-    size_t bag_size = calculate_bag_size(bag_path);
+    const auto measured = measure_bag_size(bag_path);
+    if (!measured) {
+      // The store worker may be handling a different writer now, so no shared
+      // byte counter can identify this bag's size. Keep it hidden and charged
+      // until the bound cleanup succeeds instead of storing an estimate.
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' cannot be measured and is staged for removal", bag_path.c_str());
+      discard_partial_recording(bag_path, recording.origin_fault_code);
+      return;
+    }
+    const size_t bag_size = *measured;
 
     RosbagFileInfo info;
     info.recording_id = rosbag_recording_id(bag_path);
