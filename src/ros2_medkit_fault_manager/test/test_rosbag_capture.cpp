@@ -2294,7 +2294,15 @@ TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   std::ofstream(sentinel) << "keep";
 
   worker.retry_removals();
-  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  const auto quarantine = temp_dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
+  std::filesystem::path isolated;
+  for (const auto & entry : std::filesystem::directory_iterator(quarantine)) {
+    if (entry.is_directory() && entry.path().filename().string().rfind("bag_", 0) == 0) {
+      isolated = entry.path();
+    }
+  }
+  ASSERT_FALSE(isolated.empty());
+  EXPECT_TRUE(std::filesystem::exists(isolated / "new"));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 

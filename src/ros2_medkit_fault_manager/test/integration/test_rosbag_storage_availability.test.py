@@ -271,11 +271,15 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                refused = self.client.list_rosbags(all_recordings=True)
-                self.assertFalse(refused.success)
+                listing = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listing.success)
+                self.assertEqual(self.recording_ids(listing), [os.path.basename(first)])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
                 self.assertIsNotNone(fm.wait_line(AVAILABLE_AGAIN), fm.output()[-3000:])
-                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
-                                     fm.output()[-3000:])
+                self.assertIsNotNone(
+                    fm.wait_line(r'Rosbag storage fault clear failed, retrying: '
+                                 r'.*database is locked'),
+                    fm.output()[-3000:])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()
@@ -431,7 +435,7 @@ class TestRosbagStorageAvailability(RetentionCase):
         # Healing off: the start reclassifies HEALS as CLEARED, and its rule deletes on a clear.
         with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
             self.assert_started_unavailable(fm, rows)
-            self.assertEqual(self.startup_check(fm).group(3), '0')
+            self.assertEqual(self.startup_check(fm, allow_retry=True).group(3), '0')
             self.assertEqual(self.client.get_fault('HEALS').fault.status, 'CLEARED')
             listing = self.client.list_rosbags(all_recordings=True)
             self.assertEqual(self.recording_ids(listing), [])
@@ -908,6 +912,52 @@ class TestRosbagStorageAvailability(RetentionCase):
             os.chmod(self.storage, 0o755)
             self.wait_storage_fault('CLEARED')
             self.assertEqual(self.row_paths('FIRST'), [recorded])
+            shutil.rmtree(recorded)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.assertEqual(self.row_paths('FIRST'), [])
+
+    def test_legacy_root_recovers_after_repeated_unreadable_checks(self):
+        with self.fm_run() as fm:
+            recorded = self.record(fm, 'FIRST', 0.25)
+        self.make_legacy(self.storage)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.wait_storage_fault('CONFIRMED')
+            self.assertTrue(poll(lambda: fm.count_lines(r'rosbag storage check:') >= 3),
+                            fm.output()[-3000:])
+            (store_id,) = sqlite_store_ids(self.db)
+            self.assertEqual(store_markers(self.storage), [])
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+            self.assertEqual(store_markers(self.storage), [store_id])
+
+    def test_legacy_pending_root_recovers_after_repeated_unreadable_checks(self):
+        with self.fm_run(without_permission_override=True) as fm:
+            recorded = self.record(fm, 'ONLY', 0.25)
+            os.chmod(recorded, 0)
+            try:
+                self.assertTrue(self.client.clear('ONLY').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+                self.assertEqual(self.row_paths('ONLY'), [recorded])
+            finally:
+                os.chmod(recorded, 0o755)
+        self.make_legacy(self.storage)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.assertTrue(poll(lambda: fm.count_lines(r'rosbag storage check:') >= 3),
+                            fm.output()[-3000:])
+            (store_id,) = sqlite_store_ids(self.db)
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(store_markers(self.storage), [store_id])
+            self.assertTrue(poll(lambda: not self.row_paths('ONLY'), timeout=70),
+                            fm.output()[-3000:])
 
     def test_store_from_before_the_marker_names_a_marker_to_create(self):
         rows = self.legacy_with_directories_removed(('FIRST',))
@@ -957,9 +1007,16 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
-                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
-                                     fm.output()[-3000:])
+                listing = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listing.success)
+                self.assertEqual(self.recording_ids(listing),
+                                 [os.path.basename(second), os.path.basename(first)])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+                self.assertEqual(store_markers(self.storage), [store_id])
+                self.assertIsNotNone(
+                    fm.wait_line(r'Rosbag storage fault clear failed, retrying: '
+                                 r'.*database is locked'),
+                    fm.output()[-3000:])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()

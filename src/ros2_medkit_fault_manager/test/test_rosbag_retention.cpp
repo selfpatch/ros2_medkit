@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1514,6 +1516,47 @@ TEST_F(RosbagRetentionStore, JournalOwnedByAnotherOsAccountDoesNotBlockRecovery)
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
+TEST_F(RosbagRetentionStore, DifferentAccountsCanDiscardInSharedTemporaryRoot) {
+  if (::geteuid() != 0) {
+    GTEST_SKIP() << "two-account removal requires root";
+  }
+  const auto shared = std::filesystem::temp_directory_path() / ("medkit_shared_" + dir_.filename().string());
+  ASSERT_TRUE(std::filesystem::create_directory(shared));
+  ASSERT_EQ(::chmod(shared.c_str(), 01777), 0);
+  const auto first = (shared / "first").string();
+  std::filesystem::create_directory(first);
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(first, true);
+  ASSERT_TRUE(worker.discard_recording(first));
+  const auto child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    const bool account_ready = ::setgid(65534) == 0 && ::setuid(65534) == 0;
+    if (!account_ready) {
+      ::_exit(2);
+    }
+    const auto second = (shared / "second").string();
+    try {
+      std::filesystem::create_directory(second);
+      InMemoryFaultStorage child_storage;
+      RetentionWorker child_worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &child_storage);
+      child_worker.remember_directory(second, true);
+      ::_exit(child_worker.discard_recording(second) ? 0 : 3);
+    } catch (...) {
+      ::_exit(4);
+    }
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  EXPECT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_FALSE(std::filesystem::exists(shared / "second"));
+  EXPECT_TRUE(std::filesystem::is_directory(shared / ".ros2_medkit_removing_0"));
+  EXPECT_TRUE(std::filesystem::is_directory(shared / ".ros2_medkit_removing_65534"));
+  std::filesystem::remove_all(shared);
+}
+
 TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupDispatch) {
   RecoveringUnstoredStorage storage;
   storage.fail_stage = false;
@@ -1537,10 +1580,17 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   worker.post_removals("startup", {{path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}});
   EXPECT_TRUE(std::filesystem::exists(fresh));
   worker.retry_removals();
-  EXPECT_TRUE(std::filesystem::exists(fresh)) << "the empty-phase retry recursed into new content";
+  const auto quarantine = dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
+  std::filesystem::path isolated;
+  for (const auto & entry : std::filesystem::directory_iterator(quarantine)) {
+    if (entry.is_directory() && entry.path().filename().string().rfind("bag_", 0) == 0) {
+      isolated = entry.path();
+    }
+  }
+  ASSERT_FALSE(isolated.empty());
+  EXPECT_TRUE(std::filesystem::exists(isolated / "fresh")) << "the empty-phase retry recursed into new content";
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
-  std::filesystem::remove(fresh);
-  std::filesystem::remove(path);
+  std::filesystem::remove(isolated / "fresh");
   storage.fail_missing = true;
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));

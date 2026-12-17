@@ -579,11 +579,16 @@ def bag_dirs(storage_path):
     if not os.path.isdir(storage_path):
         return []
     return sorted(name for name in os.listdir(storage_path)
-                  if os.path.isdir(os.path.join(storage_path, name)))
+                  if not name.startswith('.ros2_medkit_removing_')
+                  and os.path.isdir(os.path.join(storage_path, name)))
 
 
 def storage_bytes(storage_path):
-    return sum(dir_size(os.path.join(storage_path, name)) for name in bag_dirs(storage_path))
+    if not os.path.isdir(storage_path):
+        return 0
+    # Isolated pending bytes still occupy disk even though they are not public bags.
+    return sum(dir_size(os.path.join(storage_path, name)) for name in os.listdir(storage_path)
+               if os.path.isdir(os.path.join(storage_path, name)))
 
 
 def sqlite_rows(db_path):
@@ -972,11 +977,12 @@ class RetentionCase(unittest.TestCase):
             return seen == [status]
         self.assertTrue(poll(reached), f'{STORAGE_CODE} is {seen}, never [{status!r}]')
 
-    def startup_check(self, fm):
+    def startup_check(self, fm, allow_retry=False):
         """Return the line of the startup storage check, logged before the node said it started."""
         check = fm.wait_line(STORAGE_CHECK, timeout=0)
         self.assertIsNotNone(check, 'no startup storage check:\n' + fm.output()[-3000:])
-        self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
+        if not allow_retry:
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
         return check
 
     def marker_state(self, fm):
@@ -1009,7 +1015,7 @@ class RetentionCase(unittest.TestCase):
         self.assertEqual(int(unavailable.group(3)), len(rows))
         self.assertEqual(fm.count_lines(r'\[ERROR\]'), 1, fm.output()[-3000:])
         self.wait_storage_fault('CONFIRMED')
-        check = self.startup_check(fm)
+        check = self.startup_check(fm, allow_retry=True)
         self.assertEqual(check.group(1), str(len(rows)), check.string)
         self.assertEqual(check.group(4), 'false', check.string)
 

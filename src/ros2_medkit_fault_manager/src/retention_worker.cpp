@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -142,49 +143,292 @@ void rename_no_replace(int from_parent, const char * from, int to_parent, const 
 #endif
 }
 
-// Move a finished recording into a private directory before the final rmdir.
-// The original public name can be reused between an inode check and unlinkat;
-// the held private directory descriptor cannot redirect the final removal.
-void remove_bound_root(int parent, const char * name, int opened) {
-  constexpr auto quarantine_name = ".ros2_medkit_removing";
-  if (::mkdirat(parent, quarantine_name, 0700) == -1 && errno != EEXIST) {
+std::string isolation_name(const std::string & name, const std::string & id) {
+  // FNV-1a is stable across processes and builds. The intent file below also
+  // checks the full identity, so a hash collision cannot redirect a removal.
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char byte : name + "\n" + id) {
+    hash = (hash ^ byte) * 1099511628211ULL;
+  }
+  return "bag_" + std::to_string(hash);
+}
+
+Directory isolation_directory(int parent, bool create) {
+  const auto name = ".ros2_medkit_removing_" + std::to_string(::geteuid());
+  if (create && ::mkdirat(parent, name.c_str(), 0700) == -1 && errno != EEXIST) {
     throw std::system_error(errno, std::generic_category());
   }
-  const int quarantine = ::openat(parent, quarantine_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  check(quarantine);
+  const int fd = ::openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd == -1 && !create && errno == ENOENT) {
+    return {};
+  }
+  check(fd);
+  Directory dir(::fdopendir(fd));
+  if (!dir) {
+    const auto error = errno;
+    ::close(fd);
+    throw std::system_error(error, std::generic_category());
+  }
+  struct stat info {};
+  check(::fstat(fd, &info));
+  if (info.st_uid != ::geteuid() || (info.st_mode & 0777) != 0700) {
+    throw std::runtime_error("recording removal quarantine is not private to this process owner");
+  }
+  return dir;
+}
+
+struct IsolationIntent {
+  std::string name;
+  std::string id;
+  bool moved;
+};
+
+IsolationIntent read_isolation_intent(int quarantine, const std::string & marker) {
+  const int fd = ::openat(quarantine, marker.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  check(fd);
+  std::string data;
   try {
-    struct stat qinfo {};
-    check(::fstat(quarantine, &qinfo));
-    if (qinfo.st_uid != ::geteuid() || (qinfo.st_mode & 0777) != 0700) {
-      throw std::runtime_error("recording removal quarantine is not private to this process owner");
+    struct stat info {};
+    check(::fstat(fd, &info));
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 4096) {
+      throw std::runtime_error("invalid recording removal intent size or type");
     }
-    struct stat expected {};
-    check(::fstat(opened, &expected));
-    std::random_device random;
-    const auto isolated = "bag_" + std::to_string(random()) + "_" + std::to_string(random()) + "_" +
-                          std::to_string(random()) + "_" + std::to_string(random());
-    rename_no_replace(parent, name, quarantine, isolated.c_str());
-    try {
-      struct stat actual {};
-      check(::fstatat(quarantine, isolated.c_str(), &actual, AT_SYMLINK_NOFOLLOW));
-      if (actual.st_dev != expected.st_dev || actual.st_ino != expected.st_ino) {
-        throw std::runtime_error("recording directory changed during final removal");
+    data.resize(static_cast<size_t>(info.st_size));
+    size_t offset = 0;
+    while (offset != data.size()) {
+      const auto count = ::read(fd, data.data() + offset, data.size() - offset);
+      check(static_cast<int>(count));
+      if (count == 0) {
+        throw std::runtime_error("truncated recording removal intent");
       }
-      check(::unlinkat(quarantine, isolated.c_str(), AT_REMOVEDIR));
-    } catch (...) {
-      // A replacement may have been moved instead. Restore it only when the
-      // original name is vacant; never overwrite another new recording.
-      try {
-        rename_no_replace(quarantine, isolated.c_str(), parent, name);
-      } catch (...) {
-      }
-      throw;
+      offset += static_cast<size_t>(count);
     }
   } catch (...) {
-    ::close(quarantine);
+    ::close(fd);
     throw;
   }
-  ::close(quarantine);
+  ::close(fd);
+  const auto value = nlohmann::json::parse(data);
+  if (value.at("version") != 1) {
+    throw std::runtime_error("unsupported recording removal intent version");
+  }
+  const int moved = value.value("moved", 0);
+  if (moved != 0 && moved != 1) {
+    throw std::runtime_error("invalid recording removal intent phase");
+  }
+  return {value.at("name").get<std::string>(), value.at("directory_id").get<std::string>(), moved == 1};
+}
+
+void check_isolation_marker(int quarantine, const std::string & label, const std::string & name,
+                            const std::string & id) {
+  const auto value = read_isolation_intent(quarantine, label + ".intent");
+  if (value.name != name || value.id != id || isolation_name(name, id) != label) {
+    throw std::runtime_error("recording removal intent identifies another directory");
+  }
+}
+
+bool isolation_marker_present(int parent, const std::string & name, const std::string & id) {
+  auto dir = isolation_directory(parent, false);
+  if (!dir) {
+    return false;
+  }
+  const auto label = isolation_name(name, id);
+  struct stat marker {};
+  if (::fstatat(::dirfd(dir.get()), (label + ".intent").c_str(), &marker, AT_SYMLINK_NOFOLLOW) == -1) {
+    if (errno == ENOENT) {
+      return false;
+    }
+    throw std::system_error(errno, std::generic_category());
+  }
+  check_isolation_marker(::dirfd(dir.get()), label, name, id);
+  return true;
+}
+
+enum class IsolationResult { kNone, kRemoved };
+
+IsolationResult recover_isolation(int parent, const std::string & name, const std::string & id) {
+  auto dir = isolation_directory(parent, false);
+  if (!dir) {
+    return IsolationResult::kNone;
+  }
+  const int quarantine = ::dirfd(dir.get());
+  const auto label = isolation_name(name, id);
+  const auto marker = label + ".intent";
+  struct stat intent {};
+  if (::fstatat(quarantine, marker.c_str(), &intent, AT_SYMLINK_NOFOLLOW) == -1) {
+    if (errno == ENOENT) {
+      return IsolationResult::kNone;
+    }
+    throw std::system_error(errno, std::generic_category());
+  }
+  const auto intent_value = read_isolation_intent(quarantine, marker);
+  if (intent_value.name != name || intent_value.id != id || isolation_name(name, id) != label) {
+    throw std::runtime_error("recording removal intent identifies another directory");
+  }
+  struct stat isolated {};
+  if (::fstatat(quarantine, label.c_str(), &isolated, AT_SYMLINK_NOFOLLOW) == 0) {
+    const auto slash = id.find('/');
+    if (slash == std::string::npos ||
+        id.substr(0, slash + 1) + directory_id(isolated, quarantine, label.c_str()) != id) {
+      // The public name was swapped before the rename. Return the replacement
+      // only if its old name is free, while retaining the intent and charge.
+      try {
+        rename_no_replace(quarantine, label.c_str(), parent, name.c_str());
+      } catch (...) {
+      }
+      throw std::runtime_error("recording directory changed during final removal");
+    }
+    check(::unlinkat(quarantine, label.c_str(), AT_REMOVEDIR));
+    check(::fsync(quarantine));
+  } else if (errno != ENOENT) {
+    throw std::system_error(errno, std::generic_category());
+  } else {
+    struct stat public_entry {};
+    if (::fstatat(parent, name.c_str(), &public_entry, AT_SYMLINK_NOFOLLOW) == 0) {
+      const auto slash = id.find('/');
+      if (slash == std::string::npos ||
+          id.substr(0, slash + 1) + directory_id(public_entry, parent, name.c_str()) != id) {
+        throw std::runtime_error("recording removal intent has an unresolved replacement");
+      }
+      check(::unlinkat(quarantine, marker.c_str(), 0));
+      check(::fsync(quarantine));
+      return IsolationResult::kNone;
+    }
+    if (errno != ENOENT) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    if (!intent_value.moved) {
+      // The intent may have been published before the source was renamed.
+      // An absent source alone cannot prove that the old bytes were freed.
+      throw std::runtime_error("recording removal intent has no durable isolation phase");
+    }
+  }
+  check(::unlinkat(quarantine, marker.c_str(), 0));
+  check(::fsync(quarantine));
+  return IsolationResult::kRemoved;
+}
+
+bool recover_isolations_in_root(int parent) {
+  auto dir = isolation_directory(parent, false);
+  if (!dir) {
+    return true;
+  }
+  bool complete = true;
+  std::vector<std::string> markers;
+  for (;;) {
+    errno = 0;
+    const auto * entry = ::readdir(dir.get());
+    if (!entry) {
+      if (errno != 0) {
+        complete = false;
+      }
+      break;
+    }
+    const std::string marker(entry->d_name);
+    constexpr auto suffix = ".intent";
+    if (marker.size() <= std::strlen(suffix) ||
+        marker.compare(marker.size() - std::strlen(suffix), std::strlen(suffix), suffix) != 0) {
+      continue;
+    }
+    markers.push_back(marker);
+  }
+  for (const auto & marker : markers) {
+    constexpr auto suffix = ".intent";
+    try {
+      const auto value = read_isolation_intent(::dirfd(dir.get()), marker);
+      const auto slash = value.id.find('/');
+      if (value.name.empty() || value.name == "." || value.name == ".." || value.name.find('/') != std::string::npos ||
+          slash == std::string::npos || value.id.substr(0, slash) != directory_id(parent) ||
+          isolation_name(value.name, value.id) + suffix != marker) {
+        throw std::runtime_error("invalid recording removal intent in storage root");
+      }
+      recover_isolation(parent, value.name, value.id);
+    } catch (const std::exception &) {
+      complete = false;
+    }
+  }
+  return complete;
+}
+
+// Persist the source identity before moving a finished recording into a
+// descriptor-bound private directory. Retries can find it after a process exit.
+void remove_bound_root(int parent, const char * name, int opened) {
+  const auto id = directory_id(parent) + "/" + directory_id(opened);
+  if (recover_isolation(parent, name, id) == IsolationResult::kRemoved) {
+    return;
+  }
+  auto dir = isolation_directory(parent, true);
+  const int quarantine = ::dirfd(dir.get());
+  const auto label = isolation_name(name, id);
+  const auto marker = label + ".intent";
+  std::random_device random;
+  const auto temporary = ".intent_tmp_" + std::to_string(random()) + "_" + std::to_string(random());
+  const int fd = ::openat(quarantine, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  check(fd);
+  const auto contents = nlohmann::json{{"version", 1}, {"name", name}, {"directory_id", id}, {"moved", 0}}.dump();
+  try {
+    size_t offset = 0;
+    while (offset != contents.size()) {
+      const auto count = ::write(fd, contents.data() + offset, contents.size() - offset);
+      check(static_cast<int>(count));
+      if (count == 0) {
+        throw std::runtime_error("short write of recording removal intent");
+      }
+      offset += static_cast<size_t>(count);
+    }
+    check(::fsync(fd));
+  } catch (...) {
+    ::close(fd);
+    ::unlinkat(quarantine, temporary.c_str(), 0);
+    throw;
+  }
+  ::close(fd);
+  // Only a complete, synced intent becomes visible to restart recovery.
+  try {
+    check(::linkat(quarantine, temporary.c_str(), quarantine, marker.c_str(), 0));
+    check(::fsync(quarantine));
+  } catch (...) {
+    ::unlinkat(quarantine, temporary.c_str(), 0);
+    throw;
+  }
+  check(::unlinkat(quarantine, temporary.c_str(), 0));
+  check(::fsync(quarantine));
+  rename_no_replace(parent, name, quarantine, label.c_str());
+  // StorageDirectory may hold O_PATH, which cannot be fsynced directly.
+  const int sync_fd = ::openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  check(sync_fd);
+  const int parent_synced = ::fsync(sync_fd);
+  const int sync_error = errno;
+  ::close(sync_fd);
+  if (parent_synced != 0) {
+    throw std::system_error(sync_error, std::generic_category());
+  }
+  check(::fsync(quarantine));
+  // A crash with neither public nor isolated name is only terminal after this
+  // phase was synced. Before it, the source may have disappeared independently.
+  const auto phase = contents.find("\"moved\":0");
+  if (phase == std::string::npos) {
+    throw std::runtime_error("recording removal intent has no phase field");
+  }
+  const int phase_fd = ::openat(quarantine, marker.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  check(phase_fd);
+  try {
+    const auto written = ::pwrite(phase_fd, "1", 1, static_cast<off_t>(phase + std::strlen("\"moved\":")));
+    if (written == -1) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    if (written != 1) {
+      throw std::runtime_error("short write of recording removal phase");
+    }
+    check(::fsync(phase_fd));
+  } catch (...) {
+    ::close(phase_fd);
+    throw;
+  }
+  check(::close(phase_fd));
+  if (recover_isolation(parent, name, id) != IsolationResult::kRemoved) {
+    throw std::runtime_error("recording removal intent did not complete");
+  }
 }
 
 void empty_directory(DIR * dir) {
@@ -424,6 +668,12 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
     throw std::runtime_error(
         "no saved directory identity; verify the original volume and remove its directory and pending metadata "
         "manually");
+  }
+  if (!progress.empty()) {
+    const auto bound_id = emptied ? progress.substr(6) : progress;
+    if (recover_isolation(base, name, bound_id) == IsolationResult::kRemoved) {
+      return true;
+    }
   }
   struct stat entry {};
   if (::fstatat(base, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
@@ -751,16 +1001,19 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       if (journal.directory_id.rfind(prefix, 0) != 0) {
         throw std::runtime_error("recording storage directory changed since journal was written");
       }
+      const bool isolated = isolation_marker_present(parent.fd(), root.filename().string(), journal.directory_id);
       struct stat entry {};
       if (::fstatat(parent.fd(), root.filename().c_str(), &entry, AT_SYMLINK_NOFOLLOW) == -1) {
         if (errno != ENOENT) {
           throw std::system_error(errno, std::generic_category());
         }
-        // The original path is gone. Nothing remains there to charge or unlink.
-        remove_unstored_journal(journal.row.file_path);
-        continue;
+        if (!isolated) {
+          // The original path is gone and no durable isolation owns it.
+          remove_unstored_journal(journal.row.file_path);
+          continue;
+        }
       }
-      if (prefix + directory_id(entry, parent.fd(), root.filename().c_str()) != journal.directory_id) {
+      if (!isolated && prefix + directory_id(entry, parent.fd(), root.filename().c_str()) != journal.directory_id) {
         throw std::runtime_error("recording was replaced since journal was written");
       }
 
@@ -816,6 +1069,18 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot enumerate unstored recordings in '%s': %s",
                root_path.c_str(), ec.message().c_str());
   }
+  try {
+    const StorageDirectory parent(root_path);
+    if (!recover_isolations_in_root(parent.fd())) {
+      all_charged = false;
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Some isolated recordings in '%s' still await safe recovery", root_path.c_str());
+    }
+  } catch (const std::exception & e) {
+    all_charged = false;
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover isolated recordings in '%s': %s",
+               root_path.c_str(), e.what());
+  }
   if (all_charged) {
     std::lock_guard<std::mutex> lock(mutex_);
     journal_roots_.erase(root_path);
@@ -861,6 +1126,10 @@ bool RetentionWorker::pending_directory_found(const std::string & path, const st
     const auto root = recording_path(path);
     const StorageDirectory parent(root.parent_path());
     const auto name = root.filename().string();
+    const auto bound_id = progress.rfind("empty:", 0) == 0 ? progress.substr(6) : progress;
+    if (isolation_marker_present(parent.fd(), name, bound_id)) {
+      return true;
+    }
     struct stat entry {};
     if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(entry.st_mode)) {
       return false;

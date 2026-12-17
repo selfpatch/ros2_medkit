@@ -1580,6 +1580,11 @@ void FaultManagerNode::storage_check_finished() {
 }
 
 void FaultManagerNode::retry_rosbag_storage_check() {
+  // Marker detection does not need the database. A locked database can keep
+  // the inventory retry busy while the original volume has already returned.
+  if (storage_unavailable_) {
+    recheck_store_marker();
+  }
   if (!storage_check_pending_ || !run_rosbag_storage_check(false)) {
     return;
   }
@@ -1634,6 +1639,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     pending_progress.emplace(row.file_path, row.removal_progress);
   }
   std::set<std::string> live_paths;
+  std::vector<core::FreedRecording> startup_removals;
   {
     // Read after the rows: the hook records a recording before its rows are written. A recording stored while the
     // check was pending says nothing about the store found at startup.
@@ -1651,12 +1657,15 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       // Its own worker already owns the removal, even before progress is saved.
       // An older same-path pending row still has its original creation time.
       if (!captured_here(row) && paths.insert(row.file_path).second) {
-        startup_removals_.push_back(
+        startup_removals.push_back(
             {row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress});
         rows.push_back(row);
       }
     }
   }
+  // Each retry is a fresh inventory snapshot, even when journal recovery is
+  // still blocked. Retaining the previous list grows it on every timer tick.
+  startup_removals_ = std::move(startup_removals);
   // Distinct paths can share a recording basename after a storage-path move.
   std::map<std::string, std::string> directories;
   for (const auto & row : rows) {
@@ -1679,7 +1688,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     const auto pending_row = pending_progress.find(path);
     const bool trusted_pending =
         pending_row != pending_progress.end() && RetentionWorker::pending_directory_found(path, pending_row->second);
-    if (lookup == DirectoryLookup::kFound && (live_paths.count(path) != 0 || trusted_pending)) {
+    if ((lookup == DirectoryLookup::kFound || trusted_pending) && (live_paths.count(path) != 0 || trusted_pending)) {
       ++found;
       found_in_path += is_in_path ? 1 : 0;
       if (live_paths.count(path) != 0) {
@@ -1709,7 +1718,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   }
   // A store from before the marker with rows and no recorded directory gets a store id now, and only its marker
   // makes the storage available: the path can be a bare mount point on any filesystem, a container bind mount too.
-  bool id_saved_now = false;
+  bool id_saved_now = storage_unavailable_ && unavailable_store_id_new_ && unavailable_store_id_ == store_id;
   if (!rosbag_storage_path_.empty() && !store_id && !rows.empty() && found == 0) {
     const auto id = new_store_id();
     try {
@@ -1733,8 +1742,8 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // With a saved id only the marker counts; a store from before the marker counts a found directory. Found
   // directories and no row in storage_path mean storage_path moved: the recordings are served where they are.
   const bool path_moved = !rosbag_storage_path_.empty() && found > 0 && in_path == 0;
-  const bool available =
-      rows.empty() || rosbag_storage_path_.empty() || path_moved || (marked ? marker_found : found > 0);
+  const bool available = rows.empty() || rosbag_storage_path_.empty() || path_moved ||
+                         (marked ? (marker_found || (id_saved_now && found > 0)) : found > 0);
   const char * marker_state = !marked                              ? "unchecked"
                               : marker_found                       ? "match"
                               : marker == DirectoryLookup::kFailed ? "unreadable"
@@ -1749,6 +1758,8 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
                 rosbag_storage_path_.c_str(), found);
   }
   if (!available) {
+    const bool was_unavailable = storage_unavailable_;
+    const auto previous_description = storage_fault_description_;
     storage_unavailable_ = true;
     unavailable_store_id_ = store_id;
     unavailable_store_id_new_ = id_saved_now;
@@ -1786,13 +1797,21 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
           "No row is removed until GetRosbag or ListRosbags finds that marker; check that the disk is mounted, or "
           "create the marker to take a replaced disk or a storage_path whose old recordings are gone.";
     }
-    RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
+    if (!was_unavailable || previous_description != storage_fault_description_) {
+      RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
+    }
     storage_fault_action_ = StorageFaultAction::kReport;
     return journals_recovered;
   }
   if (!journals_recovered) {
     return false;
   }
+  // A successful retry must leave no stale unavailable state for the first
+  // GetRosbag/ListRosbags lookup after the root returns.
+  storage_unavailable_ = false;
+  unavailable_store_id_.reset();
+  unavailable_store_id_new_ = false;
+  unavailable_paths_.clear();
   // Clears the fault of an earlier start that found no directory.
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
@@ -1956,7 +1975,13 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   // Complete the transition here, exactly once for every successful release.
   storage_fault_action_ = StorageFaultAction::kClear;
   arm_retention_timer();
-  storage_fault_step();
+  try {
+    storage_fault_step();
+  } catch (const core::AuditFailClosedError &) {
+    throw;
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(get_logger(), "Rosbag storage fault clear failed, retrying: %s", e.what());
+  }
   post_retention_reapply();
   return missing.size();
 }
@@ -2452,6 +2477,10 @@ void FaultManagerNode::handle_list_rosbags(
     response->error_message = "entity_fqn cannot be empty";
     return;
   }
+
+  // A returned marker can be recognized even while the database is locked.
+  // Its pending release remains protected until the storage accepts it.
+  recheck_store_marker();
 
   const auto revision = rosbag_retention_->removal_revision();
   std::vector<RosbagFileInfo> rosbags = {};
