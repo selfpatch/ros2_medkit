@@ -20,6 +20,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -111,6 +112,9 @@ class RetentionWorker {
   /// Retry each failed unlink or finalization once, without holding the queue mutex during I/O.
   void retry_removals();
 
+  /// True while a failed removal is queued or being retried by this worker.
+  bool has_removal_retry(const std::string & path, const std::string & progress) const;
+
   /// Post one job that runs remove_recording() for each of @p recordings. Posts nothing when
   /// @p recordings is empty.
   void post_removals(std::string kind, std::vector<core::FreedRecording> recordings);
@@ -143,9 +147,11 @@ class RetentionWorker {
   const Mode mode_;
   FaultStorage * const storage_;  ///< Required and outlives the worker.
   std::vector<Retry> retries_;
+  std::set<std::pair<std::string, std::string>> active_retries_;
   std::unordered_set<std::string> journal_roots_;
   std::unordered_map<std::string, std::string> live_directories_;
   std::mutex journal_mutex_;
+  std::mutex retry_batch_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};
   Clock::time_point journal_due_{Clock::time_point::max()};
   mutable std::mutex mutex_;

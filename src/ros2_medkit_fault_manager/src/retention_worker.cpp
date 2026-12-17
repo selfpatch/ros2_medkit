@@ -225,6 +225,22 @@ std::string random_owner_id() {
          std::to_string(random());
 }
 
+bool retry_owns_progress(const std::string & retry, const std::string & persisted) {
+  if (retry == persisted) {
+    return true;
+  }
+  if (persisted.empty()) {
+    return !retry.empty();
+  }
+  if (retry == "empty:" + persisted) {
+    return true;
+  }
+  // A missing phase may have lost its database reply after the old path
+  // disappeared. It can only advance an earlier directory phase, not an empty
+  // or other terminal phase.
+  return retry.rfind("missing:", 0) == 0 && persisted.rfind("empty:", 0) != 0 && persisted.rfind("missing:", 0) != 0;
+}
+
 std::string journal_owner(FaultStorage & storage) {
   return storage.get_or_create_rosbag_journal_owner_id(random_owner_id());
 }
@@ -584,6 +600,18 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       continue;
     }
     try {
+      struct stat marker_info {};
+      if (::lstat(marker.c_str(), &marker_info) == -1) {
+        if (errno == ENOENT) {
+          continue;
+        }
+        throw std::system_error(errno, std::generic_category());
+      }
+      // The shared system temp directory can contain a 0600 journal from a
+      // different OS account. Its contents cannot be inspected by this service.
+      if (marker_info.st_uid != ::geteuid()) {
+        continue;
+      }
       auto journal = read_unstored_journal(marker);
       if (journal.owner_id != journal_owner(*storage_)) {
         // The default storage root can be the shared system temp directory.
@@ -640,10 +668,14 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         progress = journal.directory_id;
       }
       // The durable pending row now charges the bytes and carries the bound identity.
-      remove_unstored_journal(journal.row.file_path);
       core::FreedRecording removal{journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry,
                                    progress};
-      remove_recording(removal, false);
+      if (!has_removal_retry(removal.path, removal.removal_progress)) {
+        remove_recording(removal, false);
+      }
+      // Even if unlinking the marker or syncing its parent fails, the pending
+      // removal already has an owner; never leave charged bytes without a job.
+      remove_unstored_journal(journal.row.file_path);
     } catch (const std::exception & e) {
       all_charged = false;
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot recover unstored recording journal '%s': %s",
@@ -871,12 +903,31 @@ void RetentionWorker::run_job(const Job & job) {
 
 void RetentionWorker::schedule_retry(const core::FreedRecording & recording, bool directory_gone) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto same = std::find_if(retries_.begin(), retries_.end(), [&](const Retry & retry) {
+    return retry.recording.path == recording.path && retry.recording.removal_progress == recording.removal_progress;
+  });
+  if (same != retries_.end()) {
+    same->directory_gone = same->directory_gone || directory_gone;
+    return;
+  }
   retries_.push_back({recording, directory_gone});
   if (retries_.size() == 1) {
     retry_due_ = Clock::now() + std::chrono::minutes(1);
     periodic_changed_ = true;
     cv_.notify_one();
   }
+}
+
+bool RetentionWorker::has_removal_retry(const std::string & path, const std::string & progress) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto & active : active_retries_) {
+    if (active.first == path && retry_owns_progress(active.second, progress)) {
+      return true;
+    }
+  }
+  return std::any_of(retries_.begin(), retries_.end(), [&](const Retry & retry) {
+    return retry.recording.path == path && retry_owns_progress(retry.recording.removal_progress, progress);
+  });
 }
 
 void RetentionWorker::schedule_journal_retry(const std::string & root) {
@@ -898,34 +949,54 @@ void RetentionWorker::schedule_journal_retry(const std::string & root) {
 }
 
 void RetentionWorker::retry_removals() {
+  std::lock_guard<std::mutex> batch_lock(retry_batch_mutex_);
   std::vector<Retry> batch;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     batch.swap(retries_);
     retry_due_ = Clock::time_point::max();
-  }
-  for (const auto & retry : batch) {
-    try {
-      const auto pending = storage_->get_pending_rosbag_removals();
-      const auto row = std::find_if(pending.begin(), pending.end(), [&](const RosbagFileInfo & info) {
-        return info.file_path == retry.recording.path;
-      });
-      if (row == pending.end() || (retry.recording.removal_progress.empty() && !row->removal_progress.empty())) {
-        // A journal recovery may have bound or finalized the path since an
-        // earlier startup retry was queued. Never restart that unbound work.
-        continue;
-      }
-    } catch (const std::exception & e) {
-      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not inspect retry '%s': %s",
-                 retry.recording.path.c_str(), e.what());
-      schedule_retry(retry.recording, retry.directory_gone);
-      continue;
+    for (const auto & retry : batch) {
+      active_retries_.insert({retry.recording.path, retry.recording.removal_progress});
     }
-    if (retry.directory_gone) {
-      // The commit response might have been lost. Never unlink a path twice on a database retry.
-      finish_removal(retry.recording);
-    } else {
-      remove_recording(retry.recording);
+  }
+  if (batch.empty()) {
+    return;
+  }
+  std::unordered_map<std::string, std::string> progress_by_path;
+  try {
+    for (const auto & row : storage_->get_pending_rosbag_removals()) {
+      progress_by_path.emplace(row.file_path, row.removal_progress);
+    }
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not inspect pending removal batch: %s", e.what());
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto & retry : batch) {
+        active_retries_.erase({retry.recording.path, retry.recording.removal_progress});
+      }
+    }
+    for (const auto & retry : batch) {
+      schedule_retry(retry.recording, retry.directory_gone);
+    }
+    return;
+  }
+  std::unordered_set<std::string> processed;
+  for (const auto & retry : batch) {
+    const auto & path = retry.recording.path;
+    const auto & progress = retry.recording.removal_progress;
+    const auto current = progress_by_path.find(path);
+    if (current != progress_by_path.end() && retry_owns_progress(progress, current->second) &&
+        processed.insert(path).second) {
+      if (retry.directory_gone) {
+        // The commit response might have been lost. Never unlink a path twice on a database retry.
+        finish_removal(retry.recording);
+      } else {
+        remove_recording(retry.recording);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      active_retries_.erase({path, progress});
     }
   }
 }
@@ -1031,7 +1102,34 @@ void RetentionWorker::post_removals(std::string kind, std::vector<core::FreedRec
   }
   // The job runs on this worker, so the worker outlives it.
   post(std::move(kind), [this, recordings = std::move(recordings)]() {
+    std::unordered_map<std::string, std::string> pending_progress;
+    const bool checks_pending = std::any_of(recordings.begin(), recordings.end(), [](const auto & recording) {
+      return recording.reason == core::RemovalReason::kRetry;
+    });
+    bool pending_read = !checks_pending;
+    if (checks_pending) {
+      try {
+        for (const auto & row : storage_->get_pending_rosbag_removals()) {
+          pending_progress.emplace(row.file_path, row.removal_progress);
+        }
+        pending_read = true;
+      } catch (const std::exception & e) {
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not inspect posted removal batch: %s",
+                   e.what());
+      }
+    }
     for (const auto & recording : recordings) {
+      if (recording.reason == core::RemovalReason::kRetry) {
+        if (!pending_read) {
+          schedule_retry(recording, false);
+          continue;
+        }
+        const auto current = pending_progress.find(recording.path);
+        if (current == pending_progress.end() || !retry_owns_progress(recording.removal_progress, current->second) ||
+            has_removal_retry(recording.path, recording.removal_progress)) {
+          continue;
+        }
+      }
       remove_recording(recording);
     }
   });

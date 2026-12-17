@@ -178,11 +178,47 @@ class RecoveringUnstoredStorage : public InMemoryFaultStorage {
     if (fail_progress) {
       throw std::runtime_error("pending progress unavailable");
     }
+    if (fail_empty_once && progress.rfind("empty:", 0) == 0) {
+      fail_empty_once = false;
+      throw std::runtime_error("empty-phase write interrupted");
+    }
     InMemoryFaultStorage::set_rosbag_removal_progress(path, progress);
   }
 
   bool fail_stage{true};
   bool fail_progress{false};
+  bool fail_empty_once{false};
+};
+
+class CountingPendingStorage : public InMemoryFaultStorage {
+ public:
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override {
+    ++pending_reads;
+    if (fail_read) {
+      throw std::runtime_error("pending inventory unavailable");
+    }
+    return InMemoryFaultStorage::get_pending_rosbag_removals();
+  }
+
+  mutable size_t pending_reads{0};
+  bool fail_read{false};
+};
+
+class MarkerRemovalFailureStorage : public RecoveringUnstoredStorage {
+ public:
+  void set_rosbag_removal_progress(const std::string & path, const std::string & progress) override {
+    if (!injected && progress.rfind("empty:", 0) == 0) {
+      injected = true;
+      std::filesystem::rename(marker, marker + ".saved");
+      std::filesystem::create_directory(marker);
+      std::ofstream(std::filesystem::path(marker) / "keep") << "block marker unlink";
+      throw std::runtime_error("empty-phase write interrupted");
+    }
+    RecoveringUnstoredStorage::set_rosbag_removal_progress(path, progress);
+  }
+
+  std::string marker;
+  bool injected{false};
 };
 
 /// Storage whose reads the quota decision needs fail on demand.
@@ -1436,6 +1472,111 @@ TEST_F(RosbagRetentionStore, JournalPublicationDoesNotReplaceAnExistingMarker) {
     EXPECT_EQ(entry.path().filename().string().find(".ros2_medkit_unstored_tmp_"), std::string::npos)
         << "failed journal publication left an incomplete temp file";
   }
+}
+
+TEST_F(RosbagRetentionStore, JournalOwnedByAnotherOsAccountDoesNotBlockRecovery) {
+  if (::geteuid() != 0) {
+    GTEST_SKIP() << "changing marker ownership requires root";
+  }
+  InMemoryFaultStorage storage;
+  const auto path = (dir_ / "foreign_account_bag").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "foreign";
+  RosbagFileInfo bag;
+  bag.fault_code = "FOREIGN";
+  bag.recording_id = "foreign_account_bag";
+  bag.file_path = path;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(worker.journal_unstored(bag));
+  const auto marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  ASSERT_EQ(::chown(marker.c_str(), 65534, 65534), 0);
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "data"));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  ASSERT_EQ(::chown(marker.c_str(), 0, 0), 0);
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupDispatch) {
+  RecoveringUnstoredStorage storage;
+  storage.fail_stage = false;
+  storage.fail_empty_once = true;
+  const auto path = (dir_ / "journal_empty_phase").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RosbagFileInfo bag;
+  bag.fault_code = "EMPTY_PHASE";
+  bag.recording_id = "journal_empty_phase";
+  bag.file_path = path;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(worker.journal_unstored(bag));
+  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_TRUE(worker.has_removal_retry(path, pending.front().removal_progress));
+  const auto fresh = std::filesystem::path(path) / "fresh";
+  std::ofstream(fresh) << "must not be reaped by stale startup work";
+  worker.post_removals("startup", {{path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}});
+  EXPECT_TRUE(std::filesystem::exists(fresh));
+  worker.retry_removals();
+  EXPECT_TRUE(std::filesystem::exists(fresh)) << "the empty-phase retry recursed into new content";
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove(fresh);
+  worker.retry_removals();
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, RetryBatchReadsPendingInventoryOnceAndRetainsWorkOnReadFailure) {
+  CountingPendingStorage storage;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  for (int index = 0; index != 3; ++index) {
+    changes.pending_insert.push_back(row("BATCH", "batch_" + std::to_string(index), index));
+  }
+  storage.apply_rosbag_changes(changes);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  for (const auto & bag : changes.pending_insert) {
+    EXPECT_FALSE(worker.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry, ""}));
+  }
+  storage.pending_reads = 0;
+  worker.retry_removals();
+  EXPECT_EQ(storage.pending_reads, 1u);
+  storage.fail_read = true;
+  worker.retry_removals();
+  EXPECT_EQ(storage.pending_reads, 2u);
+  storage.fail_read = false;
+  worker.retry_removals();
+  EXPECT_EQ(storage.pending_reads, 3u);
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 3u);
+}
+
+TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob) {
+  MarkerRemovalFailureStorage storage;
+  storage.fail_stage = false;
+  const auto path = (dir_ / "marker_cleanup_failure").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RosbagFileInfo bag;
+  bag.fault_code = "MARKER_FAILURE";
+  bag.recording_id = "marker_cleanup_failure";
+  bag.file_path = path;
+  storage.marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(worker.journal_unstored(bag));
+  EXPECT_FALSE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(storage.injected);
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_TRUE(worker.has_removal_retry(path, pending.front().removal_progress));
+  std::filesystem::remove_all(storage.marker);
+  worker.retry_removals();
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

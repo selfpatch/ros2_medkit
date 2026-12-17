@@ -1517,7 +1517,12 @@ bool FaultManagerNode::retention_pass() {
     again = again || storage_check_pending_;
   }
   if (release_pending_) {
-    again = !forget_missing_and_release() || again;
+    const auto removed = forget_missing_and_release();
+    if (removed) {
+      storage_fault_action_ = StorageFaultAction::kClear;
+      post_retention_reapply();
+    }
+    again = !removed || again;
   }
   if (marker_retry_) {
     marker_retry_ = !write_store_marker(marker_retry_id_);
@@ -1590,14 +1595,18 @@ void FaultManagerNode::retry_rosbag_storage_check() {
   arm_retention_timer();
 }
 
-bool FaultManagerNode::run_rosbag_storage_check(bool first) {
+bool FaultManagerNode::recover_unstored_recordings() {
   std::error_code root_error;
   auto root = rosbag_storage_path_.empty() ? std::filesystem::temp_directory_path(root_error)
                                            : std::filesystem::path(rosbag_storage_path_);
   if (!root_error) {
     root = std::filesystem::absolute(root, root_error);
   }
-  if (root_error || !retention_worker_->recover_unstored(root.string())) {
+  return !root_error && retention_worker_->recover_unstored(root.string());
+}
+
+bool FaultManagerNode::run_rosbag_storage_check(bool first) {
+  if (!recover_unstored_recordings()) {
     if (first) {
       RCLCPP_WARN(get_logger(), "Rosbag storage check waits for an unstored recording journal to recover");
     }
@@ -1888,16 +1897,25 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
                 "the missing directories are removed",
                 rosbag_storage_path_.c_str(), reason.c_str());
   }
-  storage_fault_action_ = StorageFaultAction::kClear;
-  // Armed before the step: a clear that throws stays pending for the next pass.
   arm_retention_timer();
-  storage_fault_step();
-  post_retention_reapply();
+  if (removed) {
+    storage_fault_action_ = StorageFaultAction::kClear;
+    // Armed before the step: a clear that throws stays pending for the next pass.
+    storage_fault_step();
+    post_retention_reapply();
+  }
 }
 
 std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   if (!release_pending_) {
     return 0;
+  }
+  // A returned volume can bring journals that were invisible at startup.
+  // Charge them before releasing storage protection or applying retention.
+  if (!recover_unstored_recordings()) {
+    RCLCPP_WARN(get_logger(), "Rosbag storage release waits for an unstored recording journal to recover");
+    arm_retention_timer();
+    return std::nullopt;
   }
   std::vector<RosbagFileInfo> rows;
   try {
