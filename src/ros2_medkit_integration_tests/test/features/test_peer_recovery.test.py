@@ -385,7 +385,7 @@ class PeerRecoveryTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Wait until both gateways answer and the peer's half has merged.
+        """Wait for both gateways and both halves of the merged Function.
 
         The merge is driven by HTTP from the peer while the local ROS graph is
         still binding Apps to nodes, so a case that starts on the first
@@ -417,6 +417,19 @@ class PeerRecoveryTest(unittest.TestCase):
                 'the aggregator never served the peer-owned topic while the peer '
                 'was healthy, so the outage cases would prove nothing'
             )
+
+        # The manifest lists the local App before discovery binds its node.
+        # Verify the local topic is present before the outage so we can
+        # tell whether it survives peer recovery.
+        started = time.monotonic()
+        local_topics = _poll(lambda: cls._local_topics() or None, timeout=STARTUP_TIMEOUT) or []
+        elapsed = time.monotonic() - started
+        if len(local_topics) != 1:
+            raise AssertionError(
+                f'expected one {LOCAL_TOPIC} on {MERGED_FUNCTION} before the outage, '
+                f'found {len(local_topics)} after {elapsed:.1f}s'
+            )
+        print(f'[recovery] {MERGED_FUNCTION} listed {LOCAL_TOPIC} after {elapsed:.1f}s')
 
     # ------------------------------------------------------------------
     # Reading the merged tree
@@ -466,6 +479,14 @@ class PeerRecoveryTest(unittest.TestCase):
         if response.status_code != 200:
             return []
         return response.json().get('items', [])
+
+    @classmethod
+    def _local_topics(cls):
+        """Every copy of the local control topic on the merged Function."""
+        return [
+            item for item in cls._function_items('data')
+            if item.get('x-medkit', {}).get('ros2', {}).get('topic') == LOCAL_TOPIC
+        ]
 
     @staticmethod
     def _aggregate_read_of_peer_topic():
@@ -949,10 +970,7 @@ class PeerRecoveryTest(unittest.TestCase):
             peer_topics[0].get('x-medkit', {}).get('available'), False,
             f'a re-included topic still reports itself unavailable: {peer_topics[0]}',
         )
-        local_topics = [
-            item for item in self._function_items('data')
-            if item.get('x-medkit', {}).get('ros2', {}).get('topic') == LOCAL_TOPIC
-        ]
+        local_topics = self._local_topics()
         self.assertEqual(
             len(local_topics), 1,
             f'the local half of the Function changed shape across the outage: '
