@@ -50,7 +50,7 @@ namespace handlers {
  * Events streamed:
  * - fault_confirmed: When a fault transitions to CONFIRMED status
  * - fault_cleared: When a fault ends (acknowledged clear, or auto-heal)
- * - fault_updated: When fault data changes (occurrence_count, sources)
+ * - fault_updated: When fault data changes (last_occurred, severity, reporting sources)
  *
  * Features:
  * - Multi-client support (multiple browsers can connect simultaneously)

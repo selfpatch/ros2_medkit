@@ -14,8 +14,8 @@
 
 #include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
 
+#include <string>
 #include <utility>
-#include <vector>
 
 #include "ros2_medkit_gateway/core/faults/fault_json.hpp"
 
@@ -55,11 +55,6 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
   nlohmann::json fault_json = fault_record_to_json(event.fault);
   fault_json["event_type"] = event.event_type;
 
-  std::string entity_id;
-  if (resolver_) {
-    entity_id = resolver_(owner);
-  }
-
   // Both fault_cleared and a heal remove the fault from the active set. The payload "status" tells them apart.
   ChangeType change_type = ChangeType::UPDATED;
   if (event.event_type == fd::fault_event_type::kConfirmed) {
@@ -74,19 +69,14 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
   // An owner that is itself an entity id (a fault reported under it) is one change of every entity type that holds
   // the id. It is checked first: an external app's source is its bare id, so the resolver names the app for an id
   // that a component shares too, and that component's filters must get the change as well.
-  std::vector<SovdEntityType> types;
-  if (entity_types_) {
-    types = entity_types_(owner);
+  if (entity_types_ && owner.find('/') == std::string::npos) {
+    if (auto types = entity_types_(owner); !types.empty()) {
+      notifier_.notify_shared_id("faults", std::move(types), owner, resource_path, fault_json, change_type);
+      return;
+    }
   }
-  if (!types.empty()) {
-    notifier_.notify_shared_id("faults", std::move(types), owner, resource_path, fault_json, change_type);
-    return;
-  }
-  if (!entity_id.empty()) {
-    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
-    return;
-  }
-  notifier_.notify("faults", SovdEntityType::UNKNOWN, "", resource_path, fault_json, change_type);
+  const auto reporter = resolver_ ? resolver_(owner) : MemberRef{};
+  notifier_.notify("faults", reporter.type, reporter.id, resource_path, fault_json, change_type);
 }
 
 }  // namespace ros2_medkit_gateway

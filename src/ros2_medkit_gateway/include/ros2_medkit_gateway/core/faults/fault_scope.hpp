@@ -128,6 +128,11 @@ class AppSourceIndex {
   /// smallest id. "" when no app holds it.
   std::string find_owner(const ThreadSafeEntityCache & cache, const std::string & owner);
 
+  /// The entity named by the fault stream and change notifications. Prefer
+  /// the owning app, then an external component reporting under its id or a
+  /// child path. A source outside both scopes has no entity.
+  MemberRef find_reporter(const ThreadSafeEntityCache & cache, const std::string & source);
+
  private:
   std::mutex mutex_;
   bool built_{false};

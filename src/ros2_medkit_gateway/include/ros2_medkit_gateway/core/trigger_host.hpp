@@ -80,8 +80,8 @@ struct TriggerHost {
 /// Registers OnChange, OnChangeTo, EnterRange and LeaveRange.
 void register_builtin_conditions(ConditionRegistry & conditions);
 
-/// Maps a fault record's owner to the id of the app whose scope holds it, the app whose
-/// `GET /apps/{id}/faults?status=all` lists the record, or "" when none does. `cache` must outlive the resolver.
+/// Resolves the same reporting app or external component as the fault stream.
+/// `cache` must outlive the resolver.
 TriggerFaultFeed::FaultOwnerFn make_fault_owner_resolver(const ThreadSafeEntityCache & cache);
 
 /// The topic of the entity of `entity_type` ("apps", "components", "areas", "functions") and `entity_id` a data
