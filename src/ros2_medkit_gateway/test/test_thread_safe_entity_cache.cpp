@@ -124,6 +124,76 @@ TEST(EntityCacheIncremental, TopicTypesAndNodeMapConditional) {
   EXPECT_EQ(c.get_topic_type("/t"), "std_msgs/msg/String");
 }
 
+TEST(EntityCacheFaultSource, RuntimeNodeUsesItsBindingEvenWithABareNamesake) {
+  ThreadSafeEntityCache cache;
+  auto root = mkapp("camera");
+  root.bound_fqn = "/camera";
+  auto nested = mkapp("b_left_camera");
+  nested.bound_fqn = "/b/left/camera";
+  auto component = mkcomp(nested.id);
+  component.external = true;
+  cache.update_all({}, {component}, {root, nested}, {});
+
+  const auto node = cache.resolve_fault_source("/b/left/camera");
+  EXPECT_EQ(node.id, nested.id);
+  EXPECT_EQ(node.reporter, SovdEntityType::APP);
+  EXPECT_EQ(node.types, std::vector<SovdEntityType>{SovdEntityType::APP});
+  EXPECT_EQ(cache.resolve_fault_source("/camera").id, root.id);
+  EXPECT_TRUE(cache.resolve_fault_source("/a/camera").id.empty());
+  EXPECT_TRUE(cache.resolve_fault_source("b/left/camera").id.empty());
+  EXPECT_TRUE(cache.resolve_fault_source("").id.empty());
+
+  const auto bare = cache.resolve_fault_source(component.id);
+  EXPECT_EQ(bare.reporter, SovdEntityType::COMPONENT);
+  EXPECT_EQ(bare.types, (std::vector<SovdEntityType>{SovdEntityType::COMPONENT, SovdEntityType::APP}));
+  EXPECT_EQ(cache.resolve_fault_source("camera").reporter, SovdEntityType::UNKNOWN);
+}
+
+TEST(EntityCacheFaultSource, ManifestOnlyUsesMostSpecificBindingAndTracksRefreshes) {
+  ThreadSafeEntityCache cache;
+  auto sensor = mkapp("engine-temp-sensor");
+  sensor.ros_binding = App::RosBinding{"temp_sensor", "/powertrain/engine", ""};
+  auto updater = mkapp("updater");
+  const std::string node = "/powertrain/engine/temp_sensor";
+  const std::string child = node + "/diagnostic_updater";
+  updater.bound_fqn = child;
+  cache.update_apps({sensor, updater});
+
+  EXPECT_EQ(cache.resolve_fault_source(node).id, sensor.id);
+  EXPECT_EQ(cache.resolve_fault_source(child).id, updater.id);
+  EXPECT_TRUE(cache.resolve_fault_source(node + "_extra").id.empty());
+
+  cache.update_apps({sensor});
+  EXPECT_EQ(cache.resolve_fault_source(child).id, sensor.id);
+  sensor.external = true;
+  cache.update_apps({sensor});
+  EXPECT_TRUE(cache.resolve_fault_source(node).id.empty());
+  EXPECT_EQ(cache.resolve_fault_source(sensor.id + "/sub").id, sensor.id);
+}
+
+TEST(EntityCacheFaultSource, SharedBindingRequiresALinkToOneOfItsApps) {
+  ThreadSafeEntityCache cache;
+  const std::string path = "/b/camera";
+  auto runtime = mkapp("b_camera");
+  runtime.bound_fqn = path;
+  auto manifest = mkapp("rear-camera");
+  manifest.bound_fqn = path;
+  auto other = mkapp("front-camera");
+  other.bound_fqn = "/a/camera";
+  const std::vector<App> apps{runtime, manifest, other};
+
+  cache.update_all({}, {}, apps, {});
+  EXPECT_TRUE(cache.resolve_fault_source(path).id.empty());
+
+  cache.update_all({}, {}, apps, {}, {{path, manifest.id}});
+  EXPECT_EQ(cache.resolve_fault_source(path).id, manifest.id);
+
+  // The target of a stale link can still exist under another path.
+  cache.update_all({}, {}, apps, {}, {{path, other.id}});
+  EXPECT_TRUE(cache.resolve_fault_source(path).id.empty());
+  EXPECT_TRUE(cache.resolve_fault_source(path + "/diagnostics").id.empty());
+}
+
 TEST(EntityCacheSnapshot, RetainsGraphAndIndexesAfterLiveCacheChanges) {
   ThreadSafeEntityCache cache(64);
   Area area;

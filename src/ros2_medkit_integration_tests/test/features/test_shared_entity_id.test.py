@@ -319,6 +319,10 @@ class TestSharedEntityId(GatewayTestCase):
         app_trig = self._fault_trigger('apps', SHARED)
         plc_trig = self._fault_trigger('components', PLC)
 
+        # The external Component serves this child source. The App with
+        # the same id reports under its own ROS path.
+        self._report_fault(f'{SHARED}/sub', 'COMPONENT_CHILD')
+        self.wait_for_fault(f'/components/{SHARED}', 'COMPONENT_CHILD')
         self._report_fault(SHARED, 'SHARED_ID_FAULT')
         self.wait_for_fault(f'/components/{SHARED}', 'SHARED_ID_FAULT')
         # A later fault on each stream marks the end of what the shared-id fault could have fired.
@@ -330,7 +334,9 @@ class TestSharedEntityId(GatewayTestCase):
             comp_end, 'code',
             f'trigger on /components/{SHARED}/faults did not fire (frames {comp_frames})')
 
+        self.assertTrue(any('COMPONENT_CHILD' in f for f in comp_frames), comp_frames)
         app_frames, app_end = self._frames(app_trig, 'NODE_FAULT_B')
+        self.assertFalse(any('COMPONENT_CHILD' in f for f in app_frames), app_frames)
         self.assertEqual(app_end, 'code', 'the App trigger never got the node fault')
         self.assertTrue(
             any('SHARED_ID_FAULT' in f for f in app_frames),

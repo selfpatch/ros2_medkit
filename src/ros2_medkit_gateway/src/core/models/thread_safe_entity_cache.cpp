@@ -120,9 +120,10 @@ bool ThreadSafeEntityCache::patch_map(FlatHashMap<std::string, std::string> & ma
 void ThreadSafeEntityCache::refresh_grew() {
   const bool any_grew = areas_.grew() || components_.grew() || apps_.grew() || functions_.grew() ||
                         area_index_.grew() || component_index_.grew() || app_index_.grew() || function_index_.grew() ||
-                        component_to_apps_.grew() || component_to_subcomponents_.grew() || area_to_components_.grew() ||
-                        area_to_subareas_.grew() || function_to_apps_.grew() || function_to_components_.grew() ||
-                        operation_index_.grew() || topic_type_cache_.grew() || node_to_app_.grew();
+                        fault_source_to_apps_.grew() || component_to_apps_.grew() ||
+                        component_to_subcomponents_.grew() || area_to_components_.grew() || area_to_subareas_.grew() ||
+                        function_to_apps_.grew() || function_to_components_.grew() || operation_index_.grew() ||
+                        topic_type_cache_.grew() || node_to_app_.grew();
   if (any_grew) {
     grew_ = true;
     ++overflow_count_;
@@ -136,6 +137,7 @@ void ThreadSafeEntityCache::refresh_grew() {
   component_index_.clear_grew();
   app_index_.clear_grew();
   function_index_.clear_grew();
+  fault_source_to_apps_.clear_grew();
   component_to_apps_.clear_grew();
   component_to_subcomponents_.clear_grew();
   area_to_components_.clear_grew();
@@ -175,6 +177,7 @@ void ThreadSafeEntityCache::reserve(size_t capacity) {
   app_index_.reserve(capacity);
   function_index_.reserve(capacity);
 
+  fault_source_to_apps_.reserve(capacity);
   component_to_apps_.reserve(capacity);
   component_to_subcomponents_.reserve(capacity);
   area_to_components_.reserve(capacity);
@@ -521,6 +524,10 @@ bool ThreadSafeEntityCache::has_entity(SovdEntityType type, const std::string & 
 
 std::vector<SovdEntityType> ThreadSafeEntityCache::entity_types_of(const std::string & id) const {
   std::shared_lock lock(mutex_);
+  return entity_types_of_locked(id);
+}
+
+std::vector<SovdEntityType> ThreadSafeEntityCache::entity_types_of_locked(const std::string & id) const {
   std::vector<SovdEntityType> types;
   const uint32_t * slot = component_index_.find(id);
   if (slot && components_.is_live(*slot)) {
@@ -539,6 +546,69 @@ std::vector<SovdEntityType> ThreadSafeEntityCache::entity_types_of(const std::st
     types.push_back(SovdEntityType::FUNCTION);
   }
   return types;
+}
+
+ThreadSafeEntityCache::FaultSource ThreadSafeEntityCache::resolve_fault_source(const std::string & source) const {
+  std::shared_lock lock(mutex_);
+  // Like fault_in_source_scope(), accept the source itself or a descendant
+  // separated by '/'. Try the most specific binding first. A missing node
+  // must never fall back to another node with the same leaf name.
+  std::string path = source;
+  while (!path.empty()) {
+    if (const auto * slots = fault_source_to_apps_.find(path)) {
+      if (slots->size() == 1) {
+        return {apps_[slots->front()].id, {SovdEntityType::APP}, SovdEntityType::APP};
+      }
+      // A manifest link can disambiguate a binding shared with a runtime
+      // App. Only the index key can vary, not the reported source.
+      const auto * linked = node_to_app_.find(path);
+      if (!linked && path.front() == '/') {
+        linked = node_to_app_.find(path.substr(1));
+      }
+      if (linked) {
+        for (auto slot : *slots) {
+          if (apps_[slot].id == *linked) {
+            return {*linked, {SovdEntityType::APP}, SovdEntityType::APP};
+          }
+        }
+      }
+      return {};
+    }
+
+    const auto slash = path.rfind('/');
+    if (slash != std::string::npos) {
+      path.resize(slash);
+      continue;
+    }
+
+    // A literal bare id is shared across types, even for triggers
+    // restored before discovery. A child path belongs only to external
+    // reporters whose own fault scope includes that path.
+    const auto * comp = component_index_.find(path);
+    const auto * app = app_index_.find(path);
+    const bool component_reports = comp && components_.is_live(*comp) && components_[*comp].external.value_or(false);
+    const bool app_reports = app && apps_.is_live(*app) && apps_[*app].external.value_or(false);
+    FaultSource result;
+    result.id = path;
+    if (path == source) {
+      result.types = entity_types_of_locked(path);
+    } else {
+      if (component_reports) {
+        result.types.push_back(SovdEntityType::COMPONENT);
+      }
+      if (app_reports) {
+        result.types.push_back(SovdEntityType::APP);
+      }
+      if (result.types.empty()) {
+        return {};
+      }
+    }
+    if (component_reports != app_reports) {
+      result.reporter = component_reports ? SovdEntityType::COMPONENT : SovdEntityType::APP;
+    }
+    return result;
+  }
+  return {};
 }
 
 // ============================================================================
@@ -1022,6 +1092,7 @@ uint64_t ThreadSafeEntityCache::generation() const {
 // after a change, since they are pure functions of the (now-updated) stores.
 
 void ThreadSafeEntityCache::rebuild_relationship_indexes() {
+  fault_source_to_apps_.reset();
   component_to_apps_.reset();
   component_to_subcomponents_.reset();
   area_to_components_.reset();
@@ -1029,8 +1100,16 @@ void ThreadSafeEntityCache::rebuild_relationship_indexes() {
   function_to_apps_.reset();
   function_to_components_.reset();
 
-  // Build component_to_apps from apps' component_id
   apps_.for_each_live([&](uint32_t slot, const App & app) {
+    // Match resolve_app_source_fqn(): external assets report under their
+    // own id, even if a manifest also gives them a ROS binding.
+    if (!app.external.value_or(false)) {
+      if (app.bound_fqn && !app.bound_fqn->empty()) {
+        fault_source_to_apps_.get_or_create(*app.bound_fqn).push_back(slot);
+      } else if (auto fqn = app.effective_fqn(); !fqn.empty()) {
+        fault_source_to_apps_.get_or_create(fqn).push_back(slot);
+      }
+    }
     if (!app.component_id.empty()) {
       component_to_apps_.get_or_create(app.component_id).push_back(slot);
     }

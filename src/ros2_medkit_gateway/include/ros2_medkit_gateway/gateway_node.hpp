@@ -546,7 +546,6 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::unique_ptr<ResourceChangeNotifier> resource_change_notifier_;
   std::unique_ptr<ConditionRegistry> condition_registry_;
   TriggerHost trigger_host_;
-  std::unique_ptr<TriggerFaultSubscriber> trigger_fault_subscriber_;
   // Zero-config freeze-frames for plugin-backed entities (nullptr when disabled)
   std::unique_ptr<EntityFreezeFrameCapture> entity_freeze_frame_capture_;
   // The capture as HTTP worker threads read it. init_entity_freeze_frame_capture()
@@ -580,6 +579,8 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
 
   // Cache with thread safety
   ThreadSafeEntityCache thread_safe_cache_;
+  // Resolves reporting entities through the cache, so it must be destroyed first.
+  std::unique_ptr<TriggerFaultSubscriber> trigger_fault_subscriber_;
   // One-shot WARN when entity_cache capacity is exceeded (grew on first refresh after reserve).
   // Cleared only at construction time; never reset so the WARN fires at most once per run.
   bool warned_cache_grow_{false};

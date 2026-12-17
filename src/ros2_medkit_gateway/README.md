@@ -1110,7 +1110,7 @@ Real-time fault event stream using Server-Sent Events (SSE). Clients receive ins
 - **Automatic reconnection**: Supports `Last-Event-ID` header for seamless reconnection
 - **Keepalive**: Sends `:keepalive` comment every 30 seconds to prevent timeouts
 - **Event buffer**: Buffers up to 100 recent events for reconnecting clients. Under overflow the buffer evicts entries every live client has already received, then `fault_updated` entries superseded by a newer event for the same fault code - a lagging client still converges on the current state of every fault and loses no status transition. Anything beyond that (a superseded transition, or an event with no newer sibling) is genuinely lost for lagging clients: those losses are counted and logged as drops, and an affected client should refetch `GET /api/v1/faults` to resynchronize
-- **Entity context (SOVD payload extension)**: When the gateway can resolve the fault's first reporting source back to an entity, the payload carries an `x-medkit` object with `entity_type` and `entity_id` fields so consumers can hit `/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}` directly without enumerating entities. That address serves the fault's newest recording; to reach an older one, list `/bulk-data/rosbags` and use the descriptor `id` (the recording id)
+- **Entity context (SOVD payload extension)**: The optional `x-medkit.entity_type` and `x-medkit.entity_id` identify the first reporting source. Clients can try `/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}` for the newest recording in scope. For older recordings listed on that entity, use the descriptor `id` from its `/bulk-data/rosbags` collection.
 - **Correlation payload**: when a root-cause event auto-clears correlated symptom faults, the payload carries their codes in `auto_cleared_codes` (omitted when empty); those symptoms get no event of their own
 
 **Event Types:**
@@ -1137,7 +1137,11 @@ event: fault_cleared
 data: {"event_type":"fault_cleared","fault":{"fault_code":"MOTOR_OVERHEAT",...},"timestamp":1735830060.456,"x-medkit":{"entity_type":"apps","entity_id":"motor_controller"}}
 ```
 
-**SOVD payload extension `x-medkit.entity_*`** (non-standard, SOVD-compatible): Resolution is best-effort and snapshotted at event arrival. Manifest and hybrid discovery use the linking result; runtime-only discovery falls back to the FQN's last segment and only emits the fields when an App with that ID exists in the cache. When no entity can be resolved (no reporting sources, orphan source, etc.), the entire `x-medkit` object is omitted and the consumer must fall back to discovery.
+**SOVD payload extension `x-medkit.entity_*`** (non-standard, SOVD-compatible): The gateway resolves the first reporting source when the event arrives. The most specific matching node path or external id wins. With both `/a/camera` and `/b/camera` present, a report from `/b/camera` or its child `/b/camera/diagnostic_updater` names `apps/b_camera` on the stream and for triggers. A manifest link disambiguates Apps with the same binding.
+
+A bare plugin id can identify an external Component (`"entity_type":"components"`) or an external App (`"entity_type":"apps"`). If both report under the same id, the local stream omits the hint and triggers on both entities still fire. The stream also omits the hint for unknown sources.
+
+A fault with several reporters can fall outside the named entity's recording scope. For example, when `/b/camera/diagnostic_updater` and `/c/sensor` report the same fault, its recording can return 404 under `apps/b_camera`.
 
 **Response (503 Service Unavailable - Client Limit Reached):**
 ```json
