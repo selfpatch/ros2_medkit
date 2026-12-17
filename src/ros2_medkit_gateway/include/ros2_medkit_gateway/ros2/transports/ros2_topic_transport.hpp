@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -64,9 +65,9 @@ class Ros2TopicTransport : public TopicTransport {
    * @brief Attach the per-entity TopicDataProvider used for the sample path.
    *
    * Non-owning. The wiring layer drops the provider before destroying it by
-   * passing nullptr. Concurrent set during steady-state traffic is not
-   * supported; the wiring contract expects this to be called from gateway
-   * lifecycle code only.
+   * passing nullptr. main() attaches it while the REST server already serves,
+   * so the pointer is atomic (release here, acquire in sample()). The caller
+   * still keeps the provider alive while any sample() may run.
    */
   void set_data_provider(TopicDataProvider * provider);
 
@@ -88,7 +89,8 @@ class Ros2TopicTransport : public TopicTransport {
   mutable std::shared_mutex publishers_mutex_;
   std::unordered_map<std::string, rclcpp::GenericPublisher::SharedPtr> publishers_;
 
-  TopicDataProvider * data_provider_{nullptr};
+  // Set on the main thread after HTTP serves (see GatewayNode::set_topic_data_provider).
+  std::atomic<TopicDataProvider *> data_provider_{nullptr};
   double default_sample_timeout_sec_;
 };
 

@@ -204,9 +204,11 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   void set_topic_data_provider(std::shared_ptr<TopicDataProvider> provider);
 
   /// @return Non-owning pointer to the currently attached TopicDataProvider,
-  ///         or nullptr when no provider has been wired up yet.
+  ///         or nullptr when no provider has been wired up yet. HTTP workers
+  ///         call this while main() attaches the provider, so it reads the
+  ///         DataAccessManager's atomic copy, never topic_data_provider_.
   TopicDataProvider * get_topic_data_provider() const {
-    return topic_data_provider_.get();
+    return data_access_mgr_ ? data_access_mgr_->get_topic_data_provider() : nullptr;
   }
 
   /**
@@ -547,6 +549,10 @@ class GatewayNode : public rclcpp::Node, public GatewayServices {
   std::unique_ptr<TriggerFaultSubscriber> trigger_fault_subscriber_;
   // Zero-config freeze-frames for plugin-backed entities (nullptr when disabled)
   std::unique_ptr<EntityFreezeFrameCapture> entity_freeze_frame_capture_;
+  // The capture as HTTP worker threads read it. init_entity_freeze_frame_capture()
+  // runs on the main thread after the REST server is up, so the fault handlers
+  // read this atomic, never entity_freeze_frame_capture_ itself.
+  std::atomic<EntityFreezeFrameCapture *> entity_freeze_frame_capture_ptr_{nullptr};
   // Destroyed after rest_server_, whose SSE fault handler holds a subscription to it.
   std::unique_ptr<Ros2FaultEventSource> fault_event_source_;
   // Threshold-rule engine and its evaluation loop. Reset in ~GatewayNode
