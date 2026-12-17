@@ -175,8 +175,14 @@ class SnapshotCapture {
   /// present-but-empty topic list is a per-fault opt-out. Only when nothing
   /// resolves does capture return early: no freeze_frames row is written
   /// (no empty {} row) and FaultStorage::get_freeze_frame() returns nullopt for it.
-  /// @param fault_code The fault code that was confirmed
-  void capture(const std::string & fault_code);
+  /// Readings and the freeze frame are stored under the record's owner.
+  /// @param id The record that was confirmed
+  void capture(const FaultId & id);
+
+  /// Capture for the shared record of a fault code (owner "*").
+  void capture(const std::string & fault_code) {
+    capture(FaultId{fault_code, kSharedOwner});
+  }
 
   /// Get current configuration
   const SnapshotConfig & config() const {
@@ -202,7 +208,7 @@ class SnapshotCapture {
   /// sources (bare plugin entity ids - the gateway covers those) are skipped,
   /// and empty is returned when no source resolves to a live node. Never
   /// throws; any failure degrades to empty.
-  std::vector<std::string> resolve_entity_topics(const std::string & fault_code) const;
+  std::vector<std::string> resolve_entity_topics(const FaultId & id) const;
 
   /// Capture a single topic on-demand (creates temporary subscription)
   /// On success also records the captured value into @p freeze_frame under the topic key.

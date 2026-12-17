@@ -220,13 +220,19 @@ TEST_F(SqliteFaultStorageTest, TwoSourcesReportingOneCodeAreTwoRecords) {
   EXPECT_EQ(b->first_occurred_ns, b_time.nanoseconds());
 }
 
-TEST_F(SqliteFaultStorageTest, GetFaultReturnsExactlyTheOwnersRecord) {
+TEST_F(SqliteFaultStorageTest, GetIdsByCodeReturnsEveryOwnerAndGetFaultExactlyOne) {
   rclcpp::Clock clock;
   storage_->report_fault_event(FaultId{"SHARED", "/owner_b"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
                                "/owner_b", clock.now().nanoseconds(), default_config());
   storage_->report_fault_event(FaultId{"SHARED", "/owner_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
                                "/owner_a", clock.now().nanoseconds(), default_config());
 
+  const auto shared = storage_->get_ids_by_code("SHARED");
+  ASSERT_EQ(shared.size(), 2u);
+  EXPECT_EQ(shared[0].owner, "/owner_a") << "ordered by owner, like the in-memory backend";
+  EXPECT_EQ(shared[1].owner, "/owner_b");
+
+  EXPECT_TRUE(storage_->get_ids_by_code("NEVER_REPORTED").empty());
   ASSERT_TRUE(storage_->get_fault({"SHARED", "/owner_a"}).has_value());
   EXPECT_FALSE(storage_->get_fault({"SHARED", "/nobody"}).has_value());
 }

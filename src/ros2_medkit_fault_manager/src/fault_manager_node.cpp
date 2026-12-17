@@ -432,6 +432,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       config_.logger_name, [this](const FaultId & /*id*/, const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
         audit_transition(kTransitionCleared, fault, "startup_reclassify", reclassified_at_ns);
       });
+  core::warn_on_identity_mode_mismatch(*storage_, core_->fault_code_resolver(), log_sink_, config_.logger_name);
   // Only an explicit on_cleared: delete removes the recordings of a reclassified record.
   for (const auto & id : reclassified) {
     try {
@@ -601,7 +602,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
         capture_queue_full_policy_, log_sink_,
         [snap, bag, rosbag_mutex](const FaultId & id) {
           if (snap) {
-            snap->capture(id.fault_code);
+            snap->capture(id);
           }
           if (bag) {
             std::lock_guard<std::mutex> bag_lock(*rosbag_mutex);
@@ -831,7 +832,7 @@ void FaultManagerNode::handle_list_faults(
 void FaultManagerNode::handle_clear_fault(
     const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
     const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response) {
-  auto outcome = core_->clear(request->fault_code, std::string(), request->skip_correlation_auto_clear);
+  auto outcome = core_->clear(request->fault_code, request->source_id, request->skip_correlation_auto_clear);
   // A confirmation before a successful clear of the own fault, or of a root cause that auto-clears it, must not bring
   // it back. A clear announced late does the same through CaptureHooks::on_cleared_late.
   if (outcome.success && clear_covers(kRetentionConfigFaultCode, request->fault_code, outcome.auto_cleared_codes)) {
@@ -848,7 +849,7 @@ void FaultManagerNode::handle_clear_fault(
 
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
-  const auto detail = core_->get(request->fault_code, std::string());
+  const auto detail = core_->get(request->fault_code, request->source_id);
   response->success = detail.success;
   response->error_message = detail.error_message;
   if (detail.fault.fault_code.empty()) {
@@ -1136,7 +1137,7 @@ void FaultManagerNode::apply_retention_change(const std::shared_ptr<const core::
     error = e.what();
   }
   if (failed.empty()) {
-    // Caps are per record.
+    // Caps are per record: a per_source code has one record per source.
     std::set<FaultId> ids;
     for (const auto & row : rows) {
       ids.insert(FaultId{row.fault_code, row.owner});
@@ -1471,7 +1472,8 @@ bool FaultManagerNode::retention_pass() {
     again = retention_startup_pending_;
   }
   for (auto it = retention_candidates_.begin(); it != retention_candidates_.end();) {
-    const auto detail = core_->get(it->fault_code, std::string());
+    // Scoped by owner: an unscoped look-up of a code with several records is ambiguous, never done.
+    const auto detail = core_->get(it->fault_code, it->owner);
     if (!detail.success && !detail.not_found) {
       again = true;  // Unreadable: look again on the next pass.
       ++it;
