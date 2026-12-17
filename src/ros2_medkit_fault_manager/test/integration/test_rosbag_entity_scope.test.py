@@ -21,6 +21,8 @@
 # that node's topics and NOT the other node's topic.
 
 import os
+import pathlib
+import sys
 import tempfile
 import time
 import unittest
@@ -34,8 +36,14 @@ from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import GetRosbag, ReportFault
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from rosbag_fm_harness import poll, SCALE  # noqa: E402
+
 ROSBAG_STORAGE_PATH = tempfile.mkdtemp(prefix='rosbag_entity_test_')
 PUBLISHER_SCRIPT_PATH = None
+# The probe waits on discovery, which slows down most under sanitizers.
+PROBE_TIMEOUT_SEC = 20.0 * SCALE
 
 # Two publisher nodes with distinct names so the gateway can resolve each entity's
 # topics via the ROS graph. "robot_planner" owns /plan + /cmd_vel; "robot_camera"
@@ -197,7 +205,7 @@ class TestRosbagEntityScope(unittest.TestCase):
         test nodes share one participant, so this also covers
         /robot_planner.
         """
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + PROBE_TIMEOUT_SEC
         attempt = 0
         topics = set()
         while time.monotonic() < deadline:
@@ -212,17 +220,23 @@ class TestRosbagEntityScope(unittest.TestCase):
             assert cls._call_cls(cls.report_fault_client, report).accepted
             bag = GetRosbag.Request()
             bag.fault_code = code
-            bag_deadline = time.monotonic() + 12.0
-            response = cls._call_cls(cls.get_rosbag_client, bag)
-            while not response.success and time.monotonic() < bag_deadline:
-                time.sleep(0.2)
+            # The bag is written after the report and nothing signals it, so ask again.
+            response = None
+
+            def bag_ready():
+                nonlocal response
                 response = cls._call_cls(cls.get_rosbag_client, bag)
+                return response.success
+
+            poll(bag_ready, timeout=12.0 * SCALE, interval=0.2)
             assert response.success, f'probe {code} bag: {response.error_message}'
             topics = cls._bag_topics(response.file_path)
             if '/telemetry' in topics and '/plan' not in topics:
                 print(f'Endpoint owners known after {attempt} probe(s)')
                 return
-        raise AssertionError(f'no scoped probe bag in 20 s, last topics {sorted(topics)}')
+        raise AssertionError(
+            f'no scoped probe bag in {PROBE_TIMEOUT_SEC:.0f} s, '
+            f'last topics {sorted(topics)}')
 
     @classmethod
     def _call_cls(cls, client, request, timeout_sec=10.0):

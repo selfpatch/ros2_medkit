@@ -27,6 +27,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
 
+#include "medkit_test/wait_until.hpp"
+
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
 #include "ros2_medkit_gateway/test_support/spinning_executor.hpp"
 
@@ -314,14 +316,12 @@ TEST_F(Ros2SubscriptionExecutorTest, WatchdogDetectsStuckTask) {
   // stats() reads them one by one, so the trip wait checks both fields.
   const auto stats_reach = [this](auto done) {
     Ros2SubscriptionExecutor::Stats s;
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (std::chrono::steady_clock::now() < deadline) {
-      s = sub_exec_->stats();
-      if (done(s)) {
-        break;
-      }
-      std::this_thread::sleep_for(5ms);
-    }
+    medkit_test::wait_until(
+        [&] {
+          s = sub_exec_->stats();
+          return done(s);
+        },
+        5s, 5ms);
     return s;
   };
 

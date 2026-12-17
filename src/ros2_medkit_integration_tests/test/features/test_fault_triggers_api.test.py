@@ -42,6 +42,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PLUGIN_APP = 'test_route_plc_app'
 
@@ -94,13 +95,9 @@ class TestFaultTriggersApi(GatewayTestCase):
         # starts the fault-trigger engine afterwards. Until then the routes
         # answer 503 "starting"; wait that out so every test sees the engine.
         url = f'{cls.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers'
-        deadline = time.monotonic() + GATEWAY_STARTUP_TIMEOUT
-        status = requests.get(url, timeout=2).status_code
-        while status == 503 and time.monotonic() < deadline:
-            time.sleep(0.2)
-            status = requests.get(url, timeout=2).status_code
-        assert status != 503, (
-            f'fault-trigger engine still starting after {GATEWAY_STARTUP_TIMEOUT:.0f} s')
+        wait_until(lambda: requests.get(url, timeout=2).status_code != 503,
+                   timeout=GATEWAY_STARTUP_TIMEOUT, interval=0.2, scale=False,
+                   message='fault-trigger engine still answering 503 "starting"')
 
     def _url(self, suffix=''):
         return f'{self.BASE_URL}/apps/{PLUGIN_APP}/fault-triggers{suffix}'
