@@ -733,9 +733,13 @@ InMemoryFaultStorage::get_rosbag_files_by_recording(const std::string & recordin
   return result;
 }
 
-std::vector<RosbagFileInfo> InMemoryFaultStorage::get_pending_rosbag_removals() const {
+void InMemoryFaultStorage::set_rosbag_removal_progress(const std::string & path, const std::string & id) {
   std::lock_guard<std::mutex> lock(mutex_);
-  return pending_removals_;
+  for (auto & row : pending_removals_) {
+    if (row.file_path == path) {
+      row.removal_progress = id;
+    }
+  }
 }
 
 void InMemoryFaultStorage::finish_rosbag_removal(const std::string & path) {
@@ -773,7 +777,7 @@ size_t InMemoryFaultStorage::get_total_rosbag_storage_bytes() const {
   return total;
 }
 
-std::vector<RosbagFileInfo> InMemoryFaultStorage::get_all_rosbag_files() const {
+RosbagInventory InMemoryFaultStorage::rosbag_inventory() const {
   std::lock_guard<std::mutex> lock(mutex_);
 
   std::vector<const RosbagRow *> rows;
@@ -788,12 +792,14 @@ std::vector<RosbagFileInfo> InMemoryFaultStorage::get_all_rosbag_files() const {
     return std::tie(a->info.created_at_ns, a->seq) < std::tie(b->info.created_at_ns, b->seq);
   });
 
-  std::vector<RosbagFileInfo> result;
+  RosbagInventory inventory;
+  inventory.pending = pending_removals_;
+  auto & result = inventory.live;
   result.reserve(rows.size());
   for (const auto * row : rows) {
     result.push_back(row->info);
   }
-  return result;
+  return inventory;
 }
 
 std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {

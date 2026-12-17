@@ -190,10 +190,17 @@ struct RosbagFileInfo {
   std::string fault_code;
   std::string recording_id;  ///< Basename of file_path; shared by every row of a burst
   std::string file_path;
-  std::string format;        ///< "sqlite3" or "mcap"
-  double duration_sec{0.0};  ///< Total duration of recorded data
-  size_t size_bytes{0};      ///< File size in bytes
-  int64_t created_at_ns{0};  ///< Timestamp when bag was created
+  std::string format;              ///< "sqlite3" or "mcap"
+  double duration_sec{0.0};        ///< Total duration of recorded data
+  size_t size_bytes{0};            ///< File size in bytes
+  int64_t created_at_ns{0};        ///< Timestamp when bag was created
+  std::string removal_progress{};  ///< Directory identity and phase of an unfinished removal.
+};
+
+/// One consistent storage snapshot. The byte limit covers both sets of rows.
+struct RosbagInventory {
+  std::vector<RosbagFileInfo> live;
+  std::vector<RosbagFileInfo> pending;
 };
 
 /// One link between a fault and a recording: the unit a rosbag row stores.
@@ -453,7 +460,12 @@ class FaultStorage {
   virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
 
   /// Unfinished directory removals, including every pending link of a shared recording.
-  virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const = 0;
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const {
+    return rosbag_inventory().pending;
+  }
+
+  /// Save the directory identity before recursion, then the empty directory before rmdir.
+  virtual void set_rosbag_removal_progress(const std::string & path, const std::string & id) = 0;
 
   /// Forget only pending links of the exact path. Idempotent after a lost commit response.
   virtual void finish_rosbag_removal(const std::string & path) = 0;
@@ -483,7 +495,11 @@ class FaultStorage {
 
   /// Get all rosbag files ordered by creation time (oldest first)
   /// @return Vector of rosbag file info
-  virtual std::vector<RosbagFileInfo> get_all_rosbag_files() const = 0;
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const {
+    return rosbag_inventory().live;
+  }
+
+  virtual RosbagInventory rosbag_inventory() const = 0;
 
   /// Get rosbags for all faults associated with an entity
   /// @param entity_fqn The entity's fully qualified name to filter by
@@ -570,8 +586,8 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
   size_t get_total_rosbag_storage_bytes() const override;
-  std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
-  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;
+  RosbagInventory rosbag_inventory() const override;
+  void set_rosbag_removal_progress(const std::string & path, const std::string & id) override;
   void finish_rosbag_removal(const std::string & path) override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;

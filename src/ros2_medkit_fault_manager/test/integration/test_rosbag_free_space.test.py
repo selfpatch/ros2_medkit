@@ -922,6 +922,39 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertEqual(self.row_paths('WARN_NEW'), [])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
+    def test_finalization_failure_stops_on_no_rise_and_preserves_replacement(self):
+        """A database-only retry must not remove another recording or a reused directory."""
+        first, second = self.record_warns(2)
+        sqlite_exec(self.db, 'CREATE TRIGGER fail_finish BEFORE DELETE ON rosbag_files '
+                             "BEGIN SELECT RAISE(ABORT, 'finish blocked'); END")
+        relay = CapacityRelay(self.capacity_file())
+        self.addCleanup(relay.release)
+        relay.start()
+        stuck = FLOOR - MIB
+        with self.capacity_run({**PRIORITIES, **SWEEP_EVERY_SECOND}) as fm:
+            self.assert_test_capacity(fm)
+            sent = self.answer_reads(fm, relay, 0, lambda n: stuck)
+            end, _ = self.wait_floor_pass(fm)
+            relay.finish(self.used() + FLOOR + MIB)
+            self.assertEqual(sent, [stuck, stuck])
+            self.assert_pass(end, 1, 'false', stuck)
+            self.assertEqual(fm.count_lines(NO_RISE), 1)
+            self.assertIn('Failed to finalize removal', fm.output())
+            self.assertFalse(os.path.exists(first))
+            self.assertEqual(self.row_paths('WARN_1'), [first])
+            self.assert_recording_present('WARN_2', second)
+
+        sqlite_exec(self.db, 'DROP TRIGGER fail_finish')
+        os.mkdir(first)
+        replacement = os.path.join(first, 'new-data')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run(**COMMON) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
+            self.assert_recording_present('WARN_2', second)
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+
     def test_failed_removal_keeps_its_rows_and_continues(self):
         """A blocked child keeps the row but never exposes a partial bag or stalls the pass."""
         warns = self.record_warns(3)
@@ -963,6 +996,21 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertGreaterEqual(fm.count_lines(FAILED_REMOVAL), 2)
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
+        # A replacement at the same path must survive retries after a partial unlink.
+        original = warns[0] + '.original'
+        os.rename(warns[0], original)
+        os.mkdir(warns[0])
+        replacement = os.path.join(warns[0], 'new-data')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run(**COMMON) as fm:
+            self.assertIsNotNone(fm.wait_line('recording directory changed'), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+
+        os.rename(warns[0], warns[0] + '.replacement')
+        os.rename(original, warns[0])
         os.chmod(held, 0o755)
         with self.fm_run(**COMMON) as fm:
             # No floor or sweep now. The database remembers the unfinished removal.

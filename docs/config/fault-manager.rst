@@ -1202,7 +1202,10 @@ step), nothing is evicted in that store.
 A new recording that does not fit after every allowed eviction follows ``over_quota`` of its
 highest-priority fault (``keep`` when faults of equal priority disagree). ``keep`` stores it over the
 quota and logs a warning; ``keep`` also deletes the recordings it was allowed to evict. ``drop`` drops
-the new recording alone and deletes nothing. The log line of a drop names the path, the size, the
+the new recording alone if the quota cannot be met even in principle. If a planned eviction
+fails, the manager tries the next eligible recording and checks the actual total. If still over
+quota, it applies the same ``over_quota`` rule to the new recording. It cannot restore recordings
+already removed or partially removed. The log line of a drop names the path, the size, the
 quota and the reason.
 
 **The free-space floor.** With ``min_free_disk_mb`` above ``0`` the fault manager keeps that much
@@ -1287,7 +1290,11 @@ because some files may already be gone. The original size still counts once agai
 Correct the error in the warning (for example, restore write permission on the subdirectory).
 The next store or periodic pass retries failed removals. Even with both idle, the worker retries
 after one minute. SQLite and PostgreSQL resume pending removals after restart once the storage
-check confirms availability. The in-memory backend loses all records on restart.
+check confirms availability. The manager saves the directory identity before removing its
+contents. If the path now names another directory, it warns and leaves the replacement alone.
+Restore the original directory to resume a partial removal. If the final database update
+fails after removal, recovery never recursively deletes that path again. The in-memory
+backend loses all records on restart.
 
 A configuration that sets only ``min_free_disk_mb`` (or only ``sweep_interval_sec``) is a configured
 retention: quota eviction then follows the eviction order above, with every priority ``0``.

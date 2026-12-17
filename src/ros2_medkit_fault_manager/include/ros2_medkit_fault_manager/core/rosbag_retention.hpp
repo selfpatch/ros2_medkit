@@ -82,6 +82,7 @@ struct FreedRecording {
   std::string path;
   std::string recording_id;
   RemovalReason reason{RemovalReason::kCap};
+  std::string removal_progress{};  ///< Resumes at the saved directory and phase after a failure.
 };
 
 enum class StoreResult {
@@ -90,15 +91,16 @@ enum class StoreResult {
   /// recorded. Nothing was stored.
   kAllFaultsCleared,
   kStoreFailed,       ///< The cap read or the insert failed. Nothing was stored.
-  kDroppedOverQuota,  ///< The recording does not fit the quota. Nothing was stored; the caller removes the bag.
+  kDroppedOverQuota,  ///< The recording does not fit. The caller discards it unless retention already did.
   kInDoubt,           ///< The rows may or may not be stored (RosbagCommitInDoubt); the caller keeps the bag.
 };
 
 struct StoreOutcome {
   enum class DropReason {
     kNone,
-    kOverQuotaDrop,  ///< over_quota: drop of the recording's rule
-    kDegradedQuota,  ///< Invalid configuration: the quota is a hard stop
+    kOverQuotaDrop,   ///< over_quota: drop of the recording's rule
+    kEvictionFailed,  ///< Retention already scheduled this bag for removal after earlier evictions fell short.
+    kDegradedQuota,   ///< Invalid configuration: the quota is a hard stop
   };
 
   StoreResult result{StoreResult::kStored};

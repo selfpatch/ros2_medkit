@@ -98,7 +98,7 @@ class RetentionWorker {
   };
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
-  bool finish_removal(const core::FreedRecording & recording);
+  void finish_removal(const core::FreedRecording & recording);
   void thread_loop();
   void run_job(const Job & job);
 

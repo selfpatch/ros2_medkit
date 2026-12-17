@@ -188,7 +188,8 @@ struct RosbagRetention::QuotaDecision {
   bool drop{false};
   StoreOutcome::DropReason reason{StoreOutcome::DropReason::kNone};
   size_t recording_bytes{0};
-  bool keep_over_limit{false};  ///< The recording stays over the quota after every allowed eviction
+  bool check_remaining{false};
+  bool drop_if_over{false};
   int64_t priority{0};
   struct Victim {
     std::string recording_id;
@@ -341,9 +342,11 @@ size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
 }
 
 size_t RosbagRetention::quota_total(const std::unordered_set<std::string> & outside) const {
-  return outside.empty() ? storage_.get_total_rosbag_storage_bytes()
-                         : quota_bytes(storage_.get_all_rosbag_files(), outside) +
-                               quota_bytes(storage_.get_pending_rosbag_removals(), outside);
+  if (outside.empty()) {
+    return storage_.get_total_rosbag_storage_bytes();
+  }
+  const auto inventory = storage_.rosbag_inventory();
+  return quota_bytes(inventory.live, outside) + quota_bytes(inventory.pending, outside);
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
@@ -435,7 +438,11 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
     append_unique(outcome.unlink_paths, eviction.unlink_paths);
     // Everything older is gone by now, except protected recordings: they and the kept one are what is over.
     if (!keep_recording_id.empty() && quota_total(protection.ids) > limits_.max_total_bytes) {
-      if (eviction.protected_bytes == 0) {
+      if (!storage_.get_pending_rosbag_removals().empty()) {
+        logf(log_sink_, LogLevel::kWarn, logger_name_,
+             "Recording '%s' kept over snapshots.rosbag.max_total_storage_mb (%zu MB) with removals pending",
+             keep_recording_id.c_str(), limits_.max_total_bytes / (1024 * 1024));
+      } else if (eviction.protected_bytes == 0) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
              "Recording '%s' alone exceeds snapshots.rosbag.max_total_storage_mb (%zu MB); it is kept, and the "
              "storage stays over the limit until a newer recording replaces it",
@@ -560,7 +567,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
   Protection protection = this->protection();
   lock.unlock();
   dispatch_removals(outcome.unlink_paths, protection);
-  bool fits = false;
+  bool fits = !decision.check_remaining;
   try {
     for (const auto & victim : decision.evict) {
       // Read before each eviction: a clear may have removed rows since the decision.
@@ -576,6 +583,25 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
                     freed(storage_.apply_rosbag_changes(eviction).orphaned_paths, ids, RemovalReason::kQuota));
       dispatch_removals(outcome.unlink_paths, protection);
     }
+    // A cap or quota victim may still be charged. Apply the rule to the actual total,
+    // without asking the caller to unlink a second time if the new bag itself fails.
+    if (!fits) {
+      fits = quota_total(protection.ids) <= limits_.max_total_bytes;
+    }
+    if (!fits && decision.drop_if_over) {
+      RosbagChangeSet discard;
+      discard.defer_removal = true;
+      discard.remove_recordings.push_back(rows.front().recording_id);
+      append_unique(outcome.unlink_paths,
+                    freed(storage_.apply_rosbag_changes(discard).orphaned_paths, recording_ids, RemovalReason::kQuota));
+      dispatch_removals(outcome.unlink_paths, protection);
+      outcome.new_rows_stored = false;
+      outcome.result = StoreResult::kDroppedOverQuota;
+      outcome.drop_reason = StoreOutcome::DropReason::kEvictionFailed;
+      outcome.recording_bytes = decision.recording_bytes;
+      outcome.limit_bytes = limits_.max_total_bytes;
+      return outcome;
+    }
   } catch (const std::exception & e) {
     outcome.quota_failed = true;
     outcome.error = e.what();
@@ -589,10 +615,10 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
          "Failed to enforce the rosbag storage limit after storing '%s': unknown exception", bag_path.c_str());
     return outcome;
   }
-  if (decision.keep_over_limit && !fits) {
+  if (!fits) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Recording '%s' (priority %lld) still exceeds snapshots.rosbag.max_total_storage_mb (%zu MB) after every "
-         "recording it may evict was removed; it is kept (over_quota: keep), and the storage stays over the limit",
+         "Recording '%s' (priority %lld) still exceeds snapshots.rosbag.max_total_storage_mb (%zu MB) after all "
+         "eligible evictions were attempted; it is kept (over_quota: keep), and the storage stays over the limit",
          rows.front().recording_id.c_str(), static_cast<long long>(decision.priority),
          limits_.max_total_bytes / (1024 * 1024));
   }
@@ -615,10 +641,11 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
     return decision;
   }
 
-  const auto stored = storage_.get_all_rosbag_files();
+  const auto inventory = storage_.rosbag_inventory();
+  const auto & stored = inventory.live;
   const auto after = rows_after(stored, changes);
   const auto sizes = bytes_by_path(after);
-  const size_t predicted = quota_bytes(after) + quota_bytes(storage_.get_pending_rosbag_removals());
+  const size_t predicted = quota_bytes(after) + quota_bytes(inventory.pending);
   if (predicted <= limit && changes.remove.empty()) {
     return decision;
   }
@@ -634,7 +661,9 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
 
   if (state.mode == RetentionMode::kDegraded) {
     if (!upserted) {
-      decision.drop = true;
+      decision.drop = predicted > limit;
+      decision.check_remaining = !decision.drop;
+      decision.drop_if_over = true;
       decision.reason = StoreOutcome::DropReason::kDegradedQuota;
     }
     return decision;
@@ -700,8 +729,9 @@ RosbagRetention::QuotaDecision RosbagRetention::decide_quota(const std::vector<R
       decision.reason = StoreOutcome::DropReason::kOverQuotaDrop;
       return decision;
     }
-    decision.keep_over_limit = true;
   }
+  decision.check_remaining = true;
+  decision.drop_if_over = !upserted && fresh.over_quota == OverQuota::kDrop;
   // An unlink can fail after the decision. Keep the remaining eligible candidates in order,
   // and stop at the live quota check before each eviction.
   for (const auto & candidate : allowed) {
@@ -1010,9 +1040,10 @@ bool RosbagRetention::admits_new_recording(const std::string & fault_code, size_
     std::unordered_map<std::string, std::string> recording_ids;
     RosbagChangeSet cap = cap_changes({probe}, *state, cache, false, recording_ids);
     cap.insert.clear();
-    const auto stored = storage_.get_all_rosbag_files();
+    const auto inventory = storage_.rosbag_inventory();
+    const auto & stored = inventory.live;
     const auto after = rows_after(stored, cap);
-    const auto removing = storage_.get_pending_rosbag_removals();
+    const auto & removing = inventory.pending;
     const size_t removing_bytes = quota_bytes(removing);
     const size_t stored_bytes = quota_bytes(stored) + removing_bytes;
     const size_t after_cap = quota_bytes(after) + removing_bytes;

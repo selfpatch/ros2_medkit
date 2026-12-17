@@ -14,14 +14,95 @@
 
 #include "ros2_medkit_fault_manager/retention_worker.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <exception>
 #include <filesystem>
+#include <stdexcept>
 #include <system_error>
 
 namespace ros2_medkit_fault_manager {
 
 namespace {
+
+// A partial unlink changes the directory mtime. Compare its device and inode and,
+// where available, birth time, which survive both an unlink of a child and chmod.
+std::string directory_id(const std::string & path, std::error_code & ec) {
+  struct stat info {};
+  if (::lstat(path.c_str(), &info) != 0) {
+    if (errno != ENOENT) {
+      ec = std::error_code(errno, std::generic_category());
+    }
+    return {};
+  }
+  if (!S_ISDIR(info.st_mode)) {
+    ec = std::make_error_code(std::errc::not_a_directory);
+    return {};
+  }
+  auto id = std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino);
+#if defined(__linux__) && defined(STATX_BTIME)
+  struct statx extra {};
+  if (::statx(AT_FDCWD, path.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BTIME, &extra) == 0 &&
+      (extra.stx_mask & STATX_BTIME) != 0) {
+    id += ":" + std::to_string(extra.stx_btime.tv_sec) + ":" + std::to_string(extra.stx_btime.tv_nsec);
+  }
+#elif defined(__APPLE__)
+  id += ":" + std::to_string(info.st_birthtimespec.tv_sec) + ":" + std::to_string(info.st_birthtimespec.tv_nsec);
+#endif
+  return id;
+}
+
+bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, std::error_code & ec) {
+  namespace fs = std::filesystem;
+  const auto & path = recording.path;
+  const auto id = directory_id(path, ec);
+  if (ec) {
+    return false;
+  }
+  auto & progress = recording.removal_progress;
+  const auto save = [&](const std::string & next) {
+    storage.set_rosbag_removal_progress(path, next);
+    progress = next;
+  };
+  if (id.empty()) {
+    save("missing");
+    return false;
+  }
+  // Bind the first attempt before touching any children. On a mismatch keep the
+  // pending charge and wait for the operator to restore the original directory.
+  if (progress.empty()) {
+    save(id);
+  }
+  if (progress == id) {
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+      fs::remove_all(it->path(), ec);
+      if (ec) {
+        return false;
+      }
+    }
+    if (ec) {
+      return false;
+    }
+    save("empty:" + id);
+  } else if (progress != "empty:" + id) {
+    if (progress == "missing" || progress.rfind("empty:", 0) == 0) {
+      return false;  // already removed and replaced before database finalization
+    }
+    throw std::runtime_error("recording directory changed while removal was pending");
+  }
+  // Once empty, never recurse into this name again, even after a lost commit response.
+  if (::rmdir(path.c_str()) == 0) {
+    return true;
+  }
+  if (errno != ENOENT) {
+    ec = std::error_code(errno, std::generic_category());
+  }
+  return false;
+}
 
 /// Why a recording went, as its log lines name it.
 const char * removal_reason_name(core::RemovalReason reason) {
@@ -223,7 +304,7 @@ void RetentionWorker::retry_removals() {
   }
 }
 
-bool RetentionWorker::finish_removal(const core::FreedRecording & recording) {
+void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
   if (storage_ && recording.reason != core::RemovalReason::kStale &&
       recording.reason != core::RemovalReason::kClientDelete) {
     try {
@@ -232,28 +313,34 @@ bool RetentionWorker::finish_removal(const core::FreedRecording & recording) {
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to finalize removal of '%s': %s",
                  recording.path.c_str(), e.what());
       schedule_retry(recording, true);
-      return false;
     }
   }
-  return true;
 }
 
 bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success) {
-  std::error_code ec;
-  const auto removed = std::filesystem::remove_all(recording.path, ec);
-  if (ec) {
+  const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&
+                       recording.reason != core::RemovalReason::kClientDelete;
+  auto current = recording;
+  bool removed = false;
+  try {
+    std::error_code ec;
+    removed = pending ? remove_pending(*storage_, current, ec) : std::filesystem::remove_all(recording.path, ec) != 0;
+    if (ec) {
+      throw std::system_error(ec);
+    }
+  } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to remove recording '%s' (%s): %s",
-               recording.path.c_str(), removal_reason_name(recording.reason), ec.message().c_str());
-    if (storage_ && recording.reason != core::RemovalReason::kStale &&
-        recording.reason != core::RemovalReason::kClientDelete) {
-      schedule_retry(recording, false);
+               recording.path.c_str(), removal_reason_name(recording.reason), e.what());
+    if (pending) {
+      schedule_retry(current, false);
     }
     return false;
   }
-  if (!finish_removal(recording)) {
-    return false;
+  // The floor must remeasure and stop on no increase even if the database needs a retry.
+  if (pending) {
+    finish_removal(current);
   }
-  if (removed == 0 || !log_success) {
+  if (!removed || !log_success) {
     return true;
   }
   switch (recording.reason) {

@@ -539,6 +539,13 @@ TYPED_TEST(RosbagRetentionParityTest, PendingRemovalKeepsQuotaAndCannotBeReclaim
   EXPECT_TRUE(this->storage_->get_rosbag_files_by_recording(a.recording_id).empty());
   EXPECT_TRUE(this->retention_->on_fault_cleared("B").unlink_paths.empty());
 
+  this->storage_->set_rosbag_removal_progress(a.file_path, "123:456:789");
+  const auto inventory = this->storage_->rosbag_inventory();
+  ASSERT_TRUE(inventory.live.empty());
+  ASSERT_EQ(inventory.pending.size(), 1u);
+  EXPECT_EQ(inventory.pending.front().removal_progress, "123:456:789");
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), a.size_bytes);
+
   RosbagChangeSet reuse;
   reuse.insert.push_back(a);
   EXPECT_THROW(this->storage_->apply_rosbag_changes(reuse), std::exception);

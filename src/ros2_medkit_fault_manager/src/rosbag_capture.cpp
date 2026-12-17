@@ -1776,6 +1776,13 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   }
 
   if (outcome.result == core::StoreResult::kDroppedOverQuota) {
+    if (outcome.drop_reason == core::StoreOutcome::DropReason::kEvictionFailed) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
+                  "(%zu bytes) after attempted evictions: over_quota is drop",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes);
+      return false;
+    }
     const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
                               ? "the retention configuration is invalid, so the quota is a hard stop"
                               : "over_quota is drop";

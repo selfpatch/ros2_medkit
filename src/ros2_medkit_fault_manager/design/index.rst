@@ -680,14 +680,20 @@ With that rule, applying a set twice leaves the same rows and the second call re
 orphaned paths.
 
 For retention, ``defer_removal`` makes release of the last live links a transition to pending
-removal. SQLite and PostgreSQL add ``rosbag_files.removal_pending`` with a default of zero for
-existing rows. Memory keeps those links in a separate vector. The same transaction removes
+removal. SQLite and PostgreSQL add ``rosbag_files.removal_pending``. The default empty string
+means live, including existing rows. The value ``pending`` marks a new removal.
+Memory keeps pending links in a separate vector. The same transaction removes
 released links outright when a live sibling remains. It rejects a new link to a pending path.
 Stale-row cleanup and explicit client deletes retain their immediate row deletion semantics.
 
 Pending rows are invisible to normal reads, including clear, heal and download. The quota counts
-their bytes once per path. The worker calls ``finish_rosbag_removal`` only after a successful
-unlink or an already missing directory. It matches pending links by path, so a newer recording
+their bytes once per path. A single inventory read covers both states so a concurrent release
+cannot count a recording twice. Before removing any children the worker replaces
+``pending`` with the directory's device, inode and birth time where available. A retry
+checks that identity before resuming a partial removal. Before the final ``rmdir`` the
+worker saves ``empty:`` followed by the identity (or ``missing`` if already absent).
+From then on it can only remove that empty directory. The worker calls
+``finish_rosbag_removal`` only once the original directory is gone. It matches pending links by path, so a newer recording
 of the same fault survives. A failure at this last step retries only the database operation.
 A failed unlink is retried before the next store or periodic pass, or after one minute of
 inactivity. At startup the storage check includes pending directories and queues each pending
@@ -729,6 +735,9 @@ except the quota sweep and ``capture_priorities``:
   also reads the rows and the faults the decision ranks. A recording that does not fit
   after every allowed eviction follows ``over_quota``: ``keep`` stores it over the limit,
   ``drop`` returns ``kDroppedOverQuota`` with nothing applied and the caller removes the bag.
+  If a planned eviction fails, the worker continues in rank order and checks the actual
+  quota again. If it still cannot fit, ``drop`` sends the new recording through the same
+  removal path and returns ``kEvictionFailed`` as the drop reason to avoid a second unlink.
   The quota is enforced when a new recording is stored: if the per-fault cap removes every new
   row (only when the new recording is older than the stored ones, after a backward clock step),
   nothing is evicted in that store.

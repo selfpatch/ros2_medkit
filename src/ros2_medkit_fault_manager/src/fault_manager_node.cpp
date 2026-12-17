@@ -1561,8 +1561,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   std::optional<std::string> store_id;
   std::vector<RosbagFileInfo> pending;
   try {
-    rows = storage_->get_all_rosbag_files();
-    pending = storage_->get_pending_rosbag_removals();
+    auto inventory = storage_->rosbag_inventory();
+    rows = std::move(inventory.live);
+    pending = std::move(inventory.pending);
     store_id = storage_->get_rosbag_store_id();
   } catch (const std::exception & e) {
     if (first) {
@@ -1582,7 +1583,8 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     std::set<std::string> paths;
     for (const auto & row : pending) {
       if (stored_before_check_.count(row.recording_id) == 0 && paths.insert(row.file_path).second) {
-        startup_removals_.push_back({row.file_path, row.recording_id, core::RemovalReason::kRetry});
+        startup_removals_.push_back(
+            {row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress});
         rows.push_back(row);
       }
     }

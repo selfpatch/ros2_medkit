@@ -1821,7 +1821,7 @@ TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {
   RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
   const auto removal = retention.on_fault_cleared(row.fault_code);
   ASSERT_EQ(removal.unlink_paths.size(), 1u);
-  EXPECT_FALSE(worker.remove_recording(removal.unlink_paths.front()));
+  EXPECT_TRUE(worker.remove_recording(removal.unlink_paths.front()));
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
 

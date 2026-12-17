@@ -177,11 +177,11 @@ class FailingPolicyReadStorage : public InMemoryFaultStorage {
     return InMemoryFaultStorage::get_fault(fault_code);
   }
 
-  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+  ros2_medkit_fault_manager::RosbagInventory rosbag_inventory() const override {
     if (fail == Fail::kAllRows) {
       throw std::runtime_error("all rows read failed");
     }
-    return InMemoryFaultStorage::get_all_rosbag_files();
+    return InMemoryFaultStorage::rosbag_inventory();
   }
 
   size_t get_total_rosbag_storage_bytes() const override {
@@ -244,9 +244,9 @@ class CountingReadStorage : public InMemoryFaultStorage {
     ++reads;
     return InMemoryFaultStorage::get_total_rosbag_storage_bytes();
   }
-  std::vector<RosbagFileInfo> get_all_rosbag_files() const override {
+  ros2_medkit_fault_manager::RosbagInventory rosbag_inventory() const override {
     ++reads;
-    return InMemoryFaultStorage::get_all_rosbag_files();
+    return InMemoryFaultStorage::rosbag_inventory();
   }
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override {
     ++reads;
@@ -600,6 +600,33 @@ TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u + z.size_bytes);
   storage.finish_rosbag_removal(z.file_path);
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
+}
+
+TEST_F(RosbagRetentionStore, FailedEvictionAppliesOverQuotaToActualCharge) {
+  for (const bool drop : {false, true}) {
+    for (const size_t cap : {0u, 1u}) {
+      InMemoryFaultStorage storage;
+      const auto old = row("A", "fault_A_1000", 1000, 600);
+      const auto fresh = row("A", "fault_A_2000", 2000, 600);
+      seed_rosbag_rows(storage, {old});
+      RosbagRetention retention(storage, limits(cap, 1000), test_log_sink(), kLogger);
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota(drop ? "drop" : "keep"));
+      retention.set_store_remover([&](const auto & recording) {
+        if (recording.path == fresh.file_path) {
+          storage.finish_rosbag_removal(recording.path);
+        }
+      });
+
+      const auto outcome = retention.store({fresh});
+      EXPECT_EQ(outcome.result, drop ? StoreResult::kDroppedOverQuota : StoreResult::kStored);
+      EXPECT_EQ(outcome.new_rows_stored, !drop);
+      EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), drop ? 600u : 1200u);
+      const auto inventory = storage.rosbag_inventory();
+      EXPECT_EQ(inventory.live.size(), drop ? 0u : 1u);
+      ASSERT_EQ(inventory.pending.size(), 1u);
+      EXPECT_EQ(inventory.pending.front().file_path, old.file_path);
+    }
+  }
 }
 
 TEST_F(RosbagRetentionStore, PolicyReadFailureFallsBackToInsertAndCap) {
