@@ -97,6 +97,14 @@ class RetentionWorker {
   /// fail partway through. The journal survives a restart and prevents another
   /// capture from ignoring bytes that the database could not yet charge.
   bool journal_unstored(const RosbagFileInfo & row);
+  enum class UnstoredDiscardResult { kJournalFailed, kDiscardFailed, kRemoved };
+  /// Keep the journal and directory handoff exclusive of recovery, including
+  /// recovery in another process using the same storage root.
+  UnstoredDiscardResult journal_and_discard_unstored(const RosbagFileInfo & row);
+  enum class UnstoredRemoval { kRemoved, kPending, kInDoubt };
+  /// Stage an unserved bag as charged pending before removing it. If storage
+  /// definitely rejects the stage, publish a restart journal before deletion.
+  UnstoredRemoval discard_unstored_recording(const RosbagFileInfo & row, core::RemovalReason reason);
   /// Resolve the durable journal owner while storage is healthy, before a
   /// writer opens. A later metadata failure can then publish its journal offline.
   bool prepare_journal_owner();
@@ -139,6 +147,8 @@ class RetentionWorker {
   };
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
+  bool discard_recording_locked(const std::string & path, bool journaled);
+  bool journal_unstored_locked(const RosbagFileInfo & row, int * held_fd);
   void schedule_journal_retry(const std::string & root);
   void finish_removal(const core::FreedRecording & recording);
   void thread_loop();

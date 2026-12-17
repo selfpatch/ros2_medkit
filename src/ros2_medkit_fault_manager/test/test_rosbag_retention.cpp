@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -32,6 +34,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ros2_medkit_fault_manager/core/retention_policy.hpp"
@@ -1440,6 +1443,85 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   EXPECT_TRUE(log.lines.empty()) << "an unbound retry continued after journal recovery";
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_FALSE(std::filesystem::exists(marker));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, PartialWriterCleanupKeepsItsPendingChargeAcrossRestart) {
+  RecoveringUnstoredStorage storage;
+  storage.fail_stage = false;
+  storage.fail_progress = true;
+  const auto path = (dir_ / "partial_writer").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "unfinished.mcap") << "partial output";
+  RosbagFileInfo row;
+  row.fault_code = "PARTIAL";
+  row.recording_id = "partial_writer";
+  row.file_path = path;
+  row.format = "mcap";
+  row.size_bytes = 1024 * 1024;
+  CapturingLogSink log;
+  {
+    RetentionWorker first(log, kLogger, RetentionWorker::Mode::kInline, &storage);
+    first.remember_directory(path, true);
+    EXPECT_EQ(first.discard_unstored_recording(row, RemovalReason::kRetry), RetentionWorker::UnstoredRemoval::kPending);
+  }
+  EXPECT_TRUE(std::any_of(log.lines.begin(), log.lines.end(), [](const auto & line) {
+    return line.find("pending progress unavailable") != std::string::npos;
+  }));
+  EXPECT_FALSE(std::any_of(log.lines.begin(), log.lines.end(), [](const auto & line) {
+    return line.find("no saved directory identity") != std::string::npos;
+  }));
+  auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().size_bytes, row.size_bytes);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "unfinished.mcap"));
+
+  storage.fail_progress = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(
+      restarted.remove_recording({path, row.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, RecoveryWaitsForJournalLeaseAndRechecksItsName) {
+  InMemoryFaultStorage storage;
+  const auto path = (dir_ / "leased_unstored").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep while publisher owns the journal";
+  RosbagFileInfo row;
+  row.fault_code = "LEASED";
+  row.recording_id = "leased_unstored";
+  row.file_path = path;
+  row.format = "mcap";
+  row.size_bytes = 40;
+  RetentionWorker publisher(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  publisher.remember_directory(path, true);
+  ASSERT_TRUE(publisher.journal_unstored(row));
+
+  const auto marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  const int fd = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::flock(fd, LOCK_EX), 0);
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    RetentionWorker recovery(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ::_exit(recovery.recover_unstored(dir_.string()) ? 0 : 2);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  int child_status = 0;
+  const auto early = ::waitpid(child, &child_status, WNOHANG);
+  EXPECT_EQ(early, 0) << "recovery consumed a marker still leased by its publisher";
+  std::filesystem::remove(marker);
+  EXPECT_EQ(::flock(fd, LOCK_UN), 0);
+  ::close(fd);
+  if (early == 0) {
+    ASSERT_EQ(::waitpid(child, &child_status, 0), child);
+  }
+  EXPECT_TRUE(WIFEXITED(child_status));
+  EXPECT_EQ(WEXITSTATUS(child_status), 0);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "data"));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 

@@ -3543,6 +3543,37 @@ TEST_F(RosbagCaptureIntegrationTest, MetadataStoreFailureDiscardsTheBagInsteadOf
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, StoreTimeQuotaWaitsForAnUnchargedEarlierJournal) {
+  PendingStageOutcomeStorage storage(false);
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.4;
+  config.max_total_storage_mb = 1;
+  RosbagCapture capture(node_.get(), &storage, config, create_snapshot_config());
+  capture.start();
+  capture.on_fault_confirmed("QUEUED_B");  // B is admitted before A publishes its journal.
+
+  const auto a_path = (temp_dir_ / "unstored_A").string();
+  std::filesystem::create_directory(a_path);
+  std::ofstream(std::filesystem::path(a_path) / "remaining.mcap") << "unaccounted bytes";
+  ros2_medkit_fault_manager::RosbagFileInfo a;
+  a.fault_code = "UNSTORED_A";
+  a.recording_id = "unstored_A";
+  a.file_path = a_path;
+  a.format = "mcap";
+  a.size_bytes = 1024 * 1024;
+  RetentionWorker first(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  first.remember_directory(a_path, true);
+  ASSERT_TRUE(first.journal_unstored(a));
+
+  spin_for(std::chrono::milliseconds(1000));
+  capture.wait_for_stored_recordings();
+  EXPECT_GE(storage.stage_attempts, 2u) << "the journal scan and B's discard were not exercised";
+  EXPECT_FALSE(storage.get_rosbag_file("QUEUED_B")) << "B must not be stored while A's journal cannot be charged";
+  EXPECT_TRUE(std::filesystem::exists(a_path + RetentionWorker::kUnstoredJournalSuffix));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(a_path) / "remaining.mcap"));
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureIntegrationTest, AFailingQuotaSweepKeepsTheBagItJustStored) {
   // The mirror image of the test above, and the case its double cannot reach. The
   // sweep runs AFTER the insert has committed, so a failure there says

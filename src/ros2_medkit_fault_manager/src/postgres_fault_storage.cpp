@@ -1293,9 +1293,10 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       execute(tx,
               "INSERT INTO rosbag_files "
               "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
-              "removal_pending) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')",
+              "removal_pending) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
               in.fault_code, recording_id, in.file_path, in.format, in.duration_sec,
-              static_cast<int64_t>(in.size_bytes), in.created_at_ns);
+              static_cast<int64_t>(in.size_bytes), in.created_at_ns,
+              in.removal_progress.empty() ? "pending" : in.removal_progress);
       candidates.insert(in.file_path);
     }
     std::vector<std::string> orphaned;

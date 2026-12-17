@@ -237,7 +237,7 @@ IsolationIntent read_isolation_intent(int quarantine, const std::string & marker
   ::close(fd);
   const auto value = nlohmann::json::parse(data);
   const int version = value.at("version").get<int>();
-  if (version != 1 && version != 2) {
+  if (version != 2) {
     throw std::runtime_error("unsupported recording removal intent version");
   }
   const int moved = value.at("moved").get<int>();
@@ -252,14 +252,10 @@ IsolationIntent read_isolation_intent(int quarantine, const std::string & marker
   if (phase_offset >= data.size() || data[phase_offset] != (moved ? '1' : '0')) {
     throw std::runtime_error("invalid recording removal intent phase encoding");
   }
-  std::string owner_id;
-  bool charged = false;
-  if (version == 2) {
-    owner_id = value.at("owner_id").get<std::string>();
-    charged = value.at("charged").get<bool>();
-    if (owner_id.empty()) {
-      throw std::runtime_error("recording removal intent has no owner");
-    }
+  auto owner_id = value.at("owner_id").get<std::string>();
+  const bool charged = value.at("charged").get<bool>();
+  if (owner_id.empty()) {
+    throw std::runtime_error("recording removal intent has no owner");
   }
   return {value.at("name").get<std::string>(),
           value.at("directory_id").get<std::string>(),
@@ -273,7 +269,7 @@ IsolationIntent check_isolation_marker(int quarantine, const std::string & label
                                        const std::string & id, const std::string & owner = {}) {
   const auto value = read_isolation_intent(quarantine, label + ".intent");
   if (value.name != name || value.id != id || isolation_name(name, id) != label ||
-      (!owner.empty() && !value.owner_id.empty() && value.owner_id != owner)) {
+      (!owner.empty() && value.owner_id != owner)) {
     throw std::runtime_error("recording removal intent identifies another directory");
   }
   return value;
@@ -434,11 +430,6 @@ bool recover_isolations_in_root(int parent, FaultStorage & storage, std::optiona
     constexpr auto suffix = ".intent";
     try {
       const auto value = read_isolation_intent(::dirfd(dir.get()), marker);
-      if (value.owner_id.empty()) {
-        // An older intent cannot be assigned to this database safely.
-        complete = false;
-        continue;
-      }
       if (value.owner_id != *owner_id || value.charged) {
         // A pending row or owned journal already accounts for this directory.
         // Its own retry will resolve it without blocking unrelated work.
@@ -688,11 +679,6 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker, int 
   return result;
 }
 
-UnstoredJournal read_unstored_journal(const std::filesystem::path & marker) {
-  File file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-  return read_unstored_journal(marker, file.fd());
-}
-
 void mark_unstored_journal_empty(const std::string & path, const std::string & expected_id) {
   const auto marker = unstored_journal_path(path);
   File file(::open(marker.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
@@ -939,6 +925,10 @@ void RetentionWorker::forget_directory(const std::string & path) {
 
 bool RetentionWorker::discard_recording(const std::string & path, bool journaled) {
   std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  return discard_recording_locked(path, journaled);
+}
+
+bool RetentionWorker::discard_recording_locked(const std::string & path, bool journaled) {
   std::string expected_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -984,6 +974,10 @@ bool RetentionWorker::discard_recording(const std::string & path, bool journaled
 
 bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
   std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  return journal_unstored_locked(row, nullptr);
+}
+
+bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int * held_fd) {
   std::string expected_id;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1015,6 +1009,7 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
                                      {"directory_id", expected_id},
                                      {"owner_id", owner}};
     File file(::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    check(::flock(file.fd(), LOCK_EX));
     write_all(file.fd(), contents.dump());
     check(::fsync(file.fd()));
     // A hard link publishes a fully synced inode without replacing a previous
@@ -1024,6 +1019,10 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
     // an idle recovery job even though this call must refuse to discard.
     schedule_journal_retry(marker.parent_path().string());
     sync_parent(marker);
+    if (held_fd != nullptr) {
+      *held_fd = ::dup(file.fd());
+      check(*held_fd);
+    }
     std::error_code cleanup_error;
     std::filesystem::remove(temporary, cleanup_error);
     return true;
@@ -1034,6 +1033,67 @@ bool RetentionWorker::journal_unstored(const RosbagFileInfo & row) {
                row.file_path.c_str(), e.what());
     return false;
   }
+}
+
+RetentionWorker::UnstoredDiscardResult RetentionWorker::journal_and_discard_unstored(const RosbagFileInfo & row) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  int held_fd = -1;
+  if (!journal_unstored_locked(row, &held_fd)) {
+    return UnstoredDiscardResult::kJournalFailed;
+  }
+  File journal_lease(held_fd);
+  if (!discard_recording_locked(row.file_path, true)) {
+    return UnstoredDiscardResult::kDiscardFailed;
+  }
+  try {
+    remove_unstored_journal(row.file_path);
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
+               row.file_path.c_str(), e.what());
+  }
+  return UnstoredDiscardResult::kRemoved;
+}
+
+RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(const RosbagFileInfo & row,
+                                                                             core::RemovalReason reason) {
+  RosbagFileInfo bound = row;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(row.file_path);
+    if (known != live_directories_.end()) {
+      bound.removal_progress = known->second;
+    }
+  }
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(bound);
+  try {
+    const auto applied = storage_->apply_rosbag_changes(changes);
+    if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), row.file_path) ==
+        applied.orphaned_paths.end()) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Recording '%s' was not staged for removal: another live row owns its path", row.file_path.c_str());
+      return UnstoredRemoval::kInDoubt;
+    }
+  } catch (const RosbagCommitInDoubt & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+               "Recording '%s' kept: pending-removal commit outcome is unknown: %s", row.file_path.c_str(), e.what());
+    return UnstoredRemoval::kInDoubt;
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not stage recording '%s' for removal: %s",
+               row.file_path.c_str(), e.what());
+    const auto discarded = journal_and_discard_unstored(row);
+    if (discarded == UnstoredDiscardResult::kRemoved) {
+      return UnstoredRemoval::kRemoved;
+    }
+    if (discarded == UnstoredDiscardResult::kDiscardFailed) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Recording '%s' awaits journal recovery after a failed discard", row.file_path.c_str());
+    }
+    return UnstoredRemoval::kInDoubt;
+  }
+  core::FreedRecording removal{row.file_path, row.recording_id, reason, bound.removal_progress};
+  return remove_recording(removal, false) ? UnstoredRemoval::kRemoved : UnstoredRemoval::kPending;
 }
 
 bool RetentionWorker::prepare_journal_owner() {
@@ -1093,7 +1153,26 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       if (marker_info.st_uid != ::geteuid()) {
         continue;
       }
-      auto journal = read_unstored_journal(marker);
+      // The publisher holds this inode from the hard-link publication through
+      // discard and marker cleanup. A waiter must recheck the name after flock:
+      // the marker may have disappeared or been replaced while it waited.
+      File journal_file(::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      check(::flock(journal_file.fd(), LOCK_EX));
+      struct stat locked_info {};
+      check(::fstat(journal_file.fd(), &locked_info));
+      if (::lstat(marker.c_str(), &marker_info) == -1) {
+        if (errno == ENOENT) {
+          continue;
+        }
+        throw std::system_error(errno, std::generic_category());
+      }
+      if (locked_info.st_dev != marker_info.st_dev || locked_info.st_ino != marker_info.st_ino) {
+        throw std::runtime_error("unstored recording journal changed while awaiting its lease");
+      }
+      if (locked_info.st_uid != ::geteuid()) {
+        continue;
+      }
+      auto journal = read_unstored_journal(marker, journal_file.fd());
       if (!journal_owner_id_) {
         journal_owner_id_ = journal_owner(*storage_);
       }

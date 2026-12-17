@@ -1577,7 +1577,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       SqliteStatement stmt(db_,
                            "INSERT INTO rosbag_files "
                            "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
-                           "removal_pending) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')");
+                           "removal_pending) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
       stmt.bind_text(1, in.fault_code);
       stmt.bind_text(2, recording_id);
       stmt.bind_text(3, in.file_path);
@@ -1587,6 +1587,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       }
       stmt.bind_int64(6, static_cast<int64_t>(in.size_bytes));
       stmt.bind_int64(7, in.created_at_ns);
+      stmt.bind_text(8, in.removal_progress.empty() ? "pending" : in.removal_progress);
       if (stmt.step() != SQLITE_DONE) {
         throw std::runtime_error(std::string("Failed to store pending rosbag file: ") + sqlite3_errmsg(db_));
       }

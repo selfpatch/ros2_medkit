@@ -387,6 +387,22 @@ TYPED_TEST(RosbagRetentionParityTest, NewCapLoserIsPendingUntilItsDirectoryIsRem
   EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), future.size_bytes);
 }
 
+TYPED_TEST(RosbagRetentionParityTest, PendingInsertPersistsBoundDirectoryIdentityAtomically) {
+  auto row = this->row("PARTIAL", "partial_writer", 1000);
+  row.removal_progress = "12:34/56:78";
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(row);
+  const auto applied = this->storage_->apply_rosbag_changes(changes);
+  ASSERT_EQ(applied.orphaned_paths.size(), 1u);
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().removal_progress, row.removal_progress);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), row.size_bytes);
+  this->storage_->finish_rosbag_removal(row.file_path, row.removal_progress);
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
 TYPED_TEST(RosbagRetentionParityTest, StaleFinalizationCannotRemoveANewerPendingBagAtTheSamePath) {
   const auto old = this->row("OLD", "reused_pending_bag", 1000);
   RosbagChangeSet changes;

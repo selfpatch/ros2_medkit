@@ -362,8 +362,9 @@ class RosbagCapture {
   /// @return The bag path, or std::nullopt when the open failed (never throws).
   std::optional<std::string> open_bag_writer(const std::string & fault_code);
 
-  /// Drop active_writer_ and remove the partial bag at @p bag_path.
-  void discard_active_writer(const std::string & bag_path);
+  /// Drop active_writer_ and durably track any partial bag that survives cleanup.
+  void discard_active_writer(const std::string & bag_path, const std::string & fault_code);
+  void discard_partial_recording(const std::string & bag_path, const std::string & fault_code);
 
   /// Reserve a free bag path for a fault, see claim_bag_path()
   std::optional<std::string> generate_bag_path(const std::string & fault_code) const;
