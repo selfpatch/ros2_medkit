@@ -227,6 +227,12 @@ class TestRosbagQuota(RetentionCase):
                     f'CREATE TRIGGER {name} BEFORE {event} ON rosbag_files{condition} '
                     f"BEGIN SELECT RAISE(ABORT, 'pinned failure'); END")
 
+    def _pending_state(self, path):
+        with sqlite3.connect(self.db, timeout=30) as conn:
+            return conn.execute(
+                'SELECT removal_pending, size_bytes FROM rosbag_files WHERE file_path = ?',
+                (path,)).fetchone()
+
     def _confirm_expecting_failure(self, fm, code, mib, post_roll=False):
         mark = fm.mark()
         self.client.publish_bytes(int(mib * MIB) // (128 * 1024), 128 * 1024)
@@ -243,7 +249,7 @@ class TestRosbagQuota(RetentionCase):
         return failed.group(1)
 
     def test_store_failures(self):
-        """A failing store discards the new bag; a failing quota sweep keeps it."""
+        """A failed store discards safely or keeps a charged bag pending for retry."""
         with self.subTest('i: insert fails, bag discarded, no post-roll'):
             self.new_scratch()
             with self.fm_run() as fm:
@@ -262,7 +268,7 @@ class TestRosbagQuota(RetentionCase):
                 self.assertEqual(self.stored_rows(), [])
                 self.assertEqual(bag_dirs(self.storage), [])
 
-        with self.subTest('ii: the cap cannot delete, the store fails, the new bag is discarded'):
+        with self.subTest('ii: the cap cannot delete, the failed bag remains pending until retry'):
             self.new_scratch()
             with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
                 kept = self.record(fm, 'STORE_A', 1)
@@ -270,7 +276,18 @@ class TestRosbagQuota(RetentionCase):
                 self._trigger('fail_removal', 'UPDATE OF removal_pending')
                 bag = self._confirm_expecting_failure(fm, 'STORE_A', 1)
                 self.assertNotEqual(bag, kept)
-                self.assertFalse(os.path.exists(bag))
+                self.assertTrue(os.path.exists(bag))
+                self.assertEqual(self.stored_rows(), [('STORE_A', kept), ('STORE_A', bag)])
+                pending = self._pending_state(bag)
+                self.assertIsNotNone(pending)
+                self.assertNotIn(pending[0], ('', 'pending'))
+                self.assertGreaterEqual(pending[1], MIB)
+                listed = self.client.list_rosbags('', all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertNotIn(os.path.basename(bag), listed.recording_ids)
+                sqlite_exec(self.db, 'DROP TRIGGER fail_removal')
+                self.assertTrue(poll(lambda: not os.path.exists(bag), timeout=90),
+                                fm.output()[-3000:])
                 self.assertEqual(self.stored_rows(), [('STORE_A', kept)])
                 self.assertEqual(bag_dirs(self.storage), [os.path.basename(kept)])
 
@@ -413,7 +430,7 @@ class TestRosbagQuota(RetentionCase):
         self.assertEqual(bag_dirs(self.storage), [])
 
     def test_no_removal_line_for_a_missing_directory(self):
-        """A clear whose directory is already gone logs no removal of it."""
+        """A vanished directory remains pending without a false removal log."""
         with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
                             'snapshots.rosbag.auto_cleanup': True}) as fm:
             bag = self.record(fm, 'GONE_DIR', 1)
@@ -421,8 +438,16 @@ class TestRosbagQuota(RetentionCase):
             mark = fm.mark()
             self.assertTrue(self.client.clear('GONE_DIR').success)
             self.assertIsNotNone(
-                fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'GONE_DIR'", since=mark),
+                fm.wait_line(r'retention job done: clear', since=mark),
                 fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('GONE_DIR').success)
+            self.assertEqual(self.stored_rows(), [('GONE_DIR', bag)])
+            pending = self._pending_state(bag)
+            self.assertIsNotNone(pending)
+            self.assertNotIn(pending[0], ('', 'pending'))
+            self.assertGreaterEqual(pending[1], MIB)
+            self.assertEqual(fm.count_lines(
+                r"Auto-cleanup: deleted bag file for fault 'GONE_DIR'", since=mark), 0)
             removed = f'Recording removed: {os.path.basename(bag)} '
             self.assertEqual(fm.count_lines(re.escape(removed), since=mark), 0,
                              fm.output()[-3000:])
