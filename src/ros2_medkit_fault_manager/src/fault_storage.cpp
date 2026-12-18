@@ -721,6 +721,25 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
   return result;
 }
 
+bool InMemoryFaultStorage::verify_rosbag_publication(const std::string & path, const std::string & directory_identity) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  bool found = false;
+  for (const auto & row : rosbag_files_) {
+    if (row.info.file_path == path) {
+      found = true;
+      if (row.info.directory_identity != directory_identity) {
+        return false;
+      }
+    }
+  }
+  for (auto & row : rosbag_files_) {
+    if (row.info.file_path == path) {
+      row.info.publication_verified = true;
+    }
+  }
+  return found;
+}
+
 std::optional<RosbagFileInfo> InMemoryFaultStorage::get_rosbag_file(const std::string & fault_code) const {
   std::lock_guard<std::mutex> lock(mutex_);
 

@@ -247,6 +247,8 @@ class FaultManagerNode : public rclcpp::Node {
   /// marks the storage unavailable and reports ROSBAG_STORAGE_UNAVAILABLE. An available storage path without a
   /// matching marker gets one. False when the storage could not be read; @p first logs that at WARN, else at DEBUG.
   bool run_rosbag_storage_check(bool first);
+  /// Complete or quarantine live rows whose writer lost the verification reply.
+  bool reconcile_unverified_rosbags(const std::vector<RosbagFileInfo> * loaded_rows = nullptr);
   bool recover_unstored_recordings();
 
   /// Run a pending storage check. On the executor thread: the own-fault pass, GetRosbag and ListRosbags.
@@ -263,6 +265,10 @@ class FaultManagerNode : public rclcpp::Node {
   /// GetRosbag or ListRosbags runs while the storage is unavailable and an id is saved: a marker holding it makes the
   /// storage available again.
   void recheck_store_marker();
+
+  /// Dispatch identity-verified pending removals without treating their disk as proof
+  /// that unrelated live rows belong to the same store.
+  size_t resume_found_pending_removals();
 
   /// GetRosbag or ListRosbags found the directory of @p recording_id. For a store from before the marker, a recording
   /// the startup check did not find writes the marker of the id that start saved, or of a new one, and then makes an
@@ -373,6 +379,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// The storage check could not read the storage yet. While true, every recording is protected, GetRosbag and
   /// ListRosbags keep the rows of missing directories, and the own-fault pass retries the check.
   bool storage_check_pending_{false};
+  std::atomic<bool> publication_retry_requested_{false};
   /// The saved store id while the storage is unavailable; nullopt for a store from before the marker whose id could
   /// not be saved.
   std::optional<std::string> unavailable_store_id_;

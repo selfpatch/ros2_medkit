@@ -275,6 +275,69 @@ using SqlBackends = ::testing::Types<SqliteFaultStorage>;
 #endif
 TYPED_TEST_SUITE(RosbagRetentionParityTest, Backends);
 
+TYPED_TEST(RosbagRetentionParityTest, PublicationRequiresTheStoredDirectoryIdentity) {
+  auto row = this->row("VERIFY", "publication_probe", 1000);
+  row.directory_identity = "writer:directory";
+  row.publication_verified = false;
+  RosbagChangeSet changes;
+  changes.insert.push_back(row);
+  this->storage_->apply_rosbag_changes(changes);
+
+  auto stored = this->storage_->get_rosbag_file("VERIFY");
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_EQ(stored->directory_identity, row.directory_identity);
+  EXPECT_FALSE(stored->publication_verified);
+  EXPECT_FALSE(this->storage_->verify_rosbag_publication(row.file_path, "another:directory"));
+  stored = this->storage_->get_rosbag_file("VERIFY");
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_FALSE(stored->publication_verified);
+  EXPECT_TRUE(this->storage_->verify_rosbag_publication(row.file_path, row.directory_identity));
+  stored = this->storage_->get_rosbag_file("VERIFY");
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_TRUE(stored->publication_verified);
+}
+
+TYPED_TEST(RosbagRetentionParityTest, RestartQuarantineBindsPersistedWriterNotReplacement) {
+  auto row = this->row("DISPLACED", "restart_publication_probe", 1000);
+  {
+    RetentionWorker first(test_log_sink(), "test_rosbag_storage_parity", RetentionWorker::Mode::kInline,
+                          this->storage_.get());
+    ASSERT_TRUE(first.remember_directory(row.file_path));
+    const auto identity = first.remembered_directory_id(row.file_path);
+    ASSERT_TRUE(identity.has_value());
+    row.directory_identity = *identity;
+  }
+  row.publication_verified = false;
+  RosbagChangeSet changes;
+  changes.insert.push_back(row);
+  this->storage_->apply_rosbag_changes(changes);
+
+  const auto original = row.file_path + ".original";
+  std::filesystem::rename(row.file_path, original);
+  std::filesystem::create_directory(row.file_path);
+  const auto sentinel = std::filesystem::path(row.file_path) / "replacement";
+  std::ofstream(sentinel) << "keep";
+  RosbagRetention restarted(*this->storage_, {}, test_log_sink(), "test_rosbag_storage_parity");
+  const auto quarantine = restarted.quarantine_displaced(row.file_path);
+  ASSERT_EQ(quarantine.removed_rows, 1u);
+  ASSERT_EQ(quarantine.unlink_paths.size(), 1u);
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().removal_progress, row.directory_identity);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), row.size_bytes);
+  RetentionWorker worker(test_log_sink(), "test_rosbag_storage_parity", RetentionWorker::Mode::kInline,
+                         this->storage_.get());
+  EXPECT_FALSE(worker.remove_recording(quarantine.unlink_paths.front()));
+  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  std::filesystem::remove_all(row.file_path);
+  std::filesystem::rename(original, row.file_path);
+  const auto retry = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(retry.size(), 1u);
+  EXPECT_TRUE(worker.remove_recording(
+      {row.file_path, row.recording_id, RemovalReason::kRetry, retry.front().removal_progress}));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
 TYPED_TEST(RosbagRetentionParityTest, JournalOwnerIsStableAndSeparateFromVolumeMarker) {
   EXPECT_FALSE(this->storage_->get_rosbag_store_id().has_value());
   EXPECT_EQ(this->storage_->get_or_create_rosbag_journal_owner_id("journal-first"), "journal-first");
@@ -293,8 +356,7 @@ TYPED_TEST(RosbagRetentionParityTest, JournalPublicationFailureStagesBoundPendin
     RetentionWorker first(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
                           this->storage_.get());
     first.remember_directory(bag.file_path, true);
-    EXPECT_EQ(first.discard_unstored_recording(bag, RemovalReason::kCleared),
-              RetentionWorker::UnstoredRemoval::kPending);
+    EXPECT_EQ(first.discard_unstored_recording(bag), RetentionWorker::UnstoredRemoval::kPending);
   }
   const auto pending = this->storage_->get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
@@ -305,6 +367,26 @@ TYPED_TEST(RosbagRetentionParityTest, JournalPublicationFailureStagesBoundPendin
                             this->storage_.get());
   EXPECT_TRUE(restarted.remove_recording(
       {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
+TYPED_TEST(RosbagRetentionParityTest, PreUpgradeLongNameReleasesPendingCharge) {
+  const std::string name(240, 'L');
+  auto bag = this->row("LONG_NAME", name, 1000);
+  RetentionWorker first(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                        this->storage_.get());
+  ASSERT_TRUE(first.remember_directory(bag.file_path));
+  const auto identity = first.remembered_directory_id(bag.file_path);
+  ASSERT_TRUE(identity.has_value());
+  bag.removal_progress = *identity;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(bag);
+  ASSERT_EQ(this->storage_->apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+  RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                            this->storage_.get());
+  EXPECT_TRUE(restarted.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry, *identity}));
+  EXPECT_FALSE(std::filesystem::exists(bag.file_path));
   EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 

@@ -203,10 +203,15 @@ cleared while the server cannot be reached are not deleted then.
 
 A connection lost during the commit of a recording's metadata keeps the recording, because its row
 may be stored. If the row was not stored, the directory stays on disk, not listed and not counted
-against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was stored, last links released by the cap remain pending and charged. If the manager never learned the commit outcome, it has no saved directory identity for those removals. Check the directories before removing them by hand. When the connection
-is lost while ``GetRosbag`` or ``ListRosbags`` removes the rows of a recording whose directory is
-gone, the node keeps running: ``GetRosbag`` answers that the file is missing, ``ListRosbags``
-answers without that recording, and the next request removes what is left.
+against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was
+stored but its directory cannot yet be verified, its identity-bound row stays charged and hidden
+from ``GetRosbag`` and ``ListRosbags`` while the manager retries verification or removal. Last links
+released by the cap also remain pending and charged with their saved directory identity; the
+manager retries those removals after the connection returns. Check the database and directories
+before removing anything by hand. When the connection is lost while ``GetRosbag`` or
+``ListRosbags`` removes the rows of a recording whose directory is gone, the node keeps running:
+``GetRosbag`` answers that the file is missing, ``ListRosbags`` answers without that recording, and
+the next request removes what is left.
 
 Report Queue
 ~~~~~~~~~~~~

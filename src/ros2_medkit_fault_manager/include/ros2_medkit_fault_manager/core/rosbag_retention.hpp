@@ -397,6 +397,10 @@ class RosbagRetention {
   /// Remove only live links at @p path when its directory is gone.
   RemovalOutcome forget_path(const std::string & path);
 
+  /// Atomically hide a just-published recording whose writer-bound directory
+  /// was displaced while storage was applying its metadata.
+  RemovalOutcome quarantine_displaced(const std::string & path);
+
   /// The age sweep at @p now_ns. Removes, in one change set, every link whose fault's age from its
   /// last FAILED report (last_occurred_ns) is over the max_age_sec of the fault's rule for its
   /// status. Only that fault's link goes: a shared recording keeps its other links. A link whose

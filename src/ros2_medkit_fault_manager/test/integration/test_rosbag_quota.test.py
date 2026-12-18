@@ -286,8 +286,10 @@ class TestRosbagQuota(RetentionCase):
                 self.assertTrue(listed.success, listed.error_message)
                 self.assertNotIn(os.path.basename(bag), listed.recording_ids)
                 sqlite_exec(self.db, 'DROP TRIGGER fail_removal')
-                self.assertTrue(poll(lambda: not os.path.exists(bag), timeout=90),
-                                fm.output()[-3000:])
+                self.assertTrue(
+                    poll(lambda: not os.path.exists(bag) and self._pending_state(bag) is None,
+                         timeout=90),
+                    fm.output()[-3000:])
                 self.assertEqual(self.stored_rows(), [('STORE_A', kept)])
                 self.assertEqual(bag_dirs(self.storage), [os.path.basename(kept)])
 

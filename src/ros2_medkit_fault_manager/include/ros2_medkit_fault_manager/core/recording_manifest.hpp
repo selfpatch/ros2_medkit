@@ -34,7 +34,7 @@ std::optional<std::string> sha256_file_hex(const std::string & path);
 ///
 /// @return The manifest text, or std::nullopt with @p error set.
 std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
-                                                    std::string & error);
+                                                    std::string & error, const std::string & recording_id = "");
 
 /// Write `manifest.json` into the closed recording at @p bag_path: a temporary file in
 /// the same directory, renamed into place. An existing manifest is never replaced.
@@ -42,5 +42,10 @@ std::optional<std::string> build_recording_manifest(const std::string & bag_path
 /// @return std::nullopt on success, the reason otherwise. On failure the directory has
 ///         no manifest.
 std::optional<std::string> write_recording_manifest(const std::string & bag_path, int64_t created_at_ns);
+
+/// Write through an already verified recording directory fd, so replacement
+/// of its public name cannot redirect the manifest to a different recording.
+std::optional<std::string> write_recording_manifest_at(int directory_fd, const std::string & bag_path,
+                                                       int64_t created_at_ns);
 
 }  // namespace ros2_medkit_fault_manager::core

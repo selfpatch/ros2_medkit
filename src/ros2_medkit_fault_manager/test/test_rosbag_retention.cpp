@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1437,8 +1438,7 @@ TEST_F(RosbagRetentionStore, StaleRemovalNeverTouchesReusedDirectory) {
   release.set_value();
   sync_with(worker);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "REUSED"), RemovalReason::kRetry),
-            RetentionWorker::UnstoredRemoval::kRemoved)
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "REUSED")), RetentionWorker::UnstoredRemoval::kRemoved)
       << "stale cleanup retired the new bag's cached identity";
 }
 
@@ -1452,7 +1452,7 @@ TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) 
   std::filesystem::create_directory(path);
   std::ofstream(std::filesystem::path(path) / "sentinel") << "keep";
   worker.remember_directory(path);
-  EXPECT_NE(worker.discard_unstored_recording(unstored_row(path, "REUSED"), RemovalReason::kRetry),
+  EXPECT_NE(worker.discard_unstored_recording(unstored_row(path, "REUSED")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
 }
@@ -1524,7 +1524,7 @@ TEST_F(RosbagRetentionStore, PartialWriterCleanupKeepsItsPendingChargeAcrossRest
   {
     RetentionWorker first(log, kLogger, RetentionWorker::Mode::kInline, &storage);
     first.remember_directory(path, true);
-    EXPECT_EQ(first.discard_unstored_recording(row, RemovalReason::kRetry), RetentionWorker::UnstoredRemoval::kPending);
+    EXPECT_EQ(first.discard_unstored_recording(row), RetentionWorker::UnstoredRemoval::kPending);
   }
   EXPECT_TRUE(std::any_of(log.lines.begin(), log.lines.end(), [](const auto & line) {
     return line.find("pending progress unavailable") != std::string::npos;
@@ -1671,7 +1671,7 @@ TEST_F(RosbagRetentionStore, DifferentAccountsCanDiscardInSharedTemporaryRoot) {
   InMemoryFaultStorage storage;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(first, true);
-  ASSERT_EQ(worker.discard_unstored_recording(unstored_row(first, "FIRST"), RemovalReason::kRetry),
+  ASSERT_EQ(worker.discard_unstored_recording(unstored_row(first, "FIRST")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   const auto child = ::fork();
   ASSERT_GE(child, 0);
@@ -1686,7 +1686,7 @@ TEST_F(RosbagRetentionStore, DifferentAccountsCanDiscardInSharedTemporaryRoot) {
       InMemoryFaultStorage child_storage;
       RetentionWorker child_worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &child_storage);
       child_worker.remember_directory(second, true);
-      ::_exit(child_worker.discard_unstored_recording(unstored_row(second, "SECOND"), RemovalReason::kRetry) ==
+      ::_exit(child_worker.discard_unstored_recording(unstored_row(second, "SECOND")) ==
                       RetentionWorker::UnstoredRemoval::kRemoved
                   ? 0
                   : 3);
@@ -1845,7 +1845,7 @@ TEST_F(RosbagRetentionStore, JournalMarkerCleanupFailureKeepsTheBoundRemovalJob)
   const auto next = (dir_ / "unrelated_after_marker_failure").string();
   std::filesystem::create_directory(next);
   worker.remember_directory(next, true);
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "UNRELATED"), RemovalReason::kRetry),
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "UNRELATED")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   const auto held_original = dir_ / "held_marker_failure_original";
   std::filesystem::rename(path, held_original);
@@ -1898,7 +1898,7 @@ TEST_F(RosbagRetentionStore, CompletedRetryKeepsChargeUntilObstructedMarkerIsCle
     const auto unrelated = (dir_ / "unrelated_after_retry").string();
     std::filesystem::create_directory(unrelated);
     restarted.remember_directory(unrelated, true);
-    EXPECT_EQ(restarted.discard_unstored_recording(unstored_row(unrelated, "UNRELATED"), RemovalReason::kRetry),
+    EXPECT_EQ(restarted.discard_unstored_recording(unstored_row(unrelated, "UNRELATED")),
               RetentionWorker::UnstoredRemoval::kRemoved);
     std::filesystem::remove_all(storage.marker);
     restarted.retry_removals();
@@ -1998,7 +1998,7 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
   {
     RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
     first.remember_directory(path, true);
-    EXPECT_EQ(first.discard_unstored_recording(unstored_row(path, "DENIED"), RemovalReason::kCleared),
+    EXPECT_EQ(first.discard_unstored_recording(unstored_row(path, "DENIED")),
               RetentionWorker::UnstoredRemoval::kPending);
   }
   const auto pending = storage.get_pending_rosbag_removals();
@@ -2012,20 +2012,59 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
-TEST_F(RosbagRetentionStore, JournalIsRemovedBeforeQuotaOrClearChargeIsFinalized) {
-  for (const auto reason : {RemovalReason::kQuota, RemovalReason::kCleared}) {
-    JournalOrderingStorage storage;
-    const auto path =
-        (dir_ / (reason == RemovalReason::kQuota ? "quota_journal_order" : "clear_journal_order")).string();
-    std::filesystem::create_directory(path);
-    std::ofstream(std::filesystem::path(path) / "old") << "old";
-    RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-    worker.remember_directory(path, true);
-    EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "ORDER"), reason),
-              RetentionWorker::UnstoredRemoval::kRemoved);
-    EXPECT_FALSE(storage.finalized_with_marker);
-    EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
-  }
+TEST_F(RosbagRetentionStore, PreUpgradeLongNameFinalizesWithoutImpossibleJournal) {
+  InMemoryFaultStorage storage;
+  const std::string name(240, 'L');
+  const auto path = (dir_ / name).string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(path));
+  const auto identity = worker.remembered_directory_id(path);
+  ASSERT_TRUE(identity.has_value());
+  auto pending = unstored_row(path, "LONG_NAME");
+  pending.removal_progress = *identity;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(pending);
+  ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+  EXPECT_TRUE(worker.remove_recording({path, name, RemovalReason::kRetry, *identity}));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, FailedParentDupKeepsWriterDirectoryIdentity) {
+  InMemoryFaultStorage storage;
+  const auto path = (dir_ / "fd_limited").string();
+  std::filesystem::create_directory(path);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  struct rlimit original {};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &original), 0);
+  const auto open_count = static_cast<rlim_t>(
+      std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator()));
+  struct rlimit limited = original;
+  limited.rlim_cur = std::min(original.rlim_cur, open_count);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &limited), 0);
+  const bool registered = worker.remember_directory(path, true);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &original), 0);
+  EXPECT_FALSE(registered);
+  EXPECT_TRUE(worker.remembered_directory_id(path).has_value());
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "FD_LIMITED")),
+            RetentionWorker::UnstoredRemoval::kRemoved);
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, JournalIsRemovedBeforeChargeIsFinalized) {
+  JournalOrderingStorage storage;
+  const auto path = (dir_ / "journal_order").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "ORDER")), RetentionWorker::UnstoredRemoval::kRemoved);
+  EXPECT_FALSE(storage.finalized_with_marker);
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagRetentionStore, CompletedCaptureDoesNotBlockReplacementStorageRoot) {
@@ -2036,7 +2075,7 @@ TEST_F(RosbagRetentionStore, CompletedCaptureDoesNotBlockReplacementStorageRoot)
   std::filesystem::create_directory(path);
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "FINISHED"), RemovalReason::kCleared),
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "FINISHED")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   std::filesystem::rename(root, dir_ / "old_completed_capture_root");
   std::filesystem::create_directory(root);
@@ -2045,8 +2084,35 @@ TEST_F(RosbagRetentionStore, CompletedCaptureDoesNotBlockReplacementStorageRoot)
   const auto next = (root / "next").string();
   std::filesystem::create_directory(next);
   worker.remember_directory(next, true);
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "NEXT"), RemovalReason::kCleared),
-            RetentionWorker::UnstoredRemoval::kRemoved);
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(next, "NEXT")), RetentionWorker::UnstoredRemoval::kRemoved);
+}
+
+TEST_F(RosbagRetentionStore, ChargedOldVolumeAllowsNewCaptureButNotOldMarker) {
+  InMemoryFaultStorage storage;
+  const auto root = dir_ / "charged_old_volume";
+  std::filesystem::create_directory(root);
+  const auto path = (root / "old").string();
+  std::filesystem::create_directory(path);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(path, true));
+  const auto identity = worker.remembered_directory_id(path);
+  ASSERT_TRUE(identity.has_value());
+  RosbagChangeSet changes;
+  changes.insert.push_back(unstored_row(path, "OLD"));
+  storage.apply_rosbag_changes(changes);
+  std::filesystem::rename(root, dir_ / "charged_old_volume_hidden");
+  std::filesystem::create_directory(root);
+  EXPECT_FALSE(worker.has_displaced_capture(root.string()));
+  EXPECT_TRUE(worker.has_displaced_capture(root.string(), true));
+  EXPECT_TRUE(worker.recover_unstored(root.string()));
+
+  RosbagChangeSet pending;
+  pending.defer_removal = true;
+  pending.remove.push_back({"OLD", path});
+  pending.bound_removals.emplace(path, *identity);
+  storage.apply_rosbag_changes(pending);
+  EXPECT_FALSE(worker.has_displaced_capture(root.string()));
+  EXPECT_TRUE(worker.has_displaced_capture(root.string(), true));
 }
 
 TEST_F(RosbagRetentionStore, RelativeCaptureRootStillProtectsTheOpenedVolume) {
@@ -2063,7 +2129,7 @@ TEST_F(RosbagRetentionStore, RelativeCaptureRootStillProtectsTheOpenedVolume) {
   EXPECT_TRUE(worker.has_displaced_capture(root.string()));
   std::filesystem::remove(root);
   std::filesystem::rename(dir_ / "hidden_relative_capture_root", root);
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "RELATIVE"), RemovalReason::kRetry),
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "RELATIVE")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_FALSE(worker.has_displaced_capture(root.string()));
 }
@@ -2082,8 +2148,7 @@ TEST_F(RosbagRetentionStore, CaptureRootFollowsSymlinkBeforeDotDot) {
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   worker.remember_directory(path, true);
   EXPECT_FALSE(worker.has_displaced_capture(root.string()));
-  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "LINK"), RemovalReason::kRetry),
-            RetentionWorker::UnstoredRemoval::kRemoved);
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "LINK")), RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_TRUE(fs::exists(dir_ / "bags/foreign"));
 }
 
@@ -2097,7 +2162,7 @@ TEST_F(RosbagRetentionStore, UncertainPendingCommitHasRestartRecoveryOwner) {
     {
       RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
       first.remember_directory(path, true);
-      EXPECT_EQ(first.discard_unstored_recording(unstored_row(path, "UNCERTAIN"), RemovalReason::kRetry),
+      EXPECT_EQ(first.discard_unstored_recording(unstored_row(path, "UNCERTAIN")),
                 RetentionWorker::UnstoredRemoval::kInDoubt);
     }
     EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix))

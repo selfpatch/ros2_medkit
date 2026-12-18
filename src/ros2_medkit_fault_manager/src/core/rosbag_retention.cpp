@@ -1340,6 +1340,31 @@ RemovalOutcome RosbagRetention::forget_path(const std::string & path) {
   return remove(rows, changes, RemovalReason::kStale);
 }
 
+RemovalOutcome RosbagRetention::quarantine_displaced(const std::string & path) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto changes = removal_for_path(storage_, path);
+  if (changes.remove.empty()) {
+    return {};
+  }
+  auto rows = storage_.get_rosbag_files_by_recording(rosbag_recording_id(path));
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [&](const RosbagFileInfo & row) {
+                              return row.file_path != path;
+                            }),
+             rows.end());
+  // A restart has no remembered worker descriptor. Bind the pending removal to
+  // the identity committed with the unverified live row, never to the
+  // replacement currently visible at the public name.
+  if (rows.empty() || rows.front().directory_identity.empty() ||
+      std::any_of(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
+        return row.directory_identity != rows.front().directory_identity;
+      })) {
+    throw std::runtime_error("displaced recording has no consistent saved directory identity");
+  }
+  changes.bound_removals.emplace(path, rows.front().directory_identity);
+  return remove(rows, changes, RemovalReason::kRetry);
+}
+
 RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string> & recording_ids) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<RosbagFileInfo> rows;

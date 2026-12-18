@@ -48,7 +48,7 @@ from rosbag_fm_harness import (  # noqa: E402
 
 # The store transaction is the one that sends this statement, as a Parse or a Query message.
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
-PENDING_INSERT_STATEMENT = b'removal_pending) VALUES'
+PENDING_INSERT_STATEMENT = b'removal_pending, directory_identity, publication_verified)'
 # The transaction that forgets one missing directory's links.
 FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2'
 # The transaction that removes links one by one, as DeleteRosbag does.
@@ -358,7 +358,10 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertTrue(os.path.isfile(path + '.ros2_medkit_unstored'), fm.output()[-3000:])
         os.chmod(child, 0o755)
         with self.fm_run() as fm:
-            self.assertTrue(poll(lambda: not os.path.exists(path)), fm.output()[-3000:])
+            self.assertTrue(
+                poll(lambda: not os.path.exists(path) and not self._query(
+                    'SELECT file_path FROM rosbag_files WHERE file_path = %s', path)),
+                fm.output()[-3000:])
             self.assertEqual(self._query(
                 'SELECT file_path FROM rosbag_files WHERE file_path = %s', path), [])
             self.assertFalse(os.path.exists(path + '.ros2_medkit_unstored'))

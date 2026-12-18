@@ -1434,7 +1434,7 @@ void RosbagCapture::discard_partial_recording(const std::string & bag_path, cons
   // conservative charge if a failed writer leaves unreadable files.
   row.size_bytes = calculate_bag_size(bag_path);
   retention_->track_new_recording(row);
-  const auto removal = retention_worker_->discard_unstored_recording(row, core::RemovalReason::kRetry);
+  const auto removal = retention_worker_->discard_unstored_recording(row);
   if (removal != RetentionWorker::UnstoredRemoval::kRemoved) {
     RCLCPP_WARN(node_->get_logger(), "Partial recording '%s' awaits durable removal (%s)", bag_path.c_str(),
                 removal == RetentionWorker::UnstoredRemoval::kPending ? "pending" : "journal or uncertain commit");
@@ -1475,7 +1475,9 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     // Bind its identity while this is still the directory opened for capture.
     // A cap or quota decision can release it before the store returns, and a
     // replacement at the same path must survive.
-    retention_worker_->remember_directory(bag_path, true);
+    if (!retention_worker_->remember_directory(bag_path, true)) {
+      throw std::runtime_error("cannot bind newly opened recording directory");
+    }
 
     // Published into the member only once it is open, under writer_mutex_ and
     // nested inside plugin_mutex(). This is the one place the two are held
@@ -1878,17 +1880,19 @@ int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_ms
 }
 
 void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created_at_ns) {
-  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+  const int directory_fd = retention_worker_->open_remembered_directory(bag_path);
+  if (directory_fd < 0) {
     RCLCPP_WARN(node_->get_logger(), "No manifest written for displaced recording '%s'", bag_path.c_str());
     return;
   }
   try {
-    if (const auto error = core::write_recording_manifest(bag_path, created_at_ns)) {
+    if (const auto error = core::write_recording_manifest_at(directory_fd, bag_path, created_at_ns)) {
       RCLCPP_WARN(node_->get_logger(), "No manifest written for recording '%s': %s", bag_path.c_str(), error->c_str());
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "No manifest written for recording '%s': %s", bag_path.c_str(), e.what());
   }
+  ::close(directory_fd);
 }
 
 bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
@@ -1896,19 +1900,26 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                                               const RosbagFileInfo & pending_fallback) {
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
-  const auto pending_row = rows.empty() ? pending_fallback : rows.front();
-  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+  auto pending_row = rows.empty() ? pending_fallback : rows.front();
+  const auto directory_identity = retention_worker_->remembered_directory_id(bag_path);
+  if (!directory_identity || !retention_worker_->matches_remembered_directory(bag_path)) {
     RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced before metadata publication", bag_path.c_str());
     discard_partial_recording(bag_path, pending_row.fault_code);
     return false;
   }
+  for (auto & row : rows) {
+    row.directory_identity = *directory_identity;
+    row.publication_verified = false;
+  }
+  pending_row.directory_identity = *directory_identity;
+  pending_row.publication_verified = false;
   // The startup inventory check can run during recovery or an early discard.
   // Register this newly captured directory before either path can write a row.
   retention_->track_new_recording(pending_row);
   retention_worker_->retry_removals();
   using UnstoredRemoval = RetentionWorker::UnstoredRemoval;
-  const auto remove_unstored = [&](core::RemovalReason reason) {
-    return retention_worker_->discard_unstored_recording(pending_row, reason);
+  const auto remove_unstored = [&]() {
+    return retention_worker_->discard_unstored_recording(pending_row);
   };
 
   // The FIFO store worker has finished the preceding bag's journal handoff
@@ -1919,21 +1930,66 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   if (root_error || !retention_worker_->recover_unstored(root.string())) {
     RCLCPP_WARN(node_->get_logger(), "Cannot store recording '%s' while an unstored bag awaits recovery",
                 bag_path.c_str());
-    remove_unstored(core::RemovalReason::kQuota);
+    remove_unstored();
     return false;
   }
   refresh_hidden_removals();
-  auto outcome = retention_->store(std::move(rows), joined, pending_fallback, true);
-  // On this thread, with the retention mutex released, and before the caller logs the stored bag.
+  auto outcome = retention_->store(std::move(rows), joined, pending_row, true);
+  if (outcome.new_rows_stored && !retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced while its metadata was being stored",
+                bag_path.c_str());
+    if (outcome.new_rows_stored || outcome.result == core::StoreResult::kInDoubt) {
+      try {
+        auto quarantine = retention_->quarantine_displaced(bag_path);
+        if (quarantine.removed_rows == 0) {
+          retention_worker_->discard_unstored_recording(pending_row);
+        }
+        for (const auto & recording : quarantine.unlink_paths) {
+          retention_worker_->remove_recording(recording);
+        }
+      } catch (const std::exception & e) {
+        RCLCPP_WARN(node_->get_logger(), "Cannot quarantine displaced recording '%s': %s", bag_path.c_str(), e.what());
+        if (publication_retry_hook_) {
+          publication_retry_hook_();
+        }
+      }
+    } else {
+      retention_worker_->discard_unstored_recording(pending_row);
+    }
+    for (const auto & recording : outcome.unlink_paths) {
+      retention_worker_->remove_recording(recording);
+    }
+    return false;
+  }
+  // The committed cap/quota victims keep their own bound pending work even if
+  // verification of the incoming row must be retried.
   for (const auto & recording : outcome.unlink_paths) {
     retention_worker_->remove_recording(recording);
   }
-
+  if (outcome.new_rows_stored) {
+    try {
+      if (!storage_->verify_rosbag_publication(bag_path, *directory_identity)) {
+        RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits verification of its metadata publication",
+                    bag_path.c_str());
+        if (publication_retry_hook_) {
+          publication_retry_hook_();
+        }
+        return false;
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits metadata publication retry: %s", bag_path.c_str(),
+                  e.what());
+      if (publication_retry_hook_) {
+        publication_retry_hook_();
+      }
+      return false;
+    }
+  }
   if (outcome.result == core::StoreResult::kAllFaultsCleared) {
     // Every fault of the recording was cleared before its row was stored; nothing
     // serves the bag. Stage its pending charge before unlink so a partial failure
     // can be retried after restart.
-    const auto removal = remove_unstored(core::RemovalReason::kCleared);
+    const auto removal = remove_unstored();
     if (removal == UnstoredRemoval::kRemoved) {
       RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
                   bag_path.c_str());
@@ -1956,7 +2012,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
                               ? "the retention configuration is invalid, so the quota is a hard stop"
                               : "over_quota is drop";
-    const auto removal = remove_unstored(core::RemovalReason::kQuota);
+    const auto removal = remove_unstored();
     if (removal == UnstoredRemoval::kPending) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
@@ -1972,6 +2028,9 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   }
 
   if (outcome.result == core::StoreResult::kInDoubt) {
+    if (publication_retry_hook_) {
+      publication_retry_hook_();
+    }
     // The row may be committed: removing the directory could lose a stored recording.
     RCLCPP_WARN(node_->get_logger(),
                 "Recording '%s' kept: the commit outcome of its rosbag metadata is unknown (%s). If its row was not "
@@ -1985,7 +2044,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
     // be able to evict it.
-    const auto discard = retention_worker_->discard_unstored_recording(pending_row, core::RemovalReason::kRetry);
+    const auto discard = retention_worker_->discard_unstored_recording(pending_row);
     if (discard == RetentionWorker::UnstoredRemoval::kInDoubt) {
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s); a durable cleanup owner could not be "

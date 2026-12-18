@@ -83,7 +83,8 @@ class RetentionWorker {
   /// Remember a live recording before a later loss of parent search permission.
   /// A newly opened capture replaces a stale cached identity at the same path;
   /// discovery of an existing row must preserve the identity already bound there.
-  void remember_directory(const std::string & path, bool opened_for_capture = false);
+  /// False when the writer's directory could not be fully registered.
+  bool remember_directory(const std::string & path, bool opened_for_capture = false);
   /// Whether this worker has observed and bound the directory at this path.
   bool has_remembered_directory(const std::string & path) const;
   /// The identity captured before a removal decision. No file-system lookup:
@@ -91,13 +92,16 @@ class RetentionWorker {
   std::optional<std::string> remembered_directory_id(const std::string & path) const;
   /// True only when the public name still resolves to the directory bound when the writer opened it.
   bool matches_remembered_directory(const std::string & path) const;
+  /// Open the exact directory the writer registered. Caller closes the fd.
+  /// Returns -1 if the public name no longer owns that directory.
+  int open_remembered_directory(const std::string & path) const;
   /// Whether a remembered recording still has the parent directory where it was first observed.
   /// An unknown path has no saved identity and returns nullopt.
   std::optional<bool> remembered_parent_matches(const std::string & path) const;
   /// A capture on a root already known unavailable at startup cannot claim it as the original volume.
   void set_capture_root_authoritative(bool authoritative);
   /// A captured directory under this root is currently hidden by a different parent directory.
-  bool has_displaced_capture(const std::string & storage_root);
+  bool has_displaced_capture(const std::string & storage_root, bool for_store_marker = false);
   /// Retire a cached identity only when the path no longer resolves to that directory.
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
@@ -105,7 +109,7 @@ class RetentionWorker {
   enum class UnstoredRemoval { kRemoved, kPending, kInDoubt };
   /// Stage an unserved bag as charged pending before removing it. If storage
   /// definitely rejects the stage, publish a restart journal before deletion.
-  UnstoredRemoval discard_unstored_recording(const RosbagFileInfo & row, core::RemovalReason reason);
+  UnstoredRemoval discard_unstored_recording(const RosbagFileInfo & row);
   /// Resolve the durable journal owner while storage is healthy, before a
   /// writer opens. A later metadata failure can then publish its journal offline.
   bool prepare_journal_owner();

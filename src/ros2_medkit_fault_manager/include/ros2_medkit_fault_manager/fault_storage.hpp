@@ -190,11 +190,13 @@ struct RosbagFileInfo {
   std::string fault_code;
   std::string recording_id;  ///< Basename of file_path; shared by every row of a burst
   std::string file_path;
-  std::string format;              ///< "sqlite3" or "mcap"
-  double duration_sec{0.0};        ///< Total duration of recorded data
-  size_t size_bytes{0};            ///< File size in bytes
-  int64_t created_at_ns{0};        ///< Timestamp when bag was created
-  std::string removal_progress{};  ///< Directory identity and phase of an unfinished removal.
+  std::string format;                ///< "sqlite3" or "mcap"
+  double duration_sec{0.0};          ///< Total duration of recorded data
+  size_t size_bytes{0};              ///< File size in bytes
+  int64_t created_at_ns{0};          ///< Timestamp when bag was created
+  std::string removal_progress{};    ///< Directory identity and phase of an unfinished removal.
+  std::string directory_identity{};  ///< Writer-bound identity for a live recording; empty for legacy rows.
+  bool publication_verified{true};   ///< False until the writer confirms its path after the metadata commit.
 };
 
 /// One consistent storage snapshot. The byte limit covers both sets of rows.
@@ -466,6 +468,10 @@ class FaultStorage {
   /// An empty recording id in remove_recordings matches nothing.
   virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
 
+  /// Promote all live links of a recording after the writer rechecks its bound
+  /// directory. A missing or differently bound path is never promoted.
+  virtual bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) = 0;
+
   /// Unfinished directory removals, including every pending link of a shared recording.
   virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const {
     return rosbag_inventory().pending;
@@ -606,6 +612,7 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
+  bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;

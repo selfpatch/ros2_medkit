@@ -101,6 +101,11 @@ class RosbagCapture {
 
   ~RosbagCapture();
 
+  /// Ask the owning node to retry a durable but unverified metadata row.
+  void set_publication_retry_hook(std::function<void()> hook) {
+    publication_retry_hook_ = std::move(hook);
+  }
+
   // Non-copyable, non-movable
   RosbagCapture(const RosbagCapture &) = delete;
   RosbagCapture & operator=(const RosbagCapture &) = delete;
@@ -509,6 +514,7 @@ class RosbagCapture {
 
   rclcpp::Node * node_;
   FaultStorage * storage_;
+  std::function<void()> publication_retry_hook_;
   RosbagConfig config_;
   SnapshotConfig snapshot_config_;
 

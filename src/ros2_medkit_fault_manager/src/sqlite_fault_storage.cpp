@@ -361,7 +361,9 @@ void SqliteFaultStorage::initialize_schema() {
       format TEXT NOT NULL,
       duration_sec REAL NOT NULL,
       size_bytes INTEGER NOT NULL,
-      created_at_ns INTEGER NOT NULL
+      created_at_ns INTEGER NOT NULL,
+      directory_identity TEXT NOT NULL DEFAULT '',
+      publication_verified INTEGER NOT NULL DEFAULT 1
     );
   )";
 
@@ -387,6 +389,32 @@ void SqliteFaultStorage::initialize_schema() {
   }
   if (!has_pending) {
     exec_or_throw("ALTER TABLE rosbag_files ADD COLUMN removal_pending TEXT NOT NULL DEFAULT ''");
+  }
+  bool has_directory_identity = false;
+  {
+    SqliteStatement columns(db_, "PRAGMA table_info(rosbag_files)");
+    while (columns.step_row()) {
+      if (columns.column_text(1) == "directory_identity") {
+        has_directory_identity = true;
+        break;
+      }
+    }
+  }
+  if (!has_directory_identity) {
+    exec_or_throw("ALTER TABLE rosbag_files ADD COLUMN directory_identity TEXT NOT NULL DEFAULT ''");
+  }
+  bool has_publication_verified = false;
+  {
+    SqliteStatement columns(db_, "PRAGMA table_info(rosbag_files)");
+    while (columns.step_row()) {
+      if (columns.column_text(1) == "publication_verified") {
+        has_publication_verified = true;
+        break;
+      }
+    }
+  }
+  if (!has_publication_verified) {
+    exec_or_throw("ALTER TABLE rosbag_files ADD COLUMN publication_verified INTEGER NOT NULL DEFAULT 1");
   }
 
   // Indexes last, so they serve a fresh table and a rebuilt one alike.
@@ -1532,12 +1560,13 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
       SqliteStatement stmt(db_,
                            "INSERT INTO rosbag_files "
-                           "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                           "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+                           "directory_identity, publication_verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                            "ON CONFLICT(fault_code, file_path) DO UPDATE SET "
                            "recording_id = excluded.recording_id, format = excluded.format, "
                            "duration_sec = excluded.duration_sec, size_bytes = excluded.size_bytes, "
-                           "created_at_ns = excluded.created_at_ns");
+                           "created_at_ns = excluded.created_at_ns, directory_identity = excluded.directory_identity, "
+                           "publication_verified = excluded.publication_verified");
       stmt.bind_text(1, in.fault_code);
       stmt.bind_text(2, recording_id);
       stmt.bind_text(3, in.file_path);
@@ -1547,6 +1576,8 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       }
       stmt.bind_int64(6, static_cast<int64_t>(in.size_bytes));
       stmt.bind_int64(7, in.created_at_ns);
+      stmt.bind_text(8, in.directory_identity);
+      stmt.bind_int(9, in.publication_verified ? 1 : 0);
       if (stmt.step() != SQLITE_DONE) {
         throw std::runtime_error(std::string("Failed to store rosbag file: ") + sqlite3_errmsg(db_));
       }
@@ -1577,7 +1608,8 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       SqliteStatement stmt(db_,
                            "INSERT INTO rosbag_files "
                            "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
-                           "removal_pending) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+                           "removal_pending, directory_identity, publication_verified) VALUES (?, ?, ?, ?, ?, ?, ?, "
+                           "?, ?, ?)");
       stmt.bind_text(1, in.fault_code);
       stmt.bind_text(2, recording_id);
       stmt.bind_text(3, in.file_path);
@@ -1588,6 +1620,8 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       stmt.bind_int64(6, static_cast<int64_t>(in.size_bytes));
       stmt.bind_int64(7, in.created_at_ns);
       stmt.bind_text(8, in.removal_progress.empty() ? "pending" : in.removal_progress);
+      stmt.bind_text(9, in.directory_identity);
+      stmt.bind_int(10, in.publication_verified ? 1 : 0);
       if (stmt.step() != SQLITE_DONE) {
         throw std::runtime_error(std::string("Failed to store pending rosbag file: ") + sqlite3_errmsg(db_));
       }
@@ -1623,6 +1657,26 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
   return result;
 }
 
+bool SqliteFaultStorage::verify_rosbag_publication(const std::string & path, const std::string & directory_identity) {
+  if (directory_identity.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement verify(db_,
+                         "UPDATE rosbag_files SET publication_verified = 1 "
+                         "WHERE file_path = ? AND directory_identity = ? AND removal_pending = '' "
+                         "AND NOT EXISTS (SELECT 1 FROM rosbag_files AS other WHERE other.file_path = ? "
+                         "AND other.removal_pending = '' AND other.directory_identity <> ?)");
+  verify.bind_text(1, path);
+  verify.bind_text(2, directory_identity);
+  verify.bind_text(3, path);
+  verify.bind_text(4, directory_identity);
+  if (verify.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("Failed to verify rosbag publication: ") + sqlite3_errmsg(db_));
+  }
+  return sqlite3_changes(db_) != 0;
+}
+
 namespace {
 
 /// Shared projection so every rosbag read decodes the same column order.
@@ -1635,11 +1689,14 @@ RosbagFileInfo read_rosbag_row(SqliteStatement & stmt) {
   info.duration_sec = sqlite3_column_double(stmt.get(), 4);
   info.size_bytes = static_cast<size_t>(stmt.column_int64(5));
   info.created_at_ns = stmt.column_int64(6);
+  info.directory_identity = stmt.column_text(7);
+  info.publication_verified = stmt.column_int64(8) != 0;
   return info;
 }
 
 constexpr const char * kRosbagColumns =
-    "fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns";
+    "fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, directory_identity, "
+    "publication_verified";
 
 }  // namespace
 
@@ -1705,7 +1762,8 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::str
   // catches reliably. id breaks the tie because a burst stamps one created_at_ns
   // across all its rows.
   SqliteStatement stmt(db_,
-                       "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
+                       "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+                       "directory_identity, publication_verified "
                        "FROM rosbag_files WHERE removal_pending = '' AND fault_code = ? "
                        "ORDER BY created_at_ns DESC, id DESC LIMIT 1");
   stmt.bind_text(1, fault_code);
@@ -1722,6 +1780,8 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::str
   info.duration_sec = sqlite3_column_double(stmt.get(), 4);
   info.size_bytes = static_cast<size_t>(stmt.column_int64(5));
   info.created_at_ns = stmt.column_int64(6);
+  info.directory_identity = stmt.column_text(7);
+  info.publication_verified = stmt.column_int64(8) != 0;
 
   return info;
 }
@@ -1761,7 +1821,7 @@ RosbagInventory SqliteFaultStorage::rosbag_inventory() const {
                                 .c_str());
   while (stmt.step_row()) {
     auto info = read_rosbag_row(stmt);
-    const auto state = stmt.column_text(7);
+    const auto state = stmt.column_text(9);
     if (state != "pending") {
       info.removal_progress = state;
     }
@@ -1779,7 +1839,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removals() co
                                 .c_str());
   while (stmt.step_row()) {
     auto info = read_rosbag_row(stmt);
-    const auto state = stmt.column_text(7);
+    const auto state = stmt.column_text(9);
     if (state != "pending") {
       info.removal_progress = state;
     }
@@ -1799,7 +1859,7 @@ std::optional<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removal(con
     return std::nullopt;
   }
   auto info = read_rosbag_row(stmt);
-  const auto state = stmt.column_text(7);
+  const auto state = stmt.column_text(9);
   if (state != "pending") {
     info.removal_progress = state;
   }
@@ -1816,7 +1876,7 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const st
   // '_' as a single-char wildcard and would produce false positives on ROS names.
   SqliteStatement stmt(db_,
                        "SELECT r.fault_code, r.recording_id, r.file_path, r.format, r.duration_sec, r.size_bytes, "
-                       "r.created_at_ns "
+                       "r.created_at_ns, r.directory_identity, r.publication_verified "
                        "FROM rosbag_files r "
                        "JOIN faults f ON r.fault_code = f.fault_code "
                        "JOIN json_each(f.reporting_sources) j ON j.value = ? "
@@ -1833,6 +1893,8 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const st
     info.duration_sec = sqlite3_column_double(stmt.get(), 4);
     info.size_bytes = static_cast<size_t>(stmt.column_int64(5));
     info.created_at_ns = stmt.column_int64(6);
+    info.directory_identity = stmt.column_text(7);
+    info.publication_verified = stmt.column_int64(8) != 0;
     result.push_back(info);
   }
 

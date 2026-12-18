@@ -82,6 +82,7 @@ class SqliteFaultStorage : public FaultStorage {
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
+  bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
