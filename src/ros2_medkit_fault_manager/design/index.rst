@@ -77,9 +77,9 @@ The following diagram shows the relationships between the main components of the
        package "core (no ROS)" {
            class FaultManagerCore {
                + report(report): ReportOutcome
-               + clear(code, skip_correlation_auto_clear): ClearOutcome
+               + clear(code, source_id, skip_correlation_auto_clear): ClearOutcome
                + list(query): ListOutcome
-               + get(code): FaultDetail
+               + get(code, source_id): FaultDetail
                + record_transition(...): void
                + tick(wall_now_ns): void
            }
@@ -89,10 +89,10 @@ The following diagram shows the relationships between the main components of the
            }
 
            class CaptureHooks <<interface>> {
-               + capture_now(code): CaptureResult
-               + on_prefailed(code): void
-               + on_cleared(code): void
-               + on_healed(code): bool
+               + capture_now(id, severity): CaptureResult
+               + on_prefailed(id): void
+               + on_cleared(id): void
+               + on_healed(id): bool
            }
 
            class WallClock <<interface>> {
@@ -193,7 +193,9 @@ Main Components
    - Future implementations can be added in Issue #8: Fault Persistence Options
 
 3. **InMemoryFaultStorage** - Thread-safe in-memory implementation of FaultStorage
-   - Uses ``std::map`` keyed by ``fault_code`` for O(log n) lookups
+   - Uses ``std::map`` keyed by ``FaultId`` (``fault_code``, ``owner``) for O(log n) lookups. Every
+   code has one shared record, owner ``*``; the hooks, the capture cooldowns and the rosbag links
+   use the same key
    - Protected by ``std::mutex`` for concurrent service request handling
    - Aggregates reports from multiple sources into single fault entries
    - Implements severity escalation (higher severity overwrites lower)
@@ -662,7 +664,7 @@ Rosbag storage primitive
 """"""""""""""""""""""""
 
 ``FaultStorage::apply_rosbag_changes(RosbagChangeSet)`` changes the rosbag rows of every backend
-in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`` drops links, and
+in one transaction: ``insert`` upserts on ``(fault_code, owner, file_path)``, ``remove`` drops links, and
 ``remove_recordings`` drops every link of a recording id. It applies no per-fault cap and never
 unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
 removed, once, so the caller decides what happens to the directory. A throw leaves every row as

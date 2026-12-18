@@ -50,9 +50,9 @@ package "ros2_medkit_fault_manager" {
     package "core (no ROS)" {
         class FaultManagerCore {
             + report(report): ReportOutcome
-            + clear(code, skip_correlation_auto_clear): ClearOutcome
+            + clear(code, source_id, skip_correlation_auto_clear): ClearOutcome
             + list(query): ListOutcome
-            + get(code): FaultDetail
+            + get(code, source_id): FaultDetail
             + record_transition(...): void
             + tick(wall_now_ns): void
         }
@@ -62,10 +62,10 @@ package "ros2_medkit_fault_manager" {
         }
 
         class CaptureHooks <<interface>> {
-            + capture_now(code): CaptureResult
-            + on_prefailed(code): void
-            + on_cleared(code): void
-            + on_healed(code): void
+            + capture_now(id, severity): CaptureResult
+            + on_prefailed(id): void
+            + on_cleared(id): void
+            + on_healed(id): bool
         }
 
         class WallClock <<interface>> {

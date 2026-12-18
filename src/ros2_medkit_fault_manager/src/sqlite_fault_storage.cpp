@@ -716,8 +716,6 @@ void SqliteFaultStorage::migrate_faults_add_owner() {
           " owner TEXT NOT NULL)",
           "create new faults table");
 
-      // A pending row carries a confirmation time from the occurrence before a reactivation,
-      // which earlier releases did not reset.
       exec(
           "INSERT INTO faults_new (fault_code, severity, description, first_occurred_ns, last_occurred_ns, "
           " occurrence_count, status, reporting_sources, debounce_counter, last_failed_ns, last_passed_ns, "

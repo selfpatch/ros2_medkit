@@ -488,6 +488,23 @@ TEST_F(SqliteFaultStorageTest, ReportingSourcesJsonHandling) {
   EXPECT_EQ(seen.size(), owners.size());
 }
 
+// The shared record is the one record with several sources: they round-trip through its JSON array,
+// embedded quote included.
+TEST_F(SqliteFaultStorageTest, SharedRecordReportingSourcesJson) {
+  rclcpp::Clock clock;
+  auto timestamp = clock.now();
+  const FaultId shared{"MULTI_SRC", kSharedOwner};
+  for (const std::string source : {"/node/path/with/slashes", "/another/node", "/special\"chars"}) {
+    storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Multi-source", source,
+                                 timestamp.nanoseconds(), default_config());
+  }
+
+  auto fault = storage_->get_fault(shared);
+  ASSERT_TRUE(fault.has_value());
+  std::set<std::string> sources(fault->reporting_sources.begin(), fault->reporting_sources.end());
+  EXPECT_EQ(sources, (std::set<std::string>{"/node/path/with/slashes", "/another/node", "/special\"chars"}));
+}
+
 // Test database path accessor
 TEST_F(SqliteFaultStorageTest, DbPathAccessor) {
   EXPECT_EQ(storage_->db_path(), temp_db_path_.string());
@@ -2614,26 +2631,26 @@ TEST_F(SqliteFaultStorageTest, NearMissSeriesUsesArrivalOrderNotTimestamps) {
 
 TEST_F(SqliteFaultStorageTest, NearMissEntriesDescribeTheirOwnReport) {
   // Each entry must describe the report that produced it, not the record's current state, or a
-  // series spanning a threshold change reads as if nothing changed.
+  // series spanning a threshold change or a new reporting source reads as if nothing changed.
+  // Both reports land on the shared record, the only record this storage gets with several sources.
+  const FaultId shared{"PUMP_PRESSURE_LOW", kSharedOwner};
   DebounceConfig first = four_strike_config();
-  storage_->report_fault_event(FaultId{"PUMP_PRESSURE_LOW", "/hydraulics/pump"}, fd::ReportKind::kFailed,
-                               Fault::SEVERITY_WARN, "pressure dipping", "/hydraulics/pump",
-                               nth_report_time(0).nanoseconds(), first);
+  storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "pressure dipping",
+                               "/hydraulics/pump", nth_report_time(0).nanoseconds(), first);
 
   DebounceConfig second = four_strike_config();
   second.confirmation_threshold = -8;
-  storage_->report_fault_event(FaultId{"PUMP_PRESSURE_LOW", "/hydraulics/pump"}, fd::ReportKind::kFailed,
-                               Fault::SEVERITY_ERROR, "pressure dipping", "/hydraulics/pump",
-                               nth_report_time(1).nanoseconds(), second);
+  storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "pressure dipping",
+                               "/hydraulics/backup_pump", nth_report_time(1).nanoseconds(), second);
 
-  auto series = storage_->get_near_misses({"PUMP_PRESSURE_LOW", "/hydraulics/pump"});
+  auto series = storage_->get_near_misses(shared);
   ASSERT_EQ(series.size(), 2u);
   EXPECT_EQ(series[0].confirmation_threshold, -4);
   EXPECT_EQ(series[0].severity, Fault::SEVERITY_WARN);
   EXPECT_EQ(series[0].source_id, "/hydraulics/pump");
   EXPECT_EQ(series[1].confirmation_threshold, -8);
   EXPECT_EQ(series[1].severity, Fault::SEVERITY_ERROR);
-  EXPECT_EQ(series[1].source_id, "/hydraulics/pump");
+  EXPECT_EQ(series[1].source_id, "/hydraulics/backup_pump");
 }
 
 // The series is per RECORD: another source reporting the same code keeps its own,
