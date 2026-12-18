@@ -684,8 +684,8 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
       if (std::binary_search(result.orphaned_paths.begin(), result.orphaned_paths.end(), row.info.file_path)) {
         auto bound = row.info;
         const auto identity = changes.bound_removals.find(bound.file_path);
-        if (identity != changes.bound_removals.end()) {
-          bound.removal_progress = identity->second;
+        if (bound.directory_identity.empty() && identity != changes.bound_removals.end()) {
+          bound.directory_identity = identity->second;
         }
         pending.push_back(std::move(bound));
       }
@@ -709,8 +709,8 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
         row.recording_id = rosbag_recording_id(row.file_path);
       }
       const auto identity = changes.bound_removals.find(row.file_path);
-      if (row.removal_progress.empty() && identity != changes.bound_removals.end()) {
-        row.removal_progress = identity->second;
+      if (row.directory_identity.empty() && identity != changes.bound_removals.end()) {
+        row.directory_identity = identity->second;
       }
       pending.push_back(std::move(row));
     }

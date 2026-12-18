@@ -389,13 +389,8 @@ class TestRosbagStorageAvailability(RetentionCase):
         os.rmdir(path)
         os.rename(original, path)
         with self.fm_run() as fm:
-            self.assertTrue(poll(lambda: pending_progress() == identity), fm.output()[-3000:])
-            self.assertTrue(os.path.isdir(path))
-            with sqlite3.connect(self.db) as conn:
-                charged = conn.execute(
-                    'SELECT size_bytes FROM rosbag_files WHERE file_path = ?', (path,)
-                ).fetchone()
-            self.assertEqual(charged, (size,))
+            self.assertTrue(poll(lambda: pending_progress() is None and not os.path.exists(path),
+                                 timeout=70), fm.output()[-3000:])
 
     def start_unavailable(self, codes):
         """Record `codes`, unmount, and start a fault manager that finds no directory."""
@@ -961,8 +956,8 @@ class TestRosbagStorageAvailability(RetentionCase):
                         self.assert_recording_gone('ONLY', path)
                         self.wait_storage_fault('CLEARED')
 
-    def test_legacy_pending_returned_before_second_restart_is_dispatched(self):
-        """A returned bound bag is retried even while its legacy store has no marker."""
+    def test_legacy_pending_returned_before_second_restart_stays_charged_without_journal(self):
+        """A legacy progress without a traversal journal stays charged after return."""
         with self.fm_run(without_permission_override=True) as fm:
             path = self.record(fm, 'ONLY', 0.25)
             os.chmod(path, 0)

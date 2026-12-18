@@ -2137,16 +2137,17 @@ TEST_F(RosbagCaptureIntegrationTest, ReplacementWhileMetadataWaitsIsNeverPublish
   const auto pending = gated.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().file_path, bag_path);
-  EXPECT_FALSE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   capture.stop();
   std::filesystem::remove_all(bag_path);
   std::filesystem::rename(hidden, bag_path);
   RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
-  EXPECT_FALSE(restarted.remove_recording({bag_path, pending.front().recording_id,
-                                           ros2_medkit_fault_manager::core::RemovalReason::kRetry,
-                                           pending.front().removal_progress}));
-  EXPECT_TRUE(std::filesystem::exists(bag_path)) << "no durable traversal journal permits deleting this returned bag";
-  EXPECT_EQ(gated.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(restarted.remove_recording(
+      {bag_path, pending.front().recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+       pending.front().removal_progress.empty() ? pending.front().directory_identity
+                                                : pending.front().removal_progress}));
+  EXPECT_FALSE(std::filesystem::exists(bag_path));
+  EXPECT_TRUE(gated.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagCaptureIntegrationTest, FailedQuarantineLeavesDisplacedRowUnverifiedAndCharged) {
@@ -2198,14 +2199,15 @@ TEST_F(RosbagCaptureIntegrationTest, FailedQuarantineLeavesDisplacedRowUnverifie
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   const auto pending = gated.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
-  EXPECT_FALSE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   std::filesystem::remove_all(bag_path);
   std::filesystem::rename(original, bag_path);
-  EXPECT_FALSE(restarted.remove_recording({bag_path, pending.front().recording_id,
-                                           ros2_medkit_fault_manager::core::RemovalReason::kRetry,
-                                           pending.front().removal_progress}));
-  EXPECT_TRUE(std::filesystem::exists(bag_path));
-  EXPECT_EQ(gated.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(restarted.remove_recording(
+      {bag_path, pending.front().recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+       pending.front().removal_progress.empty() ? pending.front().directory_identity
+                                                : pending.front().removal_progress}));
+  EXPECT_FALSE(std::filesystem::exists(bag_path));
+  EXPECT_TRUE(gated.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagCaptureIntegrationTest, ClosedPostRollRejectsReplacementDirectoryOnBareMount) {
@@ -2371,15 +2373,16 @@ TEST_F(RosbagCaptureIntegrationTest, FailedLiveStoreWithBlockedJournalKeepsPendi
   const auto pending = gated.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().file_path, bag_path);
-  EXPECT_FALSE(pending.front().removal_progress.empty());
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   capture.stop();
   std::filesystem::remove(marker);
   RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
-  EXPECT_FALSE(restarted.remove_recording({bag_path, pending.front().recording_id,
-                                           ros2_medkit_fault_manager::core::RemovalReason::kRetry,
-                                           pending.front().removal_progress}));
-  EXPECT_EQ(gated.get_pending_rosbag_removals().size(), 1u);
-  EXPECT_TRUE(std::filesystem::exists(bag_path));
+  EXPECT_TRUE(restarted.remove_recording({bag_path, pending.front().recording_id,
+                                          ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+                                          pending.front().directory_identity}));
+  EXPECT_TRUE(gated.get_pending_rosbag_removals().empty());
+  EXPECT_FALSE(std::filesystem::exists(bag_path));
 }
 
 TEST_F(RosbagCaptureIntegrationTest, NormalCaptureFollowsSymlinkBeforeDotDot) {

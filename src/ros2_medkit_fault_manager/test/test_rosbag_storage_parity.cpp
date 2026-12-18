@@ -324,7 +324,8 @@ TYPED_TEST(RosbagRetentionParityTest, RestartQuarantineBindsPersistedWriterNotRe
   ASSERT_EQ(quarantine.unlink_paths.size(), 1u);
   const auto pending = this->storage_->get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
-  EXPECT_EQ(pending.front().removal_progress, row.directory_identity);
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  EXPECT_EQ(pending.front().directory_identity, row.directory_identity);
   EXPECT_EQ(quarantine.unlink_paths.front().removal_progress, row.directory_identity);
   EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), row.size_bytes);
   RetentionWorker worker(test_log_sink(), "test_rosbag_storage_parity", RetentionWorker::Mode::kInline,
@@ -333,9 +334,8 @@ TYPED_TEST(RosbagRetentionParityTest, RestartQuarantineBindsPersistedWriterNotRe
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   std::filesystem::remove_all(row.file_path);
   std::filesystem::rename(original, row.file_path);
-  EXPECT_FALSE(worker.remove_recording(quarantine.unlink_paths.front()));
-  EXPECT_TRUE(std::filesystem::exists(row.file_path));
-  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(worker.remove_recording(quarantine.unlink_paths.front()));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, RemountClearKeepsPersistedWriterIdentity) {
@@ -366,7 +366,8 @@ TYPED_TEST(RosbagRetentionParityTest, RemountClearKeepsPersistedWriterIdentity) 
   ASSERT_EQ(removal.unlink_paths.size(), 1u);
   const auto pending = this->storage_->get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
-  EXPECT_EQ(pending.front().removal_progress, row.directory_identity);
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  EXPECT_EQ(pending.front().directory_identity, row.directory_identity);
   EXPECT_FALSE(worker.remove_recording(removal.unlink_paths.front()));
   EXPECT_TRUE(std::filesystem::exists(sentinel));
 }
@@ -411,17 +412,17 @@ TYPED_TEST(RosbagRetentionParityTest, JournalPublicationFailureStagesBoundPendin
   const auto pending = this->storage_->get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().recording_id, bag.recording_id);
-  EXPECT_FALSE(pending.front().removal_progress.empty());
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   std::filesystem::remove(marker);
   RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
                             this->storage_.get());
-  EXPECT_FALSE(restarted.remove_recording(
-      {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
-  EXPECT_TRUE(std::filesystem::exists(bag.file_path));
-  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(restarted.remove_recording(
+      {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().directory_identity}));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 
-TYPED_TEST(RosbagRetentionParityTest, PreUpgradeLongNameWithoutJournalKeepsPendingCharge) {
+TYPED_TEST(RosbagRetentionParityTest, PreUpgradeLongNameReleasesPendingCharge) {
   const std::string name(240, 'L');
   auto bag = this->row("LONG_NAME", name, 1000);
   RetentionWorker first(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
@@ -429,16 +430,16 @@ TYPED_TEST(RosbagRetentionParityTest, PreUpgradeLongNameWithoutJournalKeepsPendi
   ASSERT_TRUE(first.remember_directory(bag.file_path));
   const auto identity = first.remembered_directory_id(bag.file_path);
   ASSERT_TRUE(identity.has_value());
-  bag.removal_progress = *identity;
+  bag.directory_identity = *identity;
   RosbagChangeSet changes;
   changes.defer_removal = true;
   changes.pending_insert.push_back(bag);
   ASSERT_EQ(this->storage_->apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
   RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
                             this->storage_.get());
-  EXPECT_FALSE(restarted.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry, *identity}));
-  EXPECT_TRUE(std::filesystem::exists(bag.file_path));
-  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(restarted.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry, *identity}));
+  EXPECT_FALSE(std::filesystem::exists(bag.file_path));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, StagedMissingJournalAllowsUnrelatedWork) {
@@ -512,8 +513,10 @@ TYPED_TEST(RosbagRetentionParityTest, FreeSpacePassKeepsDisplacedBagChargedAcros
   RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
                             this->storage_.get());
   if (!pending.empty()) {
-    EXPECT_TRUE(restarted.remove_recording(
-        {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+    EXPECT_TRUE(
+        restarted.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry,
+                                    pending.front().removal_progress.empty() ? pending.front().directory_identity
+                                                                             : pending.front().removal_progress}));
   }
   EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
   EXPECT_FALSE(fs::exists(bag_path));
@@ -648,7 +651,8 @@ TYPED_TEST(RosbagRetentionParityTest, DeferredCapRemovalSurvivesRestartBeforeWor
   const auto pending = this->storage_->get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().file_path, older.file_path);
-  ASSERT_FALSE(pending.front().removal_progress.empty());
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   RetentionWorker restarted(test_log_sink(), "parity_handoff", RetentionWorker::Mode::kInline, this->storage_.get());
   const auto original = this->dir_ / "handoff_original";
   const auto replacement = this->dir_ / "handoff_replacement";
@@ -656,17 +660,17 @@ TYPED_TEST(RosbagRetentionParityTest, DeferredCapRemovalSurvivesRestartBeforeWor
   std::filesystem::create_directory(older.file_path);
   std::ofstream(std::filesystem::path(older.file_path) / "foreign") << "keep";
   EXPECT_FALSE(restarted.remove_recording(
-      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().directory_identity}));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(older.file_path) / "foreign"));
   EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
   std::filesystem::rename(older.file_path, replacement);
   std::filesystem::rename(original, older.file_path);
-  EXPECT_FALSE(restarted.remove_recording(
-      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
-  EXPECT_TRUE(std::filesystem::exists(older.file_path));
+  EXPECT_TRUE(restarted.remove_recording(
+      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().directory_identity}));
+  EXPECT_FALSE(std::filesystem::exists(older.file_path));
   EXPECT_TRUE(std::filesystem::exists(replacement / "foreign"));
   EXPECT_TRUE(std::filesystem::exists(newer.file_path));
-  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, PendingInsertPersistsBoundDirectoryIdentityAtomically) {

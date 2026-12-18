@@ -1902,7 +1902,8 @@ bool FaultManagerNode::run_rosbag_storage_check_idle(bool first) {
   }
   std::map<std::string, std::string> pending_progress;
   for (const auto & row : pending) {
-    pending_progress.emplace(row.file_path, row.removal_progress);
+    pending_progress.emplace(row.file_path,
+                             row.removal_progress.empty() ? row.directory_identity : row.removal_progress);
   }
   std::set<std::string> live_paths;
   std::set<std::string> unverified_paths;
@@ -1931,8 +1932,8 @@ bool FaultManagerNode::run_rosbag_storage_check_idle(bool first) {
       // Its own worker already owns the removal, even before progress is saved.
       // An older same-path pending row still has its original creation time.
       if (!captured_here(row) && paths.insert(row.file_path).second) {
-        startup_removals.push_back(
-            {row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress});
+        startup_removals.push_back({row.file_path, row.recording_id, core::RemovalReason::kRetry,
+                                    row.removal_progress.empty() ? row.directory_identity : row.removal_progress});
         rows.push_back(row);
       }
     }

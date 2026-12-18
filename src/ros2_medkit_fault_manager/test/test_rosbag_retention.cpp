@@ -2676,18 +2676,19 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
   }
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
-  EXPECT_FALSE(pending.front().removal_progress.empty());
+  EXPECT_TRUE(pending.front().removal_progress.empty());
+  ASSERT_FALSE(pending.front().directory_identity.empty());
   RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   EXPECT_FALSE(restarted.remove_recording(
-      {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+      {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().directory_identity}));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "old"))
       << "an invalid journal must block traversal until it is repaired";
   std::filesystem::remove(marker);
   RetentionWorker after_restart(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-  EXPECT_FALSE(after_restart.remove_recording(
-      {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
-  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "old"));
-  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_TRUE(after_restart.remove_recording(
+      {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().directory_identity}));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagRetentionStore, ConcurrentResumeCannotDowngradeCompletedTraversal) {

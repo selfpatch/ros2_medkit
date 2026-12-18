@@ -1628,8 +1628,10 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       candidates.insert(in.file_path);
     }
     for (const auto & [path, identity] : changes.bound_removals) {
-      SqliteStatement bind(
-          db_, "UPDATE rosbag_files SET removal_pending = ? WHERE file_path = ? AND removal_pending = 'pending'");
+      SqliteStatement bind(db_,
+                           "UPDATE rosbag_files SET directory_identity = "
+                           "CASE WHEN directory_identity = '' THEN ? ELSE directory_identity END "
+                           "WHERE file_path = ? AND removal_pending = 'pending'");
       bind.bind_text(1, identity);
       bind.bind_text(2, path);
       if (bind.step() != SQLITE_DONE) {

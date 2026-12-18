@@ -190,13 +190,14 @@ struct RosbagFileInfo {
   std::string fault_code;
   std::string recording_id;  ///< Basename of file_path; shared by every row of a burst
   std::string file_path;
-  std::string format;                ///< "sqlite3" or "mcap"
-  double duration_sec{0.0};          ///< Total duration of recorded data
-  size_t size_bytes{0};              ///< File size in bytes
-  int64_t created_at_ns{0};          ///< Timestamp when bag was created
-  std::string removal_progress{};    ///< Directory identity and phase of an unfinished removal.
-  std::string directory_identity{};  ///< Writer-bound identity for a live recording; empty for legacy rows.
-  bool publication_verified{true};   ///< False until the writer confirms its path after the metadata commit.
+  std::string format;              ///< "sqlite3" or "mcap"
+  double duration_sec{0.0};        ///< Total duration of recorded data
+  size_t size_bytes{0};            ///< File size in bytes
+  int64_t created_at_ns{0};        ///< Timestamp when bag was created
+  std::string removal_progress{};  ///< Empty until traversal is prepared; then the durable removal phase.
+  std::string
+      directory_identity{};         ///< Bound directory for a live or pending recording; empty for unbound legacy rows.
+  bool publication_verified{true};  ///< False until the writer confirms its path after the metadata commit.
 };
 
 /// One consistent storage snapshot. The byte limit covers both sets of rows.
@@ -220,7 +221,8 @@ struct RosbagChangeSet {
   std::vector<RosbagLink> remove;              ///< Remove these links
   std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
   /// Identity already bound to each directory before its last live link becomes pending.
-  /// Backends save it in the same transaction as the pending transition.
+  /// Backends save it in directory_identity in the same transaction as the pending transition.
+  /// removal_progress stays empty until the worker has published its traversal journal.
   std::map<std::string, std::string> bound_removals;
   /// Keep the last links pending until finish_rosbag_removal() confirms the directory is gone.
   /// A link released while a sibling survives is always removed immediately.

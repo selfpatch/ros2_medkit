@@ -1505,7 +1505,8 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root, bo
   }
   if (inventory_known) {
     for (const auto & row : inventory.pending) {
-      pending_by_path.emplace(row.file_path, row.removal_progress);
+      pending_by_path.emplace(row.file_path,
+                              row.removal_progress.empty() ? row.directory_identity : row.removal_progress);
     }
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1543,7 +1544,7 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root, bo
           } catch (const std::exception &) {
             return false;
           }
-          const auto & progress = row.removal_progress;
+          const auto & progress = row.removal_progress.empty() ? row.directory_identity : row.removal_progress;
           if (progress.empty()) {
             unbound_pending = true;
           }
@@ -1841,7 +1842,9 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
     }
     RosbagChangeSet fallback;
     fallback.defer_removal = true;
-    fallback.pending_insert.push_back(bound);
+    auto fresh = bound;
+    fresh.removal_progress.clear();  // No journal means no traversal has begun.
+    fallback.pending_insert.push_back(fresh);
     try {
       const auto applied = storage_->apply_rosbag_changes(fallback);
       if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), row.file_path) ==
@@ -1851,7 +1854,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
     } catch (const RosbagCommitInDoubt &) {
       try {
         const auto pending = storage_->get_pending_rosbag_removal(row.file_path);
-        if (!pending || pending->removal_progress != bound.removal_progress) {
+        if (!pending || !pending->removal_progress.empty() || pending->directory_identity != bound.removal_progress) {
           return hold_unconfirmed();
         }
       } catch (const std::exception &) {
@@ -1970,7 +1973,9 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
       if (!pending) {
         RosbagChangeSet changes;
         changes.defer_removal = true;
-        changes.pending_insert.push_back(row);
+        auto fresh = row;
+        fresh.removal_progress.clear();
+        changes.pending_insert.push_back(fresh);
         try {
           storage_->apply_rosbag_changes(changes);
         } catch (const RosbagCommitInDoubt &) {
@@ -1979,7 +1984,8 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         }
         pending = storage_->get_pending_rosbag_removal(row.file_path);
       }
-      if (!pending || pending->removal_progress != row.removal_progress) {
+      if (!pending || pending->directory_identity != row.removal_progress ||
+          (!pending->removal_progress.empty() && pending->removal_progress != row.removal_progress)) {
         memory_charged = false;
         ++it;
         continue;
@@ -2250,20 +2256,19 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
             }
             const auto original = (marker.parent_path() / name.substr(0, name.size() - suffix_size)).string();
             for (const auto & row : storage_->get_pending_rosbag_removals()) {
-              if (row.removal_progress.find('/') == std::string::npos ||
-                  !same_recording_path(row.file_path, original)) {
+              const auto & progress = row.removal_progress.empty() ? row.directory_identity : row.removal_progress;
+              if (progress.find('/') == std::string::npos || !same_recording_path(row.file_path, original)) {
                 continue;
               }
               std::error_code path_error;
               const auto status = std::filesystem::symlink_status(original, path_error);
               const bool public_name_gone = path_error == std::errc::no_such_file_or_directory ||
                                             (!path_error && status.type() == std::filesystem::file_type::not_found);
-              if (!public_name_gone && !pending_directory_found(original, row.removal_progress)) {
+              if (!public_name_gone && !pending_directory_found(original, progress)) {
                 continue;  // A replacement bag at this path cannot borrow the old row's charge.
               }
-              if (!has_removal_retry(row.file_path, row.removal_progress)) {
-                schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress},
-                               false);
+              if (!has_removal_retry(row.file_path, progress)) {
+                schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, progress}, false);
               }
               charged = true;
               break;
@@ -2309,7 +2314,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
 std::unordered_set<std::string> RetentionWorker::hidden_removals(const std::vector<RosbagFileInfo> & pending) {
   std::unordered_set<std::string> hidden;
   for (const auto & row : pending) {
-    const auto & progress = row.removal_progress;
+    const auto & progress = row.removal_progress.empty() ? row.directory_identity : row.removal_progress;
     if (progress.empty() || progress.rfind("missing:", 0) == 0) {
       continue;
     }

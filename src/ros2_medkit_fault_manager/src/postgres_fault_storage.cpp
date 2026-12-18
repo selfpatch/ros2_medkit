@@ -1318,7 +1318,10 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       candidates.insert(in.file_path);
     }
     for (const auto & [path, identity] : changes.bound_removals) {
-      execute(tx, "UPDATE rosbag_files SET removal_pending = $2 WHERE file_path = $1 AND removal_pending = 'pending'",
+      execute(tx,
+              "UPDATE rosbag_files SET directory_identity = "
+              "CASE WHEN directory_identity = '' THEN $2 ELSE directory_identity END "
+              "WHERE file_path = $1 AND removal_pending = 'pending'",
               path, identity);
     }
     std::vector<std::string> orphaned;
