@@ -1190,8 +1190,9 @@ DeleteOutcome RosbagRetention::delete_recording(const DeleteDecision & decision)
     if (stored.empty()) {
       return outcome;
     }
-    // Client deletion commits the metadata immediately. Its queued filesystem
-    // job still needs the identity of the directory selected by the decision.
+    // Hide the deleted links immediately, but retain a charged pending row
+    // until the identity-bound filesystem removal has completed. In particular,
+    // a crash after early isolation must still have a durable recovery owner.
     const auto & path = stored.front().file_path;
     const auto & identity = decision.directory_identity;
     if (identity.empty() || std::any_of(stored.begin(), stored.end(), [&](const RosbagFileInfo & row) {
@@ -1201,6 +1202,7 @@ DeleteOutcome RosbagRetention::delete_recording(const DeleteDecision & decision)
       return outcome;
     }
     changes.bound_removals.emplace(path, identity);
+    changes.defer_removal = true;
     outcome.unlink_paths = remove(stored, changes, RemovalReason::kClientDelete).unlink_paths;
   } catch (const RosbagCommitInDoubt & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,

@@ -57,7 +57,7 @@ PENDING_INSERT_STATEMENT = b'removal_pending, directory_identity, publication_ve
 # The transaction that forgets one missing directory's links.
 FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2'
 # The transaction that removes links one by one, as DeleteRosbag does.
-LINK_DELETE_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code'
+LINK_DELETE_STATEMENT = b"UPDATE rosbag_files SET removal_pending = 'pending' WHERE fault_code"
 DELETE_REMOVAL = r'Recording removed: {} \(DELETE\)'
 IN_DOUBT_WARN = r"Recording '{path}' kept: the commit outcome of its rosbag metadata is unknown"
 STALE_CLEANUP_WARN = r"(Stale rows|Failed to remove the stale rows) of recording '"
@@ -651,7 +651,7 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
         self.assertEqual(self.rows_of(path), [(code,)])
         return path
 
-    def test_delete_cut_at_commit_keeps_the_directory(self):
+    def test_delete_cut_at_commit_keeps_a_charged_retry(self):
         with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
             path = self.record_cleared(fm, 'DOUBT_DELETE')
             other = self.record_cleared(fm, 'DOUBT_DELETE_OTHER')
@@ -665,8 +665,12 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(answer.error_code, 'storage_unavailable', answer.error_message)
             self.assertIn('the commit outcome is unknown', answer.error_message)
             self.assertIsNone(fm.proc.poll(), 'the fault manager exited')
-            # The server committed: the rows are gone, the directory stays with no row.
-            self.assertEqual(self.rows_of(path), [])
+            # The server committed the pending transition, but no worker job
+            # was dispatched after the uncertain reply. Keep the charge and
+            # hide the bag until startup retries its original directory.
+            self.assertEqual(self.rows_of(path), [('DOUBT_DELETE',)])
+            self.assertFalse(self.answer(
+                fm, lambda: self.client.get_rosbag('DOUBT_DELETE')).success)
             self.assertTrue(poll(lambda: self.answer(
                 fm, lambda: self.client.get_fault('DOUBT_DELETE')).success),
                 'the fault manager never reached the server again')
@@ -681,3 +685,6 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(
                 fm.count_lines(DELETE_REMOVAL.format(re.escape(os.path.basename(path))),
                                since=mark), 0, fm.output()[-3000:])
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            self.assertTrue(poll(lambda: self.rows_of(path) == [] and not os.path.exists(path)),
+                            fm.output()[-3000:])

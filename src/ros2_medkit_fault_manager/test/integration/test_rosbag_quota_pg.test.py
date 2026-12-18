@@ -593,10 +593,11 @@ class TestRosbagQuotaPostgres(RetentionCase):
             deleted = self.client.delete_rosbag(recording_id, ['PG_DELETE'])
             self.assertTrue(deleted.success, deleted.error_message)
             self.assertEqual(deleted.error_code, '')
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PG_DELETE').success)
             # The worker logs the line once the directory is removed.
             removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
             self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
             self.assertFalse(os.path.exists(bag), f'{bag} is still on disk')
             self.assertEqual(bag_dirs(self.storage), [])
             again = self.client.delete_rosbag(recording_id, ['PG_DELETE'])

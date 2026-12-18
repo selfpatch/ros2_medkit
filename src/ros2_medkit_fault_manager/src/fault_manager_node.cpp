@@ -2133,7 +2133,11 @@ bool FaultManagerNode::run_rosbag_storage_check_idle(bool first) {
     }
     storage_fault_action_ = StorageFaultAction::kReport;
     const bool pending_only = live_paths.empty() && !pending.empty();
-    const size_t resumed = resume_found_pending_removals();
+    // A missing marker with no displaced old directory gives no evidence that
+    // this visible pending bag belongs to a separately available store. Keep
+    // its charge until the marker returns. A bare mount with missing old
+    // recordings can still retry its own independently bound pending bags.
+    const size_t resumed = unavailable_paths_.empty() ? 0 : resume_found_pending_removals();
     // The worker can remove the directory between this inventory and the
     // next check, before its pending row is finalized. Keep the timer armed
     // until a later inventory sees that completion and clears the old fault.
@@ -2214,7 +2218,9 @@ void FaultManagerNode::recheck_store_marker() {
   std::string error;
   // A pending directory proves only its own removal target, not that live
   // recordings from an older store are available on this filesystem.
-  resume_found_pending_removals();
+  if (!unavailable_paths_.empty()) {
+    resume_found_pending_removals();
+  }
   if (!unavailable_store_id_) {
     return;
   }

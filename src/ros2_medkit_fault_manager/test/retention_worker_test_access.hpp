@@ -38,6 +38,9 @@ class RetentionWorkerTestAccess {
   static void finish_removal(RetentionWorker & worker, const core::FreedRecording & recording) {
     worker.finish_removal(recording);
   }
+  static void schedule_retry(RetentionWorker & worker, const core::FreedRecording & recording) {
+    worker.schedule_retry(recording, false);
+  }
   static bool discard_bound_directory(RetentionWorker & worker, const std::string & path) {
     return worker.discard_recording_locked(path);
   }

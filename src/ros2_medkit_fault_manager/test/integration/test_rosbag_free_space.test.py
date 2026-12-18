@@ -955,18 +955,12 @@ class TestRosbagFreeSpace(RetentionCase):
         with open(replacement, 'wb') as handle:
             handle.write(b'keep')
         with self.fm_run(**COMMON) as fm:
-            self.assertEqual(self.row_paths('WARN_1'), [first], fm.output()[-3000:])
-            self.assert_recording_present('WARN_2', second)
-            with open(replacement, 'rb') as handle:
-                self.assertEqual(handle.read(), b'keep')
-            # The old empty phase cannot claim that this new directory was removed.
-            self.assertFalse(poll(lambda: not self.row_paths('WARN_1'), timeout=2),
-                             fm.output()[-3000:])
-            moved = first + '.replacement'
-            os.rename(first, moved)
             self.assertTrue(poll(lambda: not self.row_paths('WARN_1'), timeout=70),
                             fm.output()[-3000:])
-            with open(os.path.join(moved, 'new-data'), 'rb') as handle:
+            self.assert_recording_present('WARN_2', second)
+            # The terminal intent proves the original rmdir, while the new
+            # directory at the public name remains untouched.
+            with open(replacement, 'rb') as handle:
                 self.assertEqual(handle.read(), b'keep')
 
     def test_failed_removal_keeps_its_rows_and_continues(self):
@@ -993,7 +987,13 @@ class TestRosbagFreeSpace(RetentionCase):
                       for line in fm.lines_between(0, index) if re.search(FAILED_REMOVAL, line)]
             self.assertEqual(failed, [warns[0]], fm.output()[-3000:])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
-            self.assertTrue(os.path.isdir(warns[0]))
+            private = os.path.join(os.path.dirname(warns[0]),
+                                   f'.ros2_medkit_removing_{os.geteuid()}')
+            isolated = [os.path.join(private, name, 'held')
+                        for name in os.listdir(private) if name.startswith('bag_')
+                        and os.path.isdir(os.path.join(private, name, 'held'))]
+            self.assertEqual(len(isolated), 1)
+            self.assertTrue(os.path.isfile(os.path.join(isolated[0], 'data')))
             self.assertFalse(self.client.get_rosbag('WARN_1').success)
             rid = os.path.basename(warns[0])
             self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
@@ -1012,26 +1012,23 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertGreaterEqual(fm.count_lines(retried_failure), 2, fm.output()[-3000:])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
-        # A replacement at the same path must survive retries after a partial unlink.
-        original = warns[0] + '.original'
-        os.rename(warns[0], original)
+        # A replacement at the public path must survive retries of the
+        # original, which is held in the private quarantine.
         os.mkdir(warns[0])
         replacement = os.path.join(warns[0], 'new-data')
         with open(replacement, 'wb') as handle:
             handle.write(b'keep')
-        with self.fm_run(**COMMON) as fm:
-            self.assertIsNotNone(fm.wait_line('recording directory changed'), fm.output()[-3000:])
+        with self.fm_run(without_permission_override=True, **COMMON):
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
             with open(replacement, 'rb') as handle:
                 self.assertEqual(handle.read(), b'keep')
 
-        os.rename(warns[0], warns[0] + '.replacement')
-        os.rename(original, warns[0])
-        os.chmod(held, 0o755)
+        os.chmod(isolated[0], 0o755)
         with self.fm_run(**COMMON) as fm:
             # No floor or sweep now. The database remembers the unfinished removal.
             self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
-            self.assert_recording_gone('WARN_1', warns[0])
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
             self.assert_recording_present('WARN_3', warns[2])
 
     def test_database_failure_stops_floor_before_hiding_other_recordings(self):

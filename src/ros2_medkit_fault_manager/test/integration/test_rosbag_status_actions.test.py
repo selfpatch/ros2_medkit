@@ -167,7 +167,13 @@ class TestRosbagStatusActions(RetentionCase):
                     listing = self.client.list_rosbags(all_recordings=True)
                     self.assertTrue(listing.success, listing.error_message)
                     self.assertNotIn(os.path.basename(path), listing.recording_ids)
-                os.chmod(child, 0o755)
+                private = os.path.join(os.path.dirname(path),
+                                       f'.ros2_medkit_removing_{os.geteuid()}')
+                isolated = [os.path.join(private, name, 'held')
+                            for name in os.listdir(private) if name.startswith('bag_')
+                            and os.path.isdir(os.path.join(private, name, 'held'))]
+                self.assertEqual(len(isolated), 1)
+                os.chmod(isolated[0], 0o755)
                 with self.fm_run() as fm:
                     self.assertTrue(poll(lambda: not self.row_paths('DETACHED')),
                                     fm.output()[-3000:])
@@ -615,6 +621,11 @@ class TestRosbagStatusActions(RetentionCase):
                         'CLEARED', 'ODD')
             listing = self.client.list_rosbags(all_recordings=True)
             self.assertEqual(list(listing.deletable), [True])
+            mark = fm.mark()
             deleted = self.client.delete_rosbag(recording_id, ['ODD'])
             self.assertTrue(deleted.success, deleted.error_message)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertNotIn(recording_id, listing.recording_ids)
+            removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
+            self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
             self.assertEqual(self.row_paths('ODD'), [])

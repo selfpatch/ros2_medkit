@@ -43,7 +43,8 @@ from ros2_medkit_msgs.srv import ReportFault
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    bag_dirs, dir_size, FM_NODE, KIB, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
+    bag_dirs, dir_size, FM_NODE, isolated_children, KIB, MESSAGE_SIZE, MIB, poll,
+    RetentionCase, rules,
     SERVICE_TIMEOUT_SEC, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARN, SIZE_SLACK,
     sqlite_exec, storage_bytes, Ticker,
 )
@@ -1092,24 +1093,29 @@ class TestRosbagQuota(RetentionCase):
             # fits the victim (1), PEND (2) and the next window (about 1), but not PEND twice.
             capped = {**params, 'snapshots.rosbag.max_bags_per_fault': 1,
                       'snapshots.rosbag.auto_cleanup': False}
-            with self.fm_run(**capped) as fm:
+            with self.fm_run(without_permission_override=True, **capped) as fm:
                 victim = self.record(fm, 'PEND', 1)
                 self.assertTrue(self.client.clear('PEND').success)
-                make_slow_to_remove(victim, VICTIM_FILES)
+                held = pathlib.Path(victim, 'held')
+                held.mkdir()
+                (held / 'data').write_bytes(b'x')
+                held.chmod(0o555)
                 mark = fm.mark()
                 self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND').accepted)
                 self.assertTrue(
                     poll(lambda: any(path != victim for path in self.row_paths('PEND'))),
                     fm.output()[-3000:])
-                # The row is stored, its victim is still being removed and PEND is not logged yet.
-                self.assertTrue(os.path.exists(victim), 'the victim was already removed')
+                # The victim is isolated but its pending row still costs quota.
+                self.assertIn(victim, self.row_paths('PEND'))
+                self.assertEqual(len(isolated_children(victim, 'held')), 1)
                 mark = fm.mark()
                 self.client.publish_bytes(1 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND_DROP').accepted)
                 done = fm.wait_line(r'Bag file completed: (\S*fault_PEND_DROP_\d+)', since=mark)
                 self.assertIsNotNone(done, fm.output()[-3000:])
                 self.assertEqual(fm.count_lines(r"Not recording fault 'PEND_DROP'", since=mark), 0)
+            isolated_children(victim, 'held')[0].chmod(0o755)
 
     def test_oversized_postroll_failed_discard_remains_pending(self):
         held = []
@@ -1134,7 +1140,9 @@ class TestRosbagQuota(RetentionCase):
             listing = self.client.list_rosbags(all_recordings=True)
             self.assertTrue(listing.success, listing.error_message)
             self.assertNotIn(os.path.basename(path), listing.recording_ids)
-        os.chmod(held[0], 0o755)
+        isolated = isolated_children(path, 'held')
+        self.assertEqual(len(isolated), 1)
+        isolated[0].chmod(0o755)
         with self.fm_run() as fm:
             self.assertTrue(poll(lambda: not self.row_paths('OVERSIZED')),
                             fm.output()[-3000:])
@@ -1160,8 +1168,8 @@ class TestRosbagQuota(RetentionCase):
             self.assertFalse(stored)
             self.assertEqual(self.row_paths('OVERSIZED'), [path])
 
-        original = path + '.original'
-        os.rename(path, original)
+        isolated = isolated_children(path, 'held')
+        self.assertEqual(len(isolated), 1)
         os.mkdir(path)
         pathlib.Path(path, 'sentinel').write_bytes(b'replacement')
         try:
@@ -1171,14 +1179,15 @@ class TestRosbagQuota(RetentionCase):
                 self.assertEqual(self.row_paths('OVERSIZED'), [path])
                 self.assertEqual(self.row_paths('FRESH'), [fresh])
                 self.assertEqual(pathlib.Path(path, 'sentinel').read_bytes(), b'replacement')
+            isolated[0].chmod(0o755)
+            with self.fm_run() as fm:
+                self.assertTrue(poll(lambda: not self.row_paths('OVERSIZED'), timeout=70),
+                                fm.output()[-3000:])
+                self.assertEqual(pathlib.Path(path, 'sentinel').read_bytes(), b'replacement')
         finally:
+            if isolated[0].exists():
+                isolated[0].chmod(0o755)
             shutil.rmtree(path)
-            os.rename(original, path)
-        os.chmod(held[0], 0o755)
-        with self.fm_run() as fm:
-            cleared = poll(lambda: not self.row_paths('OVERSIZED') and not os.path.exists(path),
-                           timeout=70)
-            self.assertTrue(cleared, fm.output()[-3000:])
 
     def test_open_check_counts_the_post_roll(self):
         """The estimate adds the post-fault window: a buffer that fits alone is refused."""

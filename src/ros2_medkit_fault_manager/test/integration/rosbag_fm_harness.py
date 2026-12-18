@@ -21,7 +21,9 @@ thread. A test waits on output lines or on polled service state, each with a dea
 
 import contextlib
 import ctypes
+import json
 import os
+import pathlib
 import re
 import shutil
 import signal
@@ -581,6 +583,19 @@ def bag_dirs(storage_path):
     return sorted(name for name in os.listdir(storage_path)
                   if not name.startswith('.ros2_medkit_removing_')
                   and os.path.isdir(os.path.join(storage_path, name)))
+
+
+def isolated_children(path, child):
+    """Find a child's path in a recording isolated for a pending removal."""
+    original = pathlib.Path(path)
+    private = original.parent / f'.ros2_medkit_removing_{os.geteuid()}'
+    found = []
+    for marker in private.glob('bag_*.intent'):
+        if json.loads(marker.read_text()).get('name') == original.name:
+            candidate = marker.with_suffix('') / child
+            if candidate.exists():
+                found.append(candidate)
+    return sorted(found)
 
 
 def storage_bytes(storage_path):

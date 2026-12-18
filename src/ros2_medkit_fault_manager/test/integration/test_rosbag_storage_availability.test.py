@@ -43,7 +43,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
     AGE_REMOVAL, AGE_SEC, base_params, create_store_marker, FaultManager, FLOOR_PASS, HEALING,
-    MESSAGE_SIZE, MIB, NS_PER_SEC, poll, RetentionCase, rules, SCALE, sqlite_exec,
+    isolated_children, MESSAGE_SIZE, MIB, NS_PER_SEC, poll, RetentionCase, rules, SCALE,
+    sqlite_exec,
     sqlite_store_ids,
     STORAGE_CODE,
     STORAGE_UNAVAILABLE, STORE_MARKER_PREFIX, store_markers, SWEEP_EVERY_SECOND, SWEEP_LINE,
@@ -1131,9 +1132,17 @@ class TestRosbagStorageAvailability(RetentionCase):
             with open(os.path.join(held, 'data'), 'wb') as stream:
                 stream.write(b'x')
             os.chmod(held, 0o555)
-            self.addCleanup(os.chmod, held, 0o755)
+
+            def release_held():
+                for root in (self.storage, self.storage + '.hidden'):
+                    pending = os.path.join(root, os.path.basename(pending_path))
+                    for child in isolated_children(pending, 'held'):
+                        child.chmod(0o755)
+            self.addCleanup(release_held)
             self.assertTrue(self.client.clear('NEW_A').success)
             self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            isolated = isolated_children(pending_path, 'held')
+            self.assertEqual(len(isolated), 1)
             os.rename(self.storage, self.storage + '.hidden')
             self.mount()
             self.assertTrue(self.client.get_rosbag('OLD').success)
@@ -1149,7 +1158,7 @@ class TestRosbagStorageAvailability(RetentionCase):
                     (pending_path,)).fetchall()
             self.assertEqual(len(pending), 1)
             self.assertNotEqual(pending[0][0], '')
-            self.assertTrue(os.path.isdir(pending_path))
+            self.assertEqual(len(isolated_children(pending_path, 'held')), 1)
             self.assertFalse(os.path.exists(current))
 
             mark = fm.mark()
@@ -1158,6 +1167,7 @@ class TestRosbagStorageAvailability(RetentionCase):
             refused = fm.wait_line("Not recording fault 'NEW_D'", since=mark)
             self.assertIsNotNone(refused, fm.output()[-3000:])
             self.assertEqual(self.row_paths('NEW_D'), [])
+            isolated_children(pending_path, 'held')[0].chmod(0o755)
 
     def test_quota_counts_every_recording_once_the_disk_is_back(self):
         # The call that finds the storage again: a listing of every recording, or a GetRosbag
@@ -1580,15 +1590,18 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertIsNotNone(fm.wait_line('awaits journal recovery after a failed discard',
                                               since=mark),
                                  fm.output()[-3000:])
-        held.chmod(0o700)
+        isolated = isolated_children(recoverable, 'held')
+        self.assertEqual(len(isolated), 1)
+        isolated[0].chmod(0o700)
         self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
-        hidden = blocked + '.hidden'
-        os.rename(blocked, hidden)
+        blocked_isolated = isolated_children(blocked, 'held')
+        self.assertEqual(len(blocked_isolated), 1)
+        hidden = blocked_isolated[0].parent
         with self.fm_run(**params) as fm:
             self.assertTrue(poll(lambda: not self.row_paths('RECOVERABLE') and
                                  not os.path.exists(recoverable), timeout=30), fm.output()[-3000:])
             self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
-            self.assertTrue(os.path.isdir(hidden))
+            self.assertTrue(hidden.is_dir())
 
     def test_returned_directory_runs_age_check_without_unrelated_floor_eviction(self):
         with self.fm_run() as fm:
@@ -2018,7 +2031,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             mark = fm.mark()
             deleted = self.client.delete_rosbag(recording_id, ['PROTECTED'])
             self.assertTrue(deleted.success, deleted.error_message)
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PROTECTED').success)
             removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
             self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
