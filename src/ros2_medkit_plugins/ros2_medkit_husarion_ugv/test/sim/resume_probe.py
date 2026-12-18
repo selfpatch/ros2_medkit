@@ -113,32 +113,29 @@ def main():
         return get(base + 'fault_report_counts').get(code, none)['passed']
 
     def wait_tick():
-        # Waits for a new PASSED request of the steady code and returns the tail code's count from
-        # the last relay read before it. The tail request comes later in the same tick, but the
-        # relay can take both in before the probe polls again (seen on jazzy): a count of the tail
-        # code taken after the steady code moved already holds this tick's request, and a wait for
-        # a new one then ends a whole report interval late.
-        poll_s = a.poll_s
+        # Waits for a new PASSED request of the steady code (the report tick) and then, with
+        # --tail-code, for the tail code's request of that tick. Returns the time and the steady
+        # count at the tick. The tail code's count is the one from the last relay read before the
+        # tick: the relay can take in both requests before the probe polls again (seen on jazzy),
+        # and a count taken after the tick then already holds this tick's tail request, so the
+        # wait would end a whole report interval late.
         codes = read_relay(a.relay)
         n0 = codes.get(a.steady_code, none)['passed']
-        tail0 = codes.get(a.tail_code, none)['passed'] if a.tail_code else 0
+        tail0 = codes.get(a.tail_code, none)['passed']
+        tick = None
         while True:
+            steady = codes.get(a.steady_code, none)['passed']
+            if tick is None and steady != n0:
+                tick = (time.monotonic(), steady)
+            tail = codes.get(a.tail_code, none)['passed']
+            if tick is not None and (not a.tail_code or tail > tail0):
+                return tick
+            if tick is None:
+                tail0 = tail
             if time.monotonic() > end:
-                raise SystemExit(f'no report tick seen for {a.steady_code}')
-            time.sleep(poll_s)  # nosemgrep: medkit-test-sleep -- relay poll, no test_utils here
-            codes = read_relay(a.relay)
-            if codes.get(a.steady_code, none)['passed'] != n0:
-                return tail0
-            if a.tail_code:
-                tail0 = codes.get(a.tail_code, none)['passed']
-
-    def wait_new(code, n0=None):
-        if n0 is None:
-            n0 = passed(code)
-        while passed(code) == n0:
-            if time.monotonic() > end:
-                raise SystemExit(f'no report tick seen for {code}')
+                raise SystemExit(f'no report tick seen for {a.steady_code} and {a.tail_code}')
             time.sleep(a.poll_s)
+            codes = read_relay(a.relay)
 
     # The reporter holds back the first PASSED calls of a code, so the plugin's count stays above
     # the relay's by a constant: the smallest difference seen while the relay is at rest.
@@ -168,11 +165,8 @@ def main():
                 last_change = now
             time.sleep(a.poll_s)
         if len(step) > 2 and step[2]:
-            tail0 = wait_tick()
-            res['steady_at_tick'] = passed(a.steady_code)
-            res['tick'] = time.monotonic() - t_event
-            if a.tail_code:
-                wait_new(a.tail_code, tail0)
+            tick_at, res['steady_at_tick'] = wait_tick()
+            res['tick'] = tick_at - t_event
             if a.quiet_s and not a.tail_code:
                 total = prefix_total()
                 quiet_since = time.monotonic()
