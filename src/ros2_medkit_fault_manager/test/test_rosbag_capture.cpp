@@ -1215,6 +1215,49 @@ TEST_F(RosbagCaptureTest, PendingMetadataReservesAPathWhoseDirectoryIsGone) {
   RosbagCapture::release_bag_path_claim(*claimed);
 }
 
+TEST_F(RosbagCaptureTest, PendingBacklogChecksOnlyEachClaimedPath) {
+  class CountingStorage : public InMemoryFaultStorage {
+   public:
+    ros2_medkit_fault_manager::RosbagInventory rosbag_inventory() const override {
+      ++inventory_reads;
+      return InMemoryFaultStorage::rosbag_inventory();
+    }
+    std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override {
+      ++pending_inventory_reads;
+      return InMemoryFaultStorage::get_pending_rosbag_removals();
+    }
+    std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override {
+      ++path_reads;
+      return InMemoryFaultStorage::get_pending_rosbag_removal(path);
+    }
+    mutable size_t inventory_reads{0};
+    mutable size_t pending_inventory_reads{0};
+    mutable size_t path_reads{0};
+  } storage;
+  constexpr int64_t kTimestampMs = 1785441426087;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  for (int attempt = 0; attempt < 25; ++attempt) {
+    RosbagFileInfo pending;
+    pending.fault_code = "BACKLOG";
+    pending.file_path = (temp_dir_ / ("fault_BACKLOG_" + std::to_string(kTimestampMs + attempt))).string();
+    pending.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(pending.file_path);
+    changes.pending_insert.push_back(pending);
+  }
+  storage.apply_rosbag_changes(changes);
+  storage.inventory_reads = 0;
+  storage.pending_inventory_reads = 0;
+  storage.path_reads = 0;
+
+  const auto claimed = RosbagCapture::claim_bag_path(temp_dir_.string(), "BACKLOG", kTimestampMs, &storage);
+  ASSERT_TRUE(claimed);
+  EXPECT_EQ(*claimed, (temp_dir_ / "fault_BACKLOG_1785441426112").string());
+  EXPECT_EQ(storage.inventory_reads, 0u);
+  EXPECT_EQ(storage.pending_inventory_reads, 0u);
+  EXPECT_EQ(storage.path_reads, 26u);
+  RosbagCapture::release_bag_path_claim(*claimed);
+}
+
 TEST_F(RosbagCaptureTest, UnstoredJournalReservesAPathWhoseDirectoryIsGone) {
   constexpr int64_t kTimestampMs = 1785441426087;
   const auto original = (temp_dir_ / "fault_UNSTORED_1785441426087").string();

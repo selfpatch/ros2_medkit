@@ -388,8 +388,7 @@ class FaultManagerCore {
   ClearOutcome clear_locked(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list_locked(const ListQuery & query);
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
-  FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, std::string>> & rosbag_paths,
-                         const std::function<bool(const RosbagFileInfo &)> & publishable);
+  FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, RosbagFileInfo>> & rosbag_rows);
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p code with @p severity unless @p code is inside its recapture cooldown.
   void capture_on_confirm(const std::string & code, uint8_t severity);

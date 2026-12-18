@@ -448,6 +448,10 @@ class TestRosbagQuota(RetentionCase):
             self.assertIsNotNone(pending)
             self.assertNotIn(pending[0], ('', 'pending'))
             self.assertGreaterEqual(pending[1], MIB)
+            self.assertIsNotNone(fm.wait_line(
+                r"Recording '.*' remains charged: directory is missing and "
+                r'removal cannot be confirmed',
+                since=mark), fm.output()[-3000:])
             self.assertEqual(fm.count_lines(
                 r"Auto-cleanup: deleted bag file for fault 'GONE_DIR'", since=mark), 0)
             removed = f'Recording removed: {os.path.basename(bag)} '

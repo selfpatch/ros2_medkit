@@ -589,13 +589,7 @@ bool retry_owns_progress(const std::string & retry, const std::string & persiste
   if (retry == "empty:" + persisted) {
     return true;
   }
-  // A missing phase may have lost its database reply after the old path
-  // disappeared. It can only advance an earlier directory phase, not an empty
-  // or other terminal phase.
-  if (retry.rfind("missing:", 0) != 0 || persisted.rfind("empty:", 0) == 0 || persisted.rfind("missing:", 0) == 0) {
-    return false;
-  }
-  return retry == "missing:" + persisted;
+  return false;
 }
 
 std::string journal_owner(FaultStorage & storage) {
@@ -658,13 +652,27 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker, int 
   const auto actual = std::filesystem::absolute(marker, marker_error);
   const auto fallback = std::filesystem::absolute(fallback_journal_path(result.row.file_path), fallback_error);
   const auto actual_name = actual.filename().string();
+  const auto same_parent = [](const std::filesystem::path & a, const std::filesystem::path & b) {
+    try {
+      const StorageDirectory first(a);
+      const StorageDirectory second(b);
+      return directory_id(first.fd()) == directory_id(second.fd());
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  const bool adjacent =
+      actual.filename() == expected.filename() && same_parent(actual.parent_path(), expected.parent_path());
+  const bool fallback_match =
+      actual.filename() == fallback.filename() && same_parent(actual.parent_path(), fallback.parent_path());
   const auto suffix_size = std::strlen(RetentionWorker::kUnstoredJournalSuffix);
   const bool isolated =
       actual_name.rfind(".ros2_medkit_unstored_cleanup_", 0) == 0 && actual_name.size() > suffix_size &&
       actual_name.compare(actual_name.size() - suffix_size, suffix_size, RetentionWorker::kUnstoredJournalSuffix) ==
           0 &&
-      (actual.parent_path() == expected.parent_path() || actual.parent_path() == fallback.parent_path());
-  if (journal_error || fallback_error || marker_error || (expected != actual && fallback != actual && !isolated) ||
+      (same_parent(actual.parent_path(), expected.parent_path()) ||
+       same_parent(actual.parent_path(), fallback.parent_path()));
+  if (journal_error || fallback_error || marker_error || (!adjacent && !fallback_match && !isolated) ||
       result.directory_id.empty() || result.owner_id.empty()) {
     throw std::runtime_error("unstored recording journal names a different path");
   }
@@ -748,10 +756,14 @@ void remove_unstored_journal(const std::string & path, const std::string & expec
 }
 
 void mark_unstored_journal_empty(const std::string & path, const std::string & expected_id,
-                                 const std::string & expected_owner) {
+                                 const std::string & expected_owner, bool allow_missing = false,
+                                 bool adjacent_possible = true) {
   bool fallback_marked = false;
   bool found = false;
   for (const auto & marker : journal_candidates(path)) {
+    if (!adjacent_possible && marker == unstored_journal_path(path)) {
+      continue;  // A pre-upgrade basename can be valid while its suffixed marker cannot exist.
+    }
     try {
       std::error_code ec;
       if (!std::filesystem::exists(marker, ec)) {
@@ -783,7 +795,7 @@ void mark_unstored_journal_empty(const std::string & path, const std::string & e
       }
     }
   }
-  if (!found) {
+  if (!found && !allow_missing) {
     throw std::runtime_error("unstored recording journal is missing before final removal");
   }
 }
@@ -973,6 +985,20 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
   }
   if (!emptied) {
     empty_directory(dir.get());
+    if (recording.reason == core::RemovalReason::kRetry) {
+      // The public name can acquire new children as soon as traversal ends.
+      // Preserve this phase in a journal before a failed database write can
+      // leave an earlier identity as the only durable retry instruction.
+      errno = 0;
+      const long name_limit = ::fpathconf(base, _PC_NAME_MAX);
+      if (name_limit < 0 && errno != 0) {
+        throw std::system_error(errno, std::generic_category());
+      }
+      const bool adjacent_possible =
+          name_limit < 0 ||
+          name.size() + std::strlen(RetentionWorker::kUnstoredJournalSuffix) <= static_cast<size_t>(name_limit);
+      mark_unstored_journal_empty(path, id, owner_id, true, adjacent_possible);
+    }
     progress = "empty:" + id;
     storage.set_rosbag_removal_progress(path, progress);
   }
@@ -1199,31 +1225,25 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root, bo
     // The old root can be temporarily absent. Its writer and pending identities
     // still decide whether this worker must wait for it.
   }
-  std::vector<RosbagFileInfo> pending;
-  std::vector<RosbagFileInfo> live_rows;
+  RosbagInventory inventory;
   bool pending_known = false;
   bool live_known = false;
   try {
-    pending = storage_->get_pending_rosbag_removals();
+    inventory = storage_->rosbag_inventory();
     pending_known = true;
-  } catch (const std::exception &) {
-    // Keep held roots until the database can prove that no charge needs them.
-  }
-  try {
-    live_rows = storage_->get_all_rosbag_files();
     live_known = true;
   } catch (const std::exception &) {
-    // An unconfirmed live row cannot authorize a new capture on a bare mount.
+    // An unconfirmed inventory cannot authorize a new capture on a bare mount.
   }
   std::unordered_set<std::string> live_paths;
   std::unordered_map<std::string, std::string> pending_by_path;
   if (live_known) {
-    for (const auto & row : live_rows) {
+    for (const auto & row : inventory.live) {
       live_paths.insert(row.file_path);
     }
   }
   if (pending_known) {
-    for (const auto & row : pending) {
+    for (const auto & row : inventory.pending) {
       pending_by_path.emplace(row.file_path, row.removal_progress);
     }
   }
@@ -1253,21 +1273,22 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root, bo
           return !stored && !staged;
         });
     bool unbound_pending = false;
-    const bool charged = std::any_of(pending.begin(), pending.end(), [&](const RosbagFileInfo & row) {
-      try {
-        if (capture_root_key(recording_path(row.file_path).parent_path()) != root_path) {
-          return false;
-        }
-      } catch (const std::exception &) {
-        return false;
-      }
-      const auto & progress = row.removal_progress;
-      if (progress.empty()) {
-        unbound_pending = true;
-      }
-      return progress.empty() || progress.rfind(prefix, 0) == 0 || progress.rfind("empty:" + prefix, 0) == 0 ||
-             progress.rfind("missing:" + prefix, 0) == 0;
-    });
+    const bool charged =
+        std::any_of(inventory.pending.begin(), inventory.pending.end(), [&](const RosbagFileInfo & row) {
+          try {
+            if (capture_root_key(recording_path(row.file_path).parent_path()) != root_path) {
+              return false;
+            }
+          } catch (const std::exception &) {
+            return false;
+          }
+          const auto & progress = row.removal_progress;
+          if (progress.empty()) {
+            unbound_pending = true;
+          }
+          return progress.empty() || progress.rfind(prefix, 0) == 0 || progress.rfind("empty:" + prefix, 0) == 0 ||
+                 progress.rfind("missing:" + prefix, 0) == 0;
+        });
     if (pending_known && !live && !charged) {
       ::close(it->fd);
       it = captures.erase(it);
@@ -1545,10 +1566,8 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
       }
     } catch (const RosbagCommitInDoubt &) {
       try {
-        const auto pending = storage_->get_pending_rosbag_removals();
-        if (std::none_of(pending.begin(), pending.end(), [&](const RosbagFileInfo & current) {
-              return current.file_path == row.file_path && current.removal_progress == bound.removal_progress;
-            })) {
+        const auto pending = storage_->get_pending_rosbag_removal(row.file_path);
+        if (!pending || pending->removal_progress != bound.removal_progress) {
           return hold_unconfirmed();
         }
       } catch (const std::exception &) {
@@ -1610,12 +1629,9 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
   try {
     remove_unstored_journal(row.file_path, bound.removal_progress, journal_owner_id(),
                             journal_cleanup_before_isolation_for_test_);
-    for (const auto & current : storage_->get_pending_rosbag_removals()) {
-      if (current.file_path == row.file_path) {
-        finish_removal(
-            {current.file_path, current.recording_id, core::RemovalReason::kRetry, current.removal_progress});
-        break;
-      }
+    if (const auto current = storage_->get_pending_rosbag_removal(row.file_path)) {
+      finish_removal(
+          {current->file_path, current->recording_id, core::RemovalReason::kRetry, current->removal_progress});
     }
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
@@ -1783,21 +1799,16 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
             throw std::system_error(errno, std::generic_category());
           }
           if (!isolated) {
-            const auto pending_before_cleanup = storage_->get_pending_rosbag_removals();
-            const bool completed_pending = std::any_of(
-                pending_before_cleanup.begin(), pending_before_cleanup.end(), [&](const RosbagFileInfo & current) {
-                  return current.file_path == journal.row.file_path &&
-                         current.removal_progress == "empty:" + journal.directory_id;
-                });
+            const auto pending_before_cleanup = storage_->get_pending_rosbag_removal(journal.row.file_path);
+            const bool completed_pending =
+                pending_before_cleanup && pending_before_cleanup->removal_progress == "empty:" + journal.directory_id;
             if (!journal.emptied && !completed_pending) {
-              const auto charged = std::find_if(
-                  pending_before_cleanup.begin(), pending_before_cleanup.end(), [&](const RosbagFileInfo & current) {
-                    return current.file_path == journal.row.file_path &&
-                           current.recording_id == journal.row.recording_id &&
-                           (current.removal_progress.empty() || current.removal_progress == journal.directory_id);
-                  });
-              if (charged != pending_before_cleanup.end()) {
-                if (charged->removal_progress.empty()) {
+              const bool charged = pending_before_cleanup &&
+                                   pending_before_cleanup->recording_id == journal.row.recording_id &&
+                                   (pending_before_cleanup->removal_progress.empty() ||
+                                    pending_before_cleanup->removal_progress == journal.directory_id);
+              if (charged) {
+                if (pending_before_cleanup->removal_progress.empty()) {
                   storage_->set_rosbag_removal_progress(journal.row.file_path, journal.directory_id);
                 }
                 schedule_retry({journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry,
@@ -1818,14 +1829,10 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
               // A previous retry may have removed the bound directory while the
               // marker was obstructed. Clearing the restored marker completes
               // that handoff, so retire its already-emptied charge now.
-              for (const auto & current : storage_->get_pending_rosbag_removals()) {
-                if (current.file_path != journal.row.file_path ||
-                    current.removal_progress != "empty:" + journal.directory_id) {
-                  continue;
-                }
-                finish_removal(
-                    {current.file_path, current.recording_id, core::RemovalReason::kRetry, current.removal_progress});
-                break;
+              const auto current = storage_->get_pending_rosbag_removal(journal.row.file_path);
+              if (current && current->removal_progress == "empty:" + journal.directory_id) {
+                finish_removal({current->file_path, current->recording_id, core::RemovalReason::kRetry,
+                                current->removal_progress});
               }
             } catch (const std::exception & e) {
               marker_cleanup_pending = true;
@@ -1839,12 +1846,9 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           throw std::runtime_error("recording was replaced since journal was written");
         }
 
-        const auto pending = storage_->get_pending_rosbag_removals();
-        const auto known = std::find_if(pending.begin(), pending.end(), [&](const RosbagFileInfo & row) {
-          return row.file_path == journal.row.file_path;
-        });
+        const auto known = storage_->get_pending_rosbag_removal(journal.row.file_path);
         std::string progress;
-        if (known != pending.end()) {
+        if (known) {
           progress = known->removal_progress;
           if (!progress.empty() && progress != journal.directory_id && progress != "empty:" + journal.directory_id) {
             throw std::runtime_error("pending recording identity differs from journal");
@@ -1893,12 +1897,9 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         try {
           remove_unstored_journal(journal.row.file_path, journal.directory_id, journal.owner_id,
                                   journal_cleanup_before_isolation_for_test_, marker);
-          for (const auto & current : storage_->get_pending_rosbag_removals()) {
-            if (current.file_path != journal.row.file_path) {
-              continue;
-            }
-            core::FreedRecording final{current.file_path, current.recording_id, core::RemovalReason::kRetry,
-                                       current.removal_progress};
+          if (const auto current = storage_->get_pending_rosbag_removal(journal.row.file_path)) {
+            core::FreedRecording final{current->file_path, current->recording_id, core::RemovalReason::kRetry,
+                                       current->removal_progress};
             bool completed_retry = false;
             if (!removed) {
               std::lock_guard<std::mutex> lock(mutex_);
@@ -1912,7 +1913,6 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
               // admission or the next queued store reads the inventory.
               finish_removal(final);
             }
-            break;
           }
         } catch (const std::exception & e) {
           marker_cleanup_pending = true;
@@ -1940,7 +1940,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
                 progress = journal.emptied ? "empty:" + identity : identity;
                 storage_->set_rosbag_removal_progress(journal.row.file_path, progress);
               }
-              if (progress == identity || progress == "empty:" + identity || progress == "missing:" + identity) {
+              if (progress == identity || progress == "empty:" + identity) {
                 if (!has_removal_retry(journal.row.file_path, progress)) {
                   schedule_retry(
                       {journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry, progress}, false);
@@ -2435,9 +2435,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
         // database. Keep the worker's more advanced phase on that same parent:
         // downgrading empty to a directory identity would recurse into files
         // created after the first traversal.
-        if (current.removal_progress != "empty:" + saved->removal_progress &&
-            !(current.removal_progress.rfind("missing:", 0) == 0 &&
-              retry_owns_progress(current.removal_progress, saved->removal_progress))) {
+        if (current.removal_progress != "empty:" + saved->removal_progress) {
           current.removal_progress = saved->removal_progress;
         }
       }
@@ -2474,6 +2472,9 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   if (pending && !removed && current.removal_progress.rfind("empty:", 0) != 0) {
     // A vanished public name is not proof that its bound directory was
     // deleted. Keep the pending charge, and retry once the original returns.
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+               "Recording '%s' remains charged: directory is missing and removal cannot be confirmed (%s)",
+               recording.path.c_str(), removal_reason_name(recording.reason));
     if (!current.removal_progress.empty() && current.removal_progress.rfind("missing:", 0) != 0) {
       schedule_retry(current, false);
     }

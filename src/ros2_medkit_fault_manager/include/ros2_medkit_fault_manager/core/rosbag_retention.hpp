@@ -129,6 +129,8 @@ struct RemovalOutcome {
 struct SpaceScope {
   /// The recording the pass runs for: deleted only when no other candidate is left. Empty: none.
   std::string own_recording_id;
+  /// Exact directory of the recording. IDs are basenames and can collide across storage roots.
+  std::string own_path;
   /// created_at_ns of own_recording_id. A recording created at or after it, at the priority of
   /// own_recording_id, is left to its own pass.
   int64_t own_created_at_ns{0};
@@ -490,8 +492,8 @@ class RosbagRetention {
   /// The priority of a stored recording under @p state: the highest priority of the faults it is linked to.
   /// Unset when no row names it. Expects mutex_ held.
   /// @throws a failure of a read
-  std::optional<int64_t> stored_recording_priority(const RetentionPolicyState & state,
-                                                   const std::string & recording_id);
+  std::optional<int64_t> stored_recording_priority(const RetentionPolicyState & state, const std::string & recording_id,
+                                                   const std::string & path = "");
 
   /// The recordings the floor may delete at @p priority_limit within @p scope, in eviction order. Counts the
   /// protected rows left out in @p skipped. Expects mutex_ held.

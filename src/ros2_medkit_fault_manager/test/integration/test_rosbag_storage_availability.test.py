@@ -141,6 +141,61 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(served.success, served.error_message)
             self.assertEqual(served.file_path, path)
 
+    def test_visible_unverified_bag_still_obeys_clear_delete(self):
+        with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_clear_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'TO_CLEAR' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('TO_CLEAR').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
+                                 fm.output()[-3000:])
+            path = self.row_paths('TO_CLEAR')[0]
+            self.assertTrue(os.path.isdir(path))
+            retry_mark = fm.mark()
+            self.assertIsNotNone(fm.wait_line('publication recovery will retry', since=retry_mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(self.client.clear('TO_CLEAR').success)
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_clear_publication')
+
+            def resolved():
+                with sqlite3.connect(self.db) as conn:
+                    result = conn.execute('SELECT publication_verified FROM rosbag_files '
+                                          "WHERE fault_code = 'TO_CLEAR'").fetchone()
+                return result is None or result == (1,)
+
+            self.assertTrue(poll(resolved, timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('TO_CLEAR'), [], fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('TO_CLEAR').success)
+
+    def test_visible_unverified_bag_counts_toward_one_recording_cap(self):
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1}) as fm:
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_cap_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'CAPPED' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('CAPPED').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
+                                 fm.output()[-3000:])
+            first = self.row_paths('CAPPED')[0]
+            self.assertTrue(self.client.clear('CAPPED').success)
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('CAPPED').accepted)
+            self.assertTrue(poll(lambda: len(self.row_paths('CAPPED')) == 1 and
+                                 self.row_paths('CAPPED')[0] != first, timeout=30),
+                            fm.output()[-3000:])
+            second = self.row_paths('CAPPED')[0]
+            self.assertNotEqual(first, second)
+            self.assertTrue(poll(lambda: self.row_paths('CAPPED') == [second] and
+                                 not os.path.exists(first),
+                                 timeout=30), fm.output()[-3000:])
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_cap_publication')
+            self.assertTrue(poll(lambda: self.client.get_rosbag('CAPPED').success,
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('CAPPED'), [second])
+
     def test_missing_unverified_bag_does_not_block_other_quota_cleanup(self):
         with self.fm_run() as fm:
             missing = self.record(fm, 'UNVERIFIED', 2)
@@ -1379,6 +1434,35 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
                                  timeout=30), fm.output()[-3000:])
             self.assertIsNotNone(fm.wait_line(FREE_REMOVAL, since=mark), fm.output()[-3000:])
+
+    def test_recovered_floor_uses_path_when_two_roots_share_basename(self):
+        with self.fm_run() as fm:
+            old_high = self.record(fm, 'HIGH', 1)
+        self.storage = os.path.join(os.path.dirname(self.db), 'new_bags')
+        with self.fm_run() as fm:
+            mid = self.record(fm, 'MID', 1)
+            low = self.record(fm, 'LOW', 1)
+        namesake = os.path.join(self.storage, os.path.basename(old_high))
+        os.rename(low, namesake)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET file_path = ?, recording_id = ?, '
+                    'publication_verified = 0 WHERE file_path = ?',
+                    namesake, os.path.basename(old_high), low)
+        capacity = os.path.join(os.path.dirname(self.db), 'capacity_namesake')
+        with open(capacity, 'w') as handle:
+            handle.write(f'{FLOOR_MB * MIB + 3 * MIB // 2}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.HIGH.priority': 100,
+                           'fault_codes.MID.priority': 50,
+                           'fault_codes.LOW.priority': 5})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('LOW') and
+                                 not os.path.exists(namesake),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('MID'), [mid])
+            self.assertEqual(self.row_paths('HIGH'), [old_high])
+            self.assertTrue(os.path.isdir(mid))
+            self.assertTrue(os.path.isdir(old_high))
 
     def test_replaced_verified_bag_does_not_flip_a_marked_store_fault(self):
         with self.fm_run() as fm:

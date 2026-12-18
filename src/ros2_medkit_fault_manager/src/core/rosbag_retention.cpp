@@ -936,10 +936,13 @@ int64_t RosbagRetention::recording_priority(const std::string & recording_id) {
 }
 
 std::optional<int64_t> RosbagRetention::stored_recording_priority(const RetentionPolicyState & state,
-                                                                  const std::string & recording_id) {
+                                                                  const std::string & recording_id,
+                                                                  const std::string & path) {
   std::vector<std::string> codes;
   for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
-    codes.push_back(row.fault_code);
+    if (path.empty() || row.file_path == path) {
+      codes.push_back(row.fault_code);
+    }
   }
   if (codes.empty()) {
     return std::nullopt;
@@ -1402,11 +1405,7 @@ RemovalOutcome RosbagRetention::quarantine_displaced(const std::string & path) {
     throw std::runtime_error("displaced recording has no consistent saved directory identity");
   }
   changes.bound_removals.emplace(path, rows.front().directory_identity);
-  auto outcome = remove(rows, changes, RemovalReason::kRetry);
-  for (auto & job : outcome.unlink_paths) {
-    job.removal_progress = rows.front().directory_identity;
-  }
-  return outcome;
+  return remove(rows, changes, RemovalReason::kRetry);
 }
 
 RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string> & recording_ids) {
@@ -1630,7 +1629,8 @@ std::vector<RosbagRetention::SpaceCandidate> RosbagRetention::space_candidates(c
     }
     // A recording created at or after the pass's own one, at the pass's priority, is left to its own
     // pass. One of a lower priority stays a candidate, so the own recording never goes before it.
-    const bool own = entry.candidate.recording_id == scope.own_recording_id;
+    const bool own = scope.own_path.empty() ? entry.candidate.recording_id == scope.own_recording_id
+                                            : entry.candidate.path == scope.own_path;
     const bool later =
         !scope.own_recording_id.empty() && !own && entry.candidate.created_at_ns >= scope.own_created_at_ns;
     if (later && entry.rank.priority >= priority_limit) {
@@ -1662,7 +1662,7 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
   try {
     std::optional<int64_t> limit = std::numeric_limits<int64_t>::max();
     if (!scope.own_recording_id.empty()) {
-      limit = stored_recording_priority(*state, scope.own_recording_id);
+      limit = stored_recording_priority(*state, scope.own_recording_id, scope.own_path);
     }
     if (!limit) {
       step.result = SpaceStep::Result::kOwnGone;
@@ -1686,7 +1686,7 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
     return step;
   }
   auto chosen = std::find_if(candidates.begin(), candidates.end(), [&scope](const auto & c) {
-    return c.recording_id != scope.own_recording_id;
+    return scope.own_path.empty() ? c.recording_id != scope.own_recording_id : c.path != scope.own_path;
   });
   if (chosen == candidates.end()) {
     chosen = candidates.begin();  // the pass's own recording is the only candidate left

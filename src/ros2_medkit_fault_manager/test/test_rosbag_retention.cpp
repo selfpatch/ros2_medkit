@@ -1194,6 +1194,32 @@ TEST_F(RosbagRetentionStore, FloorStepDecidesWithOnePolicy) {
   EXPECT_NE(rows.front().recording_id, removed);
 }
 
+TEST_F(RosbagRetentionStore, FloorStepUsesTheOwningPathWhenBasenamesCollide) {
+  InMemoryFaultStorage storage;
+  for (const auto * code : {"HIGH", "LOW", "MID"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "floor", "/node", 1000, DebounceConfig{});
+  }
+  auto high = row("HIGH", "fault_SHARED_1", 1000);
+  auto low = row("LOW", "fault_SHARED_1", 2000);
+  auto mid = row("MID", "fault_MID_3", 1500);
+  high.file_path = (dir_ / "old_root/fault_SHARED_1").string();
+  low.file_path = (dir_ / "new_root/fault_SHARED_1").string();
+  mid.file_path = (dir_ / "new_root/fault_MID_3").string();
+  seed_rosbag_rows(storage, {high, low, mid});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_priorities({{"HIGH", 100}, {"LOW", 5}, {"MID", 50}}));
+
+  SpaceScope scope;
+  scope.own_recording_id = low.recording_id;
+  scope.own_path = low.file_path;
+  scope.own_created_at_ns = low.created_at_ns;
+  const auto step = retention.evict_one_for_space(scope);
+  ASSERT_EQ(step.result, SpaceStep::Result::kRemoved);
+  ASSERT_TRUE(step.recording);
+  EXPECT_EQ(step.recording->path, low.file_path);
+  EXPECT_EQ(storage.get_rosbag_files("MID").size(), 1u) << "a priority-5 recovery cannot evict a priority-50 recording";
+}
+
 TEST_F(RosbagRetentionStore, FloorStepEndsWhenItsOwnRecordingIsGone) {
   // In process: a clear that removes the rows of a pass's own recording before its next step cannot be ordered in a
   // real fault manager.
@@ -1791,6 +1817,34 @@ TEST_F(RosbagRetentionStore, JournalEmptyPhaseFromFailedProgressWriteSurvivesRes
   }
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, InitialJournalDiscardKeepsEmptyPhaseAcrossRestart) {
+  RecoveringUnstoredStorage storage;
+  storage.fail_stage = false;
+  storage.fail_empty_once = true;
+  const auto path = (dir_ / "initial_discard_empty_phase").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  const auto row = unstored_row(path, "INITIAL_EMPTY_PHASE");
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(first.remember_directory(path, true));
+    EXPECT_EQ(first.discard_unstored_recording(row), RetentionWorker::UnstoredRemoval::kPending);
+  }
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+  std::ofstream(std::filesystem::path(path) / "fresh") << "keep";
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  std::vector<std::filesystem::path> fresh_paths;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(dir_)) {
+    if (entry.path().filename() == "fresh") {
+      fresh_paths.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(fresh_paths.size(), 1u);
+  EXPECT_EQ(read_file_text(fresh_paths.front()), "keep");
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, PartialWriterCleanupKeepsItsPendingChargeAcrossRestart) {
@@ -2554,7 +2608,11 @@ TEST_F(RosbagRetentionStore, UncertainPendingCommitHasRestartRecoveryOwner) {
   for (const bool committed : {false, true}) {
     UncertainPendingStorage storage;
     storage.committed = committed;
-    const auto path = (dir_ / (committed ? "uncertain_committed" : "uncertain_aborted")).string();
+    const auto actual_root = dir_ / (committed ? "committed_root" : "aborted_root");
+    const auto alias_root = dir_ / (committed ? "committed_alias" : "aborted_alias");
+    std::filesystem::create_directory(actual_root);
+    std::filesystem::create_directory_symlink(actual_root, alias_root);
+    const auto path = (alias_root / (committed ? "uncertain_committed" : "uncertain_aborted")).string();
     std::filesystem::create_directory(path);
     std::ofstream(std::filesystem::path(path) / "old") << "keep";
     {
@@ -2566,9 +2624,11 @@ TEST_F(RosbagRetentionStore, UncertainPendingCommitHasRestartRecoveryOwner) {
     EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix))
         << "uncertain COMMIT needs a durable owner before restart";
     RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-    EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+    EXPECT_TRUE(restarted.recover_unstored(actual_root.string()));
     EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_FALSE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
     EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+    EXPECT_FALSE(restarted.has_displaced_capture(actual_root.string()));
   }
 }
 

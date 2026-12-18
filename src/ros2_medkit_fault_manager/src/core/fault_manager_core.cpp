@@ -142,16 +142,40 @@ ListOutcome FaultManagerCore::list(const ListQuery & query) {
 
 FaultDetail FaultManagerCore::get(const std::string & code,
                                   const std::function<bool(const RosbagFileInfo &)> & publishable) {
-  std::vector<std::pair<size_t, std::string>> rosbag_paths;
+  std::vector<std::pair<size_t, RosbagFileInfo>> rosbag_rows;
   FaultDetail detail;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    detail = get_locked(code, rosbag_paths, publishable);
+    detail = get_locked(code, rosbag_rows);
   }
-  // Reads metadata.yaml per recording; outside the lock so fault reports do not wait on disk.
-  for (const auto & [index, path] : rosbag_paths) {
-    auto & entry = detail.snapshots[index];
-    entry.size_bytes = rosbag_served_bytes(path, entry.size_bytes);
+  // Publication checks and metadata reads may access a slow volume. Neither holds the core mutex.
+  std::vector<bool> hidden(detail.snapshots.size(), false);
+  try {
+    for (const auto & [index, row] : rosbag_rows) {
+      if (publishable && !publishable(row)) {
+        hidden[index] = true;
+      }
+    }
+  } catch (const FaultStorage::IgnorableConnectionException & e) {
+    logf(log_, LogLevel::kWarn, config_.logger_name, "Failed to connect with the fault storage server: %s", e.what());
+    detail.success = false;
+    detail.error_message = storage_unavailable(e);
+    return detail;
+  }
+  size_t index = 0;
+  detail.snapshots.erase(std::remove_if(detail.snapshots.begin(), detail.snapshots.end(),
+                                        [&hidden, &index](const auto &) {
+                                          return hidden[index++];
+                                        }),
+                         detail.snapshots.end());
+  for (auto & entry : detail.snapshots) {
+    if (entry.type == kSnapshotRosbag) {
+      entry.size_bytes = rosbag_served_bytes(entry.rosbag_file_path, entry.size_bytes);
+    }
+  }
+  if (detail.success) {
+    logf(log_, LogLevel::kDebug, config_.logger_name, "GetFault returned fault '%s' with %zu snapshots", code.c_str(),
+         detail.snapshots.size());
   }
   return detail;
 }
@@ -929,8 +953,7 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
 }
 
 FaultDetail FaultManagerCore::get_locked(const std::string & code,
-                                         std::vector<std::pair<size_t, std::string>> & rosbag_paths,
-                                         const std::function<bool(const RosbagFileInfo &)> & publishable) {
+                                         std::vector<std::pair<size_t, RosbagFileInfo>> & rosbag_rows) {
   const std::string & logger = config_.logger_name;
   FaultDetail detail;
   logf(log_, LogLevel::kDebug, logger, "GetFault request for: %s", code.c_str());
@@ -1012,12 +1035,9 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   // One entry per recording, newest first. A fault that keeps re-confirming leaves a
   // trail of black boxes, and every one of them needs its own addressable id here -
   // this list is the only place the fault itself advertises them.
-  std::vector<std::pair<size_t, std::string>> paths;
+  std::vector<std::pair<size_t, RosbagFileInfo>> rows;
   try {
     for (const auto & rosbag_info : storage_->get_rosbag_files(code)) {
-      if (publishable && !publishable(rosbag_info)) {
-        continue;
-      }
       SnapshotEntry rosbag_snapshot;
       rosbag_snapshot.type = kSnapshotRosbag;
       rosbag_snapshot.name = "rosbag_" + rosbag_info.recording_id;
@@ -1031,16 +1051,14 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
       rosbag_snapshot.duration_sec = rosbag_info.duration_sec;
       rosbag_snapshot.format = rosbag_info.format;
       rosbag_snapshot.captured_at_ns = rosbag_info.created_at_ns;
-      paths.emplace_back(detail.snapshots.size(), rosbag_info.file_path);
+      rows.emplace_back(detail.snapshots.size(), rosbag_info);
       detail.snapshots.push_back(rosbag_snapshot);
     }
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     return unavailable(e);
   }
-  rosbag_paths = std::move(paths);
+  rosbag_rows = std::move(rows);
 
-  logf(log_, LogLevel::kDebug, logger, "GetFault returned fault '%s' with %zu snapshots", code.c_str(),
-       detail.snapshots.size());
   return detail;
 }
 

@@ -1768,12 +1768,11 @@ std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & bas
         if (storage) {
           const auto id = rosbag_recording_id(candidate);
           const auto live = storage->get_rosbag_files_by_recording(id);
-          const auto pending = storage->get_pending_rosbag_removals();
           const auto names_path = [&candidate](const RosbagFileInfo & row) {
             return row.file_path == candidate;
           };
           reserved = std::any_of(live.begin(), live.end(), names_path) ||
-                     std::any_of(pending.begin(), pending.end(), names_path);
+                     storage->get_pending_rosbag_removal(candidate).has_value();
         }
         const auto marker = std::filesystem::symlink_status(candidate + RetentionWorker::kUnstoredJournalSuffix, ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
@@ -2061,7 +2060,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // A failed quota leaves the rows stored, so the bag stays: the retention has logged it. A store whose cap
   // removed every new row kept nothing, and has no pass of its own.
   if (outcome.new_rows_stored) {
-    post_floor_pass(rosbag_recording_id(bag_path), created_at_ns);
+    post_floor_pass(rosbag_recording_id(bag_path), created_at_ns, bag_path);
   }
   return true;
 }
@@ -2071,13 +2070,13 @@ uint64_t RosbagCapture::floor_bytes() const {
   return state->policy ? mib_to_bytes(static_cast<uint64_t>(state->policy->min_free_disk_mb())) : uint64_t{0};
 }
 
-void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns) {
+void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns, const std::string & path) {
   if (floor_bytes() == 0) {
     return;
   }
   // The worker is drained before this capture is destroyed (see the constructor).
-  retention_worker_->post("floor", [this, recording_id, created_at_ns]() {
-    run_floor_pass(recording_id, created_at_ns);
+  retention_worker_->post("floor", [this, recording_id, created_at_ns, path]() {
+    run_floor_pass(recording_id, created_at_ns, path);
   });
 }
 
@@ -2197,7 +2196,8 @@ std::optional<RosbagCapture::FreeSpace> RosbagCapture::measure_free_space() cons
   return FreeSpace{static_cast<uint64_t>(space.available), saturated_int64(static_cast<uint64_t>(space.free))};
 }
 
-bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns) {
+bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns,
+                                   const std::string & new_path) {
   uint64_t floor = floor_bytes();
   if (floor == 0) {
     return true;
@@ -2208,6 +2208,7 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
   bool storage_failed = false;
   core::SpaceScope scope;
   scope.own_recording_id = new_recording_id;
+  scope.own_path = new_path;
   scope.own_created_at_ns = new_created_at_ns;
   auto space = measure_free_space();
   // Read at each step: a runtime change of min_free_disk_mb applies to the next step of this pass.
@@ -2248,7 +2249,7 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     }
     const auto & freed = step.recording;
     const bool gone = freed && scope.missing_paths.count(freed->path) != 0;
-    const bool own = freed && freed->recording_id == new_recording_id;
+    const bool own = freed && (new_path.empty() ? freed->recording_id == new_recording_id : freed->path == new_path);
     const size_t bytes = own ? calculate_bag_size(freed->path) : 0;
     if (freed && !gone && !retention_worker_->remove_recording(*freed, !own)) {
       // A partial unlink may have freed enough. The pending links hide this path from the

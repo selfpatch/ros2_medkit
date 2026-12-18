@@ -180,7 +180,8 @@ class RosbagCapture {
   /// and with one WARN when it stops below the floor because nothing is left to delete. That WARN is logged once;
   /// it is logged again only after a pass met the floor. Does nothing when the floor is off. False when a step
   /// failed in the storage or the free space could not be read.
-  bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns);
+  bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns,
+                      const std::string & new_path = "");
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -362,7 +363,7 @@ class RosbagCapture {
 
   /// After a stored recording created at @p created_at_ns: post a floor pass for it to the retention
   /// worker. Each step reads its priority.
-  void post_floor_pass(const std::string & recording_id, int64_t created_at_ns);
+  void post_floor_pass(const std::string & recording_id, int64_t created_at_ns, const std::string & path);
 
   /// The floor in bytes from the policy snapshot the retention publishes now. 0 = off, also without
   /// valid rules.

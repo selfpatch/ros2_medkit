@@ -1736,7 +1736,7 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
           if (!storage_->verify_rosbag_publication(row.file_path, row.directory_identity)) {
             publication_retry_requested_.store(true);
           } else {
-            publication_floor_pending_.emplace(row.recording_id, row.created_at_ns);
+            publication_floor_pending_.emplace(row.recording_id, row.created_at_ns, row.file_path);
           }
         } else {
           auto quarantine = rosbag_retention_->quarantine_displaced(row.file_path);
@@ -1759,9 +1759,9 @@ void FaultManagerNode::post_publication_floor_passes() {
     return;
   }
   auto capture = rosbag_capture_;
-  for (const auto & [recording_id, created_at_ns] : publication_floor_pending_) {
-    retention_worker_->post("publication recovery floor", [capture, recording_id, created_at_ns]() {
-      capture->run_floor_pass(recording_id, created_at_ns);
+  for (const auto & [recording_id, created_at_ns, path] : publication_floor_pending_) {
+    retention_worker_->post("publication recovery floor", [capture, recording_id, created_at_ns, path]() {
+      capture->run_floor_pass(recording_id, created_at_ns, path);
     });
   }
   publication_floor_pending_.clear();
@@ -1859,6 +1859,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   std::set<std::string> found_live_paths;
   std::unordered_set<std::string> displaced_live_paths;
   std::unordered_set<std::string> outside_quota_live;
+  std::unordered_set<std::string> unverified_held_paths;
   std::vector<std::string> missing;         // paths proven gone
   std::vector<std::string> not_found;       // paths gone or not looked up
   std::vector<std::string> not_found_live;  // only live rows need retention protection
@@ -1874,9 +1875,17 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       // must not hold up the whole store's inventory or other eligible bags.
       // Reconciliation has already tried the found case above.
       not_found.push_back(path);
-      not_found_live.push_back(path);
-      if (lookup == DirectoryLookup::kMissing) {
-        outside_quota_live.insert(path);
+      const auto identity = live_identity_by_path.find(path);
+      const bool visible = lookup == DirectoryLookup::kFound && identity != live_identity_by_path.end() &&
+                           RetentionWorker::live_directory_matches(path, identity->second) == true;
+      // Publication keeps this row out of service responses by its own flag.
+      // A visible, bound directory still obeys clear, heal, cap and age rules.
+      if (!visible) {
+        not_found_live.push_back(path);
+        unverified_held_paths.insert(path);
+        if (lookup == DirectoryLookup::kMissing) {
+          outside_quota_live.insert(path);
+        }
       }
       continue;
     }
@@ -1991,6 +2000,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     // Pending bags use their saved directory identity to decide hidden quota.
     // Protecting them as live rows would exempt a visible, unbound pending bag.
     std::unordered_set<std::string> held(not_found_live.begin(), not_found_live.end());
+    // On a bare replacement mount, a newly visible unverified bag cannot
+    // displace charged history whose original volume is still absent.
+    held.insert(unverified_paths.begin(), unverified_paths.end());
     rosbag_retention_->protect_paths(std::move(held),
                                      marker_found ? std::unordered_set<std::string>{} : std::move(outside_quota_live));
     post_publication_floor_passes();
@@ -2053,7 +2065,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
   rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(pending));
-  std::unordered_set<std::string> protected_paths(unverified_paths.begin(), unverified_paths.end());
+  std::unordered_set<std::string> protected_paths = std::move(unverified_held_paths);
   protected_paths.insert(displaced_live_paths.begin(), displaced_live_paths.end());
   rosbag_retention_->protect_paths(std::move(protected_paths), {});
   post_publication_floor_passes();

@@ -401,7 +401,7 @@ class FaultManagerNode : public rclcpp::Node {
   bool displaced_recheck_pending_{false};
   /// A recovered publication still needs the same priority-limited floor pass as a fresh capture.
   /// Startup recovery precedes construction of rosbag_capture_, so queue it until that exists.
-  std::set<std::pair<std::string, int64_t>> publication_floor_pending_;
+  std::set<std::tuple<std::string, int64_t, std::string>> publication_floor_pending_;
   /// A bound pending directory proved the legacy volume returned; keep checking
   /// until its queued removal also clears the old availability fault.
   bool returned_pending_check_{false};
