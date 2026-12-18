@@ -34,7 +34,7 @@ std::optional<std::string> sha256_file_hex(const std::string & path);
 ///
 /// @return The manifest text, or std::nullopt with @p error set.
 std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
-                                                    std::string & error, const std::string & recording_id = "");
+                                                    std::string & error);
 
 /// Write `manifest.json` into the closed recording at @p bag_path: a temporary file in
 /// the same directory, renamed into place. An existing manifest is never replaced.

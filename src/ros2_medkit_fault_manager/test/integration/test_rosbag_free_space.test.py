@@ -1062,9 +1062,9 @@ class TestRosbagFreeSpace(RetentionCase):
         self.set_capacity(self.used() + FLOOR + 64 * MIB)
         with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
             self.assert_test_capacity(fm)
-            self.set_capacity(self.used() + FLOOR - 2 * MIB)
+            capacity = self.set_capacity(self.used() + FLOOR - 2 * MIB)
             self.record(fm, 'CRIT', 1, severities={'CRIT': SEVERITY_CRITICAL})
-            self.wait_floor_pass(fm)
+            end, _ = self.wait_floor_pass(fm)
             with sqlite3.connect(self.db) as conn:
                 pending = [row[0] for row in conn.execute(
                     "SELECT DISTINCT file_path FROM rosbag_files WHERE removal_pending <> ''")]
@@ -1072,6 +1072,7 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertEqual(pending, [warns[0]], fm.output()[-3000:])
             self.assert_recording_present('WARN_2', warns[1])
             self.assert_recording_present('WARN_3', warns[2])
+            self.assert_pass(end, 1, 'false', capacity - self.used())
 
     def test_floor_off(self):
         """min_free_disk_mb: 0 is a configured retention with no floor: no pass, no removal."""

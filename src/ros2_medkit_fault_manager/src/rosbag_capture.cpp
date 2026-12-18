@@ -2262,14 +2262,14 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     if (freed && !gone) {
       unlink_succeeded = retention_worker_->remove_recording(*freed, !own, &removal_storage_failure);
     }
-    if (removal_storage_failure) {
-      storage_failed = true;
-      break;
-    }
     if (!unlink_succeeded) {
       // A partial unlink may have freed enough. The pending links hide this path from the
       // next step, so even a pass where every candidate fails terminates.
       space = measure_free_space();
+      if (removal_storage_failure) {
+        storage_failed = true;
+        break;
+      }
       continue;
     }
     ++removed;
@@ -2287,6 +2287,7 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     }
     const int64_t before = space->free;
     space = measure_free_space();
+    storage_failed = removal_storage_failure;
     // Space freed late (btrfs, ZFS) or held by an open file does not show yet: the next pass carries on.
     // free, not available: below the root reserve available stays 0 while a removal frees blocks.
     if (space && space->free <= before) {
@@ -2295,6 +2296,9 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
                   "%llu bytes free: the measured free space did not go up after removing a recording; the next "
                   "pass carries on",
                   static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
+      break;
+    }
+    if (storage_failed) {
       break;
     }
   }

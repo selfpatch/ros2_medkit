@@ -2936,15 +2936,8 @@ TEST_F(RosbagCaptureTest, LostEmptyMarkerReplyNeverRecursesAgain) {
   std::ofstream(sentinel) << "keep";
 
   worker.retry_removals();
-  const auto quarantine = temp_dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
-  std::filesystem::path isolated;
-  for (const auto & entry : std::filesystem::directory_iterator(quarantine)) {
-    if (entry.is_directory() && entry.path().filename().string().rfind("bag_", 0) == 0) {
-      isolated = entry.path();
-    }
-  }
-  ASSERT_FALSE(isolated.empty());
-  EXPECT_TRUE(std::filesystem::exists(isolated / "new"));
+  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  EXPECT_EQ(std::filesystem::file_size(sentinel), 4u);
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
@@ -2985,18 +2978,12 @@ TEST_F(RosbagCaptureTest, RejectedEmptyMarkerWriteNeverRecursesAgain) {
   ASSERT_EQ(pending_before.size(), 1u);
   EXPECT_NE(pending_before.front().removal_progress.rfind("empty:", 0), 0u);
   EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
-  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+  const auto sentinel = std::filesystem::path(path) / "new";
+  std::ofstream(sentinel) << "keep";
 
   worker.retry_removals();
-  const auto quarantine = temp_dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
-  std::filesystem::path isolated;
-  for (const auto & entry : std::filesystem::directory_iterator(quarantine)) {
-    if (entry.is_directory() && entry.path().filename().string().rfind("bag_", 0) == 0) {
-      isolated = entry.path();
-    }
-  }
-  ASSERT_FALSE(isolated.empty());
-  EXPECT_TRUE(std::filesystem::exists(isolated / "new"));
+  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  EXPECT_EQ(std::filesystem::file_size(sentinel), 4u);
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 

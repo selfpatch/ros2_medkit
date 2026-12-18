@@ -95,19 +95,19 @@ inline constexpr std::string_view dto_name<BulkDataDescriptor> = "BulkDataDescri
 // BulkDataListXMedkit - x-medkit of the bulk-data descriptor list.
 //
 // Wire keys:
-//   errors - one DataError per rosbag recording the fault manager stores but
-//            cannot look up on disk now. Such a recording is not in items.
+//   errors - one DataError per rosbag recording omitted from items because its
+//            directory is unavailable or its id names multiple directories.
 // =============================================================================
 struct BulkDataListXMedkit {
   std::optional<std::vector<DataError>> errors;
 };
 
 template <>
-inline constexpr auto dto_fields<BulkDataListXMedkit> = std::make_tuple(
-    field("errors", &BulkDataListXMedkit::errors,
-          "Recordings left out of `items`: the fault manager stores them but cannot look up their directory now. "
-          "`path` is `/items`; `error.vendor_code` is `x-medkit-recording-unavailable` and "
-          "`error.parameters.recording_id` names the recording."));
+inline constexpr auto dto_fields<BulkDataListXMedkit> =
+    std::make_tuple(field("errors", &BulkDataListXMedkit::errors,
+                          "Recordings left out of `items`: their directory is unavailable or their id is ambiguous. "
+                          "`path` is `/items`; `error.vendor_code` is `x-medkit-recording-unavailable` and "
+                          "`error.parameters.recording_id` names the recording."));
 
 template <>
 inline constexpr std::string_view dto_name<BulkDataListXMedkit> = "BulkDataListXMedkit";

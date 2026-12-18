@@ -1759,6 +1759,31 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.wait_storage_fault('CLEARED')
             self.assertEqual(sorted(self.stored_rows()), sorted(rows))
 
+    def test_returned_marked_legacy_recording_is_visible_to_first_get_fault(self):
+        (recorded,), rows = self.start_unavailable(('FIRST',))
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = ''")
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            detail = self.client.get_fault('FIRST')
+            self.assertTrue(detail.success, detail.error_message)
+            self.assertTrue(any(snapshot.type == 'rosbag' and snapshot.bulk_data_id ==
+                                os.path.basename(recorded)
+                                for snapshot in detail.environment_data.snapshots))
+
+    def test_returned_marked_legacy_recording_is_visible_to_first_get_snapshots(self):
+        (recorded,), rows = self.start_unavailable(('FIRST',))
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = ''")
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            request = GetSnapshots.Request()
+            request.fault_code = 'FIRST'
+            response = self.client.call_node_service(GetSnapshots, 'get_snapshots', request)
+            self.assertTrue(response.success, response.error_message)
+            self.assertTrue(json.loads(response.data)['rosbag']['available'])
+            self.assertTrue(os.path.isdir(recorded))
+
     def test_marker_of_a_store_from_before_the_marker_outlives_a_refused_clear(self):
         (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
         self.make_legacy(self.unmounted)
@@ -1865,10 +1890,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(by_fault.file_path, same_name)
             self.assertEqual(list(by_fault.fault_codes), ['FRESH'])
             by_id = self.client.get_rosbag(recording_id=os.path.basename(old))
-            self.assertTrue(by_id.success, by_id.error_message)
-            self.assertEqual(len(by_id.fault_codes), 1)
-            self.assertEqual(list(by_id.fault_codes),
-                             ['OLD'] if by_id.file_path == old else ['FRESH'])
+            self.assertFalse(by_id.success)
+            self.assertIn('multiple directories', by_id.error_message)
         shutil.rmtree(old)
         with self.fm_run() as fm:
             self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])

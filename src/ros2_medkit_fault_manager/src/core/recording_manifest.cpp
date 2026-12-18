@@ -89,8 +89,8 @@ std::optional<std::string> sha256_file_hex(const std::string & path) {
   return hex;
 }
 
-std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
-                                                    std::string & error, const std::string & recording_id) {
+static std::optional<std::string> build_recording_manifest_impl(const std::string & bag_path, int64_t created_at_ns,
+                                                                std::string & error, const std::string & recording_id) {
   const std::filesystem::path bag_dir(bag_path);
 
   std::string storage_id;
@@ -149,9 +149,14 @@ std::optional<std::string> build_recording_manifest(const std::string & bag_path
   }
 
   return "{\n  \"manifest_version\": " + std::to_string(kManifestVersion) +
-         ",\n  \"recording_id\": " + json_string(recording_id.empty() ? rosbag_recording_id(bag_path) : recording_id) +
-         ",\n  \"format\": " + json_string(storage_id) + ",\n  \"created_at_ns\": " + std::to_string(created_at_ns) +
+         ",\n  \"recording_id\": " + json_string(recording_id) + ",\n  \"format\": " + json_string(storage_id) +
+         ",\n  \"created_at_ns\": " + std::to_string(created_at_ns) +
          ",\n  \"total_bytes\": " + std::to_string(total_bytes) + ",\n  \"files\": [" + files + "\n  ]\n}\n";
+}
+
+std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
+                                                    std::string & error) {
+  return build_recording_manifest_impl(bag_path, created_at_ns, error, rosbag_recording_id(bag_path));
 }
 
 std::optional<std::string> write_recording_manifest_impl(const std::string & bag_path, int64_t created_at_ns,
@@ -164,7 +169,7 @@ std::optional<std::string> write_recording_manifest_impl(const std::string & bag
   }
 
   std::string error;
-  const auto text = build_recording_manifest(bag_path, created_at_ns, error, recording_id);
+  const auto text = build_recording_manifest_impl(bag_path, created_at_ns, error, recording_id);
   if (!text) {
     return error;
   }

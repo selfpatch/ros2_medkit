@@ -134,6 +134,31 @@ void remove_empty(int parent, const char * name, int opened) {
   check(::unlinkat(parent, name, AT_REMOVEDIR));
 }
 
+void require_empty_directory(int fd) {
+  const int listing_fd = ::dup(fd);
+  check(listing_fd);
+  Directory listing(::fdopendir(listing_fd));
+  if (!listing) {
+    const auto error = errno;
+    ::close(listing_fd);
+    throw std::system_error(error, std::generic_category());
+  }
+  ::rewinddir(listing.get());
+  for (;;) {
+    errno = 0;
+    const auto * entry = ::readdir(listing.get());
+    if (!entry) {
+      if (errno != 0) {
+        throw std::system_error(errno, std::generic_category());
+      }
+      return;
+    }
+    if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
+      throw std::system_error(ENOTEMPTY, std::generic_category(), "recording directory acquired new children");
+    }
+  }
+}
+
 void rename_no_replace(int from_parent, const char * from, int to_parent, const char * to) {
 #ifdef __linux__
   check(::renameat2(from_parent, from, to_parent, to, RENAME_NOREPLACE));
@@ -144,14 +169,18 @@ void rename_no_replace(int from_parent, const char * from, int to_parent, const 
 #endif
 }
 
-std::string isolation_name(const std::string & name, const std::string & id) {
-  // FNV-1a is stable across processes and builds. The intent file below also
-  // checks the full identity, so a hash collision cannot redirect a removal.
+uint64_t stable_hash(const std::string & input) {
+  // FNV-1a is stable across processes and builds. Journal and intent contents
+  // also check the full identity, so a collision cannot redirect a removal.
   uint64_t hash = 14695981039346656037ULL;
-  for (const unsigned char byte : name + "\n" + id) {
+  for (const unsigned char byte : input) {
     hash = (hash ^ byte) * 1099511628211ULL;
   }
-  return "bag_" + std::to_string(hash);
+  return hash;
+}
+
+std::string isolation_name(const std::string & name, const std::string & id) {
+  return "bag_" + std::to_string(stable_hash(name + "\n" + id));
 }
 
 Directory isolation_directory(int parent, bool create) {
@@ -321,7 +350,7 @@ bool isolation_marker_present(int parent, const std::string & name, const std::s
 enum class IsolationResult { kNone, kRemoved };
 
 IsolationResult recover_isolation(int parent, const std::string & name, const std::string & id,
-                                  const std::string & owner = {}) {
+                                  const std::string & owner) {
   auto dir = isolation_directory(parent, false);
   if (!dir) {
     return IsolationResult::kNone;
@@ -353,7 +382,29 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
     // Both names can disappear after rmdir. Only the verified original inode
     // may make that absence a durable completed removal, including on retry.
     persist_isolation_phase(quarantine, marker, intent_value, intent);
-    check(::unlinkat(quarantine, label.c_str(), AT_REMOVEDIR));
+    if (::unlinkat(quarantine, label.c_str(), AT_REMOVEDIR) != 0) {
+      const auto error = errno;
+      if (error == ENOTEMPTY || error == EEXIST) {
+        // A writer may have added a child after the empty check but before
+        // isolation. Return that directory to its public name when possible.
+        try {
+          rename_no_replace(quarantine, label.c_str(), parent, name.c_str());
+          const int sync_fd = ::openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          check(sync_fd);
+          const int sync_result = ::fsync(sync_fd);
+          const int sync_error = errno;
+          ::close(sync_fd);
+          if (sync_result != 0) {
+            throw std::system_error(sync_error, std::generic_category());
+          }
+          check(::fsync(quarantine));
+        } catch (const std::exception &) {
+          // A replacement may own the public name. Keep the old contents in
+          // quarantine with their charged intent for a later retry.
+        }
+      }
+      throw std::system_error(error, std::generic_category());
+    }
     check(::fsync(quarantine));
   } else if (errno != ENOENT) {
     throw std::system_error(errno, std::generic_category());
@@ -365,6 +416,15 @@ IsolationResult recover_isolation(int parent, const std::string & name, const st
           id.substr(0, slash + 1) + directory_id(public_entry, parent, name.c_str()) != id) {
         throw std::runtime_error("recording removal intent has an unresolved replacement");
       }
+      const int public_fd = ::openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      check(public_fd);
+      try {
+        require_empty_directory(public_fd);
+      } catch (...) {
+        ::close(public_fd);
+        throw;
+      }
+      ::close(public_fd);
       // Publication means recursive cleanup already finished. Resume only
       // the identity-bound final removal; a newly added child must survive.
       rename_no_replace(parent, name.c_str(), quarantine, label.c_str());
@@ -440,6 +500,7 @@ void remove_bound_root(int parent, const char * name, int opened, const std::str
   }
   check(::unlinkat(quarantine, temporary.c_str(), 0));
   check(::fsync(quarantine));
+  require_empty_directory(opened);
   rename_no_replace(parent, name, quarantine, label.c_str());
   // StorageDirectory may hold O_PATH, which cannot be fsynced directly.
   const int sync_fd = ::openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -515,21 +576,13 @@ std::filesystem::path fallback_journal_root() {
   return std::filesystem::path("/var/tmp") / (".ros2_medkit_unstored_" + std::to_string(::geteuid()));
 }
 
-uint64_t journal_path_hash(const std::string & path) {
-  uint64_t hash = 14695981039346656037ULL;
-  for (const unsigned char byte : path) {
-    hash = (hash ^ byte) * 1099511628211ULL;
-  }
-  return hash;
-}
-
 std::filesystem::path fallback_journal_path(const std::string & path) {
   return fallback_journal_root() /
-         ("bag_" + std::to_string(journal_path_hash(path)) + RetentionWorker::kUnstoredJournalSuffix);
+         ("bag_" + std::to_string(stable_hash(path)) + RetentionWorker::kUnstoredJournalSuffix);
 }
 
 std::string isolated_journal_prefix(const std::string & path) {
-  return ".ros2_medkit_unstored_cleanup_" + std::to_string(journal_path_hash(path)) + "_";
+  return ".ros2_medkit_unstored_cleanup_" + std::to_string(stable_hash(path)) + "_";
 }
 
 std::vector<std::filesystem::path> journal_candidates(const std::string & path) {
@@ -680,7 +733,7 @@ UnstoredJournal read_unstored_journal(const std::filesystem::path & marker, int 
       actual.filename() == fallback.filename() && same_parent(actual.parent_path(), fallback.parent_path());
   const auto suffix_size = std::strlen(RetentionWorker::kUnstoredJournalSuffix);
   const bool isolated =
-      actual_name.rfind(".ros2_medkit_unstored_cleanup_", 0) == 0 && actual_name.size() > suffix_size &&
+      actual_name.rfind(isolated_journal_prefix(result.row.file_path), 0) == 0 && actual_name.size() > suffix_size &&
       actual_name.compare(actual_name.size() - suffix_size, suffix_size, RetentionWorker::kUnstoredJournalSuffix) ==
           0 &&
       (same_parent(actual.parent_path(), expected.parent_path()) ||
@@ -813,8 +866,15 @@ void mark_unstored_journal_empty(const std::string & path, const std::string & e
   }
 }
 
-bool charged_journal_present(const std::string & path, const std::string & expected_id,
-                             const std::string & expected_owner, bool adjacent_possible, int adjacent_parent_fd) {
+struct JournalEvidence {
+  bool present = false;
+  bool emptied = false;
+};
+
+JournalEvidence charged_journal_evidence(const std::string & path, const std::string & expected_id,
+                                         const std::string & expected_owner, bool adjacent_possible,
+                                         int adjacent_parent_fd) {
+  JournalEvidence evidence;
   const auto adjacent_root = recording_path(path).parent_path();
   File adjacent_lock(::openat(adjacent_parent_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   check(::flock(adjacent_lock.fd(), LOCK_EX));
@@ -823,22 +883,23 @@ bool charged_journal_present(const std::string & path, const std::string & expec
     struct stat info {};
     if (::fstatat(parent_fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
       if (errno == ENOENT) {
-        return false;
+        return;
       }
       throw std::system_error(errno, std::generic_category());
     }
     if (info.st_uid != ::geteuid()) {
-      return false;
+      return;
     }
     File file(::openat(parent_fd, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     const auto journal = read_unstored_journal(logical_root / name, file.fd());
     if (journal.owner_id != expected_owner) {
-      return false;
+      return;
     }
     if (journal.row.file_path != path || journal.directory_id != expected_id) {
       throw std::runtime_error("charged recording journal differs from pending identity");
     }
-    return true;
+    evidence.present = true;
+    evidence.emptied |= journal.emptied;
   };
   const auto scan_isolated = [&](int parent_fd, const std::filesystem::path & logical_root) {
     const int listing_fd = ::dup(parent_fd);
@@ -856,28 +917,28 @@ bool charged_journal_present(const std::string & path, const std::string & expec
         if (errno != 0) {
           throw std::system_error(errno, std::generic_category());
         }
-        return false;
+        return;
       }
       const std::string name(entry->d_name);
-      if (name.rfind(prefix, 0) == 0 && check_marker(parent_fd, logical_root, name)) {
-        return true;
+      if (name.rfind(prefix, 0) == 0) {
+        check_marker(parent_fd, logical_root, name);
       }
     }
   };
-  if ((adjacent_possible &&
-       check_marker(adjacent_lock.fd(), adjacent_root,
-                    recording_path(path).filename().string() + RetentionWorker::kUnstoredJournalSuffix)) ||
-      scan_isolated(adjacent_lock.fd(), adjacent_root)) {
-    return true;
+  if (adjacent_possible) {
+    check_marker(adjacent_lock.fd(), adjacent_root,
+                 recording_path(path).filename().string() + RetentionWorker::kUnstoredJournalSuffix);
   }
+  scan_isolated(adjacent_lock.fd(), adjacent_root);
   const auto fallback_root = fallback_journal_root();
   if (fallback_root == adjacent_root) {
-    return check_marker(adjacent_lock.fd(), fallback_root, fallback_journal_path(path).filename().string());
+    check_marker(adjacent_lock.fd(), fallback_root, fallback_journal_path(path).filename().string());
+    return evidence;
   }
   const int fallback_fd = ::open(fallback_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fallback_fd < 0) {
     if (errno == ENOENT) {
-      return false;
+      return evidence;
     }
     throw std::system_error(errno, std::generic_category());
   }
@@ -888,8 +949,9 @@ bool charged_journal_present(const std::string & path, const std::string & expec
   if (root_info.st_uid != ::geteuid() || (root_info.st_mode & 0077) != 0) {
     throw std::runtime_error("fallback recording journal root is not private");
   }
-  return check_marker(fallback.fd(), fallback_root, fallback_journal_path(path).filename().string()) ||
-         scan_isolated(fallback.fd(), fallback_root);
+  check_marker(fallback.fd(), fallback_root, fallback_journal_path(path).filename().string());
+  scan_isolated(fallback.fd(), fallback_root);
+  return evidence;
 }
 
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, const std::string & owner_id) {
@@ -920,7 +982,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
     }
     return false;
   }
-  const bool emptied = progress.rfind("empty:", 0) == 0;
+  bool emptied = progress.rfind("empty:", 0) == 0;
   if (!progress.empty()) {
     // A live directory can have become inaccessible since its capture. Save the
     // earlier identity before even the parent lookup so a restart can still retry.
@@ -929,7 +991,6 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
   }
   const StorageDirectory parent(root.parent_path());
   const int base = parent.fd();
-  IsolationLease lease(base);
   const auto prefix = directory_id(base) + "/";
   const auto expected = emptied ? "empty:" + prefix : prefix;
   if (!progress.empty() && progress.rfind(expected, 0) != 0) {
@@ -942,6 +1003,25 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
         "no saved directory identity; verify the original volume and remove its directory and pending metadata "
         "manually");
   }
+  if (!progress.empty() && !emptied && recording.reason == core::RemovalReason::kRetry) {
+    // A previous process may have journaled the completed traversal while its
+    // empty-phase database write failed. The configured capture root can have
+    // changed, so reconcile the journal at this pending row's own parent.
+    errno = 0;
+    const long name_limit = ::fpathconf(base, _PC_NAME_MAX);
+    if (name_limit < 0 && errno != 0) {
+      throw std::system_error(errno, std::generic_category());
+    }
+    const bool adjacent_possible =
+        name_limit < 0 ||
+        name.size() + std::strlen(RetentionWorker::kUnstoredJournalSuffix) <= static_cast<size_t>(name_limit);
+    if (charged_journal_evidence(path, progress, owner_id, adjacent_possible, base).emptied) {
+      progress = "empty:" + progress;
+      persist_removal_progress(storage, path, progress);
+      emptied = true;
+    }
+  }
+  IsolationLease lease(base);
   if (!progress.empty()) {
     const auto bound_id = emptied ? progress.substr(6) : progress;
     if (recover_isolation(base, name, bound_id, owner_id) == IsolationResult::kRemoved) {
@@ -1024,6 +1104,8 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
     if (journal_failure) {
       std::rethrow_exception(journal_failure);
     }
+  } else {
+    require_empty_directory(fd);
   }
   remove_bound_root(base, name.c_str(), fd, owner_id, lease);
   return true;
@@ -1240,6 +1322,12 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root, bo
     // A temporarily inaccessible ancestor must not abort the pending/journal
     // handoff of the recording whose writer already opened the directory.
     return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (capture_roots_.find(root_path) == capture_roots_.end()) {
+      return false;
+    }
   }
   try {
     const StorageDirectory parent(recording_path(storage_root));
@@ -2447,7 +2535,7 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording, boo
           }
           throw;
         }
-        if (charged_journal_present(recording.path, identity, owner, adjacent_possible, parent.fd())) {
+        if (charged_journal_evidence(recording.path, identity, owner, adjacent_possible, parent.fd()).present) {
           // The pending row is the only durable charge for an adjacent,
           // fallback or isolated journal. Keep it until marker cleanup. The
           // configured storage root may have moved since this row was stored,

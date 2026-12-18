@@ -44,7 +44,7 @@ import psycopg2
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    EVENT_TIMEOUT_SEC, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
+    EVENT_TIMEOUT_SEC, FLOOR_PASS, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
 )
 
 CAPACITY_ENV = 'ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE'
@@ -249,11 +249,15 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
 
     def test_committed_publication_reply_still_runs_recording_floor(self):
         with self.fm_run() as fm:
+            survivor = self.record(fm, 'SURVIVOR', 1)
             older = self.record(fm, 'OLDER', 1)
+        survivor_bytes = sum(os.path.getsize(os.path.join(root, name))
+                             for root, _, names in os.walk(survivor) for name in names)
         capacity = os.path.join(os.path.dirname(self.db), 'publication_capacity')
-        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4}\n')
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4 + survivor_bytes}\n')
         params = {'snapshots.rosbag.max_bags_per_fault': 0,
-                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400})}
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.SURVIVOR.priority': 100})}
         with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
             self.proxy.arm(PgCutProxy.COMMITTED,
                            b'UPDATE rosbag_files SET publication_verified = TRUE')
@@ -270,17 +274,25 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
                                  timeout=30), fm.output()[-3000:])
             self.assertIsNotNone(fm.wait_line(FREE_REMOVAL, since=mark), fm.output()[-3000:])
             self.assertEqual(fm.count_lines(FREE_REMOVAL, since=mark), 1)
+            self.assertIsNotNone(fm.wait_line(FLOOR_PASS, since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FLOOR_PASS, since=mark), 1, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('SURVIVOR'), [survivor])
+            self.assertTrue(os.path.isdir(survivor))
 
     def test_committed_recovery_reply_still_runs_recording_floor(self):
         with self.fm_run() as fm:
+            survivor = self.record(fm, 'SURVIVOR', 1)
             older = self.record(fm, 'OLDER', 1)
             fresh = self.record(fm, 'RECOVERED', 1)
         self._execute('UPDATE rosbag_files SET publication_verified = FALSE '
                       "WHERE fault_code = 'RECOVERED'")
         capacity = os.path.join(os.path.dirname(self.db), 'recovery_capacity')
-        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4}\n')
+        survivor_bytes = sum(os.path.getsize(os.path.join(root, name))
+                             for root, _, names in os.walk(survivor) for name in names)
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4 + survivor_bytes}\n')
         params = {'snapshots.rosbag.max_bags_per_fault': 0,
-                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400})}
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.SURVIVOR.priority': 100})}
         self.proxy.arm(PgCutProxy.COMMITTED,
                        b'UPDATE rosbag_files SET publication_verified = TRUE')
         with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
@@ -293,6 +305,10 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(self.row_paths('RECOVERED'), [fresh])
             self.assertIsNotNone(fm.wait_line(FREE_REMOVAL), fm.output()[-3000:])
             self.assertEqual(fm.count_lines(FREE_REMOVAL), 1, fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(FLOOR_PASS), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FLOOR_PASS), 1, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('SURVIVOR'), [survivor])
+            self.assertTrue(os.path.isdir(survivor))
 
     def setUp(self):
         super().setUp()

@@ -283,9 +283,30 @@ bool rosbag_resolved_by_fault_code(const nlohmann::json & rosbag_data, const std
   return !resolved.empty() && resolved != requested_id;
 }
 
+std::set<std::string> ambiguous_rosbag_ids(const std::vector<nlohmann::json> & rows) {
+  std::unordered_map<std::string, std::string> path_by_id;
+  std::set<std::string> ambiguous;
+  for (const auto & row : rows) {
+    std::string id = row.value("recording_id", "");
+    if (id.empty()) {
+      id = rosbag_recording_id(row.value("file_path", ""));
+    }
+    if (id.empty()) {
+      continue;
+    }
+    const auto path = row.value("file_path", "");
+    const auto [first, inserted] = path_by_id.emplace(id, path);
+    if (!inserted && first->second != path) {
+      ambiguous.insert(id);
+    }
+  }
+  return ambiguous;
+}
+
 std::vector<dto::BulkDataDescriptor>
 fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
                                   const std::unordered_map<std::string, nlohmann::json> & faults_by_code) {
+  const auto ambiguous = ambiguous_rosbag_ids(rows);
   struct RecordingEntry {
     std::string recording_id;
     std::string format;
@@ -308,7 +329,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
     if (recording_id.empty()) {
       recording_id = rosbag_recording_id(row.value("file_path", ""));
     }
-    if (recording_id.empty()) {
+    if (recording_id.empty() || ambiguous.count(recording_id) != 0) {
       continue;  // nothing addressable - a row with neither id nor path
     }
 
@@ -532,12 +553,24 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
 
     dto::BulkDataDescriptorList rosbag_response;
     rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map);
+    const auto ambiguous = detail::ambiguous_rosbag_ids(all_rosbags);
     // Stored, but its directory cannot be looked up now: a SOVD DataError, not an item.
     const auto unavailable = faults::unavailable_recordings(rosbags_result);
-    if (!unavailable.empty()) {
+    if (!unavailable.empty() || !ambiguous.empty()) {
       dto::BulkDataListXMedkit x_medkit;
       x_medkit.errors.emplace();
+      for (const auto & recording_id : ambiguous) {
+        dto::GenericError error;
+        error.error_code = ERR_VENDOR_ERROR;
+        error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;
+        error.message = "Recording " + recording_id + " names multiple directories";
+        error.parameters = json{{"recording_id", recording_id}};
+        x_medkit.errors->push_back(dto::DataError{"/items", std::move(error)});
+      }
       for (const auto & recording_id : unavailable) {
+        if (ambiguous.count(recording_id) != 0) {
+          continue;
+        }
         dto::GenericError error;
         error.error_code = ERR_VENDOR_ERROR;
         error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;

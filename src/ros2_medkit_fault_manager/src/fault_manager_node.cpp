@@ -887,6 +887,7 @@ void FaultManagerNode::handle_clear_fault(
 
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
+  recheck_store_marker();
   recover_legacy_rosbag_on_request();
   const auto revision = rosbag_retention_->removal_revision();
   const auto detail = core_->get(request->fault_code, [this](const RosbagFileInfo & row) {
@@ -2483,6 +2484,7 @@ void FaultManagerNode::handle_get_snapshots(
     response->error_message = validation_error;
     return;
   }
+  recheck_store_marker();
   recover_legacy_rosbag_on_request();
 
   // Check if fault exists
@@ -2655,6 +2657,13 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       return;
     }
     if (!rows.empty()) {
+      if (std::any_of(rows.begin() + 1, rows.end(), [&](const RosbagFileInfo & row) {
+            return row.file_path != rows.front().file_path;
+          })) {
+        response->success = false;
+        response->error_message = "Recording id names multiple directories: " + request->recording_id;
+        return;
+      }
       subject = "recording " + request->recording_id;
       rosbag_info = rows.front();
       by_recording = true;
