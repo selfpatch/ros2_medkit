@@ -2565,6 +2565,10 @@ TEST_F(RosbagCaptureIntegrationTest, PublicationRecoveryYieldsWhileQuotaDecision
   EXPECT_FALSE(reconciled);
   storage.release();
   capture.wait_for_stored_recordings();
+  const auto published = storage.get_rosbag_file("PUBLICATION_GATE");
+  ASSERT_TRUE(published);
+  EXPECT_TRUE(published->publication_verified);
+  EXPECT_EQ(storage.publication_verifications.load(), 1);
   EXPECT_TRUE(capture.with_publication_idle([&]() {
     reconciled = true;
     const auto inventory = storage.rosbag_inventory();

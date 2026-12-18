@@ -278,7 +278,9 @@ class RosbagRetention {
   /// Like the store hook, installed before capture starts. Called outside the retention mutex
   /// after each store-time cap or quota decision so the next step sees the actual freed bytes.
   /// Without a consumer, store returns the plan in unlink_paths for the caller to execute.
-  using StoreRemover = std::function<void(const FreedRecording &)>;
+  /// The consumer returns true only for a storage failure; a filesystem error
+  /// still lets quota consider another eligible recording.
+  using StoreRemover = std::function<bool(const FreedRecording &)>;
   void set_store_remover(StoreRemover remover);
 
   /// Install before any removal decision. Returns an identity remembered when
@@ -532,7 +534,8 @@ class RosbagRetention {
   /// recording protected while it is used.
   Protection protection() const;
 
-  void dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const;
+  /// Returns true if any committed removal could not read or write storage.
+  bool dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const;
 
   /// One DEBUG line with the protected rows @p decision skipped, only while a set is held. Expects mutex_ held.
   void log_protected(const char * decision, size_t skipped) const;

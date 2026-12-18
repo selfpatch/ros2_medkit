@@ -2470,6 +2470,13 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
   }
   const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&
                        recording.reason != core::RemovalReason::kClientDelete;
+  // Keep the pending-phase read, directory traversal, and final handoff in one
+  // isolation interval. A second worker may otherwise read an old phase while
+  // the first traverses, then downgrade it after the first advances to empty.
+  std::unique_lock<std::mutex> isolation_lock(isolation_mutex_, std::defer_lock);
+  if (pending) {
+    isolation_lock.lock();
+  }
   auto current = recording;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2532,7 +2539,6 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       } catch (const std::exception & e) {
         throw RemovalStorageFailure(e.what());
       }
-      std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
       removed = remove_pending(*storage_, current, owner);
     } else {
       removed = std::filesystem::remove_all(recording.path, ec) != 0;
@@ -2577,6 +2583,9 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     if (known != live_directories_.end() && known->second == removed_id) {
       live_directories_.erase(known);
     }
+  }
+  if (isolation_lock.owns_lock()) {
+    isolation_lock.unlock();
   }
   if (pending) {
     finish_removal(current);

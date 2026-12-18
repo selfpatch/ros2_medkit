@@ -588,7 +588,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   if (snapshot_config.rosbag.enabled) {
     rosbag_capture_ = std::make_shared<RosbagCapture>(this, storage_, snapshot_config.rosbag, snapshot_config,
                                                       rosbag_retention_, retention_worker_);
-    rosbag_capture_->set_publication_retry_hook([this]() {
+    rosbag_capture_->set_publication_retry_hook([this](const std::optional<RosbagFileInfo> & uncertain) {
+      if (uncertain) {
+        std::lock_guard<std::mutex> lock(publication_floor_uncertain_mutex_);
+        publication_floor_uncertain_.emplace(uncertain->recording_id, uncertain->created_at_ns, uncertain->file_path);
+      }
       publication_retry_requested_.store(true);
       arm_retention_timer();
     });
@@ -1729,8 +1733,10 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
         publication_retry_requested_.store(true);
         continue;
       }
+      bool verification_attempted = false;
       try {
         if (*matches) {
+          verification_attempted = true;
           if (!storage_->verify_rosbag_publication(row.file_path, row.directory_identity)) {
             publication_retry_requested_.store(true);
           } else {
@@ -1741,6 +1747,10 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
           retention_worker_->post_removals("publication recovery", std::move(quarantine.unlink_paths));
         }
       } catch (const std::exception & e) {
+        if (verification_attempted) {
+          std::lock_guard<std::mutex> lock(publication_floor_uncertain_mutex_);
+          publication_floor_uncertain_.emplace(row.recording_id, row.created_at_ns, row.file_path);
+        }
         RCLCPP_WARN(get_logger(), "Rosbag '%s' publication recovery will retry: %s", row.file_path.c_str(), e.what());
         publication_retry_requested_.store(true);
       }
@@ -1788,7 +1798,12 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     const bool has_unverified = std::any_of(rows.begin(), rows.end(), [](const RosbagFileInfo & row) {
       return !row.publication_verified;
     });
-    if (has_unverified) {
+    bool has_uncertain_floor = false;
+    {
+      std::lock_guard<std::mutex> lock(publication_floor_uncertain_mutex_);
+      has_uncertain_floor = !publication_floor_uncertain_.empty();
+    }
+    if (has_unverified || has_uncertain_floor) {
       bool reconciled = true;
       const auto reconcile = [&]() {
         // The earlier inventory may have been read just before the store
@@ -1796,6 +1811,24 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
         read_inventory();
         reconciled = reconcile_unverified_rosbags(rows);
         read_inventory();
+        std::lock_guard<std::mutex> lock(publication_floor_uncertain_mutex_);
+        for (auto it = publication_floor_uncertain_.begin(); it != publication_floor_uncertain_.end();) {
+          const auto & [recording_id, created_at_ns, path] = *it;
+          const auto live = std::find_if(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
+            return row.recording_id == recording_id && row.created_at_ns == created_at_ns && row.file_path == path;
+          });
+          if (live == rows.end()) {
+            it = publication_floor_uncertain_.erase(it);
+          } else if (live->publication_verified) {
+            publication_floor_pending_.insert(*it);
+            it = publication_floor_uncertain_.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        if (!publication_floor_uncertain_.empty()) {
+          publication_retry_requested_.store(true);
+        }
       };
       if (rosbag_capture_ && !rosbag_capture_->with_publication_idle(reconcile)) {
         publication_retry_requested_.store(true);
@@ -2013,8 +2046,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     // On a bare replacement mount, a newly visible unverified bag cannot
     // displace charged history whose original volume is still absent.
     held.insert(unverified_paths.begin(), unverified_paths.end());
-    rosbag_retention_->protect_paths(std::move(held),
-                                     marker_found ? std::unordered_set<std::string>{} : std::move(outside_quota_live));
+    rosbag_retention_->protect_paths(std::move(held), std::move(outside_quota_live));
     post_publication_floor_passes();
     std::string reason = "no directory of its recordings exists";
     if (store_id) {
@@ -2062,6 +2094,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     return journals_recovered && !lookup_failed && !(pending_only && returned_pending_check_);
   }
   if (!journals_recovered) {
+    // An unresolved unstored journal blocks capture admission, but it does not
+    // own an independently bound pending removal on the available volume.
+    resume_found_pending_removals();
     return false;
   }
   // A successful retry must leave no stale unavailable state for the first
@@ -2215,6 +2250,7 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   // Charge them before releasing storage protection or applying retention.
   if (!recover_unstored_recordings()) {
     RCLCPP_WARN(get_logger(), "Rosbag storage release waits for an unstored recording journal to recover");
+    resume_found_pending_removals();
     arm_retention_timer();
     return std::nullopt;
   }
@@ -2271,6 +2307,10 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   }
   retention_worker_->post_removals("resume", std::move(startup_removals_));
   release_pending_ = false;
+  displaced_recheck_pending_ = !displaced.empty();
+  if (displaced_recheck_pending_) {
+    arm_retention_timer();
+  }
   post_retention_reapply();
   return missing.size();
 }

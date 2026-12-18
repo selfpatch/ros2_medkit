@@ -44,8 +44,12 @@ import psycopg2
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    EVENT_TIMEOUT_SEC, MESSAGE_SIZE, MIB, poll, RetentionCase,
+    EVENT_TIMEOUT_SEC, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
 )
+
+CAPACITY_ENV = 'ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE'
+FLOOR_MB = 64
+FREE_REMOVAL = r'Recording removed: (\S+) \(min_free_disk_mb\)'
 
 # The store transaction is the one that sends this statement, as a Parse or a Query message.
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
@@ -242,6 +246,53 @@ class PgCutProxy:
 
 
 class TestRosbagCommitInDoubtPostgres(RetentionCase):
+
+    def test_committed_publication_reply_still_runs_recording_floor(self):
+        with self.fm_run() as fm:
+            older = self.record(fm, 'OLDER', 1)
+        capacity = os.path.join(os.path.dirname(self.db), 'publication_capacity')
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.proxy.arm(PgCutProxy.COMMITTED,
+                           b'UPDATE rosbag_files SET publication_verified = TRUE')
+            mark = fm.mark()
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW').accepted)
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry', since=mark),
+                                 fm.output()[-3000:])
+            verified = self._query('SELECT publication_verified FROM rosbag_files '
+                                   "WHERE fault_code = 'NEW'")
+            self.assertEqual(verified, [(True,)])
+            self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(FREE_REMOVAL, since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FREE_REMOVAL, since=mark), 1)
+
+    def test_committed_recovery_reply_still_runs_recording_floor(self):
+        with self.fm_run() as fm:
+            older = self.record(fm, 'OLDER', 1)
+            fresh = self.record(fm, 'RECOVERED', 1)
+        self._execute('UPDATE rosbag_files SET publication_verified = FALSE '
+                      "WHERE fault_code = 'RECOVERED'")
+        capacity = os.path.join(os.path.dirname(self.db), 'recovery_capacity')
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400})}
+        self.proxy.arm(PgCutProxy.COMMITTED,
+                       b'UPDATE rosbag_files SET publication_verified = TRUE')
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            verified = self._query('SELECT publication_verified FROM rosbag_files '
+                                   "WHERE fault_code = 'RECOVERED'")
+            self.assertEqual(verified, [(True,)])
+            self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('RECOVERED'), [fresh])
+            self.assertIsNotNone(fm.wait_line(FREE_REMOVAL), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FREE_REMOVAL), 1, fm.output()[-3000:])
 
     def setUp(self):
         super().setUp()

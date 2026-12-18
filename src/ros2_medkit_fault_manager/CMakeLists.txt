@@ -334,9 +334,9 @@ endif()
     medkit_add_launch_test(test_retention_config_pg test/integration/test_retention_config_pg.test.py TIMEOUT 300
       LABELS "integration")
 
-    # A connection lost during the rosbag store transaction, cut by a protocol-aware proxy.
+    # A connection lost during rosbag store or publication, cut by a protocol-aware proxy.
     medkit_add_launch_test(test_rosbag_commit_in_doubt_pg test/integration/test_rosbag_commit_in_doubt_pg.test.py
-      TIMEOUT 300 LABELS "integration")
+      TIMEOUT 600 LABELS "integration")
 
     # A heal whose read after the commit loses the connection deletes its recordings at the next report.
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py

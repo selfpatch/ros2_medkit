@@ -412,18 +412,22 @@ void RosbagRetention::set_uncertain_removal_hook(UncertainRemovalHook hook) {
   uncertain_removal_hook_ = std::move(hook);
 }
 
-void RosbagRetention::dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const {
+bool RosbagRetention::dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const {
   if (store_remover_) {
+    bool storage_failed = false;
     for (const auto & recording : paths) {
-      store_remover_(recording);
+      const bool failed = store_remover_(recording);
+      storage_failed = storage_failed || failed;
     }
     paths.clear();
+    return storage_failed;
   } else {
     // When returning a plan, project only this plan's savings. Previously failed unlinks still count.
     for (const auto & recording : paths) {
       protection.hidden_paths.insert(recording.path);
     }
   }
+  return false;
 }
 
 std::map<std::string, std::string> RosbagRetention::first_paths(const std::vector<RosbagFileInfo> & rows) const {
@@ -547,7 +551,11 @@ StoreOutcome RosbagRetention::store_oldest_first(const std::vector<RosbagFileInf
   // a clear waits for the check, the cap and the insert, never for a sweep.
   Protection protection = this->protection();
   lock.unlock();
-  dispatch_removals(outcome.unlink_paths, protection);
+  if (dispatch_removals(outcome.unlink_paths, protection)) {
+    outcome.quota_failed = true;
+    outcome.error = "a cap removal could not update storage";
+    return outcome;
+  }
   if (!outcome.new_rows_stored) {
     // The incoming path lost every cap link. Its pending bytes still count,
     // but no live recording should be evicted to make room for it.
@@ -683,7 +691,11 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
   // The evictions run after the hold, as in the oldest-first quota.
   Protection protection = this->protection();
   lock.unlock();
-  dispatch_removals(outcome.unlink_paths, protection);
+  if (dispatch_removals(outcome.unlink_paths, protection)) {
+    outcome.quota_failed = true;
+    outcome.error = "a cap removal could not update storage";
+    return outcome;
+  }
   bool fits = !decision.check_remaining;
   try {
     for (const auto & victim : decision.evict) {
@@ -698,7 +710,11 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
       }
       const std::unordered_map<std::string, std::string> ids{{victim.path, victim.recording_id}};
       append_unique(outcome.unlink_paths, freed(apply(eviction), ids, RemovalReason::kQuota));
-      dispatch_removals(outcome.unlink_paths, protection);
+      if (dispatch_removals(outcome.unlink_paths, protection)) {
+        outcome.quota_failed = true;
+        outcome.error = "a quota removal could not update storage";
+        return outcome;
+      }
     }
     // A cap or quota victim may still be charged. Apply the rule to the actual total,
     // without asking the caller to unlink a second time if the new bag itself fails.
@@ -708,12 +724,15 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
     if (!fits && decision.drop_if_over) {
       RosbagChangeSet discard = removal_for_path(storage_, rows.front().file_path);
       append_unique(outcome.unlink_paths, freed(apply(discard), recording_ids, RemovalReason::kQuota));
-      dispatch_removals(outcome.unlink_paths, protection);
       outcome.new_rows_stored = false;
       outcome.result = StoreResult::kDroppedOverQuota;
       outcome.drop_reason = StoreOutcome::DropReason::kEvictionFailed;
       outcome.recording_bytes = decision.recording_bytes;
       outcome.limit_bytes = limits_.max_total_bytes;
+      if (dispatch_removals(outcome.unlink_paths, protection)) {
+        outcome.quota_failed = true;
+        outcome.error = "a quota removal could not update storage";
+      }
       return outcome;
     }
   } catch (const std::exception & e) {
@@ -1401,24 +1420,27 @@ RemovalOutcome RosbagRetention::forget_path(const std::string & path) {
 
 RemovalOutcome RosbagRetention::quarantine_displaced(const std::string & path) {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto changes = removal_for_path(storage_, path);
-  if (changes.remove.empty()) {
-    return {};
-  }
   auto rows = storage_.get_rosbag_files_by_recording(rosbag_recording_id(path));
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [&](const RosbagFileInfo & row) {
                               return row.file_path != path;
                             }),
              rows.end());
+  if (rows.empty()) {
+    return {};
+  }
   // A restart has no remembered worker descriptor. Bind the pending removal to
   // the identity committed with the unverified live row, never to the
   // replacement currently visible at the public name.
-  if (rows.empty() || rows.front().directory_identity.empty() ||
-      std::any_of(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
+  if (rows.front().directory_identity.empty() || std::any_of(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
         return row.directory_identity != rows.front().directory_identity;
       })) {
     throw std::runtime_error("displaced recording has no consistent saved directory identity");
+  }
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  for (const auto & row : rows) {
+    changes.remove.push_back({row.fault_code, row.file_path});
   }
   changes.bound_removals.emplace(path, rows.front().directory_identity);
   return remove(rows, changes, RemovalReason::kRetry);
@@ -2066,7 +2088,9 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
       continue;
     }
     append_unique(out.unlink_paths, freed(apply(changes), recording_by_path, RemovalReason::kQuota));
-    dispatch_removals(out.unlink_paths, protection);
+    if (dispatch_removals(out.unlink_paths, protection)) {
+      throw std::runtime_error("a quota removal could not update storage");
+    }
   }
   if (protection.all || !protection.paths.empty()) {
     logf(log_sink_, LogLevel::kDebug, logger_name_, "quota eviction: skipped %zu protected rosbag row(s)", skipped);

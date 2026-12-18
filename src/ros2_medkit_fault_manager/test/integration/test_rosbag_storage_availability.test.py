@@ -1504,6 +1504,88 @@ class TestRosbagStorageAvailability(RetentionCase):
                 shutil.rmtree(displaced)
                 os.rename(original, displaced)
 
+    def test_returned_marked_volume_rechecks_displaced_bag_after_other_lookup(self):
+        with self.fm_run() as fm:
+            displaced = self.record(fm, 'DISPLACED', 0.25)
+            healthy = self.record(fm, 'HEALTHY', 0.25)
+        self.unmount()
+        original = os.path.join(self.unmounted, os.path.basename(displaced) + '.original')
+        moved = os.path.join(self.unmounted, os.path.basename(displaced))
+        os.rename(moved, original)
+        os.mkdir(moved)
+        pathlib.Path(moved, 'sentinel').write_bytes(b'replacement')
+        restored = False
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'sweep_interval_sec': 86400,
+                           'fault_codes.DISPLACED.max_age_sec.active': 1})}
+        try:
+            with self.fm_run(**params) as fm:
+                self.assert_started_unavailable(fm, self.stored_rows())
+                self.mount()
+                original = displaced + '.original'
+                served = self.client.get_rosbag('HEALTHY')
+                self.assertTrue(served.success, served.error_message)
+                self.assertEqual(served.file_path, healthy)
+                self.wait_storage_fault('CLEARED')
+                time.sleep(3 * RETENTION_TIMER_SEC * SCALE)
+                self.assertEqual(self.row_paths('DISPLACED'), [displaced])
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+                restored = True
+                self.assertTrue(poll(lambda: not self.row_paths('DISPLACED'), timeout=30),
+                                fm.output()[-3000:])
+        finally:
+            if not restored:
+                shutil.rmtree(displaced, ignore_errors=True)
+                if os.path.exists(original):
+                    os.rename(original, displaced)
+
+    def test_unresolved_unstored_journal_does_not_block_independent_pending_retry(self):
+        params = {'snapshots.rosbag.duration_after_sec': 1.0,
+                  **rules({'defaults.on_cleared': 'delete'})}
+        with self.fm_run(without_permission_override=True, **params) as fm:
+            recoverable = self.record(fm, 'RECOVERABLE', 0.25)
+            held = pathlib.Path(recoverable, 'held')
+            held.mkdir()
+            (held / 'old').write_bytes(b'old')
+            held.chmod(0)
+            self.assertTrue(self.client.clear('RECOVERABLE').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            with sqlite3.connect(self.db) as db:
+                pending = db.execute('SELECT DISTINCT file_path FROM rosbag_files '
+                                     "WHERE removal_pending <> ''").fetchall()
+            self.assertEqual(pending, [(recoverable,)])
+
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_unstored_b '
+                        'BEFORE INSERT ON rosbag_files '
+                        "WHEN NEW.fault_code = 'BLOCKED_B' "
+                        "BEGIN SELECT RAISE(FAIL, 'B metadata unavailable'); END")
+            mark = fm.mark()
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('BLOCKED_B').accepted)
+            self.assertIsNotNone(fm.wait_line(r'Recording [\d.]+s more after fault confirmation',
+                                              since=mark),
+                                 fm.output()[-3000:])
+            names = [name for name in os.listdir(self.storage) if 'fault_BLOCKED_B_' in name]
+            self.assertEqual(len(names), 1)
+            blocked = os.path.join(self.storage, names[0])
+            blocked_child = pathlib.Path(blocked, 'held')
+            blocked_child.mkdir()
+            (blocked_child / 'old').write_bytes(b'old')
+            blocked_child.chmod(0)
+            self.assertIsNotNone(fm.wait_line('awaits journal recovery after a failed discard',
+                                              since=mark),
+                                 fm.output()[-3000:])
+        held.chmod(0o700)
+        self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
+        hidden = blocked + '.hidden'
+        os.rename(blocked, hidden)
+        with self.fm_run(**params) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('RECOVERABLE') and
+                                 not os.path.exists(recoverable), timeout=30), fm.output()[-3000:])
+            self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
+            self.assertTrue(os.path.isdir(hidden))
+
     def test_returned_directory_runs_age_check_without_unrelated_floor_eviction(self):
         with self.fm_run() as fm:
             displaced = self.record(fm, 'DISPLACED', 0.25)

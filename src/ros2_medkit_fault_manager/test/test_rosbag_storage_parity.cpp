@@ -1065,6 +1065,7 @@ TYPED_TEST(RosbagRetentionParityTest, QuotaPassCountsFailedSharedRecordingAndTri
       std::filesystem::remove_all(recording.path);
       this->storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
     }
+    return false;
   });
   this->store({this->row("D", "fresh", 3000)});
   EXPECT_EQ(attempts, (std::vector<std::string>{a.file_path, other.file_path}));

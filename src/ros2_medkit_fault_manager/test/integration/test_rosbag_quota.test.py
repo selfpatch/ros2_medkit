@@ -96,6 +96,38 @@ class TestRosbagQuota(RetentionCase):
     def test_quota_evicts_oldest_first(self):
         self.check_quota_evicts_oldest_first()
 
+    def test_database_failure_stops_quota_before_hiding_other_recordings(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    self.new_scratch()
+                base = {'snapshots.rosbag.max_bags_per_fault': 0,
+                        'snapshots.rosbag.auto_cleanup': False}
+                with self.fm_run(**base) as fm:
+                    old = [self.record(fm, f'OLD_{index}', 1) for index in range(3)]
+                sqlite_exec(self.db, 'CREATE TRIGGER refuse_quota_pending_progress '
+                            'BEFORE UPDATE OF removal_pending ON rosbag_files '
+                            "WHEN OLD.removal_pending <> '' AND OLD.removal_pending <> 'pending' "
+                            "AND NEW.removal_pending <> '' "
+                            "BEGIN SELECT RAISE(FAIL, 'pending progress unavailable'); END")
+                quota = {**base, 'snapshots.rosbag.max_total_storage_mb': 3}
+                if configured:
+                    quota.update(rules({'defaults.priority': 10,
+                                        'fault_codes.NEW.priority': 100,
+                                        'fault_codes.NEW.over_quota': 'keep'}))
+                with self.fm_run(**quota) as fm:
+                    mark = fm.mark()
+                    self.record(fm, 'NEW', 1)
+                    self.assertIsNotNone(fm.wait_line('Failed to remove recording', since=mark),
+                                         fm.output()[-3000:])
+                    with sqlite3.connect(self.db) as db:
+                        pending = [row[0] for row in db.execute(
+                            'SELECT DISTINCT file_path FROM rosbag_files '
+                            "WHERE removal_pending <> ''")]
+                    self.assertEqual(pending, [old[0]], fm.output()[-3000:])
+                    for index in (1, 2):
+                        self.assert_recording_present(f'OLD_{index}', old[index])
+
     def test_burst_shared_recording(self):
         """A recording shared by two faults counts once towards the quota and is evicted whole."""
         with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 0,

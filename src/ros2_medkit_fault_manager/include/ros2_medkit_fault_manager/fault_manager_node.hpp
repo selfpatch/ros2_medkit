@@ -402,6 +402,10 @@ class FaultManagerNode : public rclcpp::Node {
   /// A recovered publication still needs the same priority-limited floor pass as a fresh capture.
   /// Startup recovery precedes construction of rosbag_capture_, so queue it until that exists.
   std::set<std::tuple<std::string, int64_t, std::string>> publication_floor_pending_;
+  /// The store may lose the verification COMMIT reply after PostgreSQL commits.
+  /// Keep that exact recording until inventory readback decides whether its floor pass is due.
+  std::mutex publication_floor_uncertain_mutex_;
+  std::set<std::tuple<std::string, int64_t, std::string>> publication_floor_uncertain_;
   /// A bound pending directory proved the legacy volume returned; keep checking
   /// until its queued removal also clears the old availability fault.
   bool returned_pending_check_{false};

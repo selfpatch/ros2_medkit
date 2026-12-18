@@ -294,6 +294,21 @@ class RecoveringUnstoredStorage : public InMemoryFaultStorage {
   bool fail_missing{false};
 };
 
+class SwapAtEmptyProgressStorage : public InMemoryFaultStorage {
+ public:
+  void set_rosbag_removal_progress(const std::string & path, const std::string & progress) override {
+    InMemoryFaultStorage::set_rosbag_removal_progress(path, progress);
+    if (!swapped && progress.rfind("empty:", 0) == 0) {
+      swapped = true;
+      std::filesystem::rename(path, path + ".original");
+      std::filesystem::create_directory(path);
+      std::ofstream(std::filesystem::path(path) / "foreign") << "keep";
+    }
+  }
+
+  bool swapped{false};
+};
+
 class UncertainPendingStorage : public InMemoryFaultStorage {
  public:
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
@@ -401,6 +416,66 @@ class OneFailedPendingLookupStorage : public InMemoryFaultStorage {
   }
 
   mutable bool fail_next_pending_lookup{false};
+};
+
+class GatedEmptyPhaseStorage : public InMemoryFaultStorage {
+ public:
+  void set_rosbag_removal_progress(const std::string & path, const std::string & progress) override {
+    if (progress.rfind("empty:", 0) == 0) {
+      std::unique_lock<std::mutex> lock(gate_mutex_);
+      if (!gated_) {
+        gated_ = true;
+        empty_entered_ = true;
+        gate_cv_.notify_all();
+        gate_cv_.wait(lock, [this]() {
+          return released_;
+        });
+      }
+    }
+    InMemoryFaultStorage::set_rosbag_removal_progress(path, progress);
+  }
+
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override {
+    {
+      std::lock_guard<std::mutex> lock(gate_mutex_);
+      ++pending_lookups_;
+      gate_cv_.notify_all();
+    }
+    return InMemoryFaultStorage::get_pending_rosbag_removal(path);
+  }
+
+  bool wait_for_empty() {
+    std::unique_lock<std::mutex> lock(gate_mutex_);
+    return gate_cv_.wait_for(lock, std::chrono::seconds(10), [this]() {
+      return empty_entered_;
+    });
+  }
+
+  size_t pending_lookups() const {
+    std::lock_guard<std::mutex> lock(gate_mutex_);
+    return pending_lookups_;
+  }
+
+  bool wait_for_lookup_after(size_t previous) {
+    std::unique_lock<std::mutex> lock(gate_mutex_);
+    return gate_cv_.wait_for(lock, std::chrono::seconds(1), [this, previous]() {
+      return pending_lookups_ > previous;
+    });
+  }
+
+  void release() {
+    std::lock_guard<std::mutex> lock(gate_mutex_);
+    released_ = true;
+    gate_cv_.notify_all();
+  }
+
+ private:
+  mutable std::mutex gate_mutex_;
+  mutable std::condition_variable gate_cv_;
+  mutable size_t pending_lookups_{0};
+  bool gated_{false};
+  bool empty_entered_{false};
+  bool released_{false};
 };
 
 /// Storage whose reads the quota decision needs fail on demand.
@@ -927,6 +1002,7 @@ TEST_F(RosbagRetentionStore, FailedEvictionAppliesOverQuotaToActualCharge) {
         if (recording.path == fresh.file_path) {
           storage.finish_rosbag_removal(recording.path, recording.removal_progress);
         }
+        return false;
       });
 
       const auto outcome = retention.store({fresh});
@@ -1487,6 +1563,30 @@ TEST_F(RosbagRetentionStore, OldestQuotaKeepsOnlyTheNewSameNamedPath) {
   ASSERT_EQ(storage.get_rosbag_files("FRESH").size(), 1u);
 }
 
+TEST_F(RosbagRetentionStore, CapStorageFailureStopsFurtherQuotaVictims) {
+  for (const bool configured : {false, true}) {
+    InMemoryFaultStorage storage;
+    const auto old = row("CAP", "fault_CAP_old", 1000, 600);
+    const auto other = row("OTHER", "fault_OTHER", 1500, 600);
+    const auto fresh = row("CAP", "fault_CAP_fresh", 2000, 600);
+    seed_rosbag_rows(storage, {old, other});
+    RosbagRetention retention(storage, limits(1, 1200), test_log_sink(), kLogger);
+    if (configured) {
+      retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("keep"));
+    }
+    std::vector<std::string> attempts;
+    retention.set_store_remover([&](const auto & recording) {
+      attempts.push_back(recording.path);
+      return true;  // A committed cap victim could not update its pending progress.
+    });
+    const auto outcome = retention.store({fresh});
+    EXPECT_TRUE(outcome.quota_failed);
+    EXPECT_EQ(attempts, (std::vector<std::string>{old.file_path}));
+    EXPECT_EQ(storage.get_rosbag_files("OTHER").size(), 1u);
+    EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  }
+}
+
 TEST_F(RosbagRetentionStore, CapRejectedOlderBagNeverEvictsItsNewerWinner) {
   auto newer = row("CAP_WINNER", "fault_CAP_WINNER_2000", 2000, 600);
   auto older = row("CAP_WINNER", "fault_CAP_WINNER_1000", 1000, 600);
@@ -1495,6 +1595,7 @@ TEST_F(RosbagRetentionStore, CapRejectedOlderBagNeverEvictsItsNewerWinner) {
   RosbagRetention retention(storage, limits(1, 1000), test_log_sink(), kLogger);
   retention.set_store_remover([](const ros2_medkit_fault_manager::core::FreedRecording &) {
     // The unlink is still pending; its bytes remain charged.
+    return false;
   });
 
   const auto outcome = retention.store({older});
@@ -1743,6 +1844,25 @@ TEST_F(RosbagRetentionStore, DiscoveryDoesNotClaimReplacementOfCachedDirectory) 
   EXPECT_NE(worker.discard_unstored_recording(unstored_row(path, "REUSED")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "sentinel"));
+}
+
+TEST_F(RosbagRetentionStore, UnstoredDiscardDoesNotDeleteNameSwappedAfterTraversal) {
+  SwapAtEmptyProgressStorage storage;
+  const auto path = (dir_ / "unstored_swap_after_traversal").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "original") << "old";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(path, true));
+
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "SWAPPED")),
+            RetentionWorker::UnstoredRemoval::kPending);
+  EXPECT_TRUE(storage.swapped);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "foreign"));
+  EXPECT_TRUE(std::filesystem::exists(path + ".original"));
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, path);
+  EXPECT_FALSE(pending.front().removal_progress.empty());
 }
 
 TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart) {
@@ -2452,6 +2572,65 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
   after_restart.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, ConcurrentResumeCannotDowngradeCompletedTraversal) {
+  GatedEmptyPhaseStorage storage;
+  const auto bag = row("RACE", "fault_RACE_1000", 1000);
+  std::ofstream(std::filesystem::path(bag.file_path) / "old") << "remove";
+  seed_rosbag_rows(storage, {bag});
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(bag.file_path, true);
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({bag.fault_code, bag.file_path});
+  ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+
+  bool first_removed = false;
+  std::thread first([&]() {
+    first_removed = worker.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kQuota, ""});
+  });
+  if (!storage.wait_for_empty()) {
+    storage.release();
+    first.join();
+    FAIL() << "first removal did not finish its directory traversal";
+    return;
+  }
+  const auto staged = storage.get_pending_rosbag_removal(bag.file_path);
+  if (!staged || staged->removal_progress.empty()) {
+    storage.release();
+    first.join();
+    FAIL() << "first removal did not bind its pending identity";
+    return;
+  }
+  const auto fresh = std::filesystem::path(bag.file_path) / "fresh";
+  std::ofstream(fresh) << "keep";
+  const size_t lookups_before_resume = storage.pending_lookups();
+  std::promise<void> started;
+  auto entered = started.get_future();
+  bool second_removed = false;
+  std::thread second([&]() {
+    started.set_value();
+    second_removed =
+        worker.remove_recording({bag.file_path, bag.recording_id, RemovalReason::kRetry, staged->removal_progress});
+  });
+  entered.wait();
+  const bool read_old_phase_before_handoff = storage.wait_for_lookup_after(lookups_before_resume);
+  storage.release();
+  first.join();
+  second.join();
+  EXPECT_FALSE(read_old_phase_before_handoff);
+  EXPECT_FALSE(first_removed);
+  EXPECT_FALSE(second_removed);
+  std::vector<std::filesystem::path> retained_children;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(dir_)) {
+    if (entry.path().filename() == "fresh") {
+      retained_children.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(retained_children.size(), 1u);
+  EXPECT_EQ(read_file_text(retained_children.front()), "keep");
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, PreUpgradeLongNameFinalizesWithoutImpossibleJournal) {

@@ -375,7 +375,9 @@ void RosbagCapture::init(StorageProbeFn storage_probe) {
     return worker->remembered_directory_id(path);
   });
   retention_->set_store_remover([worker = retention_worker_](const core::FreedRecording & recording) {
-    worker->remove_recording(recording);
+    bool storage_failure = false;
+    worker->remove_recording(recording, true, &storage_failure);
+    return storage_failure;
   });
   storage_probe_ = storage_probe ? std::move(storage_probe) : [this](const std::string & f) {
     return default_storage_probe(f);
@@ -1959,26 +1961,20 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     } catch (const std::exception & e) {
       RCLCPP_WARN(node_->get_logger(), "Cannot quarantine displaced recording '%s': %s", bag_path.c_str(), e.what());
       if (publication_retry_hook_) {
-        publication_retry_hook_();
+        publication_retry_hook_(std::nullopt);
       }
-    }
-    for (const auto & recording : outcome.unlink_paths) {
-      retention_worker_->remove_recording(recording);
     }
     return false;
   }
   // The committed cap/quota victims keep their own bound pending work even if
   // verification of the incoming row must be retried.
-  for (const auto & recording : outcome.unlink_paths) {
-    retention_worker_->remove_recording(recording);
-  }
   if (outcome.new_rows_stored) {
     try {
       if (!storage_->verify_rosbag_publication(bag_path, *directory_identity)) {
         RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits verification of its metadata publication",
                     bag_path.c_str());
         if (publication_retry_hook_) {
-          publication_retry_hook_();
+          publication_retry_hook_(pending_row);
         }
         return false;
       }
@@ -1986,7 +1982,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
       RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits metadata publication retry: %s", bag_path.c_str(),
                   e.what());
       if (publication_retry_hook_) {
-        publication_retry_hook_();
+        publication_retry_hook_(pending_row);
       }
       return false;
     }
@@ -2035,7 +2031,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
 
   if (outcome.result == core::StoreResult::kInDoubt) {
     if (publication_retry_hook_) {
-      publication_retry_hook_();
+      publication_retry_hook_(std::nullopt);
     }
     // The row may be committed: removing the directory could lose a stored recording.
     RCLCPP_WARN(node_->get_logger(),
