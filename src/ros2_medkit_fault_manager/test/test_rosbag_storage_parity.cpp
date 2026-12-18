@@ -43,8 +43,10 @@
 #endif
 
 #include "rclcpp/rclcpp.hpp"
+#include "retention_worker_test_access.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "ros2_medkit_fault_manager/retention_worker.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
 #ifdef POSTGRES_SUPPORT
 #include "ros2_medkit_fault_manager/postgres_fault_storage.hpp"
@@ -58,6 +60,8 @@ namespace {
 
 using ros2_medkit_fault_manager::FaultStorage;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::RetentionWorker;
+using ros2_medkit_fault_manager::RetentionWorkerTestAccess;
 using ros2_medkit_fault_manager::rosbag_recording_id;
 using ros2_medkit_fault_manager::RosbagApplyResult;
 using ros2_medkit_fault_manager::RosbagChangeSet;
@@ -65,6 +69,7 @@ using ros2_medkit_fault_manager::RosbagFileInfo;
 using ros2_medkit_fault_manager::RosbagLink;
 using ros2_medkit_fault_manager::SnapshotData;
 using ros2_medkit_fault_manager::SqliteFaultStorage;
+using ros2_medkit_fault_manager::core::RemovalReason;
 using ros2_medkit_fault_manager::core::RosbagRetention;
 using ros2_medkit_fault_manager::core::RosbagRetentionLimits;
 using ros2_medkit_fault_manager::core::StoreResult;
@@ -275,6 +280,53 @@ TYPED_TEST(RosbagRetentionParityTest, JournalOwnerIsStableAndSeparateFromVolumeM
   this->storage_->set_rosbag_store_id("volume-marker");
   EXPECT_EQ(this->storage_->get_rosbag_store_id(), "volume-marker");
   EXPECT_EQ(this->storage_->get_or_create_rosbag_journal_owner_id("journal-third"), "journal-first");
+}
+
+TYPED_TEST(RosbagRetentionParityTest, JournalPublicationFailureStagesBoundPendingCharge) {
+  auto bag = this->row("JOURNAL_DENIED", "fault_JOURNAL_DENIED_1", 1000);
+  const auto marker = bag.file_path + RetentionWorker::kUnstoredJournalSuffix;
+  std::filesystem::create_directory(marker);
+  {
+    RetentionWorker first(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                          this->storage_.get());
+    first.remember_directory(bag.file_path, true);
+    EXPECT_EQ(first.discard_unstored_recording(bag, RemovalReason::kCleared),
+              RetentionWorker::UnstoredRemoval::kPending);
+  }
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().recording_id, bag.recording_id);
+  EXPECT_FALSE(pending.front().removal_progress.empty());
+  std::filesystem::remove(marker);
+  RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                            this->storage_.get());
+  EXPECT_TRUE(restarted.remove_recording(
+      {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
+TYPED_TEST(RosbagRetentionParityTest, StagedMissingJournalAllowsUnrelatedWork) {
+  auto bag = this->row("STAGED_MISSING", "fault_STAGED_MISSING_1", 1000);
+  {
+    RetentionWorker first(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                          this->storage_.get());
+    first.remember_directory(bag.file_path, true);
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, bag));
+    RosbagChangeSet changes;
+    changes.defer_removal = true;
+    changes.pending_insert.push_back(bag);
+    ASSERT_EQ(this->storage_->apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+  }
+  const auto hidden = this->dir_ / "hidden_staged_missing";
+  std::filesystem::rename(bag.file_path, hidden);
+  RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                            this->storage_.get());
+  EXPECT_TRUE(restarted.recover_unstored(this->dir_.string()));
+  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::rename(hidden, bag.file_path);
+  EXPECT_TRUE(restarted.recover_unstored(this->dir_.string()));
+  restarted.retry_removals();
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
 }
 
 TYPED_TEST(RosbagRetentionParityTest, RecordingIdIsTheBasenameOfEveryStoredRow) {

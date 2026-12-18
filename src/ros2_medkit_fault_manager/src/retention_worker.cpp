@@ -488,6 +488,10 @@ std::filesystem::path recording_path(const std::string & path) {
   return root.has_filename() ? root : root.parent_path();
 }
 
+std::string capture_root_key(const std::filesystem::path & path) {
+  return std::filesystem::absolute(path.empty() ? std::filesystem::path(".") : path).lexically_normal().string();
+}
+
 bool same_recording_path(const std::string & stored, const std::string & scanned) {
   const auto stored_path = recording_path(stored);
   const auto scanned_path = recording_path(scanned);
@@ -839,7 +843,7 @@ void RetentionWorker::remember_directory(const std::string & path, bool opened_f
       const auto id = parent_id + "/" + directory_id(entry, parent.fd(), name.c_str());
       std::lock_guard<std::mutex> lock(mutex_);
       if (opened_for_capture) {
-        const auto key = root.parent_path().string();
+        const auto key = capture_root_key(root.parent_path());
         auto & roots = capture_roots_[key];
         const auto known_root = std::find_if(roots.begin(), roots.end(), [&](const CaptureRoot & captured) {
           return captured.identity == parent_id;
@@ -893,26 +897,60 @@ void RetentionWorker::set_capture_root_authoritative(bool authoritative) {
   capture_root_authoritative_ = authoritative;
 }
 
-bool RetentionWorker::has_displaced_capture(const std::string & storage_root) const {
-  std::string current_parent;
-  const auto root_path = recording_path(storage_root).string();
+bool RetentionWorker::has_displaced_capture(const std::string & storage_root) {
+  std::optional<std::string> current_parent;
+  const auto root_path = capture_root_key(recording_path(storage_root));
   try {
     const StorageDirectory parent(root_path);
     current_parent = directory_id(parent.fd());
   } catch (const std::exception &) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto known = capture_roots_.find(root_path);
-    return known != capture_roots_.end() &&
-           std::any_of(known->second.begin(), known->second.end(), [](const CaptureRoot & captured) {
-             return captured.authoritative;
-           });
+    // The old root can be temporarily absent. Its writer and pending identities
+    // still decide whether this worker must wait for it.
+  }
+  std::vector<RosbagFileInfo> pending;
+  bool pending_known = false;
+  try {
+    pending = storage_->get_pending_rosbag_removals();
+    pending_known = true;
+  } catch (const std::exception &) {
+    // Keep held roots until the database can prove that no charge needs them.
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto known = capture_roots_.find(root_path);
-  return known != capture_roots_.end() &&
-         std::any_of(known->second.begin(), known->second.end(), [&](const CaptureRoot & captured) {
-           return captured.authoritative && captured.identity != current_parent;
-         });
+  if (known == capture_roots_.end()) {
+    return false;
+  }
+  bool displaced = false;
+  auto & captures = known->second;
+  for (auto it = captures.begin(); it != captures.end();) {
+    const auto prefix = it->identity + "/";
+    const bool live = std::any_of(live_directories_.begin(), live_directories_.end(), [&](const auto & directory) {
+      return directory.second.rfind(prefix, 0) == 0;
+    });
+    const bool charged = std::any_of(pending.begin(), pending.end(), [&](const RosbagFileInfo & row) {
+      try {
+        if (capture_root_key(recording_path(row.file_path).parent_path()) != root_path) {
+          return false;
+        }
+      } catch (const std::exception &) {
+        return false;
+      }
+      const auto & progress = row.removal_progress;
+      return progress.empty() || progress.rfind(prefix, 0) == 0 || progress.rfind("empty:" + prefix, 0) == 0 ||
+             progress.rfind("missing:" + prefix, 0) == 0;
+    });
+    if (pending_known && !live && !charged) {
+      ::close(it->fd);
+      it = captures.erase(it);
+      continue;
+    }
+    displaced |= it->authoritative && (!current_parent || it->identity != *current_parent);
+    ++it;
+  }
+  if (captures.empty()) {
+    capture_roots_.erase(known);
+  }
+  return displaced;
 }
 
 void RetentionWorker::forget_directory(const std::string & path) {
@@ -1017,7 +1055,7 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
     int parent_fd = -1;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      const auto roots = capture_roots_.find(marker.parent_path().string());
+      const auto roots = capture_roots_.find(capture_root_key(marker.parent_path()));
       if (roots != capture_roots_.end()) {
         for (const auto & captured : roots->second) {
           if (expected_id.rfind(captured.identity + "/", 0) != 0) {
@@ -1104,11 +1142,6 @@ RetentionWorker::UnstoredDiscardResult RetentionWorker::journal_and_discard_unst
 RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(const RosbagFileInfo & row,
                                                                              core::RemovalReason reason) {
   std::lock_guard<std::mutex> journal_lock(journal_mutex_);
-  int held_fd = -1;
-  if (!journal_unstored_locked(row, held_fd)) {
-    return UnstoredRemoval::kInDoubt;
-  }
-  File journal_lease(held_fd);
   RosbagFileInfo bound = row;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1117,6 +1150,43 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
       bound.removal_progress = known->second;
     }
   }
+  int held_fd = -1;
+  if (!journal_unstored_locked(row, held_fd)) {
+    // The database can still own the removal when journal publication fails
+    // (for example because the mount is read-only). Keep the bound charge and
+    // retry after the directory becomes writable again.
+    if (bound.removal_progress.empty()) {
+      return UnstoredRemoval::kInDoubt;
+    }
+    RosbagChangeSet fallback;
+    fallback.defer_removal = true;
+    fallback.pending_insert.push_back(bound);
+    try {
+      const auto applied = storage_->apply_rosbag_changes(fallback);
+      if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), row.file_path) ==
+          applied.orphaned_paths.end()) {
+        return UnstoredRemoval::kInDoubt;
+      }
+    } catch (const RosbagCommitInDoubt &) {
+      try {
+        const auto pending = storage_->get_pending_rosbag_removals();
+        if (std::none_of(pending.begin(), pending.end(), [&](const RosbagFileInfo & current) {
+              return current.file_path == row.file_path && current.removal_progress == bound.removal_progress;
+            })) {
+          return UnstoredRemoval::kInDoubt;
+        }
+      } catch (const std::exception &) {
+        return UnstoredRemoval::kInDoubt;
+      }
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Cannot stage recording '%s' after journal publication failed: %s", row.file_path.c_str(), e.what());
+      return UnstoredRemoval::kInDoubt;
+    }
+    schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress}, false);
+    return UnstoredRemoval::kPending;
+  }
+  File journal_lease(held_fd);
   RosbagChangeSet changes;
   changes.defer_removal = true;
   changes.pending_insert.push_back(bound);
@@ -1153,7 +1223,10 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
                "Recording '%s' awaits journal recovery after a failed discard", row.file_path.c_str());
     return UnstoredRemoval::kInDoubt;
   }
-  core::FreedRecording removal{row.file_path, row.recording_id, reason, bound.removal_progress};
+  // Every journal-backed discard uses the retry finalizer, which keeps the
+  // charge until the marker itself is durably removed.
+  (void)reason;
+  core::FreedRecording removal{row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress};
   if (!remove_recording(removal, false)) {
     return UnstoredRemoval::kPending;
   }
@@ -1272,9 +1345,25 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
                        current.removal_progress == "empty:" + journal.directory_id;
               });
           if (!journal.emptied && !completed_pending) {
-            // A missing public name can be a temporarily hidden mount. The
-            // journal still owns the original directory and its charge.
-            all_charged = false;
+            const auto charged = std::find_if(
+                pending_before_cleanup.begin(), pending_before_cleanup.end(), [&](const RosbagFileInfo & current) {
+                  return current.file_path == journal.row.file_path &&
+                         current.recording_id == journal.row.recording_id &&
+                         (current.removal_progress.empty() || current.removal_progress == journal.directory_id);
+                });
+            if (charged != pending_before_cleanup.end()) {
+              if (charged->removal_progress.empty()) {
+                storage_->set_rosbag_removal_progress(journal.row.file_path, journal.directory_id);
+              }
+              schedule_retry(
+                  {journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry, journal.directory_id},
+                  false);
+              marker_cleanup_pending = true;
+            } else {
+              // No matching durable charge exists yet, so another capture
+              // cannot safely use this storage until the original returns.
+              all_charged = false;
+            }
             continue;
           }
           // The original path is gone and no durable isolation owns it.

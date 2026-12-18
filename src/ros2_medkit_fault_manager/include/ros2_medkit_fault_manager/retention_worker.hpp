@@ -91,7 +91,7 @@ class RetentionWorker {
   /// A capture on a root already known unavailable at startup cannot claim it as the original volume.
   void set_capture_root_authoritative(bool authoritative);
   /// A captured directory under this root is currently hidden by a different parent directory.
-  bool has_displaced_capture(const std::string & storage_root) const;
+  bool has_displaced_capture(const std::string & storage_root);
   /// Retire a cached identity only when the path no longer resolves to that directory.
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
