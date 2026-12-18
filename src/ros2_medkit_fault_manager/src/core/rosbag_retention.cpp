@@ -95,6 +95,11 @@ FaultId id_of(const RosbagFileInfo & row) {
   return FaultId{row.fault_code, row.owner};
 }
 
+/// A record in a log line: its code, and its source when the record is per source.
+std::string fault_label(const FaultId & id) {
+  return id.owner == kSharedOwner ? id.fault_code : id.fault_code + "' of source '" + id.owner;
+}
+
 /// The stored rows as they are after @p changes, ordered as the backends order them.
 std::vector<RosbagFileInfo> rows_after(std::vector<RosbagFileInfo> rows, const RosbagChangeSet & changes) {
   rows.erase(std::remove_if(rows.begin(), rows.end(),
@@ -366,7 +371,7 @@ StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const Dele
                                 logf(log_sink_, LogLevel::kDebug, logger_name_,
                                      "Not storing the row of fault '%s' for '%s': a delete action ran after it "
                                      "joined the recording",
-                                     row.fault_code.c_str(), row.recording_id.c_str());
+                                     fault_label(id_of(row)).c_str(), row.recording_id.c_str());
                                 return true;
                               }
                               return !row_still_wanted(*state, id_of(row), cache);
@@ -897,7 +902,7 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
       if (!fault.stored) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
              "Not deleting recording '%s': its linked fault '%s' is not stored", recording_id.c_str(),
-             id.fault_code.c_str());
+             fault_label(id).c_str());
         refuse();
         return decision;
       }
@@ -1040,15 +1045,15 @@ bool RosbagRetention::admits_new_recording(const FaultId & id, size_t reserve_by
          "Not recording fault '%s': it needs up to %zu bytes (buffered history and post-fault window) and "
          "only %zu of snapshots.rosbag.max_total_storage_mb (%zu MB) can be had (stored %zu bytes, freed by the cap "
          "%zu, evictable %zu); the buffered history stays for the next fault",
-         id.fault_code.c_str(), needed, limit > kept ? limit - kept : size_t{0}, limit / (1024 * 1024), stored_bytes,
+         fault_label(id).c_str(), needed, limit > kept ? limit - kept : size_t{0}, limit / (1024 * 1024), stored_bytes,
          stored_bytes - after_cap, evictable);
     return false;
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not check the rosbag quota before recording '%s': %s",
-         id.fault_code.c_str(), e.what());
+         fault_label(id).c_str(), e.what());
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not check the rosbag quota before recording '%s': unknown exception", id.fault_code.c_str());
+         "Could not check the rosbag quota before recording '%s': unknown exception", fault_label(id).c_str());
   }
   return true;
 }
@@ -1101,11 +1106,11 @@ RemovalOutcome RosbagRetention::on_status_change(StatusChange change, const Faul
     deletes = change_deletes(*state, change, id, cache);
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_, "Could not read fault '%s' for its %s, keeping its recordings: %s",
-         id.fault_code.c_str(), what, e.what());
+         fault_label(id).c_str(), what, e.what());
     return {};
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' for its %s, keeping its recordings: unknown exception", id.fault_code.c_str(),
+         "Could not read fault '%s' for its %s, keeping its recordings: unknown exception", fault_label(id).c_str(),
          what);
     return {};
   }
@@ -1466,11 +1471,11 @@ bool RosbagRetention::has_space_candidate_for_fault(const FaultId & id,
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
-         id.fault_code.c_str(), e.what());
+         fault_label(id).c_str(), e.what());
   } catch (...) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: unknown exception",
-         id.fault_code.c_str());
+         fault_label(id).c_str());
   }
   return true;
 }
@@ -1553,10 +1558,11 @@ void RosbagRetention::warn_unreadable(const RetentionPolicyState & state, const 
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Could not read fault '%s' before storing its bag; this store keeps its row, removes none of its "
          "recordings and, over the quota, evicts nothing: %s",
-         id.fault_code.c_str(), error.c_str());
+         fault_label(id).c_str(), error.c_str());
   } else {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
-         "Could not read fault '%s' before storing its bag, keeping its row: %s", id.fault_code.c_str(), error.c_str());
+         "Could not read fault '%s' before storing its bag, keeping its row: %s", fault_label(id).c_str(),
+         error.c_str());
   }
 }
 
@@ -1620,7 +1626,7 @@ RosbagChangeSet RosbagRetention::cap_changes(const std::vector<RosbagFileInfo> &
       if (facts.keep_first && !keep_first && store_logs) {
         logf(log_sink_, LogLevel::kWarn, logger_name_,
              "keep_first of fault '%s' is ignored: its max_bags is %zu, and keep_first needs 2 or more",
-             code.fault_code.c_str(), cap);
+             fault_label(code).c_str(), cap);
       }
     }
     if (cap == 0) {

@@ -52,7 +52,7 @@ DISCARDED = r'Bag file discarded \(all its faults cleared before it was stored\)
 RECLASSIFIED = r'Reclassified 1 stale HEALED fault\(s\) as CLEARED'
 RECLASSIFIED_KEEPS = "Fault '{}' reclassified as CLEARED at startup; keeping its recordings"
 FLUSHING = "RosbagCapture: fault '{}' confirmed, flushing buffer to bag"
-COOLDOWN_SKIP = "Skipping capture for '{}' - cooldown active"
+COOLDOWN_SKIP = "Skipping capture for '{}' (source *) - cooldown active"
 # The default of snapshots.recapture_cooldown_sec. A test finishes its episodes well inside it.
 COOLDOWN_SEC = 60.0
 # The snapshot leg of a capture waits for a message here; the rosbag leg runs after it.

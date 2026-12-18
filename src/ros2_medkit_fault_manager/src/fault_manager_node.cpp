@@ -429,8 +429,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   // its HEALED status. Each flipped fault is audited, or the audit log's verify() would not see it.
   const auto reclassified = core::reclassify_stale_healed(
       *storage_, core_->fault_code_resolver(), core_->global_debounce(), core_->audit_log() != nullptr, log_sink_,
-      config_.logger_name, [this](const FaultId & /*id*/, const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
-        audit_transition(kTransitionCleared, fault, "startup_reclassify", reclassified_at_ns);
+      config_.logger_name, [this](const FaultId & id, const fd::FaultRecord & fault, int64_t reclassified_at_ns) {
+        audit_transition(kTransitionCleared, fault, id, kAuditSourceStartupReclassify, reclassified_at_ns);
       });
   core::warn_on_identity_mode_mismatch(*storage_, core_->fault_code_resolver(), log_sink_, config_.logger_name);
   // Only an explicit on_cleared: delete removes the recordings of a reclassified record.
@@ -739,6 +739,11 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   if (!capture_pool_) {
     return {};
   }
+  // A per-source record whose code is already captured inside the cooldown shares that capture. Its
+  // snapshots need no worker; only a recording still does.
+  if (snapshot_capture_ && snapshot_capture_->admit(id) == SnapshotCapture::Admission::kJoined && !rosbag_capture_) {
+    return {core::CaptureEnqueue::kAccepted, {}};
+  }
   const EnqueueOutcome outcome = capture_pool_->enqueue(id, severity);
   // Every drop is a lost recording: one WARN each, not throttled.
   const char * policy = capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest";
@@ -746,6 +751,9 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
     case EnqueueResult::kAccepted:
       return {core::CaptureEnqueue::kAccepted, {}};
     case EnqueueResult::kEvictedOldest:
+      if (snapshot_capture_ && outcome.evicted_id) {
+        snapshot_capture_->withdraw(*outcome.evicted_id);
+      }
       RCLCPP_WARN(get_logger(),
                   "Capture queue full (%s): dropped the pending capture of '%s' (priority %lld) for '%s' "
                   "(pool=%d, queue=%d, total_dropped=%llu)",
@@ -754,6 +762,9 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
                   capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
       return {core::CaptureEnqueue::kEvictedOldest, outcome.evicted_id.value_or(FaultId{})};
     case EnqueueResult::kDroppedNewest:
+      if (snapshot_capture_) {
+        snapshot_capture_->withdraw(id);
+      }
       RCLCPP_WARN(get_logger(),
                   "Capture queue full (%s): dropped the capture of '%s' (priority %lld) "
                   "(pool=%d, queue=%d, total_dropped=%llu)",
@@ -761,6 +772,9 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
                   capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
       return {core::CaptureEnqueue::kDroppedNewest, {}};
     case EnqueueResult::kRejectedShuttingDown:
+      if (snapshot_capture_) {
+        snapshot_capture_->withdraw(id);
+      }
       RCLCPP_DEBUG(get_logger(), "Capture pool shutting down; skipped capture for '%s'", id.fault_code.c_str());
       return {core::CaptureEnqueue::kShuttingDown, {}};
   }
@@ -889,9 +903,9 @@ void FaultManagerNode::publish_fault_event(const std::string & event_type, const
                fault.fault_code.c_str());
 }
 
-void FaultManagerNode::audit_transition(const char * transition, const fd::FaultRecord & fault,
+void FaultManagerNode::audit_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
                                         const std::string & source_id, int64_t occurred_at_ns) {
-  core_->record_transition(transition, fault, source_id, occurred_at_ns);
+  core_->record_transition(transition, fault, id, source_id, occurred_at_ns);
 }
 
 core::FaultManagerConfig FaultManagerNode::declare_config() {
@@ -1906,6 +1920,7 @@ SnapshotConfig FaultManagerNode::create_snapshot_config() {
   config.default_topics = config_.snapshots_default_topics;
 
   config.entity_default = config_.snapshots_entity_default;
+  config.recapture_cooldown_sec = config_.snapshots_recapture_cooldown_sec;
 
   if (!config_.snapshots_config_file.empty()) {
     load_snapshot_config_from_yaml(config_.snapshots_config_file, config);
@@ -2136,6 +2151,14 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
   std::vector<std::string> attached_owners;
   std::string subject;
 
+  // fault_codes and owners are parallel: one entry per RECORD the recording is attached to, in the order
+  // the recording collected them. A burst of several owners of one code therefore lists the code once
+  // per owner, and a shared record is one entry carrying the shared owner.
+  const auto attach_row = [&attached_codes, &attached_owners](const RosbagFileInfo & row) {
+    attached_codes.push_back(row.fault_code);
+    attached_owners.push_back(row.owner);
+  };
+
   if (!request->recording_id.empty()) {
     // Validation stays a hard failure: a traversal-shaped id is malformed on
     // either reading, and falling back would quietly re-admit it as a fault code.
@@ -2159,8 +2182,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       subject = "recording " + request->recording_id;
       rosbag_info = rows.front();
       for (const auto & row : rows) {
-        attached_codes.push_back(row.fault_code);
-        attached_owners.push_back(row.owner);
+        attach_row(row);
       }
     } else if (request->fault_code.empty()) {
       response->success = false;
@@ -2204,8 +2226,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     // caller authorizes the download against this set.
     try {
       for (const auto & row : storage_->get_rosbag_files_by_recording(rosbag_info->recording_id)) {
-        attached_codes.push_back(row.fault_code);
-        attached_owners.push_back(row.owner);
+        attach_row(row);
       }
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());

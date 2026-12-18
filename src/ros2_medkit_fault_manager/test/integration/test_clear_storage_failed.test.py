@@ -331,7 +331,8 @@ class TestClearStorageFailed(unittest.TestCase):
             rclpy.spin_once(self.node, timeout_sec=0.1)
         events = self._events(ROOT_CODE, FaultEvent.EVENT_CLEARED)[cleared_before:]
         self.assertEqual([list(e.auto_cleared_codes) for e in events], [[first]])
-        self.assertEqual(self._audited_clears(first), [('clear_service', Fault.STATUS_CLEARED)])
+        self.assertEqual(self._audited_clears(first),
+                         [('correlation_auto_clear', Fault.STATUS_CLEARED)])
         self.assertEqual(self._audited_clears(second), [])
 
 

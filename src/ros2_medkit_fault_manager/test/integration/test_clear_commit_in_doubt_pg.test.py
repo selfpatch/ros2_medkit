@@ -116,7 +116,7 @@ correlation:
 
 
 def _not_announced(code):
-    return re.compile(r"ClearFault of '" + code + r"' is not announced")
+    return re.compile(r"ClearFault of '" + code + r"' \(owner [^)]*\) is not announced")
 
 
 _case = {}
@@ -329,8 +329,9 @@ class TestClearCommitInDoubtPostgres(unittest.TestCase):
                          [('clear_service', Fault.STATUS_CLEARED)])
         self.assertLess(audited[0][2], answered_ns,
                         'the audit record of the stored clear does not carry its commit time')
+        # A symptom cleared with its root cause names that mechanism, not the operator clear.
         self.assertEqual([(s, status) for s, status, _ in self._audited_clears(SYMPTOM_CODE)],
-                         [('clear_service', Fault.STATUS_CLEARED)])
+                         [('correlation_auto_clear', Fault.STATUS_CLEARED)])
         self.assertEqual(len(self._cleared_events(ROOT_CODE)), 1)
 
     def test_2_clear_the_server_never_saw_is_not_announced(self, proc_output,
@@ -382,7 +383,7 @@ class TestClearCommitInDoubtPostgres(unittest.TestCase):
         audited = self._poll(lambda: self._audited_clears(symptom),
                              'the audit record of the stored symptom clear')
         self.assertEqual([(s, status) for s, status, _ in audited],
-                         [('clear_service', Fault.STATUS_CLEARED)])
+                         [('correlation_auto_clear', Fault.STATUS_CLEARED)])
         self.assertLess(audited[0][2], answered_ns)
         self.assertEqual(len(self._cleared_events(symptom)), 1)
         self.assertEqual(len(self._cleared_events(root)), 1)
