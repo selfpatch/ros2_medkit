@@ -1094,6 +1094,38 @@ TEST_F(RouteRegistryTest, GatedRouteDeclaresTheGateStatus) {
   EXPECT_EQ(resp_501["$ref"].get<std::string>(), "#/components/responses/GenericError");
 }
 
+TEST_F(RouteRegistryTest, UnavailableGateSendsRetryAfter) {
+  ErrorInfo starting{"service-unavailable", "Engine is starting", 503, json{{"resource", "fault-triggers"}}};
+  seed_get(registry_, "/starting")
+      .tag("Test")
+      .summary("Starting")
+      .gated_on(
+          [] {
+            return false;
+          },
+          starting, 1);
+
+  httplib::Server server;
+  registry_.register_all(server, "/api/v1");
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread listener([&server]() {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+  httplib::Client client("127.0.0.1", port);
+  const auto response = client.Get("/api/v1/starting");
+  server.stop();
+  listener.join();
+
+  ASSERT_TRUE(response);
+  EXPECT_EQ(response->status, 503);
+  EXPECT_EQ(response->get_header_value("Retry-After"), "1");
+  const auto body = json::parse(response->body);
+  EXPECT_EQ(body.at("error_code"), "service-unavailable");
+  EXPECT_EQ(body.at("parameters"), starting.params);
+}
+
 TEST_F(RouteRegistryTest, GatedStatusSurvivesEitherBuilderOrder) {
   // A live gate is a second reachable outcome, so only_status() must not drop
   // it - regardless of which call comes last. Without this the very status the

@@ -150,15 +150,18 @@ class TestFaultTriggersApi(GatewayTestCase):
         self.assertEqual(resp.status_code, 201, resp.text)
         rule = resp.json()
         self.assertTrue(rule['id'])
-        # This route is a raw registration, so the Location the document
-        # declares for its 201 is set by hand - the typed registry's automatic
-        # declaration cannot reach it. Assert the two agree.
+        # The typed create response must still send the canonical Location.
         self.assertEqual(
             resp.headers.get('Location'),
             f'/api/v1/apps/{PLUGIN_APP}/fault-triggers/{rule["id"]}')
 
         listed = requests.get(self._url(), timeout=10).json()['items']
-        self.assertIn(rule['id'], [r['id'] for r in listed])
+        self.assertEqual(rule, {
+            'id': rule['id'], 'data_name': 'level', 'operator': '>=',
+            'threshold': 80.0, 'fault_code': 'TEST_LEVEL_HIGH',
+            'severity': 'ERROR', 'active': True,
+        })
+        self.assertIn(rule, listed)
 
         # Duplicate fault_code (even from another real app) is a conflict: the
         # code is the fault store's primary key. temp_sensor is a genuinely
@@ -179,6 +182,7 @@ class TestFaultTriggersApi(GatewayTestCase):
         # Delete: 204, gone from the list, and the asserted fault is cleared.
         resp = requests.delete(self._url(f"/{rule['id']}"), timeout=10)
         self.assertEqual(resp.status_code, 204)
+        self.assertEqual(resp.content, b'')
         self.assertNotIn(rule['id'],
                          [r['id'] for r in requests.get(self._url(), timeout=10).json()['items']])
         self.assertTrue(self.poll_until_fault_cleared('TEST_LEVEL_HIGH', timeout=15.0),
