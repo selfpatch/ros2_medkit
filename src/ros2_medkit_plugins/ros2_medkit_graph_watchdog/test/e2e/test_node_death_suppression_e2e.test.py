@@ -669,7 +669,7 @@ class TestSuppressionLifecycleCleanShutdown(unittest.TestCase):
         # was vacuous before. Two full watchdog ticks after both labels read "active" means
         # node_death has run with the label in hand; then the count must cover EVERY visible
         # node. A count that only held still for a few seconds was not enough: under ASan one
-        # node joined after such a baseline (4 -> 5 across the walk, CI run 50163722912).
+        # node joined after such a baseline (4 -> 5 across the walk).
         wait_for_watchdog_ticks(self, PORT, 2, TICK_INTERVAL_MS)
         tracked_while_active = poll_every_visible_node_tracked(
             PORT, type(self)._client_node, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC)
