@@ -737,8 +737,8 @@ def _wait_until_node_death_owns(test):
     node_death earns a managed node only on its own tick, with the node online and its label
     read "active"; a deactivate that lands first leaves the node disowned. Then node_death never
     reports the departure: absence keeps advancing lifecycle_expectation's below-grace streak
-    (B2: GRAPH_NODE_INACTIVE matures, seen under ASan where the whole sequence took 1.5 s, CI run
-    50176482129) and GRAPH_NODE_DISAPPEARED is never raised (B3). The caller's armed wait already
+    (B2: GRAPH_NODE_INACTIVE matures, seen under ASan where the whole sequence took 1.5 s) and
+    GRAPH_NODE_DISAPPEARED is never raised (B3). The caller's armed wait already
     saw the label "active"; two full ticks after it, plus every visible node tracked, mean
     node_death has run with that label in hand.
     """
