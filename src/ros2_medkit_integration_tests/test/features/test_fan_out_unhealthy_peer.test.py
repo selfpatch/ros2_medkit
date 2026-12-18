@@ -193,13 +193,17 @@ class TestFanOutUnhealthyPeer(unittest.TestCase):
 
         Under load the aggregator can mark the live gateway unhealthy for a
         refresh cycle. It does not ask it then and names it unreachable.
+        Under load (ASan) the live gateway can also miss the aggregator's
+        fan-out budget (aggregation.timeout_ms) and be named timeout.
         """
         deadline = time.monotonic() + DISCOVERY_TIMEOUT
         while True:
             response = send()
             failures = response.json().get('x-medkit', {}).get('peer_failures', []) \
                 if response.status_code == 200 else []
-            live_marked = {'peer': LIVE, 'reason': 'unreachable'} in failures
+            live_marked = any(failure in failures
+                              for failure in ({'peer': LIVE, 'reason': 'unreachable'},
+                                              {'peer': LIVE, 'reason': 'timeout'}))
             if not live_marked or time.monotonic() >= deadline:
                 return response
             time.sleep(DISCOVERY_INTERVAL)
