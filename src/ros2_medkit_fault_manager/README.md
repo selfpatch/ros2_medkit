@@ -8,6 +8,27 @@ The FaultManager node provides a central point for fault aggregation and lifecyc
 It receives fault reports from multiple sources, aggregates them by `fault_code`, and provides
 query and clearing interfaces.
 
+Storage keys every fault record by `(fault_code, owner)`. Today every code has one record, shared by
+all its sources, with the owner `*`, so behaviour is the same as before the owner column existed.
+
+### Upgrading a database written before the owner column
+
+A SQLite store written by an earlier release is keyed by the bare `fault_code` and is rebuilt on the
+first open. That store holds one record per code, fed by every source, so every row becomes the
+shared record of its code (owner `*`) and keeps its `reporting_sources` as written. Its freeze
+frame, snapshots, recording links and near misses attach to that record. All of it runs in one
+transaction.
+
+The rebuild is one way, and opening a migrated store with an earlier release is unsupported. A copy
+of `faults.db` taken before the upgrade is the only way back: restore it instead of pointing the
+earlier release at the migrated file.
+
+A PostgreSQL database written by an earlier release is migrated in place on the first connection, by
+the same rules: the primary keys on the fault code become unique indexes over `(fault_code, owner)`
+and every row becomes the shared record of its code. It runs in one transaction, so a failure leaves
+the tables as they were. This migration is one way too: a copy of the database taken before the
+upgrade (`pg_dump`) is the only way back.
+
 ## Quick Start
 
 By default, faults are confirmed immediately when reported - no additional configuration needed.

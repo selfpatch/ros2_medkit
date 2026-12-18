@@ -559,7 +559,8 @@ void RosbagCapture::store_worker_loop() {
   }
 }
 
-void RosbagCapture::on_fault_prefailed(const std::string & fault_code) {
+void RosbagCapture::on_fault_prefailed(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     return;
   }
@@ -571,57 +572,60 @@ void RosbagCapture::on_fault_prefailed(const std::string & fault_code) {
   }
 }
 
-bool RosbagCapture::is_current_recording_primary(const std::string & fault_code) const {
+bool RosbagCapture::is_current_recording_primary(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-  return recording_post_fault_.load() && fault_code == current_fault_code_;
+  return recording_post_fault_.load() && id == current_fault_id_;
 }
 
-bool RosbagCapture::attach_to_active_recording(const std::string & fault_code,
-                                               const std::set<std::string> & entity_topics, uint64_t generation) {
+bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
+                                               uint64_t generation) {
+  const std::string & fault_code = id.fault_code;
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
     return false;
   }
   // A code already in the recording confirms a new episode: a delete action whose detach missed it
   // (a removal that threw, a heal before the post-roll was published) must not drop that row.
-  if (fault_code == current_fault_code_ || attached_fault_codes_.count(fault_code) > 0) {
-    recording_generations_[fault_code] = generation;
+  if (id == current_fault_id_ || attached_fault_ids_.count(id) > 0) {
+    recording_generations_[id] = generation;
     return true;
   }
   // Cap the attachment set: a flapping detector must not grow it without bound
   // between two post-roll windows. Past the cap the burst is already recorded,
   // only the per-fault lookup key is missing.
-  if (attached_fault_codes_.size() >= kMaxAttachedFaults) {
+  if (attached_fault_ids_.size() >= kMaxAttachedFaults) {
     RCLCPP_WARN(node_->get_logger(), "Post-fault recording already covers %zu faults, not attaching '%s'",
-                attached_fault_codes_.size(), fault_code.c_str());
+                attached_fault_ids_.size(), fault_code.c_str());
     // Widened anyway. What the cap withholds is the lookup key, not the data - and in
     // entity mode returning here withheld the data too, because the recording never
     // learned this fault's topics and should_capture_topic() then dropped every one of
     // its messages. The bag is the burst's black box either way.
-    widen_capture_filter_for(fault_code, entity_topics);
+    widen_capture_filter_for(id, entity_topics);
     return true;
   }
-  attached_fault_codes_.insert(fault_code);
-  recording_generations_[fault_code] = generation;
+  attached_fault_ids_.insert(id);
+  recording_generations_[id] = generation;
   RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
-              fault_code.c_str(), current_fault_code_.empty() ? "<cleared primary>" : current_fault_code_.c_str());
-  widen_capture_filter_for(fault_code, entity_topics);
+              fault_code.c_str(),
+              current_fault_id_.fault_code.empty() ? "<cleared primary>" : current_fault_id_.fault_code.c_str());
+  widen_capture_filter_for(id, entity_topics);
   return true;
 }
 
-void RosbagCapture::detach_from_active_recording(const std::string & fault_code) {
+void RosbagCapture::detach_from_active_recording(const FaultId & id) {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
     return;
   }
-  attached_fault_codes_.erase(fault_code);
-  recording_generations_.erase(fault_code);
-  if (fault_code == current_fault_code_) {
-    current_fault_code_.clear();
+  attached_fault_ids_.erase(id);
+  recording_generations_.erase(id);
+  if (id == current_fault_id_) {
+    current_fault_id_ = FaultId{};
   }
 }
 
-void RosbagCapture::widen_capture_filter_for(const std::string & fault_code, const std::set<std::string> & topics) {
+void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics) {
+  const std::string & fault_code = id.fault_code;
   // Entity mode scoped the in-flight writes to the first fault's topics; an
   // attached fault needs its own topics in the bag from the attach onwards, or
   // its row would serve a recording with none of its data. Union them in, and
@@ -649,13 +653,14 @@ void RosbagCapture::widen_capture_filter_for(const std::string & fault_code, con
   active_capture_topics_.insert(topics.begin(), topics.end());
 }
 
-void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
+void RosbagCapture::on_fault_confirmed(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   if (!config_.enabled || !running_.load()) {
     return;
   }
 
   // Read before the code joins a recording: a delete action from now on releases its row.
-  const uint64_t generation = retention_->delete_generation(fault_code);
+  const uint64_t generation = retention_->delete_generation(id);
 
   // Resolved before any lock is taken, and once for both users below. It reads the
   // fault store - whose busy timeout is five seconds - and enumerates the ROS graph
@@ -664,20 +669,20 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   // guard stays true, messages keep entering the bag, and the recording overruns
   // duration_after_sec by however long the store stalls.
   std::set<std::string> entity_topics;
-  if (config_.topics == "entity" && !is_current_recording_primary(fault_code)) {
-    entity_topics = compute_entity_topics(fault_code);
+  if (config_.topics == "entity" && !is_current_recording_primary(id)) {
+    entity_topics = compute_entity_topics(id);
   }
 
   // Faults arrive in bursts from one root cause, so a confirmation landing inside
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
-  if (attach_to_active_recording(fault_code, entity_topics, generation)) {
+  if (attach_to_active_recording(id, entity_topics, generation)) {
     return;
   }
 
   // A recording the store would drop anyway must not take the history the next fault needs.
-  if (!quota_admits_recording(fault_code, entity_topics) || !floor_admits_recording(fault_code)) {
+  if (!quota_admits_recording(id, entity_topics) || !floor_admits_recording(id)) {
     return;
   }
 
@@ -735,10 +740,10 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     // confirmation either attaches to this bag or starts its own - never both.
     {
       std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-      current_fault_code_ = fault_code;
+      current_fault_id_ = id;
       current_bag_path_ = bag_path;
-      attached_fault_codes_.clear();
-      recording_generations_ = {{fault_code, generation}};
+      attached_fault_ids_.clear();
+      recording_generations_ = {{id, generation}};
       recording_post_fault_.store(true);
       arm_post_fault_timer();
     }
@@ -780,6 +785,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
 
     RosbagFileInfo info;
     info.fault_code = fault_code;
+    info.owner = id.owner;
     info.recording_id = rosbag_recording_id(bag_path);
     info.file_path = bag_path;
     info.format = config_.format;
@@ -793,7 +799,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     info.size_bytes = bag_size;
     info.created_at_ns = created_at_ns;
 
-    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}})) {
+    if (store_rows_or_discard_bag({info}, bag_path, {{id, generation}})) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
@@ -803,7 +809,8 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
   }
 }
 
-void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
+void RosbagCapture::on_fault_cleared(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     return;
   }
@@ -813,7 +820,7 @@ void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
   // go on the retention worker: one line per removed recording, then one line for the fault once all
   // of them are gone.
   try {
-    auto removal = retention_->on_fault_cleared(fault_code);
+    auto removal = retention_->on_fault_cleared(id);
     if (!removal.deletes) {
       RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings", fault_code.c_str());
       return;
@@ -821,7 +828,7 @@ void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
     // A fault of the in-flight burst has no row yet: drop it from the recording
     // state so the finalize never writes one. A leftover row for a cleared fault
     // would keep the shared bag referenced forever and break the burst's cleanup.
-    detach_from_active_recording(fault_code);
+    detach_from_active_recording(id);
     if (removal.removed_rows == 0) {
       return;
     }
@@ -846,7 +853,8 @@ void RosbagCapture::on_fault_cleared(const std::string & fault_code) {
   }
 }
 
-bool RosbagCapture::on_fault_healed(const std::string & fault_code) {
+bool RosbagCapture::on_fault_healed(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     return false;
   }
@@ -854,13 +862,13 @@ bool RosbagCapture::on_fault_healed(const std::string & fault_code) {
   // Called from the report service under the core mutex: no throw, and the directories go on the worker.
   // The retention makes the only decision of this heal.
   try {
-    auto removal = retention_->on_fault_healed(fault_code);
+    auto removal = retention_->on_fault_healed(id);
     if (!removal.deletes) {
       RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' healed; keeping its recordings", fault_code.c_str());
       return false;
     }
     // As the clear: a fault that heals inside its post-fault window gets no row in that recording.
-    detach_from_active_recording(fault_code);
+    detach_from_active_recording(id);
     if (removal.removed_rows == 0) {
       return true;
     }
@@ -1258,7 +1266,8 @@ rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
   return qos;
 }
 
-std::set<std::string> RosbagCapture::compute_entity_topics(const std::string & fault_code) {
+std::set<std::string> RosbagCapture::compute_entity_topics(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   std::set<std::string> topics;
 
   // The whole resolution is guarded: this runs on a detached capture thread with
@@ -1266,7 +1275,7 @@ std::set<std::string> RosbagCapture::compute_entity_topics(const std::string & f
   // (e.g. SQLITE_BUSY). A throw here would terminate the process - the exact crash
   // the crash-safety work removed - so any failure degrades to "write everything".
   try {
-    auto fault = storage_->get_fault(fault_code);
+    auto fault = storage_->get_fault(id);
     if (fault && !fault->reporting_sources.empty()) {
       // reporting_sources hold the reporting node's FQN (e.g. "/planner_server").
       // Split each into (name, namespace) to match against topic endpoints.
@@ -1457,8 +1466,7 @@ void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
   prune_buffer();
 }
 
-bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
-                                           const std::set<std::string> & entity_topics) {
+bool RosbagCapture::quota_admits_recording(const FaultId & id, const std::set<std::string> & entity_topics) {
   // Only what the flush writes: the entity topics when resolved, else the whole buffer.
   size_t buffered_bytes = 0;
   {
@@ -1481,7 +1489,7 @@ bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
   }
   const double window = config_.duration_sec > 0.0 ? config_.duration_after_sec / config_.duration_sec : 0.0;
   const auto reserve = static_cast<size_t>(static_cast<double>(buffered_bytes) * (1.0 + std::max(0.0, window)));
-  return retention_->admits_new_recording(fault_code, reserve, pending);
+  return retention_->admits_new_recording(id, reserve, pending);
 }
 
 RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault_code) {
@@ -1844,7 +1852,8 @@ void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t cr
   });
 }
 
-bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
+bool RosbagCapture::floor_admits_recording(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   const uint64_t floor = floor_bytes();
   if (floor == 0) {
     return true;
@@ -1868,8 +1877,8 @@ bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
                 fault_code.c_str());
     return true;
   }
-  if (retention_->has_space_candidate_for_fault(fault_code, unreclaimable.other_device_paths,
-                                                unreclaimable.unremovable_paths, unreclaimable.missing_paths)) {
+  if (retention_->has_space_candidate_for_fault(id, unreclaimable.other_device_paths, unreclaimable.unremovable_paths,
+                                                unreclaimable.missing_paths)) {
     return true;
   }
   RCLCPP_INFO(node_->get_logger(),
@@ -2086,9 +2095,9 @@ void RosbagCapture::finalize_post_fault_recording() {
   // a recording that is already being finalised. Testing the guard under the same
   // lock also settles a timer firing concurrently with stop() - the loser sees the
   // recording already claimed and returns.
-  std::set<std::string> attached;
+  std::set<FaultId> attached;
   core::DeleteGenerations generations;
-  std::string fault_code;
+  FaultId fault_id;
   std::string bag_path;
   int64_t started_at_ns = 0;
   double recording_span_sec = 0.0;
@@ -2104,9 +2113,9 @@ void RosbagCapture::finalize_post_fault_recording() {
       post_fault_timer_->cancel();
     }
     recording_post_fault_.store(false);
-    attached.swap(attached_fault_codes_);
+    attached.swap(attached_fault_ids_);
     generations.swap(recording_generations_);
-    fault_code.swap(current_fault_code_);
+    std::swap(fault_id, current_fault_id_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
     // finalise opens its own recording the moment the guard drops, and would
@@ -2180,11 +2189,11 @@ void RosbagCapture::finalize_post_fault_recording() {
   // worker's. The row is stored only after the manifest is written, so a recording
   // is never listed before its manifest exists.
   RCLCPP_DEBUG(node_->get_logger(), "Post-fault window of '%s' closed, recording '%s' waits for the store",
-               fault_code.c_str(), bag_path.c_str());
+               fault_id.fault_code.c_str(), bag_path.c_str());
   ClosedRecording recording;
   recording.bag_path = std::move(bag_path);
-  recording.fault_code = std::move(fault_code);
-  recording.attached_fault_codes = std::move(attached);
+  recording.fault_id = std::move(fault_id);
+  recording.attached_ids = std::move(attached);
   recording.delete_generations = std::move(generations);
   recording.duration_sec = recording_span_sec;
   recording.created_at_ns = get_wall_clock_ns();
@@ -2211,19 +2220,21 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
     // confirmed inside this window each need their own lookup key to serve it. Which
     // of them still get one is decided in store_rows_or_discard_bag().
     std::vector<RosbagFileInfo> rows;
-    if (!recording.fault_code.empty()) {
-      info.fault_code = recording.fault_code;
+    if (!recording.fault_id.fault_code.empty()) {
+      info.fault_code = recording.fault_id.fault_code;
+      info.owner = recording.fault_id.owner;
       rows.push_back(info);
     }
-    for (const auto & code : recording.attached_fault_codes) {
-      info.fault_code = code;
+    for (const auto & attached_id : recording.attached_ids) {
+      info.fault_code = attached_id.fault_code;
+      info.owner = attached_id.owner;
       rows.push_back(info);
     }
 
     if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file completed: %s (%.2f MB, %.1fs, %zu attached fault(s))",
                   bag_path.c_str(), static_cast<double>(bag_size) / (1024.0 * 1024.0), info.duration_sec,
-                  recording.attached_fault_codes.size());
+                  recording.attached_ids.size());
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Failed to store recording '%s': %s", recording.bag_path.c_str(), e.what());

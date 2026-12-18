@@ -168,7 +168,9 @@ from harness import (  # noqa: E402, I100
     create_watchdog_test_launch,
     poll_cleared,
     poll_detector_status,
+    poll_every_visible_node_tracked,
     poll_faults,
+    wait_for_watchdog_ticks,
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
 )
@@ -189,6 +191,7 @@ PORT = get_test_port()
 FAULT_CODE_INACTIVE = 'GRAPH_NODE_INACTIVE'
 FAULT_CODE_DISAPPEARED = 'GRAPH_NODE_DISAPPEARED'
 DETECTOR_ID_LIFECYCLE = 'lifecycle_expectation'
+DETECTOR_ID_NODE_DEATH = 'node_death'
 _LIFECYCLE_PREFIX = f'plugins.graph_watchdog.detectors.{DETECTOR_ID_LIFECYCLE}'
 _NODE_DEATH_PREFIX = 'plugins.graph_watchdog.detectors.node_death'
 
@@ -728,6 +731,25 @@ def _poll_lifecycle_label(client_node, service_name, expected_label, timeout=30.
         client_node.destroy_client(client)
 
 
+def _wait_until_node_death_owns(test):
+    """Wait until node_death has OWNED the target node, before it is deactivated.
+
+    node_death earns a managed node only on its own tick, with the node online and its label
+    read "active"; a deactivate that lands first leaves the node disowned. Then node_death never
+    reports the departure: absence keeps advancing lifecycle_expectation's below-grace streak
+    (B2: GRAPH_NODE_INACTIVE matures, seen under ASan where the whole sequence took 1.5 s, CI run
+    50176482129) and GRAPH_NODE_DISAPPEARED is never raised (B3). The caller's armed wait already
+    saw the label "active"; two full ticks after it, plus every visible node tracked, mean
+    node_death has run with that label in hand.
+    """
+    wait_for_watchdog_ticks(test, PORT, 2, TICK_INTERVAL_MS)
+    test.assertIsNotNone(
+        poll_every_visible_node_tracked(
+            PORT, type(test)._client_node, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC),
+        f'node_death never tracked every visible node, so {TARGET_NODE} may never have been '
+        'owned before the DEACTIVATE')
+
+
 def _call_change_state_once(client_node, service_name, transition_id, timeout=30.0):
     """One ``ChangeState`` call against `service_name`. ``True`` on ``result.success``."""
     client = client_node.create_client(ChangeState, service_name)
@@ -854,6 +876,7 @@ class TestBoundaryInactiveBelowGraceThenGone(unittest.TestCase):
             f'{TARGET_NODE} never reached "active" on its own - the trigger this row needs (a '
             'node armed for node_death, then driven non-active BELOW grace) was never set up',
         )
+        _wait_until_node_death_owns(self)
         self.assertTrue(
             _call_change_state_once(
                 type(self)._client_node, change_state_service,
@@ -976,6 +999,7 @@ class TestBoundaryMaturedThenGone(unittest.TestCase):
             f'{TARGET_NODE} never reached "active" on its own - the trigger this row needs (a '
             'node armed for node_death, then driven non-active) was never set up',
         )
+        _wait_until_node_death_owns(self)
         self.assertTrue(
             _call_change_state_once(
                 type(self)._client_node, change_state_service,

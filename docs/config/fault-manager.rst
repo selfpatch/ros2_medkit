@@ -136,12 +136,17 @@ it statically, so it needs network access at configure time. rosdep installs not
 A build without the option stops at startup when ``storage_type`` is ``postgres``.
 
 - Supported servers: PostgreSQL 14 and newer.
-- One database belongs to exactly one fault manager. Fault codes are the primary key, so two fault
-  managers on one database merge their faults and delete each other's rosbag rows. Give each fault
+- One database belongs to exactly one fault manager. A fault record is keyed by its code and owner,
+  so two fault managers on one database merge their faults and delete each other's rosbag rows. Give each fault
   manager its own database, or its own schema with ``options=-csearch_path=<schema>`` in the
   connection string.
 - A ``snapshots.rosbag.storage_path`` belongs to one fault manager too: two fault managers on one
   ``storage_path`` remove each other's store marker.
+- A database written by an earlier release is migrated in place on the first connection: the
+  primary keys on the fault code become unique indexes over (fault_code, owner), and every row
+  becomes the shared record of its code (owner ``*``). It runs in one transaction, so a failure
+  leaves the tables as they were. The migration is one way: a copy taken with ``pg_dump`` before
+  the upgrade is the only way back.
 - The audit log stays a local SQLite file, see ``audit_log.database_path``.
 - The node never logs ``database_url``. It logs host, port, database and user, or the service
   name. Error text from the server is logged and returned with the password from ``database_url``

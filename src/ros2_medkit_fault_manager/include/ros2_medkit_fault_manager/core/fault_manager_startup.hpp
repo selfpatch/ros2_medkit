@@ -46,16 +46,15 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink);
 
 /// Appends the audit event of one reclassified fault. May throw to fail the startup.
 using ReclassifyAuditFn =
-    std::function<void(const ros2_medkit::fault_detection::FaultRecord &, int64_t occurred_at_ns)>;
+    std::function<void(const FaultId &, const ros2_medkit::fault_detection::FaultRecord &, int64_t occurred_at_ns)>;
 
 /// Turns stale HEALED rows into CLEARED for codes whose healing is now disabled. Calls @p audit for
 /// each flipped fault when @p audit_enabled, with the fault as read before the commit and status
 /// CLEARED. Storage that is unreachable skips it with a warning.
-/// @return The codes turned into CLEARED; empty when it was skipped
-std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
-                                                 const FaultCodeThresholdResolver * fault_code_resolver,
-                                                 const DebounceConfig & global_debounce, bool audit_enabled,
-                                                 LogSink & sink, const std::string & logger,
-                                                 const ReclassifyAuditFn & audit);
+/// @return The records turned into CLEARED; empty when it was skipped
+std::vector<FaultId> reclassify_stale_healed(FaultStorage & storage,
+                                             const FaultCodeThresholdResolver * fault_code_resolver,
+                                             const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
+                                             const std::string & logger, const ReclassifyAuditFn & audit);
 
 }  // namespace ros2_medkit_fault_manager::core

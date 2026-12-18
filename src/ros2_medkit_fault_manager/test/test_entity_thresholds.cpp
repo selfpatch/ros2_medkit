@@ -30,7 +30,9 @@ namespace fs = std::filesystem;
 using ros2_medkit_fault_manager::DebounceConfig;
 using ros2_medkit_fault_manager::EntityDebounceOverride;
 using ros2_medkit_fault_manager::EntityThresholdResolver;
+using ros2_medkit_fault_manager::FaultId;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::kSharedOwner;
 using ros2_medkit_msgs::msg::Fault;
 using ros2_medkit_msgs::srv::ReportFault;
 
@@ -286,10 +288,10 @@ class PerEntityStorageTest : public ::testing::Test {
 // @verifies REQ_INTEROP_095
 TEST_F(PerEntityStorageTest, LidarFaultConfirmsImmediately) {
   auto ts = clock_.now();
-  storage_.report_fault_event("LIDAR_FAIL", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Lidar failure",
-                              "/sensors/lidar", ts.nanoseconds(), lidar_config_);
+  storage_.report_fault_event(FaultId{"LIDAR_FAIL", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Lidar failure", "/sensors/lidar", ts.nanoseconds(), lidar_config_);
 
-  auto fault = storage_.get_fault("LIDAR_FAIL");
+  auto fault = storage_.get_fault(FaultId{"LIDAR_FAIL", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 }
@@ -299,35 +301,35 @@ TEST_F(PerEntityStorageTest, MotorFaultNeedsDebouncing) {
   auto ts = clock_.now();
 
   // First event: counter = -1, threshold = -5, so PREFAILED
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Motor hot",
-                              "/powertrain/motor_left", ts.nanoseconds(), motor_config_);
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Motor hot", "/powertrain/motor_left", ts.nanoseconds(), motor_config_);
 
-  auto fault = storage_.get_fault("MOTOR_OVERHEAT");
+  auto fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);
 
   // Events 2-4: still PREFAILED (counter = -2, -3, -4)
   for (int i = 0; i < 3; ++i) {
-    storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "",
-                                "/powertrain/motor_left", clock_.now().nanoseconds(), motor_config_);
+    storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                                "", "/powertrain/motor_left", clock_.now().nanoseconds(), motor_config_);
   }
-  fault = storage_.get_fault("MOTOR_OVERHEAT");
+  fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);
 
   // Event 5: counter = -5, meets threshold -> CONFIRMED
-  storage_.report_fault_event("MOTOR_OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "",
-                              "/powertrain/motor_left", clock_.now().nanoseconds(), motor_config_);
-  fault = storage_.get_fault("MOTOR_OVERHEAT");
+  storage_.report_fault_event(FaultId{"MOTOR_OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "", "/powertrain/motor_left", clock_.now().nanoseconds(), motor_config_);
+  fault = storage_.get_fault(FaultId{"MOTOR_OVERHEAT", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 }
 
 // @verifies REQ_INTEROP_095
 TEST_F(PerEntityStorageTest, UnknownEntityUsesGlobalConfig) {
   auto ts = clock_.now();
-  storage_.report_fault_event("UNKNOWN_FAULT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Unknown",
-                              "/some/unknown/entity", ts.nanoseconds(), global_);
+  storage_.report_fault_event(FaultId{"UNKNOWN_FAULT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Unknown", "/some/unknown/entity", ts.nanoseconds(), global_);
 
-  auto fault = storage_.get_fault("UNKNOWN_FAULT");
+  auto fault = storage_.get_fault(FaultId{"UNKNOWN_FAULT", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // Global threshold=-1 -> immediate
 }
@@ -337,16 +339,16 @@ TEST_F(PerEntityStorageTest, DifferentEntitiesSameFaultCode) {
   auto ts = clock_.now();
 
   // Motor reports with motor config (debounced)
-  storage_.report_fault_event("OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Motor overheat",
-                              "/powertrain/motor_left", ts.nanoseconds(), motor_config_);
-  auto fault = storage_.get_fault("OVERHEAT");
+  storage_.report_fault_event(FaultId{"OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Motor overheat", "/powertrain/motor_left", ts.nanoseconds(), motor_config_);
+  auto fault = storage_.get_fault(FaultId{"OVERHEAT", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_PREFAILED);  // Motor needs 5 events
 
   // Lidar reports same fault_code with lidar config (threshold=-1)
   // Counter is now -2, lidar threshold is -1, -2 <= -1 -> CONFIRMED
-  storage_.report_fault_event("OVERHEAT", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Lidar overheat",
-                              "/sensors/lidar", clock_.now().nanoseconds(), lidar_config_);
-  fault = storage_.get_fault("OVERHEAT");
+  storage_.report_fault_event(FaultId{"OVERHEAT", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Lidar overheat", "/sensors/lidar", clock_.now().nanoseconds(), lidar_config_);
+  fault = storage_.get_fault(FaultId{"OVERHEAT", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // Lidar config confirms at -1, counter is -2
 }
 
@@ -355,18 +357,18 @@ TEST_F(PerEntityStorageTest, LidarHealingWithThreshold1) {
   auto ts = clock_.now();
 
   // Confirm fault
-  storage_.report_fault_event("LIDAR_FAIL", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Lidar failure",
-                              "/sensors/lidar", ts.nanoseconds(), lidar_config_);
-  auto fault = storage_.get_fault("LIDAR_FAIL");
+  storage_.report_fault_event(FaultId{"LIDAR_FAIL", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR,
+                              "Lidar failure", "/sensors/lidar", ts.nanoseconds(), lidar_config_);
+  auto fault = storage_.get_fault(FaultId{"LIDAR_FAIL", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);
 
   // One PASSED event should heal (healing_threshold=1 for lidar)
   // Counter goes from -1 to 0 (no status change at 0) then +1 -> healed
-  storage_.report_fault_event("LIDAR_FAIL", fd::ReportKind::kPassed, 0, "", "/sensors/lidar",
+  storage_.report_fault_event(FaultId{"LIDAR_FAIL", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/sensors/lidar",
                               clock_.now().nanoseconds(), lidar_config_);
-  storage_.report_fault_event("LIDAR_FAIL", fd::ReportKind::kPassed, 0, "", "/sensors/lidar",
+  storage_.report_fault_event(FaultId{"LIDAR_FAIL", kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/sensors/lidar",
                               clock_.now().nanoseconds(), lidar_config_);
-  fault = storage_.get_fault("LIDAR_FAIL");
+  fault = storage_.get_fault(FaultId{"LIDAR_FAIL", kSharedOwner});
   EXPECT_EQ(fault->status, Fault::STATUS_HEALED);
 }
 
@@ -374,10 +376,10 @@ TEST_F(PerEntityStorageTest, LidarHealingWithThreshold1) {
 TEST_F(PerEntityStorageTest, BackwardCompatibleWithoutResolver) {
   // When no per-entity config is used, passing global config gives same behavior as before
   auto ts = clock_.now();
-  storage_.report_fault_event("FAULT_1", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test", "/node1",
-                              ts.nanoseconds(), global_);
+  storage_.report_fault_event(FaultId{"FAULT_1", kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "Test",
+                              "/node1", ts.nanoseconds(), global_);
 
-  auto fault = storage_.get_fault("FAULT_1");
+  auto fault = storage_.get_fault(FaultId{"FAULT_1", kSharedOwner});
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->status, Fault::STATUS_CONFIRMED);  // Global threshold=-1
 }
