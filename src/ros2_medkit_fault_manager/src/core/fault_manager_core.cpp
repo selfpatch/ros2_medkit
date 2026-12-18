@@ -1025,6 +1025,7 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
       // otherwise all carry the same id and collapse into one download.
       rosbag_snapshot.bulk_data_id = rosbag_info.recording_id;
       rosbag_snapshot.rosbag_file_path = rosbag_info.file_path;
+      rosbag_snapshot.rosbag_directory_identity = rosbag_info.directory_identity;
       // Stored directory total; get() replaces it with the size of the named storage files.
       rosbag_snapshot.size_bytes = rosbag_info.size_bytes;
       rosbag_snapshot.duration_sec = rosbag_info.duration_sec;

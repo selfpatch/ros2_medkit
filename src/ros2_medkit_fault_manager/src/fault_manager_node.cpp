@@ -29,6 +29,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "rclcpp/parameter_map.hpp"
@@ -899,12 +900,12 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   // get() has read metadata.yaml outside the core lock. Do not advertise a
   // bulk-data ID that retention released during that read.
   const bool recheck = revision != rosbag_retention_->removal_revision();
-  std::set<std::pair<std::string, std::string>> live;
+  std::set<std::tuple<std::string, std::string, std::string>> live;
   if (recheck) {
     try {
       for (const auto & row : storage_->get_rosbag_files(request->fault_code)) {
         if (published_live_directory(row, *retention_worker_)) {
-          live.emplace(row.recording_id, row.file_path);
+          live.emplace(row.recording_id, row.file_path, row.directory_identity);
         }
       }
     } catch (const std::exception & e) {
@@ -915,7 +916,7 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   }
   for (const auto & entry : detail.snapshots) {
     if (recheck && entry.type == core::kSnapshotRosbag &&
-        live.count({entry.bulk_data_id, entry.rosbag_file_path}) == 0) {
+        live.count({entry.bulk_data_id, entry.rosbag_file_path, entry.rosbag_directory_identity}) == 0) {
       continue;
     }
     ros2_medkit_msgs::msg::Snapshot snapshot;
@@ -2438,7 +2439,9 @@ void FaultManagerNode::handle_get_snapshots(
       rosbag_info->size_bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
       if (revision != rosbag_retention_->removal_revision()) {
         const auto current = storage_->get_rosbag_file(request->fault_code);
-        if (!current || current->file_path != rosbag_info->file_path) {
+        if (!current || current->file_path != rosbag_info->file_path ||
+            current->directory_identity != rosbag_info->directory_identity ||
+            !published_live_directory(*current, *retention_worker_)) {
           rosbag_info.reset();
         }
       }
@@ -2807,12 +2810,12 @@ void FaultManagerNode::handle_list_rosbags(
       auto live = available;
       live.insert(live.end(), unavailable_rows.begin(), unavailable_rows.end());
       facts = rosbag_retention_->recording_list_facts(recording_ids, &live);
-      std::set<std::pair<std::string, std::string>> surviving;
+      std::set<std::tuple<std::string, std::string, std::string>> surviving;
       for (const auto & row : live) {
-        surviving.emplace(row.fault_code, row.file_path);
+        surviving.emplace(row.fault_code, row.file_path, row.directory_identity);
       }
       const auto released = [&](const RosbagFileInfo & row) {
-        return surviving.count({row.fault_code, row.file_path}) == 0;
+        return surviving.count({row.fault_code, row.file_path, row.directory_identity}) == 0;
       };
       available.erase(std::remove_if(available.begin(), available.end(), released), available.end());
       unavailable_rows.erase(std::remove_if(unavailable_rows.begin(), unavailable_rows.end(), released),

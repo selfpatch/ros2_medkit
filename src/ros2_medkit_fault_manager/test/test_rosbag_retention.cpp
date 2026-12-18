@@ -784,6 +784,28 @@ TEST_F(RosbagRetentionStore, RevalidationUsesSurvivingLinksForListingFacts) {
   }
 }
 
+TEST_F(RosbagRetentionStore, RevalidationDropsAReplacedDirectoryAtTheSamePath) {
+  InMemoryFaultStorage storage;
+  auto old = row("SAME", "same_recording", 1000);
+  old.directory_identity = "old directory";
+  seed_rosbag_rows(storage, {old});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  const auto before = retention.removal_revision();
+  auto selected = std::vector<RosbagFileInfo>{old};
+
+  retention.forget_path(old.file_path);
+  auto replacement = old;
+  replacement.directory_identity = "new directory";
+  replacement.created_at_ns += 1000;
+  seed_rosbag_rows(storage, {replacement});
+
+  retention.discard_released(before, selected);
+  EXPECT_TRUE(selected.empty());
+  selected = {old};
+  retention.recording_list_facts({old.recording_id}, &selected);
+  EXPECT_TRUE(selected.empty());
+}
+
 TEST_F(RosbagRetentionStore, FailedEvictionAppliesOverQuotaToActualCharge) {
   for (const bool drop : {false, true}) {
     for (const size_t cap : {0u, 1u}) {

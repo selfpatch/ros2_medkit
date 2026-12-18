@@ -91,8 +91,8 @@ class FaultManagerNode : public rclcpp::Node {
   }
 
   /// Bind a directly seeded test recording as the real capture writer does.
-  std::optional<std::string> bind_rosbag_directory_for_test(const std::string & path) {
-    if (!retention_worker_->remember_directory(path)) {
+  std::optional<std::string> bind_rosbag_directory_for_test(const std::string & path, bool opened_for_capture = false) {
+    if (!retention_worker_->remember_directory(path, opened_for_capture)) {
       return std::nullopt;
     }
     return retention_worker_->remembered_directory_id(path);

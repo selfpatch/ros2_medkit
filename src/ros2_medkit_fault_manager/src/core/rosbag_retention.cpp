@@ -44,13 +44,13 @@ void append_unique(std::vector<FreedRecording> & out, const std::vector<FreedRec
 }
 
 void keep_live_links(std::vector<RosbagFileInfo> & rows, const std::vector<RosbagFileInfo> & current) {
-  std::set<std::pair<std::string, std::string>> live;
+  std::set<std::tuple<std::string, std::string, std::string>> live;
   for (const auto & row : current) {
-    live.emplace(row.fault_code, row.file_path);
+    live.emplace(row.fault_code, row.file_path, row.directory_identity);
   }
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [&](const auto & row) {
-                              return live.count({row.fault_code, row.file_path}) == 0;
+                              return live.count({row.fault_code, row.file_path, row.directory_identity}) == 0;
                             }),
              rows.end());
 }

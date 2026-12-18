@@ -1741,6 +1741,51 @@ TEST_F(FaultEventPublishingTest, GetFaultDropsOnlyTheRemovedPathWhenRecordingIds
   EXPECT_EQ(live.front().file_path, kept_row.file_path);
 }
 
+TEST_F(FaultEventPublishingTest, GetFaultRejectsAReplacementAtTheSamePath) {
+  ReportedBag original("get_fault_replaced", "same_recording");
+  ReportedBag replacement("get_fault_replacement", "same_recording");
+  ASSERT_TRUE(call_report_fault("REPLACED_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+
+  auto row = original.row_for("REPLACED_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
+
+  bool replaced = false;
+  std::optional<std::string> replacement_identity;
+  fault_manager_->set_get_fault_after_read_hook_for_test([&](auto & retention) {
+    retention.forget_path(row.file_path);
+    std::filesystem::rename(original.dir, original.root / "retired");
+    std::filesystem::rename(replacement.dir, original.dir);
+    replacement_identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path, true);
+    if (!replacement_identity) {
+      return;
+    }
+    auto new_row = row;
+    new_row.directory_identity = *replacement_identity;
+    new_row.created_at_ns += 1000;
+    seed_rosbag_rows(fault_manager_->get_storage_for_test(), {new_row});
+    replaced = true;
+  });
+  auto response = call_get_fault("REPLACED_FAULT");
+  fault_manager_->set_get_fault_after_read_hook_for_test({});
+  ASSERT_TRUE(replaced);
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success);
+  const auto & snapshots = response->environment_data.snapshots;
+  EXPECT_EQ(std::count_if(snapshots.begin(), snapshots.end(),
+                          [](const auto & snapshot) {
+                            return snapshot.type == ros2_medkit_msgs::msg::Snapshot::TYPE_ROSBAG;
+                          }),
+            0);
+  const auto live = fault_manager_->get_storage().get_rosbag_files("REPLACED_FAULT");
+  ASSERT_EQ(live.size(), 1u);
+  ASSERT_TRUE(replacement_identity.has_value());
+  EXPECT_EQ(live.front().directory_identity, *replacement_identity);
+  EXPECT_NE(live.front().directory_identity, row.directory_identity);
+}
+
 // The other three services that quote a recording's size. GetFault above covers the
 // snapshot entry. These are the remaining answers, each driven through its own
 // service call, so what every assertion here reads is the service's own reply.
