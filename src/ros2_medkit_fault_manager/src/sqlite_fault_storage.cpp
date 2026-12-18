@@ -1593,6 +1593,15 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       }
       candidates.insert(in.file_path);
     }
+    for (const auto & [path, identity] : changes.bound_removals) {
+      SqliteStatement bind(
+          db_, "UPDATE rosbag_files SET removal_pending = ? WHERE file_path = ? AND removal_pending = 'pending'");
+      bind.bind_text(1, identity);
+      bind.bind_text(2, path);
+      if (bind.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("Failed to bind pending rosbag identity: ") + sqlite3_errmsg(db_));
+      }
+    }
     // A failed check throws: the change set rolls back and no path is reported orphaned.
     for (const auto & path : candidates) {
       if (!path_referenced(path)) {
@@ -1777,6 +1786,24 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removals() co
     pending.push_back(std::move(info));
   }
   return pending;
+}
+
+std::optional<RosbagFileInfo> SqliteFaultStorage::get_pending_rosbag_removal(const std::string & path) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement stmt(db_, (std::string("SELECT ") + kRosbagColumns +
+                             ", removal_pending FROM rosbag_files WHERE file_path = ? "
+                             "AND removal_pending <> '' ORDER BY created_at_ns ASC, id ASC LIMIT 1")
+                                .c_str());
+  stmt.bind_text(1, path);
+  if (!stmt.step_row()) {
+    return std::nullopt;
+  }
+  auto info = read_rosbag_row(stmt);
+  const auto state = stmt.column_text(7);
+  if (state != "pending") {
+    info.removal_progress = state;
+  }
+  return info;
 }
 
 std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {

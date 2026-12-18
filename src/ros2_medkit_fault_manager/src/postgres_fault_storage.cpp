@@ -1299,6 +1299,10 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
               in.removal_progress.empty() ? "pending" : in.removal_progress);
       candidates.insert(in.file_path);
     }
+    for (const auto & [path, identity] : changes.bound_removals) {
+      execute(tx, "UPDATE rosbag_files SET removal_pending = $2 WHERE file_path = $1 AND removal_pending = 'pending'",
+              path, identity);
+    }
     std::vector<std::string> orphaned;
     for (const auto & path : candidates) {
       if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = '' LIMIT 1", path)
@@ -1456,6 +1460,26 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removals() const 
       pending.push_back(std::move(info));
     }
     return pending;
+  });
+}
+
+std::optional<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removal(const std::string & path) const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_pending_rosbag_removal", [&](pqxx::work & tx) -> std::optional<RosbagFileInfo> {
+    const auto result = execute(tx,
+                                std::string("SELECT ") + kRosbagColumns +
+                                    ", removal_pending FROM rosbag_files WHERE file_path = $1 "
+                                    "AND removal_pending <> '' ORDER BY created_at_ns ASC, id ASC LIMIT 1",
+                                path);
+    if (result.empty()) {
+      return std::nullopt;
+    }
+    auto info = read_rosbag_row(result[0]);
+    const auto state = result[0]["removal_pending"].as<std::string>();
+    if (state != "pending") {
+      info.removal_progress = state;
+    }
+    return info;
   });
 }
 

@@ -498,6 +498,44 @@ TYPED_TEST(RosbagRetentionParityTest, NewCapLoserIsPendingUntilItsDirectoryIsRem
   EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), future.size_bytes);
 }
 
+TYPED_TEST(RosbagRetentionParityTest, DeferredCapRemovalSurvivesRestartBeforeWorkerStarts) {
+  this->use_retention(this->cap(1));
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "parity_handoff", RetentionWorker::Mode::kInline,
+                                                  this->storage_.get());
+  this->retention_->set_removal_binding([worker](const std::string & path) {
+    return worker->remembered_directory_id(path);
+  });
+  const auto older = this->row("HANDOFF", "fault_HANDOFF_old", 1000);
+  worker->remember_directory(older.file_path, true);
+  this->store({older});
+  const auto newer = this->row("HANDOFF", "fault_HANDOFF_new", 2000);
+  worker->remember_directory(newer.file_path, true);
+  this->store({newer});
+
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, older.file_path);
+  ASSERT_FALSE(pending.front().removal_progress.empty());
+  RetentionWorker restarted(test_log_sink(), "parity_handoff", RetentionWorker::Mode::kInline, this->storage_.get());
+  const auto original = this->dir_ / "handoff_original";
+  const auto replacement = this->dir_ / "handoff_replacement";
+  std::filesystem::rename(older.file_path, original);
+  std::filesystem::create_directory(older.file_path);
+  std::ofstream(std::filesystem::path(older.file_path) / "foreign") << "keep";
+  EXPECT_FALSE(restarted.remove_recording(
+      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(older.file_path) / "foreign"));
+  EXPECT_EQ(this->storage_->get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::rename(older.file_path, replacement);
+  std::filesystem::rename(original, older.file_path);
+  EXPECT_TRUE(restarted.remove_recording(
+      {older.file_path, older.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_FALSE(std::filesystem::exists(older.file_path));
+  EXPECT_TRUE(std::filesystem::exists(replacement / "foreign"));
+  EXPECT_TRUE(std::filesystem::exists(newer.file_path));
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
 TYPED_TEST(RosbagRetentionParityTest, PendingInsertPersistsBoundDirectoryIdentityAtomically) {
   auto row = this->row("PARTIAL", "partial_writer", 1000);
   row.removal_progress = "12:34/56:78";

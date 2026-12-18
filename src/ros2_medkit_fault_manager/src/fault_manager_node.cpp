@@ -426,6 +426,9 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   retention_limits.auto_cleanup = config_.snapshots_rosbag_auto_cleanup;
   rosbag_retention_ =
       std::make_shared<core::RosbagRetention>(*storage_, retention_limits, log_sink_, config_.logger_name);
+  rosbag_retention_->set_removal_binding([worker = retention_worker_](const std::string & path) {
+    return worker->remembered_directory_id(path);
+  });
   rosbag_retention_->set_policy(retention_degraded_            ? core::RetentionMode::kDegraded
                                 : retention_policy_ != nullptr ? core::RetentionMode::kConfigured
                                                                : core::RetentionMode::kUnconfigured,

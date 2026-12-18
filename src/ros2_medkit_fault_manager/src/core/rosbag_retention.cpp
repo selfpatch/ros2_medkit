@@ -237,10 +237,27 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
   if (changes.remove.empty() && changes.remove_recordings.empty() && changes.pending_insert.empty()) {
     return storage_.apply_rosbag_changes(changes);
   }
+  RosbagChangeSet bound = changes;
+  if (changes.defer_removal && removal_binding_) {
+    const auto bind = [&](const std::string & path) {
+      if (bound.bound_removals.count(path) == 0) {
+        const auto identity = removal_binding_(path);
+        if (identity && !identity->empty()) {
+          bound.bound_removals.emplace(path, *identity);
+        }
+      }
+    };
+    for (const auto & link : changes.remove) {
+      bind(link.file_path);
+    }
+    for (const auto & row : changes.pending_insert) {
+      bind(row.file_path);
+    }
+  }
   // Every committed link removal invalidates listing facts, including metadata-only
   // stale cleanup. Publish before the worker can touch a directory; include an uncertain commit.
   try {
-    auto result = storage_.apply_rosbag_changes(changes);
+    auto result = storage_.apply_rosbag_changes(bound);
     ++removal_revision_;
     return result;
   } catch (const RosbagCommitInDoubt &) {
@@ -346,6 +363,10 @@ void RosbagRetention::track_new_recording(const RosbagFileInfo & row) {
 
 void RosbagRetention::set_store_remover(StoreRemover remover) {
   store_remover_ = std::move(remover);
+}
+
+void RosbagRetention::set_removal_binding(RemovalBinding binding) {
+  removal_binding_ = std::move(binding);
 }
 
 void RosbagRetention::dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const {

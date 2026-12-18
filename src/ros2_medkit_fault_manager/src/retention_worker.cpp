@@ -872,6 +872,12 @@ bool RetentionWorker::has_remembered_directory(const std::string & path) const {
   return live_directories_.find(path) != live_directories_.end();
 }
 
+std::optional<std::string> RetentionWorker::remembered_directory_id(const std::string & path) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto known = live_directories_.find(path);
+  return known == live_directories_.end() ? std::nullopt : std::optional<std::string>(known->second);
+}
+
 bool RetentionWorker::matches_remembered_directory(const std::string & path) const {
   std::string expected;
   {
@@ -1892,6 +1898,28 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       if (!known.empty()) {
         current.removal_progress = std::move(known.mapped());
       }
+    }
+  }
+  if (pending) {
+    try {
+      const auto saved = storage_->get_pending_rosbag_removal(recording.path);
+      if (!saved) {
+        return false;  // A stale job cannot remove a new directory at the same path.
+      }
+      if (current.reason == core::RemovalReason::kRetry) {
+        if (!retry_owns_progress(current.removal_progress, saved->removal_progress)) {
+          return false;
+        }
+      } else if (!saved->removal_progress.empty()) {
+        // The database committed this identity with the pending transition.
+        // A later capture may have replaced the worker's in-memory path cache.
+        current.removal_progress = saved->removal_progress;
+      }
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not inspect pending removal '%s': %s",
+                 recording.path.c_str(), e.what());
+      schedule_retry(current, false);
+      return false;
     }
   }
   bool removed = false;

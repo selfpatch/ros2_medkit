@@ -371,6 +371,9 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
 }
 
 void RosbagCapture::init(StorageProbeFn storage_probe) {
+  retention_->set_removal_binding([worker = retention_worker_](const std::string & path) {
+    return worker->remembered_directory_id(path);
+  });
   retention_->set_store_remover([worker = retention_worker_](const core::FreedRecording & recording) {
     worker->remove_recording(recording);
   });

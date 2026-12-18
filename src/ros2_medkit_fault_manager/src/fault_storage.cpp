@@ -682,7 +682,12 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
   if (changes.defer_removal) {
     for (const auto & row : rosbag_files_) {
       if (std::binary_search(result.orphaned_paths.begin(), result.orphaned_paths.end(), row.info.file_path)) {
-        pending.push_back(row.info);
+        auto bound = row.info;
+        const auto identity = changes.bound_removals.find(bound.file_path);
+        if (identity != changes.bound_removals.end()) {
+          bound.removal_progress = identity->second;
+        }
+        pending.push_back(std::move(bound));
       }
     }
     for (const auto & in : changes.pending_insert) {
@@ -702,6 +707,10 @@ RosbagApplyResult InMemoryFaultStorage::apply_rosbag_changes(const RosbagChangeS
       RosbagFileInfo row = in;
       if (row.recording_id.empty()) {
         row.recording_id = rosbag_recording_id(row.file_path);
+      }
+      const auto identity = changes.bound_removals.find(row.file_path);
+      if (row.removal_progress.empty() && identity != changes.bound_removals.end()) {
+        row.removal_progress = identity->second;
       }
       pending.push_back(std::move(row));
     }
@@ -840,6 +849,16 @@ RosbagInventory InMemoryFaultStorage::rosbag_inventory() const {
 std::vector<RosbagFileInfo> InMemoryFaultStorage::get_pending_rosbag_removals() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return pending_removals_;
+}
+
+std::optional<RosbagFileInfo> InMemoryFaultStorage::get_pending_rosbag_removal(const std::string & path) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto & row : pending_removals_) {
+    if (row.file_path == path) {
+      return row;
+    }
+  }
+  return std::nullopt;
 }
 
 std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const std::string & entity_fqn) const {

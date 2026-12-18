@@ -278,6 +278,12 @@ class RosbagRetention {
   using StoreRemover = std::function<void(const FreedRecording &)>;
   void set_store_remover(StoreRemover remover);
 
+  /// Install before any removal decision. Returns an identity remembered when
+  /// the recording was opened or found on the verified storage volume. The
+  /// callback only reads memory and may run under the retention mutex.
+  using RemovalBinding = std::function<std::optional<std::string>(const std::string & path)>;
+  void set_removal_binding(RemovalBinding binding);
+
   /// Priority of a stored recording: the highest priority of the faults it is linked to, 0
   /// unless kConfigured.
   /// @throws a storage failure
@@ -599,6 +605,7 @@ class RosbagRetention {
   bool protect_all_{false};
   StoreHook store_hook_;
   StoreRemover store_remover_;
+  RemovalBinding removal_binding_;
 };
 
 }  // namespace ros2_medkit_fault_manager::core

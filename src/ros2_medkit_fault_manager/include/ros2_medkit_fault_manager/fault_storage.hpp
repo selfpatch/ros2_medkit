@@ -217,6 +217,9 @@ struct RosbagChangeSet {
   std::vector<RosbagFileInfo> pending_insert;
   std::vector<RosbagLink> remove;              ///< Remove these links
   std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
+  /// Identity already bound to each directory before its last live link becomes pending.
+  /// Backends save it in the same transaction as the pending transition.
+  std::map<std::string, std::string> bound_removals;
   /// Keep the last links pending until finish_rosbag_removal() confirms the directory is gone.
   /// A link released while a sibling survives is always removed immediately.
   bool defer_removal{false};
@@ -467,6 +470,16 @@ class FaultStorage {
   virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const {
     return rosbag_inventory().pending;
   }
+  /// Read one pending path before a worker touches it. Persistent backends
+  /// override this with an indexed lookup rather than scanning the inventory.
+  virtual std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const {
+    for (const auto & row : get_pending_rosbag_removals()) {
+      if (row.file_path == path) {
+        return row;
+      }
+    }
+    return std::nullopt;
+  }
 
   /// Save the directory identity before recursion, then the empty directory before rmdir.
   virtual void set_rosbag_removal_progress(const std::string & path, const std::string & id) = 0;
@@ -599,6 +612,7 @@ class InMemoryFaultStorage : public FaultStorage {
   size_t get_total_rosbag_storage_bytes() const override;
   RosbagInventory rosbag_inventory() const override;
   std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override;
   void set_rosbag_removal_progress(const std::string & path, const std::string & id) override;
   void finish_rosbag_removal(const std::string & path, const std::string & expected_progress) override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;

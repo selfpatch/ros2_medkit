@@ -86,6 +86,9 @@ class RetentionWorker {
   void remember_directory(const std::string & path, bool opened_for_capture = false);
   /// Whether this worker has observed and bound the directory at this path.
   bool has_remembered_directory(const std::string & path) const;
+  /// The identity captured before a removal decision. No file-system lookup:
+  /// the public path may already name a replacement volume or directory.
+  std::optional<std::string> remembered_directory_id(const std::string & path) const;
   /// True only when the public name still resolves to the directory bound when the writer opened it.
   bool matches_remembered_directory(const std::string & path) const;
   /// Whether a remembered recording still has the parent directory where it was first observed.

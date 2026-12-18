@@ -2670,7 +2670,12 @@ TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
   EXPECT_FALSE(storage_->get_rosbag_file("CLEARED_ON_WORKER").has_value()) << "the clear left its row";
   EXPECT_TRUE(std::filesystem::exists(row->file_path)) << "the clear removed the directory on its own thread";
 
-  EXPECT_EQ(storage_->get_pending_rosbag_removals().size(), 1u);
+  const auto pending_before_worker = storage_->get_pending_rosbag_removals();
+  EXPECT_EQ(pending_before_worker.size(), 1u);
+  if (pending_before_worker.size() == 1u) {
+    EXPECT_FALSE(pending_before_worker.front().removal_progress.empty())
+        << "a restart before the worker starts would leave an unbound pending recording";
+  }
   EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), row->size_bytes);
   unblock.set_value();
   std::promise<void> barrier;
