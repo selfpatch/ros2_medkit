@@ -23,6 +23,7 @@ find_package(ament_cmake_python REQUIRED)
 install(
   FILES
     cmake/ROS2MedkitCompat.cmake
+    cmake/ROS2MedkitYamlCpp.cmake
     cmake/ROS2MedkitCcache.cmake
     cmake/ROS2MedkitCoverage.cmake
     cmake/ROS2MedkitLinting.cmake
