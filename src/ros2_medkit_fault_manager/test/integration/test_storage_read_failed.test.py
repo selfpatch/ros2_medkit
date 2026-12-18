@@ -24,6 +24,7 @@ serving. Nothing else touches the storage in this launch: no time-based
 confirmation, no capture, so GetFault is the read that meets the change.
 """
 
+from contextlib import closing
 import os
 import shutil
 import sqlite3
@@ -39,7 +40,9 @@ import launch_testing.markers
 import rclpy
 from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
-from ros2_medkit_msgs.srv import GetFault, ListFaults, ReportFault
+from ros2_medkit_msgs.srv import (
+    GetFault, GetFaultChecked, GetFaultManagerStatus, ListFaults, ListFaultsChecked, ReportFault,
+)
 
 FAULT_CODE = 'STORAGE_READ_FAILS'
 
@@ -94,12 +97,21 @@ class TestStorageReadFailed(unittest.TestCase):
                 ReportFault, '/fault_manager/report_fault')
             cls.get_client = cls.node.create_client(GetFault, '/fault_manager/get_fault')
             cls.list_client = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
-            for client in (cls.report_client, cls.get_client, cls.list_client):
+            cls.checked_list = cls.node.create_client(
+                ListFaultsChecked, '/fault_manager/list_faults_checked')
+            cls.checked_get = cls.node.create_client(
+                GetFaultChecked, '/fault_manager/get_fault_checked')
+            cls.status = cls.node.create_client(GetFaultManagerStatus, '/fault_manager/get_status')
+            for client in (cls.report_client, cls.get_client, cls.list_client,
+                           cls.checked_list, cls.checked_get, cls.status):
                 assert client.wait_for_service(timeout_sec=30.0), \
                     f'{client.srv_name} not available'
-            # Each primer is rejected before the storage is read.
+            # Wait out late reply discovery before the first assertion.
             for client, request in ((cls.report_client, ReportFault.Request()),
-                                    (cls.get_client, GetFault.Request())):
+                                    (cls.get_client, GetFault.Request()),
+                                    (cls.checked_get, GetFaultChecked.Request()),
+                                    (cls.checked_list, ListFaultsChecked.Request()),
+                                    (cls.status, GetFaultManagerStatus.Request())):
                 assert cls._wait_until_answered(client, request), \
                     f'{client.srv_name} never answered a call'
         except Exception:
@@ -134,6 +146,13 @@ class TestStorageReadFailed(unittest.TestCase):
 
     def test_01_failed_read_is_not_fault_not_found(self):
         """A read failing at sqlite3_step answers a storage failure; the node keeps serving."""
+        empty = self._call(self.checked_list, ListFaultsChecked.Request())
+        self.assertTrue(empty.success)
+        self.assertEqual(list(empty.faults), [])
+        get = GetFaultChecked.Request(fault_code=FAULT_CODE)
+        missing = self._call(self.checked_get, get)
+        self.assertFalse(missing.success)
+        self.assertFalse(missing.storage_unavailable)
         request = ReportFault.Request()
         request.fault_code = FAULT_CODE
         request.event_type = ReportFault.Request.EVENT_FAILED
@@ -169,6 +188,43 @@ class TestStorageReadFailed(unittest.TestCase):
         self.assertFalse(again.success)
         self.assertIsNotNone(self._call(self.list_client, ListFaults.Request()),
                              'ListFaults got no answer: the fault manager stopped')
+
+        failed = self._call(self.checked_get, get)
+        self.assertFalse(failed.success)
+        self.assertTrue(failed.storage_unavailable)
+        self.assertEqual(failed.fault, Fault())
+        listing = self._call(self.checked_list, ListFaultsChecked.Request())
+        self.assertFalse(listing.success)
+        for reply in (failed, listing):
+            self.assertEqual(reply.error_message, 'Fault storage unavailable')
+
+        status = self._call(self.status, GetFaultManagerStatus.Request())
+        self.assertEqual(status.storage_type, 'sqlite')
+        self.assertFalse(status.connected)
+        self.assertEqual(status.last_error, 'read_failed')
+        self.assertFalse(status.near_miss_trim_skipped)
+        self.assertFalse(status.healed_reclassification_skipped)
+
+        with closing(sqlite3.connect(_db_path(), isolation_level=None)) as conn:
+            conn.execute(f'ALTER TABLE faults RENAME COLUMN renamed_by_test TO {RENAMED_COLUMN}')
+        self.assertTrue(self._call(self.status, GetFaultManagerStatus.Request()).connected)
+        self.assertTrue(self._call(self.checked_get, get).success)
+        recovered = self._call(self.checked_list, ListFaultsChecked.Request())
+        self.assertTrue(recovered.success)
+        self.assertEqual([fault.fault_code for fault in recovered.faults], [FAULT_CODE])
+
+        # An environment failure preserves just enough to check ownership.
+        with closing(sqlite3.connect(_db_path(), isolation_level=None)) as conn:
+            conn.execute('ALTER TABLE snapshots RENAME COLUMN message_type TO renamed_by_test')
+            partial = self._call(self.checked_get, get)
+            self.assertFalse(partial.success)
+            self.assertTrue(partial.storage_unavailable)
+            self.assertEqual(partial.error_message, 'Fault storage unavailable')
+            self.assertEqual(partial.fault, Fault(
+                fault_code=FAULT_CODE, reporting_sources=[request.source_id]))
+            self.assertEqual(list(partial.environment_data.snapshots), [])
+            conn.execute('ALTER TABLE snapshots RENAME COLUMN renamed_by_test TO message_type')
+        self.assertTrue(self._call(self.checked_get, get).success)
 
 
 @launch_testing.post_shutdown_test()

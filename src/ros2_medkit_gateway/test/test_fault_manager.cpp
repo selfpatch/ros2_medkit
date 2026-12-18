@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -22,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include <medkit_test/wait_until.hpp>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -34,7 +36,8 @@
 #include "ros2_medkit_gateway/ros2/transports/ros2_fault_service_transport.hpp"
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
 #include "ros2_medkit_msgs/msg/fault_event.hpp"
-#include "ros2_medkit_msgs/srv/get_fault.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_checked.hpp"
+#include "ros2_medkit_msgs/srv/get_fault_manager_status.hpp"
 #include "ros2_medkit_msgs/srv/get_rosbag.hpp"
 #include "ros2_medkit_msgs/srv/get_snapshots.hpp"
 
@@ -44,7 +47,7 @@ using ros2_medkit_gateway::FaultManager;
 using ros2_medkit_gateway::ResourceChange;
 using ros2_medkit_gateway::ResourceChangeNotifier;
 using ros2_medkit_gateway::TriggerFaultSubscriber;
-using ros2_medkit_msgs::srv::GetFault;
+using ros2_medkit_msgs::srv::GetFaultChecked;
 using ros2_medkit_msgs::srv::GetRosbag;
 using ros2_medkit_msgs::srv::GetSnapshots;
 
@@ -717,8 +720,7 @@ TEST_F(FaultManagerTest, GetRosbagNotFound) {
 // against the live transport, because a mapping that is only tested against a
 // hand-set flag would not notice the transport ceasing to set it.
 
-// No fault manager on the graph: no answer was obtained, so this is the one
-// case that is genuinely the server's failure and must stay 503-worthy.
+// No fault manager on the graph: no answer is a server failure.
 // @verifies REQ_INTEROP_013
 TEST_F(FaultManagerTest, GetFaultWithNoServiceReportsUnavailable) {
   FaultManager fault_manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
@@ -737,9 +739,9 @@ TEST_F(FaultManagerTest, GetFaultWithNoServiceReportsUnavailable) {
 // substring match for "not found" would have caught.
 // @verifies REQ_INTEROP_013
 TEST_F(FaultManagerTest, GetFaultRefusedByTheStoreReportsDeclined) {
-  auto service = node_->create_service<GetFault>(
-      "/fault_manager/get_fault",
-      [](const std::shared_ptr<GetFault::Request> & /*request*/, const std::shared_ptr<GetFault::Response> & response) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [](const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                             const std::shared_ptr<GetFaultChecked::Response> & response) {
         response->success = false;
         response->error_message = "fault_code contains invalid character '~'";
       });
@@ -754,6 +756,119 @@ TEST_F(FaultManagerTest, GetFaultRefusedByTheStoreReportsDeclined) {
   EXPECT_EQ(result.failure, FaultFailure::Declined)
       << "a refusal from a reachable fault manager must not be reported as a server failure";
   EXPECT_EQ(result.error_message, "fault_code contains invalid character '~'");
+}
+
+// Even a reply with misleading wording must take the storage failure path.
+TEST_F(FaultManagerTest, GetFaultStorageFailureReportsUnavailable) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [](const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                             const std::shared_ptr<GetFaultChecked::Response> & response) {
+        response->storage_unavailable = true;
+        response->error_message = "Fault not found: driver details";
+      });
+
+  start_spinning();
+  FaultManager fault_manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  const auto result = fault_manager.get_fault_with_env("STORED");
+  stop_spinning();
+
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.failure, FaultFailure::Unavailable);
+  EXPECT_EQ(result.error_message, "Fault storage unavailable");
+}
+
+TEST_F(FaultManagerTest, EnvironmentFailureKeepsSourcesForRecordingScope) {
+  auto service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [](const std::shared_ptr<GetFaultChecked::Request> & request,
+                                             const std::shared_ptr<GetFaultChecked::Response> & response) {
+        response->storage_unavailable = true;
+        response->fault.fault_code = request->fault_code;
+        response->fault.reporting_sources = {"/sensors/lidar"};
+        response->fault.description = "not a complete detail";
+      });
+
+  start_spinning();
+  FaultManager manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  const auto result = manager.get_fault("LIDAR", "");
+  const auto owned = manager.get_fault_with_env("LIDAR", "/sensors");
+  const auto outside = manager.get_fault_with_env("LIDAR", "/engine");
+  const auto owned_row = manager.get_fault("LIDAR", "/sensors");
+  const auto outside_row = manager.get_fault("LIDAR", "/engine");
+  stop_spinning();
+
+  EXPECT_EQ(owned.failure, FaultFailure::Unavailable);
+  EXPECT_EQ(owned_row.failure, FaultFailure::Unavailable);
+  EXPECT_EQ(outside.failure, FaultFailure::Declined);
+  EXPECT_EQ(outside_row.failure, FaultFailure::Declined);
+  EXPECT_TRUE(outside.data.empty());
+  EXPECT_TRUE(outside_row.data.empty());
+
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.failure, FaultFailure::Unavailable);
+  const nlohmann::json scope = {{"reporting_sources", {"/sensors/lidar"}}};
+  EXPECT_EQ(result.data, scope);
+}
+
+TEST_F(FaultManagerTest, StorageStatusBoundsSlowProbesAndSkipsBusyExecutor) {
+  using Status = ros2_medkit_msgs::srv::GetFaultManagerStatus;
+  std::atomic<bool> stall{false};
+  std::promise<void> release_probe;
+  std::promise<void> release_detail;
+  std::promise<void> detail_started;
+  auto started = detail_started.get_future();
+  auto status_service = node_->create_service<Status>(
+      "/fault_manager/get_status",
+      [&stall, ready = release_probe.get_future().share()](const std::shared_ptr<Status::Request> & /*request*/,
+                                                           const std::shared_ptr<Status::Response> & response) {
+        if (stall.load()) {
+          ready.wait_for(2s);
+        }
+        response->storage_type = "memory";
+        response->connected = true;
+      });
+  auto detail_service = node_->create_service<GetFaultChecked>(
+      "/fault_manager/get_fault_checked", [&detail_started, ready = release_detail.get_future().share()](
+                                              const std::shared_ptr<GetFaultChecked::Request> & /*request*/,
+                                              const std::shared_ptr<GetFaultChecked::Response> & /*response*/) {
+        detail_started.set_value();
+        ready.wait_for(2s);
+      });
+  start_spinning();
+  FaultManager manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  const auto healthy = [&manager]() {
+    return medkit_test::wait_until(
+        [&manager]() {
+          const auto status = manager.storage_status();
+          return status && status->value("status", "") == "healthy";
+        },
+        5s);
+  };
+  // Establish both directions of DDS discovery before measuring a call.
+  EXPECT_TRUE(healthy());
+  stall.store(true);
+  auto before = std::chrono::steady_clock::now();
+  const auto timed_out = manager.storage_status();
+  EXPECT_LT(std::chrono::steady_clock::now() - before, 1s);
+  release_probe.set_value();
+  EXPECT_TRUE(healthy());
+
+  auto detail = std::async(std::launch::async, [&manager]() {
+    return manager.get_fault_with_env("BUSY");
+  });
+  EXPECT_EQ(started.wait_for(5s), std::future_status::ready);
+  before = std::chrono::steady_clock::now();
+  const auto busy = manager.storage_status();
+  EXPECT_LT(std::chrono::steady_clock::now() - before, 1s);
+  release_detail.set_value();
+  detail.get();
+  EXPECT_TRUE(healthy());
+  stop_spinning();
+
+  ASSERT_TRUE(timed_out);
+  EXPECT_EQ(timed_out->at("status"), "degraded");
+  EXPECT_EQ(timed_out->at("last_error"), "status_timeout");
+  ASSERT_TRUE(busy);
+  EXPECT_EQ(busy->at("status"), "unknown");
 }
 
 int main(int argc, char ** argv) {

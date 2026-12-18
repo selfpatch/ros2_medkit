@@ -72,17 +72,23 @@ RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<s
   bool in_scope = false;
   for (const auto & code : fault_codes) {
     const auto fault = fault_manager.get_fault(code, "");
+    // An environment read error does not invalidate the sources read from the fault row.
+    if (!fault.success) {
+      if (fault.failure != FaultFailure::Unavailable) {
+        continue;
+      }
+      if (!fault.data.contains("reporting_sources")) {
+        unanswered = true;  // A later fault can still put the recording in scope.
+        continue;
+      }
+    }
     // The list's rule, or the rule by which GET {entity}/faults/{code} advertises the download.
-    if (fault.success && (fault_reported_by_any(fault.data, scope) || fault_in_source_scope(fault.data, scope))) {
+    if (fault_reported_by_any(fault.data, scope) || fault_in_source_scope(fault.data, scope)) {
       if (in_scope_codes == nullptr) {
         return RecordingScope::kInScope;
       }
       in_scope_codes->push_back(code);
       in_scope = true;
-      continue;
-    }
-    if (!fault.success && fault.failure == FaultFailure::Unavailable) {
-      unanswered = true;  // a later fault can still put the recording in scope
     }
   }
   if (in_scope) {

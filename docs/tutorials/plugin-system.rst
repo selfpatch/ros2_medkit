@@ -291,7 +291,13 @@ providing access to gateway data and utilities:
 - ``entity_types_of(id)`` - the types of the entities that hold an id, in the order component, app, area,
   function, read from one cache generation: the way to find which typed call a bare id needs
 - ``list_entity_faults(type, entity_id)`` - query faults for an entity: the local ones, plus those of the peers the
-  entity names among its ``contributors`` (none for an entity only this gateway holds)
+  entity names among its ``contributors`` (none for an entity only this gateway holds).
+  A failed local read returns an object with ``error_code`` set to ``service-unavailable``.
+  Check for this error before iterating the array and propagate it as HTTP 503.
+  Providers that project these records should derive from ``ManagerBackedFaultProvider``
+  so the gateway preserves failed detail and scope reads. Providers with an
+  independent backend continue to use ``FaultProvider``. If the backend is
+  configurable, override ``uses_fault_manager()`` to return false in independent mode.
 - ``validate_entity_for_route(req, res, entity_id)`` - validate that the entity of the route's type exists, auto-sending SOVD errors on failure
 - ``register_capability()`` / ``register_entity_capability(type, id, name)`` - register custom capabilities on entities
 
@@ -492,6 +498,10 @@ relative to the API prefix (no leading slash), and a handler. Use ``PluginReques
             if (!entity) return;  // Error already sent
 
             auto faults = ctx_->list_entity_faults(entity->type, entity->id);
+            if (faults.is_object() && faults.value("error_code", "") == "service-unavailable") {
+              res.send_error(503, "service-unavailable", "Fault storage unavailable");
+              return;
+            }
             res.send_json({{"entity", entity->id}, {"faults", faults}});
           }},
      };

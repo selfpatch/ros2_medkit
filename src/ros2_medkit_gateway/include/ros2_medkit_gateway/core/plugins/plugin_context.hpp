@@ -104,8 +104,9 @@ class PluginContext {
   // ---- Fault access ----
 
   /// List faults for a given entity. Returns JSON array of fault objects.
-  /// Empty array if entity has no faults or fault manager is unavailable. When
-  /// more than one entity holds the id, returns an error object instead:
+  /// Empty if the entity has no faults or no fault manager is configured. An
+  /// unavailable manager or failed read returns an object with error_code "service-unavailable".
+  /// When more than one entity holds the id, returns an error object instead:
   /// {"error_code": "invalid-parameter", "message": ..., "entity_types": [...]}
   /// (prefer list_entity_faults(type, id)).
   [[deprecated("name the entity type: list_entity_faults(type, id)")]] virtual nlohmann::json

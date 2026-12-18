@@ -452,11 +452,13 @@ Configure how the gateway connects to the fault manager services and event topic
      - string
      - ``""``
      - Optional namespace prefix for fault manager service and event topic resolution.
-       Examples: ``""`` -> ``/fault_manager/list_faults``, ``"robot1"`` -> ``/robot1/fault_manager/list_faults``.
+       With ``"robot1"``, the gateway lists faults via ``/robot1/fault_manager/list_faults_checked``.
+       Deployments that remap individual services must also remap ``list_faults_checked``,
+       ``get_fault_checked`` and ``get_status`` under ``/fault_manager`` when upgrading.
    * - ``fault_manager.service_timeout_sec``
      - float
      - ``5.0``
-     - Timeout for fault manager service calls such as ``list_faults`` and
+     - Timeout for fault manager service calls such as ``list_faults_checked`` and
        ``get_snapshots``. Must be finite and greater than ``0``; anything else
        is refused with a warning and ``5.0`` is used. Zero or negative would
        make every fault call report "service not available" instead of waiting,

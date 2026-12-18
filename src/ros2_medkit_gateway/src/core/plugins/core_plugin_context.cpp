@@ -233,7 +233,9 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
 
   nlohmann::json local_faults = nlohmann::json::array();
 
-  if (wiring_.fault_manager && wiring_.fault_manager->is_available()) {
+  if (wiring_.fault_manager) {
+    // The checked list can already answer before the write services are discovered.
+    // Use this call's outcome, independent of aggregate readiness.
     // Mirror the HTTP per-entity fault handler: fetch all faults, then scope
     // them to the entity's resolved App-FQN set (APP -> itself, COMPONENT ->
     // hosted apps, AREA -> descendant apps, FUNCTION -> host apps) via the
@@ -241,7 +243,11 @@ nlohmann::json CorePluginContext::list_entity_faults_typed(SovdEntityType entity
     // object; this method's contract is a bare array, so extract and filter
     // the inner array.
     auto result = wiring_.fault_manager->list_faults("");
-    if (result.success && result.data.contains("faults") && result.data["faults"].is_array()) {
+    if (!result.success) {
+      // Manager-backed providers must not project a failed read as zero matches.
+      return nlohmann::json{{"error_code", ERR_SERVICE_UNAVAILABLE}, {"message", "Fault storage unavailable"}};
+    }
+    if (result.data.contains("faults") && result.data["faults"].is_array()) {
       const auto & cache = services_->entity_cache();
       const auto source_fqns = faults::resolve_entity_source_fqns(cache, entity_type, entity_id);
       local_faults = faults::filter_faults_by_sources(result.data["faults"], source_fqns);

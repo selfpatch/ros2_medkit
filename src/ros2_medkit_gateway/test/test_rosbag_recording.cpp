@@ -62,6 +62,7 @@ class FakeFaultTransport : public FaultServiceTransport {
   /// Stands for a store that could not be read: an answer, but not about the recording.
   bool get_rosbag_declines_everything{false};
   bool get_fault_unavailable{false};
+  bool environment_unavailable{false};
   /// Fault codes whose read gets no answer while the others answer.
   std::set<std::string> get_fault_unavailable_for;
   bool list_rosbags_fails{false};
@@ -136,6 +137,11 @@ class FakeFaultTransport : public FaultServiceTransport {
     }
     const auto found = faults.find(fault_code);
     if (found == faults.end()) {
+      return r;
+    }
+    if (environment_unavailable) {
+      r.failure = FaultFailure::Unavailable;
+      r.data = {{"reporting_sources", found->second}};
       return r;
     }
     r.success = true;
@@ -271,6 +277,22 @@ TEST_F(FindRecordingTest, ABurstRecordingIsFoundThroughAnyOfItsFaults) {
   EXPECT_EQ(find("fault_LIDAR_1000").status, RecordingLookupStatus::kFound);
   EXPECT_EQ(find("fault_LIDAR_1000", {"/powertrain/motor"}).status, RecordingLookupStatus::kFound);
   EXPECT_EQ(find("fault_LIDAR_1000", {"/chassis"}).status, RecordingLookupStatus::kNotInEntity);
+}
+
+// @verifies REQ_INTEROP_073
+TEST(RecordingScopeTest, EnvironmentFailurePreservesRecordingOwnership) {
+  auto transport = std::make_shared<FakeFaultTransport>();
+  FaultManager manager(transport);
+  transport->faults["LIDAR"] = {"/sensors/lidar"};
+  transport->faults["MOTOR"] = {"/powertrain/motor"};
+  transport->environment_unavailable = true;
+
+  const std::set<std::string> scope = {"/sensors/lidar"};
+  std::vector<std::string> owned;
+  EXPECT_EQ(faults::recording_scope(manager, {"MOTOR", "LIDAR"}, scope, &owned), faults::RecordingScope::kInScope);
+  EXPECT_EQ(owned, std::vector<std::string>{"LIDAR"});
+  EXPECT_EQ(faults::recording_scope(manager, {"MOTOR"}, scope), faults::RecordingScope::kNotInScope);
+  EXPECT_EQ(faults::recording_scope(manager, {"ABSENT"}, scope), faults::RecordingScope::kNotInScope);
 }
 
 // @verifies REQ_INTEROP_073

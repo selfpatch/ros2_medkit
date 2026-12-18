@@ -52,8 +52,8 @@ GATEWAY_NAME = 'ros2_medkit_gateway'
 GATEWAY_FQN = f'{NAMESPACE}/{GATEWAY_NAME}'
 FAULT_MANAGER_FQN = f'{NAMESPACE}/fault_manager'
 FAULT_SERVICES = [
-    'report_fault', 'get_fault', 'list_faults', 'clear_fault', 'get_snapshots',
-    'get_rosbag', 'list_rosbags',
+    'report_fault', 'get_fault_checked', 'list_faults_checked', 'get_status',
+    'clear_fault', 'get_snapshots', 'get_rosbag', 'list_rosbags',
 ]
 LAUNCHED_APPS = {
     GATEWAY_NAME, 'fault_manager', 'temp_sensor', 'managed_lifecycle',
@@ -159,6 +159,12 @@ class TestNamespacedGatewayHelperNodes(GatewayTestCase):
         # nothing serves, and the gateway answers 503.
         data = self.poll_endpoint('/faults', timeout=20.0)
         self.assertIn('items', data)
+        self.get_json('/apps/fault_manager/faults/NOT_STORED', expected_status=404)
+        self.poll_endpoint_until(
+            '/health',
+            lambda d: d.get('x-medkit-fault-manager', {}).get('connected') is True,
+            timeout=20.0,
+        )
 
     def test_subscription_node_samples_topics(self):
         topic = self.encode_topic_path('/powertrain/engine/temperature')

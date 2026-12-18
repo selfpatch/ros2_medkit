@@ -288,6 +288,58 @@ Query faults from the FaultManager with optional filtering.
 
    auto result = client->async_send_request(request);
 
+Checked fault reads
+~~~~~~~~~~~~~~~~~~~
+
+Use ``/fault_manager/list_faults_checked`` (``ListFaultsChecked``) for the same
+filters and correlation fields as ``ListFaults`` plus ``success`` and
+``error_message``. Only a successful empty result means no faults matched.
+
+``/fault_manager/get_fault_checked`` (``GetFaultChecked``) accepts the same
+``fault_code`` as ``GetFault`` and returns the same fault and environment
+data. When ``success`` is false, ``storage_unavailable`` distinguishes a failed
+read (true) from a missing or rejected code (false). If the fault row was read
+but its environment was unavailable, only ``fault.fault_code`` and
+``fault.reporting_sources`` are populated for the gateway's ownership check.
+The gateway returns 404 outside the reporting scope and 503 inside it.
+Neither checked service returns driver details on failure.
+
+The original services keep their names and message definitions. A legacy
+``ListFaults`` client still gets an empty list on a failed read. Upgrade the
+fault manager before the gateway. The gateway requires the checked services
+and returns HTTP 503 when they are missing.
+
+.. warning::
+
+   Deploy the gateway and its updated fault provider plugins together. Replace
+   the OPC UA shared library with the build from the same release. For custom
+   providers that project manager records, adopt ``ManagerBackedFaultProvider``,
+   propagate errors from ``list_entity_faults`` and rebuild against the new
+   headers. Plugin API version 8 alone does not identify this behavior.
+   An older library can still load, hide a failed read behind an empty list
+   or forward a clear when the ownership check failed.
+
+   Before enabling traffic, verify in staging that a failed storage read
+   returns HTTP 503 on the plugin entity's fault list and that deleting a
+   fault in that state sends no clear request to the manager.
+
+GetFaultManagerStatus.srv
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Call ``/fault_manager/get_status`` with an empty request. A point lookup
+tests the fault table, including an empty one, and follows the normal
+PostgreSQL reconnect backoff. The result includes
+
+- ``storage_type`` (``memory``, ``sqlite`` or ``postgres``) and ``connected``
+  (whether this read succeeded).
+- ``last_error`` (empty, ``read_failed`` or ``connection_failed``) for checked
+  reads, probes and skipped startup work. ``last_connection_error`` describes
+  the last failed PostgreSQL connection round using a fixed category such
+  as ``connection_refused``. Unknown messages use ``connection_failed``.
+  Both fields retain history after recovery.
+- ``near_miss_trim_skipped`` and ``healed_reclassification_skipped`` record
+  which startup operations storage refused. They remain set for this run.
+
 GetSnapshots.srv
 ~~~~~~~~~~~~~~~~
 

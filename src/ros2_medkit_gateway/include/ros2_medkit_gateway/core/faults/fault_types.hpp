@@ -26,30 +26,24 @@ using json = nlohmann::json;
 /// Which layer failed a fault-management call. Meaningful only when the
 /// outcome's `success` is false.
 ///
-/// The distinction is structural, not textual. A transport knows for a fact
-/// whether it obtained an answer from the fault manager, and that is the only
-/// thing that separates a server-side failure from a client-side one: a fault
-/// manager that answered and declined is healthy, and the request is what was
-/// at fault, however the refusal happens to be worded. Reading the words
-/// instead cannot make that call - the message is prose the fault manager is
-/// free to change, and any wording a matcher did not anticipate is
-/// indistinguishable from an outage.
+/// The transport distinguishes storage failures from rejected requests by
+/// the checked service's result fields, independently of message wording.
 enum class FaultFailure : uint8_t {
   /// The fault manager answered and declined: no such fault, a code it will
   /// not accept, or a fault outside the requested scope. A client error.
   Declined,
-  /// No answer was obtained at all - the service was missing, uninitialised,
-  /// or timed out. The only genuinely server-side case.
+  /// The service did not answer or explicitly reported a storage failure.
   Unavailable,
 };
 
 /// Outcome of a fault-management operation that returns JSON. `data` carries
-/// the response body the handler will serve on success; remains empty on
-/// errors.
+/// the response body on success. If only the environment read failed,
+/// get_fault may retain reporting_sources for recording ownership checks.
+/// A failed response must never be served as a fault.
 ///
 /// `failure` defaults to `Declined` so that a producer which reports a failure
 /// without classifying it cannot manufacture a server error: 503 has to be
-/// asked for, and only a transport that failed to get an answer asks.
+/// asked for, by the transport.
 struct FaultResult {
   bool success;
   json data;
@@ -61,7 +55,8 @@ struct FaultResult {
 /// `{ "fault": {...}, "environment_data": {...} }` already converted to JSON
 /// by the transport. The handler post-processes rosbag snapshots to add the
 /// per-request `bulk_data_uri` (which depends on entity_path) and the
-/// freeze_frame snapshots to extract their primary value.
+/// freeze_frame snapshots to extract their primary value. On an environment
+/// read failure only fault.reporting_sources is retained for scope checks.
 struct FaultWithEnvJsonResult {
   bool success;
   std::string error_message;

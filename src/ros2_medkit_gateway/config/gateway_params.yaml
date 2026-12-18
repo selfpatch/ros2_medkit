@@ -199,9 +199,9 @@ ros2_medkit_gateway:
     fault_manager:
       # Namespace prefix used to resolve Fault Manager services.
       # Examples:
-      #   ""        -> /fault_manager/list_faults
-      #   "robot1"  -> /robot1/fault_manager/list_faults
-      #   "/robot1" -> /robot1/fault_manager/list_faults
+      #   ""        -> /fault_manager/list_faults_checked
+      #   "robot1"  -> /robot1/fault_manager/list_faults_checked
+      #   "/robot1" -> /robot1/fault_manager/list_faults_checked
       namespace: ""
 
       # Timeout (in seconds) for Fault Manager service calls

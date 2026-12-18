@@ -38,6 +38,8 @@ struct CoreParts {
   DebounceConfig global_debounce;                                   ///< After sanitizing
   std::unique_ptr<EntityThresholdResolver> entity_resolver;         ///< nullptr when none loaded
   std::unique_ptr<FaultCodeThresholdResolver> fault_code_resolver;  ///< nullptr when none loaded
+  bool near_miss_trim_skipped{false};
+  std::string storage_type;  ///< Effective backend after fallback.
 };
 
 /// Opens the storage and the audit log, applies the storage caps, loads the threshold files and the
@@ -56,6 +58,6 @@ std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
                                                  const FaultCodeThresholdResolver * fault_code_resolver,
                                                  const DebounceConfig & global_debounce, bool audit_enabled,
                                                  LogSink & sink, const std::string & logger,
-                                                 const ReclassifyAuditFn & audit);
+                                                 const ReclassifyAuditFn & audit, bool * skipped = nullptr);
 
 }  // namespace ros2_medkit_fault_manager::core

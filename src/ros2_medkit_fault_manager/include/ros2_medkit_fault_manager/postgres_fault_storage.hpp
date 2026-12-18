@@ -122,6 +122,8 @@ class PgFaultStorage : public FaultStorage {
   /// Whether a connection to the server is open.
   bool connected() const;
 
+  std::string last_connection_error() const override;
+
  private:
   /// Wrapper the pqxx exec function
   template <typename... Args>
