@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -1648,22 +1650,37 @@ TEST_F(RosbagRetentionStore, RecoveryWaitsForJournalLeaseAndRechecksItsName) {
   const int fd = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   ASSERT_GE(fd, 0);
   ASSERT_EQ(::flock(fd, LOCK_EX), 0);
+  int state_pipe[2];
+  ASSERT_EQ(::pipe(state_pipe), 0);
   const pid_t child = ::fork();
   ASSERT_GE(child, 0);
   if (child == 0) {
+    ::close(state_pipe[0]);
+    const char ready = 'r';
+    static_cast<void>(::write(state_pipe[1], &ready, 1));
     RetentionWorker recovery(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-    ::_exit(recovery.recover_unstored(dir_.string()) ? 0 : 2);
+    const bool recovered = recovery.recover_unstored(dir_.string());
+    const char finished = 'f';
+    static_cast<void>(::write(state_pipe[1], &finished, 1));
+    ::close(state_pipe[1]);
+    ::_exit(recovered ? 0 : 2);
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
-  int child_status = 0;
-  const auto early = ::waitpid(child, &child_status, WNOHANG);
+  ::close(state_pipe[1]);
+  char ready = 0;
+  EXPECT_EQ(::read(state_pipe[0], &ready, 1), 1);
+  EXPECT_EQ(ready, 'r');
+  pollfd completion{state_pipe[0], POLLIN | POLLHUP, 0};
+  int early;
+  do {
+    early = ::poll(&completion, 1, 150);
+  } while (early < 0 && errno == EINTR);
   EXPECT_EQ(early, 0) << "recovery consumed a marker still leased by its publisher";
+  int child_status = 0;
   std::filesystem::remove(marker);
   EXPECT_EQ(::flock(fd, LOCK_UN), 0);
   ::close(fd);
-  if (early == 0) {
-    ASSERT_EQ(::waitpid(child, &child_status, 0), child);
-  }
+  EXPECT_EQ(::waitpid(child, &child_status, 0), child);
+  ::close(state_pipe[0]);
   EXPECT_TRUE(WIFEXITED(child_status));
   EXPECT_EQ(WEXITSTATUS(child_status), 0);
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "data"));
