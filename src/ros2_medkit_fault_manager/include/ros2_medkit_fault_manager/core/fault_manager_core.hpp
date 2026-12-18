@@ -276,8 +276,10 @@ class FaultManagerCore {
 
   /// Appends one audit event. No-op when the log is off, or when only confirmations are logged and
   /// this is not one. Throws AuditFailClosedError when audit_log.fail_closed is set and the append fails.
-  void record_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
-                         int64_t occurred_at_ns);
+  /// @param id The record that moved: its owner is written to the row unless the record is shared.
+  /// @param source_id The report's source, or the kAuditSource* mechanism for an automatic transition.
+  void record_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
+                         const std::string & source_id, int64_t occurred_at_ns);
 
   /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
   /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
@@ -396,6 +398,8 @@ class FaultManagerCore {
     int64_t cleared_at_ns{0};
     /// Steady-clock time of the clear. The correlation cleanup keeps the windows open at it.
     std::chrono::steady_clock::time_point cleared_at_steady;
+    /// The record is a symptom cleared with its root cause: its audit row names that mechanism.
+    bool symptom{false};
   };
 
   /// A write that waits for a read to be announced: a report, or a clear of unknown outcome.
@@ -418,10 +422,11 @@ class FaultManagerCore {
   /// records. @p fault is the record as read before the clear; no event without it. A @p late clear's event and
   /// audit record carry @p cleared_at_ns, a direct one's the time now. A storage error stops the symptom loop;
   /// @p outcome then lists the symptoms cleared before it and carries success=false and the error. When set,
-  /// @p auto_cleared receives the symptom records it cleared.
+  /// @p auto_cleared receives the symptom records it cleared. @p audit_source is the source of the
+  /// record's own audit row: an operator clear, or the auto-clear of a symptom whose clear was in doubt.
   void announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
                       const std::vector<FaultId> & symptoms, int64_t cleared_at_ns, bool late, ClearOutcome & outcome,
-                      std::vector<FaultId> * auto_cleared);
+                      std::vector<FaultId> * auto_cleared, const char * audit_source);
   /// Whether @p fault is still as the commit of @p committed left it: no later write touched it.
   static bool still_as_committed(const CommittedReport & committed, const fd::FaultRecord & fault);
   /// Whether @p fault holds the time that only the commit of @p committed writes.
@@ -432,8 +437,8 @@ class FaultManagerCore {
   /// policies. A per-source record has one source and never warns.
   void warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,
                                            const DebounceConfig & resolved);
-  void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
-                        int64_t occurred_at_ns);
+  void audit_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
+                        const std::string & source_id, int64_t occurred_at_ns);
   /// Whether the audit mode records @p transition: every kind, or with confirmed_only the confirmations and
   /// the rosbag deletes.
   bool audit_records(const std::string & transition) const;

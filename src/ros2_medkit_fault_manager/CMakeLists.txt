@@ -234,6 +234,11 @@ endif()
   medkit_test_needs_no_domain(test_rosbag_retention)
 
   # Retention rule parsing and resolution. Plain C++ core, no ROS node.
+  # Which per-source records share one snapshot capture. Plain C++ core, no ROS node.
+  medkit_add_gtest(test_capture_groups test/test_capture_groups.cpp)
+  target_link_libraries(test_capture_groups fault_manager_core)
+  medkit_test_needs_no_domain(test_capture_groups)
+
   medkit_add_gtest(test_retention_policy test/test_retention_policy.cpp)
   target_link_libraries(test_retention_policy fault_manager_core)
   medkit_test_needs_no_domain(test_retention_policy)
@@ -391,6 +396,18 @@ endif()
 
   medkit_add_launch_test(test_fault_shared_events
     test/integration/test_fault_shared_events.test.py TIMEOUT 120 LABELS "integration")
+
+  medkit_add_launch_test(test_fault_audit_rows
+    test/integration/test_fault_audit_rows.test.py TIMEOUT 180 LABELS "integration")
+
+  medkit_add_launch_test(test_fault_snapshot_grouping
+    test/integration/test_fault_snapshot_grouping.test.py TIMEOUT 200 LABELS "integration")
+
+  medkit_add_launch_test(test_fault_snapshot_queue
+    test/integration/test_fault_snapshot_queue.test.py TIMEOUT 330 LABELS "integration")
+
+  medkit_add_launch_test(test_fault_snapshot_cap
+    test/integration/test_fault_snapshot_cap.test.py TIMEOUT 120 LABELS "integration")
 
   # Drives healing with the event counts a one-event-per-transition reporter
   # actually sends: one FAILED per raise, one PASSED per clear. Parametrized over

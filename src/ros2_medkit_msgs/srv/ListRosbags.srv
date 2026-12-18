@@ -20,7 +20,9 @@
 # Request fields
 
 # Entity FQN (fully qualified name) to filter rosbags by.
-# A row is returned when one of its fault's reporting_sources equals it exactly.
+# A recording is listed when a reporting source of a record it is attached to equals entity_fqn
+# exactly; a node below it ("/robot/arm/joint" for "/robot/arm") is another entity.
+# An empty entity_fqn is refused (success is false) unless all_recordings is true.
 string entity_fqn
 
 # True: every stored recording, whatever reported its faults. entity_fqn is then

@@ -685,6 +685,9 @@ Basic Snapshot Settings
      - ``60.0``
      - Minimum seconds between snapshot captures for the same fault record.
        Prevents snapshot storms when a fault is reported repeatedly. Set to 0 to disable.
+       Per-source records of one code that confirm while the code's capture is queued or
+       running share it: it is sampled once and every record lists it under its own owner. A
+       record confirming after the capture was written gets a capture of its own.
    * - ``snapshots.max_per_fault``
      - ``10``
      - Maximum number of snapshot rows stored per fault record. One confirmation
@@ -764,7 +767,9 @@ Capture continuous rosbag recordings around fault events.
      - Enable rosbag recording for snapshots.
    * - ``rosbag.duration_sec``
      - ``5.0``
-     - Duration of pre-fault circular buffer.
+     - Duration of pre-fault circular buffer, measured on the steady clock: a
+       wall-clock step neither empties it nor keeps a message past it. The bag
+       records each message's wall-clock receipt time.
    * - ``rosbag.duration_after_sec``
      - ``1.0``
      - How long to record after fault. A fault confirming while this window is
@@ -1567,6 +1572,16 @@ Audit Log
 An append-only, hash-chained record of fault state transitions, for deployments
 that have to show afterwards what the fault state was and when it changed. Off
 by default: with it off there is no table, no file and no write cost.
+
+The ``source`` of a row says what drove the transition. A report drives
+``occurred`` and ``confirmed`` rows and its ``source_id`` is the source. An
+automatic transition carries its mechanism: ``auto_confirm_timer``,
+``auto_heal``, ``startup_reclassify``, ``clear_service`` (an operator clear) and
+``correlation_auto_clear`` (a symptom cleared with its root cause). The
+``owner`` of a row is the owner of a per-source record and is empty for the
+shared record of a code, so a shared record's rows are unchanged and an existing
+chain still verifies. A log created before the ``owner`` column existed gets the
+column on open.
 
 .. code-block:: yaml
 
