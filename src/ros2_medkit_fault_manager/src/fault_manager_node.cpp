@@ -592,6 +592,7 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       publication_retry_requested_.store(true);
       arm_retention_timer();
     });
+    post_publication_floor_passes();
 
     // The recapture cooldown gates the capture job as a whole, bags included, so it
     // puts a floor under how often a history can actually grow: a fault that
@@ -1550,10 +1551,24 @@ bool FaultManagerNode::retention_pass() {
   if (publication_retry) {
     storage_check_pending_ = true;
   }
-  if (storage_check_pending_) {
+  const bool was_displaced = displaced_recheck_pending_;
+  const bool checked_storage = storage_check_pending_;
+  if (checked_storage) {
     retry_rosbag_storage_check();
     again = again || storage_check_pending_ || publication_retry_requested_.load();
   }
+  if (!checked_storage && displaced_recheck_pending_) {
+    run_rosbag_storage_check(false);
+  }
+  if (was_displaced && !displaced_recheck_pending_ && !storage_unavailable_ && !storage_check_pending_) {
+    post_retention_reapply();
+    // The timer may otherwise stop as soon as the original identity returns,
+    // leaving an expired recording protected until another policy event.
+    retention_worker_->post("displaced return retention", [this]() {
+      run_retention_passes();
+    });
+  }
+  again = again || displaced_recheck_pending_;
   if (release_pending_) {
     const auto removed = forget_missing_and_release();
     again = !removed || again;
@@ -1652,9 +1667,22 @@ void FaultManagerNode::recover_legacy_rosbag_on_request() {
   if (!storage_unavailable_ || !unavailable_store_id_new_ || unavailable_paths_.empty()) {
     return;
   }
-  for (const auto & path : unavailable_paths_) {
+  std::vector<RosbagFileInfo> rows;
+  try {
+    rows = storage_->get_all_rosbag_files();
+  } catch (const std::exception &) {
+    return;  // A read service reports its own database failure.
+  }
+  std::set<std::string> examined;
+  for (const auto & row : rows) {
+    const auto & path = row.file_path;
+    if (!row.publication_verified || unavailable_paths_.count(path) == 0 || !examined.insert(path).second) {
+      continue;  // Pending and later-created paths cannot prove that the old store returned.
+    }
     std::string error;
-    if (look_up_directory(path, error) == DirectoryLookup::kFound) {
+    if (look_up_directory(path, error) == DirectoryLookup::kFound &&
+        (row.directory_identity.empty() ||
+         RetentionWorker::live_directory_matches(path, row.directory_identity) == true)) {
       // The ordinary return transition binds the legacy directory before a
       // service filters it, retries a failed marker write and keeps a refused
       // fault clear pending.
@@ -1707,6 +1735,8 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
         if (*matches) {
           if (!storage_->verify_rosbag_publication(row.file_path, row.directory_identity)) {
             publication_retry_requested_.store(true);
+          } else {
+            publication_floor_pending_.emplace(row.recording_id, row.created_at_ns);
           }
         } else {
           auto quarantine = rosbag_retention_->quarantine_displaced(row.file_path);
@@ -1722,6 +1752,19 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
     RCLCPP_WARN(get_logger(), "Rosbag publication recovery will retry: %s", e.what());
     return false;
   }
+}
+
+void FaultManagerNode::post_publication_floor_passes() {
+  if (!rosbag_capture_) {
+    return;
+  }
+  auto capture = rosbag_capture_;
+  for (const auto & [recording_id, created_at_ns] : publication_floor_pending_) {
+    retention_worker_->post("publication recovery floor", [capture, recording_id, created_at_ns]() {
+      capture->run_floor_pass(recording_id, created_at_ns);
+    });
+  }
+  publication_floor_pending_.clear();
 }
 
 bool FaultManagerNode::run_rosbag_storage_check(bool first) {
@@ -1815,6 +1858,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   std::set<std::string> found_paths;
   std::set<std::string> found_live_paths;
   std::unordered_set<std::string> displaced_live_paths;
+  std::unordered_set<std::string> outside_quota_live;
   std::vector<std::string> missing;         // paths proven gone
   std::vector<std::string> not_found;       // paths gone or not looked up
   std::vector<std::string> not_found_live;  // only live rows need retention protection
@@ -1831,6 +1875,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       // Reconciliation has already tried the found case above.
       not_found.push_back(path);
       not_found_live.push_back(path);
+      if (lookup == DirectoryLookup::kMissing) {
+        outside_quota_live.insert(path);
+      }
       continue;
     }
     const auto live_identity = live_identity_by_path.find(path);
@@ -1839,6 +1886,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       displaced_live_paths.insert(path);
       not_found.push_back(path);
       not_found_live.push_back(path);
+      outside_quota_live.insert(path);
       if (first_failure.empty()) {
         first_failure = "'" + path + "': directory identity changed";
       }
@@ -1859,6 +1907,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     not_found.push_back(path);
     if (live_paths.count(path) != 0) {
       not_found_live.push_back(path);
+      if (lookup == DirectoryLookup::kMissing) {
+        outside_quota_live.insert(path);
+      }
     }
     if (lookup == DirectoryLookup::kMissing || lookup == DirectoryLookup::kFound) {
       missing.push_back(path);
@@ -1926,6 +1977,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
                 rosbag_storage_path_.c_str(), found);
   }
   if (!available) {
+    displaced_recheck_pending_ = false;
     const bool was_unavailable = storage_unavailable_;
     const auto previous_description = storage_fault_description_;
     storage_unavailable_ = true;
@@ -1939,7 +1991,9 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     // Pending bags use their saved directory identity to decide hidden quota.
     // Protecting them as live rows would exempt a visible, unbound pending bag.
     std::unordered_set<std::string> held(not_found_live.begin(), not_found_live.end());
-    rosbag_retention_->protect_paths(held, marker_found ? std::unordered_set<std::string>{} : held);
+    rosbag_retention_->protect_paths(std::move(held),
+                                     marker_found ? std::unordered_set<std::string>{} : std::move(outside_quota_live));
+    post_publication_floor_passes();
     std::string reason = "no directory of its recordings exists";
     if (store_id) {
       reason = std::string(id_saved_now ? "no directory of its recordings exists and its store marker "
@@ -2002,6 +2056,8 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   std::unordered_set<std::string> protected_paths(unverified_paths.begin(), unverified_paths.end());
   protected_paths.insert(displaced_live_paths.begin(), displaced_live_paths.end());
   rosbag_retention_->protect_paths(std::move(protected_paths), {});
+  post_publication_floor_passes();
+  displaced_recheck_pending_ = !displaced_live_paths.empty();
   forget_recordings(missing);
   retention_worker_->post_removals("resume", std::move(startup_removals_));
   if (rosbag_storage_path_.empty() || marker_found) {

@@ -1725,11 +1725,12 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   storage.fail_progress = true;
   CapturingLogSink log;
   RetentionWorker restarted(log, kLogger, RetentionWorker::Mode::kInline, &storage);
-  EXPECT_FALSE(restarted.recover_unstored(dir_.string()));
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()))
+      << "the atomic pending insert charges the recording even when a later progress write fails";
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().size_bytes, 128u);
-  EXPECT_TRUE(std::filesystem::exists(marker));
+  EXPECT_FALSE(std::filesystem::exists(marker));
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "remaining"));
 
   // Model an old startup retry queued after staging but before progress was
@@ -1742,9 +1743,53 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   log.lines.clear();
   restarted.retry_removals();
   restarted.retry_removals();
-  EXPECT_TRUE(log.lines.empty()) << "an unbound retry continued after journal recovery";
+  EXPECT_FALSE(log.has("no saved directory identity")) << "an unbound retry continued after journal recovery";
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_FALSE(std::filesystem::exists(marker));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, JournalEmptyPhaseFromFailedProgressWriteSurvivesRestart) {
+  RecoveringUnstoredStorage storage;
+  storage.fail_stage = false;
+  storage.fail_empty_once = true;
+  const auto path = (dir_ / "empty_phase_after_progress_failure").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  const auto row = unstored_row(path, "EMPTY_PROGRESS_FAILURE");
+  std::string progress;
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(first.remember_directory(path, true));
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, row));
+    EXPECT_TRUE(first.recover_unstored(dir_.string()));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+    const auto pending = storage.get_pending_rosbag_removals();
+    ASSERT_EQ(pending.size(), 1u);
+    progress = pending.front().removal_progress;
+    EXPECT_EQ(progress.rfind("empty:", 0), 0u);
+  }
+  std::ofstream(std::filesystem::path(path) / "fresh") << "keep";
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  const ros2_medkit_fault_manager::core::FreedRecording removal{path, row.recording_id, RemovalReason::kRetry,
+                                                                progress};
+  EXPECT_FALSE(restarted.remove_recording(removal));
+  std::vector<std::filesystem::path> fresh_paths;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(dir_)) {
+    if (entry.path().filename() == "fresh") {
+      fresh_paths.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(fresh_paths.size(), 1u);
+  EXPECT_EQ(read_file_text(fresh_paths.front()), "keep");
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove(fresh_paths.front());
+  restarted.retry_removals();
+  if (!storage.get_pending_rosbag_removals().empty()) {
+    EXPECT_TRUE(restarted.remove_recording(removal));
+  }
+  EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
@@ -2009,6 +2054,44 @@ TEST_F(RosbagRetentionStore, JournalRetryOwnsInterruptedEmptyPhaseBeforeStartupD
   worker.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, JournalRecoveryStagesCompletedEmptyPhaseBeforeRetry) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Run this permission test as an unprivileged user";
+  }
+  RecoveringUnstoredStorage storage;
+  const auto path = (dir_ / "journal_empty_before_stage").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  auto bag = unstored_row(path, "EMPTY_BEFORE_STAGE");
+  std::string identity;
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(first.remember_directory(path, true));
+    identity = *first.remembered_directory_id(path);
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, bag));
+    ASSERT_EQ(::chmod(dir_.c_str(), 0555), 0);
+    EXPECT_FALSE(RetentionWorkerTestAccess::discard_bound_directory(first, path));
+    ASSERT_EQ(::chmod(dir_.c_str(), 0755), 0);
+  }
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+  EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
+  std::ofstream(std::filesystem::path(path) / "fresh") << "keep";
+  storage.fail_stage = false;
+  storage.fail_empty_once = true;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  const auto pending = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().removal_progress, "empty:" + identity);
+  restarted.retry_removals();
+  bool fresh_survives = false;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(dir_)) {
+    fresh_survives |= entry.path().filename() == "fresh";
+  }
+  EXPECT_TRUE(fresh_survives);
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewContent) {

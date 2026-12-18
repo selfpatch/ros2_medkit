@@ -1858,12 +1858,15 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           }
           RosbagChangeSet changes;
           changes.defer_removal = true;
-          changes.pending_insert.push_back(journal.row);
+          auto staged = journal.row;
+          staged.removal_progress = journal.emptied ? "empty:" + journal.directory_id : journal.directory_id;
+          changes.pending_insert.push_back(staged);
           const auto applied = storage_->apply_rosbag_changes(changes);
           if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), journal.row.file_path) ==
               applied.orphaned_paths.end()) {
             throw std::runtime_error("journaled recording was not staged as pending");
           }
+          progress = staged.removal_progress;
         }
         if (progress.empty() || (journal.emptied && progress == journal.directory_id)) {
           // A failed final rmdir must never turn a journaled empty directory
@@ -1877,6 +1880,13 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         bool removed = false;
         if (!has_removal_retry(removal.path, removal.removal_progress)) {
           removed = remove_recording(removal, false);
+        }
+        if (!removed && has_removal_retry(removal.path, "empty:" + journal.directory_id)) {
+          // A failed database write after traversal leaves the advanced phase
+          // only in the worker's retry. Persist it in the journal before the
+          // marker can be cleared or the process can restart.
+          mark_unstored_journal_empty(journal.row.file_path, journal.directory_id, journal.owner_id);
+          storage_->set_rosbag_removal_progress(journal.row.file_path, "empty:" + journal.directory_id);
         }
         // Even if unlinking the marker or syncing its parent fails, the pending
         // removal already has an owner; never leave charged bytes without a job.
@@ -1927,8 +1937,8 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
               std::string progress = pending->removal_progress;
               const auto & identity = journal.directory_id;
               if (progress.empty()) {
-                storage_->set_rosbag_removal_progress(journal.row.file_path, identity);
-                progress = identity;
+                progress = journal.emptied ? "empty:" + identity : identity;
+                storage_->set_rosbag_removal_progress(journal.row.file_path, progress);
               }
               if (progress == identity || progress == "empty:" + identity || progress == "missing:" + identity) {
                 if (!has_removal_retry(journal.row.file_path, progress)) {

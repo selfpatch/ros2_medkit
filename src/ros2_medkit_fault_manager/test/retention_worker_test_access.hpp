@@ -38,6 +38,9 @@ class RetentionWorkerTestAccess {
   static void finish_removal(RetentionWorker & worker, const core::FreedRecording & recording) {
     worker.finish_removal(recording);
   }
+  static bool discard_bound_directory(RetentionWorker & worker, const std::string & path) {
+    return worker.discard_recording_locked(path);
+  }
   static bool journal_root_scheduled(RetentionWorker & worker, const std::string & root) {
     std::lock_guard<std::mutex> lock(worker.mutex_);
     return worker.journal_roots_.count(root) != 0;

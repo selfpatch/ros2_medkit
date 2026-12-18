@@ -263,6 +263,7 @@ class FaultManagerNode : public rclcpp::Node {
   bool run_rosbag_storage_check(bool first);
   /// Complete or quarantine live rows whose writer lost the verification reply.
   bool reconcile_unverified_rosbags(const std::vector<RosbagFileInfo> * loaded_rows = nullptr);
+  void post_publication_floor_passes();
   bool recover_unstored_recordings();
 
   /// Run a pending storage check. On the executor thread: the own-fault pass, GetRosbag and ListRosbags.
@@ -395,6 +396,12 @@ class FaultManagerNode : public rclcpp::Node {
   /// The storage check could not read the storage yet. While true, every recording is protected, GetRosbag and
   /// ListRosbags keep the rows of missing directories, and the own-fault pass retries the check.
   bool storage_check_pending_{false};
+  /// A verified row was displaced on an available volume. Recheck its saved identity
+  /// until the original returns, independently of the volume availability fault.
+  bool displaced_recheck_pending_{false};
+  /// A recovered publication still needs the same priority-limited floor pass as a fresh capture.
+  /// Startup recovery precedes construction of rosbag_capture_, so queue it until that exists.
+  std::set<std::pair<std::string, int64_t>> publication_floor_pending_;
   /// A bound pending directory proved the legacy volume returned; keep checking
   /// until its queued removal also clears the old availability fault.
   bool returned_pending_check_{false};

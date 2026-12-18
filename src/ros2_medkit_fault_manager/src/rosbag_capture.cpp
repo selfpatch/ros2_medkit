@@ -2148,6 +2148,17 @@ void RosbagCapture::list_unreclaimable(core::SpaceScope & scope, bool for_admiss
       scope.other_device_paths.insert(row.file_path);
       continue;
     }
+    if (for_admission) {
+      const auto remembered = retention_worker_->remembered_directory_id(row.file_path);
+      const auto expected =
+          row.directory_identity.empty() ? remembered : std::optional<std::string>{row.directory_identity};
+      if (expected && RetentionWorker::live_directory_matches(row.file_path, *expected) != true) {
+        // The name now belongs to another directory; deleting it cannot free
+        // the bytes held by this row on its original filesystem.
+        scope.other_device_paths.insert(row.file_path);
+        continue;
+      }
+    }
     // remove_all() empties the directory, then unlinks it from its parent.
     const auto parent = std::filesystem::path(row.file_path).parent_path();
     if ((S_ISDIR(recording.st_mode) && ::access(row.file_path.c_str(), W_OK | X_OK) != 0) ||

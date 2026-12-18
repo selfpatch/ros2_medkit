@@ -915,13 +915,12 @@ class TestLaunchArgument(unittest.TestCase):
         with _Process(self, command, timeout=90, port=port) as launched:
             launched.assert_answers('127.0.0.1')
 
-    def test_terminal_sigint_ends_the_launch_cleanly_and_leaves_no_gateway(self):
+    def test_sigint_to_the_launch_ends_it_cleanly_and_leaves_no_gateway(self):
         with self._process('gateway.launch.py', 'allow_unauthenticated_remote:=true') as launched:
             launched.assert_answers('0.0.0.0', expect_open_warning=True)
             tree = _tree(launched.pid)
             self.assertGreater(len(tree), 1, 'the launch has no child process')
-            # A terminal Ctrl-C reaches the whole foreground process group.
-            os.killpg(os.getpgid(launched.pid), signal.SIGINT)
+            os.kill(launched.pid, signal.SIGINT)
             self.assertEqual(launched.wait_exit(timeout=60), 0, launched.output[-600:])
             leftovers = [pid for pid in tree if _alive(pid)]
             self.assertEqual(leftovers, [], 'processes of the launch are still alive')
