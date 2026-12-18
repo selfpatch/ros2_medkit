@@ -3232,6 +3232,8 @@ class RosbagPublicationReleaseTest : public ::testing::Test {
     row.directory_identity = *identity;
     row.publication_verified = false;
     seed_rosbag_rows(storage, {row});
+    storage.set_rosbag_store_id("publication_release_test");
+    ASSERT_TRUE(node->write_store_marker(storage.get_rosbag_store_id()));
     node->rosbag_retention_->protect_all_recordings();
     node->release_pending_ = true;
 
@@ -3252,6 +3254,11 @@ class RosbagPublicationReleaseTest : public ::testing::Test {
     std::optional<size_t> first;
     if (publication_held) {
       first = node->forget_missing_and_release();
+      node->storage_check_pending_ = true;
+      node->retention_pass();
+      EXPECT_TRUE(node->rosbag_retention_->holds_protection())
+          << "the timer released the returned volume while publication was active";
+      EXPECT_TRUE(node->release_pending_);
     }
     resume.set_value();
     publisher.join();

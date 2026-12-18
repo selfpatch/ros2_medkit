@@ -84,6 +84,7 @@ struct FreedRecording {
   std::string recording_id;
   RemovalReason reason{RemovalReason::kCap};
   std::string removal_progress{};  ///< Resumes at the saved directory and phase after a failure.
+  bool fresh_pending{false};       ///< This process staged the row but has not traversed its directory.
 };
 
 enum class StoreResult {

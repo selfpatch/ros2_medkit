@@ -554,9 +554,12 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
 
     dto::BulkDataDescriptorList rosbag_response;
     const auto ambiguous = detail::ambiguous_rosbag_ids(all_rosbags);
-    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map, &ambiguous);
     // Stored, but not servable now: a SOVD DataError, not an item.
-    const auto unavailable = faults::unavailable_recordings(rosbags_result);
+    const auto unavailable_rows = faults::unavailable_recordings(rosbags_result);
+    const std::set<std::string> unavailable(unavailable_rows.begin(), unavailable_rows.end());
+    auto unaddressable = ambiguous;
+    unaddressable.insert(unavailable.begin(), unavailable.end());
+    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map, &unaddressable);
     if (!unavailable.empty() || !ambiguous.empty()) {
       dto::BulkDataListXMedkit x_medkit;
       x_medkit.errors.emplace();

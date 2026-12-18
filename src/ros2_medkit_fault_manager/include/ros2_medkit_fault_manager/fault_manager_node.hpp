@@ -264,6 +264,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// marks the storage unavailable and reports ROSBAG_STORAGE_UNAVAILABLE. An available storage path without a
   /// matching marker gets one. False when the storage could not be read; @p first logs that at WARN, else at DEBUG.
   bool run_rosbag_storage_check(bool first);
+  bool run_rosbag_storage_check_idle(bool first);
   /// Complete or quarantine live rows whose writer lost the verification reply.
   bool reconcile_unverified_rosbags(const std::vector<RosbagFileInfo> & loaded_rows);
   void post_publication_floor_passes();

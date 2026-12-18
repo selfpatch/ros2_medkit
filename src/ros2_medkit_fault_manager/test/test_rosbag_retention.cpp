@@ -179,6 +179,18 @@ class FailingCapReadStorage : public InMemoryFaultStorage {
   mutable size_t reads = 0;
 };
 
+class FailingListingStorage : public InMemoryFaultStorage {
+ public:
+  ros2_medkit_fault_manager::RosbagInventory rosbag_inventory() const override {
+    if (fail_listing) {
+      throw std::runtime_error("listing database unavailable");
+    }
+    return InMemoryFaultStorage::rosbag_inventory();
+  }
+
+  bool fail_listing{false};
+};
+
 /// Storage whose rosbag total fails.
 class FailingQuotaReadStorage : public InMemoryFaultStorage {
  public:
@@ -913,6 +925,23 @@ TEST_F(RosbagRetentionStore, PredictedTotalMatchesStoredTotal) {
   EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 900u);
 }
 
+TEST_F(RosbagRetentionStore, FailedListingRefreshKeepsPreviouslyKnownCollisions) {
+  FailingListingStorage storage;
+  const auto first = row("FIRST", "first", 1000);
+  auto second = row("SECOND", "second", 2000);
+  second.recording_id = first.recording_id;
+  seed_rosbag_rows(storage, {first, second});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  std::set<std::string> ambiguous;
+  const auto initial = retention.recording_list_facts({first.file_path}, nullptr, &ambiguous);
+  ASSERT_EQ(initial.size(), 1u);
+  ASSERT_EQ(ambiguous, (std::set<std::string>{first.recording_id}));
+
+  storage.fail_listing = true;
+  EXPECT_THROW(retention.recording_list_facts({first.file_path}, nullptr, &ambiguous), std::runtime_error);
+  EXPECT_EQ(ambiguous, (std::set<std::string>{first.recording_id}));
+}
+
 TEST_F(RosbagRetentionStore, RevalidationUsesSurvivingLinksForListingFacts) {
   InMemoryFaultStorage storage;
   const auto high = row("HIGH", "shared", 1000);
@@ -1256,6 +1285,36 @@ TEST_F(RosbagRetentionStore, AgeSweepKeepsLegacyUnboundRemovalPending) {
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().file_path, old.file_path);
   EXPECT_TRUE(pending.front().removal_progress.empty());
+}
+
+TEST_F(RosbagRetentionStore, BatchRetriesReuseIsolatedJournalInventory) {
+  InMemoryFaultStorage storage;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  std::vector<RosbagFileInfo> bags;
+  for (int i = 0; i < 64; ++i) {
+    auto bag = row("BATCH_" + std::to_string(i), "batch_" + std::to_string(i), 1000 + i);
+    ASSERT_TRUE(worker.remember_directory(bag.file_path));
+    bag.directory_identity = *worker.remembered_directory_id(bag.file_path);
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
+    bags.push_back(bag);
+    changes.remove.push_back({bag.fault_code, bag.file_path});
+    changes.bound_removals.emplace(bag.file_path, bag.directory_identity);
+  }
+  seed_rosbag_rows(storage, bags);
+  const auto pending = storage.apply_rosbag_changes(changes).orphaned_paths;
+  ASSERT_EQ(pending.size(), bags.size());
+  std::vector<ros2_medkit_fault_manager::core::FreedRecording> jobs;
+  for (const auto & bag : bags) {
+    jobs.push_back({bag.file_path, bag.recording_id, RemovalReason::kRetry, bag.directory_identity});
+  }
+  worker.post_removals("batch", std::move(jobs));
+  worker.drain_and_stop();
+  for (const auto & bag : bags) {
+    EXPECT_FALSE(std::filesystem::exists(bag.file_path));
+  }
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagRetentionStore, UncertainCommittedSweepQueuesBoundRetry) {
@@ -1979,7 +2038,7 @@ TEST_F(RosbagRetentionStore, JournalRecoversPartlyRemovedUnstoredBagAfterRestart
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_EQ(pending.front().size_bytes, 128u);
-  EXPECT_FALSE(std::filesystem::exists(marker));
+  EXPECT_TRUE(std::filesystem::exists(marker)) << "the pending retry still needs this traversal journal";
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "remaining"));
 
   // Model an old startup retry queued after staging but before progress was
@@ -2405,9 +2464,9 @@ TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewCont
   EXPECT_TRUE(std::filesystem::exists(old));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
   std::filesystem::remove(marker);
-  EXPECT_TRUE(worker.remove_recording({path, bag.recording_id, RemovalReason::kRetry, *identity}));
-  EXPECT_FALSE(std::filesystem::exists(path));
-  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  EXPECT_FALSE(worker.remove_recording({path, bag.recording_id, RemovalReason::kRetry, *identity}));
+  EXPECT_TRUE(std::filesystem::exists(old));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, RetryBatchReadsPendingInventoryOnceAndRetainsWorkOnReadFailure) {
@@ -2625,10 +2684,10 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
       << "an invalid journal must block traversal until it is repaired";
   std::filesystem::remove(marker);
   RetentionWorker after_restart(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-  EXPECT_TRUE(after_restart.remove_recording(
+  EXPECT_FALSE(after_restart.remove_recording(
       {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
-  EXPECT_FALSE(std::filesystem::exists(path));
-  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, ConcurrentResumeCannotDowngradeCompletedTraversal) {
@@ -2706,9 +2765,58 @@ TEST_F(RosbagRetentionStore, PreUpgradeLongNameFinalizesWithoutImpossibleJournal
   changes.defer_removal = true;
   changes.pending_insert.push_back(pending);
   ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
-  EXPECT_TRUE(worker.remove_recording({path, name, RemovalReason::kRetry, *identity}));
+  EXPECT_FALSE(worker.remove_recording({path, name, RemovalReason::kRetry, *identity}));
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+}
+
+TEST_F(RosbagRetentionStore, OrdinaryRemovalOfLongLegacyNameUsesFallbackJournal) {
+  InMemoryFaultStorage storage;
+  const std::string name(240, 'L');
+  const auto path = (dir_ / name).string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "remove";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(path));
+  const auto identity = worker.remembered_directory_id(path);
+  ASSERT_TRUE(identity.has_value());
+  auto row = unstored_row(path, name);
+  row.directory_identity = *identity;
+  seed_rosbag_rows(storage, {row});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({row.fault_code, path});
+  changes.bound_removals.emplace(path, *identity);
+  storage.apply_rosbag_changes(changes);
+
+  EXPECT_TRUE(worker.remove_recording({path, name, RemovalReason::kCleared, *identity}));
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, JournalOwnerFailureIsAStorageFailureForFloorPasses) {
+  FailingOwnerStorage storage;
+  const auto bag = row("OWNER_FAIL", "owner_fail", 1000);
+  std::ofstream(std::filesystem::path(bag.file_path) / "old") << "keep";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(bag.file_path));
+  auto bound = bag;
+  bound.directory_identity = *worker.remembered_directory_id(bag.file_path);
+  seed_rosbag_rows(storage, {bound});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({bound.fault_code, bound.file_path});
+  changes.bound_removals.emplace(bound.file_path, bound.directory_identity);
+  storage.apply_rosbag_changes(changes);
+  storage.owner_unavailable = true;
+
+  bool storage_failure = false;
+  EXPECT_FALSE(worker.remove_recording(
+      {bound.file_path, bound.recording_id, RemovalReason::kFreeSpace, bound.directory_identity}, true,
+      &storage_failure));
+  EXPECT_TRUE(storage_failure);
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(bag.file_path) / "old"));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
 
 TEST_F(RosbagRetentionStore, PreparedJournalOwnerFinalizesMultiplePendingBagsDuringOwnerOutage) {
@@ -2730,7 +2838,7 @@ TEST_F(RosbagRetentionStore, PreparedJournalOwnerFinalizesMultiplePendingBagsDur
     changes.defer_removal = true;
     changes.pending_insert.push_back(pending);
     ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
-    pending_jobs.push_back({path, pending.recording_id, RemovalReason::kRetry, *identity});
+    pending_jobs.push_back({path, pending.recording_id, RemovalReason::kRetry, *identity, true});
   }
   storage.owner_unavailable = true;
   for (const auto & job : pending_jobs) {

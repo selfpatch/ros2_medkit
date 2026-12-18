@@ -389,8 +389,13 @@ class TestRosbagStorageAvailability(RetentionCase):
         os.rmdir(path)
         os.rename(original, path)
         with self.fm_run() as fm:
-            self.assertTrue(poll(lambda: pending_progress() is None and not os.path.exists(path),
-                                 timeout=70), fm.output()[-3000:])
+            self.assertTrue(poll(lambda: pending_progress() == identity), fm.output()[-3000:])
+            self.assertTrue(os.path.isdir(path))
+            with sqlite3.connect(self.db) as conn:
+                charged = conn.execute(
+                    'SELECT size_bytes FROM rosbag_files WHERE file_path = ?', (path,)
+                ).fetchone()
+            self.assertEqual(charged, (size,))
 
     def start_unavailable(self, codes):
         """Record `codes`, unmount, and start a fault manager that finds no directory."""
@@ -945,12 +950,16 @@ class TestRosbagStorageAvailability(RetentionCase):
                     self.mount()
                     if legacy:
                         self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
+                        self.assertEqual(self.row_paths('ONLY'), [path])
+                        self.assertTrue(os.path.isdir(path))
+                        self.wait_storage_fault('CONFIRMED')
                     else:
                         rid = os.path.basename(path)
                         self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
-                    self.assertTrue(poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
-                    self.assert_recording_gone('ONLY', path)
-                    self.wait_storage_fault('CLEARED')
+                        self.assertTrue(
+                            poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
+                        self.assert_recording_gone('ONLY', path)
+                        self.wait_storage_fault('CLEARED')
 
     def test_legacy_pending_returned_before_second_restart_is_dispatched(self):
         """A returned bound bag is retried even while its legacy store has no marker."""
@@ -969,10 +978,9 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assert_started_unavailable(first_restart, [('ONLY', path)])
         self.mount()
         with self.fm_run() as second_restart:
-            self.assertTrue(poll(lambda: not self.row_paths('ONLY'), timeout=5),
-                            second_restart.output()[-3000:])
-            self.assertFalse(os.path.exists(path))
-            self.wait_storage_fault('CLEARED')
+            self.assert_started_unavailable(second_restart, [('ONLY', path)])
+            self.assertEqual(self.row_paths('ONLY'), [path])
+            self.assertTrue(os.path.isdir(path))
 
     def test_pending_bare_mount_bag_does_not_authorize_old_store(self):
         """A pending bag written on the bare mount cannot prove the old disk returned."""
@@ -1025,7 +1033,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             shutil.rmtree(self.storage)
             self.mount()
             self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
-            self.assertTrue(poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('ONLY'), [path])
+            self.assertTrue(os.path.isdir(path))
             self.wait_storage_fault('CLEARED')
 
     def test_legacy_pending_replacement_cannot_release_another_live_bag(self):
@@ -1704,8 +1713,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             os.chmod(self.storage, 0o755)
             self.wait_storage_fault('CLEARED')
             self.assertEqual(store_markers(self.storage), [store_id])
-            self.assertTrue(poll(lambda: not self.row_paths('ONLY'), timeout=70),
-                            fm.output()[-3000:])
+            self.assertEqual(self.row_paths('ONLY'), [recorded])
+            self.assertTrue(os.path.isdir(recorded))
 
     def test_store_from_before_the_marker_names_a_marker_to_create(self):
         rows = self.legacy_with_directories_removed(('FIRST',))

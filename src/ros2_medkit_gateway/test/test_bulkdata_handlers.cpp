@@ -186,6 +186,12 @@ TEST_F(BulkDataHandlersTest, OneIdInTwoDirectoriesIsNotAdvertisedAsOneDeletableB
   EXPECT_TRUE(handlers::detail::fold_rosbag_rows_into_descriptors({older, newer}, {}).empty());
 }
 
+TEST_F(BulkDataHandlersTest, AManagerUnavailableIdSuppressesItsOtherwiseLiveDescriptor) {
+  const auto available = rosbag_row("ACTIVE", "collision");
+  const std::set<std::string> unavailable{"collision"};
+  EXPECT_TRUE(handlers::detail::fold_rosbag_rows_into_descriptors({available}, {}, &unavailable).empty());
+}
+
 TEST_F(BulkDataHandlersTest, TheSameFaultTwiceOnOneRecordingIsNotListedTwice) {
   // Two source filters can both resolve to the same app, so the same row can
   // arrive twice. A repeated code in fault_codes would be visible in the API.

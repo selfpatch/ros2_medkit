@@ -926,18 +926,28 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   // unique path may become a download link.
   std::unordered_map<std::string, std::string> addressable_paths;
   try {
+    std::set<std::string> requested_ids;
     for (const auto & entry : detail.snapshots) {
-      if (entry.type != core::kSnapshotRosbag || entry.bulk_data_id.empty() ||
-          addressable_paths.count(entry.bulk_data_id) != 0) {
-        continue;
+      if (entry.type == core::kSnapshotRosbag && !entry.bulk_data_id.empty()) {
+        requested_ids.insert(entry.bulk_data_id);
       }
-      const auto rows = storage_->get_rosbag_files_by_recording(entry.bulk_data_id);
-      if (!rows.empty() && std::all_of(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
-            return row.file_path == rows.front().file_path;
-          })) {
-        addressable_paths.emplace(entry.bulk_data_id, rows.front().file_path);
-      } else {
-        addressable_paths.emplace(entry.bulk_data_id, std::string{});
+    }
+    if (!requested_ids.empty()) {
+      std::unordered_map<std::string, std::string> first_path;
+      std::set<std::string> ambiguous;
+      for (const auto & row : storage_->get_all_rosbag_files()) {
+        const auto & id = row.recording_id;
+        if (requested_ids.count(id) == 0) {
+          continue;
+        }
+        const auto [it, inserted] = first_path.emplace(id, row.file_path);
+        if (!inserted && it->second != row.file_path) {
+          ambiguous.insert(id);
+        }
+      }
+      for (const auto & id : requested_ids) {
+        const auto first = first_path.find(id);
+        addressable_paths.emplace(id, first != first_path.end() && ambiguous.count(id) == 0 ? first->second : "");
       }
     }
   } catch (const std::exception & e) {
@@ -1805,6 +1815,21 @@ void FaultManagerNode::post_publication_floor_passes() {
 }
 
 bool FaultManagerNode::run_rosbag_storage_check(bool first) {
+  if (!rosbag_capture_) {
+    return run_rosbag_storage_check_idle(first);
+  }
+  bool result = false;
+  if (!rosbag_capture_->with_publication_idle([&]() {
+        result = run_rosbag_storage_check_idle(first);
+      })) {
+    publication_retry_requested_.store(true);
+    arm_retention_timer();
+    return false;
+  }
+  return result;
+}
+
+bool FaultManagerNode::run_rosbag_storage_check_idle(bool first) {
   const bool journals_recovered = recover_unstored_recordings();
   if (!journals_recovered) {
     if (first) {
@@ -1859,11 +1884,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
           publication_retry_requested_.store(true);
         }
       };
-      if (rosbag_capture_ && !rosbag_capture_->with_publication_idle(reconcile)) {
-        publication_retry_requested_.store(true);
-      } else if (!rosbag_capture_) {
-        reconcile();
-      }
+      reconcile();
       if (!reconciled) {
         publication_retry_requested_.store(true);
       }

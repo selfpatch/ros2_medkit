@@ -24,6 +24,7 @@
 
 #ifdef __linux__
 #include <linux/fs.h>
+#include <sys/inotify.h>
 #elif defined(__APPLE__)
 #include <sys/stdio.h>
 #endif
@@ -35,10 +36,13 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
 
 namespace ros2_medkit_fault_manager {
 
@@ -880,6 +884,136 @@ struct JournalEvidence {
   bool emptied = false;
 };
 
+// A batch may remove hundreds of recordings from one root. Observe changes to
+// isolated journal names while retaining one inventory, so each checked name
+// still gets opened and validated without enumerating the whole root per bag.
+class IsolatedJournalInventory {
+ public:
+  std::vector<std::string> matching(int parent_fd, const std::string & prefix) {
+#ifdef __linux__
+    struct stat identity {};
+    check(::fstat(parent_fd, &identity));
+    const auto key = std::make_pair(identity.st_dev, identity.st_ino);
+    auto & root = roots_[key];
+    if (!root) {
+      root = std::make_unique<Root>();
+      root->fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+      if (root->fd >= 0) {
+        const auto fd_path = "/proc/self/fd/" + std::to_string(parent_fd);
+        root->watch = ::inotify_add_watch(root->fd, fd_path.c_str(),
+                                          IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF |
+                                              IN_MOVE_SELF | IN_ONLYDIR);
+      }
+      root->valid = root->watch >= 0;
+      root->names = scan(parent_fd);
+    } else if (root->valid) {
+      alignas(inotify_event) char events[16384];
+      for (;;) {
+        const auto count = ::read(root->fd, events, sizeof(events));
+        if (count < 0 && errno == EAGAIN) {
+          break;
+        }
+        if (count <= 0) {
+          root->valid = false;
+          break;
+        }
+        std::size_t offset = 0;
+        while (offset < static_cast<std::size_t>(count)) {
+          const auto * event = reinterpret_cast<const inotify_event *>(events + offset);
+          if (event->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) {
+            root->valid = false;
+          } else if (event->len != 0 && event->wd == root->watch) {
+            const std::string name(event->name);
+            if (name.rfind(kPrefix, 0) == 0) {
+              if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+                root->names.insert(name);
+              } else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) {
+                root->names.erase(name);
+              }
+            }
+          }
+          offset += sizeof(inotify_event) + event->len;
+        }
+      }
+      if (!root->valid) {
+        root->names = scan(parent_fd);
+      }
+    } else {
+      root->names = scan(parent_fd);
+    }
+    const auto & names = root->names;
+#else
+    const auto names = scan(parent_fd);
+#endif
+    std::vector<std::string> matches;
+    for (auto it = names.lower_bound(prefix); it != names.end() && it->rfind(prefix, 0) == 0; ++it) {
+      matches.push_back(*it);
+    }
+    return matches;
+  }
+
+ private:
+  static constexpr const char * kPrefix = ".ros2_medkit_unstored_cleanup_";
+  static std::set<std::string> scan(int parent_fd) {
+    const int listing_fd = ::dup(parent_fd);
+    check(listing_fd);
+    Directory listing(::fdopendir(listing_fd));
+    if (!listing) {
+      const auto error = errno;
+      ::close(listing_fd);
+      throw std::system_error(error, std::generic_category());
+    }
+    std::set<std::string> names;
+    for (;;) {
+      errno = 0;
+      const auto * entry = ::readdir(listing.get());
+      if (!entry) {
+        if (errno != 0) {
+          throw std::system_error(errno, std::generic_category());
+        }
+        return names;
+      }
+      const std::string name(entry->d_name);
+      if (name.rfind(kPrefix, 0) == 0) {
+        names.insert(name);
+      }
+    }
+  }
+
+#ifdef __linux__
+  struct Root {
+    ~Root() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+    int fd{-1};
+    int watch{-1};
+    bool valid{false};
+    std::set<std::string> names;
+  };
+  std::map<std::pair<dev_t, ino_t>, std::unique_ptr<Root>> roots_;
+#endif
+};
+
+thread_local IsolatedJournalInventory * active_journal_inventory = nullptr;
+
+class ScopedJournalInventory {
+ public:
+  ScopedJournalInventory() : previous_(active_journal_inventory) {
+    if (!previous_) {
+      active_journal_inventory = &inventory_;
+    }
+  }
+  ~ScopedJournalInventory() {
+    active_journal_inventory = previous_;
+  }
+
+ private:
+  IsolatedJournalInventory inventory_;
+  IsolatedJournalInventory * previous_;
+};
+
 JournalEvidence charged_journal_evidence(const std::string & path, const std::string & expected_id,
                                          const std::string & expected_owner, bool adjacent_possible,
                                          int adjacent_parent_fd) {
@@ -911,6 +1045,12 @@ JournalEvidence charged_journal_evidence(const std::string & path, const std::st
     evidence.emptied |= journal.emptied;
   };
   const auto scan_isolated = [&](int parent_fd, const std::filesystem::path & logical_root) {
+    if (active_journal_inventory) {
+      for (const auto & name : active_journal_inventory->matching(parent_fd, prefix)) {
+        check_marker(parent_fd, logical_root, name);
+      }
+      return;
+    }
     const int listing_fd = ::dup(parent_fd);
     check(listing_fd);
     Directory listing(::fdopendir(listing_fd));
@@ -1034,7 +1174,11 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
     // empty-phase database write failed. The configured capture root can have
     // changed, so reconcile the journal at this pending row's own parent.
     const bool adjacent_possible = adjacent_journal_possible(base, name);
-    if (charged_journal_evidence(path, progress, owner_id, adjacent_possible, base).emptied) {
+    const auto evidence = charged_journal_evidence(path, progress, owner_id, adjacent_possible, base);
+    if (!evidence.present) {
+      throw std::runtime_error("bound retry has no durable traversal journal");
+    }
+    if (evidence.emptied) {
       progress = "empty:" + progress;
       persist_removal_progress(storage, path, progress);
       emptied = true;
@@ -1568,6 +1712,9 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
     if (expected_id.rfind(directory_id(parent.fd()) + "/", 0) != 0) {
       throw std::runtime_error("writer-bound recording parent changed before journal publication");
     }
+    if (!adjacent_journal_possible(parent.fd(), recording_path(row.file_path).filename().string())) {
+      throw std::system_error(ENAMETOOLONG, std::generic_category());
+    }
     const auto & owner = journal_owner_id();
     const auto contents = unstored_journal_contents(row, expected_id, owner);
     try {
@@ -1595,7 +1742,7 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
     const auto * io = dynamic_cast<const std::system_error *>(&e);
     if (io == nullptr || (io->code().value() != EACCES && io->code().value() != EPERM && io->code().value() != EROFS &&
                           io->code().value() != ENOSPC && io->code().value() != ENOENT && io->code().value() != EIO &&
-                          io->code().value() != EDQUOT)) {
+                          io->code().value() != EDQUOT && io->code().value() != ENAMETOOLONG)) {
       return false;
     }
     try {
@@ -1715,7 +1862,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
                  "Cannot stage recording '%s' after journal publication failed: %s", row.file_path.c_str(), e.what());
       return hold_unconfirmed();
     }
-    schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress}, false);
+    schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress, true}, false);
     return UnstoredRemoval::kPending;
   }
   File journal_lease(held_fd);
@@ -1760,7 +1907,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
   // Every journal-backed discard uses the retry finalizer, which keeps the
   // charge until the marker itself is durably removed.
   core::FreedRecording removal{row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress};
-  if (!remove_recording(removal, false, nullptr, true)) {
+  if (!remove_recording_locked(removal, false, nullptr, true)) {
     return UnstoredRemoval::kPending;
   }
   try {
@@ -1837,7 +1984,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         ++it;
         continue;
       }
-      schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress}, false);
+      schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress, true}, false);
       it = unconfirmed_unstored_.erase(it);
     } catch (const std::exception &) {
       memory_charged = false;
@@ -2020,7 +2167,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
                                      progress};
         bool removed = false;
         if (!has_removal_retry(removal.path, removal.removal_progress)) {
-          removed = remove_recording(removal, false, nullptr, true);
+          removed = remove_recording_locked(removal, false, nullptr, true);
         }
         if (!removed && has_removal_retry(removal.path, "empty:" + journal.directory_id)) {
           // A failed database write after traversal leaves the advanced phase
@@ -2028,6 +2175,19 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           // marker can be cleared or the process can restart.
           mark_unstored_journal_empty(journal.row.file_path, journal.directory_id, journal.owner_id);
           storage_->set_rosbag_removal_progress(journal.row.file_path, "empty:" + journal.directory_id);
+        }
+        bool completed_retry = false;
+        if (!removed) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          completed_retry = std::any_of(retries_.begin(), retries_.end(), [&](const Retry & retry) {
+            return retry.directory_gone && retry.recording.path == removal.path &&
+                   retry_owns_progress(retry.recording.removal_progress, progress);
+          });
+        }
+        if (!removed && !completed_retry) {
+          // A queued retry still needs this journal to remember that a later
+          // traversal completed if its empty-phase database write fails.
+          continue;
         }
         // Even if unlinking the marker or syncing its parent fails, the pending
         // removal already has an owner; never leave charged bytes without a job.
@@ -2037,14 +2197,6 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           if (const auto current = storage_->get_pending_rosbag_removal(journal.row.file_path)) {
             core::FreedRecording final{current->file_path, current->recording_id, core::RemovalReason::kRetry,
                                        current->removal_progress};
-            bool completed_retry = false;
-            if (!removed) {
-              std::lock_guard<std::mutex> lock(mutex_);
-              completed_retry = std::any_of(retries_.begin(), retries_.end(), [&](const Retry & retry) {
-                return retry.directory_gone && retry.recording.path == final.path &&
-                       retry_owns_progress(retry.recording.removal_progress, final.removal_progress);
-              });
-            }
             if (removed || completed_retry) {
               // The marker is durably gone: release its charged row before quota
               // admission or the next queued store reads the inventory.
@@ -2457,6 +2609,7 @@ void RetentionWorker::schedule_journal_retry(const std::string & root) {
 
 void RetentionWorker::retry_removals() {
   std::lock_guard<std::mutex> batch_lock(retry_batch_mutex_);
+  ScopedJournalInventory journal_inventory;
   std::vector<Retry> batch;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2509,8 +2662,7 @@ void RetentionWorker::retry_removals() {
 }
 
 void RetentionWorker::finish_removal(const core::FreedRecording & recording, bool * storage_failure) {
-  if (storage_ && recording.reason != core::RemovalReason::kStale &&
-      recording.reason != core::RemovalReason::kClientDelete) {
+  if (recording.reason != core::RemovalReason::kStale && recording.reason != core::RemovalReason::kClientDelete) {
     try {
       const auto root = recording_path(recording.path);
       const StorageDirectory parent(root.parent_path());
@@ -2564,8 +2716,13 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording, boo
   }
 }
 
-bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success, bool * storage_failure,
-                                       bool journal_owned) {
+bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success,
+                                       bool * storage_failure) {
+  return remove_recording_locked(recording, log_success, storage_failure, false);
+}
+
+bool RetentionWorker::remove_recording_locked(const core::FreedRecording & recording, bool log_success,
+                                              bool * storage_failure, bool journal_owned) {
   if (storage_failure) {
     *storage_failure = false;
   }
@@ -2576,7 +2733,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     return true;
   }
   const bool client_delete = recording.reason == core::RemovalReason::kClientDelete;
-  const bool pending = storage_ && recording.reason != core::RemovalReason::kStale && !client_delete;
+  const bool pending = !client_delete;
   // Journal publication and recovery use this order. A recovery pass can call
   // remove_recording with kRetry while it already owns journal_mutex_.
   std::unique_lock<std::mutex> journal_lock(journal_mutex_, std::defer_lock);
@@ -2659,7 +2816,29 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       return false;
     }
   }
-  if (pending && recording.reason != core::RemovalReason::kRetry) {
+  // An uncertain metadata commit may enqueue a retry before any traversal.
+  // An empty durable phase proves that no recursive pass could have begun:
+  // the first phase write precedes traversal. Publish its journal now. A
+  // nonempty phase without a journal is ambiguous and must fail closed.
+  const bool fresh_bound_retry =
+      pending && !journal_owned && recording.reason == core::RemovalReason::kRetry && pending_row &&
+      (recording.fresh_pending || pending_row->removal_progress.empty()) && !current.removal_progress.empty() &&
+      current.removal_progress.rfind("missing:", 0) != 0 && current.removal_progress.rfind("empty:", 0) != 0;
+  if (pending && (recording.reason != core::RemovalReason::kRetry || fresh_bound_retry)) {
+    try {
+      journal_owner_id();
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Cannot prepare journal owner for pending removal '%s': %s", recording.path.c_str(), e.what());
+      if (storage_failure) {
+        *storage_failure = true;
+      }
+      if (current.removal_progress.empty()) {
+        current.reason = core::RemovalReason::kRetry;
+      }
+      schedule_retry(current, false);
+      return false;
+    }
     // The pending row is already charged, but its original identity alone
     // cannot tell a new process whether recursion finished before a rejected
     // empty-phase write. Publish a charged journal before touching children.
@@ -2673,12 +2852,14 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
           const auto root = recording_path(recording.path);
           const StorageDirectory parent(root.parent_path());
           if (persist_missing_if_absent(*storage_, current, parent.fd(), root.filename().string())) {
+            current.reason = core::RemovalReason::kRetry;
             schedule_retry(current, false);
             return false;
           }
         } catch (const std::exception & e) {
           core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot mark missing pending recording '%s': %s",
                      recording.path.c_str(), e.what());
+          current.reason = core::RemovalReason::kRetry;
           schedule_retry(current, false);
           return false;
         }
@@ -2688,14 +2869,17 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
         !journal_unstored_locked(*pending_row, journal_fd.fd, current.removal_progress)) {
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
                  "Cannot journal pending removal '%s'; its directory stays charged", recording.path.c_str());
+      if (current.removal_progress.empty() || current.removal_progress.rfind("missing:", 0) == 0) {
+        current.reason = core::RemovalReason::kRetry;
+      }
       schedule_retry(current, false);
       return false;
     }
     current.reason = core::RemovalReason::kRetry;
+    current.fresh_pending = false;
   }
   bool removed = false;
   try {
-    std::error_code ec;
     if (pending) {
       std::string owner;
       try {
@@ -2716,11 +2900,6 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       }
       remove_bound_directory(recording.path, recording.removal_progress, []() {}, owner);
       removed = true;
-    } else {
-      removed = std::filesystem::remove_all(recording.path, ec) != 0;
-    }
-    if (ec) {
-      throw std::system_error(ec);
     }
   } catch (const std::exception & e) {
     if (storage_failure && dynamic_cast<const RemovalStorageFailure *>(&e) != nullptr) {
@@ -2814,6 +2993,7 @@ void RetentionWorker::post_removals(std::string kind, std::vector<core::FreedRec
   }
   // The job runs on this worker, so the worker outlives it.
   post(std::move(kind), [this, recordings = std::move(recordings)]() {
+    ScopedJournalInventory journal_inventory;
     std::unordered_map<std::string, std::string> pending_progress;
     const bool checks_pending = std::any_of(recordings.begin(), recordings.end(), [](const auto & recording) {
       return recording.reason == core::RemovalReason::kRetry;

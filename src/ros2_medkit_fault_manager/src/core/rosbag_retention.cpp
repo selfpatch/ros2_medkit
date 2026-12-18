@@ -288,7 +288,7 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes,
       std::vector<FreedRecording> retries;
       for (const auto & [path, identity] : bound.bound_removals) {
         if (!identity.empty()) {
-          retries.push_back({path, rosbag_recording_id(path), RemovalReason::kRetry, identity});
+          retries.push_back({path, rosbag_recording_id(path), RemovalReason::kRetry, identity, true});
         }
       }
       uncertain_removal_hook_(std::move(retries));
@@ -1004,19 +1004,20 @@ std::unordered_map<std::string, RecordingListFacts>
 RosbagRetention::recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate,
                                       std::set<std::string> * ambiguous_ids) {
   std::unordered_map<std::string, RecordingListFacts> facts;
-  if (ambiguous_ids) {
-    ambiguous_ids->clear();
-  }
   for (const auto & path : paths) {
     facts.emplace(path, RecordingListFacts{});
   }
   if (facts.empty()) {
+    if (ambiguous_ids) {
+      ambiguous_ids->clear();
+    }
     return facts;
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
   std::unordered_map<std::string, std::vector<std::string>> codes_by_path;
   const auto current = storage_.get_all_rosbag_files();
+  std::set<std::string> refreshed_ambiguous;
   if (ambiguous_ids) {
     std::unordered_map<std::string, std::string> first_path;
     for (const auto & row : current) {
@@ -1025,7 +1026,7 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & paths, st
       }
       const auto [it, inserted] = first_path.emplace(row.recording_id, row.file_path);
       if (!inserted && it->second != row.file_path) {
-        ambiguous_ids->insert(row.recording_id);
+        refreshed_ambiguous.insert(row.recording_id);
       }
     }
   }
@@ -1050,6 +1051,9 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & paths, st
         std::all_of(codes->second.begin(), codes->second.end(), [this, &state, &cache](const std::string & code) {
           return fault_facts(*state, code, cache).closed;
         });
+  }
+  if (ambiguous_ids) {
+    *ambiguous_ids = std::move(refreshed_ambiguous);
   }
   return facts;
 }
