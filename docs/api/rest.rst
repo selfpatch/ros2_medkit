@@ -3324,29 +3324,35 @@ Trigger Events (SSE Stream)
 
    The id is the trigger's own sequence, not a count on this connection: it
    starts at a random point for each trigger in each gateway run and goes up
-   by one per event delivered, on any connection. A stream opened without
-   ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a blank
-   line; no event fires in an ``EventSource``), ``n`` being the newest id
-   delivered, so a client has a cursor before the first event. A stream opened
-   with ``Last-Event-ID`` resumes only from that newest id. Any other id - one
-   from an earlier gateway run, or one below events a connection that dropped
-   had taken - starts the stream with an events-lost frame (below): events the
-   client never got are gone, so re-read the resource for its current value.
+   by one per event the trigger fires. Every open stream of a trigger gets
+   every event: each connection reads the trigger's events at its own
+   position, and no connection takes an event from another. A stream opened
+   without ``Last-Event-ID`` starts with an id-only block (``id: <n>`` and a
+   blank line; no event fires in an ``EventSource``), ``n`` being the newest
+   id any stream sent, so a client has a cursor before the first event, and
+   gets the events after it: those that fired while no stream was open, then
+   the new ones. A stream opened with ``Last-Event-ID`` first replays the
+   events after that id. Any id the trigger no longer holds the events after -
+   one from an earlier gateway run, or one more than 100 events back - starts
+   the stream with an events-lost frame (below) and then goes on from the
+   newest event: events the client never got are gone, so re-read the
+   resource for its current value.
 
-   A brief disconnect does not by itself lose events. Each trigger holds a
-   queue of up to 100 pending events, filled as conditions fire whether or not
-   a client is attached, and drained on the next connection - so a multishot
-   trigger that is reconnected to promptly delivers what it buffered.
+   A brief disconnect does not by itself lose events. Each trigger keeps its
+   newest 100 events, filled as conditions fire whether or not a client is
+   attached, so a client that reconnects with its ``Last-Event-ID`` (an
+   ``EventSource`` sends it on its own) gets the events it missed, and one
+   that reconnects without it gets those no stream sent yet.
 
-   The queue is in memory and belongs to the trigger's lifetime, not to the
-   connection, so anything that ends or resets the trigger takes the queue with
-   it. Known cases: overflow past 100 discards the oldest (the stream then
-   sends an events-lost frame with the count); a single-shot
+   The events are in memory and belong to the trigger's lifetime, not to a
+   connection, so anything that ends or resets the trigger takes them with
+   it. Known cases: past 100, the oldest is discarded (a stream that had not
+   read it sends an events-lost frame with the count); a single-shot
    trigger terminates on firing, after which its stream answers ``404``; the
    ``lifetime`` expiring discards the trigger's whole state; deleting the
-   trigger, or restarting the gateway, does the same. Restart loses the queue
-   even for a ``persistent`` trigger - persistence stores the trigger and its
-   last observed value, never its pending events; a client reconnecting with
+   trigger, or restarting the gateway, does the same. Restart loses the
+   events even for a ``persistent`` trigger - persistence stores the trigger
+   and its last observed value, never its events; a client reconnecting with
    its old ``Last-Event-ID`` gets an events-lost frame. Treat the buffer as a
    convenience across a reconnect, not as a delivery guarantee; if you need
    one, poll the underlying resource rather than relying on the stream.
@@ -3366,20 +3372,14 @@ Trigger Events (SSE Stream)
      condition was evaluated against. Absent when ``error`` is present.
    - ``error`` (object) - Events were lost. Absent when ``payload`` is
      present. ``error_code`` is ``vendor-error``, ``vendor_code``
-     ``x-medkit-events-lost``, and ``message`` says how: the queue overflowed
-     (with the count), the ``Last-Event-ID`` is not the newest id, or another
-     connection on the same trigger took events. The frame has no ``id:`` and
-     the stream stays open.
-
-   The queue belongs to the trigger, so each event goes to one connection.
-   Two connections on one trigger split its events, and so can a client and
-   the handler of its own connection that dropped but has not yet noticed (up
-   to the 15 s keepalive). Ids are consecutive, so a connection that misses
-   one gets an events-lost frame with the count before the next event.
+     ``x-medkit-events-lost``, and ``message`` says how: more than 100 events
+     fired before this stream read them (with the count), or the trigger no
+     longer holds the events after the ``Last-Event-ID``. The frame has no
+     ``id:`` and the stream stays open.
 
    .. code-block:: text
 
-      data: {"timestamp":"2026-03-19T10:31:00.000Z","error":{"error_code":"vendor-error","vendor_code":"x-medkit-events-lost","message":"5 event(s) lost: more fired than the 100 the queue holds before the client read them."}}
+      data: {"timestamp":"2026-03-19T10:31:00.000Z","error":{"error_code":"vendor-error","vendor_code":"x-medkit-events-lost","message":"5 event(s) lost: more fired than the 100 the trigger's log holds before the client read them."}}
 
    A condition that fired gives a ``payload`` frame; a resource that cannot
    be read simply produces no frame. The *cyclic subscription* stream reports
@@ -4260,8 +4260,9 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
        HTTP status; the stream stays open and the next tick is retried.
    * - ``x-medkit-events-lost``
      - n/a
-     - A trigger event stream lost events: its queue overflowed, or the
-       client's ``Last-Event-ID`` is not the newest id. Delivered inside the
+     - A trigger event stream lost events: more than the trigger's 100 held
+       events fired before the stream read them, or the trigger no longer
+       holds the events after the client's ``Last-Event-ID``. Delivered inside the
        SSE frame's ``error`` object, never as an HTTP status; the stream stays
        open. Re-read the resource for its current value.
    * - ``x-medkit-cold-wait-cap-exceeded``

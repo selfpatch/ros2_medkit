@@ -46,9 +46,6 @@ from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_te
 
 
 PORT_TRIGGERS_OFF = get_test_port(1)
-# A closed stream's handler frees its SSE slot at the latest on the gateway's
-# 15 s keepalive (trigger_handlers.cpp), plus margin for a loaded runner.
-SSE_SLOT_RELEASE_TIMEOUT_SEC = 25.0
 
 
 def generate_test_description():
@@ -329,84 +326,111 @@ class TestTriggersData(GatewayTestCase):
             self.assertIn('payload', event, 'EventEnvelope must have payload')
 
     def _read_stream_lines(self, events_url, headers, want_data_lines):
-        """Read the stream's lines until want_data_lines `data:` lines arrived.
-
-        Opens only once every SSE slot is free. A stream the client closed
-        keeps its slot until its handler wakes: on an event it takes, or on
-        the 15 s keepalive. Handlers of one trigger race for each event, so
-        the live stream can win every one and leave the closed handler
-        asleep. With `sse.max_clients` at 2, two closed streams then hold
-        both slots and the next open gets 503 (CI run 50163722769, lyrical).
-        """
-        self.poll_endpoint_until(
-            '/health',
-            lambda d: d.get('x-medkit-sse', {}).get('connected_clients') == 0,
-            timeout=SSE_SLOT_RELEASE_TIMEOUT_SEC)
-        lines = []
-        data_lines = 0
+        """Read the stream's lines until want_data_lines `data:` lines arrived."""
         with requests.get(events_url, headers=headers, stream=True,
                           timeout=20) as resp:
             self.assertEqual(resp.status_code, 200)
-            for line in resp.iter_lines(decode_unicode=True):
-                lines.append(line)
-                if line.startswith('data: '):
-                    data_lines += 1
-                    if data_lines >= want_data_lines:
-                        break
+            return self._read_lines(resp.iter_lines(decode_unicode=True), want_data_lines)
+
+    @staticmethod
+    def _read_lines(line_iter, want_data_lines):
+        """Take lines until want_data_lines `data:` lines arrived."""
+        lines = []
+        data_lines = 0
+        for line in line_iter:
+            lines.append(line)
+            if line.startswith('data: '):
+                data_lines += 1
+                if data_lines >= want_data_lines:
+                    break
         return lines
+
+    @staticmethod
+    def _event_ids(lines):
+        """Ids of the stream's events: `id:` lines followed by a `data:` line."""
+        return [int(line[4:]) for line, nxt in zip(lines, lines[1:])
+                if line.startswith('id: ') and nxt.startswith('data: ')]
+
+    def _events_url(self, trig):
+        return f'{self.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
 
     def test_11b_sse_stream_ids_resume_and_report_lost_events(self):
         """Stream ids carry across connections; a lost cursor is reported.
 
         With no Last-Event-ID the stream opens with an id-only block, so a
-        client has a cursor before any event. Ids continue across
-        connections, and an id a connection skips comes with a lost frame.
-        An id this stream did not hand out last gets an
-        `x-medkit-events-lost` error frame first: here an older id of this
-        run; after a restart, any id of the earlier run (each trigger draws a
-        new random start, see test_trigger_manager).
+        client has a cursor before any event. A Last-Event-ID the trigger
+        still holds the events after resumes right after it. Any other id
+        gets an `x-medkit-events-lost` error frame first: here one above the
+        newest; after a restart, any id of the earlier run (each trigger
+        draws a new random start, see test_trigger_manager).
         """
         trig = self._create_trigger(multishot=True, lifetime=60)
         self.addCleanup(self._delete_trigger, trig['id'])
-        events_url = (
-            f'{self.BASE_URL}{trig["event_source"].removeprefix(API_BASE_PATH)}'
-        )
+        events_url = self._events_url(trig)
 
         lines = self._read_stream_lines(events_url, {}, 1)
         self.assertRegex(lines[0], r'^id: \d+$', lines)
         self.assertEqual(lines[1], '', f'the id block must carry no data: {lines}')
-        event_ids = [int(line[4:]) for line in lines[2:] if line.startswith('id: ')]
+        event_ids = self._event_ids(lines)
         self.assertEqual(event_ids, [int(lines[0][4:]) + 1], lines)
 
-        # Ids continue the trigger's sequence on a new connection. The closed
-        # connection's handler may still take an event before it sees the
-        # close; that event is gone, and the new connection must say so: its
-        # first event is the next id, or a lost frame comes before it.
         resumed = self._read_stream_lines(
             events_url, {'Last-Event-ID': str(event_ids[-1])}, 2)
-        first_id_at = next(i for i, line in enumerate(resumed) if line.startswith('id: '))
-        first_id = int(resumed[first_id_at][4:])
-        self.assertGreater(first_id, event_ids[-1], resumed)
-        if first_id != event_ids[-1] + 1:
-            before = [json.loads(line[6:]) for line in resumed[:first_id_at]
-                      if line.startswith('data: ')]
-            self.assertTrue(
-                any(f.get('error', {}).get('vendor_code') == 'x-medkit-events-lost'
-                    for f in before),
-                f'id {first_id} skipped {first_id - event_ids[-1] - 1} event(s) '
-                f'with no lost frame before it: {resumed}')
+        self.assertEqual(
+            self._event_ids(resumed), [event_ids[-1] + 1, event_ids[-1] + 2], resumed)
 
-        # The first frame reports the stale cursor. The previous connection's
-        # handler may take one more event before it sees the close, so a gap
-        # report can come next; an event follows either way.
         lost = self._read_stream_lines(
-            events_url, {'Last-Event-ID': str(event_ids[-1] - 1)}, 3)
+            events_url, {'Last-Event-ID': str(event_ids[-1] + 1000)}, 2)
         frames = [json.loads(line[6:]) for line in lost if line.startswith('data: ')]
         self.assertNotIn('payload', frames[0], lost)
         self.assertEqual(frames[0]['error']['error_code'], 'vendor-error', lost)
         self.assertEqual(frames[0]['error']['vendor_code'], 'x-medkit-events-lost', lost)
         self.assertIn('Last-Event-ID', frames[0]['error']['message'], lost)
-        self.assertTrue(any('payload' in f for f in frames[1:]), lost)
+        self.assertIn('payload', frames[1], lost)
+
+    def test_11c_two_clients_on_one_trigger_both_get_every_event(self):
+        """Two open streams of one trigger each get every event.
+
+        Both start at the same cursor (the second sends the first's opening
+        id as Last-Event-ID), stay open together, and must see the same
+        consecutive ids with no lost frame.
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = self._events_url(trig)
+
+        with requests.get(events_url, stream=True, timeout=20) as first:
+            self.assertEqual(first.status_code, 200)
+            first_lines = first.iter_lines(decode_unicode=True)
+            opening = next(first_lines)
+            self.assertRegex(opening, r'^id: \d+$')
+            cursor = int(opening[4:])
+            with requests.get(events_url, headers={'Last-Event-ID': str(cursor)},
+                              stream=True, timeout=20) as second:
+                self.assertEqual(second.status_code, 200)
+                got_second = self._read_lines(second.iter_lines(decode_unicode=True), 3)
+                got_first = [opening] + self._read_lines(first_lines, 3)
+        want = [cursor + 1, cursor + 2, cursor + 3]
+        self.assertEqual(self._event_ids(got_first), want, got_first)
+        self.assertEqual(self._event_ids(got_second), want, got_second)
+
+    def test_11d_client_that_reconnects_at_once_gets_the_events_that_follow(self):
+        """A client that closes and reconnects at once misses nothing.
+
+        The closed stream frees its SSE slot and takes no event from the
+        new one. Three reconnects in a row: more than the two SSE slots the
+        closed streams would hold if they waited for their keepalive.
+        """
+        trig = self._create_trigger(multishot=True, lifetime=60)
+        self.addCleanup(self._delete_trigger, trig['id'])
+        events_url = self._events_url(trig)
+
+        lines = self._read_stream_lines(events_url, {}, 1)
+        last = self._event_ids(lines)[-1]
+        for _ in range(3):
+            lines = self._read_stream_lines(events_url, {'Last-Event-ID': str(last)}, 1)
+            self.assertEqual(self._event_ids(lines), [last + 1], lines)
+            last += 1
 
     # @verifies REQ_INTEROP_032
     # @verifies REQ_INTEROP_097

@@ -27,6 +27,7 @@
 // ResponseAttachments. The markers themselves live in this leaf header, which
 // the DTO/provider chain includes WITHOUT pulling <httplib.h>.
 #include "ros2_medkit_gateway/http/detail/request_context.hpp"
+#include "ros2_medkit_gateway/http/detail/sse_peer.hpp"
 #include "ros2_medkit_gateway/http/handler_result.hpp"
 
 namespace ros2_medkit_gateway {
@@ -53,6 +54,12 @@ class TypedRequest {
   /// Verified caller, if any. The returned pointer is valid during the handler call.
   const CallerIdentity * caller() const {
     return detail::verified_caller(req_);
+  }
+
+  /// The TLS connection's socket, or -1 on plain HTTP: for a stream to poll
+  /// with detail::tls_peer_closed (see http/detail/sse_peer.hpp).
+  int tls_socket_fd() const {
+    return detail::tls_socket_fd(req_);
   }
 
   /// Returns the value of the named path parameter, or an `ErrorInfo` if the

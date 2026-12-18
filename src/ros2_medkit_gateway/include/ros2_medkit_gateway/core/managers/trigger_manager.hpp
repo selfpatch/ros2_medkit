@@ -85,7 +85,7 @@ struct TriggerConfig {
 ///
 /// Owns trigger lifecycle (CRUD), subscribes to ResourceChangeNotifier for
 /// resource change events, evaluates conditions using ConditionRegistry,
-/// stores pending events for SSE stream pickup, and manages entity hierarchy
+/// keeps each trigger's event log for its SSE streams, and manages entity hierarchy
 /// matching and persistence via TriggerStore.
 class TriggerManager {
  public:
@@ -133,43 +133,75 @@ class TriggerManager {
 
   // --- SSE synchronization --------------------------------------------------
 
-  /// Block until an event is available for the given trigger, or timeout.
-  /// Returns true if woken by event/shutdown, false on timeout.
-  bool wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout);
+  // Every event of a trigger gets the trigger's next stream id when it fires
+  // and goes into the trigger's event log, which keeps the newest
+  // kMaxPendingEventsPerTrigger. Each reader keeps its own cursor (the id of
+  // the last event it read), so every SSE stream of a trigger gets every
+  // event, and no reader takes an event from another.
 
-  /// Check if a trigger is active (exists, not terminated, not expired).
-  bool is_active(const std::string & trigger_id);
-
-  /// Consume the pending event for SSE delivery. Returns nullopt if no event.
-  std::optional<nlohmann::json> consume_pending_event(const std::string & trigger_id);
-
-  /// An event consumed for a stream, with the stream id it was given.
+  /// An event of a trigger's stream, with its stream id.
   struct StreamEvent {
     uint64_t id;
     nlohmann::json frame;
   };
 
-  /// Consume the oldest pending event and give it the trigger's next stream
-  /// id. Ids start at a random point for each trigger in each run (see
-  /// draw_first_stream_id), so a cursor from an earlier run is unknown here.
-  /// Returns nullopt if no event.
-  std::optional<StreamEvent> consume_stream_event(const std::string & trigger_id);
+  /// What a reader at a cursor has not read yet.
+  struct StreamRead {
+    /// Events after the cursor that the log no longer holds.
+    uint64_t lost{0};
+    /// Events after the cursor that it holds, oldest first.
+    std::vector<StreamEvent> events;
+  };
 
-  /// Id of the newest event consumed for a stream: the Last-Event-ID of a
-  /// client that has everything. Before any event, the id just below the
-  /// first one. nullopt if the trigger does not exist.
+  /// The cursors a reader can resume from without loss: from `lowest` (the
+  /// id just below the oldest event the log holds) to `newest` (the newest
+  /// event's id, or the id just below the first one before any event).
+  /// `delivered` is the newest id any stream sent (mark_delivered), or
+  /// `lowest` if newer: a new stream starts there, so events that fired while
+  /// no stream was open still reach the next one.
+  struct StreamCursorRange {
+    uint64_t lowest;
+    uint64_t newest;
+    uint64_t delivered;
+  };
+
+  /// Block until the trigger has an event after `cursor`, it stops being
+  /// active, or the manager shuts down (true), or until timeout (false).
+  bool wait_for_stream_event(const std::string & trigger_id, uint64_t cursor, std::chrono::milliseconds timeout);
+
+  /// Events after `cursor`. nullopt if the trigger does not exist.
+  std::optional<StreamRead> read_stream_events(const std::string & trigger_id, uint64_t cursor);
+
+  /// See StreamCursorRange. nullopt if the trigger does not exist.
+  std::optional<StreamCursorRange> stream_cursor_range(const std::string & trigger_id);
+
+  /// A stream sent the events up to `id` (see StreamCursorRange::delivered).
+  void mark_delivered(const std::string & trigger_id, uint64_t id);
+
+  /// The newest event's stream id (StreamCursorRange::newest). Ids start at a
+  /// random point for each trigger in each run (see draw_first_stream_id), so
+  /// a cursor from an earlier run is unknown here. nullopt if the trigger
+  /// does not exist.
   std::optional<uint64_t> newest_stream_id(const std::string & trigger_id);
 
-  /// How many events were dropped from the pending queue (it holds
-  /// kMaxPendingEvents) since the last call, and reset the count to 0.
-  uint64_t take_lost_events(const std::string & trigger_id);
+  /// wait_for_stream_event and the next event after the trigger's own reader
+  /// cursor, for an in-process reader (tests) that has no cursor of its own.
+  /// The cursor starts at the trigger's creation. SSE streams keep their own.
+  bool wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout);
+
+  /// Check if a trigger is active (exists, not terminated, not expired).
+  bool is_active(const std::string & trigger_id);
+
+  /// Read the next event after the trigger's own reader cursor (see
+  /// wait_for_event) and move the cursor past it. Returns nullopt if no event.
+  std::optional<nlohmann::json> consume_pending_event(const std::string & trigger_id);
 
   /// The TriggerEventFrame that reports lost events: `timestamp` (now) and
   /// `error` {error_code vendor-error, vendor_code x-medkit-events-lost,
   /// message}, no `payload`.
   static nlohmann::json events_lost_frame(const std::string & message);
 
-  /// Capacity of a trigger's pending queue (TriggerState::kMaxPendingEvents).
+  /// Capacity of a trigger's event log (TriggerState::kMaxPendingEvents).
   static constexpr size_t kMaxPendingEventsPerTrigger = 100;
 
   // --- Callbacks ------------------------------------------------------------
@@ -266,16 +298,21 @@ class TriggerManager {
     /// is not this one, so until discovery reports the entity, missing means
     /// "not discovered yet" and there is nothing to conclude.
     std::atomic<bool> entity_seen{true};
-    std::deque<nlohmann::json> pending_events;
+    /// The newest kMaxPendingEvents events, oldest first. Guarded by mtx.
+    std::deque<StreamEvent> events;
     static constexpr size_t kMaxPendingEvents = kMaxPendingEventsPerTrigger;
     std::atomic<uint64_t> event_counter{0};
-    /// Events pending_events dropped when full, not yet reported to a stream.
-    /// Guarded by mtx.
-    uint64_t lost_events{0};
-    /// Stream id of the newest event consumed (see consume_stream_event),
-    /// random per trigger and run. Guarded by mtx.
+    /// Stream id of the newest event, random per trigger and run. Guarded by
+    /// mtx.
     uint64_t newest_stream_id{draw_first_stream_id() - 1};
+    /// Newest id a stream sent (StreamCursorRange::delivered). Guarded by mtx.
+    uint64_t delivered_stream_id{newest_stream_id};
+    /// Cursor of wait_for_event / consume_pending_event. Guarded by mtx.
+    uint64_t reader_cursor{newest_stream_id};
   };
+
+  /// The trigger's state, or nullptr if it does not exist. Takes triggers_mutex_.
+  std::shared_ptr<TriggerState> find_state(const std::string & trigger_id) const;
 
   /// Generate the next trigger ID.
   std::string generate_id();
