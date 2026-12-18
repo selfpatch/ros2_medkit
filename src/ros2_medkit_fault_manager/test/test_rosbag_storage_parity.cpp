@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -897,6 +898,22 @@ TYPED_TEST(RosbagRetentionParityTest, RecordingLookupReturnsEveryFaultOfTheBurst
   }
   std::sort(codes.begin(), codes.end());
   EXPECT_EQ(codes, (std::vector<std::string>{"LOOKUP_A", "LOOKUP_B", "LOOKUP_C"}));
+}
+
+TYPED_TEST(RosbagRetentionParityTest, AmbiguousRecordingIdsRequireDistinctLivePaths) {
+  auto first = this->row("AMBIGUOUS_A", "first/shared_recording", 1000);
+  auto linked = first;
+  linked.fault_code = "AMBIGUOUS_LINKED";
+  auto second = this->row("AMBIGUOUS_B", "second/shared_recording", 2000);
+  seed_rosbag_rows(*this->storage_, {first, linked});
+  EXPECT_TRUE(this->storage_->ambiguous_rosbag_recording_ids().empty()) << "several faults may share one recording";
+  seed_rosbag_rows(*this->storage_, {second});
+  EXPECT_EQ(this->storage_->ambiguous_rosbag_recording_ids(), (std::set<std::string>{"shared_recording"}));
+
+  this->use_retention(RosbagRetentionLimits{});
+  this->retention_->forget_path(second.file_path);
+  EXPECT_TRUE(this->storage_->ambiguous_rosbag_recording_ids().empty())
+      << "a pending removal cannot make a live recording ambiguous";
 }
 
 TYPED_TEST(RosbagRetentionParityTest, AnUnknownRecordingLooksUpEmptyRatherThanThrowing) {

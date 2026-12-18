@@ -796,6 +796,23 @@ InMemoryFaultStorage::get_rosbag_files_by_recording(const std::string & recordin
   return result;
 }
 
+std::set<std::string> InMemoryFaultStorage::ambiguous_rosbag_recording_ids() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::map<std::string, std::string> first_path;
+  std::set<std::string> ambiguous;
+  for (const auto & row : rosbag_files_) {
+    const auto & id = row.info.recording_id;
+    if (id.empty()) {
+      continue;
+    }
+    const auto [it, inserted] = first_path.emplace(id, row.info.file_path);
+    if (!inserted && it->second != row.info.file_path) {
+      ambiguous.insert(id);
+    }
+  }
+  return ambiguous;
+}
+
 void InMemoryFaultStorage::set_rosbag_removal_progress(const std::string & path, const std::string & id) {
   std::lock_guard<std::mutex> lock(mutex_);
   for (auto & row : pending_removals_) {

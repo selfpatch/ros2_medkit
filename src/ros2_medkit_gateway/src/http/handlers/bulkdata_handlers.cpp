@@ -554,7 +554,7 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
     dto::BulkDataDescriptorList rosbag_response;
     rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map);
     const auto ambiguous = detail::ambiguous_rosbag_ids(all_rosbags);
-    // Stored, but its directory cannot be looked up now: a SOVD DataError, not an item.
+    // Stored, but not servable now: a SOVD DataError, not an item.
     const auto unavailable = faults::unavailable_recordings(rosbags_result);
     if (!unavailable.empty() || !ambiguous.empty()) {
       dto::BulkDataListXMedkit x_medkit;
@@ -574,7 +574,7 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
         dto::GenericError error;
         error.error_code = ERR_VENDOR_ERROR;
         error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;
-        error.message = "Recording " + recording_id + " is stored, but its directory cannot be looked up now";
+        error.message = "Recording " + recording_id + " is stored but currently unavailable";
         error.parameters = json{{"recording_id", recording_id}};
         x_medkit.errors->push_back(dto::DataError{"/items", std::move(error)});
       }

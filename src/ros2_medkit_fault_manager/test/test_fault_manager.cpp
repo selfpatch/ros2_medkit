@@ -1786,6 +1786,44 @@ TEST_F(FaultEventPublishingTest, GetFaultRejectsAReplacementAtTheSamePath) {
   EXPECT_NE(live.front().directory_identity, row.directory_identity);
 }
 
+TEST_F(FaultEventPublishingTest, EntityListDoesNotAdvertiseARecordingIdSharedByAnotherEntity) {
+  ReportedBag first("entity_collision_first", "shared_recording");
+  ReportedBag second("entity_collision_second", "shared_recording");
+  ASSERT_TRUE(call_report_fault("ENTITY_COLLISION_FIRST", Fault::SEVERITY_ERROR, "/first_node"));
+  ASSERT_TRUE(call_report_fault("ENTITY_COLLISION_SECOND", Fault::SEVERITY_ERROR, "/second_node"));
+
+  auto first_row = first.row_for("ENTITY_COLLISION_FIRST");
+  auto second_row = second.row_for("ENTITY_COLLISION_SECOND");
+  for (auto * row : {&first_row, &second_row}) {
+    auto identity = fault_manager_->bind_rosbag_directory_for_test(row->file_path);
+    ASSERT_TRUE(identity.has_value());
+    row->directory_identity = *identity;
+  }
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {first_row, second_row});
+
+  const std::string ns = test_node_->get_namespace();
+  auto get_client = test_node_->create_client<GetRosbag>(ns + "/fault_manager/get_rosbag");
+  ASSERT_TRUE(get_client->wait_for_service(std::chrono::seconds(5)));
+  auto get_request = std::make_shared<GetRosbag::Request>();
+  get_request->recording_id = "shared_recording";
+  auto get_future = get_client->async_send_request(get_request);
+  ASSERT_TRUE(spin_until_future_ready(get_future));
+  auto got = get_future.get();
+  EXPECT_FALSE(got->success) << "the download must refuse an ambiguous id";
+  EXPECT_NE(got->error_message.find("multiple directories"), std::string::npos);
+
+  auto list_client = test_node_->create_client<ListRosbags>(ns + "/fault_manager/list_rosbags");
+  ASSERT_TRUE(list_client->wait_for_service(std::chrono::seconds(5)));
+  auto list_request = std::make_shared<ListRosbags::Request>();
+  list_request->entity_fqn = "/first_node";
+  auto list_future = list_client->async_send_request(list_request);
+  ASSERT_TRUE(spin_until_future_ready(list_future));
+  auto listed = list_future.get();
+  ASSERT_TRUE(listed->success) << listed->error_message;
+  EXPECT_TRUE(listed->recording_ids.empty()) << "the entity list must not advertise an id its download refuses";
+  EXPECT_EQ(listed->unavailable_recording_ids, (std::vector<std::string>{"shared_recording"}));
+}
+
 // The other three services that quote a recording's size. GetFault above covers the
 // snapshot entry. These are the remaining answers, each driven through its own
 // service call, so what every assertion here reads is the service's own reply.

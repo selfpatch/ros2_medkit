@@ -255,7 +255,7 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
   if (!listed.success) {
     return lookup;
   }
-  // Stored, but its directory cannot be looked up now: the listing does not settle it.
+  // Stored, but currently unavailable: the listing does not settle it.
   const auto unavailable = unavailable_recordings(listed);
   if (std::find(unavailable.begin(), unavailable.end(), recording_id) != unavailable.end()) {
     return lookup;

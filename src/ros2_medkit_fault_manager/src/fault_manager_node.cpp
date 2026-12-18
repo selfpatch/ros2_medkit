@@ -2845,6 +2845,7 @@ void FaultManagerNode::handle_list_rosbags(
 
   const auto revision = rosbag_retention_->removal_revision();
   std::vector<RosbagFileInfo> rosbags = {};
+  std::set<std::string> ambiguous_ids;
   try {
     if (request->all_recordings) {
       rosbags = storage_->get_all_rosbag_files();
@@ -2852,6 +2853,7 @@ void FaultManagerNode::handle_list_rosbags(
     } else {
       rosbags = storage_->list_rosbags_for_entity(request->entity_fqn);
     }
+    ambiguous_ids = storage_->ambiguous_rosbag_recording_ids();
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
     response->success = false;
@@ -3004,6 +3006,14 @@ void FaultManagerNode::handle_list_rosbags(
     }
   }
   for (const auto & info : available) {
+    // GetRosbag resolves an id across all entities. A scoped list must not
+    // advertise a URL that this global lookup will refuse.
+    if (ambiguous_ids.count(info.recording_id) != 0) {
+      if (unavailable.insert(info.recording_id).second) {
+        response->unavailable_recording_ids.push_back(info.recording_id);
+      }
+      continue;
+    }
     response->fault_codes.push_back(info.fault_code);
     response->recording_ids.push_back(info.recording_id);
     response->file_paths.push_back(info.file_path);

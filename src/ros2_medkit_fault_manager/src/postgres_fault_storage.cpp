@@ -1427,6 +1427,20 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files_by_recording(const 
   });
 }
 
+std::set<std::string> PgFaultStorage::ambiguous_rosbag_recording_ids() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("ambiguous_rosbag_recording_ids", [&](pqxx::work & tx) {
+    auto rows = execute(tx,
+                        "SELECT recording_id FROM rosbag_files WHERE removal_pending = '' AND recording_id <> '' "
+                        "GROUP BY recording_id HAVING COUNT(DISTINCT file_path) > 1");
+    std::set<std::string> result;
+    for (const auto & row : rows) {
+      result.insert(row["recording_id"].as<std::string>());
+    }
+    return result;
+  });
+}
+
 std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string & fault_code) const {
   std::lock_guard<FifoMutex> lock(mutex_);
 

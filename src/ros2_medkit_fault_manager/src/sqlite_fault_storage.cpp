@@ -1753,6 +1753,18 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::get_rosbag_files_by_recording(co
   return result;
 }
 
+std::set<std::string> SqliteFaultStorage::ambiguous_rosbag_recording_ids() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  SqliteStatement stmt(db_,
+                       "SELECT recording_id FROM rosbag_files WHERE removal_pending = '' AND recording_id <> '' "
+                       "GROUP BY recording_id HAVING COUNT(DISTINCT file_path) > 1");
+  std::set<std::string> result;
+  while (stmt.step_row()) {
+    result.insert(stmt.column_text(0));
+  }
+  return result;
+}
+
 std::optional<RosbagFileInfo> SqliteFaultStorage::get_rosbag_file(const std::string & fault_code) const {
   std::lock_guard<std::mutex> lock(mutex_);
 
