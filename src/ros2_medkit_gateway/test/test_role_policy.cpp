@@ -18,12 +18,19 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "ros2_medkit_gateway/core/auth/role_policy.hpp"
+#include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 
+using ros2_medkit_gateway::App;
+using ros2_medkit_gateway::Area;
 using ros2_medkit_gateway::AuthRequirement;
+using ros2_medkit_gateway::Component;
+using ros2_medkit_gateway::Function;
+using ros2_medkit_gateway::ThreadSafeEntityCache;
 using ros2_medkit_gateway::UserRole;
 using ros2_medkit_gateway::auth::Address;
 using ros2_medkit_gateway::auth::AddressKind;
@@ -383,8 +390,36 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
       {"operator GET with nothing to narrow", {{{UserRole::OPERATOR, "GET"}, {"/**/data"}}}, "list has no effect"},
       {"non-landed family", {{{UserRole::VIEWER, "GET"}, {"/**/bulk-data"}}}, "entry form not supported yet"},
       {"non-landed global", {{{UserRole::VIEWER, "GET"}, {"/updates"}}}, "entry form not supported yet"},
-      {"entity specific entry", {{{UserRole::VIEWER, "GET"}, {"/apps/x/data"}}}, "entry form not supported yet"},
-      {"whole entity entry", {{{UserRole::VIEWER, "GET"}, {"/areas/navigation"}}}, "entry form not supported yet"},
+      {"entity resource entry",
+       {{{UserRole::VIEWER, "GET"}, {"/apps/x/data/battery"}}},
+       "entry form not supported yet"},
+      {"entity non-landed family",
+       {{{UserRole::VIEWER, "GET"}, {"/apps/x/bulk-data"}}},
+       "entry form not supported yet"},
+      {"entity id with a bad character", {{{UserRole::VIEWER, "GET"}, {"/apps/x%20y"}}}, "entry does not parse"},
+      {"entity entry above the ceiling",
+       {{{UserRole::VIEWER, "POST"}, {"/apps/x"}}},
+       "entry is above the role's level"},
+      {"narrowed write list wider than the read",
+       {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+        {{UserRole::OPERATOR, "GET"}, {"/apps/x/operations"}},
+        {{UserRole::OPERATOR, "POST"}, {"/apps/y/operations"}},
+        {{UserRole::OPERATOR, "PUT"}, kClosed},
+        {{UserRole::OPERATOR, "DELETE"}, kClosed}},
+       "write is wider than read"},
+      {"whole component write wider than a family read",
+       {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+        {{UserRole::OPERATOR, "GET"}, {"/components/c/operations"}},
+        {{UserRole::OPERATOR, "POST"}, {"/components/c"}},
+        {{UserRole::OPERATOR, "PUT"}, kClosed},
+        {{UserRole::OPERATOR, "DELETE"}, kClosed}},
+       "write is wider than read"},
+      {"default write list wider than an area read",
+       {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+        {{UserRole::OPERATOR, "GET"}, {"/areas/a1"}},
+        {{UserRole::OPERATOR, "POST"}, kClosed},
+        {{UserRole::OPERATOR, "DELETE"}, kClosed}},
+       "write is wider than read"},
       {"resource entry", {{{UserRole::VIEWER, "GET"}, {"/**/data/battery"}}}, "entry form not supported yet"},
       {"global resource entry", {{{UserRole::VIEWER, "GET"}, {"/faults/stream"}}}, "entry form not supported yet"},
       {"flag", {}, "hide_inaccessible is not available yet"},
@@ -492,4 +527,235 @@ TEST(RolePolicyStartup, WriteReadCoverIgnoresAWeakerRoleThatCannotReachTheRoute)
       EXPECT_EQ(message, "");
     }
   }
+}
+
+namespace {
+
+Area area(const std::string & id, const std::string & parent = "") {
+  Area a;
+  a.id = id;
+  a.parent_area_id = parent;
+  return a;
+}
+
+Component component(const std::string & id, const std::string & area_id = "", const std::string & parent = "") {
+  Component c;
+  c.id = id;
+  c.area = area_id;
+  c.parent_component_id = parent;
+  return c;
+}
+
+App app(const std::string & id, const std::string & component_id) {
+  App a;
+  a.id = id;
+  a.component_id = component_id;
+  return a;
+}
+
+Function function(const std::string & id, std::vector<std::string> hosts) {
+  Function f;
+  f.id = id;
+  f.hosts = std::move(hosts);
+  return f;
+}
+
+// area a1 > a1sub > c_top > c_child > app_deep; c_both sits in another area and under c_top.
+// Cycles: acyc1/acyc2, aself, ccyc1/ccyc2. Parents that do not exist: ghost, ghost2.
+std::unique_ptr<ThreadSafeEntityCache> tree() {
+  auto cache = std::make_unique<ThreadSafeEntityCache>();
+  cache->update_all({area("a1"), area("a1sub", "a1"), area("a_other"), area("acyc1", "acyc2"), area("acyc2", "acyc1"),
+                     area("aself", "aself")},
+                    {component("c_top", "a1sub"), component("c_child", "", "c_top"),
+                     component("c_both", "a_other", "c_top"), component("ccyc1", "", "ccyc2"),
+                     component("ccyc2", "", "ccyc1"), component("c_orphan", "ghost", "ghost2")},
+                    {app("app_deep", "c_child"), app("app_orphan", "ghost"), app("app_cyc", "ccyc1"),
+                     app("app_other", "c_both"), app("app_loose", "")},
+                    {function("f1", {"app_deep"})});
+  return cache;
+}
+
+bool covered(const RolePolicy & policy, const ThreadSafeEntityCache * cache, UserRole role, const std::string & path) {
+  return policy.allows(role, "GET", policy.classify("GET", std::string(kPrefix) + path), cache);
+}
+
+}  // namespace
+
+TEST(RolePolicyTree, WholeEntityEntryCoversWhatIsBelowIt) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto policy = build({{{UserRole::VIEWER, "GET"}, {"/areas/a1"}}});
+  struct Case {
+    std::string path;
+    bool expect;
+  };
+  const std::vector<Case> cases = {
+      {"/areas/a1", true},
+      {"/areas/a1/data", true},
+      {"/areas/a1/subareas", true},
+      {"/areas/a1/bulk-data", false},
+      {"/areas/a1sub", true},
+      {"/components/c_top/operations", true},
+      {"/components/c_child", true},
+      {"/components/c_both/faults", true},
+      {"/apps/app_deep/data/some/topic", true},
+      {"/apps/app_other/configurations", true},
+      {"/areas/a_other", false},
+      {"/apps/app_orphan", false},
+      {"/apps/app_loose", false},
+      {"/functions/f1", false},
+      {"/areas", false},
+      {"/faults", false},
+  };
+  for (const auto & c : cases) {
+    SCOPED_TRACE(c.path);
+    EXPECT_EQ(covered(policy, &cache, UserRole::VIEWER, c.path), c.expect);
+  }
+  // Without a tree only the addressed entity itself is matched.
+  EXPECT_TRUE(covered(policy, nullptr, UserRole::VIEWER, "/areas/a1/data"));
+  EXPECT_FALSE(covered(policy, nullptr, UserRole::VIEWER, "/apps/app_deep"));
+}
+
+TEST(RolePolicyTree, FamilyEntryCoversThatFamilyOfThatEntityOnly) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto policy = build({{{UserRole::VIEWER, "GET"}, {"/areas/a1/faults"}}});
+  EXPECT_TRUE(covered(policy, &cache, UserRole::VIEWER, "/areas/a1/faults"));
+  EXPECT_TRUE(covered(policy, &cache, UserRole::VIEWER, "/areas/a1/faults/F1"));
+  EXPECT_FALSE(covered(policy, &cache, UserRole::VIEWER, "/areas/a1"));
+  EXPECT_FALSE(covered(policy, &cache, UserRole::VIEWER, "/areas/a1sub/faults"));
+  EXPECT_FALSE(covered(policy, &cache, UserRole::VIEWER, "/apps/app_deep/faults"));
+  EXPECT_FALSE(covered(policy, &cache, UserRole::VIEWER, "/areas/a1/data"));
+}
+
+TEST(RolePolicyTree, ComponentHasTwoParentEdges) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto by_area = build({{{UserRole::VIEWER, "GET"}, {"/areas/a_other"}}});
+  const auto by_parent = build({{{UserRole::VIEWER, "GET"}, {"/components/c_top"}}});
+  EXPECT_TRUE(covered(by_area, &cache, UserRole::VIEWER, "/apps/app_other/data"));
+  EXPECT_FALSE(covered(by_area, &cache, UserRole::VIEWER, "/apps/app_deep/data"));
+  EXPECT_TRUE(covered(by_parent, &cache, UserRole::VIEWER, "/apps/app_other/data"));
+  EXPECT_TRUE(covered(by_parent, &cache, UserRole::VIEWER, "/apps/app_deep/data"));
+  EXPECT_FALSE(covered(by_parent, &cache, UserRole::VIEWER, "/areas/a1sub"));
+}
+
+TEST(RolePolicyTree, FunctionDoesNotCoverItsApps) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto policy = build({{{UserRole::VIEWER, "GET"}, {"/functions/f1"}}});
+  EXPECT_TRUE(covered(policy, &cache, UserRole::VIEWER, "/functions/f1/data"));
+  EXPECT_FALSE(covered(policy, &cache, UserRole::VIEWER, "/apps/app_deep/data"));
+}
+
+TEST(RolePolicyTree, CyclesAndMissingParentsEndTheWalk) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto elsewhere = build({{{UserRole::VIEWER, "GET"}, {"/areas/a_other"}}});
+  for (const char * path : {"/areas/acyc1/data", "/areas/aself/data", "/components/ccyc1/data", "/apps/app_cyc/data"}) {
+    SCOPED_TRACE(path);
+    EXPECT_FALSE(covered(elsewhere, &cache, UserRole::VIEWER, path));
+  }
+  // The walk reaches the far side of a cycle.
+  const auto far = build({{{UserRole::VIEWER, "GET"}, {"/components/ccyc2"}}});
+  EXPECT_TRUE(covered(far, &cache, UserRole::VIEWER, "/apps/app_cyc/data"));
+  const auto self = build({{{UserRole::VIEWER, "GET"}, {"/areas/aself"}}});
+  EXPECT_TRUE(covered(self, &cache, UserRole::VIEWER, "/areas/aself/data"));
+  // A parent that is named but absent from the cache grants nothing.
+  const auto ghost = build({{{UserRole::VIEWER, "GET"}, {"/components/ghost", "/areas/ghost", "/areas/ghost2"}}});
+  EXPECT_FALSE(covered(ghost, &cache, UserRole::VIEWER, "/apps/app_orphan/data"));
+  EXPECT_FALSE(covered(ghost, &cache, UserRole::VIEWER, "/components/c_orphan/data"));
+}
+
+TEST(RolePolicyTree, IdPatternsAndEntityLists) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const auto prefix = build({{{UserRole::VIEWER, "GET"}, {"/apps/app_d*"}}});
+  EXPECT_TRUE(covered(prefix, &cache, UserRole::VIEWER, "/apps/app_deep"));
+  EXPECT_FALSE(covered(prefix, &cache, UserRole::VIEWER, "/apps/app_other"));
+  EXPECT_FALSE(covered(prefix, &cache, UserRole::VIEWER, "/apps"));
+  const auto all_apps = build({{{UserRole::VIEWER, "GET"}, {"/apps/*"}}});
+  EXPECT_TRUE(covered(all_apps, &cache, UserRole::VIEWER, "/apps"));
+  EXPECT_TRUE(covered(all_apps, &cache, UserRole::VIEWER, "/apps/app_other/data"));
+  EXPECT_FALSE(covered(all_apps, &cache, UserRole::VIEWER, "/areas"));
+  EXPECT_FALSE(covered(all_apps, &cache, UserRole::VIEWER, "/components/c_top"));
+  const auto any_type = build({{{UserRole::VIEWER, "GET"}, {"/*/*"}}});
+  for (const char * list : {"/areas", "/components", "/apps", "/functions"}) {
+    EXPECT_TRUE(covered(any_type, &cache, UserRole::VIEWER, list)) << list;
+  }
+  EXPECT_FALSE(covered(any_type, &cache, UserRole::VIEWER, "/faults"));
+  // A family the lists have not opened is not covered by any entity entry.
+  const auto every_entity = build({{{UserRole::VIEWER, "GET"}, {"/*/*"}}});
+  EXPECT_FALSE(covered(every_entity, &cache, UserRole::VIEWER, "/apps/app_deep/bulk-data"));
+}
+
+TEST(RolePolicyTree, AWriteNeedsTheReadThatCoversItsAddress) {
+  const auto cache_owner = tree();
+  const auto & cache = *cache_owner;
+  const Lists lists = {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+                       {{UserRole::OPERATOR, "GET"}, {"/areas/a1"}},
+                       {{UserRole::OPERATOR, "POST"}, kClosed},
+                       {{UserRole::OPERATOR, "PUT"}, kClosed},
+                       {{UserRole::OPERATOR, "DELETE"}, {"/apps/app_deep/faults", "/apps/app_loose/faults"}}};
+  const auto policy = build(lists);
+  const auto remove = [&](const std::string & path) {
+    return policy.allows(UserRole::OPERATOR, "DELETE", policy.classify("DELETE", std::string(kPrefix) + path), &cache);
+  };
+  EXPECT_TRUE(remove("/apps/app_deep/faults/F"));
+  EXPECT_FALSE(remove("/apps/app_loose/faults/F"));
+  EXPECT_FALSE(remove("/apps/app_other/faults/F"));
+}
+
+TEST(RolePolicyStartup, HybridFallbackWithANarrowedList) {
+  auto env = closed_env();
+  env.hybrid_fallback_cause = "the manifest at /x.yaml failed to load";
+  const auto message = refusal({{{UserRole::VIEWER, "GET"}, {"/areas/a1"}}}, env);
+  EXPECT_NE(message.find("hybrid discovery fell back to runtime_only"), std::string::npos) << message;
+  EXPECT_NE(message.find("failed to load"), std::string::npos) << message;
+  EXPECT_NE(message.find("auth.roles.viewer.GET"), std::string::npos) << message;
+  EXPECT_EQ(refusal({}, env), "");
+  EXPECT_EQ(refusal({{{UserRole::VIEWER, "GET"}, {"/**"}}}, env), "");
+}
+
+TEST(RolePolicyStartup, RuntimeOnlyWarnsOnceForEachAppAndAreaEntry) {
+  auto env = closed_env();
+  env.runtime_only_discovery = true;
+  const Lists lists = {
+      {{UserRole::VIEWER, "GET"},
+       {"/apps/battery", "/areas/navigation", "/components/host", "/apps/*", "/areas/*", "/**/data", "/faults"}}};
+  const RolePolicy policy(make(lists), routes(), env);
+  ASSERT_EQ(policy.warnings().size(), 3u);
+  EXPECT_NE(policy.warnings()[0].find("/apps/battery"), std::string::npos);
+  EXPECT_NE(policy.warnings()[1].find("/areas/navigation"), std::string::npos);
+  EXPECT_NE(policy.warnings()[2].find("/areas/*"), std::string::npos);
+  const RolePolicy quiet(make(lists), routes(), closed_env());
+  EXPECT_TRUE(quiet.warnings().empty());
+}
+
+TEST(RolePolicyStartup, WholeEntityWriteMatchedByAWholeEntityRead) {
+  const Lists lists = {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+                       {{UserRole::OPERATOR, "GET"}, {"/components/c"}},
+                       {{UserRole::OPERATOR, "POST"}, {"/components/c"}},
+                       {{UserRole::OPERATOR, "PUT"}, kClosed},
+                       {{UserRole::OPERATOR, "DELETE"}, kClosed}};
+  EXPECT_EQ(refusal(lists), "");
+  const Lists by_area = {{{UserRole::VIEWER, "GET"}, {"/faults"}},
+                         {{UserRole::OPERATOR, "GET"}, {"/areas/a"}},
+                         {{UserRole::OPERATOR, "POST"}, {"/components/c", "/apps/x"}},
+                         {{UserRole::OPERATOR, "PUT"}, kClosed},
+                         {{UserRole::OPERATOR, "DELETE"}, kClosed}};
+  EXPECT_EQ(refusal(by_area), "");
+}
+
+TEST(RolePolicyStartup, EntityEntriesStart) {
+  EXPECT_EQ(refusal({{{UserRole::VIEWER, "GET"},
+                      {"/apps/x/data", "/areas/navigation", "/components/c*", "/*/y", "/functions/*/status"}}}),
+            "");
+  const Lists operator_example = {
+      {{UserRole::VIEWER, "GET"}, {"/faults"}},
+      {{UserRole::OPERATOR, "GET"}, {"/areas/navigation/faults", "/apps/diagnostics/operations"}},
+      {{UserRole::OPERATOR, "POST"}, {"/apps/diagnostics/operations"}},
+      {{UserRole::OPERATOR, "PUT"}, kClosed},
+      {{UserRole::OPERATOR, "DELETE"}, {"/apps/diagnostics/operations"}}};
+  EXPECT_NE(refusal(operator_example).find("above the role's level"), std::string::npos);
 }

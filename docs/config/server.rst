@@ -1284,8 +1284,10 @@ rule that fires decides.
    * - ``entry does not parse``
      - Unknown entity type, family or global route; a server route (``/health``,
        ``/version-info``, ``/docs``, ``/auth/...``); ``/`` alone; an entity list
-       such as ``/apps``; an empty segment or trailing ``/``; an entry that
-       starts with ``/api/v1``.
+       without an id pattern such as ``/apps`` (``/apps/*`` is accepted); an
+       entity id with a character other than a letter, a digit, ``_``, ``-`` or
+       ``*``; an empty segment or trailing ``/``; an entry that starts with
+       ``/api/v1``.
    * - ``entry is above the role's level``
      - No route of that method at or below the role's level can match the entry,
        for example any ``POST`` entry on ``viewer``.
@@ -1293,14 +1295,22 @@ rule that fires decides.
      - A ``POST``, ``PUT`` or ``DELETE`` list reaches a route the role's ``GET``
        lists (its own and those of weaker roles) do not grant. The default
        ``["/**"]`` counts too: narrow the write list, or set it to ``[""]``.
+       An entry for an entity is judged by its id pattern; a whole-entity
+       ``GET`` entry on an area or a component is taken to cover any entity
+       below it. A request-time check closes what this lets through.
    * - ``list has no effect``
      - A narrowed list on a role that already inherits every route of that
        method at its level from a weaker role.
    * - ``entry form not supported yet``
-     - A form other than ``/**``, a global family (``/faults``), ``/**/<family>``
-       and ``/*/*/<family>``, or a family that has not been opened to lists
+     - An entry that names a resource inside a family (``/apps/x/data/battery``,
+       ``/faults/stream``), or a family that has not been opened to lists
        (``bulk-data``, ``triggers``, ``cyclic-subscriptions``, ``locks``,
        ``scripts``, ``fault-triggers``, ``/updates``).
+   * - ``hybrid discovery fell back to runtime_only``
+     - A list is narrowed and ``discovery.mode`` is ``hybrid`` but the manifest
+       is missing (``discovery.manifest_path`` is empty) or does not load. The
+       entities the lists name would not be the ones declared. Fix the manifest
+       or leave the lists at their defaults.
    * - ``hide_inaccessible is not available yet``
      - ``auth.hide_inaccessible`` is true.
    * - ``public route bypasses the role lists``

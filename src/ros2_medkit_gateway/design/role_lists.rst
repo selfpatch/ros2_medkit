@@ -18,10 +18,16 @@ Components
   registration order: method, OpenAPI template, the cpp-httplib pattern and the
   role the route declared.
 
+``ThreadSafeEntityCache::get_parent_entities``
+  The parents of one entity that exist in the cache: an app's component, a
+  component's area and parent component, an area's parent area. The policy
+  reads it on each decision; nothing about the tree is copied into the policy.
+
 ``AuthManager::check_authorization``
-  Runs the built-in lookup first. If it allows the request and a policy that is
-  not the default is installed, it classifies the request and asks the policy.
-  Only ``GET``, ``POST``, ``PUT`` and ``DELETE`` reach the policy.
+  Drops one trailing ``/`` from the path, then runs the built-in lookup. If it
+  allows the request and a policy that is not the default is installed, it
+  classifies the request and asks the policy. Only ``GET``, ``POST``, ``PUT``
+  and ``DELETE`` reach the policy.
 
 ``RESTServer::setup_routes()``
   Builds the policy at the end, after the routes and the built-in table exist.
@@ -65,6 +71,38 @@ server route::
 a write need read at request time; the startup rule below makes the same
 promise on the entries.
 
+What an entry covers:
+
+* ``/**``: every address.
+* a global entry (``/faults``): that global and its sub-routes.
+* a family entry (``/apps/x/data``, ``/**/data``): that family of the matching
+  entities, all its resources, not the entity and not the entities below it.
+* a whole-entity entry (``/areas/a``): the entity, its landed families, the
+  entity list of its type when the id pattern is ``*``, and every entity below
+  it. Non-landed families are never covered by an entity entry.
+
+The entity tree is walked up from the requested entity: an app's component, a
+component's area and parent component, an area's parent area. The visited set is
+keyed by (type, id), so a cycle or a self-parent ends the walk. Only parents that
+exist in the cache take part. The walk reads one cache generation: the
+generation is read before and after and the walk is repeated when it moved; if
+it keeps moving, only the requested entity is matched. A function has no parents
+and does not cover its apps. Startup sees no tree, so a literal entity may sit
+below an area or a component for the write-needs-read comparison, and the
+request-time condition above decides.
+
+Data bound to the entity
+------------------------
+
+For a role with a narrowed list, ``GET`` and ``PUT`` on ``/<entity>/data/<id>``
+check the item against the entity's own data list (``get_entity_data``) before
+the entity is validated, because validation is what forwards a request to a
+peer. An item outside the list answers 404 ``x-medkit-ros2-topic-unavailable``.
+The handler learns the role by validating the bearer token again
+(``HandlerContext::caller``); a failure there is a 401 ``rbac_refusal``. An
+entity that is not in the cache (a plugin entity, an unknown id) is left to
+validation and the provider.
+
 Startup rules
 -------------
 
@@ -86,6 +124,7 @@ process with exit code 1 and one ``FATAL`` line carrying the rule's phrase (see
 #. An entry form or family that is not supported yet. The families a list may
    name are one constant; a family the gateway registers later stays closed to
    lists until it is added there.
+#. A list is narrowed and ``hybrid`` discovery fell back to ``runtime_only``.
 #. ``auth.hide_inaccessible: true``.
 #. ``auth.public_routes`` naming anything but ``/``, ``/health`` and
    ``/version-info`` while a list is narrowed. A public route is answered with no
@@ -105,10 +144,9 @@ SOVD mapping
 Limits
 ------
 
-* The built-in table matches the path literally, so a trailing ``/`` is refused
-  for every role below ``admin`` before the lists are asked. The lists classify
-  the spelling as the same address; the table decides first.
 * Routes mounted outside the registry (plugin routes, Swagger UI pages) have no
   address and are admin-only in the built-in table.
-* Request-time entity-tree walks, resource ids and response filtering are not
-  part of this mechanism yet.
+* An entity entry in ``runtime_only`` discovery: an app id is the node name,
+  there are no areas. The policy returns one warning per such entry
+  (``RolePolicy::warnings``) and the server logs it.
+* Resource ids and response filtering are not part of this mechanism yet.

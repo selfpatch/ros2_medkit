@@ -30,6 +30,7 @@
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -439,6 +440,27 @@ class HandlerContext {
     info.code = ERR_X_INTERNAL_FORWARDED;
     info.message = "internal: response already forwarded to peer";
     info.http_status = 0;
+    return info;
+  }
+
+  /// The role of the caller of a request that passed authentication.
+  struct Caller {
+    UserRole role;
+    bool narrowed;  ///< the role has a list that is not the default
+  };
+
+  /// The caller, or nullopt when no role policy is in force (auth off, or every
+  /// list at its default). The token is validated again here; a failure is a
+  /// 401 `rbac_refusal`.
+  tl::expected<std::optional<Caller>, ErrorInfo> caller(const http::TypedRequest & req) const;
+
+  /// An RBAC refusal raised in a handler. It is rendered as the middleware's
+  /// OAuth2 body: 403 `insufficient_scope`, or 401 `invalid_token`.
+  static ErrorInfo rbac_refusal(int http_status, const std::string & message) {
+    ErrorInfo info;
+    info.code = ERR_X_INTERNAL_RBAC_REFUSAL;
+    info.message = message;
+    info.http_status = http_status;
     return info;
   }
 

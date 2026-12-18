@@ -264,6 +264,41 @@ std::optional<ErrorInfo> dispatch_data_item(const HandlerContext & ctx, const ht
   return std::nullopt;
 }
 
+/// For a caller whose role has a narrowed list, an item is served only when it is in
+/// the addressed entity's own data list. The entity is judged by this gateway's
+/// cache, so the check holds before a peer or a plugin is asked.
+std::optional<ErrorInfo> data_binding_refusal(const HandlerContext & ctx, const http::TypedRequest & req,
+                                              const std::string & entity_id, const std::string & topic_name) {
+  auto caller = ctx.caller(req);
+  if (!caller) {
+    return caller.error();
+  }
+  if (!caller->has_value() || !(*caller)->narrowed) {
+    return std::nullopt;
+  }
+  const auto & cache = ctx.services().entity_cache();
+  const SovdEntityType type = extract_entity_type_from_path(req.path());
+  // An entity this gateway does not know is left to validation. A plugin entity is
+  // served by its provider, which decides what the entity holds.
+  const auto info = ctx.get_entity_info(entity_id, type);
+  if (info.type == EntityType::UNKNOWN || info.is_plugin) {
+    return std::nullopt;
+  }
+  auto addressed = address_data_item(cache, type, entity_id, topic_name, false);
+  if (!addressed) {
+    return addressed.error();
+  }
+  const auto aggregated = cache.get_entity_data(type, entity_id);
+  const bool listed = std::any_of(aggregated.topics.begin(), aggregated.topics.end(), [&](const TopicData & topic) {
+    return topic.name == addressed->full_topic_path;
+  });
+  if (listed) {
+    return std::nullopt;
+  }
+  return make_error(404, ERR_X_MEDKIT_ROS2_TOPIC_UNAVAILABLE, "Topic not found",
+                    json{{"entity_id", entity_id}, {"topic_name", topic_name}});
+}
+
 /// Build the typed x-medkit per-item payload for the list endpoint.
 dto::XMedkitDataItem build_list_item_xmedkit(const std::string & topic_name, const std::string & direction,
                                              const std::string & topic_type, TypeSchemaProvider & type_schemas) {
@@ -646,6 +681,10 @@ http::Result<dto::DataValue> DataHandlers::get_data_item(const http::TypedReques
   }
   const std::string topic_name = *topic_result;
 
+  if (auto refused = data_binding_refusal(ctx_, req, entity_id, topic_name)) {
+    return tl::make_unexpected(*refused);
+  }
+
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {
     return tl::make_unexpected(flatten_validator_error(entity_result.error()));
@@ -730,6 +769,10 @@ http::Result<dto::DataValue> DataHandlers::put_data_item(const http::TypedReques
     return tl::make_unexpected(topic_result.error());
   }
   const std::string topic_name = *topic_result;
+
+  if (auto refused = data_binding_refusal(ctx_, req, entity_id, topic_name)) {
+    return tl::make_unexpected(*refused);
+  }
 
   auto entity_result = ctx_.validate_entity_for_route(req, entity_id);
   if (!entity_result) {

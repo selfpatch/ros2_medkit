@@ -28,6 +28,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 #include "ros2_medkit_gateway/core/auth/role_policy.hpp"
+#include "ros2_medkit_gateway/core/discovery/entity_discovery.hpp"
 #include "ros2_medkit_gateway/core/fault_trigger_engine.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
@@ -2831,10 +2832,17 @@ void RESTServer::setup_routes() {
     policy_env.require_auth_for = auth_config_.require_auth_for;
     policy_env.public_routes = auth_config_.public_routes;
     policy_env.api_prefix = API_BASE_PATH;
+    if (const auto * discovery = services_.discovery()) {
+      policy_env.runtime_only_discovery = discovery->get_mode() == DiscoveryMode::RUNTIME_ONLY;
+      policy_env.hybrid_fallback_cause = discovery->hybrid_fallback_cause();
+    }
     auto policy =
         std::make_shared<const auth::RolePolicy>(auth_config_.role_lists, route_registry_->route_shapes(), policy_env);
+    for (const auto & warning : policy->warnings()) {
+      MEDKIT_LOG_WARN(log::Logger("rest_server"), "%s", warning.c_str());
+    }
     if (auth_manager_) {
-      auth_manager_->set_role_policy(std::move(policy), nullptr);
+      auth_manager_->set_role_policy(std::move(policy), &services_.entity_cache());
     }
   } catch (const auth::PolicyConfigError & e) {
     MEDKIT_LOG_FATAL(log::Logger("rest_server"), "%s", e.what());

@@ -253,6 +253,13 @@ list narrows the role below its built-in level, and the refusal looks the same
 (HTTP 403, ``insufficient_scope``). A gateway that exits at start with a line
 naming ``auth.roles`` has a list it cannot honour; see :ref:`role-list-refusals`.
 
+A role with a narrowed list that asks for a topic through an entity and gets
+HTTP 404 ``x-medkit-ros2-topic-unavailable`` has asked for a topic that is not
+in that entity's own data list. List the entity's data with a token that may
+read it, and use an id from the list. In ``runtime_only`` discovery an entry for
+an app names the bare node name, and an entry for an area grants nothing
+because that mode has no areas.
+
 **Token refresh fails**
 
 A refresh answers with the same refresh token, which is reused until it

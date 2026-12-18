@@ -24,6 +24,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
+#include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
@@ -895,6 +896,27 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
 }
 
 }  // namespace
+
+tl::expected<std::optional<HandlerContext::Caller>, ErrorInfo>
+HandlerContext::caller(const http::TypedRequest & req) const {
+  if (auth_manager_ == nullptr || !auth_config_.enabled) {
+    return std::nullopt;
+  }
+  const auth::RolePolicy * policy = auth_manager_->role_policy();
+  if (policy == nullptr || policy->is_default()) {
+    return std::nullopt;
+  }
+  const auto header = req.header("Authorization");
+  const auto token = header ? AuthMiddleware::extract_bearer_token(*header) : std::nullopt;
+  if (!token) {
+    return tl::make_unexpected(rbac_refusal(401, "Missing or malformed Authorization header"));
+  }
+  const auto validation = auth_manager_->validate_token(*token);
+  if (!validation.valid || !validation.claims) {
+    return tl::make_unexpected(rbac_refusal(401, validation.error));
+  }
+  return Caller{validation.claims->role, policy->narrowed(validation.claims->role)};
+}
 
 http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(const http::TypedRequest & req,
                                                                             const std::string & entity_id,

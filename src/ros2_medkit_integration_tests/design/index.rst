@@ -160,6 +160,16 @@ focuses on one area of functionality and launches only the nodes it needs.
      - Family entries, inheritance and the write-needs-read rule, checked against every registered route
    * - ``test_role_lists_order``
      - Entry order and repetition change nothing; the two entity wildcards agree
+   * - ``test_role_lists_trailing_slash``
+     - A path with a trailing ``/`` is authorized like the same path without it, for every role and level
+   * - ``test_role_lists_entities``
+     - Entity entries, the entity tree, aggregated addresses, write-needs-read and data bound to the entity
+   * - ``test_role_lists_churn``
+     - Entities that appear and vanish; a peer id that collides with a local one
+   * - ``test_role_lists_aggregation``
+     - A refused request is not forwarded; narrowed data through a component and a remote app; a resource named like the peer prefix
+   * - ``test_role_lists_runtime_only``
+     - Entity entries in ``runtime_only``: host component on and off, area entry, warnings
 
 Scenario Tests
 ~~~~~~~~~~~~~~

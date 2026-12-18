@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
+#include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 
 namespace ros2_medkit_gateway::auth {
 
@@ -118,6 +119,63 @@ std::string normalize_resource(const std::string & value) {
   return value.substr(first, last - first + 1);
 }
 
+bool all_wildcard(std::string_view pattern) {
+  return !pattern.empty() && pattern.find_first_not_of('*') == std::string_view::npos;
+}
+
+bool type_matches(std::string_view entry_type, std::string_view entity_type) {
+  return entry_type == "*" || entry_type == entity_type;
+}
+
+using EntityKey = std::pair<std::string, std::string>;  // (type name, id)
+
+std::optional<SovdEntityType> entity_type_of(std::string_view name) {
+  if (name == "areas") {
+    return SovdEntityType::AREA;
+  }
+  if (name == "components") {
+    return SovdEntityType::COMPONENT;
+  }
+  if (name == "apps") {
+    return SovdEntityType::APP;
+  }
+  if (name == "functions") {
+    return SovdEntityType::FUNCTION;
+  }
+  return std::nullopt;
+}
+
+const char * type_name_of(SovdEntityType type) {
+  switch (type) {
+    case SovdEntityType::AREA:
+      return "areas";
+    case SovdEntityType::COMPONENT:
+      return "components";
+    case SovdEntityType::APP:
+      return "apps";
+    case SovdEntityType::FUNCTION:
+      return "functions";
+    case SovdEntityType::SERVER:
+    case SovdEntityType::UNKNOWN:
+      break;
+  }
+  return "";
+}
+
+// The entity and everything above it, read from one cache state.
+std::vector<EntityKey> lineage_of(const ThreadSafeEntityCache & tree, const std::string & type,
+                                  const std::string & id) {
+  const auto start = entity_type_of(type);
+  if (!start) {
+    return {{type, id}};
+  }
+  std::vector<EntityKey> keys;
+  for (const auto & [ancestor_type, ancestor_id] : tree.get_lineage(*start, id)) {
+    keys.emplace_back(type_name_of(ancestor_type), ancestor_id);
+  }
+  return keys;
+}
+
 bool is_listed_method(std::string_view method) {
   return contains(kListedMethods, method);
 }
@@ -140,6 +198,16 @@ std::string param_label(UserRole role, const std::string & method) {
 }
 
 }  // namespace
+
+// What one decision needs besides the address: the entity tree, and whether the
+// ids in the address are patterns of an entry under test rather than a request.
+struct RolePolicy::Context {
+  const ThreadSafeEntityCache * tree{nullptr};
+  bool pattern_ids{false};
+  std::string pattern_type;  // type of the entry under test when the address is a descendant of it
+  mutable bool lineage_ready{false};
+  mutable std::vector<EntityKey> lineage;
+};
 
 RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const Environment & env)
   : lists_(std::move(lists)), api_prefix_(env.api_prefix) {
@@ -333,7 +401,7 @@ Address RolePolicy::classify_inner(std::string_view method, std::string_view pat
   return unknown;
 }
 
-bool RolePolicy::covers(const Entry & entry, const Address & address) const {
+bool RolePolicy::covers(const Entry & entry, const Address & address, const Context & ctx) const {
   switch (entry.kind) {
     case EntryKind::kAll:
       return true;
@@ -347,19 +415,52 @@ bool RolePolicy::covers(const Entry & entry, const Address & address) const {
       if (entry.family == "docs" ? !address.docs : address.family != entry.family) {
         return false;
       }
-      const bool type_ok = entry.type == "**" || entry.type == "*" || entry.type == address.entity_type;
+      const bool type_ok = entry.type == "**" || type_matches(entry.type, address.entity_type);
       const bool id_ok = entry.type == "**" || wildcard_match(entry.id, address.entity_id);
       return type_ok && id_ok && (!entry.has_resource || wildcard_match(entry.resource, address.resource_id));
     }
     case EntryKind::kEntityWhole:
-      return false;
+      return covers_whole_entity(entry, address, ctx);
   }
   return false;
 }
 
-bool RolePolicy::covers_any(const RoleList & list, const Address & address) const {
+// A whole-entity entry covers the entity, its landed families and every entity below it.
+bool RolePolicy::covers_whole_entity(const Entry & entry, const Address & address, const Context & ctx) const {
+  if (address.kind == AddressKind::kEntityList) {
+    return all_wildcard(entry.id) && type_matches(entry.type, address.entity_type);
+  }
+  if (address.kind != AddressKind::kEntity ||
+      (!address.family.empty() && !contains(kLandedEntityFamilies, address.family))) {
+    return false;
+  }
+  const std::string & subject_type = ctx.pattern_type.empty() ? address.entity_type : ctx.pattern_type;
+  if (type_matches(entry.type, subject_type) && wildcard_match(entry.id, address.entity_id)) {
+    return true;
+  }
+  if (ctx.pattern_ids) {
+    // Startup sees no tree: a literal entity may sit below an area or a component.
+    const bool literal = address.entity_id.find('*') == std::string::npos;
+    const bool grouping = entry.type == "*" || entry.type == "areas" || entry.type == "components";
+    const bool below = subject_type == "apps" || subject_type == "components" ||
+                       (subject_type == "areas" && entry.type != "components");
+    return literal && grouping && below;
+  }
+  if (ctx.tree == nullptr || address.kind != AddressKind::kEntity) {
+    return false;
+  }
+  if (!ctx.lineage_ready) {
+    ctx.lineage = lineage_of(*ctx.tree, address.entity_type, address.entity_id);
+    ctx.lineage_ready = true;
+  }
+  return std::any_of(ctx.lineage.begin(), ctx.lineage.end(), [&](const EntityKey & ancestor) {
+    return type_matches(entry.type, ancestor.first) && wildcard_match(entry.id, ancestor.second);
+  });
+}
+
+bool RolePolicy::covers_any(const RoleList & list, const Address & address, const Context & ctx) const {
   return std::any_of(list.entries.begin(), list.entries.end(), [&](const Entry & entry) {
-    return covers(entry, address);
+    return covers(entry, address, ctx);
   });
 }
 
@@ -370,21 +471,23 @@ bool RolePolicy::admits(UserRole role, const Address & address) const {
   return address.kind != AddressKind::kUnknown;
 }
 
-bool RolePolicy::allowed_by_lists(UserRole role, std::string_view method, const Address & address) const {
+bool RolePolicy::allowed_by_lists(UserRole role, std::string_view method, const Address & address,
+                                  const Context & ctx) const {
   const RoleList & list = list_of(role, method);
-  if (list.is_default || covers_any(list, address)) {
+  if (list.is_default || covers_any(list, address, ctx)) {
     return true;
   }
   if (role == UserRole::VIEWER) {
     return false;
   }
   const auto weaker = static_cast<UserRole>(static_cast<int>(role) - 1);
-  return admits(weaker, address) && allowed_by_lists(weaker, method, address);
+  return admits(weaker, address) && allowed_by_lists(weaker, method, address, ctx);
 }
 
-bool RolePolicy::grants_cover(UserRole role, std::string_view method, const Address & address) const {
+bool RolePolicy::grants_cover(UserRole role, std::string_view method, const Address & address,
+                              const Context & ctx) const {
   const RoleList & list = list_of(role, method);
-  if (list.is_default || covers_any(list, address)) {
+  if (list.is_default || covers_any(list, address, ctx)) {
     return true;
   }
   if (role == UserRole::VIEWER) {
@@ -397,18 +500,24 @@ bool RolePolicy::grants_cover(UserRole role, std::string_view method, const Addr
     reading.min_role = address.read_min_role;
   }
   const bool admitted = !address.read_min_role.has_value() || admits(weaker, reading);
-  return admitted && grants_cover(weaker, method, address);
+  return admitted && grants_cover(weaker, method, address, ctx);
+}
+
+const std::vector<std::string> & RolePolicy::warnings() const {
+  return warnings_;
 }
 
 bool RolePolicy::allows(UserRole role, std::string_view method, const Address & address,
-                        const ThreadSafeEntityCache * /*tree*/) const {
+                        const ThreadSafeEntityCache * tree) const {
   if (role == UserRole::ADMIN || address.kind == AddressKind::kServer || !is_listed_method(method) || !any_narrowed_) {
     return true;
   }
-  if (!allowed_by_lists(role, method, address)) {
+  Context ctx;
+  ctx.tree = tree;
+  if (!allowed_by_lists(role, method, address, ctx)) {
     return false;
   }
-  return method == "GET" || !narrowed(role) || grants_cover(role, "GET", address);
+  return method == "GET" || !narrowed(role) || grants_cover(role, "GET", address, ctx);
 }
 
 bool RolePolicy::can_reach(const Entry & entry, const Shape & shape) const {
@@ -426,9 +535,10 @@ bool RolePolicy::can_reach(const Entry & entry, const Shape & shape) const {
              (entry.type == "**" || entry.type == "*" || entry.type == shape.templ.entity_type) &&
              (!entry.has_resource || shape.has_resource);
     case EntryKind::kEntityWhole:
-      return (shape.templ.kind == AddressKind::kEntity ||
-              (shape.templ.kind == AddressKind::kEntityList && entry.id == "*")) &&
-             (entry.type == "*" || entry.type == shape.templ.entity_type);
+      return ((shape.templ.kind == AddressKind::kEntity &&
+               (shape.templ.family.empty() || contains(kLandedEntityFamilies, shape.templ.family))) ||
+              (shape.templ.kind == AddressKind::kEntityList && all_wildcard(entry.id))) &&
+             type_matches(entry.type, shape.templ.entity_type);
   }
   return false;
 }
@@ -486,6 +596,11 @@ RolePolicy::Entry RolePolicy::parse_entry(const std::string & param, const std::
     }
     entry.type = first;
     entry.id = segments[1];
+    if (entry.id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-*") !=
+        std::string::npos) {
+      fail_entry(param, text, kNoParse,
+                 "an entity id pattern holds letters, digits, \"_\", \"-\" and \"*\"; got \"" + entry.id + "\"");
+    }
     if (segments.size() == 2) {
       entry.kind = EntryKind::kEntityWhole;
     } else {
@@ -512,6 +627,7 @@ void RolePolicy::check(const Environment & env) {
   constexpr const char * kNoEffect = "list has no effect";
   constexpr const char * kNotSupported = "entry form not supported yet";
   constexpr const char * kFlagUnavailable = "hide_inaccessible is not available yet";
+  constexpr const char * kHybridFallback = "hybrid discovery fell back to runtime_only";
   constexpr const char * kPublicBypass = "public route bypasses the role lists";
 
   // Parse every list first, so a syntax error is found whichever rule would have fired next.
@@ -609,17 +725,20 @@ void RolePolicy::check(const Environment & env) {
   const auto supported = [&](const Entry & entry) {
     switch (entry.kind) {
       case EntryKind::kAll:
+      case EntryKind::kEntityWhole:
         return true;
       case EntryKind::kGlobal:
         return contains(kLandedGlobalFamilies, entry.family) && !entry.has_resource;
       case EntryKind::kEntityFamily:
-        return contains(kLandedEntityFamilies, entry.family) && !entry.has_resource &&
-               (entry.type == "**" || (entry.type == "*" && entry.id == "*"));
-      case EntryKind::kEntityWhole:
-        return false;
+        return contains(kLandedEntityFamilies, entry.family) && !entry.has_resource;
     }
     return false;
   };
+
+  // Rules 5 and 6 see route templates, not requests: the ids of an address are the entry's own patterns.
+  Context startup_ctx;
+  startup_ctx.pattern_ids = true;
+  const Context template_ctx;
 
   // Rule: a write list reaching a route the role cannot read.
   for (const UserRole role : kListedRoles) {
@@ -639,11 +758,41 @@ void RolePolicy::check(const Environment & env) {
           if (shape.docs_subtree || !reaches(role, method, shape) || !can_reach(entry, shape)) {
             continue;
           }
-          if (!grants_cover(role, "GET", shape.templ)) {
+          Address reached = shape.templ;
+          reached.entity_id = entry.kind == EntryKind::kAll || entry.type == "**" ? "*" : entry.id;
+          if (!grants_cover(role, "GET", reached, startup_ctx)) {
             fail_entry(param_label(role, method), entry.text, kWiderThanRead,
                        "it reaches " + std::string(method) + " " + shape.route.openapi_path +
                            ", which the GET lists of " + role_to_string(role) +
                            " do not grant; narrow this list or widen the GET list");
+          }
+        }
+        // A whole area or component also reaches the entities below it.
+        if (entry.kind == EntryKind::kEntityWhole && entry.type != "apps" && entry.type != "functions") {
+          for (const char * ancestor : {"areas", "components"}) {
+            if (!type_matches(entry.type, ancestor)) {
+              continue;
+            }
+            Context below_ctx;
+            below_ctx.pattern_ids = true;
+            below_ctx.pattern_type = ancestor;
+            for (const auto & shape : shapes_) {
+              const bool landed = shape.templ.family.empty() || contains(kLandedEntityFamilies, shape.templ.family);
+              const bool descendant = shape.templ.entity_type == "apps" || shape.templ.entity_type == "components" ||
+                                      (shape.templ.entity_type == "areas" && std::string(ancestor) == "areas");
+              if (shape.docs_subtree || !reaches(role, method, shape) || shape.templ.kind != AddressKind::kEntity ||
+                  !landed || !descendant) {
+                continue;
+              }
+              Address reached = shape.templ;
+              reached.entity_id = entry.id;
+              if (!grants_cover(role, "GET", reached, below_ctx)) {
+                fail_entry(param_label(role, method), entry.text, kWiderThanRead,
+                           "it reaches " + std::string(method) + " " + shape.route.openapi_path +
+                               " of the entities below it, which the GET lists of " + role_to_string(role) +
+                               " do not grant; narrow this list or widen the GET list");
+              }
+            }
           }
         }
       }
@@ -667,7 +816,7 @@ void RolePolicy::check(const Environment & env) {
           continue;
         }
         any_route = true;
-        if (!(admits(weaker, shape.templ) && allowed_by_lists(weaker, method, shape.templ))) {
+        if (!(admits(weaker, shape.templ) && allowed_by_lists(weaker, method, shape.templ, template_ctx))) {
           all_inherited = false;
           break;
         }
@@ -691,10 +840,16 @@ void RolePolicy::check(const Environment & env) {
       for (const auto & entry : list_of(role, method).entries) {
         if (!supported(entry)) {
           fail_entry(param_label(role, method), entry.text, kNotSupported,
-                     "only \"/**\", a global family such as \"/faults\" and \"/**/<family>\" are accepted");
+                     "an entry may not name a resource inside a family or a family that is not open to lists");
         }
       }
     }
+  }
+
+  // Rule: hybrid discovery fell back, so the entities the lists name are not the ones declared.
+  if (any_narrowed_ && !env.hybrid_fallback_cause.empty()) {
+    fail(first_narrowed, kHybridFallback,
+         env.hybrid_fallback_cause + "; fix discovery.manifest_path or leave the role lists at their defaults");
   }
 
   if (lists_.hide_inaccessible) {
@@ -715,6 +870,25 @@ void RolePolicy::check(const Environment & env) {
       if (address.kind != AddressKind::kServer || !contains(kPublicServerRoutes, address.server_route)) {
         fail_entry("auth.public_routes", raw, kPublicBypass,
                    "with role lists only \"/\", \"/health\" and \"/version-info\" may be public");
+      }
+    }
+  }
+
+  if (env.runtime_only_discovery) {
+    for (const UserRole role : kListedRoles) {
+      for (const char * method : kListedMethods) {
+        for (const auto & entry : list_of(role, method).entries) {
+          const bool app = entry.kind != EntryKind::kGlobal && entry.type == "apps" && !all_wildcard(entry.id);
+          const bool area = entry.kind != EntryKind::kGlobal && entry.type == "areas";
+          if (app) {
+            warnings_.push_back(param_label(role, method) + " entry \"" + entry.text +
+                                "\" names an app; in runtime_only discovery an app id is the node name and can move "
+                                "to another node");
+          } else if (area) {
+            warnings_.push_back(param_label(role, method) + " entry \"" + entry.text +
+                                "\" names an area; runtime_only discovery has no areas, so it grants nothing");
+          }
+        }
       }
     }
   }

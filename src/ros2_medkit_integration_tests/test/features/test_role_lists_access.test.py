@@ -153,20 +153,23 @@ class TestNarrowedViewer(unittest.TestCase):
                 self.assertEqual(
                     observed('rl_a', PORT_A, role), observed('rl_base', PORT_BASE, role))
 
-    def test_trailing_slash_decides_as_without_lists(self):
-        # The built-in table refuses a non-admin trailing slash on every gateway,
-        # so the lists can neither open nor close it: the decision is the base's.
+    def test_trailing_slash_decides_as_the_same_path_without_it(self):
         base = client('rl_base', PORT_BASE)
         listed = client('rl_a', PORT_A)
-        paths = ('/faults/', '/faults/docs', '/apps/', '/apps/engine-temp-sensor/faults/')
+        paths = ('/faults', '/faults/docs', '/apps', '/apps/engine-temp-sensor/faults')
+        refused = 0
         for role in ('viewer', 'operator', 'configurator'):
             for path in paths:
                 with self.subTest(role=role, path=path):
-                    self.assertEqual(
-                        is_rbac_denied(listed.request(role, 'GET', path)),
-                        is_rbac_denied(base.request(role, 'GET', path)))
-        for path in paths:
-            self.assertEqual(listed.request('admin', 'GET', path).status_code, 200, path)
+                    for gateway in (base, listed):
+                        self.assertEqual(
+                            is_rbac_denied(gateway.request(role, 'GET', path + '/')),
+                            is_rbac_denied(gateway.request(role, 'GET', path)))
+                    refused += is_rbac_denied(listed.request(role, 'GET', path + '/'))
+        self.assertGreater(refused, 0)
+        # `<path>/docs` is not served with a slash: the router answers 404, after authorization.
+        for path in paths[:1] + paths[2:]:
+            self.assertEqual(listed.request('admin', 'GET', path + '/').status_code, 200, path)
 
     def test_the_refusal_is_the_oauth_body_before_any_handler(self):
         r = client('rl_a', PORT_A).request('viewer', 'GET', '/apps')

@@ -452,14 +452,16 @@ ros2_medkit_gateway:
       # each a list of addresses relative to /api/v1. Absent means ["/**"], all
       # the role's level allows. [""] closes that method for the role. admin
       # takes no list. Needs auth.enabled true and require_auth_for "all".
-      # Accepted entries: "/**", "/faults", "/**/<family>" and "/*/*/<family>".
-      # A write list must not reach beyond what the role can read.
+      # Entries: "/**", "/faults", "/**/<family>", "/<type>/<id-pattern>" for a
+      # whole entity and what is below it, and "/<type>/<id-pattern>/<family>".
+      # A write list must not reach beyond what the role can read. Entity
+      # entries need a manifest for areas and sub-components.
       #
       #   roles:
       #     viewer:
       #       GET: ["/faults"]
       #     operator:
-      #       GET: ["/**/operations"]
+      #       GET: ["/**/operations", "/apps/diagnostics"]
       #       POST: ["/**/operations"]
       #       PUT: [""]
       #       DELETE: [""]

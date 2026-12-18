@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../src/openapi/route_registry.hpp"
+#include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
@@ -334,6 +335,55 @@ TEST_F(RouteRegistryTest, RoutesMatchWithAndWithoutTrailingSlash) {
   auto r4 = cli.Get("/api/v1/health/");
   ASSERT_TRUE(r4);
   EXPECT_EQ(r4->status, 200) << "GET /api/v1/health/ should also work";
+
+  server.stop();
+  t.join();
+}
+
+TEST_F(RouteRegistryTest, HandlerRbacRefusalIsRenderedAsAnOAuth2Error) {
+  RouteRegistry reg;
+  const auto refusal = [](int status) {
+    return [status](TypedRequest /*req*/) -> Result<RouteRegistryTestSeedDto> {
+      return tl::make_unexpected(ErrorInfo{ros2_medkit_gateway::ERR_X_INTERNAL_RBAC_REFUSAL, "no role", status, {}});
+    };
+  };
+  const auto missing = [](TypedRequest /*req*/) -> Result<RouteRegistryTestSeedDto> {
+    return tl::make_unexpected(ErrorInfo{ros2_medkit_gateway::ERR_RESOURCE_NOT_FOUND, "no such item", 404, {}});
+  };
+  std::function<Result<RouteRegistryTestSeedDto>(TypedRequest)> forbidden = refusal(403);
+  std::function<Result<RouteRegistryTestSeedDto>(TypedRequest)> unauthorized = refusal(401);
+  std::function<Result<RouteRegistryTestSeedDto>(TypedRequest)> absent = missing;
+  reg.get<RouteRegistryTestSeedDto>("/forbidden", std::move(forbidden)).tag("Server");
+  reg.get<RouteRegistryTestSeedDto>("/unauthorized", std::move(unauthorized)).tag("Server");
+  reg.get<RouteRegistryTestSeedDto>("/absent", std::move(absent)).tag("Server");
+
+  httplib::Server server;
+  reg.register_all(server, "/api/v1");
+  int port = server.bind_to_any_port("127.0.0.1");
+  std::thread t([&server]() {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+  httplib::Client cli("127.0.0.1", port);
+
+  auto r403 = cli.Get("/api/v1/forbidden");
+  ASSERT_TRUE(r403);
+  EXPECT_EQ(r403->status, 403);
+  EXPECT_EQ(json::parse(r403->body).value("error", ""), "insufficient_scope");
+
+  auto r401 = cli.Get("/api/v1/unauthorized");
+  ASSERT_TRUE(r401);
+  EXPECT_EQ(r401->status, 401);
+  EXPECT_EQ(json::parse(r401->body).value("error", ""), "invalid_token");
+  EXPECT_FALSE(r401->get_header_value("WWW-Authenticate").empty());
+
+  // An ordinary 404 on a route of the same kind keeps the SOVD error body.
+  auto r404 = cli.Get("/api/v1/absent");
+  ASSERT_TRUE(r404);
+  EXPECT_EQ(r404->status, 404);
+  const auto body = json::parse(r404->body);
+  EXPECT_EQ(body.value("error_code", ""), ros2_medkit_gateway::ERR_RESOURCE_NOT_FOUND);
+  EXPECT_FALSE(body.contains("error"));
 
   server.stop();
   t.join();
