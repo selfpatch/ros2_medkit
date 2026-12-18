@@ -807,7 +807,9 @@ void FaultManagerNode::handle_list_faults(
   for (const auto & muted : outcome.muted_faults) {
     ros2_medkit_msgs::msg::MutedFaultInfo info;
     info.fault_code = muted.fault_code;
+    info.source_id = muted.source_id;
     info.root_cause_code = muted.root_cause_code;
+    info.root_cause_source_id = muted.root_cause_source_id;
     info.rule_id = muted.rule_id;
     info.delay_ms = muted.delay_ms;
     response->muted_faults.push_back(info);
@@ -820,8 +822,10 @@ void FaultManagerNode::handle_list_faults(
     info.rule_name = cluster.rule_name;
     info.label = cluster.label;
     info.representative_code = cluster.representative_code;
+    info.representative_owner = cluster.representative_owner;
     info.representative_severity = cluster.representative_severity;
     info.fault_codes = cluster.fault_codes;
+    info.fault_owners = cluster.fault_owners;
     info.count = cluster.count;
     info.first_at = ros2::ns_to_time_msg(cluster.first_at_ns);
     info.last_at = ros2::ns_to_time_msg(cluster.last_at_ns);

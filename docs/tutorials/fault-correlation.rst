@@ -120,6 +120,36 @@ How It Works
    fm --> src: [SENSOR_003]\nclusters: [{id: "sensor_storm_1",\n  fault_codes: [001,002,003,004],\n  representative: "SENSOR_003"}]
    @enduml
 
+**Rules match by fault code across reporting nodes.** A root cause reported by one
+node mutes, and with ``auto_clear_with_root`` auto-clears, the matching symptoms
+reported by any other node inside the window. An auto-cluster collects the matching
+faults of every node. The relations hold fault records, not codes: for a code
+configured with ``per_source: true`` each reporting node has its own record. For any
+other code there is one shared record, and that record is what is muted or cleared.
+
+A root cause lists the symptom records reported within ``window_ms`` of its latest
+report. A new report of a root cause that is still active renews that window and keeps
+its list. A record that is cleared or ends leaves the list of every root cause, so the
+list holds only records of the current occurrence.
+
+- With ``mute_symptoms: true`` the listed records are muted: hidden from the default
+  listing and shown under ``include_muted``. They stay muted until the root cause ends.
+  The cascade of ``auto_clear_with_root`` clears exactly the records the root cause muted.
+- With ``mute_symptoms: false`` the listed records are not muted. The cascade of
+  ``auto_clear_with_root`` still clears the records the root cause lists.
+
+Clearing the root cause ends its relations. A ``ClearFault`` without
+``skip_correlation_auto_clear`` and a root cause that heals both cascade one level: the
+symptoms of a rule with ``auto_clear_with_root`` are cleared with it. With the flag, or
+when a cascade clears the root cause, its symptoms are not cleared: they are released
+and keep their status. A symptom that another root record still holds is neither
+cleared nor released.
+
+A record stays muted while any root cause that lists it under a muting rule, or its
+active ``show_as_single`` cluster, still mutes it. When the relation that muted it ends,
+a record that no other relation mutes is unmuted and shows in the default listing again.
+The reason shown under ``include_muted`` names the relation that mutes it now.
+
 Quick Start
 -----------
 
@@ -245,14 +275,20 @@ Hierarchical mode identifies root cause → symptom relationships.
      - Hide symptom faults from normal queries
    * - ``auto_clear_with_root``
      - ``true``
-     - Auto-clear symptoms when root cause is cleared
+     - Auto-clear symptoms when root cause is cleared or heals
 
 **How it works:**
 
 1. When ``ESTOP_001`` is reported, it's marked as a root cause
 2. Any ``MOTOR_*`` or ``DRIVE_*`` faults within 2000ms are marked as symptoms
 3. Symptoms are muted (not shown in default fault list)
-4. Clearing ``ESTOP_001`` auto-clears all its symptoms
+4. Clearing ``ESTOP_001`` auto-clears all its symptoms, and so does ``ESTOP_001`` healing
+   through PASSED reports. The cascade goes one level: a symptom that is itself a root cause
+   releases its own symptoms, they are unmuted and keep their status
+5. Every end of a root cause ends its relations. A root cause cleared with
+   ``skip_correlation_auto_clear``, or one that heals under a rule without
+   ``auto_clear_with_root``, leaves its symptoms standing: they are unmuted, show in the default
+   listing again, and the root cause no longer mutes later reports
 
 Auto-Cluster Mode
 -----------------
@@ -301,7 +337,15 @@ Auto-cluster mode groups similar faults into clusters.
 1. First ``SENSOR_*`` fault starts a potential cluster
 2. Additional ``SENSOR_*`` faults within 2000ms join the cluster
 3. When 3+ faults accumulate, cluster becomes active
-4. Only the representative fault is shown; others are muted
+4. Only the representative fault is shown; the other members are muted. They are hidden
+   from the default listing and show under ``include_muted``. Muting is display only:
+   ``GetFault`` returns a muted member's record exactly as it would return it unmuted.
+5. When the representative changes, the current representative is shown and the previous
+   one is muted. A member that escalates under ``highest_severity``, or a newer member
+   under ``most_recent``, becomes the shown one. When the shown member is cleared, the
+   next representative the policy selects is shown.
+6. A cluster ends when its last member is cleared. A member that stops being muted keeps
+   its status: nothing is cleared for the operator.
 
 Querying Correlation Data
 -------------------------
@@ -396,6 +440,8 @@ Response always includes:
    want the correlation cascade. Direct ``ros2 service call`` clients
    can choose explicitly by setting ``skip_correlation_auto_clear`` in
    the request body (see ``ros2_medkit_msgs`` ``ClearFault.srv``).
+   Either way the cleared root cause ends its relations: the symptoms it
+   muted are unmuted and show on their own entities again.
 
 Example: Complete Configuration
 -------------------------------

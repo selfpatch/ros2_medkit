@@ -32,7 +32,7 @@ Message Definitions
    * - ``ExtendedDataRecords.msg``
      - SOVD-aligned extended data records for fault snapshots
    * - ``MutedFaultInfo.msg``
-     - Muted fault tracking (code, entity, mute reason, expiry)
+     - A muted record (code, source, root cause record, rule, delay)
    * - ``MedkitDiscoveryHint.msg``
      - Beacon discovery hint published by nodes for the topic beacon plugin
    * - ``EntityInfo.msg``
