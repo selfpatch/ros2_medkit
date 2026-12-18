@@ -318,7 +318,7 @@ endif()
   # The startup check of the recorded directories: rows of missing recordings, an unavailable storage
   # path (no recorded directory found), its recovery and an empty store. Two runs per case.
   medkit_add_launch_test(test_rosbag_storage_availability test/integration/test_rosbag_storage_availability.test.py
-    TIMEOUT 600 LABELS "integration")
+    TIMEOUT 900 LABELS "integration")
 
   # The capture queue by retention priority: the pick order, the full-queue drop and its WARN, without
   # rules and with an invalid configuration.

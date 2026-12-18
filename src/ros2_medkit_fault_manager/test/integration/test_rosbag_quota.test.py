@@ -1108,7 +1108,8 @@ class TestRosbagQuota(RetentionCase):
                     fm.output()[-3000:])
                 # The victim is isolated but its pending row still costs quota.
                 self.assertIn(victim, self.row_paths('PEND'))
-                self.assertEqual(len(isolated_children(victim, 'held')), 1)
+                self.assertTrue(poll(lambda: len(isolated_children(victim, 'held')) == 1),
+                                fm.output()[-3000:])
                 mark = fm.mark()
                 self.client.publish_bytes(1 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND_DROP').accepted)
