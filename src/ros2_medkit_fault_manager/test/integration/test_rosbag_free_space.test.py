@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -1029,6 +1030,27 @@ class TestRosbagFreeSpace(RetentionCase):
             # No floor or sweep now. The database remembers the unfinished removal.
             self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
             self.assert_recording_gone('WARN_1', warns[0])
+            self.assert_recording_present('WARN_3', warns[2])
+
+    def test_database_failure_stops_floor_before_hiding_other_recordings(self):
+        warns = self.record_warns(3)
+        sqlite_exec(self.db, 'CREATE TRIGGER refuse_pending_progress '
+                    'BEFORE UPDATE OF removal_pending ON rosbag_files '
+                    "WHEN OLD.removal_pending <> '' AND OLD.removal_pending <> 'pending' "
+                    "AND NEW.removal_pending <> '' "
+                    "BEGIN SELECT RAISE(FAIL, 'pending progress unavailable'); END")
+        self.set_capacity(self.used() + FLOOR + 64 * MIB)
+        with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
+            self.assert_test_capacity(fm)
+            self.set_capacity(self.used() + FLOOR - MIB)
+            self.record(fm, 'CRIT', 1, severities={'CRIT': SEVERITY_CRITICAL})
+            self.wait_floor_pass(fm)
+            with sqlite3.connect(self.db) as conn:
+                pending = [row[0] for row in conn.execute(
+                    "SELECT DISTINCT file_path FROM rosbag_files WHERE removal_pending <> ''")]
+            self.assertEqual(pending, [warns[0]], fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('WARN_1').success)
+            self.assert_recording_present('WARN_2', warns[1])
             self.assert_recording_present('WARN_3', warns[2])
 
     def test_floor_off(self):

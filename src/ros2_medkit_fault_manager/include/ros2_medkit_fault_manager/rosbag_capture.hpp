@@ -106,6 +106,10 @@ class RosbagCapture {
     publication_retry_hook_ = std::move(hook);
   }
 
+  /// Run publication recovery only after the current store has decided whether
+  /// its unverified row is kept. Returns false immediately while a store owns it.
+  bool with_publication_idle(const std::function<void()> & action);
+
   /// Inject a failure between reserving a bag name and opening its writer.
   void set_before_writer_open_hook_for_test(std::function<void(const std::string &)> hook) {
     before_writer_open_hook_for_test_ = std::move(hook);
@@ -585,9 +589,11 @@ class RosbagCapture {
   ///   core mutex -> retention worker queue lock (the hooks post the removals)
   ///   node rosbag mutex -> retention worker queue lock (a store on the capture pool posts its floor pass)
   ///   retention mutex -> storage lock, with no lock of this class held (a floor pass on the retention worker)
+  ///   publication_mutex_ -> retention mutex -> storage lock (a store or publication recovery)
+  ///   publication_mutex_ -> retention worker locks (a store's removal and journal handoff)
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
   /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
-  /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
+  /// other, and no path takes the core mutex or publication_mutex_ under the retention mutex.
   /// buffer_mutex_ is never held across another lock. The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no
@@ -682,9 +688,12 @@ class RosbagCapture {
 
   /// Store worker. Owned by the capture and joined in the destructor. The queue is
   /// FIFO, so the quota sweeps run in the order the recordings closed. It takes no
-  /// other lock of this class, so it adds nothing to the lock order above. The
-  /// retention's mutex is taken with no lock of this class held.
+  /// other lock of this class, so it adds nothing to the lock order above.
   std::mutex store_mutex_;
+  /// Held from before a store inserts its unverified row until it has decided
+  /// quota and publication. The node only try-locks this for recovery, so a
+  /// listing remains responsive while a quota eviction waits on storage.
+  std::mutex publication_mutex_;
   std::condition_variable store_cv_;
   std::deque<ClosedRecording> store_queue_;
   bool store_busy_{false};

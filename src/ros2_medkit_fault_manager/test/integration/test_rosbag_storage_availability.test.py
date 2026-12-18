@@ -170,17 +170,24 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertFalse(self.client.get_rosbag('TO_CLEAR').success)
 
     def test_visible_unverified_bag_counts_toward_one_recording_cap(self):
-        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1}) as fm:
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
+                            'snapshots.rosbag.auto_cleanup': False}) as fm:
             sqlite_exec(self.db, 'CREATE TRIGGER refuse_cap_publication '
                         'BEFORE UPDATE OF publication_verified ON rosbag_files '
                         "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'CAPPED' "
                         "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
             self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            retry_mark = fm.mark()
             self.assertTrue(self.client.report('CAPPED').accepted)
             self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
                                  fm.output()[-3000:])
             first = self.row_paths('CAPPED')[0]
+            self.assertIsNotNone(fm.wait_line('publication recovery will retry', since=retry_mark),
+                                 fm.output()[-3000:])
             self.assertTrue(self.client.clear('CAPPED').success)
+            self.assertEqual(self.row_paths('CAPPED'), [first])
+            self.assertTrue(os.path.isdir(first))
+            self.assertFalse(self.client.get_rosbag('CAPPED').success)
             self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
             self.assertTrue(self.client.report('CAPPED').accepted)
             self.assertTrue(poll(lambda: len(self.row_paths('CAPPED')) == 1 and
@@ -1497,6 +1504,45 @@ class TestRosbagStorageAvailability(RetentionCase):
                 shutil.rmtree(displaced)
                 os.rename(original, displaced)
 
+    def test_returned_directory_runs_age_check_without_unrelated_floor_eviction(self):
+        with self.fm_run() as fm:
+            displaced = self.record(fm, 'DISPLACED', 0.25)
+            high = self.record(fm, 'HIGH', 0.25)
+        original = displaced + '.original'
+        os.rename(displaced, original)
+        os.mkdir(displaced)
+        pathlib.Path(displaced, 'sentinel').write_bytes(b'replacement')
+        capacity = os.path.join(os.path.dirname(self.db), 'return_capacity')
+        pathlib.Path(capacity).write_text(f'{(FLOOR_MB + 10) * MIB}\n')
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.DISPLACED.max_age_sec.active': 1,
+                           'fault_codes.HIGH.priority': 100})}
+        restored = False
+        try:
+            with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+                self.assertFalse(self.client.get_rosbag('DISPLACED').success)
+                self.assertTrue(self.client.get_rosbag('HIGH').success)
+                time.sleep(3 * RETENTION_TIMER_SEC * SCALE)
+                self.assertEqual(self.row_paths('DISPLACED'), [displaced])
+                staged = capacity + '.new'
+                pathlib.Path(staged).write_text(f'{FLOOR_MB * MIB}\n')
+                os.replace(staged, capacity)
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+                restored = True
+                self.assertTrue(poll(lambda: not self.row_paths('DISPLACED'), timeout=30),
+                                fm.output()[-3000:])
+                time.sleep(2 * RETENTION_TIMER_SEC * SCALE)
+                self.assertEqual(self.row_paths('HIGH'), [high], fm.output()[-3000:])
+                self.assertTrue(os.path.isdir(high))
+                self.assertTrue(self.client.get_rosbag('HIGH').success)
+                self.assertEqual(fm.count_lines(FREE_REMOVAL), 0, fm.output()[-3000:])
+        finally:
+            if not restored:
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+
     def test_found_live_bag_keeps_identity_while_storage_is_unavailable(self):
         _, rows = self.start_unavailable(('OLD',))
         with self.fm_run() as fm:
@@ -1774,6 +1820,34 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(list(listed.priorities), [5])
             self.assertEqual(list(listed.deletable), [True])
             self.assertEqual(self.stored_rows(), [('FRESH', same_name)])
+
+    def test_same_named_delete_and_listing_use_one_directory(self):
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'fault_codes.OLD.priority': 100, 'fault_codes.FRESH.priority': 5})}
+        with self.fm_run(**params) as fm:
+            old = self.record(fm, 'OLD', 0.25)
+            self.assertTrue(self.client.clear('OLD').success)
+        self.storage = os.path.join(os.path.dirname(self.db), 'moved', 'bags')
+        with self.fm_run(**params) as fm:
+            fresh = self.record(fm, 'FRESH', 0.25)
+            self.assertTrue(self.client.clear('FRESH').success)
+        same_name = os.path.join(self.storage, os.path.basename(old))
+        os.rename(fresh, same_name)
+        with sqlite3.connect(self.db) as db:
+            db.execute('UPDATE rosbag_files SET file_path = ?, recording_id = ? '
+                       'WHERE file_path = ?', (same_name, os.path.basename(old), fresh))
+        with self.fm_run(**params) as fm:
+            listed = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listed.success, listed.error_message)
+            facts = {path: (priority, deletable) for path, priority, deletable in
+                     zip(listed.file_paths, listed.priorities, listed.deletable)}
+            self.assertEqual(facts, {old: (100, True), same_name: (5, True)})
+            deleted = self.client.delete_rosbag(os.path.basename(old), ['FRESH'])
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertTrue(poll(lambda: self.stored_rows() == [('OLD', old)] and
+                                 not os.path.exists(same_name), timeout=30), fm.output()[-3000:])
+            self.assertTrue(os.path.isdir(old))
+            self.assertTrue(self.client.get_rosbag('OLD').success)
 
     def test_moved_storage_path_without_its_own_disk_stays_unavailable(self):
         with self.fm_run() as fm:

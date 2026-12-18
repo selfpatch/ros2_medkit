@@ -857,18 +857,39 @@ TEST_F(RosbagRetentionStore, RevalidationUsesSurvivingLinksForListingFacts) {
   retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*policy.policy)));
   auto all = storage.get_all_rosbag_files();
   std::vector<RosbagFileInfo> scoped{low};
-  const auto before = retention.recording_list_facts({high.recording_id}).at(high.recording_id);
+  const auto before = retention.recording_list_facts({high.file_path}).at(high.file_path);
   EXPECT_EQ(before.priority, 100);
   EXPECT_FALSE(before.deletable);
 
   ASSERT_TRUE(retention.on_fault_cleared("HIGH").deletes);
   for (auto * rows : {&all, &scoped}) {
-    const auto after = retention.recording_list_facts({low.recording_id}, rows).at(low.recording_id);
+    const auto after = retention.recording_list_facts({low.file_path}, rows).at(low.file_path);
     ASSERT_EQ(rows->size(), 1u);
     EXPECT_EQ(rows->front().fault_code, "LOW");
     EXPECT_EQ(after.priority, 5);
     EXPECT_TRUE(after.deletable);
   }
+}
+
+TEST_F(RosbagRetentionStore, ScopedDeleteRefusesAmbiguousSameNamedDirectories) {
+  InMemoryFaultStorage storage;
+  const auto first = row("FIRST", "shared", 1000);
+  auto second = row("SECOND", "other", 2000);
+  second.recording_id = first.recording_id;
+  for (const auto & code : {"FIRST", "SECOND"}) {
+    storage.report_fault_event(code, fd::ReportKind::kFailed, kSeverityError, "test", "/node", 1000, DebounceConfig{});
+    ASSERT_TRUE(storage.clear_fault(code));
+  }
+  seed_rosbag_rows(storage, {first, second});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  const auto ambiguous = retention.decide_delete(first.recording_id, {"FIRST", "SECOND"});
+  EXPECT_EQ(ambiguous.result, ros2_medkit_fault_manager::core::DeleteDecision::Result::kStorageUnavailable);
+  EXPECT_TRUE(ambiguous.rows.empty());
+  EXPECT_EQ(storage.get_all_rosbag_files().size(), 2u);
+  const auto scoped = retention.decide_delete(first.recording_id, {"SECOND"});
+  ASSERT_EQ(scoped.result, ros2_medkit_fault_manager::core::DeleteDecision::Result::kDelete);
+  ASSERT_EQ(scoped.rows.size(), 1u);
+  EXPECT_EQ(scoped.rows.front().file_path, second.file_path);
 }
 
 TEST_F(RosbagRetentionStore, RevalidationDropsAReplacedDirectoryAtTheSamePath) {
@@ -889,7 +910,7 @@ TEST_F(RosbagRetentionStore, RevalidationDropsAReplacedDirectoryAtTheSamePath) {
   retention.discard_released(before, selected);
   EXPECT_TRUE(selected.empty());
   selected = {old};
-  retention.recording_list_facts({old.recording_id}, &selected);
+  retention.recording_list_facts({old.file_path}, &selected);
   EXPECT_TRUE(selected.empty());
 }
 
@@ -1834,6 +1855,7 @@ TEST_F(RosbagRetentionStore, InitialJournalDiscardKeepsEmptyPhaseAcrossRestart) 
   }
   EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
   std::ofstream(std::filesystem::path(path) / "fresh") << "keep";
+  storage.fail_empty_once = true;
   RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
   EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
   std::vector<std::filesystem::path> fresh_paths;
@@ -2401,10 +2423,33 @@ TEST_F(RosbagRetentionStore, JournalPublicationFailureStillStagesBoundPendingCha
   const auto pending = storage.get_pending_rosbag_removals();
   ASSERT_EQ(pending.size(), 1u);
   EXPECT_FALSE(pending.front().removal_progress.empty());
-  std::filesystem::remove(marker);
   RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-  EXPECT_TRUE(restarted.remove_recording(
+  EXPECT_FALSE(restarted.remove_recording(
       {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(path) / "old"));
+  const auto fresh = std::filesystem::path(path) / "fresh";
+  std::ofstream(fresh) << "keep";
+  EXPECT_TRUE(std::filesystem::exists(fresh)) << "a failed journal update cannot authorize another traversal";
+  std::filesystem::remove(marker);
+  const auto advanced = storage.get_pending_rosbag_removals();
+  ASSERT_EQ(advanced.size(), 1u);
+  EXPECT_EQ(advanced.front().removal_progress, "empty:" + pending.front().removal_progress);
+  RetentionWorker after_restart(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_FALSE(after_restart.remove_recording(
+      {path, pending.front().recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_FALSE(after_restart.remove_recording(
+      {path, pending.front().recording_id, RemovalReason::kRetry, advanced.front().removal_progress}));
+  std::vector<std::filesystem::path> retained_children;
+  for (const auto & entry : std::filesystem::recursive_directory_iterator(dir_)) {
+    if (entry.path().filename() == "fresh") {
+      retained_children.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(retained_children.size(), 1u);
+  EXPECT_EQ(read_file_text(retained_children.front()), "keep");
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove(retained_children.front());
+  after_restart.retry_removals();
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }

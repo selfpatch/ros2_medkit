@@ -1587,6 +1587,11 @@ class GatedMetadataStorage : public InMemoryFaultStorage {
 /// release the incoming bag while the store is outside the retention lock.
 class GatedQuotaVictimStorage : public InMemoryFaultStorage {
  public:
+  bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) override {
+    ++publication_verifications;
+    return InMemoryFaultStorage::verify_rosbag_publication(path, directory_identity);
+  }
+
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
     if (std::any_of(changes.remove.begin(), changes.remove.end(), [](const auto & link) {
           return link.fault_code == "QUOTA_VICTIM";
@@ -1613,6 +1618,8 @@ class GatedQuotaVictimStorage : public InMemoryFaultStorage {
     released = true;
     gate_cv.notify_all();
   }
+
+  std::atomic<int> publication_verifications{0};
 
  private:
   std::mutex gate_mutex;
@@ -2504,6 +2511,71 @@ TEST_F(RosbagCaptureIntegrationTest, AClearDuringQuotaEvictionDoesNotBlockTheNex
   capture.on_fault_confirmed("AFTER_EVICTION_CLEAR");
   EXPECT_TRUE(wait_for_row(storage, "AFTER_EVICTION_CLEAR", std::chrono::milliseconds(8000)))
       << "the completed clear left the next capture blocked by an unconfirmed discard";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, PublicationRecoveryYieldsWhileQuotaDecisionIsOpen) {
+  GatedQuotaVictimStorage storage;
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.3;
+  config.max_total_storage_mb = 2;
+
+  RosbagFileInfo victim;
+  victim.fault_code = "QUOTA_VICTIM";
+  victim.recording_id = "fault_QUOTA_VICTIM_1000";
+  victim.file_path = (temp_dir_ / victim.recording_id).string();
+  victim.format = "mcap";
+  victim.size_bytes = 2 * 1024 * 1024;
+  victim.created_at_ns = 1000;
+  std::filesystem::create_directory(victim.file_path);
+  std::ofstream(std::filesystem::path(victim.file_path) / "data") << "victim";
+  seed_rosbag_rows(storage, {victim});
+
+  rclcpp::Clock clock;
+  storage.report_fault_event("PUBLICATION_GATE", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
+                             "publication race", "/node", clock.now().nanoseconds(),
+                             ros2_medkit_fault_manager::DebounceConfig{});
+  RosbagCapture capture(node_.get(), &storage, config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/publication_gate_probe");
+  capture.on_fault_confirmed("PUBLICATION_GATE");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!storage.wait_entered(std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(10));
+  }
+  if (!storage.wait_entered(std::chrono::milliseconds(0))) {
+    storage.release();
+    capture.stop();
+    FAIL() << "the committed incoming row did not reach quota eviction";
+    return;
+  }
+  const auto incoming = storage.get_rosbag_file("PUBLICATION_GATE");
+  if (!incoming) {
+    storage.release();
+    capture.stop();
+    FAIL() << "the incoming row was not committed before quota eviction";
+    return;
+  }
+  EXPECT_FALSE(incoming->publication_verified);
+  bool reconciled = false;
+  EXPECT_FALSE(capture.with_publication_idle([&]() {
+    reconciled = true;
+    storage.verify_rosbag_publication(incoming->file_path, incoming->directory_identity);
+  }));
+  EXPECT_FALSE(reconciled);
+  storage.release();
+  capture.wait_for_stored_recordings();
+  EXPECT_TRUE(capture.with_publication_idle([&]() {
+    reconciled = true;
+    const auto inventory = storage.rosbag_inventory();
+    for (const auto & row : inventory.live) {
+      if (!row.publication_verified) {
+        storage.verify_rosbag_publication(row.file_path, row.directory_identity);
+      }
+    }
+  }));
+  EXPECT_TRUE(reconciled);
+  EXPECT_EQ(storage.publication_verifications.load(), 1);
   capture.stop();
 }
 

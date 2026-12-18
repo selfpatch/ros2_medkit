@@ -1895,9 +1895,19 @@ void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created
   ::close(directory_fd);
 }
 
+bool RosbagCapture::with_publication_idle(const std::function<void()> & action) {
+  std::unique_lock<std::mutex> lock(publication_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  action();
+  return true;
+}
+
 bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
                                               const core::DeleteGenerations & joined,
                                               const RosbagFileInfo & pending_fallback) {
+  std::lock_guard<std::mutex> publication_lock(publication_mutex_);
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
   auto pending_row = rows.empty() ? pending_fallback : rows.front();
@@ -2251,7 +2261,12 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     const bool gone = freed && scope.missing_paths.count(freed->path) != 0;
     const bool own = freed && (new_path.empty() ? freed->recording_id == new_recording_id : freed->path == new_path);
     const size_t bytes = own ? calculate_bag_size(freed->path) : 0;
-    if (freed && !gone && !retention_worker_->remove_recording(*freed, !own)) {
+    bool removal_storage_failure = false;
+    if (freed && !gone && !retention_worker_->remove_recording(*freed, !own, &removal_storage_failure)) {
+      if (removal_storage_failure) {
+        storage_failed = true;
+        break;
+      }
       // A partial unlink may have freed enough. The pending links hide this path from the
       // next step, so even a pass where every candidate fails terminates.
       space = measure_free_space();

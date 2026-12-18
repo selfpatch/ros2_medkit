@@ -78,7 +78,8 @@ class RetentionWorker {
   /// removed, and none for a stale row. A failure logs a WARN with the path, the reason and the
   /// error.
   /// @return true when the directory is gone
-  bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
+  bool remove_recording(const core::FreedRecording & recording, bool log_success = true,
+                        bool * storage_failure = nullptr);
 
   /// Remember a live recording before a later loss of parent search permission.
   /// A newly opened capture replaces a stale cached identity only after its

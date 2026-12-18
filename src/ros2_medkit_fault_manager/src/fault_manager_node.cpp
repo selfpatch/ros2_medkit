@@ -1565,7 +1565,10 @@ bool FaultManagerNode::retention_pass() {
     // The timer may otherwise stop as soon as the original identity returns,
     // leaving an expired recording protected until another policy event.
     retention_worker_->post("displaced return retention", [this]() {
-      run_retention_passes();
+      const auto state = rosbag_retention_->policy_state();
+      if (state->policy && state->policy->sweeps()) {
+        sweep_expired_recordings();
+      }
     });
   }
   again = again || displaced_recheck_pending_;
@@ -1702,15 +1705,10 @@ bool FaultManagerNode::recover_unstored_recordings() {
   return !root_error && retention_worker_->recover_unstored(root.string());
 }
 
-bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFileInfo> * loaded_rows) {
+bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFileInfo> & loaded_rows) {
   try {
-    std::vector<RosbagFileInfo> fetched_rows;
-    if (loaded_rows == nullptr) {
-      fetched_rows = storage_->get_all_rosbag_files();
-      loaded_rows = &fetched_rows;
-    }
     std::set<std::string> paths;
-    for (const auto & row : *loaded_rows) {
+    for (const auto & row : loaded_rows) {
       if (row.publication_verified || !paths.insert(row.file_path).second) {
         continue;
       }
@@ -1791,10 +1789,22 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       return !row.publication_verified;
     });
     if (has_unverified) {
-      if (!reconcile_unverified_rosbags(&rows)) {
+      bool reconciled = true;
+      const auto reconcile = [&]() {
+        // The earlier inventory may have been read just before the store
+        // verified its own row. Re-read under publication ownership.
+        read_inventory();
+        reconciled = reconcile_unverified_rosbags(rows);
+        read_inventory();
+      };
+      if (rosbag_capture_ && !rosbag_capture_->with_publication_idle(reconcile)) {
+        publication_retry_requested_.store(true);
+      } else if (!rosbag_capture_) {
+        reconcile();
+      }
+      if (!reconciled) {
         publication_retry_requested_.store(true);
       }
-      read_inventory();
     }
   } catch (const std::exception & e) {
     if (first) {
@@ -2803,13 +2813,13 @@ void FaultManagerNode::handle_list_rosbags(
   // Read before the stale-row cleanup: a cleanup that loses the connection leaves the storage
   // refusing every call until its reconnect backoff ends. Re-read only on concurrent retention.
   std::unordered_map<std::string, core::RecordingListFacts> facts;
-  std::vector<std::string> recording_ids;
+  std::vector<std::string> recording_paths;
   try {
-    recording_ids.reserve(rosbags.size());
+    recording_paths.reserve(rosbags.size());
     for (const auto & info : rosbags) {
-      recording_ids.push_back(info.recording_id);
+      recording_paths.push_back(info.file_path);
     }
-    facts = rosbag_retention_->recording_list_facts(recording_ids);
+    facts = rosbag_retention_->recording_list_facts(recording_paths);
   } catch (const std::exception & e) {
     RCLCPP_WARN(get_logger(), "Failed to read the rosbag priorities and statuses: %s", e.what());
     response->success = false;
@@ -2913,7 +2923,7 @@ void FaultManagerNode::handle_list_rosbags(
       // to pending while its directory lookup fails, leaving available empty.
       auto live = available;
       live.insert(live.end(), unavailable_rows.begin(), unavailable_rows.end());
-      facts = rosbag_retention_->recording_list_facts(recording_ids, &live);
+      facts = rosbag_retention_->recording_list_facts(recording_paths, &live);
       std::set<std::tuple<std::string, std::string, std::string>> surviving;
       for (const auto & row : live) {
         surviving.emplace(row.fault_code, row.file_path, row.directory_identity);
@@ -2952,7 +2962,7 @@ void FaultManagerNode::handle_list_rosbags(
     response->durations_sec.push_back(info.duration_sec);
     response->sizes_bytes.push_back(info.size_bytes);
     response->created_at_ns.push_back(info.created_at_ns);
-    const auto & fact = facts.at(info.recording_id);
+    const auto & fact = facts.at(info.file_path);
     response->priorities.push_back(fact.priority);
     response->deletable.push_back(fact.deletable);
   }
@@ -2993,8 +3003,8 @@ void FaultManagerNode::handle_delete_rosbag(
       return;
     case core::DeleteDecision::Result::kStorageUnavailable:
       refuse("storage_unavailable", "Recording " + recording_id +
-                                        " cannot be deleted now: its rows or faults could not be read, or its "
-                                        "storage path is unavailable");
+                                        " cannot be deleted now: its rows or faults could not be read, its storage "
+                                        "path is unavailable, or the scope matches multiple directories");
       return;
   }
 

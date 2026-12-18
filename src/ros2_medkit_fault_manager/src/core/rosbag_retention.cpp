@@ -982,31 +982,31 @@ RosbagRetention::recording_priorities(const std::vector<std::string> & recording
 }
 
 std::unordered_map<std::string, RecordingListFacts>
-RosbagRetention::recording_list_facts(const std::vector<std::string> & recording_ids,
+RosbagRetention::recording_list_facts(const std::vector<std::string> & paths,
                                       std::vector<RosbagFileInfo> * revalidate) {
   std::unordered_map<std::string, RecordingListFacts> facts;
-  for (const auto & id : recording_ids) {
-    facts.emplace(id, RecordingListFacts{});
+  for (const auto & path : paths) {
+    facts.emplace(path, RecordingListFacts{});
   }
   if (facts.empty()) {
     return facts;
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const auto state = std::atomic_load(&state_);
-  std::unordered_map<std::string, std::vector<std::string>> codes_by_recording;
+  std::unordered_map<std::string, std::vector<std::string>> codes_by_path;
   const auto current = storage_.get_all_rosbag_files();
   if (revalidate) {
     keep_live_links(*revalidate, current);
   }
   for (const auto & row : current) {
-    if (facts.count(row.recording_id) != 0) {
-      codes_by_recording[row.recording_id].push_back(row.fault_code);
+    if (facts.count(row.file_path) != 0) {
+      codes_by_path[row.file_path].push_back(row.fault_code);
     }
   }
   FactsCache cache;
   for (auto & entry : facts) {
-    const auto codes = codes_by_recording.find(entry.first);
-    if (codes == codes_by_recording.end()) {
+    const auto codes = codes_by_path.find(entry.first);
+    if (codes == codes_by_path.end()) {
       continue;
     }
     if (state->mode == RetentionMode::kConfigured) {
@@ -1034,20 +1034,36 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
     decision.result = DeleteDecision::Result::kStorageUnavailable;
   };
   try {
-    auto rows = storage_.get_rosbag_files_by_recording(recording_id);
+    auto all_rows = storage_.get_rosbag_files_by_recording(recording_id);
+    std::map<std::string, std::vector<RosbagFileInfo>> by_path;
+    for (auto & row : all_rows) {
+      by_path[row.file_path].push_back(std::move(row));
+    }
+    std::vector<RosbagFileInfo> rows;
+    size_t matched_paths = 0;
+    for (auto & [path, candidates] : by_path) {
+      const bool scoped = std::any_of(candidates.begin(), candidates.end(), [&](const RosbagFileInfo & row) {
+        return std::find(scope_fault_codes.begin(), scope_fault_codes.end(), row.fault_code) != scope_fault_codes.end();
+      });
+      if (scoped) {
+        ++matched_paths;
+        rows = std::move(candidates);
+      }
+    }
+    if (matched_paths == 0) {
+      return decision;
+    }
+    if (matched_paths != 1) {
+      logf(log_sink_, LogLevel::kWarn, logger_name_, "Not deleting recording '%s': scope matches multiple directories",
+           recording_id.c_str());
+      refuse();
+      return decision;
+    }
     std::vector<std::string> codes;
     for (const auto & row : rows) {
       if (std::find(codes.begin(), codes.end(), row.fault_code) == codes.end()) {
         codes.push_back(row.fault_code);
       }
-    }
-    // The scope the caller resolved: a link that went since does not count.
-    const bool in_scope =
-        std::any_of(scope_fault_codes.begin(), scope_fault_codes.end(), [&codes](const std::string & code) {
-          return std::find(codes.begin(), codes.end(), code) != codes.end();
-        });
-    if (!in_scope) {
-      return decision;
     }
     // Its directory is on a disk that is not mounted and would stay with no row.
     if (std::any_of(rows.begin(), rows.end(), [this](const RosbagFileInfo & row) {

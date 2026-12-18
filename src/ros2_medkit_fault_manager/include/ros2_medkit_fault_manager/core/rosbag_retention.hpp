@@ -299,18 +299,18 @@ class RosbagRetention {
   /// @throws a storage failure
   std::unordered_map<std::string, int64_t> recording_priorities(const std::vector<std::string> & recording_ids);
 
-  /// The priority and the delete eligibility of each of @p recording_ids, keyed by id: the status rule of
-  /// decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
-  /// distinct fault code, however many recordings. An id with no row is not deletable.
+  /// The priority and delete eligibility of each exact directory in @p paths, keyed by path: the status rule
+  /// of decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
+  /// distinct fault code, however many recordings. A path with no row is not deletable.
   /// If supplied, remove released links from @p revalidate using the same read as the facts.
   /// @throws a storage failure
   std::unordered_map<std::string, RecordingListFacts>
-  recording_list_facts(const std::vector<std::string> & recording_ids,
-                       std::vector<RosbagFileInfo> * revalidate = nullptr);
+  recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate = nullptr);
 
   /// The first step of a delete of @p recording_id: in one hold of the mutex, read its rows and each linked
   /// fault. kNotFound when no row has the id or none of @p scope_fault_codes is linked to it; kStorageUnavailable
-  /// when a read fails, a linked fault is not stored, or the recording is protected (protect_paths()); then
+  /// when a read fails, scope matches multiple directories, a linked fault is not stored, or the recording is
+  /// protected (protect_paths()); then
   /// kFaultActive when a linked fault is neither CLEARED nor HEALED. Logs a WARN for each kStorageUnavailable.
   /// Removes nothing. Never throws.
   DeleteDecision decide_delete(const std::string & recording_id, const std::vector<std::string> & scope_fault_codes);
