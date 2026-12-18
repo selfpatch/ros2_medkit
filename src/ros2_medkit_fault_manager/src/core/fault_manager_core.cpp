@@ -267,19 +267,6 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
   }
 }
 
-std::vector<FaultId> FaultManagerCore::shared_symptom_ids(const std::vector<std::string> & codes) const {
-  // Correlation is keyed by code until it works per record, so a symptom code names its shared record. A
-  // code configured per_source is left out: its records are not the shared one, and an old shared record
-  // left from before the switch must not be cleared again in their place.
-  std::vector<FaultId> ids;
-  for (const auto & code : codes) {
-    if (!(fault_code_resolver_ && fault_code_resolver_->per_source(code))) {
-      ids.push_back(FaultId{code, kSharedOwner});
-    }
-  }
-  return ids;
-}
-
 FaultId FaultManagerCore::record_id_for(const std::string & fault_code, const std::string & source_id) const {
   if (fault_code_resolver_ && fault_code_resolver_->per_source(fault_code)) {
     return FaultId{fault_code, source_id};
@@ -441,7 +428,7 @@ void FaultManagerCore::run_auto_confirm(int64_t wall_now_ns) {
     }
     // Same rules as the report path: a symptom muted by a root cause is not announced, and the
     // capture is not gated by muting.
-    if (!correlation_ || !correlation_->is_muted(id.fault_code)) {
+    if (!correlation_ || !correlation_->is_muted(id)) {
       publish_event(fd::fault_event_type::kConfirmed, *fault, clock_.now_ns());
     }
     capture_on_confirm(id, fault->severity);
@@ -651,9 +638,9 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
 
     // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit.
     bool should_mute = false;
-    if (correlation_ && failed) {
-      auto correlation_result = correlation_->process_fault(
-          id.fault_code, correlation::severity_to_string(report.severity), committed.committed_at_steady);
+    if (correlation_ && failed && fault_after->status != fd::fault_status::kHealed) {
+      auto correlation_result = correlation_->process_fault(id, correlation::severity_to_string(report.severity),
+                                                            committed.committed_at_steady);
 
       should_mute = correlation_result.should_mute;
 
@@ -668,9 +655,9 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
         logf(log_, LogLevel::kDebug, logger, "Fault %s added to cluster %s", report.fault_code.c_str(),
              correlation_result.cluster_id.c_str());
         // Log retroactively muted faults when cluster becomes active
-        if (!correlation_result.retroactive_mute_codes.empty()) {
+        if (!correlation_result.retroactive_mute_ids.empty()) {
           logf(log_, LogLevel::kDebug, logger, "Cluster %s activated: retroactively muting %zu faults",
-               correlation_result.cluster_id.c_str(), correlation_result.retroactive_mute_codes.size());
+               correlation_result.cluster_id.c_str(), correlation_result.retroactive_mute_ids.size());
         }
       }
     }
@@ -709,8 +696,21 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
     // showing a fault that is over. The cleared event type is reused so existing
     // consumers act on it; the payload's status = HEALED distinguishes auto-heal from
     // an acknowledged clear.
+    //
+    // A healed record ends its relations as a cleared one does: the symptoms of a rule with
+    // auto_clear_with_root are cleared with it (one level, as a ClearFault cascades) and the end event
+    // lists them; the other symptoms are unmuted and keep their status.
     if (just_healed) {
-      publish(fd::fault_event_type::kCleared);
+      std::vector<std::string> healed_symptoms;
+      if (correlation_) {
+        const std::vector<FaultId> symptoms = correlation_->process_clear(id).auto_cleared_symptoms;
+        const std::string symptom_error = clear_symptoms(id, symptoms, "auto_heal", healed_symptoms, nullptr);
+        if (!symptom_error.empty()) {
+          logf(log_, LogLevel::kWarn, logger, "Heal of '%s' cleared %zu of %zu symptoms: %s", id.fault_code.c_str(),
+               healed_symptoms.size(), symptoms.size(), symptom_error.c_str());
+        }
+      }
+      publish_event(fd::fault_event_type::kCleared, *fault_after, event_time_ns, healed_symptoms);
     }
 
     // Append tamper-evident audit records for the transitions that just happened.
@@ -795,9 +795,13 @@ void FaultManagerCore::announce_queued_writes_locked() {
            unknown_reason.c_str());
       continue;
     }
+    // A cleared record ends its relations whatever the flag says; the flag only skips the cascade.
     std::vector<FaultId> symptoms;
-    if (correlation_ && !clear.skip_correlation_auto_clear) {
-      symptoms = shared_symptom_ids(correlation_->process_clear(clear.id.fault_code).auto_cleared_codes);
+    if (correlation_) {
+      auto clear_result = correlation_->process_clear(clear.id);
+      if (!clear.skip_correlation_auto_clear) {
+        symptoms = std::move(clear_result.auto_cleared_symptoms);
+      }
     }
     ClearOutcome outcome;
     outcome.success = true;
@@ -921,12 +925,18 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
     return outcome;
   }
 
+  // Then the correlation engine. A cleared record ends its relations whatever the flag says: its muted
+  // symptoms are unmuted and it stops muting later reports. Symptoms come back as the exact records the
+  // root cause muted.
   // `skip_correlation_auto_clear` lets the caller opt out of cascade-clearing
   // correlated symptom faults. Per-entity DELETE routes set it to true
   // so they cannot reach across entity boundaries via the correlation graph.
   std::vector<FaultId> symptoms;
-  if (correlation_ && !skip_correlation_auto_clear) {
-    symptoms = shared_symptom_ids(correlation_->process_clear(id.fault_code).auto_cleared_codes);
+  if (correlation_) {
+    auto clear_result = correlation_->process_clear(id);
+    if (!skip_correlation_auto_clear) {
+      symptoms = std::move(clear_result.auto_cleared_symptoms);
+    }
   }
 
   outcome.success = cleared;
@@ -975,6 +985,10 @@ std::string FaultManagerCore::clear_symptoms(const FaultId & root, const std::ve
            root.fault_code.c_str(), e.what());
       symptom_error = storage_unavailable(e);
       break;
+    }
+    // The cascade goes one level: a cleared symptom that was itself a root releases its own symptoms.
+    if (correlation_) {
+      correlation_->process_clear(symptom_id);
     }
     if (symptom) {
       symptom->status = fd::fault_status::kCleared;
@@ -1060,16 +1074,19 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
       for (const auto & muted : muted_faults) {
         MutedFault info;
         info.fault_code = muted.fault_code;
+        info.source_id = muted.owner;
         info.root_cause_code = muted.root_cause_code;
+        info.root_cause_source_id = muted.root_cause_owner;
         info.rule_id = muted.rule_id;
         info.delay_ms = muted.delay_ms;
         outcome.muted_faults.push_back(info);
       }
     } else {
-      // Hide the records of a muted code.
+      // Hide the muted RECORDS, never every record of a muted code: a record the engine never muted
+      // stays in the default view.
       entries.erase(std::remove_if(entries.begin(), entries.end(),
                                    [this](const FaultEntry & entry) {
-                                     return correlation_->is_muted(entry.id.fault_code);
+                                     return correlation_->is_muted(entry.id);
                                    }),
                     entries.end());
     }
@@ -1084,8 +1101,10 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
         info.rule_name = cluster.rule_name;
         info.label = cluster.label;
         info.representative_code = cluster.representative_code;
+        info.representative_owner = cluster.representative_owner;
         info.representative_severity = cluster.representative_severity;
         info.fault_codes = cluster.fault_codes;
+        info.fault_owners = cluster.fault_owners;
         info.count = static_cast<uint32_t>(cluster.fault_codes.size());
         info.first_at_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(cluster.first_at.time_since_epoch()).count();

@@ -174,7 +174,9 @@ struct ListQuery {
 /// MutedFaultInfo.msg field for field.
 struct MutedFault {
   std::string fault_code;
+  std::string source_id;  ///< Owner of the muted record.
   std::string root_cause_code;
+  std::string root_cause_source_id;  ///< Owner of the root cause record.
   std::string rule_id;
   uint32_t delay_ms{0};
 };
@@ -186,8 +188,10 @@ struct ClusterSummary {
   std::string rule_name;
   std::string label;
   std::string representative_code;
+  std::string representative_owner;
   std::string representative_severity;
   std::vector<std::string> fault_codes;
+  std::vector<std::string> fault_owners;  ///< Parallel to fault_codes
   uint32_t count{0};
   int64_t first_at_ns{0};
   int64_t last_at_ns{0};
@@ -266,9 +270,6 @@ class FaultManagerCore {
   /// the code is configured per_source, else the one record shared by every source. The only place
   /// that builds a record identity from a (code, source) pair.
   FaultId record_id_for(const std::string & fault_code, const std::string & source_id) const;
-  /// The shared records of the symptom codes a root cause's end cascades to; codes configured
-  /// per_source are left out until correlation works per record.
-  std::vector<FaultId> shared_symptom_ids(const std::vector<std::string> & codes) const;
 
   /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
   std::vector<fd::FaultRecord> list_for_entity(const std::string & entity_id);

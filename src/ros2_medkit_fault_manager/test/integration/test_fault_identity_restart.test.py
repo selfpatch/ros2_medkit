@@ -421,7 +421,7 @@ class TestFaultIdentityRestart(unittest.TestCase):
             self._stop(process)
 
     def test_a_root_clear_leaves_the_old_shared_record_of_a_per_source_symptom_alone(self):
-        """A symptom code switched to per_source is not auto-cleared via its old shared record."""
+        """A root clear reaches the per-source record its root muted, not the old shared one."""
         db_path = self._path('per_source_symptom.db')
         process = self._start(db_path, 'S.SYM:\n  confirmation_threshold: -1\n')
         try:
@@ -448,12 +448,12 @@ class TestFaultIdentityRestart(unittest.TestCase):
             request.fault_code = 'S.ROOT'
             response = self._call(self.clear, request)
             self.assertTrue(response.success, response.message)
-            # Correlation is keyed by code: the per-source record is not cleared, and the old
-            # shared record must not be cleared again and reported in its place.
-            self.assertEqual(list(response.auto_cleared_codes), [])
+            # Correlation is per record: the per-source record the root muted is cleared, once,
+            # and the old shared record is not cleared again in its place.
+            self.assertEqual(list(response.auto_cleared_codes), ['S.SYM'])
             self.assertEqual(
                 sorted((r.owner, r.status) for r in self._records('S.SYM')),
-                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CONFIRMED)])
+                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CLEARED)])
         finally:
             self._stop(process)
 
