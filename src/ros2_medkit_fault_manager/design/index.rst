@@ -1059,9 +1059,10 @@ creates the marker of that id, or of a new id it saves, so a clear the storage r
 lose it; a marker not written is retried by the own-fault timer (``marker_retry_``). Ending it
 (``storage_found_again``) sets ``release_pending_`` and calls ``forget_missing_and_release``: it
 reads every rosbag row and looks up each recording's directory once, outside the retention mutex,
-then ``RosbagRetention::forget_and_release`` removes the rows of every missing recording,
-protected or not, and drops the protection in one hold of the retention mutex. No store sees the
-protection gone while those rows still count. That also removes the rows of the recordings
+then ``RosbagRetention::forget_paths_and_release`` removes verified rows of missing recordings
+and drops the returned-volume protection in one hold of the retention mutex. Unverified rows
+stay hidden, charged, and protected until their original directory can be checked. No store sees
+the protection gone while those rows still count. The cleanup also removes rows of recordings
 written onto the bare mount point, which the mount hides; their rows would otherwise count toward
 the quota of the disk that came back. A read or a removal that throws logs one WARN, keeps the
 protection and ``release_pending_``, and each ``GetRosbag``, ``ListRosbags`` and own-fault pass
@@ -1070,8 +1071,8 @@ does not accept or that throws stays pending for the timer. A recording stored
 while the storage is unavailable never ends that state, also not at the next start: the marker is
 never written while it lasts, and a store from before the marker has a saved id from that start on.
 
-**Protected recordings.** ``protect_recordings`` and ``release_recordings`` set and drop, under the
-retention mutex, the recording ids no removal decision of ``RosbagRetention`` removes;
+**Protected recordings.** ``protect_paths`` and ``release_recordings`` set and drop, under the
+retention mutex, the paths no removal decision of ``RosbagRetention`` removes;
 ``protect_all_recordings`` protects every recording until either of them runs: the age sweep,
 ``evict_one_for_space`` and ``has_space_candidate_for_fault`` (through ``space_candidates``), the quota eviction
 (``decide_quota`` and ``evict``), the cap (``cap_changes`` neither counts nor removes them, and takes ``keep_first``'s first recording from
@@ -1082,10 +1083,12 @@ advances) and ``forget_recording``. ``decide_delete`` refuses a protected record
 ``kStorageUnavailable``: its directory is on a disk that is not mounted and would stay with no row.
 A decision skips their rows and, while a set is held, logs
 ``<decision>: skipped <n> protected rosbag row(s)`` once at DEBUG. Every quota decision leaves out the
-recordings ``protect_recordings`` holds (``outside_quota``, ``quota_bytes``, ``quota_total``):
+recordings marked ``outside_quota`` (``quota_bytes``, ``quota_total``):
 ``admits_new_recording``, the prediction of ``decide_quota`` that the degraded mode and
 ``over_quota: drop`` act on, and ``evict`` with the check after it in the oldest-first store. They are
-not on the filesystem new recordings are written to. ``evict`` runs after the hold on a copy of the
+not on the filesystem new recordings are written to. An unverified recording on the returned
+marked volume stays protected but its bytes count against that volume's quota. ``evict`` runs after
+the hold on a copy of the
 protection read under it (``protection``); the ranked evictions were picked under the hold. The
 protection only shrinks once the startup check set it, so neither evicts a recording protected
 meanwhile. ``release_recordings`` empties the set, so the

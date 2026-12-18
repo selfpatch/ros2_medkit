@@ -84,6 +84,14 @@ class FaultManagerNode : public rclcpp::Node {
     return *storage_;
   }
 
+  /// Bind a directly seeded test recording as the real capture writer does.
+  std::optional<std::string> bind_rosbag_directory_for_test(const std::string & path) {
+    if (!retention_worker_->remember_directory(path)) {
+      return std::nullopt;
+    }
+    return retention_worker_->remembered_directory_id(path);
+  }
+
   /// Get the tamper-evident audit log (nullptr when disabled), for testing only.
   const FaultAuditLog * get_audit_log_for_test() const {
     return core_->audit_log();
@@ -366,6 +374,7 @@ class FaultManagerNode : public rclcpp::Node {
   std::chrono::steady_clock::time_point retention_cleared_at_{};
   /// Armed while an own-fault action is pending, cancelled otherwise.
   rclcpp::TimerBase::SharedPtr retention_timer_;
+  std::mutex retention_timer_mutex_;
   /// Set by the startup check. While true, GetRosbag and ListRosbags keep the rows of missing directories.
   /// Kept until the startup check confirms that the recording store is available.
   std::vector<core::FreedRecording> startup_removals_;
@@ -379,6 +388,9 @@ class FaultManagerNode : public rclcpp::Node {
   /// The storage check could not read the storage yet. While true, every recording is protected, GetRosbag and
   /// ListRosbags keep the rows of missing directories, and the own-fault pass retries the check.
   bool storage_check_pending_{false};
+  /// A bound pending directory proved the legacy volume returned; keep checking
+  /// until its queued removal also clears the old availability fault.
+  bool returned_pending_check_{false};
   std::atomic<bool> publication_retry_requested_{false};
   /// The saved store id while the storage is unavailable; nullopt for a store from before the marker whose id could
   /// not be saved.

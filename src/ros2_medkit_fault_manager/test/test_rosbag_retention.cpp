@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <limits>
@@ -175,6 +176,19 @@ class FailingEvictionStorage : public InMemoryFaultStorage {
   std::string failing_path_;
 };
 
+class SwapOnJournalOwnerStorage : public InMemoryFaultStorage {
+ public:
+  std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) override {
+    if (before_owner) {
+      auto action = std::move(before_owner);
+      action();
+    }
+    return InMemoryFaultStorage::get_or_create_rosbag_journal_owner_id(proposed);
+  }
+
+  std::function<void()> before_owner;
+};
+
 class RecoveringUnstoredStorage : public InMemoryFaultStorage {
  public:
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
@@ -272,6 +286,32 @@ class FailingOwnerStorage : public InMemoryFaultStorage {
   }
 
   bool owner_unavailable{false};
+};
+
+class FailingHandoffStorage : public FailingOwnerStorage {
+ public:
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (handoff_unavailable && !changes.pending_insert.empty()) {
+      throw ros2_medkit_fault_manager::RosbagCommitInDoubt("pending commit reply lost");
+    }
+    return FailingOwnerStorage::apply_rosbag_changes(changes);
+  }
+
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override {
+    if (handoff_unavailable) {
+      throw std::runtime_error("pending readback unavailable");
+    }
+    return FailingOwnerStorage::get_pending_rosbag_removals();
+  }
+
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override {
+    if (handoff_unavailable) {
+      throw std::runtime_error("pending readback unavailable");
+    }
+    return FailingOwnerStorage::get_pending_rosbag_removal(path);
+  }
+
+  bool handoff_unavailable{false};
 };
 
 /// Storage whose reads the quota decision needs fail on demand.
@@ -883,6 +923,30 @@ TEST_F(RosbagRetentionStore, SweepExpiredInDoubtReturnsNoUnlinkPaths) {
   EXPECT_TRUE(std::filesystem::exists(old_row.file_path));
 }
 
+TEST_F(RosbagRetentionStore, UncertainCommittedSweepQueuesBoundRetry) {
+  FailingPolicyReadStorage storage;
+  storage.report_fault_event("OLD", fd::ReportKind::kFailed, kSeverityError, "old", "/node", 1000, DebounceConfig{});
+  auto old_row = row("OLD", "fault_OLD_1000", 1000);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(old_row.file_path));
+  old_row.directory_identity = *worker.remembered_directory_id(old_row.file_path);
+  seed_rosbag_rows(storage, {old_row});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_max_age_active());
+  retention.set_removal_binding([&worker](const std::string & path) {
+    return worker.remembered_directory_id(path);
+  });
+  retention.set_uncertain_removal_hook([&worker](std::vector<ros2_medkit_fault_manager::core::FreedRecording> jobs) {
+    worker.post_removals("uncertain test", std::move(jobs));
+  });
+  storage.in_doubt_apply = true;
+
+  retention.sweep_expired(kSweepNowNs);
+
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  EXPECT_FALSE(std::filesystem::exists(old_row.file_path));
+}
+
 TEST_F(RosbagRetentionStore, SweepExpiredSkipsARowWithNoFault) {
   InMemoryFaultStorage storage;
   storage.report_fault_event("OLD", fd::ReportKind::kFailed, kSeverityError, "old", "/node", 1000, DebounceConfig{});
@@ -1046,7 +1110,8 @@ TEST(RosbagRetention, EmptyStoreStillTracksItsCompletedRecording) {
   fallback.fault_code = "CLEARED";
   fallback.file_path = "/bags/fault_CLEARED_1000";
   fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
-  const auto outcome = retention.store({}, {}, fallback);
+  retention.track_new_recording(fallback);
+  const auto outcome = retention.store({}, {}, true);
   EXPECT_EQ(outcome.result, StoreResult::kAllFaultsCleared);
   ASSERT_EQ(tracked.size(), 1u);
   EXPECT_EQ(tracked.front().recording_id, fallback.recording_id);
@@ -1065,12 +1130,13 @@ TEST(RosbagRetention, EarlyTrackedStoreDoesNotNotifyStartupTwice) {
   fallback.file_path = "/bags/fault_CLEARED_1000";
   fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
   retention.track_new_recording(fallback);
-  retention.store({}, {}, fallback, true);
+  retention.store({}, {}, true);
   EXPECT_EQ(calls, 1u);
   fallback.file_path = "/bags/fault_CLEARED_2000";
   fallback.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(fallback.file_path);
-  retention.store({}, {}, fallback);
-  EXPECT_EQ(calls, 2u) << "direct store callers must still notify the startup hook";
+  retention.track_new_recording(fallback);
+  retention.store({}, {}, true);
+  EXPECT_EQ(calls, 2u);
 }
 
 TEST_F(RosbagRetentionStore, HiddenPendingPathDoesNotExemptSameNamedVisibleBag) {
@@ -1160,6 +1226,25 @@ TEST_F(RosbagRetentionStore, ProtectedMissingLivePathDoesNotExemptVisibleLiveBag
   retention.protect_paths({missing.file_path});
   EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}))
       << "a missing live bag must not exempt a visible same-named bag from quota";
+}
+
+TEST_F(RosbagRetentionStore, UnverifiedBagOnReturnedVolumeStillConsumesQuota) {
+  constexpr size_t kMiB = 1024 * 1024;
+  auto unverified = row("HELD", "fault_HELD_1000", 1000, 2 * kMiB);
+  unverified.publication_verified = false;
+  InMemoryFaultStorage storage;
+  seed_rosbag_rows(storage, {unverified});
+  RosbagRetention retention(storage, limits(0, 3 * kMiB), test_log_sink(), kLogger);
+  retention.set_policy(RetentionMode::kConfigured, policy_with_over_quota("drop"));
+  retention.protect_paths({unverified.file_path}, {});
+
+  EXPECT_FALSE(retention.admits_new_recording("NEXT", 2 * kMiB, {}));
+  const auto incoming = row("NEXT", "fault_NEXT_2000", 2000, 2 * kMiB);
+  const auto outcome = retention.store({incoming});
+  EXPECT_EQ(outcome.result, StoreResult::kDroppedOverQuota);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 2 * kMiB);
+  EXPECT_EQ(storage.get_rosbag_files("HELD").size(), 1u);
+  EXPECT_TRUE(storage.get_rosbag_files("NEXT").empty());
 }
 
 TEST_F(RosbagRetentionStore, RankedQuotaEvictsOnlyTheLowerPrioritySameNamedPath) {
@@ -1792,6 +1877,7 @@ TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewCont
   uncharged.replace(at, charged.size(), "\"charged\":false");
   std::ofstream(marker, std::ios::trunc) << uncharged;
   EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  worker.retry_removals();
   EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "new"));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
 }
@@ -2243,6 +2329,248 @@ TEST_F(RosbagRetentionStore, PreparedJournalOwnerAllowsPublicationAfterDatabaseO
   storage.owner_unavailable = false;
   EXPECT_TRUE(worker.recover_unstored(dir_.string()));
   EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST_F(RosbagRetentionStore, FailedJournalAndUnknownPendingCommitStayHeldUntilReadback) {
+  FailingHandoffStorage storage;
+  const auto path = (dir_ / "uncertain_unstored_handoff").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  RosbagFileInfo bag;
+  bag.fault_code = "UNSTORED";
+  bag.recording_id = "uncertain_unstored_handoff";
+  bag.file_path = path;
+  bag.size_bytes = 1024;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(path, true));
+  storage.owner_unavailable = true;
+  storage.handoff_unavailable = true;
+
+  EXPECT_EQ(worker.discard_unstored_recording(bag), RetentionWorker::UnstoredRemoval::kInDoubt);
+  EXPECT_FALSE(worker.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(path));
+
+  storage.owner_unavailable = false;
+  storage.handoff_unavailable = false;
+  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), bag.size_bytes);
+  worker.retry_removals();
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, ReadOnlyWriterVolumeUsesRestartableFallbackJournal) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Run this permission test as an unprivileged user";
+  }
+  FailingHandoffStorage storage;
+  const auto path = (dir_ / "readonly_handoff").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  RosbagFileInfo bag;
+  bag.fault_code = "UNSTORED";
+  bag.recording_id = "readonly_handoff";
+  bag.file_path = path;
+  bag.size_bytes = 1024;
+  {
+    RetentionWorker writer(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(writer.prepare_journal_owner());
+    ASSERT_TRUE(writer.remember_directory(path, true));
+    storage.handoff_unavailable = true;
+    ASSERT_EQ(::chmod(dir_.c_str(), 0555), 0);
+    const auto outcome = writer.discard_unstored_recording(bag);
+    EXPECT_EQ(::chmod(dir_.c_str(), 0755), 0);
+    EXPECT_EQ(outcome, RetentionWorker::UnstoredRemoval::kInDoubt);
+    EXPECT_TRUE(std::filesystem::exists(path));
+  }
+  storage.handoff_unavailable = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, SharedPathCannotClearAnotherDatabaseFallbackJournal) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Run this permission test as an unprivileged user";
+  }
+  FailingHandoffStorage first_storage;
+  InMemoryFaultStorage second_storage;
+  const auto path = (dir_ / "shared_fallback_handoff").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  const auto first_row = unstored_row(path, "FIRST_OWNER");
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
+    ASSERT_TRUE(first.prepare_journal_owner());
+    ASSERT_TRUE(first.remember_directory(path, true));
+    first_storage.handoff_unavailable = true;
+    ASSERT_EQ(::chmod(dir_.c_str(), 0555), 0);
+    EXPECT_EQ(first.discard_unstored_recording(first_row), RetentionWorker::UnstoredRemoval::kInDoubt);
+    ASSERT_EQ(::chmod(dir_.c_str(), 0755), 0);
+  }
+
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char byte : path) {
+    hash = (hash ^ byte) * 1099511628211ULL;
+  }
+  const auto fallback = std::filesystem::path("/var/tmp") / (".ros2_medkit_unstored_" + std::to_string(::geteuid())) /
+                        ("bag_" + std::to_string(hash) + RetentionWorker::kUnstoredJournalSuffix);
+  ASSERT_TRUE(std::filesystem::is_regular_file(fallback));
+  std::ifstream before_stream(fallback);
+  const std::string before((std::istreambuf_iterator<char>(before_stream)), std::istreambuf_iterator<char>());
+
+  auto second_row = first_row;
+  second_row.fault_code = "SECOND_OWNER";
+  second_row.recording_id = "second_owner";
+  RosbagChangeSet live;
+  live.insert.push_back(second_row);
+  second_storage.apply_rosbag_changes(live);
+  RetentionWorker second(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &second_storage);
+  ASSERT_TRUE(second.prepare_journal_owner());
+  ASSERT_TRUE(second.remember_directory(path, true));
+  EXPECT_EQ(second.discard_unstored_recording(second_row), RetentionWorker::UnstoredRemoval::kInDoubt);
+  std::ifstream after_stream(fallback);
+  const std::string after((std::istreambuf_iterator<char>(after_stream)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(after, before) << "the second database altered the first owner's fallback journal";
+  EXPECT_TRUE(std::filesystem::exists(path));
+
+  first_storage.handoff_unavailable = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_FALSE(std::filesystem::exists(fallback));
+}
+
+TEST_F(RosbagRetentionStore, FailedFallbackCleanupKeepsPendingCharge) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Run this permission test as an unprivileged user";
+  }
+  FailingHandoffStorage storage;
+  const auto path = (dir_ / "fallback_cleanup_failure").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  auto bag = unstored_row(path, "FALLBACK_CLEANUP");
+  bag.size_bytes = 1024;
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(first.prepare_journal_owner());
+    ASSERT_TRUE(first.remember_directory(path, true));
+    storage.handoff_unavailable = true;
+    ASSERT_EQ(::chmod(dir_.c_str(), 0555), 0);
+    EXPECT_EQ(first.discard_unstored_recording(bag), RetentionWorker::UnstoredRemoval::kInDoubt);
+    ASSERT_EQ(::chmod(dir_.c_str(), 0755), 0);
+  }
+  storage.handoff_unavailable = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  RetentionWorkerTestAccess::before_journal_cleanup_isolation(restarted, [](const std::string &) {
+    throw std::runtime_error("journal cleanup interrupted");
+  });
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), bag.size_bytes);
+  RetentionWorkerTestAccess::before_journal_cleanup_isolation(restarted, {});
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, RemountDuringJournalFinalizationKeepsOriginalCharge) {
+  SwapOnJournalOwnerStorage storage;
+  const auto root = dir_ / "writer_volume";
+  const auto hidden = dir_ / "writer_volume.hidden";
+  std::filesystem::create_directory(root);
+  const auto path = (root / "bag").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  auto bag = unstored_row(path, "REMOUNT_FINALIZE");
+  bag.size_bytes = 1024;
+  std::string identity;
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(first.remember_directory(path, true));
+    identity = *first.remembered_directory_id(path);
+    ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, bag));
+  }
+  bag.removal_progress = identity;
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.pending_insert.push_back(bag);
+  ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+  std::filesystem::remove_all(path);
+  storage.before_owner = [&]() {
+    std::filesystem::rename(root, hidden);
+    std::filesystem::create_directory(root);
+  };
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  RetentionWorkerTestAccess::finish_removal(restarted,
+                                            {path, bag.recording_id, RemovalReason::kRetry, bag.removal_progress});
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), bag.size_bytes);
+  EXPECT_TRUE(std::filesystem::exists(hidden / "bag.ros2_medkit_unstored"));
+  std::filesystem::remove(root);
+  std::filesystem::rename(hidden, root);
+}
+
+TEST_F(RosbagRetentionStore, CleanupSwapKeepsForeignJournal) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "Run this permission test as an unprivileged user";
+  }
+  FailingHandoffStorage first_storage;
+  InMemoryFaultStorage second_storage;
+  const auto path = (dir_ / "journal_cleanup_swap").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "data") << "keep";
+  const auto first_row = unstored_row(path, "FIRST_SWAP_OWNER");
+  {
+    RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
+    ASSERT_TRUE(first.prepare_journal_owner());
+    ASSERT_TRUE(first.remember_directory(path, true));
+    first_storage.handoff_unavailable = true;
+    ASSERT_EQ(::chmod(dir_.c_str(), 0555), 0);
+    EXPECT_EQ(first.discard_unstored_recording(first_row), RetentionWorker::UnstoredRemoval::kInDoubt);
+    ASSERT_EQ(::chmod(dir_.c_str(), 0755), 0);
+  }
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char byte : path) {
+    hash = (hash ^ byte) * 1099511628211ULL;
+  }
+  const auto fallback = std::filesystem::path("/var/tmp") / (".ros2_medkit_unstored_" + std::to_string(::geteuid())) /
+                        ("bag_" + std::to_string(hash) + RetentionWorker::kUnstoredJournalSuffix);
+  ASSERT_TRUE(std::filesystem::is_regular_file(fallback));
+
+  auto second_row = first_row;
+  second_row.fault_code = "SECOND_SWAP_OWNER";
+  second_row.recording_id = "second_swap_owner";
+  RosbagChangeSet live;
+  live.insert.push_back(second_row);
+  second_storage.apply_rosbag_changes(live);
+  RetentionWorker second(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &second_storage);
+  ASSERT_TRUE(second.prepare_journal_owner());
+  ASSERT_TRUE(second.remember_directory(path, true));
+  const auto adjacent = path + RetentionWorker::kUnstoredJournalSuffix;
+  const auto saved = path + ".own_journal_saved";
+  bool swapped = false;
+  RetentionWorkerTestAccess::before_journal_cleanup_isolation(second, [&](const std::string & checked_path) {
+    EXPECT_EQ(checked_path, path);
+    std::filesystem::rename(adjacent, saved);
+    std::filesystem::copy_file(fallback, adjacent);
+    swapped = true;
+  });
+  EXPECT_EQ(second.discard_unstored_recording(second_row), RetentionWorker::UnstoredRemoval::kInDoubt);
+  EXPECT_TRUE(swapped);
+  EXPECT_TRUE(std::filesystem::is_regular_file(adjacent)) << "a foreign journal was unlinked after the name swap";
+  EXPECT_TRUE(std::filesystem::is_regular_file(fallback));
+  EXPECT_TRUE(std::filesystem::exists(path));
+  std::filesystem::remove(saved);
+
+  first_storage.handoff_unavailable = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &first_storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_FALSE(std::filesystem::exists(fallback));
+  EXPECT_FALSE(std::filesystem::exists(adjacent));
 }
 
 TEST(RetentionWorker, NoPeriodicJobNoWake) {

@@ -258,7 +258,8 @@ class TestRosbagQuotaPostgres(RetentionCase):
     def use_proxy(self, proxy, target):
         # Inspect the SQL and parameters on this loopback test connection.
         # libpq otherwise prefers TLS when the local PostgreSQL offers it.
-        if target.hostname not in ('127.0.0.1', 'localhost', '::1'):
+        if target.hostname not in ('127.0.0.1', 'localhost', '::1') and not (
+                os.environ.get('GITHUB_ACTIONS') == 'true' and target.hostname == 'postgres'):
             self.skipTest('the SQL-inspecting quota proxy requires a local PostgreSQL server')
         query = dict(urllib.parse.parse_qsl(target.query))
         query['sslmode'] = 'disable'

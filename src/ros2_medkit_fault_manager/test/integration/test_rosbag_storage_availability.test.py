@@ -21,6 +21,7 @@ not mounted.
 """
 
 import errno
+import json
 import os
 import pathlib
 import re
@@ -36,6 +37,7 @@ import launch_testing.actions
 import launch_testing.util
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
+from ros2_medkit_msgs.srv import GetSnapshots
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -83,6 +85,17 @@ def generate_test_description():
 
 class TestRosbagStorageAvailability(RetentionCase):
 
+    def assert_hidden_from_fault_and_snapshots(self, code):
+        detail = self.client.get_fault(code)
+        self.assertTrue(detail.success, detail.error_message)
+        self.assertFalse(any(snapshot.type == 'rosbag'
+                             for snapshot in detail.environment_data.snapshots))
+        request = GetSnapshots.Request()
+        request.fault_code = code
+        snapshots = self.client.call_node_service(GetSnapshots, 'get_snapshots', request)
+        self.assertTrue(snapshots.success, snapshots.error_message)
+        self.assertFalse(json.loads(snapshots.data)['rosbag']['available'])
+
     def recording_ids(self, listing):
         self.assertTrue(listing.success, listing.error_message)
         return list(listing.recording_ids)
@@ -117,6 +130,7 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(listing.success, listing.error_message)
             self.assertEqual(list(listing.file_paths), [])
             self.assertEqual(self.recording_ids(listing), [])
+            self.assert_hidden_from_fault_and_snapshots('UNVERIFIED')
             self.assertEqual(publication_row(), row)
 
             sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
@@ -149,6 +163,95 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
                             fm.output()[-3000:])
             self.assertEqual(self.row_paths('UNVERIFIED'), [missing])
+
+    def test_unverified_bag_on_marked_volume_counts_against_drop_quota(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 2)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        hidden = path + '.hidden'
+        os.rename(path, hidden)
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3,
+                            **rules({'defaults.over_quota': 'drop'})}) as fm:
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FRESH').accepted)
+            self.assertIsNotNone(fm.wait_line("Not recording fault 'FRESH'"), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('FRESH'), [])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+            self.assertTrue(os.path.isdir(hidden))
+        os.rename(hidden, path)
+
+    def test_legacy_recording_replaced_after_start_is_never_served(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'LEGACY', 0.5)
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = '' "
+                    "WHERE fault_code = 'LEGACY'")
+        original = path + '.original'
+        with self.fm_run() as fm:
+            self.assertTrue(self.client.get_rosbag('LEGACY').success)
+            os.rename(path, original)
+            os.mkdir(path)
+            pathlib.Path(path, 'replacement').write_bytes(b'x' * (2 * MIB))
+            self.assertFalse(self.client.get_rosbag('LEGACY').success)
+            self.assertEqual(list(self.client.list_rosbags(all_recordings=True).file_paths), [])
+            self.assert_hidden_from_fault_and_snapshots('LEGACY')
+        shutil.rmtree(path)
+        os.rename(original, path)
+
+    def test_refused_publication_does_not_block_unrelated_clear(self):
+        with self.fm_run() as fm:
+            held = self.record(fm, 'UNVERIFIED', 0.5)
+            eligible = self.record(fm, 'ELIGIBLE', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        sqlite_exec(self.db, 'CREATE TRIGGER refuse_publication '
+                    'BEFORE UPDATE OF publication_verified '
+                    'ON rosbag_files WHEN NEW.publication_verified = 1 '
+                    "AND NEW.fault_code = 'UNVERIFIED' "
+                    "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+        with self.fm_run() as fm:
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+            self.assertTrue(self.client.get_rosbag('ELIGIBLE').success)
+            self.assertTrue(self.client.clear('ELIGIBLE').success)
+            self.assertTrue(poll(lambda: not self.row_paths('ELIGIBLE')), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [held])
+            self.assertFalse(os.path.exists(eligible))
+        sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
+
+    def test_unreadable_quarantine_does_not_displace_live_unverified_bag(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        quarantine = os.path.join(self.storage, f'.ros2_medkit_removing_{os.geteuid()}')
+        os.symlink(os.path.basename(quarantine), quarantine)
+        try:
+            with self.fm_run() as fm:
+                self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
+                                fm.output()[-3000:])
+                self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+                self.assertTrue(os.path.isdir(path))
+        finally:
+            os.unlink(quarantine)
+
+    def test_missing_unverified_bag_keeps_recovery_row_after_remount(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        self.unmount()
+        saved = self.unmounted + '.saved-bag'
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, [('UNVERIFIED', path)])
+            os.rename(os.path.join(self.unmounted, os.path.basename(path)), saved)
+            self.mount()
+            self.client.list_rosbags(all_recordings=True)
+            self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+        os.rename(saved, path)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
+                            fm.output()[-3000:])
 
     def test_restart_quarantines_replaced_unverified_bag_with_saved_identity(self):
         with self.fm_run() as fm:

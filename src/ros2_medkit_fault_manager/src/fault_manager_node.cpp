@@ -190,6 +190,15 @@ DirectoryLookup look_up_directory(const std::string & path, std::string & error)
   return found ? DirectoryLookup::kFound : DirectoryLookup::kMissing;
 }
 
+bool published_live_directory(const RosbagFileInfo & row, const RetentionWorker & worker) {
+  if (!row.publication_verified) {
+    return false;
+  }
+  const auto identity = row.directory_identity.empty() ? worker.remembered_directory_id(row.file_path)
+                                                       : std::optional<std::string>(row.directory_identity);
+  return identity && RetentionWorker::live_directory_matches(row.file_path, *identity) == true;
+}
+
 /// The store marker is an empty file in storage_path named this prefix plus the store id. Empty, so it takes no
 /// bytes from the free space the floor measures.
 constexpr const char * kStoreMarkerPrefix = ".ros2_medkit_rosbag_store.";
@@ -429,6 +438,9 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   rosbag_retention_->set_removal_binding([worker = retention_worker_](const std::string & path) {
     return worker->remembered_directory_id(path);
   });
+  rosbag_retention_->set_uncertain_removal_hook([worker = retention_worker_](std::vector<core::FreedRecording> jobs) {
+    worker->post_removals("uncertain removal", std::move(jobs));
+  });
   rosbag_retention_->set_policy(retention_degraded_            ? core::RetentionMode::kDegraded
                                 : retention_policy_ != nullptr ? core::RetentionMode::kConfigured
                                                                : core::RetentionMode::kUnconfigured,
@@ -655,8 +667,13 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   retention_timer_ = create_wall_timer(std::chrono::seconds(1),
                                        guarded_timer(get_logger(), "retention_config", [this, run_retention_pass]() {
                                          if (!run_retention_pass()) {
+                                           std::lock_guard<std::mutex> lock(retention_timer_mutex_);
                                            retention_timer_->cancel();
-                                           RCLCPP_DEBUG(get_logger(), "Retention config fault timer cancelled");
+                                           if (publication_retry_requested_.load()) {
+                                             retention_timer_->reset();
+                                           } else {
+                                             RCLCPP_DEBUG(get_logger(), "Retention config fault timer cancelled");
+                                           }
                                          }
                                        }));
   retention_timer_->cancel();
@@ -865,7 +882,9 @@ void FaultManagerNode::handle_clear_fault(
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
                                         const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Response> & response) {
   const auto revision = rosbag_retention_->removal_revision();
-  const auto detail = core_->get(request->fault_code);
+  const auto detail = core_->get(request->fault_code, [this](const RosbagFileInfo & row) {
+    return published_live_directory(row, *retention_worker_);
+  });
   response->success = detail.success;
   response->error_message = detail.error_message;
   if (detail.fault.fault_code.empty()) {
@@ -1554,6 +1573,7 @@ bool FaultManagerNode::retention_pass() {
 }
 
 void FaultManagerNode::arm_retention_timer() {
+  std::lock_guard<std::mutex> lock(retention_timer_mutex_);
   if (retention_timer_ && retention_timer_->is_canceled()) {
     retention_timer_->reset();
     RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
@@ -1655,7 +1675,8 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
       }
       if (row.directory_identity.empty()) {
         RCLCPP_WARN(get_logger(), "Rosbag '%s' has no identity for publication recovery", row.file_path.c_str());
-        return false;
+        publication_retry_requested_.store(true);
+        continue;
       }
       std::string error;
       const auto lookup = look_up_directory(row.file_path, error);
@@ -1664,13 +1685,23 @@ bool FaultManagerNode::reconcile_unverified_rosbags(const std::vector<RosbagFile
         publication_retry_requested_.store(true);
         continue;
       }
-      if (RetentionWorker::pending_directory_found(row.file_path, row.directory_identity)) {
-        if (!storage_->verify_rosbag_publication(row.file_path, row.directory_identity)) {
-          return false;
+      const auto matches = RetentionWorker::live_directory_matches(row.file_path, row.directory_identity);
+      if (!matches) {
+        publication_retry_requested_.store(true);
+        continue;
+      }
+      try {
+        if (*matches) {
+          if (!storage_->verify_rosbag_publication(row.file_path, row.directory_identity)) {
+            publication_retry_requested_.store(true);
+          }
+        } else {
+          auto quarantine = rosbag_retention_->quarantine_displaced(row.file_path);
+          retention_worker_->post_removals("publication recovery", std::move(quarantine.unlink_paths));
         }
-      } else {
-        auto quarantine = rosbag_retention_->quarantine_displaced(row.file_path);
-        retention_worker_->post_removals("publication recovery", std::move(quarantine.unlink_paths));
+      } catch (const std::exception & e) {
+        RCLCPP_WARN(get_logger(), "Rosbag '%s' publication recovery will retry: %s", row.file_path.c_str(), e.what());
+        publication_retry_requested_.store(true);
       }
     }
     return true;
@@ -1705,7 +1736,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     });
     if (has_unverified) {
       if (!reconcile_unverified_rosbags(&rows)) {
-        return false;
+        publication_retry_requested_.store(true);
       }
       read_inventory();
     }
@@ -1790,7 +1821,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     }
     const auto live_identity = live_identity_by_path.find(path);
     if (lookup == DirectoryLookup::kFound && live_identity != live_identity_by_path.end() &&
-        !RetentionWorker::pending_directory_found(path, live_identity->second)) {
+        RetentionWorker::live_directory_matches(path, live_identity->second) != true) {
       identity_changed = true;
       not_found.push_back(path);
       not_found_live.push_back(path);
@@ -1881,7 +1912,8 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
     unavailable_paths_.insert(not_found.begin(), not_found.end());
     // Pending bags use their saved directory identity to decide hidden quota.
     // Protecting them as live rows would exempt a visible, unbound pending bag.
-    rosbag_retention_->protect_paths({not_found_live.begin(), not_found_live.end()});
+    std::unordered_set<std::string> held(not_found_live.begin(), not_found_live.end());
+    rosbag_retention_->protect_paths(held, marker_found ? std::unordered_set<std::string>{} : held);
     std::string reason = "no directory of its recordings exists";
     if (store_id) {
       reason = std::string(id_saved_now ? "no directory of its recordings exists and its store marker "
@@ -1915,13 +1947,17 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
       RCLCPP_ERROR(get_logger(), "%s. %s", storage_fault_description_.c_str(), advice.c_str());
     }
     storage_fault_action_ = StorageFaultAction::kReport;
-    const bool pending_only = live_paths.empty() && !startup_removals_.empty();
+    const bool pending_only = live_paths.empty() && !pending.empty();
     const size_t resumed = resume_found_pending_removals();
+    // The worker can remove the directory between this inventory and the
+    // next check, before its pending row is finalized. Keep the timer armed
+    // until a later inventory sees that completion and clears the old fault.
+    returned_pending_check_ = returned_pending_check_ || (pending_only && resumed != 0);
     // A failed lookup can recover when search permission returns, without a
     // client request. A genuinely missing marker instead identifies a disk
     // that is still absent; leave its normal lookup-triggered recovery intact.
     const bool lookup_failed = marker == DirectoryLookup::kFailed || !first_failure.empty();
-    return journals_recovered && !lookup_failed && !(pending_only && resumed != 0);
+    return journals_recovered && !lookup_failed && !(pending_only && returned_pending_check_);
   }
   if (!journals_recovered) {
     return false;
@@ -1929,6 +1965,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   // A successful retry must leave no stale unavailable state for the first
   // GetRosbag/ListRosbags lookup after the root returns.
   storage_unavailable_ = false;
+  returned_pending_check_ = false;
   unavailable_store_id_.reset();
   unavailable_store_id_new_ = false;
   unavailable_paths_.clear();
@@ -1936,8 +1973,7 @@ bool FaultManagerNode::run_rosbag_storage_check(bool first) {
   storage_fault_action_ = StorageFaultAction::kClear;
   // Ends the protection of every recording a pending check held.
   rosbag_retention_->set_hidden_removals(RetentionWorker::hidden_removals(pending));
-  rosbag_retention_->release_recordings();
-  rosbag_retention_->protect_paths({unverified_paths.begin(), unverified_paths.end()});
+  rosbag_retention_->protect_paths({unverified_paths.begin(), unverified_paths.end()}, {});
   forget_recordings(missing);
   retention_worker_->post_removals("resume", std::move(startup_removals_));
   if (rosbag_storage_path_.empty() || marker_found) {
@@ -2036,6 +2072,7 @@ void FaultManagerNode::recorded_directory_found(const std::string & path) {
 
 void FaultManagerNode::storage_found_again(const std::string & reason) {
   storage_unavailable_ = false;
+  returned_pending_check_ = false;
   unavailable_store_id_.reset();
   unavailable_store_id_new_ = false;
   unavailable_paths_.clear();
@@ -2096,12 +2133,17 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   std::set<std::string> looked_up;
   std::vector<std::string> missing;
   for (const auto & row : rows) {
+    if (!row.publication_verified) {
+      continue;
+    }
     std::string error;
     if (looked_up.insert(row.file_path).second) {
       const auto lookup = look_up_directory(row.file_path, error);
       if (lookup == DirectoryLookup::kMissing) {
         missing.push_back(row.file_path);
-      } else if (lookup == DirectoryLookup::kFound) {
+      } else if (lookup == DirectoryLookup::kFound &&
+                 (row.directory_identity.empty() ||
+                  RetentionWorker::live_directory_matches(row.file_path, row.directory_identity) == true)) {
         retention_worker_->remember_directory(row.file_path);
       }
     }
@@ -2383,6 +2425,9 @@ void FaultManagerNode::handle_get_snapshots(
   std::optional<RosbagFileInfo> rosbag_info;
   try {
     rosbag_info = storage_->get_rosbag_file(request->fault_code);
+    if (rosbag_info && !published_live_directory(*rosbag_info, *retention_worker_)) {
+      rosbag_info.reset();
+    }
     if (rosbag_info) {
       rosbag_info->size_bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
       if (revision != rosbag_retention_->removal_revision()) {
@@ -2578,9 +2623,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     }
     return;
   }
-  if (!rosbag_info->publication_verified ||
-      (!rosbag_info->directory_identity.empty() &&
-       !RetentionWorker::pending_directory_found(rosbag_info->file_path, rosbag_info->directory_identity))) {
+  if (!published_live_directory(*rosbag_info, *retention_worker_)) {
     if (!rosbag_info->publication_verified) {
       publication_retry_requested_.store(true);
     }
@@ -2738,9 +2781,7 @@ void FaultManagerNode::handle_list_rosbags(
       }
       continue;
     }
-    if (!info.publication_verified ||
-        (!info.directory_identity.empty() &&
-         !RetentionWorker::pending_directory_found(info.file_path, info.directory_identity))) {
+    if (!published_live_directory(info, *retention_worker_)) {
       if (!info.publication_verified) {
         publication_retry_requested_.store(true);
       }

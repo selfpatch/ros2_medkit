@@ -36,6 +36,10 @@
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
 #include "ros2_medkit_fault_manager/core/log_sink.hpp"
 
+namespace ros2_medkit_fault_manager {
+struct RosbagFileInfo;
+}
+
 namespace ros2_medkit_fault_manager::core {
 
 namespace fd = ros2_medkit::fault_detection;
@@ -245,7 +249,7 @@ class FaultManagerCore {
   ReportOutcome report(const fd::FaultReport & report);
   ClearOutcome clear(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list(const ListQuery & query);
-  FaultDetail get(const std::string & code);
+  FaultDetail get(const std::string & code, const std::function<bool(const RosbagFileInfo &)> & publishable = {});
   /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
   std::vector<fd::FaultRecord> list_for_entity(const std::string & entity_id);
 
@@ -382,7 +386,8 @@ class FaultManagerCore {
   ClearOutcome clear_locked(const std::string & code, bool skip_correlation_auto_clear);
   ListOutcome list_locked(const ListQuery & query);
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
-  FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, std::string>> & rosbag_paths);
+  FaultDetail get_locked(const std::string & code, std::vector<std::pair<size_t, std::string>> & rosbag_paths,
+                         const std::function<bool(const RosbagFileInfo &)> & publishable);
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p code with @p severity unless @p code is inside its recapture cooldown.
   void capture_on_confirm(const std::string & code, uint8_t severity);

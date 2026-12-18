@@ -1677,7 +1677,11 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   ASSERT_GT(bag.footprint, bag.served) << "metadata.yaml did not land, so there is nothing to tell apart";
 
   ASSERT_TRUE(call_report_fault("SERVED_BYTES_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {bag.row_for("SERVED_BYTES_FAULT")});
+  auto row = bag.row_for("SERVED_BYTES_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   auto response = call_get_fault("SERVED_BYTES_FAULT");
   ASSERT_TRUE(response.has_value());
@@ -1695,9 +1699,9 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   EXPECT_NE(rosbag_snapshot->size_bytes, bag.footprint) << "the directory total is the quota's figure, not the API's";
 
   // The row itself is untouched: the quota still sees the whole recording.
-  auto row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
-  ASSERT_TRUE(row.has_value());
-  EXPECT_EQ(row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
+  auto stored_row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
+  ASSERT_TRUE(stored_row.has_value());
+  EXPECT_EQ(stored_row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
 }
 
 // The other three services that quote a recording's size. GetFault above covers the
@@ -1708,7 +1712,10 @@ TEST_F(FaultEventPublishingTest, EveryRosbagServiceReportsTheServedBytes) {
   ASSERT_GT(bag.footprint, bag.served) << "metadata.yaml did not land, so there is nothing to tell apart";
 
   ASSERT_TRUE(call_report_fault("ALL_SERVICES_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  const auto row = bag.row_for("ALL_SERVICES_FAULT");
+  auto row = bag.row_for("ALL_SERVICES_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
   seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   const std::string ns = test_node_->get_namespace();
@@ -1770,7 +1777,11 @@ TEST_F(FaultEventPublishingTest, GetSnapshotsDoesNotAdvertiseARouteThatWasRemove
   ReportedBag bag("no_download_url");
 
   ASSERT_TRUE(call_report_fault("NO_URL_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {bag.row_for("NO_URL_FAULT")});
+  auto row = bag.row_for("NO_URL_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   auto client = test_node_->create_client<GetSnapshots>(std::string(test_node_->get_namespace()) +
                                                         "/fault_manager/get_snapshots");

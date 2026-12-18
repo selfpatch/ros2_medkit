@@ -241,6 +241,22 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
   if (changes.defer_removal && removal_binding_) {
     const auto bind = [&](const std::string & path) {
       if (bound.bound_removals.count(path) == 0) {
+        // A remount may make the worker rediscover a different directory at
+        // this name. The identity saved by the writer owns the live row.
+        std::optional<std::string> persisted;
+        for (const auto & row : storage_.get_rosbag_files_by_recording(rosbag_recording_id(path))) {
+          if (row.file_path != path || row.directory_identity.empty()) {
+            continue;
+          }
+          if (persisted && *persisted != row.directory_identity) {
+            throw std::runtime_error("recording links have conflicting directory identities");
+          }
+          persisted = row.directory_identity;
+        }
+        if (persisted) {
+          bound.bound_removals.emplace(path, *persisted);
+          return;
+        }
         const auto identity = removal_binding_(path);
         if (identity && !identity->empty()) {
           bound.bound_removals.emplace(path, *identity);
@@ -262,6 +278,15 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
     return result;
   } catch (const RosbagCommitInDoubt &) {
     ++removal_revision_;
+    if (uncertain_removal_hook_) {
+      std::vector<FreedRecording> retries;
+      for (const auto & [path, identity] : bound.bound_removals) {
+        if (!identity.empty()) {
+          retries.push_back({path, rosbag_recording_id(path), RemovalReason::kRetry, identity});
+        }
+      }
+      uncertain_removal_hook_(std::move(retries));
+    }
     throw;
   }
 }
@@ -325,8 +350,20 @@ bool RosbagRetention::clear_decision(const std::optional<StatusAction> & on_clea
 }
 
 void RosbagRetention::protect_paths(std::unordered_set<std::string> paths) {
+  auto outside = paths;
+  protect_paths(std::move(paths), std::move(outside));
+}
+
+void RosbagRetention::protect_paths(std::unordered_set<std::string> paths,
+                                    std::unordered_set<std::string> outside_quota) {
   std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto & path : outside_quota) {
+    if (paths.count(path) == 0) {
+      throw std::invalid_argument("outside-quota path must be protected");
+    }
+  }
   protected_ = std::move(paths);
+  outside_quota_ = std::move(outside_quota);
   protect_all_ = false;
 }
 
@@ -343,6 +380,7 @@ void RosbagRetention::protect_all_recordings() {
 void RosbagRetention::release_recordings() {
   std::lock_guard<std::mutex> lock(mutex_);
   protected_.clear();
+  outside_quota_.clear();
   protect_all_ = false;
 }
 
@@ -367,6 +405,10 @@ void RosbagRetention::set_store_remover(StoreRemover remover) {
 
 void RosbagRetention::set_removal_binding(RemovalBinding binding) {
   removal_binding_ = std::move(binding);
+}
+
+void RosbagRetention::set_uncertain_removal_hook(UncertainRemovalHook hook) {
+  uncertain_removal_hook_ = std::move(hook);
 }
 
 void RosbagRetention::dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const {
@@ -399,7 +441,7 @@ bool RosbagRetention::is_protected(const std::string & path) const {
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows) const {
-  return quota_bytes(rows, protected_);
+  return quota_bytes(rows, outside_quota_);
 }
 
 size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
@@ -420,15 +462,16 @@ size_t RosbagRetention::quota_bytes(const std::vector<RosbagFileInfo> & rows,
 }
 
 size_t RosbagRetention::quota_total(const Protection & protection) const {
-  if (protection.paths.empty() && protection.hidden_paths.empty()) {
+  if (protection.outside_quota.empty() && protection.hidden_paths.empty()) {
     return storage_.get_total_rosbag_storage_bytes();
   }
   const auto inventory = storage_.rosbag_inventory();
-  return quota_bytes(inventory.live, protection.paths) + quota_bytes(inventory.pending, {}, protection.hidden_paths);
+  return quota_bytes(inventory.live, protection.outside_quota) +
+         quota_bytes(inventory.pending, {}, protection.hidden_paths);
 }
 
 RosbagRetention::Protection RosbagRetention::protection() const {
-  return {protect_all_, protected_, hidden_removals_};
+  return {protect_all_, protected_, outside_quota_, hidden_removals_};
 }
 
 void RosbagRetention::log_protected(const char * decision, size_t skipped) const {
@@ -438,16 +481,12 @@ void RosbagRetention::log_protected(const char * decision, size_t skipped) const
 }
 
 StoreOutcome RosbagRetention::store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined,
-                                    const std::optional<RosbagFileInfo> & tracked_recording, bool already_tracked) {
+                                    bool already_tracked) {
   for ([[maybe_unused]] const auto & row : rows) {
     assert(!row.recording_id.empty() && row.recording_id == rosbag_recording_id(row.file_path));
   }
   if (store_hook_ && !already_tracked) {
-    if (rows.empty() && tracked_recording) {
-      store_hook_(std::vector<RosbagFileInfo>{*tracked_recording});
-    } else {
-      store_hook_(rows);
-    }
+    store_hook_(rows);
   }
   StoreOutcome outcome;
   std::unique_lock<std::mutex> lock(mutex_);
@@ -1362,7 +1401,11 @@ RemovalOutcome RosbagRetention::quarantine_displaced(const std::string & path) {
     throw std::runtime_error("displaced recording has no consistent saved directory identity");
   }
   changes.bound_removals.emplace(path, rows.front().directory_identity);
-  return remove(rows, changes, RemovalReason::kRetry);
+  auto outcome = remove(rows, changes, RemovalReason::kRetry);
+  for (auto & job : outcome.unlink_paths) {
+    job.removal_progress = rows.front().directory_identity;
+  }
+  return outcome;
 }
 
 RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string> & recording_ids) {
@@ -1380,6 +1423,7 @@ RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string
   }
   auto outcome = remove(rows, changes, RemovalReason::kStale);
   protected_.clear();
+  outside_quota_.clear();
   protect_all_ = false;
   return outcome;
 }
@@ -1388,9 +1432,15 @@ RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::
   std::lock_guard<std::mutex> lock(mutex_);
   const std::unordered_set<std::string> selected(paths.begin(), paths.end());
   auto rows = storage_.get_all_rosbag_files();
+  std::unordered_set<std::string> unverified;
+  for (const auto & row : rows) {
+    if (!row.publication_verified) {
+      unverified.insert(row.file_path);
+    }
+  }
   rows.erase(std::remove_if(rows.begin(), rows.end(),
                             [&selected](const RosbagFileInfo & row) {
-                              return selected.count(row.file_path) == 0;
+                              return selected.count(row.file_path) == 0 || !row.publication_verified;
                             }),
              rows.end());
   RosbagChangeSet changes;
@@ -1398,7 +1448,10 @@ RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::
     changes.remove.push_back({row.fault_code, row.file_path});
   }
   auto outcome = remove(rows, changes, RemovalReason::kStale);
-  protected_.clear();
+  // An unverified row is still a charged, hidden recovery record even when
+  // the public directory is missing on the returned volume.
+  protected_ = std::move(unverified);
+  outside_quota_.clear();
   protect_all_ = false;
   return outcome;
 }
@@ -1947,7 +2000,7 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
     }
     if (protection.all || protection.paths.count(path) != 0) {
       skipped += rows_by_path[path];
-      if (protection.paths.count(path) == 0) {
+      if (protection.outside_quota.count(path) == 0) {
         out.protected_bytes += bytes_by_path[path];
       }
       continue;

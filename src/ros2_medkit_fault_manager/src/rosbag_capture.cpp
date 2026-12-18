@@ -1934,27 +1934,23 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     return false;
   }
   refresh_hidden_removals();
-  auto outcome = retention_->store(std::move(rows), joined, pending_row, true);
+  auto outcome = retention_->store(std::move(rows), joined, true);
   if (outcome.new_rows_stored && !retention_worker_->matches_remembered_directory(bag_path)) {
     RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced while its metadata was being stored",
                 bag_path.c_str());
-    if (outcome.new_rows_stored || outcome.result == core::StoreResult::kInDoubt) {
-      try {
-        auto quarantine = retention_->quarantine_displaced(bag_path);
-        if (quarantine.removed_rows == 0) {
-          retention_worker_->discard_unstored_recording(pending_row);
-        }
-        for (const auto & recording : quarantine.unlink_paths) {
-          retention_worker_->remove_recording(recording);
-        }
-      } catch (const std::exception & e) {
-        RCLCPP_WARN(node_->get_logger(), "Cannot quarantine displaced recording '%s': %s", bag_path.c_str(), e.what());
-        if (publication_retry_hook_) {
-          publication_retry_hook_();
-        }
+    try {
+      auto quarantine = retention_->quarantine_displaced(bag_path);
+      if (quarantine.removed_rows == 0) {
+        retention_worker_->discard_unstored_recording(pending_row);
       }
-    } else {
-      retention_worker_->discard_unstored_recording(pending_row);
+      for (const auto & recording : quarantine.unlink_paths) {
+        retention_worker_->remove_recording(recording);
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(node_->get_logger(), "Cannot quarantine displaced recording '%s': %s", bag_path.c_str(), e.what());
+      if (publication_retry_hook_) {
+        publication_retry_hook_();
+      }
     }
     for (const auto & recording : outcome.unlink_paths) {
       retention_worker_->remove_recording(recording);

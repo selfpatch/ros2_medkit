@@ -125,6 +125,10 @@ class RetentionWorker {
   /// or a replacement directory is not evidence of recovery.
   static bool pending_directory_found(const std::string & path, const std::string & progress);
 
+  /// Match a live public directory without consulting a removal quarantine.
+  /// nullopt means an I/O or permission failure, so no publication decision is safe.
+  static std::optional<bool> live_directory_matches(const std::string & path, const std::string & identity);
+
   /// Retry each failed unlink or finalization once, without holding the queue mutex during I/O.
   void retry_removals();
 
@@ -169,6 +173,7 @@ class RetentionWorker {
   std::vector<Retry> retries_;
   std::set<std::pair<std::string, std::string>> active_retries_;
   std::unordered_set<std::string> journal_roots_;
+  std::function<void(const std::string &)> journal_cleanup_before_isolation_for_test_;
   std::unordered_map<std::string, std::string> live_directories_;
   struct CaptureRoot {
     std::string identity;
@@ -180,6 +185,7 @@ class RetentionWorker {
   std::mutex journal_mutex_;
   std::mutex isolation_mutex_;
   std::optional<std::string> journal_owner_id_;
+  std::unordered_map<std::string, RosbagFileInfo> unconfirmed_unstored_;  ///< Under journal_mutex_
   std::mutex retry_batch_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};
   Clock::time_point journal_due_{Clock::time_point::max()};

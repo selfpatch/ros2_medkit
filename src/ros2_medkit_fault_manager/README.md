@@ -369,6 +369,12 @@ Over HTTP a recording on an unavailable storage path answers 503: `~/list_rosbag
 `unavailable_recording_ids` and `~/get_rosbag` declines it, so the gateway does not call
 `~/delete_rosbag`. Nothing is deleted either way.
 
+Automatic removal keeps a pending byte charge until the bound recording directory is removed.
+If the recording volume cannot accept its recovery journal while a database commit is uncertain,
+the manager writes a private journal in `/var/tmp/.ros2_medkit_unstored_<uid>/`. The next manager
+process uses that journal to recover the original directory and its charge; keep this directory
+available to the service account across restarts.
+
 With the audit log on, the delete appends one `rosbag_deleted` event per linked fault, in one
 transaction and in every audit mode, before it removes the rows: the event records the decision. When
 the removal then fails, the event stays, and a later delete writes a new one. The delete does not

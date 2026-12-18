@@ -22,6 +22,7 @@ ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:p
 Each test creates its own database on it.
 """
 
+import json
 import os
 import pathlib
 import re
@@ -243,7 +244,8 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
         self.assertTrue(base, 'ROS2_MEDKIT_TEST_PG_CONN is not set')
         self.admin_url = base
         parts = urllib.parse.urlsplit(base)
-        if parts.hostname not in ('127.0.0.1', 'localhost', '::1'):
+        if parts.hostname not in ('127.0.0.1', 'localhost', '::1') and not (
+                os.environ.get('GITHUB_ACTIONS') == 'true' and parts.hostname == 'postgres'):
             self.skipTest('the SQL-inspecting fault proxy requires a local PostgreSQL server')
         self.database = 'rosbag_doubt_' + uuid.uuid4().hex[:12]
         self._admin('CREATE DATABASE ' + self.database)
@@ -328,7 +330,7 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
         self.assertEqual(fm.count_lines(rf'Bag file created: {escaped}', since=mark), 0,
                          fm.output()[-3000:])
 
-    def check_uncertain_partial_recovers(self, mode):
+    def check_uncertain_partial_recovers(self, mode, read_only_root=False):
         """Cut the pending insert of a real partial bag, then restart on the same PostgreSQL DB."""
         with self.fm_run(without_permission_override=True,
                          **{'snapshots.rosbag.duration_after_sec': 1.0}) as fm:
@@ -347,15 +349,33 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
                 stream.write(b'keep')
             os.chmod(child, 0)
             self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+            if read_only_root:
+                os.chmod(self.storage, 0o555)
+                self.addCleanup(lambda: os.chmod(self.storage, 0o755)
+                                if os.path.isdir(self.storage) else None)
             self.proxy.arm(mode, PENDING_INSERT_STATEMENT)
             self.assertIsNotNone(fm.wait_line(
                 'cannot be measured and is staged for removal', since=mark),
                                  fm.output()[-3000:])
             self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
-            self.assertIsNotNone(fm.wait_line(
-                'pending-removal commit outcome is unknown', since=mark),
-                                 fm.output()[-3000:])
-            self.assertTrue(os.path.isfile(path + '.ros2_medkit_unstored'), fm.output()[-3000:])
+            outcome_line = ('Partial recording .* awaits durable removal' if read_only_root else
+                            'pending-removal commit outcome is unknown')
+            self.assertIsNotNone(fm.wait_line(outcome_line, since=mark), fm.output()[-3000:])
+            if read_only_root:
+                fallback = pathlib.Path('/var/tmp') / f'.ros2_medkit_unstored_{os.geteuid()}'
+                markers = []
+                for entry in fallback.glob('*.ros2_medkit_unstored'):
+                    try:
+                        contents = entry.read_text().removesuffix('E')
+                        if json.loads(contents).get('file_path') == path:
+                            markers.append(entry)
+                    except (OSError, ValueError):
+                        continue
+                self.assertEqual(len(markers), 1, fm.output()[-3000:])
+                os.chmod(self.storage, 0o755)
+            else:
+                self.assertTrue(os.path.isfile(path + '.ros2_medkit_unstored'),
+                                fm.output()[-3000:])
         os.chmod(child, 0o755)
         with self.fm_run() as fm:
             self.assertTrue(
@@ -365,12 +385,17 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(self._query(
                 'SELECT file_path FROM rosbag_files WHERE file_path = %s', path), [])
             self.assertFalse(os.path.exists(path + '.ros2_medkit_unstored'))
+            if read_only_root:
+                self.assertFalse(markers[0].exists())
 
     def test_partial_pending_commit_cut_after_commit_recovers_on_restart(self):
         self.check_uncertain_partial_recovers(PgCutProxy.COMMITTED)
 
     def test_partial_pending_commit_cut_before_commit_recovers_on_restart(self):
         self.check_uncertain_partial_recovers(PgCutProxy.ABORTED)
+
+    def test_partial_pending_cut_on_read_only_volume_uses_fallback_journal(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.ABORTED, read_only_root=True)
 
     def test_commit_cut_after_the_server_committed_keeps_the_recording(self):
         with self.fm_run() as fm:

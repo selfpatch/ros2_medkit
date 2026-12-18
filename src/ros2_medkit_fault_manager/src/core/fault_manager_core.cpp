@@ -140,12 +140,13 @@ ListOutcome FaultManagerCore::list(const ListQuery & query) {
   return list_locked(query);
 }
 
-FaultDetail FaultManagerCore::get(const std::string & code) {
+FaultDetail FaultManagerCore::get(const std::string & code,
+                                  const std::function<bool(const RosbagFileInfo &)> & publishable) {
   std::vector<std::pair<size_t, std::string>> rosbag_paths;
   FaultDetail detail;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    detail = get_locked(code, rosbag_paths);
+    detail = get_locked(code, rosbag_paths, publishable);
   }
   // Reads metadata.yaml per recording; outside the lock so fault reports do not wait on disk.
   for (const auto & [index, path] : rosbag_paths) {
@@ -928,7 +929,8 @@ ListOutcome FaultManagerCore::list_locked(const ListQuery & query) {
 }
 
 FaultDetail FaultManagerCore::get_locked(const std::string & code,
-                                         std::vector<std::pair<size_t, std::string>> & rosbag_paths) {
+                                         std::vector<std::pair<size_t, std::string>> & rosbag_paths,
+                                         const std::function<bool(const RosbagFileInfo &)> & publishable) {
   const std::string & logger = config_.logger_name;
   FaultDetail detail;
   logf(log_, LogLevel::kDebug, logger, "GetFault request for: %s", code.c_str());
@@ -1013,6 +1015,9 @@ FaultDetail FaultManagerCore::get_locked(const std::string & code,
   std::vector<std::pair<size_t, std::string>> paths;
   try {
     for (const auto & rosbag_info : storage_->get_rosbag_files(code)) {
+      if (publishable && !publishable(rosbag_info)) {
+        continue;
+      }
       SnapshotEntry rosbag_snapshot;
       rosbag_snapshot.type = kSnapshotRosbag;
       rosbag_snapshot.name = "rosbag_" + rosbag_info.recording_id;

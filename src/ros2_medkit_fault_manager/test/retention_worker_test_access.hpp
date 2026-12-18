@@ -16,7 +16,9 @@
 
 #include <unistd.h>
 
+#include <functional>
 #include <mutex>
+#include <utility>
 
 #include "ros2_medkit_fault_manager/retention_worker.hpp"
 
@@ -26,6 +28,13 @@ namespace ros2_medkit_fault_manager {
 // modelling a crash before the production publish/discard handoff finishes.
 class RetentionWorkerTestAccess {
  public:
+  static void before_journal_cleanup_isolation(RetentionWorker & worker,
+                                               std::function<void(const std::string &)> hook) {
+    worker.journal_cleanup_before_isolation_for_test_ = std::move(hook);
+  }
+  static void finish_removal(RetentionWorker & worker, const core::FreedRecording & recording) {
+    worker.finish_removal(recording);
+  }
   static bool publish_journal(RetentionWorker & worker, const RosbagFileInfo & row) {
     std::lock_guard<std::mutex> lock(worker.journal_mutex_);
     int held_fd = -1;

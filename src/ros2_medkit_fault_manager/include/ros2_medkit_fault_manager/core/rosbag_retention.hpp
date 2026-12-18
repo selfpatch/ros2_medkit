@@ -240,6 +240,7 @@ class RosbagRetention {
   /// their sizes out, as they are not on the filesystem new recordings are written to. Replaces the set, or the
   /// protection of every recording, held before. While a set is held, each decision logs the rows it skipped at DEBUG.
   void protect_paths(std::unordered_set<std::string> paths);
+  void protect_paths(std::unordered_set<std::string> paths, std::unordered_set<std::string> outside_quota);
 
   /// These pending paths still belong to the directory under a remounted disk.
   /// Keep them for retry but do not charge them to the visible volume.
@@ -283,6 +284,8 @@ class RosbagRetention {
   /// callback only reads memory and may run under the retention mutex.
   using RemovalBinding = std::function<std::optional<std::string>(const std::string & path)>;
   void set_removal_binding(RemovalBinding binding);
+  using UncertainRemovalHook = std::function<void(std::vector<FreedRecording>)>;
+  void set_uncertain_removal_hook(UncertainRemovalHook hook);
 
   /// Priority of a stored recording: the highest priority of the faults it is linked to, 0
   /// unless kConfigured.
@@ -336,7 +339,6 @@ class RosbagRetention {
   /// before an earlier recovery or discard decision for this same capture.
   /// Never throws.
   StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {},
-                     const std::optional<RosbagFileInfo> & tracked_recording = std::nullopt,
                      bool already_tracked = false);
 
   /// The delete generation of @p fault_code: how many deleting clears, heals and startup
@@ -514,9 +516,10 @@ class RosbagRetention {
 
   /// The protection held when it was read, for a decision that runs after the hold.
   struct Protection {
-    bool all{false};                               ///< protect_all_recordings()
-    std::unordered_set<std::string> paths;         ///< protect_paths(): also outside the quota
-    std::unordered_set<std::string> hidden_paths;  ///< pending paths hidden under a returned disk
+    bool all{false};                                ///< protect_all_recordings()
+    std::unordered_set<std::string> paths;          ///< protected against removal
+    std::unordered_set<std::string> outside_quota;  ///< protected paths on a different volume
+    std::unordered_set<std::string> hidden_paths;   ///< pending paths hidden under a returned disk
   };
 
   /// The stored bytes the quota counts using a stable protection snapshot.
@@ -604,12 +607,14 @@ class RosbagRetention {
   std::unordered_map<std::string, uint64_t> delete_generations_;
   /// Recordings no removal decision removes. Guarded by mutex_.
   std::unordered_set<std::string> protected_;
+  std::unordered_set<std::string> outside_quota_;
   std::unordered_set<std::string> hidden_removals_;  ///< Exact pending paths, never recording IDs
   /// Set by protect_all_recordings(). Guarded by mutex_.
   bool protect_all_{false};
   StoreHook store_hook_;
   StoreRemover store_remover_;
   RemovalBinding removal_binding_;
+  UncertainRemovalHook uncertain_removal_hook_;
 };
 
 }  // namespace ros2_medkit_fault_manager::core
