@@ -103,6 +103,7 @@ std::vector<RouteShape> routes(bool operator_level_get = false) {
     r.push_back(shape("GET", one + "/status", V));
     r.push_back(shape("PUT", one + "/status/{action}", O));
     r.push_back(shape("GET", one + "/bulk-data", V));
+    r.push_back(shape("GET", one + "/bulk-data/{category_id}", V));
     r.push_back(shape("GET", one + "/subareas", V));
   }
   r.push_back(shape("GET", "/areas/{area_id}/subareas/{subarea_id}/bulk-data", V));
@@ -113,6 +114,7 @@ std::vector<RouteShape> routes(bool operator_level_get = false) {
     r.push_back(shape("GET", "/apps/{app_id}/status/{action}", O));
   }
   r.push_back(shape("GET", "/updates", V));
+  r.push_back(shape("GET", "/updates/{update_id}", V));
   r.push_back(shape("PUT", "/updates/{update_id}/prepare", C));
   return r;
 }
@@ -390,8 +392,8 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
       {"operator GET with nothing to narrow", {{{UserRole::OPERATOR, "GET"}, {"/**/data"}}}, "list has no effect"},
       {"non-landed family", {{{UserRole::VIEWER, "GET"}, {"/**/bulk-data"}}}, "entry form not supported yet"},
       {"non-landed global", {{{UserRole::VIEWER, "GET"}, {"/updates"}}}, "entry form not supported yet"},
-      {"entity resource entry",
-       {{{UserRole::VIEWER, "GET"}, {"/apps/x/data/battery"}}},
+      {"entity resource of a non-landed family",
+       {{{UserRole::VIEWER, "GET"}, {"/apps/x/bulk-data/rosbags"}}},
        "entry form not supported yet"},
       {"entity non-landed family",
        {{{UserRole::VIEWER, "GET"}, {"/apps/x/bulk-data"}}},
@@ -420,8 +422,9 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
         {{UserRole::OPERATOR, "POST"}, kClosed},
         {{UserRole::OPERATOR, "DELETE"}, kClosed}},
        "write is wider than read"},
-      {"resource entry", {{{UserRole::VIEWER, "GET"}, {"/**/data/battery"}}}, "entry form not supported yet"},
-      {"global resource entry", {{{UserRole::VIEWER, "GET"}, {"/faults/stream"}}}, "entry form not supported yet"},
+      {"resource of a non-landed global",
+       {{{UserRole::VIEWER, "GET"}, {"/updates/u1"}}},
+       "entry form not supported yet"},
       {"flag", {}, "hide_inaccessible is not available yet"},
   };
   for (const auto & c : cases) {

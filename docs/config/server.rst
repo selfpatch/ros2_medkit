@@ -1286,26 +1286,32 @@ rule that fires decides.
        ``/version-info``, ``/docs``, ``/auth/...``); ``/`` alone; an entity list
        without an id pattern such as ``/apps`` (``/apps/*`` is accepted); an
        entity id with a character other than a letter, a digit, ``_``, ``-`` or
-       ``*``; an empty segment or trailing ``/``; an entry that starts with
-       ``/api/v1``.
+       ``*``; an empty segment or trailing ``/`` (also after a resource id); an
+       entry that starts with ``/api/v1``.
    * - ``entry is above the role's level``
      - No route of that method at or below the role's level can match the entry,
-       for example any ``POST`` entry on ``viewer``.
+       for example any ``POST`` entry on ``viewer``. For an entry that names a
+       resource: a ``GET`` entry on ``status/restart``, a ``PUT`` entry on one
+       configuration for ``operator``, a resource that no route of that family
+       has (``/faults/nothing``, ``/apps/x/logs/nothing``) or a resource after
+       ``docs``, or a resource pattern with ``/`` where the route takes one
+       segment (``/apps/x/faults/F1/sub``).
    * - ``write is wider than read``
      - A ``POST``, ``PUT`` or ``DELETE`` list reaches a route the role's ``GET``
        lists (its own and those of weaker roles) do not grant. The default
        ``["/**"]`` counts too: narrow the write list, or set it to ``[""]``.
-       An entry for an entity is judged by its id pattern; a whole-entity
+       An entry for an entity is judged by its id pattern, and one that names a
+       resource by its resource pattern (``PUT data/a*`` needs a ``GET`` entry
+       that covers ``a*``); a whole-entity
        ``GET`` entry on an area or a component is taken to cover any entity
        below it. A request-time check closes what this lets through.
    * - ``list has no effect``
      - A narrowed list on a role that already inherits every route of that
        method at its level from a weaker role.
    * - ``entry form not supported yet``
-     - An entry that names a resource inside a family (``/apps/x/data/battery``,
-       ``/faults/stream``), or a family that has not been opened to lists
-       (``bulk-data``, ``triggers``, ``cyclic-subscriptions``, ``locks``,
-       ``scripts``, ``fault-triggers``, ``/updates``).
+     - An entry that names a family that has not been opened to lists, with or
+       without a resource (``bulk-data``, ``triggers``, ``cyclic-subscriptions``,
+       ``locks``, ``scripts``, ``fault-triggers``, ``/updates``).
    * - ``hybrid discovery fell back to runtime_only``
      - A list is narrowed and ``discovery.mode`` is ``hybrid`` but the manifest
        is missing (``discovery.manifest_path`` is empty) or does not load. The

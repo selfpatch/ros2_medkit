@@ -18,6 +18,7 @@
  *
  * Topics: `data/faults/operations`, `peer_gateway__probe` and `battery` next to `battery/cell/voltage`.
  * Parameter `param_count` (0 to 5000) declares that many integers `probe_param_<i>`.
+ * Parameters `gain.p`, `gainXp` and `gain+(p)` differ only in characters a pattern could read as special.
  */
 
 #include <chrono>
@@ -42,6 +43,9 @@ class RoleProbeNode : public rclcpp::Node {
     if (param_count < 0 || param_count > kMaxParamCount) {
       throw std::invalid_argument("param_count must be between 0 and " + std::to_string(kMaxParamCount) + ", got " +
                                   std::to_string(param_count));
+    }
+    for (const char * name : {"gain.p", "gainXp", "gain+(p)"}) {
+      this->declare_parameter(name, static_cast<int64_t>(1));
     }
     for (int64_t i = 0; i < param_count; ++i) {
       this->declare_parameter("probe_param_" + std::to_string(i), static_cast<int64_t>(i));

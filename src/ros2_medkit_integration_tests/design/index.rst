@@ -160,10 +160,12 @@ focuses on one area of functionality and launches only the nodes it needs.
      - Family entries, inheritance and the write-needs-read rule, checked against every registered route
    * - ``test_role_lists_order``
      - Entry order and repetition change nothing; the two entity wildcards agree
+   * - ``test_role_lists_resources``
+     - Entries that name one resource: the address of every route under four bindings, spellings, ``*`` across ``/``, collection list, entity and entity list
    * - ``test_role_lists_trailing_slash``
      - A path with a trailing ``/`` is authorized like the same path without it, for every role and level
    * - ``test_role_lists_entities``
-     - Entity entries, the entity tree, aggregated addresses, write-needs-read and data bound to the entity
+     - Entity entries, the entity tree, aggregated addresses, write-needs-read and data bound to the entity; resource entries on topics, parameters and member-prefixed ids, and a topic that appears later
    * - ``test_role_lists_churn``
      - Entities that appear and vanish; a peer id that collides with a local one
    * - ``test_role_lists_aggregation``

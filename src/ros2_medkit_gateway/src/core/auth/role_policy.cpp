@@ -119,6 +119,34 @@ std::string normalize_resource(const std::string & value) {
   return value.substr(first, last - first + 1);
 }
 
+// A data id may carry a member prefix, `member:topic`. A topic name holds no `:`, so the
+// first one is the separator, and the topic half is compared like a bare id.
+std::string normalize_data_resource(const std::string & value) {
+  const size_t colon = value.find(':');
+  if (colon == std::string::npos) {
+    return normalize_resource(value);
+  }
+  return value.substr(0, colon + 1) + normalize_resource(value.substr(colon + 1));
+}
+
+// Capture groups of a route pattern, in order.
+std::vector<std::string> capture_groups(const std::string & regex) {
+  std::vector<std::string> groups;
+  for (size_t i = 0; i < regex.size(); ++i) {
+    if (regex[i] == '\\') {
+      ++i;
+    } else if (regex[i] == '(' && (i + 1 >= regex.size() || regex[i + 1] != '?')) {
+      const size_t close = regex.find(')', i);
+      if (close == std::string::npos) {
+        break;
+      }
+      groups.push_back(regex.substr(i + 1, close - i - 1));
+      i = close;
+    }
+  }
+  return groups;
+}
+
 bool all_wildcard(std::string_view pattern) {
   return !pattern.empty() && pattern.find_first_not_of('*') == std::string_view::npos;
 }
@@ -228,6 +256,7 @@ RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const En
       }
     }
     shape.templ.min_role = shape.route.min_role;
+    const auto groups = capture_groups(shape.route.regex_path);
     const std::string & path = shape.route.openapi_path;
 
     if (path == "/{entity_path}/docs") {
@@ -257,6 +286,7 @@ RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const En
           shape.has_resource = true;
           if (is_param(segments[3])) {
             shape.resource_param = param_name(segments[3]);
+            shape.resource_single = group_is_single_segment(shape, groups);
           } else {
             shape.resource_literal = segments[3];
           }
@@ -272,6 +302,7 @@ RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const En
         shape.has_resource = true;
         if (is_param(segments[1])) {
           shape.resource_param = param_name(segments[1]);
+          shape.resource_single = group_is_single_segment(shape, groups);
         } else {
           shape.resource_literal = segments[1];
         }
@@ -314,6 +345,16 @@ void RolePolicy::assign_read_levels() {
       shape.templ.read_min_role = reader->route.min_role;
     }
   }
+}
+
+// The router captures the resource parameter as one path segment.
+bool RolePolicy::group_is_single_segment(const Shape & shape, const std::vector<std::string> & groups) {
+  for (size_t i = 0; i < shape.params.size() && i < groups.size(); ++i) {
+    if (shape.params[i] == shape.resource_param) {
+      return groups[i] == "[^/]+";
+    }
+  }
+  return false;
 }
 
 bool RolePolicy::hide_inaccessible() const {
@@ -393,8 +434,8 @@ Address RolePolicy::classify_inner(std::string_view method, std::string_view pat
       address.entity_id = captured(shape.entity_param);
     }
     if (shape.has_resource && (address.kind == AddressKind::kEntity || address.kind == AddressKind::kGlobal)) {
-      address.resource_id =
-          normalize_resource(shape.resource_param.empty() ? shape.resource_literal : captured(shape.resource_param));
+      const std::string raw = shape.resource_param.empty() ? shape.resource_literal : captured(shape.resource_param);
+      address.resource_id = address.family == "data" ? normalize_data_resource(raw) : normalize_resource(raw);
     }
     return address;
   }
@@ -407,7 +448,7 @@ bool RolePolicy::covers(const Entry & entry, const Address & address, const Cont
       return true;
     case EntryKind::kGlobal:
       return address.kind == AddressKind::kGlobal && address.family == entry.family &&
-             (!entry.has_resource || wildcard_match(entry.resource, address.resource_id));
+             (!entry.has_resource || covers_resource(entry, address));
     case EntryKind::kEntityFamily: {
       if (address.kind != AddressKind::kEntity) {
         return false;
@@ -417,12 +458,17 @@ bool RolePolicy::covers(const Entry & entry, const Address & address, const Cont
       }
       const bool type_ok = entry.type == "**" || type_matches(entry.type, address.entity_type);
       const bool id_ok = entry.type == "**" || wildcard_match(entry.id, address.entity_id);
-      return type_ok && id_ok && (!entry.has_resource || wildcard_match(entry.resource, address.resource_id));
+      return type_ok && id_ok && (!entry.has_resource || covers_resource(entry, address));
     }
     case EntryKind::kEntityWhole:
       return covers_whole_entity(entry, address, ctx);
   }
   return false;
+}
+
+// A resource entry covers one resource and its sub-routes; the collection has no resource ID.
+bool RolePolicy::covers_resource(const Entry & entry, const Address & address) {
+  return !address.resource_id.empty() && wildcard_match(entry.resource, address.resource_id);
 }
 
 // A whole-entity entry covers the entity, its landed families and every entity below it.
@@ -520,20 +566,43 @@ bool RolePolicy::allows(UserRole role, std::string_view method, const Address & 
   return method == "GET" || !narrowed(role) || grants_cover(role, "GET", address, ctx);
 }
 
+// The route has a resource position and, when that position is a literal, the entry can match it.
+bool RolePolicy::names_resource(const Entry & entry, const Shape & shape) {
+  if (!shape.has_resource) {
+    return false;
+  }
+  if (shape.resource_param.empty()) {
+    return wildcard_match(entry.resource, shape.resource_literal);
+  }
+  const bool slash_in_single_segment = shape.resource_single && entry.resource.find('/') != std::string::npos;
+  return !slash_in_single_segment;
+}
+
+// The resource a write entry can reach on this route, as a pattern.
+std::string RolePolicy::reached_resource(const Entry & entry, const Shape & shape) {
+  if (!shape.has_resource) {
+    return std::string();
+  }
+  if (shape.resource_param.empty()) {
+    return shape.resource_literal;
+  }
+  return entry.has_resource ? entry.resource : std::string();
+}
+
 bool RolePolicy::can_reach(const Entry & entry, const Shape & shape) const {
   switch (entry.kind) {
     case EntryKind::kAll:
       return true;
     case EntryKind::kGlobal:
       return shape.templ.kind == AddressKind::kGlobal && shape.templ.family == entry.family &&
-             (!entry.has_resource || shape.has_resource);
+             (!entry.has_resource || names_resource(entry, shape));
     case EntryKind::kEntityFamily:
       if (entry.family == "docs") {
-        return shape.docs_subtree;
+        return shape.docs_subtree && !entry.has_resource;
       }
       return shape.templ.kind == AddressKind::kEntity && shape.templ.family == entry.family &&
              (entry.type == "**" || entry.type == "*" || entry.type == shape.templ.entity_type) &&
-             (!entry.has_resource || shape.has_resource);
+             (!entry.has_resource || names_resource(entry, shape));
     case EntryKind::kEntityWhole:
       return ((shape.templ.kind == AddressKind::kEntity &&
                (shape.templ.family.empty() || contains(kLandedEntityFamilies, shape.templ.family))) ||
@@ -580,6 +649,9 @@ RolePolicy::Entry RolePolicy::parse_entry(const std::string & param, const std::
     if (segments.size() > family_index + 1) {
       entry.has_resource = true;
       entry.resource = join_from(segments, family_index + 1);
+      if (entry.family == "data") {
+        entry.resource = normalize_data_resource(entry.resource);
+      }
     }
   };
 
@@ -728,9 +800,9 @@ void RolePolicy::check(const Environment & env) {
       case EntryKind::kEntityWhole:
         return true;
       case EntryKind::kGlobal:
-        return contains(kLandedGlobalFamilies, entry.family) && !entry.has_resource;
+        return contains(kLandedGlobalFamilies, entry.family);
       case EntryKind::kEntityFamily:
-        return contains(kLandedEntityFamilies, entry.family) && !entry.has_resource;
+        return contains(kLandedEntityFamilies, entry.family);
     }
     return false;
   };
@@ -760,6 +832,7 @@ void RolePolicy::check(const Environment & env) {
           }
           Address reached = shape.templ;
           reached.entity_id = entry.kind == EntryKind::kAll || entry.type == "**" ? "*" : entry.id;
+          reached.resource_id = reached_resource(entry, shape);
           if (!grants_cover(role, "GET", reached, startup_ctx)) {
             fail_entry(param_label(role, method), entry.text, kWiderThanRead,
                        "it reaches " + std::string(method) + " " + shape.route.openapi_path +
@@ -786,6 +859,7 @@ void RolePolicy::check(const Environment & env) {
               }
               Address reached = shape.templ;
               reached.entity_id = entry.id;
+              reached.resource_id = reached_resource(entry, shape);
               if (!grants_cover(role, "GET", reached, below_ctx)) {
                 fail_entry(param_label(role, method), entry.text, kWiderThanRead,
                            "it reaches " + std::string(method) + " " + shape.route.openapi_path +
@@ -840,7 +914,7 @@ void RolePolicy::check(const Environment & env) {
       for (const auto & entry : list_of(role, method).entries) {
         if (!supported(entry)) {
           fail_entry(param_label(role, method), entry.text, kNotSupported,
-                     "an entry may not name a resource inside a family or a family that is not open to lists");
+                     "an entry may not name a family that is not open to lists");
         }
       }
     }
