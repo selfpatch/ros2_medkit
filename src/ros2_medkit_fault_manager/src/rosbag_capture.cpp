@@ -1819,6 +1819,11 @@ size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
 }
 
 std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_path) const {
+  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording path '%s' no longer names the writer-bound directory",
+                bag_path.c_str());
+    return std::nullopt;
+  }
   size_t total_size = 0;
 
   try {
@@ -1843,7 +1848,7 @@ std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_pa
     return std::nullopt;
   }
 
-  return total_size;
+  return retention_worker_->matches_remembered_directory(bag_path) ? std::optional<size_t>(total_size) : std::nullopt;
 }
 
 int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_msg_wall_ns, int64_t now_steady_ns,
@@ -1870,6 +1875,10 @@ int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_ms
 }
 
 void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created_at_ns) {
+  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "No manifest written for displaced recording '%s'", bag_path.c_str());
+    return;
+  }
   try {
     if (const auto error = core::write_recording_manifest(bag_path, created_at_ns)) {
       RCLCPP_WARN(node_->get_logger(), "No manifest written for recording '%s': %s", bag_path.c_str(), error->c_str());
@@ -1885,6 +1894,11 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
   const auto pending_row = rows.empty() ? pending_fallback : rows.front();
+  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced before metadata publication", bag_path.c_str());
+    discard_partial_recording(bag_path, pending_row.fault_code);
+    return false;
+  }
   // The startup inventory check can run during recovery or an early discard.
   // Register this newly captured directory before either path can write a row.
   retention_->track_new_recording(pending_row);

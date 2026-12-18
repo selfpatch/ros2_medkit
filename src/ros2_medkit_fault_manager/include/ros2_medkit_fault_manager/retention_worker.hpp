@@ -86,6 +86,12 @@ class RetentionWorker {
   void remember_directory(const std::string & path, bool opened_for_capture = false);
   /// Whether this worker has observed and bound the directory at this path.
   bool has_remembered_directory(const std::string & path) const;
+  /// True only when the public name still resolves to the directory bound when the writer opened it.
+  bool matches_remembered_directory(const std::string & path) const;
+  /// A capture on a root already known unavailable at startup cannot claim it as the original volume.
+  void set_capture_root_authoritative(bool authoritative);
+  /// A captured directory under this root is currently hidden by a different parent directory.
+  bool has_displaced_capture(const std::string & storage_root) const;
   /// Retire a cached identity only when the path no longer resolves to that directory.
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
@@ -158,6 +164,13 @@ class RetentionWorker {
   std::set<std::pair<std::string, std::string>> active_retries_;
   std::unordered_set<std::string> journal_roots_;
   std::unordered_map<std::string, std::string> live_directories_;
+  struct CaptureRoot {
+    std::string identity;
+    int fd;
+    bool authoritative;
+  };
+  std::unordered_map<std::string, std::vector<CaptureRoot>> capture_roots_;
+  bool capture_root_authoritative_{true};
   std::mutex journal_mutex_;
   std::mutex isolation_mutex_;
   std::optional<std::string> journal_owner_id_;

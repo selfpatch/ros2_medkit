@@ -1559,13 +1559,25 @@ void FaultManagerNode::check_rosbag_storage_at_startup() {
           }
         }
       }
-      // A check that finds no marker and no recorded directory arms it.
-      if (store_marker_pending_.exchange(false)) {
-        write_store_marker(pending_store_id_);
+      // The first writer may have opened on a volume which vanished before
+      // this hook ran. A later bag on the bare mount point must not claim the
+      // missing volume's marker while that first capture is still unresolved.
+      if (store_marker_pending_.load() && !retention_worker_->has_displaced_capture(rosbag_storage_path_) &&
+          std::any_of(stored.begin(), stored.end(), [this](const RosbagFileInfo & row) {
+            return retention_worker_->matches_remembered_directory(row.file_path);
+          })) {
+        if (store_marker_pending_.exchange(false)) {
+          write_store_marker(pending_store_id_);
+        }
       }
     });
   }
-  if (run_rosbag_storage_check(true)) {
+  const bool checked = run_rosbag_storage_check(true);
+  // Captures made while an older store is absent belong to the bare mount
+  // point. Its eventual replacement by the original disk must not hold that
+  // disk's recovery behind a displaced-capture guard.
+  retention_worker_->set_capture_root_authoritative(checked && !storage_unavailable_);
+  if (checked) {
     storage_check_finished();
   } else {
     storage_check_pending_ = true;
@@ -1588,6 +1600,7 @@ void FaultManagerNode::retry_rosbag_storage_check() {
   if (!storage_check_pending_ || !run_rosbag_storage_check(false)) {
     return;
   }
+  retention_worker_->set_capture_root_authoritative(!storage_unavailable_);
   storage_check_finished();
   storage_check_pending_ = false;
   RCLCPP_INFO(get_logger(), "Rosbag storage check ran: the storage answers again");

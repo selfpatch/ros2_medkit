@@ -1889,6 +1889,7 @@ TEST_F(RosbagCaptureIntegrationTest, ClosedPostRollOnUnavailableVolumeKeepsCharg
   // The fault manager's startup inventory passes persisted pending rows to a
   // fresh retention worker after the original storage directory returns.
   RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
+  ASSERT_TRUE(restarted.recover_unstored(temp_dir_.string()));
   for (const auto & row : gated.get_pending_rosbag_removals()) {
     restarted.remove_recording({row.file_path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
                                 row.removal_progress});
@@ -1898,6 +1899,64 @@ TEST_F(RosbagCaptureIntegrationTest, ClosedPostRollOnUnavailableVolumeKeepsCharg
   EXPECT_TRUE(std::none_of(remaining.begin(), remaining.end(), [&](const auto & row) {
     return row.file_path == second_path.string();
   })) << "the returned original volume should permit cleanup";
+}
+
+TEST_F(RosbagCaptureIntegrationTest, ClosedPostRollRejectsReplacementDirectoryOnBareMount) {
+  GatedMetadataStorage gated;
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), &gated, config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/replacement_volume_probe");
+  capture.on_fault_confirmed("FIRST_STORED");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!gated.wait_entered(std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(gated.wait_entered(std::chrono::seconds(1)));
+  fill_buffer("/replacement_volume_probe");
+  capture.on_fault_confirmed("SECOND_REPLACED");
+  spin_for(std::chrono::milliseconds(700));
+  std::filesystem::path second_path;
+  for (const auto & entry : std::filesystem::directory_iterator(temp_dir_)) {
+    if (entry.is_directory() && entry.path().filename().string().find("SECOND_REPLACED") != std::string::npos) {
+      second_path = entry.path();
+      break;
+    }
+  }
+  if (second_path.empty()) {
+    gated.release();
+    FAIL() << "the second post-roll writer did not create its bag";
+  }
+  ASSERT_TRUE(std::filesystem::exists(second_path / "metadata.yaml"));
+  const auto hidden_root = temp_dir_.string() + ".unmounted";
+  std::filesystem::rename(temp_dir_, hidden_root);
+  std::filesystem::create_directory(temp_dir_);
+  std::filesystem::create_directory(second_path);
+  const auto sentinel = second_path / "replacement";
+  std::ofstream(sentinel) << "keep";
+  gated.release();
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(gated.get_rosbag_file("SECOND_REPLACED").has_value());
+  EXPECT_TRUE(std::filesystem::exists(sentinel));
+  const auto pending = gated.get_pending_rosbag_removals();
+  const auto charged = std::find_if(pending.begin(), pending.end(), [&](const auto & row) {
+    return row.file_path == second_path.string();
+  });
+  EXPECT_NE(charged, pending.end());
+  if (charged != pending.end()) {
+    EXPECT_GE(charged->size_bytes, 50u * 1024u * 1024u);
+  }
+  capture.stop();
+  std::filesystem::remove_all(temp_dir_);
+  std::filesystem::rename(hidden_root, temp_dir_);
+  RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
+  ASSERT_TRUE(restarted.recover_unstored(temp_dir_.string()));
+  for (const auto & row : gated.get_pending_rosbag_removals()) {
+    restarted.remove_recording({row.file_path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+                                row.removal_progress});
+  }
+  EXPECT_FALSE(std::filesystem::exists(second_path));
 }
 
 TEST_F(RosbagCaptureIntegrationTest, CapLoserDoesNotUnlinkAReplacementDirectory) {

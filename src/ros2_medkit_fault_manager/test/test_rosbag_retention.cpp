@@ -203,6 +203,23 @@ class RecoveringUnstoredStorage : public InMemoryFaultStorage {
   bool fail_missing{false};
 };
 
+class UncertainPendingStorage : public InMemoryFaultStorage {
+ public:
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (armed && !changes.pending_insert.empty()) {
+      armed = false;
+      if (committed) {
+        InMemoryFaultStorage::apply_rosbag_changes(changes);
+      }
+      throw ros2_medkit_fault_manager::RosbagCommitInDoubt("pending commit reply lost");
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  bool armed{true};
+  bool committed{false};
+};
+
 class CountingPendingStorage : public InMemoryFaultStorage {
  public:
   std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override {
@@ -1512,8 +1529,7 @@ TEST_F(RosbagRetentionStore, PartialWriterCleanupKeepsItsPendingChargeAcrossRest
 
   storage.fail_progress = false;
   RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-  EXPECT_TRUE(
-      restarted.remove_recording({path, row.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
   EXPECT_FALSE(std::filesystem::exists(path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
@@ -1911,6 +1927,48 @@ TEST_F(RosbagRetentionStore, RestoredJournalFinalizesCompletedRetryBeforeQuotaAd
   const auto outcome = retention.store({incoming});
   EXPECT_EQ(outcome.result, StoreResult::kStored);
   EXPECT_TRUE(outcome.unlink_paths.empty()) << "stale journal charge evicted a healthy recording";
+}
+
+TEST_F(RosbagRetentionStore, MissingUnemptiedJournalRetainsItsOriginalDirectory) {
+  RecoveringUnstoredStorage storage;
+  const auto path = (dir_ / "unemptied_journal_missing").string();
+  const auto saved = path + ".saved";
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "keep";
+  RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  first.remember_directory(path, true);
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(first, unstored_row(path, "UNEMPTIED")));
+  std::filesystem::rename(path, saved);
+  EXPECT_FALSE(first.recover_unstored(dir_.string()));
+  EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix));
+  std::filesystem::rename(saved, path);
+  storage.fail_stage = false;
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, UncertainPendingCommitHasRestartRecoveryOwner) {
+  for (const bool committed : {false, true}) {
+    UncertainPendingStorage storage;
+    storage.committed = committed;
+    const auto path = (dir_ / (committed ? "uncertain_committed" : "uncertain_aborted")).string();
+    std::filesystem::create_directory(path);
+    std::ofstream(std::filesystem::path(path) / "old") << "keep";
+    {
+      RetentionWorker first(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+      first.remember_directory(path, true);
+      EXPECT_EQ(first.discard_unstored_recording(unstored_row(path, "UNCERTAIN"), RemovalReason::kRetry),
+                RetentionWorker::UnstoredRemoval::kInDoubt);
+    }
+    EXPECT_TRUE(std::filesystem::exists(path + RetentionWorker::kUnstoredJournalSuffix))
+        << "uncertain COMMIT needs a durable owner before restart";
+    RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    EXPECT_TRUE(restarted.recover_unstored(dir_.string()));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+  }
 }
 
 TEST_F(RosbagRetentionStore, SuccessfulJournalRecoveryFinalizesChargeBeforeNextCapture) {

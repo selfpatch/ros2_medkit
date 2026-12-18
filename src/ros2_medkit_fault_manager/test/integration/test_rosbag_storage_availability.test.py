@@ -849,6 +849,38 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.stored_rows(), [('FIRST', first)])
             self.assertEqual(self.storage_fault_statuses(), [])
 
+    def test_first_partial_postroll_on_hidden_volume_does_not_mark_bare_mount(self):
+        """A first writer on the disk must not mark its bare mount point after it disappears."""
+        os.mkdir(self.storage)
+        original_bag = None
+        with self.fm_run(**{'snapshots.rosbag.duration_after_sec': 3.0}) as fm:
+            self.assertEqual(store_markers(self.storage), [])
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FIRST_PARTIAL').accepted)
+            self.assertIsNotNone(
+                fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
+                fm.output()[-3000:])
+            bags = [name for name in os.listdir(self.storage) if 'fault_FIRST_PARTIAL_' in name]
+            self.assertEqual(len(bags), 1, bags)
+            original_bag = os.path.join(self.storage, bags[0])
+            self.unmount()
+            os.mkdir(self.storage)
+            self.assertIsNotNone(
+                fm.wait_line('cannot be measured and is staged for removal', since=mark),
+                fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('awaits durable removal', since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(store_markers(self.storage), [], fm.output()[-3000:])
+        self.assertTrue(os.path.isdir(os.path.join(
+            self.unmounted, os.path.basename(original_bag))))
+        shutil.rmtree(self.storage)
+        self.mount()
+        with self.fm_run() as fm:
+            self.assertIsNone(fm.proc.poll(), fm.output()[-3000:])
+            self.assertTrue(poll(lambda: not os.path.exists(original_bag)), fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
+
     def new_scratch_in(self, parent):
         """Start a fresh database file and bag directory under `parent`."""
         tmp = tempfile.mkdtemp(prefix='rosbag_pin_', dir=parent)

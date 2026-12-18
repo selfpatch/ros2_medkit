@@ -835,9 +835,22 @@ void RetentionWorker::remember_directory(const std::string & path, bool opened_f
     const auto name = root.filename().string();
     struct stat entry {};
     if (::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(entry.st_mode)) {
-      const auto id = directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str());
+      const auto parent_id = directory_id(parent.fd());
+      const auto id = parent_id + "/" + directory_id(entry, parent.fd(), name.c_str());
       std::lock_guard<std::mutex> lock(mutex_);
       if (opened_for_capture) {
+        const auto key = root.parent_path().string();
+        auto & roots = capture_roots_[key];
+        const auto known_root = std::find_if(roots.begin(), roots.end(), [&](const CaptureRoot & captured) {
+          return captured.identity == parent_id;
+        });
+        if (known_root == roots.end()) {
+          const int held = ::dup(parent.fd());
+          check(held);
+          roots.push_back(CaptureRoot{parent_id, held, capture_root_authoritative_});
+        } else if (capture_root_authoritative_) {
+          known_root->authoritative = true;
+        }
         live_directories_.insert_or_assign(path, id);
       } else {
         live_directories_.emplace(path, id);
@@ -851,6 +864,55 @@ void RetentionWorker::remember_directory(const std::string & path, bool opened_f
 bool RetentionWorker::has_remembered_directory(const std::string & path) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return live_directories_.find(path) != live_directories_.end();
+}
+
+bool RetentionWorker::matches_remembered_directory(const std::string & path) const {
+  std::string expected;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(path);
+    if (known == live_directories_.end()) {
+      return false;
+    }
+    expected = known->second;
+  }
+  try {
+    const auto root = recording_path(path);
+    const StorageDirectory parent(root.parent_path());
+    const auto name = root.filename().string();
+    struct stat entry {};
+    return ::fstatat(parent.fd(), name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(entry.st_mode) &&
+           directory_id(parent.fd()) + "/" + directory_id(entry, parent.fd(), name.c_str()) == expected;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+void RetentionWorker::set_capture_root_authoritative(bool authoritative) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  capture_root_authoritative_ = authoritative;
+}
+
+bool RetentionWorker::has_displaced_capture(const std::string & storage_root) const {
+  std::string current_parent;
+  const auto root_path = recording_path(storage_root).string();
+  try {
+    const StorageDirectory parent(root_path);
+    current_parent = directory_id(parent.fd());
+  } catch (const std::exception &) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = capture_roots_.find(root_path);
+    return known != capture_roots_.end() &&
+           std::any_of(known->second.begin(), known->second.end(), [](const CaptureRoot & captured) {
+             return captured.authoritative;
+           });
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto known = capture_roots_.find(root_path);
+  return known != capture_roots_.end() &&
+         std::any_of(known->second.begin(), known->second.end(), [&](const CaptureRoot & captured) {
+           return captured.authoritative && captured.identity != current_parent;
+         });
 }
 
 void RetentionWorker::forget_directory(const std::string & path) {
@@ -946,8 +1008,40 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
     return false;
   }
   const auto marker = unstored_journal_path(row.file_path);
-  const auto temporary = marker.parent_path() / (".ros2_medkit_unstored_tmp_" + random_owner_id());
+  const auto marker_name = marker.filename().string();
+  const auto temporary_name = ".ros2_medkit_unstored_tmp_" + random_owner_id();
   try {
+    // Keep the parent opened by the writer. A volume can disappear from its
+    // public mount path before an uncertain database commit; a journal written
+    // through this descriptor remains on the original volume for recovery.
+    int parent_fd = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto roots = capture_roots_.find(marker.parent_path().string());
+      if (roots != capture_roots_.end()) {
+        for (const auto & captured : roots->second) {
+          if (expected_id.rfind(captured.identity + "/", 0) != 0) {
+            continue;
+          }
+          parent_fd = ::openat(captured.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          if (parent_fd < 0) {
+            parent_fd = ::dup(captured.fd);
+          }
+          break;
+        }
+      }
+    }
+    if (parent_fd < 0) {
+      parent_fd = ::open(marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (parent_fd < 0) {
+        const StorageDirectory searchable(marker.parent_path());
+        parent_fd = ::dup(searchable.fd());
+      }
+    }
+    File parent(parent_fd);
+    if (expected_id.rfind(directory_id(parent.fd()) + "/", 0) != 0) {
+      throw std::runtime_error("writer-bound recording parent changed before journal publication");
+    }
     if (!journal_owner_id_) {
       journal_owner_id_ = journal_owner(*storage_);
     }
@@ -962,25 +1056,26 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
                                      {"created_at_ns", row.created_at_ns},
                                      {"directory_id", expected_id},
                                      {"owner_id", owner}};
-    File file(::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
-    check(::flock(file.fd(), LOCK_EX));
-    write_all(file.fd(), contents.dump());
-    check(::fsync(file.fd()));
-    // A hard link publishes a fully synced inode without replacing a previous
-    // journal. An interrupted or short write leaves only an unpublished temp.
-    check(::linkat(AT_FDCWD, temporary.c_str(), AT_FDCWD, marker.c_str(), 0));
-    // The marker is now visible. A parent fsync can fail while it exists; keep
-    // an idle recovery job even though this call must refuse to discard.
-    schedule_journal_retry(marker.parent_path().string());
-    sync_parent(marker);
-    held_fd = ::dup(file.fd());
-    check(held_fd);
-    std::error_code cleanup_error;
-    std::filesystem::remove(temporary, cleanup_error);
+    try {
+      File file(
+          ::openat(parent.fd(), temporary_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+      check(::flock(file.fd(), LOCK_EX));
+      write_all(file.fd(), contents.dump());
+      check(::fsync(file.fd()));
+      // A hard link publishes a fully synced inode without replacing a previous
+      // journal. An interrupted or short write leaves only an unpublished temp.
+      check(::linkat(parent.fd(), temporary_name.c_str(), parent.fd(), marker_name.c_str(), 0));
+      schedule_journal_retry(marker.parent_path().string());
+      check(::fsync(parent.fd()));
+      held_fd = ::dup(file.fd());
+      check(held_fd);
+    } catch (...) {
+      ::unlinkat(parent.fd(), temporary_name.c_str(), 0);
+      throw;
+    }
+    ::unlinkat(parent.fd(), temporary_name.c_str(), 0);
     return true;
   } catch (const std::exception & e) {
-    std::error_code cleanup_error;
-    std::filesystem::remove(temporary, cleanup_error);
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot journal unstored recording '%s': %s",
                row.file_path.c_str(), e.what());
     return false;
@@ -1008,6 +1103,12 @@ RetentionWorker::UnstoredDiscardResult RetentionWorker::journal_and_discard_unst
 
 RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(const RosbagFileInfo & row,
                                                                              core::RemovalReason reason) {
+  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
+  int held_fd = -1;
+  if (!journal_unstored_locked(row, held_fd)) {
+    return UnstoredRemoval::kInDoubt;
+  }
+  File journal_lease(held_fd);
   RosbagFileInfo bound = row;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1023,6 +1124,11 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
     const auto applied = storage_->apply_rosbag_changes(changes);
     if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), row.file_path) ==
         applied.orphaned_paths.end()) {
+      try {
+        remove_unstored_journal(row.file_path);
+      } catch (const std::exception &) {
+        // Recovery will inspect the conflicting live row before any unlink.
+      }
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
                  "Recording '%s' was not staged for removal: another live row owns its path", row.file_path.c_str());
       return UnstoredRemoval::kInDoubt;
@@ -1034,18 +1140,37 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Could not stage recording '%s' for removal: %s",
                row.file_path.c_str(), e.what());
-    const auto discarded = journal_and_discard_unstored(row);
-    if (discarded == UnstoredDiscardResult::kRemoved) {
+    if (discard_recording_locked(row.file_path)) {
+      try {
+        remove_unstored_journal(row.file_path);
+      } catch (const std::exception & cleanup_error) {
+        core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
+                   row.file_path.c_str(), cleanup_error.what());
+      }
       return UnstoredRemoval::kRemoved;
     }
-    if (discarded == UnstoredDiscardResult::kDiscardFailed) {
-      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
-                 "Recording '%s' awaits journal recovery after a failed discard", row.file_path.c_str());
-    }
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+               "Recording '%s' awaits journal recovery after a failed discard", row.file_path.c_str());
     return UnstoredRemoval::kInDoubt;
   }
   core::FreedRecording removal{row.file_path, row.recording_id, reason, bound.removal_progress};
-  return remove_recording(removal, false) ? UnstoredRemoval::kRemoved : UnstoredRemoval::kPending;
+  if (!remove_recording(removal, false)) {
+    return UnstoredRemoval::kPending;
+  }
+  try {
+    remove_unstored_journal(row.file_path);
+    for (const auto & current : storage_->get_pending_rosbag_removals()) {
+      if (current.file_path == row.file_path) {
+        finish_removal(
+            {current.file_path, current.recording_id, core::RemovalReason::kRetry, current.removal_progress});
+        break;
+      }
+    }
+  } catch (const std::exception & e) {
+    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
+               row.file_path.c_str(), e.what());
+  }
+  return UnstoredRemoval::kRemoved;
 }
 
 bool RetentionWorker::prepare_journal_owner() {
@@ -1073,7 +1198,10 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
   if (!std::filesystem::exists(root_path, ec)) {
     return !ec;
   }
-  bool all_charged = true;
+  // A journal written through a writer-held descriptor may still be on a
+  // volume hidden behind this public path. Keep the retry armed until that
+  // exact parent returns, even if the bare mount point has no markers to scan.
+  bool all_charged = !has_displaced_capture(root_path);
   bool marker_cleanup_pending = false;
   for (std::filesystem::directory_iterator it(root_path, ec), end; !ec && it != end; it.increment(ec)) {
     const auto marker = it->path();
@@ -1137,6 +1265,18 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           throw std::system_error(errno, std::generic_category());
         }
         if (!isolated) {
+          const auto pending_before_cleanup = storage_->get_pending_rosbag_removals();
+          const bool completed_pending = std::any_of(
+              pending_before_cleanup.begin(), pending_before_cleanup.end(), [&](const RosbagFileInfo & current) {
+                return current.file_path == journal.row.file_path &&
+                       current.removal_progress == "empty:" + journal.directory_id;
+              });
+          if (!journal.emptied && !completed_pending) {
+            // A missing public name can be a temporarily hidden mount. The
+            // journal still owns the original directory and its charge.
+            all_charged = false;
+            continue;
+          }
           // The original path is gone and no durable isolation owns it.
           try {
             remove_unstored_journal(journal.row.file_path);
@@ -1357,6 +1497,12 @@ RetentionWorker::~RetentionWorker() {
   try {
     drain_and_stop();
   } catch (...) {
+  }
+  for (const auto & [root, captures] : capture_roots_) {
+    (void)root;
+    for (const auto & capture : captures) {
+      ::close(capture.fd);
+    }
   }
 }
 

@@ -48,6 +48,7 @@ from rosbag_fm_harness import (  # noqa: E402
 
 # The store transaction is the one that sends this statement, as a Parse or a Query message.
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
+PENDING_INSERT_STATEMENT = b'removal_pending) VALUES'
 # The transaction that forgets one missing directory's links.
 FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2'
 # The transaction that removes links one by one, as DeleteRosbag does.
@@ -326,6 +327,47 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
                          fm.output()[-3000:])
         self.assertEqual(fm.count_lines(rf'Bag file created: {escaped}', since=mark), 0,
                          fm.output()[-3000:])
+
+    def check_uncertain_partial_recovers(self, mode):
+        """Cut the pending insert of a real partial bag, then restart on the same PostgreSQL DB."""
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.duration_after_sec': 1.0}) as fm:
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('PARTIAL_PENDING').accepted)
+            self.assertIsNotNone(fm.wait_line(
+                r'Recording [\d.]+s more after fault confirmation', since=mark),
+                                 fm.output()[-3000:])
+            bags = [name for name in os.listdir(self.storage) if 'fault_PARTIAL_PENDING_' in name]
+            self.assertEqual(len(bags), 1, bags)
+            path = os.path.join(self.storage, bags[0])
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as stream:
+                stream.write(b'keep')
+            os.chmod(child, 0)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+            self.proxy.arm(mode, PENDING_INSERT_STATEMENT)
+            self.assertIsNotNone(fm.wait_line(
+                'cannot be measured and is staged for removal', since=mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(
+                'pending-removal commit outcome is unknown', since=mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(os.path.isfile(path + '.ros2_medkit_unstored'), fm.output()[-3000:])
+        os.chmod(child, 0o755)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: not os.path.exists(path)), fm.output()[-3000:])
+            self.assertEqual(self._query(
+                'SELECT file_path FROM rosbag_files WHERE file_path = %s', path), [])
+            self.assertFalse(os.path.exists(path + '.ros2_medkit_unstored'))
+
+    def test_partial_pending_commit_cut_after_commit_recovers_on_restart(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.COMMITTED)
+
+    def test_partial_pending_commit_cut_before_commit_recovers_on_restart(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.ABORTED)
 
     def test_commit_cut_after_the_server_committed_keeps_the_recording(self):
         with self.fm_run() as fm:
