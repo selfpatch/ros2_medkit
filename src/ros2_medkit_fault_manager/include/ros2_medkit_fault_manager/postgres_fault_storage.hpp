@@ -103,7 +103,6 @@ class PgFaultStorage : public FaultStorage {
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
-  std::set<std::string> ambiguous_rosbag_recording_ids() const override;
   size_t get_total_rosbag_storage_bytes() const override;
   RosbagInventory rosbag_inventory() const override;
   std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;

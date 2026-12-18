@@ -1281,9 +1281,10 @@ started: one INFO line names the floor, and the ring buffer stays for the next f
 estimate of the open-time check below is unchanged.
 
 A failed read of the free space logs one WARN, and that pass or check skips the floor. A storage
-failure during a pass logs one WARN and stops the pass with no directory removed; a removal whose
-commit outcome is unknown logs one WARN, leaves the directory and stops the pass. Each of these ends the
-pass with that one WARN. A removal that fails although the permission check passed (``EBUSY``, a
+failure before an unlink stops the pass and leaves that candidate's directory untouched. A removal whose
+commit outcome is unknown leaves that directory untouched and stops the pass. A failure to finalize
+the pending rows after a successful unlink stops the pass after it remeasures the freed space; earlier
+directories removed in the pass remain removed. A removal that fails although the permission check passed (``EBUSY``, a
 subdirectory without write permission inside the recording) logs ``Failed to remove recording
 '<path>' (min_free_disk_mb): <error>`` once per attempt. The pass measures again in case
 some files were removed. If it is still below the floor, it tries the next eligible recording.
@@ -1471,8 +1472,10 @@ fault manager runs, for example through the gateway:
 
 - A failure in the job logs WARN lines: a failing age or floor pass logs its own WARN, as in the
   periodic job, and the change then logs one summary WARN. A floor pass fails on a storage failure
-  or a failed measurement; a directory it could not remove, and a measurement that did not rise, end
-  it without a failure. The summary WARN reads ``Rosbag retention change not applied:
+  or a failed measurement. A filesystem removal failure leaves that recording pending and the pass
+  remeasures free space before trying another candidate. A successful unlink with failed database
+  finalization is remeasured, then ends the pass with a failure. A measurement that did not rise ends
+  the pass without a failure. The summary WARN reads ``Rosbag retention change not applied:
   <caps, status actions, sweep, floor> failed: <error>``, the error of a failed storage read for the
   caps and the status actions. The PostgreSQL storage logs its reconnection attempts under its own
   logger, ``postgres_fault_storage``. The parameter keeps its new value. A job compares the rules with

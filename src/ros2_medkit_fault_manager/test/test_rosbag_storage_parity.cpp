@@ -905,15 +905,28 @@ TYPED_TEST(RosbagRetentionParityTest, AmbiguousRecordingIdsRequireDistinctLivePa
   auto linked = first;
   linked.fault_code = "AMBIGUOUS_LINKED";
   auto second = this->row("AMBIGUOUS_B", "second/shared_recording", 2000);
-  seed_rosbag_rows(*this->storage_, {first, linked});
-  EXPECT_TRUE(this->storage_->ambiguous_rosbag_recording_ids().empty()) << "several faults may share one recording";
-  seed_rosbag_rows(*this->storage_, {second});
-  EXPECT_EQ(this->storage_->ambiguous_rosbag_recording_ids(), (std::set<std::string>{"shared_recording"}));
-
+  second.directory_identity = "writer:second";
   this->use_retention(RosbagRetentionLimits{});
-  this->retention_->forget_path(second.file_path);
-  EXPECT_TRUE(this->storage_->ambiguous_rosbag_recording_ids().empty())
-      << "a pending removal cannot make a live recording ambiguous";
+  std::set<std::string> ambiguous;
+  const auto read_ambiguity = [&]() {
+    this->retention_->recording_list_facts({first.file_path}, nullptr, &ambiguous);
+    return ambiguous;
+  };
+  seed_rosbag_rows(*this->storage_, {first, linked});
+  EXPECT_TRUE(read_ambiguity().empty()) << "several faults may share one recording";
+  seed_rosbag_rows(*this->storage_, {second});
+  EXPECT_EQ(read_ambiguity(), (std::set<std::string>{"shared_recording"}));
+
+  RosbagChangeSet pending;
+  pending.remove.push_back({second.fault_code, second.file_path});
+  pending.bound_removals.emplace(second.file_path, second.directory_identity);
+  pending.defer_removal = true;
+  this->storage_->apply_rosbag_changes(pending);
+  const auto held = this->storage_->get_pending_rosbag_removals();
+  ASSERT_EQ(held.size(), 1u);
+  EXPECT_EQ(held.front().file_path, second.file_path);
+  EXPECT_EQ(this->storage_->get_total_rosbag_storage_bytes(), 2048u);
+  EXPECT_TRUE(read_ambiguity().empty()) << "a pending removal cannot make a live recording ambiguous";
 }
 
 TYPED_TEST(RosbagRetentionParityTest, AnUnknownRecordingLooksUpEmptyRatherThanThrowing) {

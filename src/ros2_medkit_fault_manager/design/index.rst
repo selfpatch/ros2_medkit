@@ -719,9 +719,12 @@ hide the original directory. Before the final ``rmdir`` the
 worker saves ``empty:`` followed by the identity (or ``missing:`` with the parent identity
 and a unique token if already absent). A missing-phase retry keeps the pending row
 charged for manual recovery because the original directory cannot be identified.
-It advances its in-memory phase before the database write: a lost commit reply cannot make
-the same process recurse into the directory again. A retry persists the empty phase before
-``rmdir``. From then on it can only remove that empty directory. The worker calls
+For an ordinary pending removal the worker publishes a charged journal before traversing
+children. It marks that journal empty when traversal finishes, before attempting the database
+phase write. A restart can reconcile the completed traversal from the journal even if the
+database rejected ``empty:``; it cannot recurse into children added afterwards. The worker
+also advances its in-memory phase before the database write. A retry persists the empty phase
+before ``rmdir``. From then on it can only remove that empty directory. The worker calls
 ``finish_rosbag_removal`` only once the original directory is gone. It matches pending links
 by path and saved phase, so a delayed database-only retry cannot finalize a newer pending
 recording at a reused path. A failure at this last step retries only the database operation.
@@ -797,7 +800,7 @@ except the quota sweep and ``capture_priorities``:
   stale-row cleanup, so a cleanup that loses the connection does not fail the listing. A failure of
   this read still does. If removal races with the listing, it revalidates both served rows and
   ``unavailable_recording_ids`` against the remaining live links.
-- ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(rows)``: the two halves
+- ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(decision)``: the two halves
   of ``DeleteRosbag``, see below.
 - ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a
   fault, in one hold of the mutex, and the only decision of it. Each decides with the private

@@ -967,6 +967,88 @@ TEST_F(RosbagRetentionStore, ScopedDeleteRefusesAmbiguousSameNamedDirectories) {
   EXPECT_EQ(scoped.rows.front().file_path, second.file_path);
 }
 
+TEST_F(RosbagRetentionStore, ClientDeleteDoesNotRemoveAReplacementRowAtTheSamePath) {
+  InMemoryFaultStorage storage;
+  auto old = row("REPLACED", "client_replaced", 1000);
+  old.directory_identity = "writer:old";
+  storage.report_fault_event("REPLACED", fd::ReportKind::kFailed, kSeverityError, "test", "/node", 1000,
+                             DebounceConfig{});
+  ASSERT_TRUE(storage.clear_fault("REPLACED"));
+  seed_rosbag_rows(storage, {old});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  const auto decision = retention.decide_delete(old.recording_id, {old.fault_code});
+  ASSERT_EQ(decision.result, ros2_medkit_fault_manager::core::DeleteDecision::Result::kDelete);
+
+  RosbagChangeSet remove_old;
+  remove_old.remove.push_back({old.fault_code, old.file_path});
+  storage.apply_rosbag_changes(remove_old);
+  auto replacement = old;
+  replacement.directory_identity = "writer:new";
+  replacement.created_at_ns += 1000;
+  seed_rosbag_rows(storage, {replacement});
+
+  const auto outcome = retention.delete_recording(decision);
+  EXPECT_EQ(outcome.result, ros2_medkit_fault_manager::core::DeleteOutcome::Result::kNotFound);
+  const auto kept = storage.get_rosbag_file("REPLACED");
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_EQ(kept->directory_identity, replacement.directory_identity);
+}
+
+TEST_F(RosbagRetentionStore, ClientDeleteDoesNotRemoveAReplacementDirectoryAtTheSamePath) {
+  InMemoryFaultStorage storage;
+  auto old = row("REPLACED", "client_directory", 1000);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(old.file_path));
+  const auto identity = worker.remembered_directory_id(old.file_path);
+  ASSERT_TRUE(identity.has_value());
+  old.directory_identity = *identity;
+  storage.report_fault_event("REPLACED", fd::ReportKind::kFailed, kSeverityError, "test", "/node", 1000,
+                             DebounceConfig{});
+  ASSERT_TRUE(storage.clear_fault("REPLACED"));
+  seed_rosbag_rows(storage, {old});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  const auto decision = retention.decide_delete(old.recording_id, {old.fault_code});
+  ASSERT_EQ(decision.result, ros2_medkit_fault_manager::core::DeleteDecision::Result::kDelete);
+  const auto outcome = retention.delete_recording(decision);
+  ASSERT_EQ(outcome.result, ros2_medkit_fault_manager::core::DeleteOutcome::Result::kDeleted);
+  ASSERT_EQ(outcome.unlink_paths.size(), 1u);
+
+  std::filesystem::rename(old.file_path, dir_ / "retired_client_directory");
+  std::filesystem::create_directory(old.file_path);
+  const auto sentinel = std::filesystem::path(old.file_path) / "replacement_sentinel";
+  std::ofstream(sentinel) << "new recording";
+  worker.post_removals("delete", outcome.unlink_paths);
+  worker.drain_and_stop();
+  EXPECT_TRUE(std::filesystem::exists(sentinel)) << "the queued delete removed a new directory at the old name";
+}
+
+TEST_F(RosbagRetentionStore, ClientDeleteBindsALegacyRowBeforeRemovingItsDirectory) {
+  InMemoryFaultStorage storage;
+  auto legacy = row("LEGACY_DELETE", "legacy_client_directory", 1000);
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.remember_directory(legacy.file_path));
+  const auto identity = worker.remembered_directory_id(legacy.file_path);
+  ASSERT_TRUE(identity.has_value());
+  storage.report_fault_event(legacy.fault_code, fd::ReportKind::kFailed, kSeverityError, "test", "/node", 1000,
+                             DebounceConfig{});
+  ASSERT_TRUE(storage.clear_fault(legacy.fault_code));
+  seed_rosbag_rows(storage, {legacy});
+  RosbagRetention retention(storage, limits(0), test_log_sink(), kLogger);
+  retention.set_removal_binding([&worker](const std::string & path) {
+    return worker.remembered_directory_id(path);
+  });
+  const auto decision = retention.decide_delete(legacy.recording_id, {legacy.fault_code});
+  ASSERT_EQ(decision.result, ros2_medkit_fault_manager::core::DeleteDecision::Result::kDelete);
+  const auto outcome = retention.delete_recording(decision);
+  ASSERT_EQ(outcome.result, ros2_medkit_fault_manager::core::DeleteOutcome::Result::kDeleted);
+  ASSERT_EQ(outcome.unlink_paths.size(), 1u);
+  EXPECT_EQ(outcome.unlink_paths.front().removal_progress, *identity);
+  worker.post_removals("delete", outcome.unlink_paths);
+  worker.drain_and_stop();
+  EXPECT_FALSE(std::filesystem::exists(legacy.file_path));
+  EXPECT_TRUE(storage.get_rosbag_files(legacy.fault_code).empty());
+}
+
 TEST_F(RosbagRetentionStore, RevalidationDropsAReplacedDirectoryAtTheSamePath) {
   InMemoryFaultStorage storage;
   auto old = row("SAME", "same_recording", 1000);
@@ -2283,43 +2365,49 @@ TEST_F(RosbagRetentionStore, JournalRecoveryStagesCompletedEmptyPhaseBeforeRetry
 }
 
 TEST_F(RosbagRetentionStore, UnsupportedUnchargedIntentDoesNotRecurseIntoNewContent) {
-  RecoveringUnstoredStorage storage;
-  storage.fail_stage = false;
-  storage.fail_empty_once = true;
+  InMemoryFaultStorage storage;
   const auto path = (dir_ / "uncharged_intent").string();
   std::filesystem::create_directory(path);
-  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  const auto old = std::filesystem::path(path) / "old";
+  std::ofstream(old) << "old";
   RosbagFileInfo bag;
   bag.fault_code = "UNCHARGED";
   bag.recording_id = "uncharged_intent";
   bag.file_path = path;
   RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
-  worker.remember_directory(path, true);
-  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, bag));
-  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
-  std::ofstream(std::filesystem::path(path) / "new") << "keep";
+  ASSERT_TRUE(worker.remember_directory(path, true));
+  const auto identity = worker.remembered_directory_id(path);
+  ASSERT_TRUE(identity.has_value());
+  bag.directory_identity = *identity;
+  seed_rosbag_rows(storage, {bag});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({bag.fault_code, path});
+  changes.bound_removals.emplace(path, *identity);
+  storage.apply_rosbag_changes(changes);
   const auto quarantine = dir_ / (".ros2_medkit_removing_" + std::to_string(::geteuid()));
   std::filesystem::create_directory(quarantine);
-  const auto pending = storage.get_pending_rosbag_removals();
-  ASSERT_EQ(pending.size(), 1u);
-  const auto & id = pending.front().removal_progress;
+  ASSERT_EQ(::chmod(quarantine.c_str(), 0700), 0);
   uint64_t hash = 14695981039346656037ULL;
-  for (const unsigned char byte : std::filesystem::path(path).filename().string() + "\n" + id) {
+  for (const unsigned char byte : std::filesystem::path(path).filename().string() + "\n" + *identity) {
     hash = (hash ^ byte) * 1099511628211ULL;
   }
   const auto marker = quarantine / ("bag_" + std::to_string(hash) + ".intent");
   const auto owner = storage.get_or_create_rosbag_journal_owner_id("test_owner");
-  std::ofstream(marker) << nlohmann::json{{"version", 2},
-                                          {"name", std::filesystem::path(path).filename().string()},
-                                          {"directory_id", id},
-                                          {"moved", 0},
-                                          {"owner_id", owner},
-                                          {"charged", false}}
-                               .dump();
-  EXPECT_TRUE(worker.recover_unstored(dir_.string()));
-  worker.retry_removals();
-  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(path) / "new"));
+  std::ofstream(marker) << nlohmann::json{
+      {"version", 2},
+      {"name", std::filesystem::path(path).filename().string()},
+      {"directory_id", *identity},
+      {"moved", 0},
+      {"owner_id", owner},
+      {"charged", false}}.dump();
+  EXPECT_FALSE(worker.remove_recording({path, bag.recording_id, RemovalReason::kRetry, *identity}));
+  EXPECT_TRUE(std::filesystem::exists(old));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove(marker);
+  EXPECT_TRUE(worker.remove_recording({path, bag.recording_id, RemovalReason::kRetry, *identity}));
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagRetentionStore, RetryBatchReadsPendingInventoryOnceAndRetainsWorkOnReadFailure) {

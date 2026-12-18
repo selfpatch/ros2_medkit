@@ -79,7 +79,7 @@ class RetentionWorker {
   /// error.
   /// @return true when the directory is gone
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true,
-                        bool * storage_failure = nullptr);
+                        bool * storage_failure = nullptr, bool journal_owned = false);
 
   /// Remember a live recording before a later loss of parent search permission.
   /// A newly opened capture replaces a stale cached identity only after its
@@ -161,7 +161,7 @@ class RetentionWorker {
 
   void schedule_retry(const core::FreedRecording & recording, bool directory_gone);
   bool discard_recording_locked(const std::string & path);
-  bool journal_unstored_locked(const RosbagFileInfo & row, int & held_fd);
+  bool journal_unstored_locked(const RosbagFileInfo & row, int & held_fd, const std::string & bound_identity = {});
   void schedule_journal_retry(const std::string & root);
   const std::string & journal_owner_id();
   void finish_removal(const core::FreedRecording & recording, bool * storage_failure = nullptr);

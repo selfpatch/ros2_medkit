@@ -589,6 +589,15 @@ std::vector<std::filesystem::path> journal_candidates(const std::string & path) 
   return {fallback_journal_path(path), unstored_journal_path(path)};
 }
 
+bool adjacent_journal_possible(int parent, const std::string & name) {
+  errno = 0;
+  const long limit = ::fpathconf(parent, _PC_NAME_MAX);
+  if (limit < 0 && errno != 0) {
+    throw std::system_error(errno, std::generic_category());
+  }
+  return limit < 0 || name.size() + std::strlen(RetentionWorker::kUnstoredJournalSuffix) <= static_cast<size_t>(limit);
+}
+
 void write_all(int fd, const std::string & data) {
   size_t offset = 0;
   while (offset != data.size()) {
@@ -954,6 +963,23 @@ JournalEvidence charged_journal_evidence(const std::string & path, const std::st
   return evidence;
 }
 
+bool persist_missing_if_absent(FaultStorage & storage, core::FreedRecording & recording, int parent,
+                               const std::string & name) {
+  struct stat entry {};
+  if (::fstatat(parent, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0) {
+    return false;
+  }
+  if (errno != ENOENT) {
+    throw std::system_error(errno, std::generic_category());
+  }
+  std::random_device random;
+  recording.removal_progress = "missing:" + directory_id(parent) + "/" + std::to_string(random()) + ":" +
+                               std::to_string(random()) + ":" + std::to_string(random()) + ":" +
+                               std::to_string(random());
+  persist_removal_progress(storage, recording.path, recording.removal_progress);
+  return true;
+}
+
 bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, const std::string & owner_id) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
@@ -1007,14 +1033,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
     // A previous process may have journaled the completed traversal while its
     // empty-phase database write failed. The configured capture root can have
     // changed, so reconcile the journal at this pending row's own parent.
-    errno = 0;
-    const long name_limit = ::fpathconf(base, _PC_NAME_MAX);
-    if (name_limit < 0 && errno != 0) {
-      throw std::system_error(errno, std::generic_category());
-    }
-    const bool adjacent_possible =
-        name_limit < 0 ||
-        name.size() + std::strlen(RetentionWorker::kUnstoredJournalSuffix) <= static_cast<size_t>(name_limit);
+    const bool adjacent_possible = adjacent_journal_possible(base, name);
     if (charged_journal_evidence(path, progress, owner_id, adjacent_possible, base).emptied) {
       progress = "empty:" + progress;
       persist_removal_progress(storage, path, progress);
@@ -1045,11 +1064,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
       // missing token would lose the only proof needed to retry on remount.
       return false;
     }
-    std::random_device random;
-    const auto missing = "missing:" + prefix + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
-                         std::to_string(random()) + ":" + std::to_string(random());
-    progress = missing;
-    persist_removal_progress(storage, path, progress);
+    persist_missing_if_absent(storage, recording, base, name);
     return false;
   }
   const auto id = prefix + directory_id(entry, base, name.c_str());
@@ -1086,14 +1101,7 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, co
       // The public name can acquire new children as soon as traversal ends.
       // Preserve this phase in a journal before a failed database write can
       // leave an earlier identity as the only durable retry instruction.
-      errno = 0;
-      const long name_limit = ::fpathconf(base, _PC_NAME_MAX);
-      if (name_limit < 0 && errno != 0) {
-        throw std::system_error(errno, std::generic_category());
-      }
-      const bool adjacent_possible =
-          name_limit < 0 ||
-          name.size() + std::strlen(RetentionWorker::kUnstoredJournalSuffix) <= static_cast<size_t>(name_limit);
+      const bool adjacent_possible = adjacent_journal_possible(base, name);
       try {
         mark_unstored_journal_empty(path, id, owner_id, true, adjacent_possible);
       } catch (...) {
@@ -1508,12 +1516,13 @@ bool RetentionWorker::discard_recording_locked(const std::string & path) {
   return true;
 }
 
-bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & held_fd) {
-  std::string expected_id;
+bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & held_fd,
+                                              const std::string & bound_identity) {
+  std::string expected_id = bound_identity;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto known = live_directories_.find(row.file_path);
-    if (known != live_directories_.end()) {
+    if (expected_id.empty() && known != live_directories_.end()) {
       expected_id = known->second;
     }
   }
@@ -1751,7 +1760,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
   // Every journal-backed discard uses the retry finalizer, which keeps the
   // charge until the marker itself is durably removed.
   core::FreedRecording removal{row.file_path, row.recording_id, core::RemovalReason::kRetry, bound.removal_progress};
-  if (!remove_recording(removal, false)) {
+  if (!remove_recording(removal, false, nullptr, true)) {
     return UnstoredRemoval::kPending;
   }
   try {
@@ -2011,7 +2020,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
                                      progress};
         bool removed = false;
         if (!has_removal_retry(removal.path, removal.removal_progress)) {
-          removed = remove_recording(removal, false);
+          removed = remove_recording(removal, false, nullptr, true);
         }
         if (!removed && has_removal_retry(removal.path, "empty:" + journal.directory_id)) {
           // A failed database write after traversal leaves the advanced phase
@@ -2517,15 +2526,9 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording, boo
         throw std::runtime_error("recording storage directory changed before removal finalization");
       }
       if (recording.reason == core::RemovalReason::kRetry) {
-        const auto marker_name = root.filename().string() + kUnstoredJournalSuffix;
-        errno = 0;
-        const long name_limit = ::fpathconf(parent.fd(), _PC_NAME_MAX);
-        if (name_limit < 0 && errno != 0) {
-          throw std::system_error(errno, std::generic_category());
-        }
         // A pre-upgrade basename can be valid while its suffixed journal name
         // is impossible on this filesystem. No such marker can exist.
-        const bool adjacent_possible = name_limit < 0 || marker_name.size() <= static_cast<size_t>(name_limit);
+        const bool adjacent_possible = adjacent_journal_possible(parent.fd(), root.filename().string());
         std::string owner;
         try {
           owner = journal_owner_id();
@@ -2561,8 +2564,8 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording, boo
   }
 }
 
-bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success,
-                                       bool * storage_failure) {
+bool RetentionWorker::remove_recording(const core::FreedRecording & recording, bool log_success, bool * storage_failure,
+                                       bool journal_owned) {
   if (storage_failure) {
     *storage_failure = false;
   }
@@ -2572,8 +2575,14 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     forget_directory(recording.path);
     return true;
   }
-  const bool pending = storage_ && recording.reason != core::RemovalReason::kStale &&
-                       recording.reason != core::RemovalReason::kClientDelete;
+  const bool client_delete = recording.reason == core::RemovalReason::kClientDelete;
+  const bool pending = storage_ && recording.reason != core::RemovalReason::kStale && !client_delete;
+  // Journal publication and recovery use this order. A recovery pass can call
+  // remove_recording with kRetry while it already owns journal_mutex_.
+  std::unique_lock<std::mutex> journal_lock(journal_mutex_, std::defer_lock);
+  if (pending && !journal_owned) {
+    journal_lock.lock();
+  }
   // Keep the pending-phase read, directory traversal, and final handoff in one
   // isolation interval. A second worker may otherwise read an old phase while
   // the first traverses, then downgrade it after the first advances to empty.
@@ -2582,6 +2591,15 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     isolation_lock.lock();
   }
   auto current = recording;
+  std::optional<RosbagFileInfo> pending_row;
+  struct HeldJournalFd {
+    int fd{-1};
+    ~HeldJournalFd() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  } journal_fd;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (pending && current.reason == core::RemovalReason::kRetry) {
@@ -2594,7 +2612,10 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       }
     }
     if (!pending) {
-      live_directories_.erase(recording.path);
+      const auto known = live_directories_.find(recording.path);
+      if (known != live_directories_.end() && (!client_delete || known->second == recording.removal_progress)) {
+        live_directories_.erase(known);
+      }
     } else if (current.removal_progress.empty() && current.reason != core::RemovalReason::kRetry) {
       auto known = live_directories_.extract(recording.path);
       if (!known.empty()) {
@@ -2607,6 +2628,11 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       const auto saved = storage_->get_pending_rosbag_removal(recording.path);
       if (!saved) {
         return false;  // A stale job cannot remove a new directory at the same path.
+      }
+      pending_row = *saved;
+      if (saved->removal_progress.empty() && !saved->directory_identity.empty() &&
+          current.removal_progress != "empty:" + saved->directory_identity) {
+        current.removal_progress = saved->directory_identity;
       }
       if (current.reason == core::RemovalReason::kRetry) {
         if (!retry_owns_progress(current.removal_progress, saved->removal_progress)) {
@@ -2633,6 +2659,40 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       return false;
     }
   }
+  if (pending && recording.reason != core::RemovalReason::kRetry) {
+    // The pending row is already charged, but its original identity alone
+    // cannot tell a new process whether recursion finished before a rejected
+    // empty-phase write. Publish a charged journal before touching children.
+    if (current.removal_progress.empty()) {
+      if (remember_directory(recording.path)) {
+        current.removal_progress = remembered_directory_id(recording.path).value_or("");
+      } else {
+        // A missing unbound directory has no identity to journal. Persist its
+        // terminal missing phase without traversing if the name reappears.
+        try {
+          const auto root = recording_path(recording.path);
+          const StorageDirectory parent(root.parent_path());
+          if (persist_missing_if_absent(*storage_, current, parent.fd(), root.filename().string())) {
+            schedule_retry(current, false);
+            return false;
+          }
+        } catch (const std::exception & e) {
+          core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot mark missing pending recording '%s': %s",
+                     recording.path.c_str(), e.what());
+          schedule_retry(current, false);
+          return false;
+        }
+      }
+    }
+    if (current.removal_progress.empty() || !pending_row ||
+        !journal_unstored_locked(*pending_row, journal_fd.fd, current.removal_progress)) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
+                 "Cannot journal pending removal '%s'; its directory stays charged", recording.path.c_str());
+      schedule_retry(current, false);
+      return false;
+    }
+    current.reason = core::RemovalReason::kRetry;
+  }
   bool removed = false;
   try {
     std::error_code ec;
@@ -2644,6 +2704,18 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
         throw RemovalStorageFailure(e.what());
       }
       removed = remove_pending(*storage_, current, owner);
+    } else if (client_delete) {
+      if (recording.removal_progress.empty()) {
+        throw std::runtime_error("client delete has no bound directory identity");
+      }
+      std::string owner;
+      try {
+        owner = journal_owner_id();
+      } catch (const std::exception & e) {
+        throw RemovalStorageFailure(e.what());
+      }
+      remove_bound_directory(recording.path, recording.removal_progress, []() {}, owner);
+      removed = true;
     } else {
       removed = std::filesystem::remove_all(recording.path, ec) != 0;
     }
@@ -2674,6 +2746,21 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       schedule_retry(current, false);
     }
     return false;
+  }
+  if (pending && removed && !journal_owned) {
+    if (journal_fd.fd >= 0) {
+      ::close(journal_fd.fd);
+      journal_fd.fd = -1;
+    }
+    const auto identity = current.removal_progress.rfind("empty:", 0) == 0 ? current.removal_progress.substr(6)
+                                                                           : current.removal_progress;
+    try {
+      remove_unstored_journal(current.path, identity, journal_owner_id(), {});
+    } catch (const std::exception & e) {
+      core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear completed removal journal '%s': %s",
+                 current.path.c_str(), e.what());
+      schedule_journal_retry(recording_path(current.path).parent_path().string());
+    }
   }
   // The floor must remeasure and stop on no increase even if the database needs a retry.
   if (pending) {

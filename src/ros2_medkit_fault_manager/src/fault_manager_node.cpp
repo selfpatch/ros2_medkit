@@ -921,9 +921,37 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
       return;
     }
   }
+  // The gateway addresses a rosbag snapshot by recording ID. A reused ID can
+  // name another directory outside this fault's entity, so only a globally
+  // unique path may become a download link.
+  std::unordered_map<std::string, std::string> addressable_paths;
+  try {
+    for (const auto & entry : detail.snapshots) {
+      if (entry.type != core::kSnapshotRosbag || entry.bulk_data_id.empty() ||
+          addressable_paths.count(entry.bulk_data_id) != 0) {
+        continue;
+      }
+      const auto rows = storage_->get_rosbag_files_by_recording(entry.bulk_data_id);
+      if (!rows.empty() && std::all_of(rows.begin(), rows.end(), [&](const RosbagFileInfo & row) {
+            return row.file_path == rows.front().file_path;
+          })) {
+        addressable_paths.emplace(entry.bulk_data_id, rows.front().file_path);
+      } else {
+        addressable_paths.emplace(entry.bulk_data_id, std::string{});
+      }
+    }
+  } catch (const std::exception & e) {
+    response->success = false;
+    response->error_message = storage_unavailable(e);
+    return;
+  }
   for (const auto & entry : detail.snapshots) {
     if (recheck && entry.type == core::kSnapshotRosbag &&
         live.count({entry.bulk_data_id, entry.rosbag_file_path, entry.rosbag_directory_identity}) == 0) {
+      continue;
+    }
+    if (entry.type == core::kSnapshotRosbag &&
+        (entry.bulk_data_id.empty() || addressable_paths.at(entry.bulk_data_id) != entry.rosbag_file_path)) {
       continue;
     }
     ros2_medkit_msgs::msg::Snapshot snapshot;
@@ -2247,6 +2275,24 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
   if (!release_pending_) {
     return 0;
   }
+  // The writer holds publication ownership from its unverified insert through
+  // verification. Releasing a returned volume in that interval would leave
+  // the new row protected after the writer finishes.
+  if (rosbag_capture_) {
+    std::optional<size_t> result;
+    if (!rosbag_capture_->with_publication_idle([&]() {
+          result = forget_missing_and_release_idle();
+        })) {
+      publication_retry_requested_.store(true);
+      arm_retention_timer();
+      return std::nullopt;
+    }
+    return result;
+  }
+  return forget_missing_and_release_idle();
+}
+
+std::optional<size_t> FaultManagerNode::forget_missing_and_release_idle() {
   // A returned volume can bring journals that were invisible at startup.
   // Charge them before releasing storage protection or applying retention.
   if (!recover_unstored_recordings()) {
@@ -2853,7 +2899,6 @@ void FaultManagerNode::handle_list_rosbags(
     } else {
       rosbags = storage_->list_rosbags_for_entity(request->entity_fqn);
     }
-    ambiguous_ids = storage_->ambiguous_rosbag_recording_ids();
   } catch (const FaultStorage::IgnorableConnectionException & e) {
     RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
     response->success = false;
@@ -2870,7 +2915,7 @@ void FaultManagerNode::handle_list_rosbags(
     for (const auto & info : rosbags) {
       recording_paths.push_back(info.file_path);
     }
-    facts = rosbag_retention_->recording_list_facts(recording_paths);
+    facts = rosbag_retention_->recording_list_facts(recording_paths, nullptr, &ambiguous_ids);
   } catch (const std::exception & e) {
     RCLCPP_WARN(get_logger(), "Failed to read the rosbag priorities and statuses: %s", e.what());
     response->success = false;
@@ -2974,7 +3019,7 @@ void FaultManagerNode::handle_list_rosbags(
       // to pending while its directory lookup fails, leaving available empty.
       auto live = available;
       live.insert(live.end(), unavailable_rows.begin(), unavailable_rows.end());
-      facts = rosbag_retention_->recording_list_facts(recording_paths, &live);
+      facts = rosbag_retention_->recording_list_facts(recording_paths, &live, &ambiguous_ids);
       std::set<std::tuple<std::string, std::string, std::string>> surviving;
       for (const auto & row : live) {
         surviving.emplace(row.fault_code, row.file_path, row.directory_identity);
@@ -3008,7 +3053,7 @@ void FaultManagerNode::handle_list_rosbags(
   for (const auto & info : available) {
     // GetRosbag resolves an id across all entities. A scoped list must not
     // advertise a URL that this global lookup will refuse.
-    if (ambiguous_ids.count(info.recording_id) != 0) {
+    if (!request->all_recordings && ambiguous_ids.count(info.recording_id) != 0) {
       if (unavailable.insert(info.recording_id).second) {
         response->unavailable_recording_ids.push_back(info.recording_id);
       }
@@ -3067,6 +3112,10 @@ void FaultManagerNode::handle_delete_rosbag(
       return;
   }
 
+  if (!retention_worker_->prepare_journal_owner()) {
+    refuse("storage_unavailable", "The removal journal is unavailable for recording " + recording_id);
+    return;
+  }
   // Written before the rows go: the event records the decision.
   try {
     core_->record_rosbag_deleted(recording_id, decision.fault_codes, wall_clock_.now_ns());
@@ -3075,7 +3124,7 @@ void FaultManagerNode::handle_delete_rosbag(
     return;
   }
 
-  auto outcome = rosbag_retention_->delete_recording(decision.rows);
+  auto outcome = rosbag_retention_->delete_recording(decision);
   switch (outcome.result) {
     case core::DeleteOutcome::Result::kDeleted:
       break;

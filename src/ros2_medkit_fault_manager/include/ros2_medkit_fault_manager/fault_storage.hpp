@@ -505,9 +505,6 @@ class FaultStorage {
   /// start from a recording id and need the faults behind it.
   virtual std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const = 0;
 
-  /// Live recording ids that name more than one directory across all entities.
-  virtual std::set<std::string> ambiguous_rosbag_recording_ids() const = 0;
-
   /// Get total size of all stored rosbag files in bytes, counting a shared
   /// recording once regardless of how many faults reference it
   /// @return Total size in bytes
@@ -612,7 +609,6 @@ class InMemoryFaultStorage : public FaultStorage {
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
-  std::set<std::string> ambiguous_rosbag_recording_ids() const override;
   size_t get_total_rosbag_storage_bytes() const override;
   RosbagInventory rosbag_inventory() const override;
   std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;

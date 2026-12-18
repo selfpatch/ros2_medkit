@@ -51,6 +51,7 @@
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/rosbag_capture.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
+#include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
 #include "test_log_sink.hpp"
@@ -2985,6 +2986,68 @@ TEST_F(RosbagCaptureTest, RejectedEmptyMarkerWriteNeverRecursesAgain) {
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   EXPECT_EQ(std::filesystem::file_size(sentinel), 4u);
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+}
+
+TEST_F(RosbagCaptureTest, RejectedEmptyMarkerWriteNeverRecursesAfterRestart) {
+  class RejectEmptyWrite : public ros2_medkit_fault_manager::SqliteFaultStorage {
+   public:
+    RejectEmptyWrite(const std::string & path, ros2_medkit_fault_manager::core::LogSink & sink)
+      : SqliteFaultStorage(path, sink) {
+    }
+    void set_rosbag_removal_progress(const std::string & path, const std::string & id) override {
+      if (id.rfind("empty:", 0) == 0 && !rejected_) {
+        rejected_ = true;
+        throw std::runtime_error("empty marker write rejected");
+      }
+      SqliteFaultStorage::set_rosbag_removal_progress(path, id);
+    }
+
+   private:
+    bool rejected_{false};
+  };
+  const auto db = (temp_dir_ / "restart_empty_phase.sqlite").string();
+  const auto path = (temp_dir_ / "restart_empty_phase").string();
+  std::filesystem::create_directory(path);
+  const auto old = std::filesystem::path(path) / "old";
+  std::ofstream(old) << "remove";
+  RosbagFileInfo row;
+  row.fault_code = "RESTART_EMPTY";
+  row.file_path = path;
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(path);
+  row.size_bytes = 12;
+  {
+    RejectEmptyWrite storage(db, test_log_sink());
+    RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(worker.remember_directory(path));
+    const auto identity = worker.remembered_directory_id(path);
+    ASSERT_TRUE(identity.has_value());
+    row.directory_identity = *identity;
+    seed_rosbag_rows(storage, {row});
+    RosbagChangeSet changes;
+    changes.defer_removal = true;
+    changes.remove.push_back({row.fault_code, path});
+    changes.bound_removals.emplace(path, *identity);
+    storage.apply_rosbag_changes(changes);
+    EXPECT_FALSE(worker.remove_recording(
+        {path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kCleared, *identity}));
+    EXPECT_FALSE(std::filesystem::exists(old));
+    const auto pending = storage.get_pending_rosbag_removals();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.front().removal_progress, *identity);
+  }
+  const auto sentinel = std::filesystem::path(path) / "new";
+  std::ofstream(sentinel) << "keep";
+  {
+    ros2_medkit_fault_manager::SqliteFaultStorage storage(db, test_log_sink());
+    RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+    const auto pending = storage.get_pending_rosbag_removals();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_TRUE(restarted.recover_unstored(temp_dir_.string()));
+    restarted.post_removals("startup", {{path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+                                         pending.front().removal_progress}});
+    EXPECT_TRUE(std::filesystem::exists(sentinel)) << "restart recursed into content added after traversal";
+    EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  }
 }
 
 TEST_F(RosbagCaptureTest, LostMissingMarkerReplyNeverRecursesIntoRestoredDirectory) {

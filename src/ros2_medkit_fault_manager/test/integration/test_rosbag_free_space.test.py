@@ -1005,9 +1005,11 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assert_pass(end, 1, 'true', FLOOR)
             self.assert_recording_gone('WARN_2', warns[1])
             self.assert_recording_present('WARN_3', warns[2])
-            # A second pass tries the same path even though the floor is now met.
+            # The pending retry still tries this path after the floor is met.
             self.wait_floor_pass(fm, since=index + 1)
-            self.assertGreaterEqual(fm.count_lines(FAILED_REMOVAL), 2)
+            retried_failure = (rf"Failed to remove recording '{re.escape(warns[0])}' "
+                               r'\((?:min_free_disk_mb|retry)\)')
+            self.assertGreaterEqual(fm.count_lines(retried_failure), 2, fm.output()[-3000:])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
         # A replacement at the same path must survive retries after a partial unlink.

@@ -55,6 +55,8 @@
 #include "ros2_medkit_msgs/srv/list_rosbags.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
 
+class RosbagPublicationReleaseTest;
+
 namespace ros2_medkit_fault_manager {
 
 /// Central fault manager node
@@ -151,6 +153,7 @@ class FaultManagerNode : public rclcpp::Node {
   }
 
  private:
+  friend class ::RosbagPublicationReleaseTest;
   /// Handle ReportFault service request
   void handle_report_fault(const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
                            const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response);
@@ -300,6 +303,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// ones and release the protected recordings in one retention call. Returns the number of recordings removed, or
   /// nullopt when the rows could not be read or removed: the protection then stays, and so does release_pending_.
   std::optional<size_t> forget_missing_and_release();
+  std::optional<size_t> forget_missing_and_release_idle();
 
   /// Remove the rows of each of @p paths as stale rows. A removal that fails logs one WARN.
   void forget_recordings(const std::vector<std::string> & paths);

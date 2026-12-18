@@ -283,14 +283,16 @@ bool rosbag_resolved_by_fault_code(const nlohmann::json & rosbag_data, const std
   return !resolved.empty() && resolved != requested_id;
 }
 
+std::string row_recording_id(const nlohmann::json & row) {
+  const auto id = row.value("recording_id", "");
+  return id.empty() ? rosbag_recording_id(row.value("file_path", "")) : id;
+}
+
 std::set<std::string> ambiguous_rosbag_ids(const std::vector<nlohmann::json> & rows) {
   std::unordered_map<std::string, std::string> path_by_id;
   std::set<std::string> ambiguous;
   for (const auto & row : rows) {
-    std::string id = row.value("recording_id", "");
-    if (id.empty()) {
-      id = rosbag_recording_id(row.value("file_path", ""));
-    }
+    const auto id = row_recording_id(row);
     if (id.empty()) {
       continue;
     }
@@ -305,8 +307,10 @@ std::set<std::string> ambiguous_rosbag_ids(const std::vector<nlohmann::json> & r
 
 std::vector<dto::BulkDataDescriptor>
 fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
-                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code) {
-  const auto ambiguous = ambiguous_rosbag_ids(rows);
+                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code,
+                                  const std::set<std::string> * ambiguous_ids) {
+  const auto computed_ambiguous = ambiguous_ids ? std::set<std::string>{} : ambiguous_rosbag_ids(rows);
+  const auto & ambiguous = ambiguous_ids ? *ambiguous_ids : computed_ambiguous;
   struct RecordingEntry {
     std::string recording_id;
     std::string format;
@@ -325,10 +329,7 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
   for (const auto & row : rows) {
     // The fault manager supplies the recording id; falling back to the path
     // basename covers a peer or a replay predating that field.
-    std::string recording_id = row.value("recording_id", "");
-    if (recording_id.empty()) {
-      recording_id = rosbag_recording_id(row.value("file_path", ""));
-    }
+    const auto recording_id = row_recording_id(row);
     if (recording_id.empty() || ambiguous.count(recording_id) != 0) {
       continue;  // nothing addressable - a row with neither id nor path
     }
@@ -552,8 +553,8 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
     }
 
     dto::BulkDataDescriptorList rosbag_response;
-    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map);
     const auto ambiguous = detail::ambiguous_rosbag_ids(all_rosbags);
+    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map, &ambiguous);
     // Stored, but not servable now: a SOVD DataError, not an item.
     const auto unavailable = faults::unavailable_recordings(rosbags_result);
     if (!unavailable.empty() || !ambiguous.empty()) {

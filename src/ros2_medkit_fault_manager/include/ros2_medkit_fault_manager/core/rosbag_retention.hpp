@@ -153,6 +153,7 @@ struct DeleteDecision {
   std::vector<RosbagFileInfo> rows;             ///< With kDelete: every row of the recording
   std::vector<std::string> fault_codes;         ///< With kDelete and kFaultActive: the linked codes, each once
   std::vector<std::string> active_fault_codes;  ///< With kFaultActive: the linked codes neither CLEARED nor HEALED
+  std::string directory_identity;               ///< The selected directory, bound before the audit and row removal.
 };
 
 /// The removal of a decided delete (RosbagRetention::delete_recording).
@@ -307,7 +308,8 @@ class RosbagRetention {
   /// If supplied, remove released links from @p revalidate using the same read as the facts.
   /// @throws a storage failure
   std::unordered_map<std::string, RecordingListFacts>
-  recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate = nullptr);
+  recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate = nullptr,
+                       std::set<std::string> * ambiguous_ids = nullptr);
 
   /// The first step of a delete of @p recording_id: in one hold of the mutex, read its rows and each linked
   /// fault. kNotFound when no row has the id or none of @p scope_fault_codes is linked to it; kStorageUnavailable
@@ -319,7 +321,7 @@ class RosbagRetention {
 
   /// The last step of a delete: in one hold of the mutex, remove the rows of @p rows (a kDelete decision) that
   /// are still stored, in one change set. Logs a WARN for kStorageUnavailable and kInDoubt. Never throws.
-  DeleteOutcome delete_recording(const std::vector<RosbagFileInfo> & rows);
+  DeleteOutcome delete_recording(const DeleteDecision & decision);
 
   /// Whether a new recording for @p fault_code may start. Checked only in kDegraded and for a
   /// fault whose rule says over_quota: drop. Refused when the storage, less what the cap and the

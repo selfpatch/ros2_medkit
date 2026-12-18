@@ -1001,9 +1001,12 @@ RosbagRetention::recording_priorities(const std::vector<std::string> & recording
 }
 
 std::unordered_map<std::string, RecordingListFacts>
-RosbagRetention::recording_list_facts(const std::vector<std::string> & paths,
-                                      std::vector<RosbagFileInfo> * revalidate) {
+RosbagRetention::recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate,
+                                      std::set<std::string> * ambiguous_ids) {
   std::unordered_map<std::string, RecordingListFacts> facts;
+  if (ambiguous_ids) {
+    ambiguous_ids->clear();
+  }
   for (const auto & path : paths) {
     facts.emplace(path, RecordingListFacts{});
   }
@@ -1014,6 +1017,18 @@ RosbagRetention::recording_list_facts(const std::vector<std::string> & paths,
   const auto state = std::atomic_load(&state_);
   std::unordered_map<std::string, std::vector<std::string>> codes_by_path;
   const auto current = storage_.get_all_rosbag_files();
+  if (ambiguous_ids) {
+    std::unordered_map<std::string, std::string> first_path;
+    for (const auto & row : current) {
+      if (row.recording_id.empty()) {
+        continue;
+      }
+      const auto [it, inserted] = first_path.emplace(row.recording_id, row.file_path);
+      if (!inserted && it->second != row.file_path) {
+        ambiguous_ids->insert(row.recording_id);
+      }
+    }
+  }
   if (revalidate) {
     keep_live_links(*revalidate, current);
   }
@@ -1111,6 +1126,21 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
       decision.result = DeleteDecision::Result::kFaultActive;
       return decision;
     }
+    std::string identity;
+    for (const auto & row : rows) {
+      if (row.directory_identity.empty()) {
+        continue;
+      }
+      if (!identity.empty() && identity != row.directory_identity) {
+        refuse();
+        return decision;
+      }
+      identity = row.directory_identity;
+    }
+    if (identity.empty() && removal_binding_) {
+      identity = removal_binding_(rows.front().file_path).value_or("");
+    }
+    decision.directory_identity = std::move(identity);
     decision.rows = std::move(rows);
     decision.result = DeleteDecision::Result::kDelete;
   } catch (const std::exception & e) {
@@ -1125,8 +1155,9 @@ DeleteDecision RosbagRetention::decide_delete(const std::string & recording_id,
   return decision;
 }
 
-DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo> & rows) {
+DeleteOutcome RosbagRetention::delete_recording(const DeleteDecision & decision) {
   DeleteOutcome outcome;
+  const auto & rows = decision.rows;
   if (rows.empty()) {
     return outcome;
   }
@@ -1137,9 +1168,16 @@ DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo
   RosbagChangeSet changes;
   try {
     for (const auto & row : storage_.get_rosbag_files_by_recording(recording_id)) {
-      const bool decided = std::any_of(rows.begin(), rows.end(), [&row](const RosbagFileInfo & known) {
+      const bool same_link = std::any_of(rows.begin(), rows.end(), [&row](const RosbagFileInfo & known) {
         return known.fault_code == row.fault_code && known.file_path == row.file_path;
       });
+      const bool decided = std::any_of(rows.begin(), rows.end(), [&row](const RosbagFileInfo & known) {
+        return known.fault_code == row.fault_code && known.file_path == row.file_path &&
+               known.directory_identity == row.directory_identity && known.created_at_ns == row.created_at_ns;
+      });
+      if (same_link && !decided) {
+        return outcome;  // A later row at the selected link replaced the decision.
+      }
       if (decided) {
         changes.remove.push_back({row.fault_code, row.file_path});
         stored.push_back(row);
@@ -1148,6 +1186,17 @@ DeleteOutcome RosbagRetention::delete_recording(const std::vector<RosbagFileInfo
     if (stored.empty()) {
       return outcome;
     }
+    // Client deletion commits the metadata immediately. Its queued filesystem
+    // job still needs the identity of the directory selected by the decision.
+    const auto & path = stored.front().file_path;
+    const auto & identity = decision.directory_identity;
+    if (identity.empty() || std::any_of(stored.begin(), stored.end(), [&](const RosbagFileInfo & row) {
+          return row.file_path != path || (!row.directory_identity.empty() && row.directory_identity != identity);
+        })) {
+      outcome.result = DeleteOutcome::Result::kStorageUnavailable;
+      return outcome;
+    }
+    changes.bound_removals.emplace(path, identity);
     outcome.unlink_paths = remove(stored, changes, RemovalReason::kClientDelete).unlink_paths;
   } catch (const RosbagCommitInDoubt & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -291,7 +292,8 @@ std::optional<uint64_t> rosbag_served_bytes(const std::string & bag_path);
  */
 std::vector<dto::BulkDataDescriptor>
 fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
-                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code);
+                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code,
+                                  const std::set<std::string> * ambiguous_ids = nullptr);
 
 }  // namespace detail
 
