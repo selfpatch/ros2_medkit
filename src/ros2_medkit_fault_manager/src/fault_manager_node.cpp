@@ -885,6 +885,9 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   const auto detail = core_->get(request->fault_code, [this](const RosbagFileInfo & row) {
     return published_live_directory(row, *retention_worker_);
   });
+  if (get_fault_after_read_hook_for_test_) {
+    get_fault_after_read_hook_for_test_(*rosbag_retention_);
+  }
   response->success = detail.success;
   response->error_message = detail.error_message;
   if (detail.fault.fault_code.empty()) {
@@ -896,11 +899,13 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
   // get() has read metadata.yaml outside the core lock. Do not advertise a
   // bulk-data ID that retention released during that read.
   const bool recheck = revision != rosbag_retention_->removal_revision();
-  std::set<std::string> live;
+  std::set<std::pair<std::string, std::string>> live;
   if (recheck) {
     try {
       for (const auto & row : storage_->get_rosbag_files(request->fault_code)) {
-        live.insert(row.recording_id);
+        if (published_live_directory(row, *retention_worker_)) {
+          live.emplace(row.recording_id, row.file_path);
+        }
       }
     } catch (const std::exception & e) {
       response->success = false;
@@ -909,7 +914,8 @@ void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::
     }
   }
   for (const auto & entry : detail.snapshots) {
-    if (recheck && entry.type == core::kSnapshotRosbag && live.count(entry.bulk_data_id) == 0) {
+    if (recheck && entry.type == core::kSnapshotRosbag &&
+        live.count({entry.bulk_data_id, entry.rosbag_file_path}) == 0) {
       continue;
     }
     ros2_medkit_msgs::msg::Snapshot snapshot;

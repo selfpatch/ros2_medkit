@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -1609,9 +1610,10 @@ namespace {
 /// A bag directory on disk plus the two sizes a recording has: the storage file the
 /// download hands over, and the directory total the storage quota is charged.
 struct ReportedBag {
-  explicit ReportedBag(const std::string & label) {
-    dir = std::filesystem::temp_directory_path() /
-          ("fm_reported_bag_" + std::to_string(::getpid()) + "_" + label + "_" + std::to_string(counter++));
+  explicit ReportedBag(const std::string & label, const std::string & recording_name = "") {
+    root = std::filesystem::temp_directory_path() /
+           ("fm_reported_bag_" + std::to_string(::getpid()) + "_" + label + "_" + std::to_string(counter++));
+    dir = recording_name.empty() ? root : root / recording_name;
     std::filesystem::create_directories(dir);
 
     {
@@ -1636,7 +1638,7 @@ struct ReportedBag {
 
   ~ReportedBag() {
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(root, ec);
   }
 
   ReportedBag(const ReportedBag &) = delete;
@@ -1658,6 +1660,7 @@ struct ReportedBag {
   }
 
   static constexpr const char * storage_file = "recording_0.db3";
+  std::filesystem::path root;
   std::filesystem::path dir;
   size_t footprint{0};
   size_t served{0};
@@ -1702,6 +1705,40 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   auto stored_row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
   ASSERT_TRUE(stored_row.has_value());
   EXPECT_EQ(stored_row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
+}
+
+TEST_F(FaultEventPublishingTest, GetFaultDropsOnlyTheRemovedPathWhenRecordingIdsCollide) {
+  ReportedBag removed("get_fault_removed", "same_recording");
+  ReportedBag kept("get_fault_kept", "same_recording");
+  ASSERT_TRUE(call_report_fault("SAME_ID_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+
+  auto removed_row = removed.row_for("SAME_ID_FAULT");
+  auto kept_row = kept.row_for("SAME_ID_FAULT");
+  removed_row.created_at_ns += 1;
+  for (auto * row : {&removed_row, &kept_row}) {
+    auto identity = fault_manager_->bind_rosbag_directory_for_test(row->file_path);
+    ASSERT_TRUE(identity.has_value());
+    row->directory_identity = *identity;
+  }
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {removed_row, kept_row});
+
+  // The service's core read has already chosen both paths. Remove one before its
+  // revision check, just as a concurrent retention pass can do during metadata I/O.
+  fault_manager_->set_get_fault_after_read_hook_for_test([&](auto & retention) {
+    retention.forget_path(removed_row.file_path);
+  });
+  auto response = call_get_fault("SAME_ID_FAULT");
+  fault_manager_->set_get_fault_after_read_hook_for_test({});
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success);
+  const auto & snapshots = response->environment_data.snapshots;
+  const auto rosbag_count = std::count_if(snapshots.begin(), snapshots.end(), [](const auto & snapshot) {
+    return snapshot.type == ros2_medkit_msgs::msg::Snapshot::TYPE_ROSBAG;
+  });
+  EXPECT_EQ(rosbag_count, 1);
+  const auto live = fault_manager_->get_storage().get_rosbag_files("SAME_ID_FAULT");
+  ASSERT_EQ(live.size(), 1u);
+  EXPECT_EQ(live.front().file_path, kept_row.file_path);
 }
 
 // The other three services that quote a recording's size. GetFault above covers the

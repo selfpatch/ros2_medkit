@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -82,6 +83,11 @@ class FaultManagerNode : public rclcpp::Node {
   /// Get mutable access to fault storage (for testing only).
   FaultStorage & get_storage_for_test() {
     return *storage_;
+  }
+
+  /// Inject a row change between GetFault's core read and response recheck (testing only).
+  void set_get_fault_after_read_hook_for_test(std::function<void(core::RosbagRetention &)> hook) {
+    get_fault_after_read_hook_for_test_ = std::move(hook);
   }
 
   /// Bind a directly seeded test recording as the real capture writer does.
@@ -462,6 +468,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// Rosbag retention decisions. Built also with rosbag capture off: the stale-row cleanup of
   /// GetRosbag and ListRosbags runs then too.
   std::shared_ptr<core::RosbagRetention> rosbag_retention_;
+  std::function<void(core::RosbagRetention &)> get_fault_after_read_hook_for_test_;
 
   /// Rosbag capture for time-window recording (nullptr if disabled).
   /// shared_ptr to allow safe capture-by-value in the pool's capture jobs.

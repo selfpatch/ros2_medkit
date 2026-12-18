@@ -210,6 +210,7 @@ struct SnapshotEntry {
   std::string topic;
   std::string message_type;
   std::string bulk_data_id;
+  std::string rosbag_file_path;  ///< Internal origin for GetFault's post-read retention recheck.
   uint64_t size_bytes{0};
   double duration_sec{0.0};
   std::string format;
