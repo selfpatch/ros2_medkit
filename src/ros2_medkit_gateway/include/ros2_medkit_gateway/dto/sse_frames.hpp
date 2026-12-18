@@ -78,9 +78,10 @@ inline constexpr std::string_view dto_name<SubscriptionEventFrame> = "Subscripti
 // Exactly one of `payload` / `error` is present per frame. A fired condition
 // gives `payload`. `error` reports lost events (vendor_code
 // `x-medkit-events-lost`; built by TriggerManager::events_lost_frame, sent by
-// TriggerHandlers::sse_trigger_events): the pending queue overflowed, the
-// client's Last-Event-ID is not the newest event of this trigger's stream (a
-// gateway restart), or another connection on the trigger took events. An idle stream sends `:keepalive` comment lines.
+// TriggerHandlers::sse_trigger_events): more events fired than the trigger's
+// log holds before the stream read them, or the trigger no longer holds the
+// events after the client's Last-Event-ID (a gateway restart). An idle stream
+// sends `:keepalive` comment lines.
 // -----------------------------------------------------------------------------
 struct TriggerEventFrame {
   std::string timestamp;

@@ -15,6 +15,7 @@
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -626,22 +627,33 @@ bool TriggerManager::remove(const std::string & trigger_id) {
 // SSE synchronization
 // ---------------------------------------------------------------------------
 
-bool TriggerManager::wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return true;  // Already removed - signal caller to stop
-    }
-    state = it->second;
-  }
+std::shared_ptr<TriggerManager::TriggerState> TriggerManager::find_state(const std::string & trigger_id) const {
+  std::lock_guard<std::mutex> lock(triggers_mutex_);
+  auto it = triggers_.find(trigger_id);
+  return it == triggers_.end() ? nullptr : it->second;
+}
 
+bool TriggerManager::wait_for_stream_event(const std::string & trigger_id, uint64_t cursor,
+                                           std::chrono::milliseconds timeout) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return true;  // Already removed - signal caller to stop
+  }
   std::unique_lock<std::mutex> sub_lock(state->mtx);
-  bool woken = state->cv.wait_for(sub_lock, timeout, [&]() {
-    return !state->pending_events.empty() || !state->active.load() || shutdown_flag_.load();
+  return state->cv.wait_for(sub_lock, timeout, [&]() {
+    return state->newest_stream_id != cursor || !state->active.load() || shutdown_flag_.load();
   });
-  return woken;
+}
+
+bool TriggerManager::wait_for_event(const std::string & trigger_id, std::chrono::milliseconds timeout) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return true;  // Already removed - signal caller to stop
+  }
+  std::unique_lock<std::mutex> sub_lock(state->mtx);
+  return state->cv.wait_for(sub_lock, timeout, [&]() {
+    return state->newest_stream_id != state->reader_cursor || !state->active.load() || shutdown_flag_.load();
+  });
 }
 
 void TriggerManager::cleanup_expired_trigger(const std::string & trigger_id,
@@ -732,47 +744,66 @@ bool TriggerManager::is_active(const std::string & trigger_id) {
   return false;
 }
 
-std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::string & trigger_id) {
-  auto event = consume_stream_event(trigger_id);
-  if (!event) {
+std::optional<TriggerManager::StreamRead> TriggerManager::read_stream_events(const std::string & trigger_id,
+                                                                             uint64_t cursor) {
+  auto state = find_state(trigger_id);
+  if (!state) {
     return std::nullopt;
   }
-  return std::move(event->frame);
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  StreamRead read;
+  // Ids are consecutive: the cursor is unread events below the newest.
+  const uint64_t unread = state->newest_stream_id - cursor;
+  const uint64_t held = std::min<uint64_t>(unread, state->events.size());
+  read.lost = unread - held;
+  for (auto it = state->events.end() - static_cast<std::ptrdiff_t>(held); it != state->events.end(); ++it) {
+    read.events.push_back(*it);
+  }
+  return read;
 }
 
-std::optional<TriggerManager::StreamEvent> TriggerManager::consume_stream_event(const std::string & trigger_id) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return std::nullopt;
-    }
-    state = it->second;
-  }
-
-  std::lock_guard<std::mutex> sub_lock(state->mtx);
-  if (state->pending_events.empty()) {
+std::optional<TriggerManager::StreamCursorRange> TriggerManager::stream_cursor_range(const std::string & trigger_id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
     return std::nullopt;
   }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  const uint64_t lowest = state->newest_stream_id - state->events.size();
+  return StreamCursorRange{lowest, state->newest_stream_id, std::max(lowest, state->delivered_stream_id)};
+}
 
-  StreamEvent event{++state->newest_stream_id, std::move(state->pending_events.front())};
-  state->pending_events.pop_front();
-  return event;
+void TriggerManager::mark_delivered(const std::string & trigger_id, uint64_t id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return;
+  }
+  std::lock_guard<std::mutex> sub_lock(state->mtx);
+  state->delivered_stream_id = std::max(state->delivered_stream_id, id);
 }
 
 std::optional<uint64_t> TriggerManager::newest_stream_id(const std::string & trigger_id) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return std::nullopt;
-    }
-    state = it->second;
+  auto range = stream_cursor_range(trigger_id);
+  if (!range) {
+    return std::nullopt;
+  }
+  return range->newest;
+}
+
+std::optional<nlohmann::json> TriggerManager::consume_pending_event(const std::string & trigger_id) {
+  auto state = find_state(trigger_id);
+  if (!state) {
+    return std::nullopt;
   }
   std::lock_guard<std::mutex> sub_lock(state->mtx);
-  return state->newest_stream_id;
+  const uint64_t unread = state->newest_stream_id - state->reader_cursor;
+  if (unread == 0) {
+    return std::nullopt;
+  }
+  // The oldest unread event the log still holds.
+  const uint64_t held = std::min<uint64_t>(unread, state->events.size());
+  const auto & event = state->events[state->events.size() - held];
+  state->reader_cursor = event.id;
+  return std::optional<nlohmann::json>(std::in_place, event.frame);
 }
 
 nlohmann::json TriggerManager::events_lost_frame(const std::string & message) {
@@ -780,22 +811,6 @@ nlohmann::json TriggerManager::events_lost_frame(const std::string & message) {
   frame["timestamp"] = to_iso8601(std::chrono::system_clock::now());
   frame["error"] = {{"error_code", ERR_VENDOR_ERROR}, {"vendor_code", ERR_X_MEDKIT_EVENTS_LOST}, {"message", message}};
   return frame;
-}
-
-uint64_t TriggerManager::take_lost_events(const std::string & trigger_id) {
-  std::shared_ptr<TriggerState> state;
-  {
-    std::lock_guard<std::mutex> lock(triggers_mutex_);
-    auto it = triggers_.find(trigger_id);
-    if (it == triggers_.end()) {
-      return 0;
-    }
-    state = it->second;
-  }
-  std::lock_guard<std::mutex> sub_lock(state->mtx);
-  const uint64_t lost = state->lost_events;
-  state->lost_events = 0;
-  return lost;
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,13 +1153,12 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
       envelope["timestamp"] = to_iso8601(std::chrono::system_clock::now());
       envelope["payload"] = change.value;
 
-      // C2 fix: push to bounded deque instead of overwriting single optional.
-      // Drop oldest events when queue is full to prevent unbounded growth.
-      state->pending_events.push_back(std::move(envelope));
-      if (state->pending_events.size() > TriggerState::kMaxPendingEvents) {
-        state->pending_events.pop_front();
-        // Counted, so the stream tells its client instead of a silent gap.
-        ++state->lost_events;
+      // Every stream reads the log at its own cursor. It keeps the newest
+      // kMaxPendingEvents: a stream that falls further behind is told how
+      // many it lost (read_stream_events).
+      state->events.push_back(StreamEvent{++state->newest_stream_id, std::move(envelope)});
+      if (state->events.size() > TriggerState::kMaxPendingEvents) {
+        state->events.pop_front();
       }
 
       // I6 fix: capture data under lock, then release before doing I/O.

@@ -1663,17 +1663,18 @@ void RESTServer::setup_routes() {
           .description(std::string("Server-Sent Events stream for trigger notifications on this ") + et.singular +
                        ". Each frame's `data:` field is a TriggerEventFrame. An idle stream sends "
                        "`:keepalive` comment lines every 15s, which carry no JSON. The `id:` is the "
-                       "trigger's own sequence from a random start; a stream opened without "
-                       "`Last-Event-ID` starts with an id-only block. Lost events (queue overflow, or a "
-                       "`Last-Event-ID` that is not the newest id, or events another connection on the trigger "
-                       "took) are reported by a frame whose `error` has vendor_code `x-medkit-events-lost`.")
+                       "trigger's own sequence from a random start, and every open stream gets every event; "
+                       "a stream opened without `Last-Event-ID` starts with an id-only block. Lost events (more "
+                       "than the 100 the trigger holds fired before the stream read them, or a `Last-Event-ID` "
+                       "the trigger no longer holds the events after) are reported by a frame whose `error` has "
+                       "vendor_code `x-medkit-events-lost`.")
           // {timestamp, payload | error}: TriggerManager builds both frames
           // (events_lost_frame for the error one); TriggerHandlers sends them.
           .success_schema<dto::TriggerEventFrame>()
           .header_param("Last-Event-ID",
-                        "Id of the last frame the client received. The stream resumes if it is the newest id "
-                        "delivered; any other id gets an `x-medkit-events-lost` frame first. Omit to start "
-                        "with an id-only block that gives the client its cursor.",
+                        "Id of the last frame the client received. The stream replays the events after it "
+                        "while the trigger still holds them; any other id gets an `x-medkit-events-lost` frame "
+                        "first. Omit to start with an id-only block that gives the client its cursor.",
                         /*required=*/false)
           // TriggerHandlers::sse_trigger_events answers 503 once the SSE
           // client limit is reached. The recorder cannot reach it: the fixture

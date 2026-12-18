@@ -21,8 +21,6 @@
 #include <cstring>
 #include <functional>
 #include <memory>
-#include <openssl/ssl.h>
-#include <poll.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -39,6 +37,7 @@
 #include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/http/detail/primitives.hpp"
+#include "ros2_medkit_gateway/http/detail/sse_peer.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -46,22 +45,6 @@ namespace handlers {
 namespace fd = ros2_medkit::fault_detection;
 
 namespace {
-
-// cpp-httplib's TLS writability check peeks encrypted bytes, so a queued
-// close_notify can hide a TCP FIN. POLLRDHUP reports that FIN even when there
-// are unread bytes. Do not treat POLLIN itself as a disconnect: TLS control
-// records (e.g. KeyUpdate) can arrive on an otherwise healthy stream.
-bool tls_peer_closed(int fd) {
-  if (fd < 0) {
-    return false;  // Plain HTTP, or no native TLS socket available
-  }
-  pollfd watched{fd, 0, 0};
-#ifdef POLLRDHUP
-  watched.events = POLLRDHUP;
-#endif
-  const auto closed_events = watched.events | POLLHUP | POLLERR | POLLNVAL;
-  return ::poll(&watched, 1, 0) > 0 && (watched.revents & closed_events) != 0;
-}
 
 std::string sanitize_sse_event_type(std::string event_type) {
   event_type.erase(std::remove(event_type.begin(), event_type.end(), '\r'), event_type.end());
@@ -613,7 +596,7 @@ std::function<bool(httplib::DataSink &)> SSEFaultHandler::make_stream_loop(uint6
           // never hold the queue lock across it. Keep the original deadline
           // so these checks neither reset the keepalive nor send extra frames.
           lock.unlock();
-          if (tls_peer_closed(tls_fd) || !sink.is_writable()) {
+          if (http::detail::tls_peer_closed(tls_fd) || !sink.is_writable()) {
             return false;  // Client disconnected / socket no longer writable
           }
           lock.lock();
@@ -682,9 +665,7 @@ http::Result<http::SseStream> SSEFaultHandler::sse_stream(const http::TypedReque
   // chained or bidirectional peering. Serve that request from the local graph
   // only.
   const bool relay_peers = !req.header("X-Medkit-No-Fan-Out").has_value();
-  // The descriptor belongs to httplib and stays valid while the response's
-  // content provider runs. We only poll it, never read from or close it.
-  const int tls_fd = raw_req.ssl ? SSL_get_fd(raw_req.ssl) : -1;
+  const int tls_fd = http::detail::tls_socket_fd(raw_req);
   auto loop = make_stream_loop(last_event_id, relay_peers, tls_fd);
   http::SseStream stream;
   stream.next_event = [loop = std::move(loop), release_guard](httplib::DataSink & sink) mutable {
@@ -724,7 +705,7 @@ void SSEFaultHandler::handle_stream(const httplib::Request & req, httplib::Respo
   res.set_header("Connection", "keep-alive");
   res.set_header("X-Accel-Buffering", "no");  // Disable nginx buffering
 
-  const int tls_fd = req.ssl ? SSL_get_fd(req.ssl) : -1;
+  const int tls_fd = http::detail::tls_socket_fd(req);
   auto loop = make_stream_loop(last_event_id, !req.has_header("X-Medkit-No-Fan-Out"), tls_fd);
 
   // Use chunked content provider for streaming

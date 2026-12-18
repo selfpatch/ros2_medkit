@@ -107,7 +107,7 @@ readable descriptor a reason that says "read-only" answers 403. The same holds f
 - `GET /api/v1/{entity}/{id}/triggers/{trigger_id}` - Get trigger details
 - `PUT /api/v1/{entity}/{id}/triggers/{trigger_id}` - Update trigger conditions
 - `DELETE /api/v1/{entity}/{id}/triggers/{trigger_id}` - Delete a trigger
-- `GET /api/v1/{entity}/{id}/triggers/{trigger_id}/events` - SSE stream of trigger events. Ids are the trigger's own sequence (random start per run); a stream without `Last-Event-ID` opens with an id-only block, and lost events (queue overflow past 100, or a `Last-Event-ID` that is not the newest id, e.g. after a restart) get a frame whose `error.vendor_code` is `x-medkit-events-lost`. Breaking changes: ids no longer count from 1 per connection, the route reads `Last-Event-ID`, and a frame can carry `error` instead of `payload`.
+- `GET /api/v1/{entity}/{id}/triggers/{trigger_id}/events` - SSE stream of trigger events. Ids are the trigger's own sequence (random start per run); a stream without `Last-Event-ID` opens with an id-only block, and every open stream gets every event, a `Last-Event-ID` replays the events after it, and lost events (more than the 100 the trigger holds fired before the stream read them, or a `Last-Event-ID` the trigger no longer holds the events after, e.g. after a restart) get a frame whose `error.vendor_code` is `x-medkit-events-lost`. Breaking changes: ids no longer count from 1 per connection, the route reads `Last-Event-ID`, and a frame can carry `error` instead of `payload`.
 
 ### Fault-Trigger Endpoints (threshold rules)
 

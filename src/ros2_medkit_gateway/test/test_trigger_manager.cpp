@@ -311,9 +311,9 @@ TEST_F(TriggerManagerTest, EventFrameCarriesTimestampAndPayloadAndNoError) {
   EXPECT_EQ(event->size(), 2u) << event->dump();
 }
 
-// Stream ids continue the trigger's own sequence, so a reconnecting client's
-// Last-Event-ID can be checked: it resumes only at newest_stream_id.
-TEST_F(TriggerManagerTest, StreamEventsGetConsecutiveIdsAndNewestIdIsTheResumePoint) {
+// An event gets the trigger's next stream id when it fires, so a reconnecting
+// client's Last-Event-ID says which events it has not read.
+TEST_F(TriggerManagerTest, EventsGetConsecutiveStreamIdsWhenTheyFire) {
   auto req = make_request("sensor", "OnChange");
   req.multishot = true;
   auto created = manager_->create(req);
@@ -328,20 +328,59 @@ TEST_F(TriggerManagerTest, StreamEventsGetConsecutiveIdsAndNewestIdIsTheResumePo
   // shutdown() lets the worker drain its queue before it joins: both changes
   // have reached the trigger when it returns.
   notifier_.shutdown();
-  // Ids are given at consume time: pending events have none yet, so the
-  // resume point has not moved.
-  EXPECT_EQ(manager_->newest_stream_id(created->id), before);
-
-  auto first = manager_->consume_stream_event(created->id);
-  auto second = manager_->consume_stream_event(created->id);
-  ASSERT_TRUE(first.has_value());
-  ASSERT_TRUE(second.has_value());
-  EXPECT_EQ(first->id, *before + 1);
-  EXPECT_EQ(second->id, *before + 2);
-  EXPECT_EQ(first->frame.at("payload"), json(1.0));
   EXPECT_EQ(manager_->newest_stream_id(created->id), *before + 2);
 
+  auto read = manager_->read_stream_events(created->id, *before);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 0u);
+  ASSERT_EQ(read->events.size(), 2u);
+  EXPECT_EQ(read->events[0].id, *before + 1);
+  EXPECT_EQ(read->events[1].id, *before + 2);
+  EXPECT_EQ(read->events[0].frame.at("payload"), json(1.0));
+
+  // A cursor at the newest event has nothing to read.
+  read = manager_->read_stream_events(created->id, *before + 2);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 0u);
+  EXPECT_TRUE(read->events.empty());
+
   EXPECT_FALSE(manager_->newest_stream_id("no_such_trigger").has_value());
+  EXPECT_FALSE(manager_->read_stream_events("no_such_trigger", 0).has_value());
+}
+
+// Readers do not take events from each other: two cursors at the same point
+// read the same events, and the trigger's own reader (consume_pending_event)
+// moves neither.
+TEST_F(TriggerManagerTest, EveryReaderGetsEveryEvent) {
+  auto req = make_request("sensor", "OnChange");
+  req.multishot = true;
+  auto created = manager_->create(req);
+  ASSERT_TRUE(created.has_value());
+  const uint64_t cursor = *manager_->newest_stream_id(created->id);
+
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(1.0));
+  notifier_.notify("data", SovdEntityType::APP, "sensor", "/temperature", json(2.0));
+  notifier_.shutdown();
+
+  ASSERT_TRUE(manager_->consume_pending_event(created->id).has_value());
+  ASSERT_TRUE(manager_->consume_pending_event(created->id).has_value());
+  EXPECT_FALSE(manager_->consume_pending_event(created->id).has_value());
+
+  for (int reader = 0; reader < 2; ++reader) {
+    auto read = manager_->read_stream_events(created->id, cursor);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->events.size(), 2u) << "reader " << reader;
+    EXPECT_EQ(read->events[0].frame.at("payload"), json(1.0));
+    EXPECT_EQ(read->events[1].frame.at("payload"), json(2.0));
+  }
+  // A new stream starts after the newest event a stream sent, never lower.
+  EXPECT_EQ(manager_->stream_cursor_range(created->id)->delivered, cursor);
+  manager_->mark_delivered(created->id, cursor + 2);
+  manager_->mark_delivered(created->id, cursor + 1);
+  EXPECT_EQ(manager_->stream_cursor_range(created->id)->delivered, cursor + 2);
+
+  EXPECT_TRUE(manager_->wait_for_stream_event(created->id, cursor, std::chrono::milliseconds(0)));
+  EXPECT_FALSE(manager_->wait_for_stream_event(created->id, cursor + 2, std::chrono::milliseconds(0)));
 }
 
 // A trigger in another run (or another trigger) starts at an unrelated point,
@@ -356,13 +395,14 @@ TEST_F(TriggerManagerTest, EachTriggerStartsItsStreamIdsAtARandomPoint) {
   EXPECT_NE(manager_->newest_stream_id(a->id), manager_->newest_stream_id(b->id));
 }
 
-// The queue keeps the newest kMaxPendingEvents. The dropped ones are counted
-// once, so the stream reports the loss instead of a silent gap.
-TEST_F(TriggerManagerTest, QueueOverflowCountsLostEventsOnce) {
+// The log keeps the newest kMaxPendingEvents. A reader behind them is told
+// how many it lost, and the cursor range says where a reader can resume.
+TEST_F(TriggerManagerTest, LogOverflowReportsLostEventsToAReaderBehindIt) {
   auto req = make_request("sensor", "OnChange");
   req.multishot = true;
   auto created = manager_->create(req);
   ASSERT_TRUE(created.has_value());
+  const uint64_t cursor = *manager_->newest_stream_id(created->id);
 
   const int fired = static_cast<int>(TriggerManager::kMaxPendingEventsPerTrigger) + 5;
   for (int i = 0; i < fired; ++i) {
@@ -370,12 +410,25 @@ TEST_F(TriggerManagerTest, QueueOverflowCountsLostEventsOnce) {
   }
   notifier_.shutdown();  // drains the queue: every change above reached the trigger
 
-  EXPECT_EQ(manager_->take_lost_events(created->id), 5u);
-  EXPECT_EQ(manager_->take_lost_events(created->id), 0u) << "a loss is reported once";
-  auto oldest_left = manager_->consume_stream_event(created->id);
+  auto read = manager_->read_stream_events(created->id, cursor);
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(read->lost, 5u);
+  ASSERT_EQ(read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+  EXPECT_EQ(read->events.front().frame.at("payload"), json(5));
+  EXPECT_EQ(read->events.front().id, cursor + 6);
+
+  auto range = manager_->stream_cursor_range(created->id);
+  ASSERT_TRUE(range.has_value());
+  EXPECT_EQ(range->lowest, cursor + 5);
+  EXPECT_EQ(range->newest, cursor + static_cast<uint64_t>(fired));
+  EXPECT_EQ(range->delivered, range->lowest) << "a new stream starts at the oldest event held";
+  EXPECT_EQ(manager_->read_stream_events(created->id, range->lowest)->lost, 0u);
+
+  // The trigger's own reader skips what the log dropped.
+  auto oldest_left = manager_->consume_pending_event(created->id);
   ASSERT_TRUE(oldest_left.has_value());
-  EXPECT_EQ(oldest_left->frame.at("payload"), json(5));
-  EXPECT_EQ(manager_->take_lost_events("no_such_trigger"), 0u);
+  EXPECT_EQ(oldest_left->at("payload"), json(5));
+  EXPECT_FALSE(manager_->stream_cursor_range("no_such_trigger").has_value());
 }
 
 TEST_F(TriggerManagerTest, EventsLostFrameHasTimestampAndVendorErrorAndNoPayload) {
