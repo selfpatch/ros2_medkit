@@ -34,6 +34,7 @@
 #include <netdb.h>
 
 #include "ros2_medkit_gateway/core/aggregation/entity_merger.hpp"
+#include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/fan_out_helpers.hpp"
@@ -1146,6 +1147,24 @@ void AggregationManager::forward_request(const std::string & peer_name, const ht
   // id merely starts that way.
   httplib::Request modified_req = req;
   modified_req.path = target_path;
+  // An older owner accepts only "reset" for "/reset". Adapt at the hop
+  // facing that owner, even if a previous gateway already projected the
+  // URL onto a member. Never retry a POST or rewrite a topic path.
+  if (!peer->supports_root_operation_paths()) {
+    if (const auto entity = locate_entity_segment(target_path)) {
+      const auto offset = entity->id_pos + entity->id_len;
+      constexpr std::string_view root = "/operations//";
+      if (target_path.compare(offset, root.size(), root) == 0) {
+        const auto end = target_path.find('/', offset + root.size());
+        constexpr std::string_view executions = "/executions";
+        if (end != std::string::npos && end > offset + root.size() &&
+            target_path.compare(end, executions.size(), executions) == 0 &&
+            (end + executions.size() == target_path.size() || target_path[end + executions.size()] == '/')) {
+          modified_req.path.erase(offset + root.size() - 1, 1);
+        }
+      }
+    }
+  }
   modified_req.headers.erase(kFanOutVisitedHeader);
   modified_req.set_header(kFanOutVisitedHeader, visited_value);
 
@@ -1160,6 +1179,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
   struct PeerResult {
     std::string peer_name;
     bool success{false};
+    bool complete_collection{false};
     /// Wire token for why this peer failed, from `peer_failure_reason`. Empty
     /// on success. Built here rather than discarded, which is what left every
     /// fan-out failure indistinguishable on the wire.
@@ -1247,6 +1267,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       auto & response_json = result.value();
       if (response_json.contains("items") && response_json["items"].is_array()) {
         pr.items = response_json["items"];
+        pr.complete_collection = true;
       }
       // A peer that fanned out further and could not reach everything says so.
       // Dropping that would report this answer complete without those items.
@@ -1255,6 +1276,7 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
                                 x_medkit->contains("partial") && (*x_medkit)["partial"].is_boolean() &&
                                 (*x_medkit)["partial"].get<bool>();
       if (peer_partial) {
+        pr.complete_collection = false;
         // The failed peers the peer names, each once and up to
         // kMaxNestedPeerFailures of them, then the reason it gives for each,
         // read in one pass over peer_failures: matching every name against
@@ -1338,6 +1360,9 @@ AggregationManager::FanOutResult AggregationManager::fan_out_get(const std::stri
       fan_out_result.peer_failures.push_back(dto::PeerFailure{pr.peer_name, std::move(pr.failure_reason)});
       fan_out_result.failed_peers.push_back(std::move(pr.peer_name));
       continue;
+    }
+    if (pr.complete_collection) {
+      fan_out_result.complete_collections.insert(pr.peer_name);
     }
     for (auto & item : pr.items) {
       fan_out_result.merged_items.push_back(std::move(item));

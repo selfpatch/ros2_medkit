@@ -26,7 +26,9 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include <rclcpp/qos.hpp>
 #include <rclcpp/serialized_message.hpp>
 
 #include "ros2_medkit_gateway/core/data/topic_data_provider.hpp"
@@ -35,6 +37,10 @@
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
 namespace ros2_medkit_gateway {
+
+namespace ros2 {
+class Ros2TopicTransport;
+}
 
 /**
  * @brief ROS 2 default implementation of TopicDataProvider.
@@ -72,6 +78,10 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
     /// lists: excess topics are processed in follow-up chunks instead of
     /// spawning one std::async per topic.
     std::size_t max_parallel_samples;
+    /// PUT publishers live on the gateway node, not on the subscription executor.
+    std::string gateway_name;
+    std::string gateway_namespace;
+    std::weak_ptr<ros2::Ros2TopicTransport> write_transport;
 
     // Explicit ctor: GCC nested-default-member-init limitation (same as
     // Ros2SubscriptionExecutor::Config).
@@ -115,6 +125,7 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
                                                                           std::chrono::milliseconds timeout) override;
 
   std::optional<TopicInfo> get_topic_info(const std::string & topic) override;
+  tl::expected<std::optional<TopicInfo>, ErrorInfo> lookup_topic_info(const std::string & topic) override;
   bool has_publishers(const std::string & topic) override;
   std::vector<TopicInfo> discover(const std::string & namespace_prefix) override;
   std::vector<TopicInfo> discover_all() override;
@@ -148,7 +159,28 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
   [[nodiscard]] static bool is_system_topic(const std::string & topic_name);
 
  private:
+  friend class ros2::Ros2TopicTransport;
+  // Only callers creating an endpoint wait. Eviction on the subscription
+  // worker must never wait for a caller doing synchronous work on it.
+  struct TopicTransition {
+    TopicTransition(Ros2TopicDataProvider & owner, const std::string & topic);
+    ~TopicTransition();
+    TopicTransition(const TopicTransition &) = delete;
+    TopicTransition & operator=(const TopicTransition &) = delete;
+    Ros2TopicDataProvider & owner;
+    const std::string & topic;
+  };
+  void finish_transition(const std::string & topic);
+  struct WriteTargets {
+    std::vector<rclcpp::QoS> readers;
+    bool sampled{false};
+  };
+  WriteTargets prepare_write(const std::string & topic, const std::string & type);
+  size_t internal_matches(const std::string & topic, const std::string & type, const rclcpp::QoS & offered) const;
+
   struct PoolEntry {
+    void retire();
+
     std::string topic;
     std::string cached_type;
     std::unique_ptr<ros2_common::Ros2SubscriptionSlot> slot;
@@ -161,15 +193,15 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
     std::atomic<bool> shutdown{false};
   };
 
-  rclcpp::QoS qos_for(const std::string & topic) const;
+  rclcpp::QoS qos_for(const std::string & topic, const std::string & type) const;
   void on_graph_change();
 
   Config cfg_;
   std::shared_ptr<ros2_common::Ros2SubscriptionExecutor> exec_;
   std::shared_ptr<ros2_medkit_serialization::JsonSerializer> serializer_;
 
-  // Message types whose package is not installed: warned once, then skipped on
-  // subsequent samples instead of re-attempting deserialize per message.
+  // Track distinct failures for /health and warn once per type. Do not
+  // use this as a negative cache: a later lookup may succeed.
   // Bounded by kMaxUnsupportedTypes so a stack advertising many distinct
   // unknown types cannot grow the cache without limit.
   static constexpr std::size_t kMaxUnsupportedTypes = 4096;
@@ -193,6 +225,9 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
   mutable std::mutex sweep_mutex_;
 
   mutable std::mutex pool_mtx_;
+  // One creator and any overlapping evictions, only while in flight.
+  std::unordered_map<std::string, std::size_t> transitions_;
+  std::condition_variable transition_cv_;
   std::unordered_map<std::string, std::shared_ptr<PoolEntry>> pool_;
   /// MRU at front, LRU at back. Only touched under pool_mtx_.
   std::list<std::string> lru_order_;
@@ -200,6 +235,7 @@ class Ros2TopicDataProvider final : public TopicDataProvider {
 
   std::size_t graph_listener_token_{ros2_common::Ros2SubscriptionExecutor::kMaxGraphListeners};
   rclcpp::TimerBase::SharedPtr idle_sweep_timer_;
+  rclcpp::TimerBase::SharedPtr retirement_timer_;
 
   std::atomic<std::size_t> pool_hits_{0};
   std::atomic<std::size_t> pool_misses_{0};

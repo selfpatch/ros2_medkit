@@ -59,7 +59,7 @@ using AllDtos = std::tuple<
     FaultTriggerRule, FaultTriggerRuleCreateRequest, FaultTriggerRuleList, XMedkitOperationItem,
     XMedkitOperationExecution, OperationItem, Collection<OperationItem>, OperationDetail, OperationExecution,
     ExecutionId, Collection<ExecutionId>, ExecutionCreateRequest, ExecutionCreateAsync, ExecutionUpdateRequest,
-    OperationExecutionResult,
+    OperationExecutionResult, OperationDescription,
     // Configuration domain DTOs
     ConfigXMedkitItem, ConfigurationMetaData, ConfigListXMedkit, Collection<ConfigurationMetaData, ConfigListXMedkit>,
     ConfigValueXMedkit, ConfigurationReadValue, ConfigurationWriteRequest, ConfigurationDeleteResultItem,

@@ -103,6 +103,8 @@ ros2_medkit_gateway::ros2_common::Ros2SubscriptionExecutor::Config declare_execu
 
 ros2_medkit_gateway::Ros2TopicDataProvider::Config declare_data_provider_config(rclcpp::Node & node) {
   ros2_medkit_gateway::Ros2TopicDataProvider::Config cfg;
+  cfg.gateway_name = node.get_name();
+  cfg.gateway_namespace = node.get_namespace();
 
   const auto pool_size = node.declare_parameter<int64_t>("data_provider.max_pool_size", 256);
   const auto pool_size_used = std::clamp<int64_t>(pool_size, 1, 4096);
@@ -433,7 +435,8 @@ int main(int argc, char ** argv) {
     // previously killed /data on Rolling (now Lyrical) when concurrent HTTP handler threads
     // created subscriptions on the same node.
     const auto exec_cfg = declare_executor_config(*node);
-    const auto dp_cfg = declare_data_provider_config(*node);
+    auto dp_cfg = declare_data_provider_config(*node);
+    dp_cfg.write_transport = node->get_topic_transport();
 
     // Issue #440: warn if the HTTP pool cannot cover the documented worst case.
     // Every SSE stream pins a worker for its lifetime and every cold-/data wait

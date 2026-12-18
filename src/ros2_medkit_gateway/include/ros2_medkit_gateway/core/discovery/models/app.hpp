@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace ros2_medkit_gateway {
@@ -148,6 +149,12 @@ struct App {
   /// entity is being retained from its last known declaration. A retained
   /// entity stays addressable and reports why it cannot be reached.
   bool available{true};
+  /// Peer operations addressed by path even when a sibling is absent from discovery.
+  std::unordered_set<std::string> peer_operation_paths;
+  /// Group membership before the merge. The peer lists data under the
+  /// direct area and its ancestors, operations only under the direct area.
+  std::vector<std::string> peer_areas;
+  std::unordered_set<std::string> peer_functions;
 
   // === Serialization methods ===
 
@@ -175,7 +182,9 @@ inline bool operator==(const App & a, const App & b) {
          a.ros_binding == b.ros_binding && a.bound_fqn == b.bound_fqn && a.is_online == b.is_online &&
          a.external == b.external && a.topics == b.topics && a.services == b.services && a.actions == b.actions &&
          a.source == b.source && a.original_id == b.original_id && a.routed_to == b.routed_to &&
-         a.contributors == b.contributors && a.declared_source == b.declared_source && a.available == b.available;
+         a.contributors == b.contributors && a.declared_source == b.declared_source && a.available == b.available &&
+         a.peer_operation_paths == b.peer_operation_paths && a.peer_areas == b.peer_areas &&
+         a.peer_functions == b.peer_functions;
 }
 inline bool operator!=(const App & a, const App & b) {
   return !(a == b);

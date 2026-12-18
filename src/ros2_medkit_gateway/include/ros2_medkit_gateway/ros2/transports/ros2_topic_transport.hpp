@@ -18,8 +18,9 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
-#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -71,6 +72,10 @@ class Ros2TopicTransport : public TopicTransport {
    */
   void set_data_provider(TopicDataProvider * provider);
 
+  void retire_incompatible_publisher(const std::string & topic, const std::string & type);
+  /// Drop timed-out retirement records once the endpoint leaves the graph.
+  void reap_retired_publishers();
+
   json publish(const std::string & topic_path, const std::string & msg_type, const json & data,
                std::chrono::duration<double> timeout) override;
 
@@ -79,15 +84,36 @@ class Ros2TopicTransport : public TopicTransport {
   std::pair<uint64_t, uint64_t> count_publishers_subscribers(const std::string & topic_name) const override;
 
  private:
-  rclcpp::GenericPublisher::SharedPtr get_or_create_publisher(const std::string & topic_path,
-                                                              const std::string & msg_type);
+  struct Writer {
+    std::size_t users{0};
+    std::mutex mutex;
+    std::string type;
+    rclcpp::GenericPublisher::SharedPtr publisher;
+    bool wait_for_reader{false};
+    std::optional<rmw_gid_t> retiring;
+  };
+  // Pin a stable map entry before waiting for its mutex. The last user
+  // removes failed creations as well as fully retired endpoints.
+  struct WriterHandle {
+    WriterHandle(Ros2TopicTransport & owner, const std::string & topic, bool create);
+    ~WriterHandle();
+    WriterHandle(const WriterHandle &) = delete;
+    WriterHandle & operator=(const WriterHandle &) = delete;
+    Ros2TopicTransport & owner;
+    const std::string & topic;
+    Writer * writer{nullptr};
+  };
+  void retire_locked(Writer & writer, const std::string & topic, const std::string & type);
+  void publish_serialized(const std::string & topic_path, const std::string & msg_type,
+                          const rclcpp::SerializedMessage & message);
 
   rclcpp::Node * node_;
   std::shared_ptr<ros2_medkit_serialization::JsonSerializer> serializer_;
   TypeSchemaProvider & schemas_;
 
-  mutable std::shared_mutex publishers_mutex_;
-  std::unordered_map<std::string, rclcpp::GenericPublisher::SharedPtr> publishers_;
+  std::mutex publishers_mutex_;
+  std::unordered_map<std::string, Writer> publishers_;
+  std::atomic<std::size_t> retiring_count_{0};
 
   // Set on the main thread after HTTP serves (see GatewayNode::set_topic_data_provider).
   std::atomic<TopicDataProvider *> data_provider_{nullptr};

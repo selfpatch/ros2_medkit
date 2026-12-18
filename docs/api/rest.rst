@@ -846,6 +846,10 @@ What this means for a request:
 - A bare id that names one item works, on every route. Every client that sends
   the ROS short name keeps working, and it is what the generated OpenAPI
   document describes.
+- A topic shared by several Apps on the same remote graph keeps its bare path,
+  even through an intermediate gateway. When a path belongs to multiple remote
+  graphs and has no local owner, GET and PUT return ``400 invalid-request`` for
+  the bare path. Use the member-qualified id from the data collection.
 - ``POST /{entity}/operations/{id}/executions`` with a bare id that more than
   one member provides is refused with ``400 invalid-request``, naming the
   qualified form and listing the members in ``parameters.member_ids``. That
@@ -1143,6 +1147,97 @@ with fewer than ``N`` characters. An operation has one schema per message of
 its type: ``type_info.request`` and ``type_info.response`` for a service, and
 ``type_info.goal``, ``type_info.result`` and ``type_info.feedback`` for an
 action.
+
+When a known topic has no sample yet, GET returns 200 with
+``x-medkit.status`` set to ``metadata_only``. The schema and default value
+are still available. If the gateway that owns the resource lacks the ROS 2
+package or its C++ introspection support, it omits the item from the data
+or operations list. A collection containing only such items loses its
+capability and link. A direct read, write or execution using that type
+returns 404 with ``vendor_code`` set to
+``x-medkit-ros2-type-introspection-failed`` and the interface name in
+``parameters.type``. A PUT needs the same introspection support to encode
+the message that a GET needs to decode it. The owner rejects an unsupported
+write before publishing. Install the interface package on the owning gateway.
+An aggregator forwards the owner's answer.
+
+When PUT replaces a publisher's type or creates a writer after sampling,
+the gateway allows up to one second for a compatible external subscriber
+to match for 150 ms. Its own sampling subscription does not count. A write
+still publishes once with volatile durability if no reader matches.
+Success confirms publication, not receipt by a subscribing application.
+
+An unavailable operation can still share a name with a supported one.
+Use the ID returned by the operations list, including any member or path
+qualifier. In a collision, a path at the root keeps its leading slash,
+so ``/reset`` is distinct from the ambiguous short name ``reset``.
+
+For a locally merged group, a complete list from the owner can withdraw
+an item or require a path qualifier before the next discovery refresh.
+The grouping uses that observation in subsequent requests and documents.
+If another member recovers an operation with the same short name, use
+the member-qualified IDs for both copies. Execution follow-ups reuse
+the operation ID accepted by the owning peer at the start. When that
+ID is a path, they retain the original action path even if a different
+action now has the same short name. An older peer that accepts only a
+short ID still resolves the name itself.
+On the existing health check, an owner indicates support for exact
+root operation paths with ``X-Medkit-Root-Operation-Paths: 1``. When
+forwarding to an older owner, the gateway sends a root operation by
+its short name and relies on that owner's name resolution. The gateway
+never retries an execution start to determine the owner's capabilities.
+Before the first complete list, a partial reply can also reveal a
+second provider. An omitted item alone does not establish a withdrawal.
+If a peer goes silent or sends a partial reply, the group retains topic
+roles, withdrawals and the last confirmed IDs for discovered operations
+until the next discovery refresh. Without a complete reply the group can fall back
+to the discovery declaration. When separate remote ROS graphs share
+a topic name, use the listed member-qualified ID (such as
+``controller:/alarm``) for both reads and writes, even if only one
+copy remains visible. A recovered topic can also use this form until the
+next refresh. A subscriber on a remote graph does not make the local copy
+writable. For newly listed operations in a merged group, the owner can
+accept a start before the group has a local description. The individual
+GET returns 404 until discovery includes that operation. Until then,
+an empty partial reply can also omit it from the list. It reappears
+when the owner supplies it again or discovery catches up.
+
+An area learns direct topics of a routed component from the owner's
+area list. With aggregation enabled, a bare PUT to an area, component
+or function with no known owner for the topic returns 404, even after
+the last remote member leaves. A GET for a name unknown to both
+the group and the local ROS graph still returns empty metadata. A GET
+for an unrelated local topic returns 404. If a remote member disappears
+between lookup and dispatch, the gateway rejects the request with 404.
+
+When several members share a topic and the combined direction is
+``both``, the owner's data list with ``X-Medkit-No-Fan-Out`` can include
+``x-medkit.member_directions`` in the same order as ``x-medkit.member_ids``.
+This keeps a publisher's document read-only when another member subscribes
+to the same topic. Older peers can omit this field.
+
+For topic and operation documents, the aggregator adds either
+``x-medkit-data-docs=true`` or ``x-medkit-operation-docs=true``
+to its existing entity detail request with ``X-Medkit-No-Fan-Out``.
+This applies to apps, components, functions and areas. The optional
+fields require the same read access as the corresponding collection.
+The owner's ``x-medkit.data_descriptions`` lists visible topics and their
+directions on its graph. For an individual topic, ``x-medkit-data-id``
+restricts the response to that topic and ``x-medkit.data_id_unavailable``
+identifies a known topic without usable type support.
+The owner's ``x-medkit.operation_descriptions`` lists the current visible
+IDs, names, types and execution modes. This keeps the document consistent
+with the owner's list between discovery refreshes.
+Plugins and intermediate gateways that do not enumerate the ROS operations
+omit this field. The aggregator then uses its discovery snapshot.
+
+For an individual document, ``x-medkit-operation-id`` restricts the response
+to that operation. The owner sets ``x-medkit.operation_id_unavailable`` to
+``true`` for a known but hidden or ambiguous ID, without naming hidden
+operations. A value of ``false`` preserves the route for a supported or
+unknown ID. The signal is absent when the owner has disabled operations.
+Older peers that omit this signal can still yield a generic document for
+an unlisted ID.
 
 A write (``PUT`` of a data item, the ``parameters`` of a service or action
 execution) follows the same rules, and is checked against the type before
@@ -4273,6 +4368,9 @@ Vendor-specific ``x-medkit-*`` codes are enveloped: the response carries
    * - ``x-medkit-ros2-topic-unavailable``
      - 404
      - The data resource names a topic the ROS 2 graph does not currently have
+   * - ``x-medkit-ros2-type-introspection-failed``
+     - 404
+     - The owning gateway cannot load the ROS 2 type in ``parameters.type``
    * - ``x-medkit-ros2-service-unavailable``
      - 500
      - A ROS 2 service call backing an operation failed

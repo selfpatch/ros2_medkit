@@ -87,17 +87,18 @@ struct XMedkitDataItem {
   /// retained declaration because the member that owns it is not answering -
   /// the item is still part of the tree, and still addressable.
   std::optional<bool> available;
+  /// Same order as member_ids on a no-fan-out response for a mixed topic.
+  std::optional<std::vector<std::string>> member_directions;
 };
 
 template <>
-inline constexpr auto dto_fields<XMedkitDataItem> =
-    std::make_tuple(field("ros2", &XMedkitDataItem::ros2), field("type_info", &XMedkitDataItem::type_info),
-                    field("entity_id", &XMedkitDataItem::entity_id), field("status", &XMedkitDataItem::status),
-                    field("publisher_created", &XMedkitDataItem::publisher_created),
-                    field("timestamp", &XMedkitDataItem::timestamp),
-                    field("publisher_count", &XMedkitDataItem::publisher_count),
-                    field("subscriber_count", &XMedkitDataItem::subscriber_count),
-                    field("member_ids", &XMedkitDataItem::member_ids), field("available", &XMedkitDataItem::available));
+inline constexpr auto dto_fields<XMedkitDataItem> = std::make_tuple(
+    field("ros2", &XMedkitDataItem::ros2), field("type_info", &XMedkitDataItem::type_info),
+    field("entity_id", &XMedkitDataItem::entity_id), field("status", &XMedkitDataItem::status),
+    field("publisher_created", &XMedkitDataItem::publisher_created), field("timestamp", &XMedkitDataItem::timestamp),
+    field("publisher_count", &XMedkitDataItem::publisher_count),
+    field("subscriber_count", &XMedkitDataItem::subscriber_count), field("member_ids", &XMedkitDataItem::member_ids),
+    field("available", &XMedkitDataItem::available), field("member_directions", &XMedkitDataItem::member_directions));
 
 template <>
 inline constexpr std::string_view dto_name<XMedkitDataItem> = "XMedkitDataItem";

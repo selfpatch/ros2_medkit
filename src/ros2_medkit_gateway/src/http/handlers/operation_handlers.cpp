@@ -14,12 +14,14 @@
 
 #include "ros2_medkit_gateway/core/http/handlers/operation_handlers.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/models/aggregation_service.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -33,6 +35,7 @@
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
 #include "ros2_medkit_gateway/core/http/operation_item_id.hpp"
+#include "ros2_medkit_gateway/core/http/type_support_error.hpp"
 #include "ros2_medkit_gateway/core/managers/data_access_manager.hpp"
 #include "ros2_medkit_gateway/core/managers/operation_manager.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
@@ -42,6 +45,7 @@
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/dto/operations.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -104,21 +108,18 @@ struct EntityOpsLookup {
 tl::expected<EntityOpsLookup, ErrorInfo> resolve_entity_operations(const ThreadSafeEntityCache & cache,
                                                                    SovdEntityType type, const std::string & entity_id) {
   EntityOpsLookup out;
+  out.ops = AggregationService(&cache).get_operations(type, entity_id);
   switch (type) {
     case SovdEntityType::COMPONENT:
-      out.ops = cache.get_component_operations(entity_id);
       out.entity_type = "component";
       return out;
     case SovdEntityType::APP:
-      out.ops = cache.get_app_operations(entity_id);
       out.entity_type = "app";
       return out;
     case SovdEntityType::AREA:
-      out.ops = cache.get_area_operations(entity_id);
       out.entity_type = "area";
       return out;
     case SovdEntityType::FUNCTION:
-      out.ops = cache.get_function_operations(entity_id);
       out.entity_type = "function";
       return out;
     case SovdEntityType::SERVER:
@@ -147,6 +148,18 @@ bool names_a_member(const AggregatedOperations & ops, const MemberRef & member) 
     }
   }
   return false;
+}
+
+// The merge admits every contributor to a shared leaf. Only the serving
+// peer can list that Component's operations. Apps have independent routes.
+bool reports_member(const AggregatedOperations & ops, const MemberRef & member, const std::string & peer) {
+  if (member.type == SovdEntityType::COMPONENT && ops.aggregation_level == "area") {
+    const auto owner = ops.area_component_peers.find(member.id);
+    if (owner == ops.area_component_peers.end() || owner->second != peer) {
+      return false;
+    }
+  }
+  return names_a_member(ops, member);
 }
 
 /// The member of `ops` that the member half `member_id` names, by type and id.
@@ -310,6 +323,14 @@ struct ResolvedOperation {
   }
 };
 
+MemberRef owner_for(const AggregatedOperations & ops, OperationKind kind, const std::string & full_path,
+                    const http::MemberQualifiedId & parsed);
+
+std::string owner_operation_id(const AggregatedOperations & ops, const MemberRef & owner, const std::string & name,
+                               const std::string & path) {
+  return ops.peer_requires_path(owner, path) ? http::path_item_id(path) : name;
+}
+
 /// Resolve `parsed` against the entity's operations.
 ///
 /// A member half selects among same-named operations using the owners recorded
@@ -331,14 +352,16 @@ ResolvedOperation resolve_operation(const AggregatedOperations & ops, const http
   for (const auto & svc : ops.services) {
     if (http::operation_item_id_names(svc.name, svc.full_path, parsed.item_id) &&
         owned_by_target(OperationKind::SERVICE, svc.full_path)) {
-      resolved.service = svc;
+      resolved.service =
+          ops.for_owner(OperationKind::SERVICE, svc, owner_for(ops, OperationKind::SERVICE, svc.full_path, parsed));
       return resolved;
     }
   }
   for (const auto & act : ops.actions) {
     if (http::operation_item_id_names(act.name, act.full_path, parsed.item_id) &&
         owned_by_target(OperationKind::ACTION, act.full_path)) {
-      resolved.action = act;
+      resolved.action =
+          ops.for_owner(OperationKind::ACTION, act, owner_for(ops, OperationKind::ACTION, act.full_path, parsed));
       return resolved;
     }
   }
@@ -352,6 +375,8 @@ struct OperationMatch {
   std::string member_id;  ///< empty when the entity exposes its operations directly
   /// The type of that member: an App and a Component may share an id.
   SovdEntityType member_type{SovdEntityType::UNKNOWN};
+  std::string type;
+  std::string live_id{};
 };
 
 /// Everything `parsed` names, in collection order, using the same predicate
@@ -363,8 +388,8 @@ struct OperationMatch {
 std::vector<OperationMatch> matching_operations(const AggregatedOperations & ops,
                                                 const http::MemberQualifiedId & parsed) {
   std::vector<OperationMatch> matches;
-  const auto record = [&ops, &parsed, &matches](OperationKind kind, const std::string & full_path) {
-    auto owners = ops.owners_of(kind, full_path);
+  const auto record = [&ops, &parsed, &matches](OperationKind kind, const auto & op) {
+    auto owners = ops.owners_of(kind, op.full_path);
     if (owners.empty()) {
       owners.emplace_back();
     }
@@ -372,17 +397,17 @@ std::vector<OperationMatch> matching_operations(const AggregatedOperations & ops
       if (parsed.has_member && member.id != parsed.member_id) {
         continue;
       }
-      matches.push_back(OperationMatch{full_path, member.id, member.type});
+      matches.push_back(OperationMatch{op.full_path, member.id, member.type, ops.for_owner(kind, op, member).type});
     }
   };
   for (const auto & svc : ops.services) {
     if (http::operation_item_id_names(svc.name, svc.full_path, parsed.item_id)) {
-      record(OperationKind::SERVICE, svc.full_path);
+      record(OperationKind::SERVICE, svc);
     }
   }
   for (const auto & act : ops.actions) {
     if (http::operation_item_id_names(act.name, act.full_path, parsed.item_id)) {
-      record(OperationKind::ACTION, act.full_path);
+      record(OperationKind::ACTION, act);
     }
   }
   return matches;
@@ -414,6 +439,18 @@ MemberRef owner_for(const AggregatedOperations & ops, OperationKind kind, const 
 /// read with its type: an App and a Component may share an id.
 bool member_holds_operation_named(const ThreadSafeEntityCache & cache, const AggregatedOperations & ops,
                                   const MemberRef & member, const std::string & item_id) {
+  // An area can list a routed Component's own operation alongside one
+  // of its hosted Apps. The App must not mask that confirmed peer path.
+  if (member.type == SovdEntityType::COMPONENT && ops.area_component_peers.count(member.id)) {
+    const auto listed = ops.peer_changes.additional_operations.find(member.id);
+    if (listed != ops.peer_changes.additional_operations.end()) {
+      for (const auto & [path, id] : listed->second) {
+        if (http::parse_member_qualified_id(id, true).item_id == item_id || http::path_item_id(path) == item_id) {
+          return false;
+        }
+      }
+    }
+  }
   for (const auto & match : matching_operations(ops, http::MemberQualifiedId{std::string{}, item_id, false})) {
     const MemberRef owner{match.member_type, match.member_id};
     if (owner.id.empty()) {
@@ -448,8 +485,9 @@ std::vector<std::string> distinct_members(const std::vector<OperationMatch> & ma
   return members;
 }
 
-/// The refusal `parsed` earns on this entity, or nothing when it names at most
-/// one operation.
+enum class OperationAccess { Describe, Start };
+
+/// Reject withdrawn or ambiguous operation IDs on this entity.
 ///
 /// One construction for every route that resolves an operation id. A route that
 /// accepted an id another route refuses would serve one of several operations
@@ -460,43 +498,80 @@ std::vector<std::string> distinct_members(const std::vector<OperationMatch> & ma
 /// `parameters.operation_ids` carries the ids that DO address what collided,
 /// built by the rule the collection lists them under, so a caller sends one of
 /// them back instead of deriving the form itself.
-std::optional<ErrorInfo> refuse_if_ambiguous(const AggregatedOperations & ops, const http::MemberQualifiedId & parsed,
-                                             const std::string & entity_id, const std::string & operation_id) {
-  const std::vector<OperationMatch> matches = matching_operations(ops, parsed);
-  if (matches.size() < 2) {
+std::optional<ErrorInfo> operation_address_error(const AggregatedOperations & ops,
+                                                 const http::MemberQualifiedId & parsed, const std::string & entity_id,
+                                                 const std::string & operation_id, const HandlerContext * ctx = nullptr,
+                                                 OperationAccess access = OperationAccess::Describe) {
+  auto matches = matching_operations(ops, parsed);
+  if (!matches.empty()) {
+    http::visit_new_providers(ops, parsed, [&](const std::string & id, const std::string & path) {
+      const auto member = http::parse_member_qualified_id(id, true).member_id;
+      matches.push_back({path, member, SovdEntityType::UNKNOWN, {}, id});
+    });
+  }
+  const auto needs_path = [&ops](const OperationMatch & match) {
+    return ops.peer_requires_path({match.member_type, match.member_id}, match.full_path);
+  };
+  if (matches.size() == 1) {
+    const auto & match = matches.front();
+    // Only the owner can distinguish a vanished operation from a missing
+    // package. Forward an unambiguous start to that exact path below.
+    if (access == OperationAccess::Describe &&
+        ops.peer_changes.excludes({match.member_type, match.member_id}, match.full_path)) {
+      return make_error(404, ERR_OPERATION_NOT_FOUND, "Operation not found",
+                        json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+    }
+  }
+  if (matches.empty() || (matches.size() == 1 && (!needs_path(matches.front()) ||
+                                                  parsed.item_id == http::path_item_id(matches.front().full_path)))) {
     return std::nullopt;
   }
 
-  std::vector<std::string> paths;
-  paths.reserve(matches.size());
-  for (const auto & match : matches) {
-    paths.push_back(match.full_path);
-  }
-  const std::vector<std::string> members = distinct_members(matches);
-  json params{{"entity_id", entity_id}, {"operation_id", operation_id}, {"ros2_paths", paths}};
-  if (!members.empty()) {
-    params["member_ids"] = members;
-  }
-
+  // Refuse the ambiguous address even if a sibling is currently hidden.
+  // Suggest only IDs that unambiguously select a visible operation. A live
+  // peer has already filtered its own list and needs no local type check.
+  const auto ids = http::operation_item_ids(ops);
   const auto addressed_by_path = http::operation_paths_addressed_by_path(ops);
+  const auto * schemas = ctx ? ctx->services().type_schemas() : nullptr;
+  RequestTypes types;
+  std::vector<std::string> paths;
   std::vector<std::string> addressable;
-  addressable.reserve(matches.size());
+  std::vector<OperationMatch> visible;
   for (const auto & match : matches) {
-    std::string item = http::operation_item_half(parsed.item_id, match.full_path, addressed_by_path);
+    if (!match.live_id.empty()) {
+      paths.push_back(match.full_path);
+      addressable.push_back(match.live_id);
+      visible.push_back(match);
+      continue;
+    }
+    auto item = needs_path(match) ? http::path_item_id(match.full_path)
+                                  : http::operation_item_half(parsed.item_id, match.full_path, addressed_by_path);
     if (ops.is_aggregated && !match.member_id.empty()) {
       item = http::make_member_qualified_id(match.member_id, item);
     }
+    if (ids.ambiguous(item) || ops.peer_changes.excludes({match.member_type, match.member_id}, match.full_path) ||
+        (schemas && !member_is_peer_contributed(ctx->services().entity_cache(), {match.member_type, match.member_id}) &&
+         !types.available(*schemas, match.type, TypeUse::Operation))) {
+      continue;
+    }
+    paths.push_back(match.full_path);
     addressable.push_back(std::move(item));
+    visible.push_back(match);
   }
-  params["operation_ids"] = addressable;
+  const auto members = distinct_members(visible);
+  json params{
+      {"entity_id", entity_id}, {"operation_id", operation_id}, {"ros2_paths", paths}, {"operation_ids", addressable}};
+  if (!members.empty()) {
+    params["member_ids"] = members;
+  }
 
   if (members.size() > 1) {
     params["details"] = "Use format 'member_id:operation_id' to name the member that runs it";
     return make_error(400, ERR_INVALID_REQUEST, "Ambiguous operation id: more than one member provides it", params);
   }
   params["details"] =
-      "One provider exposes this short name at more than one ROS path; address the one you mean by that "
-      "path, without its leading slash";
+      "Use an operation id from the operations collection. A nested ROS path is written without its "
+      "leading slash. Keep the slash for a root path such as /reset.";
   return make_error(400, ERR_INVALID_REQUEST, "Ambiguous operation id: it names more than one operation", params);
 }
 
@@ -540,7 +615,7 @@ std::optional<MemberRef> served_member(const std::shared_ptr<const PeerIdIndex> 
 /// member that is not served here, is left out, as the collection leaves it
 /// out. With `X-Medkit-No-Fan-Out` no peer is asked, and none is unanswered.
 LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::TypedRequest & req,
-                                        const EntityInfo & entity_info) {
+                                        const EntityInfo & entity_info, const AggregatedOperations & group) {
   LivePeerOperations live;
   live.ops.is_aggregated = true;
   auto * agg = ctx.aggregation_manager();
@@ -581,12 +656,20 @@ LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::
       continue;
     }
     auto member = served_member(entity_info.peer_ids, fan_out.item_peers[index], item.x_medkit->member_ids->front());
-    if (!member) {
+    if (!member || !reports_member(group, *member, fan_out.item_peers[index])) {
       continue;
     }
     // One path two members list is one entry with two owners, as in the cache;
     // a service and an action at one path are two entries.
     const auto & ros2 = *item.x_medkit->ros2;
+    // The owner can require a path before the next discovery refresh.
+    // Check the advertised item half against this member's declared path.
+    const auto parsed = http::parse_member_qualified_id(item.id, true);
+    const auto & path = ros2.action ? ros2.action : ros2.service;
+    if (path && (!parsed.has_member || parsed.member_id == item.x_medkit->member_ids->front()) &&
+        parsed.item_id != item.name && parsed.item_id == http::path_item_id(*path)) {
+      live.ops.peer_operation_paths[*member].insert(*path);
+    }
     if (ros2.action.has_value()) {
       if (live.ops.owners_of(OperationKind::ACTION, *ros2.action).empty()) {
         ActionInfo act;
@@ -595,7 +678,7 @@ LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::
         act.type = ros2.type.value_or(std::string{});
         live.ops.actions.push_back(std::move(act));
       }
-      live.ops.add_owner(OperationKind::ACTION, *ros2.action, *member);
+      live.ops.add_typed_owner(OperationKind::ACTION, *ros2.action, *member, ros2.type.value_or(std::string{}));
     } else if (ros2.service.has_value()) {
       if (live.ops.owners_of(OperationKind::SERVICE, *ros2.service).empty()) {
         ServiceInfo svc;
@@ -604,7 +687,7 @@ LivePeerOperations live_peer_operations(const HandlerContext & ctx, const http::
         svc.type = ros2.type.value_or(std::string{});
         live.ops.services.push_back(std::move(svc));
       }
-      live.ops.add_owner(OperationKind::SERVICE, *ros2.service, *member);
+      live.ops.add_typed_owner(OperationKind::SERVICE, *ros2.service, *member, ros2.type.value_or(std::string{}));
     }
   }
   return live;
@@ -631,18 +714,26 @@ void record_forwarded_start(const HandlerContext & ctx, ForwardedGoalInfo record
   ctx.services().operation_manager()->record_forwarded_goal(std::move(record));
 }
 
-/// Dispatch to the member a forwarded goal went to: through the cache while it
-/// holds the member, else on the peer route recorded with the goal, where the
-/// goal still is once a runtime peer's App has left both caches.
+/// A goal remains on the original peer even if discovery reassigns its member.
 http::Result<MemberDispatch> dispatch_to_forwarded_member(const HandlerContext & ctx, const http::TypedRequest & req,
-                                                          const ForwardedGoalInfo & record,
-                                                          const std::string & member_resource_path, json error_params) {
-  const auto & cache = ctx.services().entity_cache();
-  // The member the record names, of its type: an App and a Component may share an id.
+                                                          const ForwardedGoalInfo & record, json error_params,
+                                                          const std::string & execution_id = {}) {
+  // Follow-ups use the item id the owner accepted for the start. In
+  // particular, retain a path id when the owner required one.
+  const auto target = !record.peer_operation_id.empty() ? record.peer_operation_id : record.operation_name;
+  auto member_resource_path = "operations/" + target + "/executions";
+  if (!execution_id.empty()) {
+    member_resource_path += "/" + execution_id;
+  }
   const MemberRef member{record.member_type, record.member_id};
-  const bool cached = (member.type == SovdEntityType::APP && cache.get_app(member.id).has_value()) ||
-                      (member.type == SovdEntityType::COMPONENT && cache.get_component(member.id).has_value());
-  if (!cached && !record.peer_name.empty()) {
+  if (!record.peer_name.empty()) {
+    // Keep the 504 for a retained, unreachable member of this same peer.
+    const auto route = ctx.peer_route_of_member(member);
+    if (route && route->peer == record.peer_name && route->member_id == record.peer_member_id &&
+        !ctx.is_member_available(member)) {
+      return ctx.dispatch_to_member(req, member, member_resource_path, std::move(error_params), nullptr,
+                                    record.peer_name);
+    }
     return ctx.dispatch_to_peer_route(
         req, PeerMemberRoute{record.peer_name, record.peer_collection, record.peer_member_id}, member_resource_path);
   }
@@ -712,7 +803,7 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
   const json params{{"entity_id", entity_id}, {"operation_id", operation_id}, {"execution_id", execution_id}};
   if (recorded_here && forwarded_under(*record, entity_info.sovd_type(), entity_id, parsed.item_id) &&
       (!parsed.has_member || record->member_id == parsed.member_id)) {
-    return dispatch_to_forwarded_member(ctx, req, *record, resource, params);
+    return dispatch_to_forwarded_member(ctx, req, *record, params, execution_id);
   }
 
   auto resolved = resolve_operation(ops, parsed);
@@ -722,10 +813,10 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
     // followed by nothing names no operation and stays on the local path. The
     // half carries the id only: of two members sharing it, the App wins.
     if (const auto member = named_member(ops, parsed.member_id)) {
-      return ctx.dispatch_to_member(req, *member, resource, params);
+      return ctx.dispatch_to_member(req, *member, resource, params, nullptr, ops.expected_peer(*member));
     }
   }
-  if (!resolved.found() || refuse_if_ambiguous(ops, parsed, entity_id, operation_id).has_value()) {
+  if (!resolved.found() || matching_operations(ops, parsed).size() > 1u) {
     return MemberDispatch::kServeLocally;
   }
 
@@ -743,7 +834,10 @@ http::Result<MemberDispatch> dispatch_execution_to_owner(const HandlerContext & 
   if (owner.id.empty()) {
     return MemberDispatch::kServeLocally;
   }
-  return ctx.dispatch_to_member(req, owner, resource, params);
+  const auto target =
+      owner_operation_id(ops, owner, resolved.action ? resolved.action->name : resolved.service->name, full_path);
+  return ctx.dispatch_to_member(req, owner, "operations/" + target + "/executions/" + execution_id, params, nullptr,
+                                ops.expected_peer(owner));
 }
 
 /// True for a member that is in the tree but whose gateway is silent.
@@ -1087,6 +1181,34 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   if (!lookup) {
     return tl::make_unexpected(lookup.error());
   }
+  // Typed fan-out for the operations list. Replacement for the legacy raw-JSON
+  // `merge_peer_items` mutator: peer items are parsed as `dto::OperationItem`
+  // via JsonReader, malformed items are surfaced through `peer_dropped_items`
+  // on the standard XMedkitCollection. The fan_out_collection helper still
+  // operates on the raw cpp-httplib request - we use the typed-request escape
+  // hatch deliberately here; a later commit will accept the typed request
+  // directly.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const auto & raw_req = req.raw_for_framework();
+#pragma GCC diagnostic pop
+  // Two different reasons a peer's copy can be missing, and they are not the
+  // same answer. The caller asking for no fan-out means the peers were never
+  // consulted, and reporting their items anyway is what turns a bidirectionally
+  // peered pair into a bounce. A fan-out that ran and came back without them
+  // means the peer is not answering, and the tree still knows what it declared.
+  const bool fan_out_suppressed = raw_req.has_header("X-Medkit-No-Fan-Out");
+  auto * agg = ctx_.aggregation_manager();
+  const auto request = cache.begin_peer_collection(entity_info.peer_ids);
+  auto fan_out =
+      fan_out_collection<dto::OperationItem>(agg, raw_req, &entity_info.peer_targets, &entity_info.member_routes);
+
+  const MemberRef group{entity_info.sovd_type(), entity_id};
+  auto observations = complete_observations(request, fan_out.complete_collections);
+  // Read after fan-out so a concurrent complete reply can supply the
+  // fallback. Only complete replies will be published, independently.
+  lookup->ops.peer_changes = cache.retained_peer_changes(entity_info.peer_ids, group, PeerCollection::Operations,
+                                                         fan_out.complete_collections, request.declaration);
   const auto & ops = lookup->ops;
   MEDKIT_LOG_DEBUG(HandlerContext::logger(), "Listing operations for %s '%s': %zu services, %zu actions",
                    lookup->entity_type.c_str(), entity_id.c_str(), ops.services.size(), ops.actions.size());
@@ -1096,24 +1218,11 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   // are factored out into the anon-ns helpers above.
   dto::Collection<dto::OperationItem> collection;
   auto & type_schemas = *ctx_.services().type_schemas();
+  RequestTypes types;
 
-  // How many operations the DECLARED tree carries under each short name. This
-  // is the same count `create_execution` refuses on, and it is read here so the
-  // listing and the execution cannot disagree: an id the tree calls ambiguous
-  // is never offered bare, wherever the copy came from.
-  // A path several members expose is one operation per member.
-  std::unordered_map<std::string, size_t> declared_providers;
-  for (const auto & svc : ops.services) {
-    declared_providers[svc.name] += std::max<size_t>(1u, ops.owners_of(OperationKind::SERVICE, svc.full_path).size());
-  }
-  for (const auto & act : ops.actions) {
-    declared_providers[act.name] += std::max<size_t>(1u, ops.owners_of(OperationKind::ACTION, act.full_path).size());
-  }
-
-  // The paths whose short name one provider carries twice. Their item half is
-  // the path, because the member half they would otherwise be told apart by is
-  // the same member for both.
-  const std::unordered_set<std::string> path_addressed = http::operation_paths_addressed_by_path(ops);
+  // Use the canonical IDs computed before type filtering, exactly as OpenAPI does.
+  const auto item_ids = http::operation_item_ids(ops);
+  std::size_t next_index = 0;
 
   const auto owner_is_remote = [&cache](const MemberRef & owner) {
     return !owner.id.empty() && member_is_peer_contributed(cache, owner);
@@ -1137,25 +1246,39 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   // The member half goes in front of whichever item half the id already
   // carries, short name or path, so an item this gateway addressed by path is
   // still addressed to the member that owns it.
-  const auto qualify_from_declared_tree = [&declared_providers, &path_half_of](dto::OperationItem & item) {
+  std::unordered_map<std::string, std::unordered_set<std::string>> declared_paths;
+  const auto qualify_from_declared_tree = [&](dto::OperationItem & item) {
     const std::string path_half = path_half_of(item);
-    if (item.id != item.name && (path_half.empty() || item.id != path_half)) {
-      return;  // already carries a member half, from us or from the peer that sent it
-    }
-    auto count = declared_providers.find(item.name);
-    if (count == declared_providers.end() || count->second < 2) {
+    if (!item.x_medkit || !item.x_medkit->member_ids || item.x_medkit->member_ids->size() != 1) {
       return;
     }
-    if (!item.x_medkit.has_value() || !item.x_medkit->member_ids.has_value() ||
-        item.x_medkit->member_ids->size() != 1) {
+    const auto & member = item.x_medkit->member_ids->front();
+    const auto parsed = http::parse_member_qualified_id(item.id, true);
+    if (const auto it = declared_paths.find(member + '\n' + item.name);
+        it != declared_paths.end() && !path_half.empty() && !it->second.count(path_half) &&
+        parsed.item_id == item.name && (!parsed.has_member || parsed.member_id == member)) {
+      // The short name on this member still resolves to its old path.
+      // The new path reaches the normal uncached member dispatch instead.
+      item.id = http::make_member_qualified_id(member, path_half);
       return;
     }
-    item.id = http::make_member_qualified_id(item.x_medkit->member_ids->front(), item.id);
+    if (parsed.has_member || (item.id != item.name && item.id != path_half)) {
+      return;
+    }
+    const auto count = item_ids.short_name_counts.find(item.name);
+    // A name can move to another member while discovery still resolves its
+    // bare form to the previous owner. Always address the live owner then.
+    if (item.id == item.name && (count == item_ids.short_name_counts.end() ||
+                                 (count->second == 1 && declared_paths.count(member + '\n' + item.name)))) {
+      return;
+    }
+    item.id = http::make_member_qualified_id(member, item.id);
   };
 
-  const auto build_item = [&](const auto & op, bool asynchronous, const MemberRef & owner) {
+  const auto build_item = [&](const auto & op, bool asynchronous, const MemberRef & owner,
+                              const std::string & item_id) {
     dto::OperationItem item;
-    item.id = http::operation_item_half(op.name, op.full_path, path_addressed);
+    item.id = item_id;
     item.name = op.name;
     item.proximity_proof_required = false;
     item.asynchronous_execution = asynchronous;
@@ -1167,7 +1290,6 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
     if (!owner.id.empty() && ops.is_aggregated) {
       item.x_medkit->member_ids = std::vector<std::string>{owner.id};
     }
-    qualify_from_declared_tree(item);
     return item;
   };
 
@@ -1182,6 +1304,10 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   std::vector<dto::OperationItem> retained_from_peers;
   /// The owner of each item of `retained_from_peers`, at the same index.
   std::vector<MemberRef> retained_owners;
+  const auto copy_key = [](const std::string & member, const std::string & path) {
+    return member + '\n' + path;
+  };
+  std::unordered_map<std::string, std::size_t> declared_peer_items;
   const auto add_items = [&](const auto & op, OperationKind kind) {
     const bool asynchronous = kind == OperationKind::ACTION;
     auto owners = ops.owners_of(kind, op.full_path);
@@ -1189,8 +1315,21 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
       owners.emplace_back();
     }
     for (const auto & owner : owners) {
-      auto item = build_item(op, asynchronous, owner);
-      if (owner_is_remote(owner)) {
+      const auto & item_id = item_ids.ids[next_index++];
+      declared_paths[copy_key(owner.id, op.name)].insert(http::path_item_id(op.full_path));
+      if (item_ids.ambiguous(item_id)) {
+        continue;
+      }
+      const bool remote = owner_is_remote(owner);
+      const auto owned = ops.for_owner(kind, op, owner);
+      if (!remote && !types.available(type_schemas, owned.type, TypeUse::Operation)) {
+        // A live peer may already offer this name before the next refresh.
+        // Its bare id would still resolve to the unavailable local copy.
+        continue;
+      }
+      auto item = build_item(owned, asynchronous, owner, item_id);
+      if (remote) {
+        declared_peer_items.emplace(copy_key(owner.id, op.full_path), retained_from_peers.size());
         retained_from_peers.push_back(std::move(item));
         retained_owners.push_back(owner);
       } else {
@@ -1205,26 +1344,10 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
     add_items(act, OperationKind::ACTION);
   }
 
-  // Typed fan-out for the operations list. Replacement for the legacy raw-JSON
-  // `merge_peer_items` mutator: peer items are parsed as `dto::OperationItem`
-  // via JsonReader, malformed items are surfaced through `peer_dropped_items`
-  // on the standard XMedkitCollection. The fan_out_collection helper still
-  // operates on the raw cpp-httplib request - we use the typed-request escape
-  // hatch deliberately here; a later commit will accept the typed request
-  // directly.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  const auto & raw_req = req.raw_for_framework();
-#pragma GCC diagnostic pop
-  // Two different reasons a peer's copy can be missing, and they are not the
-  // same answer. The caller asking for no fan-out means the peers were never
-  // consulted, and reporting their items anyway is what turns a bidirectionally
-  // peered pair into a bounce. A fan-out that ran and came back without them
-  // means the peer is not answering, and the tree still knows what it declared.
-  const bool fan_out_suppressed = raw_req.has_header("X-Medkit-No-Fan-Out");
-  auto * agg = ctx_.aggregation_manager();
-  auto fan_out =
-      fan_out_collection<dto::OperationItem>(agg, raw_req, &entity_info.peer_targets, &entity_info.member_routes);
+  // Only a group without an available local operation needs a peer
+  // observation to keep its link. A normal list read of a visible group
+  // must not advance the cache generation when a peer adds an item.
+  const bool needs_peer_visibility = (!ops.empty() || ops.peer_filtered_operations) && collection.items.empty();
 
   // A peer names its members as its own tree names them, and an App whose id
   // collided with a local one was merged under `<peer>__<id>` - so the name the
@@ -1240,21 +1363,32 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
   // which is left out of the list. Read against the peer ID index of the
   // generation the request was validated against, which is the one the fan-out
   // targeted.
-  const auto retarget_to_local_member = [agg, &entity_info](dto::OperationItem & item, const std::string & peer_name) {
+  const auto retarget_to_local_member = [agg, &entity_info, &ops](dto::OperationItem & item,
+                                                                  const std::string & peer_name) {
     if (agg == nullptr || peer_name.empty()) {
       return true;
     }
     if (item.x_medkit.has_value() && item.x_medkit->member_ids.has_value()) {
       std::vector<std::string> members;
       for (const auto & reported : *item.x_medkit->member_ids) {
-        if (auto local = served_member_id(entity_info.peer_ids, peer_name, reported)) {
-          members.push_back(std::move(*local));
+        // The merge can place a component in another area. A globally
+        // admitted member may not be addressable through this grouping.
+        if (auto local = served_member(entity_info.peer_ids, peer_name, reported);
+            local && (!ops.is_aggregated || reports_member(ops, *local, peer_name))) {
+          members.push_back(std::move(local->id));
         }
       }
       if (members.empty() && !item.x_medkit->member_ids->empty()) {
         return false;
       }
       item.x_medkit->member_ids = std::move(members);
+    }
+    const auto parsed = http::parse_member_qualified_id(item.id, ops.is_aggregated);
+    if (parsed.has_member) {
+      const auto member = served_member(entity_info.peer_ids, peer_name, parsed.member_id);
+      if (!member || !reports_member(ops, *member, peer_name)) {
+        return false;
+      }
     }
     auto id = served_member_qualified_id(entity_info.peer_ids, peer_name, item.id);
     if (!id) {
@@ -1266,14 +1400,14 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
 
   // The copies the peers reported, as `<member>\n<path>`, the member empty for
   // an item that names no single member.
-  const auto copy_key = [](const std::string & member, const std::string & path) {
-    return member + '\n' + path;
-  };
   std::unordered_set<std::string> copies_from_peers;
+  std::unordered_set<std::string> paths_from_peers;
+  std::unordered_set<std::string> newly_shared;
+  PeerObservations partial_providers;
   for (size_t index = 0; index < fan_out.items.size(); ++index) {
     auto & item = fan_out.items[index];
-    if (!retarget_to_local_member(item,
-                                  index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{})) {
+    const auto peer = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
+    if (!retarget_to_local_member(item, peer)) {
       continue;
     }
     if (item.x_medkit.has_value() && item.x_medkit->ros2.has_value()) {
@@ -1281,7 +1415,64 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
       auto path = ros2.service.value_or(ros2.action.value_or(std::string{}));
       if (!path.empty()) {
         const bool one_member = item.x_medkit->member_ids.has_value() && item.x_medkit->member_ids->size() == 1;
-        copies_from_peers.insert(copy_key(one_member ? item.x_medkit->member_ids->front() : std::string{}, path));
+        const auto key = copy_key(one_member ? item.x_medkit->member_ids->front() : std::string{}, path);
+        const auto known = declared_peer_items.find(key);
+        auto observed = observations.find(peer);
+        if (one_member && known != declared_peer_items.end()) {
+          const auto & owner = retained_owners[known->second];
+          const auto & confirmed_id = retained_from_peers[known->second].id;
+          const auto parsed = http::parse_member_qualified_id(item.id, true);
+          if (observed == observations.end()) {
+            // A partial reply can also carry a stale copy, including a
+            // different ID for the same path or an already withdrawn path.
+            if (ops.peer_changes.excludes(owner, path)) {
+              continue;
+            }
+            if (ops.peer_changes.confirmed_peers.count(peer) || confirmed_id != item.name) {
+              item.id = confirmed_id;
+            }
+          } else if (parsed.item_id == item.name && (!parsed.has_member || parsed.member_id == owner.id)) {
+            const auto declared = declared_paths.find(copy_key(owner.id, item.name));
+            if (ops.peer_requires_path(owner, path) && declared != declared_paths.end() &&
+                declared->second.size() == 1) {
+              observed->second.unqualified[owner].insert(path);
+            } else if (confirmed_id != item.name) {
+              item.id = confirmed_id;
+            }
+          }
+        } else if (one_member && observed == observations.end() && ops.peer_changes.confirmed_peers.count(peer)) {
+          const auto & ids = ops.peer_changes.additional_operations;
+          const auto confirmed = ids.find(item.x_medkit->member_ids->front());
+          if (confirmed == ids.end() || !confirmed->second.count(path)) {
+            continue;
+          }
+          item.id = confirmed->second.at(path);
+        } else if (one_member && !peer.empty()) {
+          const bool partial = observed == observations.end();
+          auto & change = partial ? partial_providers.try_emplace(peer, request).first->second : observed->second;
+          change.positive_only = partial;
+          const auto & member = item.x_medkit->member_ids->front();
+          change.additional_operations[member][path] = item.id;
+          change.restores_operation_link = needs_peer_visibility;
+          if (ops.is_aggregated && item_ids.short_name_counts.count(item.name) &&
+              !declared_paths.count(copy_key(member, item.name))) {
+            const auto half = http::parse_member_qualified_id(item.id, true).item_id;
+            change.shared_operations[item.name][http::make_member_qualified_id(member, half)] = path;
+            newly_shared.insert(item.name);
+          }
+        }
+        // Starting an undiscovered bare operation needs a reply from
+        // every contributing peer. Its member ID addresses the responding
+        // owner even when another gateway has gone silent.
+        if (one_member && known == declared_peer_items.end() && ops.is_aggregated &&
+            entity_info.peer_targets.size() > 1 && fan_out.partial &&
+            !http::parse_member_qualified_id(item.id, true).has_member) {
+          item.id = http::make_member_qualified_id(item.x_medkit->member_ids->front(), item.id);
+        }
+        copies_from_peers.insert(key);
+        if (http::parse_member_qualified_id(item.id, true).item_id == http::path_item_id(path)) {
+          paths_from_peers.insert(key);
+        }
       }
     }
     qualify_from_declared_tree(item);
@@ -1296,9 +1487,23 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
       const std::string owner = item.x_medkit->member_ids.has_value() && !item.x_medkit->member_ids->empty()
                                     ? item.x_medkit->member_ids->front()
                                     : std::string{};
-      if (!path.empty() && (copies_from_peers.count(copy_key(owner, path)) > 0u ||
-                            copies_from_peers.count(copy_key(std::string{}, path)) > 0u)) {
-        continue;  // the owner answered for itself, which is the better copy
+      const auto & member = retained_owners[index];
+      const auto key = copy_key(owner, path);
+      if (ops.peer_changes.excludes(member, path)) {
+        continue;
+      }
+      auto * observed = owner_observation(cache, member, observations, group, PeerCollection::Operations);
+      if (!path.empty() && (copies_from_peers.count(key) || copies_from_peers.count(copy_key({}, path)))) {
+        const auto declared = ops.peer_operation_paths.find(member);
+        const bool already_qualified = declared != ops.peer_operation_paths.end() && declared->second.count(path);
+        if (!already_qualified && paths_from_peers.count(key) && observed) {
+          observed->qualified[member].insert(path);
+        }
+        continue;
+      }
+      if (!path.empty() && observed) {
+        observed->withdrawn[member].insert(path);
+        continue;
       }
       // `available` is a statement about the MEMBER, not about the fan-out:
       // false means the gateway that owns the item is not answering, so a
@@ -1309,14 +1514,36 @@ http::Result<dto::Collection<dto::OperationItem>> OperationHandlers::list_operat
       // member's own reachability is what a request for the item will meet,
       // and it is the same reading `dispatch_to_member` acts on, so the listing
       // and the execution cannot disagree.
-      if (const MemberRef & member = retained_owners[index];
-          !member.id.empty() && member_is_unreachable(ctx_, member)) {
+      if (!member.id.empty() && member_is_unreachable(ctx_, member)) {
         item.x_medkit->available = false;
       }
       collection.items.push_back(std::move(item));
     }
+    if (!entity_info.peer_targets.empty()) {
+      // Add incomplete observations only after deciding withdrawals.
+      observations.merge(partial_providers);
+      cache.observe_peer_collection(entity_info.peer_ids, group, PeerCollection::Operations, std::move(observations));
+    }
   }
 
+  // Two live providers may already use different ids for the same short
+  // name (one owner needs a path). A bare id would still be ambiguous.
+  if (ops.is_aggregated) {
+    std::unordered_set<std::string> names;
+    for (const auto & item : collection.items) {
+      if (!names.insert(item.name).second) {
+        newly_shared.insert(item.name);
+      }
+    }
+  }
+  if (!newly_shared.empty()) {
+    for (auto & item : collection.items) {
+      if (item.id == item.name && newly_shared.count(item.name) && item.x_medkit && item.x_medkit->member_ids &&
+          item.x_medkit->member_ids->size() == 1) {
+        item.id = http::make_member_qualified_id(item.x_medkit->member_ids->front(), item.id);
+      }
+    }
+  }
   // Catches ambiguity the declared tree has not seen: a copy that only reached
   // this gateway through the fan-out, from a member whose operations are not in
   // the local cache yet. An id only one item carries is left alone - it already
@@ -1397,9 +1624,8 @@ http::Result<dto::OperationDetail> OperationHandlers::get_operation(const http::
   }
   const auto & ops = lookup->ops;
 
-  // A qualified id is accepted wherever the entity has members to name. A bare
-  // id keeps resolving to the first match, so every client that sends the
-  // short name - and the OpenAPI document this gateway generates - still work.
+  // A qualified id is accepted wherever the entity has members to name.
+  // A bare id must resolve uniquely, including recovered peer providers.
   auto parsed = http::parse_member_qualified_id(operation_id, ops.is_aggregated);
   if (parsed.has_member && !names_a_member(ops, parsed.member_id)) {
     return tl::make_unexpected(
@@ -1418,11 +1644,19 @@ http::Result<dto::OperationDetail> OperationHandlers::get_operation(const http::
   // address it does not hold, and the next thing it does with that id is run
   // it - where the same id is a 400. The collection no longer offers such an
   // id, so only a stale one arrives here, and it leaves with the ids that work.
-  if (auto ambiguous = refuse_if_ambiguous(ops, parsed, entity_id, operation_id); ambiguous.has_value()) {
-    return tl::make_unexpected(std::move(*ambiguous));
+  if (auto error = operation_address_error(ops, parsed, entity_id, operation_id, &ctx_); error.has_value()) {
+    return tl::make_unexpected(std::move(*error));
   }
 
   auto & type_schemas = *ctx_.services().type_schemas();
+
+  const auto & full_path = resolved.service ? resolved.service->full_path : resolved.action->full_path;
+  const auto & type = resolved.service ? resolved.service->type : resolved.action->type;
+  const auto owner = owner_for(ops, resolved.kind(), full_path, parsed);
+  if ((owner.id.empty() || !member_is_peer_contributed(cache, owner)) &&
+      !type_schemas.type_available(type, TypeUse::Operation)) {
+    return tl::make_unexpected(type_support_error(type, {{"entity_id", entity_id}, {"operation_id", operation_id}}));
+  }
 
   dto::OperationDetail detail;
   // The id echoes what was requested, so a caller that took a qualified id out
@@ -1444,10 +1678,7 @@ http::Result<dto::OperationDetail> OperationHandlers::get_operation(const http::
   // is what was retained - but it says it cannot be served, so a client reading
   // the item on its own learns what the collection already told it, instead of
   // an absent field that means the opposite.
-  const std::string & full_path =
-      resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
-  if (auto owner = owner_for(ops, resolved.kind(), full_path, parsed);
-      !owner.id.empty() && member_is_unreachable(ctx_, owner)) {
+  if (!owner.id.empty() && member_is_unreachable(ctx_, owner)) {
     detail.item.x_medkit->available = false;
   }
   return detail;
@@ -1559,6 +1790,7 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     // this cache holds it, so the start goes to that member. Only as a
     // fallback: an operation the cache holds under the named member, as one
     // of an App a named Component hosts, has its owner and is not forwarded.
+    std::string target = parsed.item_id;
     ForwardedGoalInfo start;
     start.entity_type = entity_info.sovd_type();
     start.entity_id = entity_id;
@@ -1570,14 +1802,30 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
         start.member_type = member->type;
         const auto slash = parsed.item_id.rfind('/');
         start.operation_name = slash == std::string::npos ? parsed.item_id : parsed.item_id.substr(slash + 1);
-        start.action_path = slash == std::string::npos ? std::string{} : "/" + parsed.item_id;
+        if (slash != std::string::npos) {
+          start.action_path = parsed.item_id.front() == '/' ? parsed.item_id : "/" + parsed.item_id;
+        } else if (auto listed = ops.peer_changes.additional_operations.find(member->id);
+                   listed != ops.peer_changes.additional_operations.end()) {
+          // A recovered action has no discovery entry yet. Retain the
+          // path the owner listed for this short id, including for goals
+          // that outlive a server replacement at a different path.
+          for (const auto & [path, id] : listed->second) {
+            if (http::parse_member_qualified_id(id, true).item_id == parsed.item_id) {
+              if (!start.action_path.empty()) {
+                return tl::make_unexpected(make_error(400, ERR_INVALID_REQUEST, "Ambiguous operation id",
+                                                      json{{"entity_id", entity_id}, {"operation_id", operation_id}}));
+              }
+              start.action_path = path;
+            }
+          }
+        }
       }
     } else if (!entity_info.peer_targets.empty()) {
       // A bare id names the member the listing shows it under: one read of
       // the peers' operations, made only on this miss, settles which member
       // that is, or that several are and the id is ambiguous. A peer the read
       // did not hear from may list the id too, so nothing is started then.
-      const auto live = live_peer_operations(ctx_, req, entity_info);
+      const auto live = live_peer_operations(ctx_, req, entity_info, ops);
       if (!live.unanswered_peers.empty()) {
         return tl::make_unexpected(make_error(
             504, ERR_NOT_RESPONDING, "A peer did not answer the lookup of the operation",
@@ -1590,8 +1838,8 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
       }
       const auto live_resolved = resolve_operation(live.ops, parsed);
       if (live_resolved.found()) {
-        if (auto ambiguous = refuse_if_ambiguous(live.ops, parsed, entity_id, operation_id); ambiguous.has_value()) {
-          return tl::make_unexpected(std::move(*ambiguous));
+        if (auto error = operation_address_error(live.ops, parsed, entity_id, operation_id); error.has_value()) {
+          return tl::make_unexpected(std::move(*error));
         }
         start.operation_name = live_resolved.action ? live_resolved.action->name : live_resolved.service->name;
         start.action_path = live_resolved.action ? live_resolved.action->full_path : std::string{};
@@ -1600,18 +1848,21 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
         if (auto owner = owner_for(live.ops, live_resolved.kind(), path, parsed); names_a_member(ops, owner)) {
           start.member_id = owner.id;
           start.member_type = owner.type;
+          target = owner_operation_id(live.ops, owner, start.operation_name, path);
         }
       }
     }
     if (!start.member_id.empty()) {
       PeerMemberRoute route;
-      auto dispatch = ctx_.dispatch_to_member(req, MemberRef{start.member_type, start.member_id},
-                                              "operations/" + parsed.item_id + "/executions",
-                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route);
+      const MemberRef member{start.member_type, start.member_id};
+      auto dispatch = ctx_.dispatch_to_member(req, member, "operations/" + target + "/executions",
+                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route,
+                                              ops.expected_peer(member));
       if (!dispatch) {
         return tl::make_unexpected(dispatch.error());
       }
       if (*dispatch == MemberDispatch::kForwarded) {
+        start.peer_operation_id = target;
         record_forwarded_start(ctx_, std::move(start), std::move(route));
         return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
       }
@@ -1631,8 +1882,9 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
   // one member that uses the same short name at two ROS paths is still not
   // identified by it - there the item half has to be the ROS path, which is the
   // form the collection offers for exactly those copies.
-  if (auto ambiguous = refuse_if_ambiguous(ops, parsed, entity_id, operation_id); ambiguous.has_value()) {
-    return tl::make_unexpected(std::move(*ambiguous));
+  if (auto error = operation_address_error(ops, parsed, entity_id, operation_id, &ctx_, OperationAccess::Start);
+      error.has_value()) {
+    return tl::make_unexpected(std::move(*error));
   }
 
   // Whoever ends up owning the resolved operation must be reachable, and must
@@ -1644,8 +1896,13 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
         resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
     if (const MemberRef owner = owner_for(ops, resolved.kind(), full_path, parsed); !owner.id.empty()) {
       PeerMemberRoute route;
-      auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + parsed.item_id + "/executions",
-                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route);
+      // Use the item id the owner advertised. Older peers accept only the
+      // short name; peers that disambiguate a hidden sibling require a path.
+      const auto target =
+          owner_operation_id(ops, owner, resolved.action ? resolved.action->name : resolved.service->name, full_path);
+      auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + target + "/executions",
+                                              json{{"entity_id", entity_id}, {"operation_id", operation_id}}, &route,
+                                              ops.expected_peer(owner));
       if (!dispatch) {
         return tl::make_unexpected(dispatch.error());
       }
@@ -1658,6 +1915,7 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
           start.member_type = owner.type;
           start.operation_name = resolved.action->name;
           start.action_path = full_path;
+          start.peer_operation_id = target;
           record_forwarded_start(ctx_, std::move(start), std::move(route));
         }
         return tl::make_unexpected(HandlerContext::forwarded_sentinel_error());
@@ -1667,6 +1925,19 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
 
   const std::optional<ServiceInfo> & service_info = resolved.service;
   const std::optional<ActionInfo> & action_info = resolved.action;
+
+  // A forwarded operation runs with the owner's installed interfaces. Check
+  // only after dispatch, using the very type the local client will load.
+  const std::string & type = body.type ? *body.type : (action_info ? action_info->type : service_info->type);
+  if (body.type &&
+      (!OperationManager::is_valid_message_type(type) ||
+       !(action_info ? OperationManager::is_action_type(type) : OperationManager::is_service_type(type)))) {
+    return tl::make_unexpected(make_error(400, ERR_INVALID_PARAMETER, "Invalid operation type format",
+                                          json{{"type", type}, {"operation_id", operation_id}}));
+  }
+  if (!ctx_.services().type_schemas()->type_available(type, TypeUse::Operation)) {
+    return tl::make_unexpected(type_support_error(type, {{id_field, entity_id}, {"operation_id", operation_id}}));
+  }
 
   auto * operation_mgr = ctx_.services().operation_manager();
 
@@ -1678,17 +1949,13 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
     } else if (body.goal.has_value()) {
       goal_data = *body.goal;
     }
-    std::string action_type = action_info->type;
-    if (body.type.has_value()) {
-      action_type = *body.type;
-    }
 
     // The member that owns the action, for a grouping entity - the one whose
     // operation ids can be qualified: recorded with the goal, as the grouping
     // stops listing the action when its server goes.
     const std::string owner_id =
         ops.is_aggregated ? owner_for(ops, OperationKind::ACTION, action_info->full_path, parsed).id : std::string{};
-    auto action_result = operation_mgr->send_action_goal(action_info->full_path, action_type, goal_data, entity_id,
+    auto action_result = operation_mgr->send_action_goal(action_info->full_path, type, goal_data, entity_id,
                                                          entity_info.sovd_type(), owner_id);
 
     if (action_result.success && action_result.goal_accepted) {
@@ -1733,12 +2000,8 @@ OperationHandlers::create_execution(const http::TypedRequest & req, dto::Executi
   } else if (body.request.has_value()) {
     request_data = *body.request;
   }
-  std::string service_type = service_info->type;
-  if (body.type.has_value()) {
-    service_type = *body.type;
-  }
 
-  auto svc_result = operation_mgr->call_service(service_info->full_path, service_type, request_data);
+  auto svc_result = operation_mgr->call_service(service_info->full_path, type, request_data);
   if (svc_result.success) {
     // Wire shape: `{"parameters": <ros_response>}`. The DTO envelope
     // `OperationExecutionResult` is opaque so the bare object is emitted
@@ -1859,7 +2122,7 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
     if (auto record = parsed.item_id.empty() ? std::nullopt
                                              : sole_forwarded_record(*operation_mgr, entity_info.sovd_type(), entity_id,
                                                                      parsed.item_id, parsed.member_id)) {
-      auto dispatch = dispatch_to_forwarded_member(ctx_, req, *record, "operations/" + parsed.item_id + "/executions",
+      auto dispatch = dispatch_to_forwarded_member(ctx_, req, *record,
                                                    json{{"entity_id", entity_id}, {"operation_id", operation_id}});
       if (!dispatch) {
         return tl::make_unexpected(dispatch.error());
@@ -1874,7 +2137,8 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   }
 
   auto resolved = resolve_operation(ops, parsed);
-  if (!resolved.found()) {
+  const auto resolution_error = operation_address_error(ops, parsed, entity_id, operation_id, &ctx_);
+  if (!resolved.found() || (resolution_error && resolution_error->http_status == 404)) {
     // An operation whose action server is gone still has its tracked goals,
     // and the item routes answer them: the list answers them too. A goal lives
     // on the gateway that sent it, so the list goes to the member that holds
@@ -1886,13 +2150,15 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
     const json params{{"entity_id", entity_id}, {"operation_id", operation_id}};
     auto tracked = tracked_executions(*operation_mgr, entity_info.sovd_type(), entity_id, ops, operation_id);
     std::optional<http::Result<MemberDispatch>> dispatched;
-    if (parsed.has_member && !parsed.item_id.empty()) {
-      if (const auto member = named_member(ops, parsed.member_id)) {
-        dispatched = ctx_.dispatch_to_member(req, *member, resource, params);
-      }
-    } else if (!parsed.has_member && tracked.items.empty()) {
-      if (auto record = sole_forwarded_record(*operation_mgr, entity_info.sovd_type(), entity_id, parsed.item_id)) {
-        dispatched = dispatch_to_forwarded_member(ctx_, req, *record, resource, params);
+    if (tracked.items.empty() && !parsed.item_id.empty()) {
+      const auto target = resolved.action ? http::path_item_id(resolved.action->full_path) : parsed.item_id;
+      if (auto record =
+              sole_forwarded_record(*operation_mgr, entity_info.sovd_type(), entity_id, target, parsed.member_id)) {
+        dispatched = dispatch_to_forwarded_member(ctx_, req, *record, params);
+      } else if (parsed.has_member && !resolution_error) {
+        if (const auto member = named_member(ops, parsed.member_id)) {
+          dispatched = ctx_.dispatch_to_member(req, *member, resource, params, nullptr, ops.expected_peer(*member));
+        }
       }
     }
     if (dispatched.has_value()) {
@@ -1911,8 +2177,8 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
                                           json{{"entity_id", entity_id}, {"operation_id", operation_id}}));
   }
 
-  if (auto ambiguous = refuse_if_ambiguous(ops, parsed, entity_id, operation_id); ambiguous.has_value()) {
-    return tl::make_unexpected(std::move(*ambiguous));
+  if (resolution_error) {
+    return tl::make_unexpected(*resolution_error);
   }
 
   // The goals of an operation live on the gateway that sent them, which is the
@@ -1922,8 +2188,11 @@ http::Result<dto::Collection<dto::ExecutionId>> OperationHandlers::list_executio
   const std::string & full_path =
       resolved.service.has_value() ? resolved.service->full_path : resolved.action->full_path;
   if (const MemberRef owner = owner_for(ops, resolved.kind(), full_path, parsed); !owner.id.empty()) {
-    auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + parsed.item_id + "/executions",
-                                            json{{"entity_id", entity_id}, {"operation_id", operation_id}});
+    const auto target =
+        owner_operation_id(ops, owner, resolved.action ? resolved.action->name : resolved.service->name, full_path);
+    auto dispatch = ctx_.dispatch_to_member(req, owner, "operations/" + target + "/executions",
+                                            json{{"entity_id", entity_id}, {"operation_id", operation_id}}, nullptr,
+                                            ops.expected_peer(owner));
     if (!dispatch) {
       return tl::make_unexpected(dispatch.error());
     }

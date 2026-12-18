@@ -150,6 +150,15 @@ const TypeInfo_Cpp * get_type_info(const InterfaceTypeName & interface_type)
 
 const TypeInfo_Cpp * get_type_info(const FullInterfaceTypeName & interface_type)
 {
+  return get_type_info(interface_type, nullptr);
+}
+
+const TypeInfo_Cpp * get_type_info(
+  const FullInterfaceTypeName & interface_type, bool * library_load_failed)
+{
+  if (library_load_failed) {
+    *library_load_failed = false;
+  }
   const std::string & pkg_name = std::get<0>(interface_type);
   const std::string & iface_type = std::get<1>(interface_type);  // msg, srv, or action
   const std::string & type_name = std::get<2>(interface_type);
@@ -162,8 +171,13 @@ const TypeInfo_Cpp * get_type_info(const FullInterfaceTypeName & interface_type)
     ts_lib_name.c_str());
   void * introspection_type_support_lib = dlopen(ts_lib_name.c_str(), RTLD_LAZY);
   if (nullptr == introspection_type_support_lib) {
-    RCUTILS_LOG_ERROR_NAMED(
-      "dynmsg", "failed to load C++ introspection type support library: %s", dlerror());
+    const char * error = dlerror();
+    if (library_load_failed) {
+      *library_load_failed = true;
+    } else {
+      RCUTILS_LOG_ERROR_NAMED(
+        "dynmsg", "failed to load C++ introspection type support library: %s", error);
+    }
     return nullptr;
   }
 
@@ -200,10 +214,14 @@ const TypeInfo_Cpp * get_type_info(const FullInterfaceTypeName & interface_type)
   }
 
   if (nullptr == introspection_type_support_handle_func) {
-    RCUTILS_LOG_ERROR_NAMED(
-      "dynmsg",
-      "failed to load C++ introspection type support function: %s",
-      dlerror());
+    const char * error = dlerror();
+    if (!library_load_failed) {
+      RCUTILS_LOG_ERROR_NAMED(
+        "dynmsg",
+        "failed to load C++ introspection type support function: %s",
+        error);
+    }
+    dlclose(introspection_type_support_lib);
     return nullptr;
   }
 

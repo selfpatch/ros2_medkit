@@ -86,6 +86,12 @@ class TypeCache {
   /// @return Pointer to type info, or nullptr if not found
   const TypeInfo_Cpp * get_message_type_info(const std::string & full_type);
 
+  enum class TypeStatus { Available, LibraryLoadFailed, TypeUnavailable };
+
+  /// Probe an interface without logging expected library or symbol misses.
+  /// Only successful lookups are cached, so a later retry can recover.
+  TypeStatus probe_message_type(const std::string & full_type);
+
   /// Parse a full type string into package, interface type, and type name
   ///
   /// @param full_type Full type string (e.g., "std_msgs/msg/String")
@@ -108,6 +114,8 @@ class TypeCache {
 
  private:
   TypeCache() = default;
+
+  const TypeInfo_Cpp * lookup(const FullInterfaceTypeName & interface, bool * library_load_failed);
 
   /// Generate cache key from package and type name (assumes "msg" interface type)
   static std::string make_key(const std::string & package_name, const std::string & type_name);

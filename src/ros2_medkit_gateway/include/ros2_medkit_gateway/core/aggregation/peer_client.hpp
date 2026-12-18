@@ -316,6 +316,11 @@ class PeerClient {
   /// Check if the peer was healthy at last health check
   bool is_healthy() const;
 
+  /// Older owners address a root operation only by its short name.
+  bool supports_root_operation_paths() const {
+    return root_operation_paths_.load(std::memory_order_relaxed);
+  }
+
   /// The peer's `x-medkit-instance-id` from its last successful health check,
   /// empty if it sent none. Lets a fan-out skip a peer already on the visited path.
   std::string instance_id() const;
@@ -491,6 +496,7 @@ class PeerClient {
   /// (ScopedClient), never by cpp-httplib inside one.
   PeerResolver resolver_;
   std::atomic<bool> healthy_{false};
+  std::atomic<bool> root_operation_paths_{false};
   std::atomic<bool> shutdown_requested_{false};
 
   mutable std::mutex instance_id_mutex_;

@@ -21,6 +21,9 @@
 
 namespace ros2_medkit_gateway {
 
+/// An action feedback topic carries a message in the action namespace.
+enum class TypeUse { Message, Operation };
+
 /// Message, service and action schemas by type name ("pkg/msg/Name",
 /// "pkg/srv/Name", "pkg/action/Name"). An unknown type yields an empty result.
 /// Implementations are thread-safe.
@@ -32,6 +35,13 @@ class TypeSchemaProvider {
   TypeSchemaProvider & operator=(const TypeSchemaProvider &) = delete;
   TypeSchemaProvider(TypeSchemaProvider &&) = delete;
   TypeSchemaProvider & operator=(TypeSchemaProvider &&) = delete;
+
+  /// Can this gateway load the local interface? An unspecified type is
+  /// inconclusive. Only a provider with knowledge of the installation can
+  /// rule a type out; absence of an optional schema alone is insufficient.
+  virtual bool type_available(const std::string & /*type_name*/, TypeUse /*use*/ = TypeUse::Message) const {
+    return true;
+  }
 
   /// JSON Schema of a message type.
   virtual std::optional<nlohmann::json> message_schema(const std::string & type_name) = 0;

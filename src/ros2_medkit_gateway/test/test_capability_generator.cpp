@@ -34,6 +34,7 @@
 #include "ros2_medkit_gateway/dto/health.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 using namespace ros2_medkit_gateway;
@@ -118,6 +119,21 @@ std::string first_component_id(const GatewayNode & node) {
 // No type introspection is needed by the generation-race cases below.
 class EmptySchemaProvider final : public TypeSchemaProvider {
  public:
+  bool type_available(const std::string & type, TypeUse /*use*/) const override {
+    EXPECT_FALSE(peer_only) << "Unexpected local lookup of " << type;
+    if (on_lookup) {
+      on_lookup(type);
+    }
+    if (!unrelated.empty()) {
+      EXPECT_NE(type, unrelated);
+    }
+    return type.empty() || type != unavailable;
+  }
+  std::string unavailable;
+  std::function<void(const std::string &)> on_lookup;
+  bool peer_only{false};
+  std::string unrelated;
+
   std::optional<nlohmann::json> message_schema(const std::string & /*type_name*/) override {
     return std::nullopt;
   }
@@ -131,6 +147,21 @@ class EmptySchemaProvider final : public TypeSchemaProvider {
     return nullptr;
   }
 };
+
+TEST(RequestTypesTest, SharesOnlyPositiveResultsForTheSameUseAndRequest) {
+  EmptySchemaProvider schemas;
+  const std::string type = "example/action/Task";
+  handlers::RequestTypes request;
+  EXPECT_TRUE(request.available(schemas, type, TypeUse::Operation));
+  schemas.unavailable = type;
+  EXPECT_TRUE(request.available(schemas, type, TypeUse::Operation));
+  EXPECT_FALSE(request.available(schemas, type, TypeUse::Message));
+  EXPECT_TRUE(request.skip_cache);
+  handlers::RequestTypes next;
+  EXPECT_FALSE(next.available(schemas, type, TypeUse::Operation));
+  schemas.unavailable.clear();
+  EXPECT_TRUE(next.available(schemas, type, TypeUse::Operation));
+}
 
 class GenerationChangingServices final : public test_support::NullGatewayServices {
  public:
@@ -171,8 +202,9 @@ class GenerationChangingServices final : public test_support::NullGatewayService
   ThreadSafeEntityCache cache;
   PluginManager * plugins{nullptr};
 
- private:
   EmptySchemaProvider schemas_;
+
+ private:
   mutable unsigned int reads_until_build_{0};
   mutable std::function<void()> on_build_;
   std::function<void()> on_capabilities_;
@@ -917,6 +949,233 @@ TEST_F(CapabilityGeneratorTest, SerializedAndParsedFormsAgree) {
 // =============================================================================
 // Cache invalidation - verify generation-based key prevents stale results
 // =============================================================================
+
+TEST(CapabilityGeneratorCacheRaceTest, RoutedComponentOnlyDocumentsResourcesOfTheServingPeer) {
+  GenerationChangingServices services;
+  Component component;
+  component.id = "shared";
+  component.routed_to = "owner";
+  component.topics.publishes = {"/local"};
+  component.services = {{"reset", "/reset", "std_srvs/srv/Trigger", std::nullopt}};
+  App local;
+  local.id = "local_app";
+  local.component_id = component.id;
+  local.topics.publishes = {"/local_app"};
+  local.services = {{"ping", "/ping", "std_srvs/srv/Trigger", std::nullopt}};
+  services.cache.update_all({}, {component}, {local}, {});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+  const std::string data = "/components/shared/data";
+  const std::string ops = "/components/shared/operations";
+  auto check = [&](bool populated) {
+    const auto topics = generator.generate(data);
+    const auto operations = generator.generate(ops);
+    ASSERT_TRUE(topics.has_value());
+    ASSERT_TRUE(operations.has_value());
+    const auto & paths = topics->at("paths");
+    const auto & op_paths = operations->at("paths");
+    EXPECT_TRUE(paths.contains(data));
+    EXPECT_TRUE(op_paths.contains(ops));
+    EXPECT_FALSE(paths.contains(data + "//local"));
+    EXPECT_FALSE(paths.contains(data + "//local_app"));
+    EXPECT_FALSE(op_paths.contains(ops + "/reset"));
+    EXPECT_EQ(paths.contains(data + "//reading"), populated);
+    EXPECT_EQ(op_paths.contains(ops + "/ping"), populated);
+  };
+  check(false);
+  App peer = local;
+  peer.id = "remote";
+  peer.source = "peer:owner";
+  peer.topics.publishes = {"/reading"};
+  services.cache.update_all({}, {component}, {local, peer}, {});
+  check(true);
+
+  // A name collision is local to this aggregator. The forwarded component
+  // addresses its members by their IDs on the serving gateway.
+  peer.original_id = local.id;
+  peer.id = "owner__" + local.id;
+  App actuator = local;
+  actuator.id = "actuator";
+  actuator.source = peer.source;
+  actuator.services.front().full_path = "/actuator/ping";
+  services.cache.update_all({}, {component}, {local, peer, actuator}, {});
+  const auto qualified = generator.generate(ops);
+  ASSERT_TRUE(qualified.has_value());
+  const auto & paths = qualified->at("paths");
+  EXPECT_TRUE(paths.contains(ops + "/local_app:ping"));
+  EXPECT_TRUE(paths.contains(ops + "/actuator:ping"));
+  EXPECT_FALSE(paths.contains(ops + "/owner__local_app:ping"));
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, MemberDocumentsDoNotInheritAnotherLocalMembersPut) {
+  GenerationChangingServices services;
+  App sensor;
+  sensor.id = "sensor";
+  sensor.topics.publishes = {"/reading"};
+  App monitor;
+  monitor.id = "monitor";
+  monitor.topics.subscribes = {"/reading"};
+  Function function;
+  function.id = "measure";
+  function.hosts = {sensor.id, monitor.id};
+  services.cache.update_all({}, {}, {sensor, monitor}, {function});
+  services.cache.update_topic_types({{"/reading", "std_msgs/msg/Bool"}});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  std::function<http::Result<dto::Health>(http::TypedRequest)> put = &noop_cap_handler;
+  routes.put<dto::Health>("/functions/{function_id}/data/{data_id}", std::move(put)).tag("Data");
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+  for (const std::string member : {"sensor", "monitor", "unknown"}) {
+    const auto path = "/functions/measure/data/" + member + ":/reading";
+    const auto document = generator.generate(path);
+    ASSERT_TRUE(document.has_value());
+    const auto & item = document->at("paths").at(path);
+    EXPECT_TRUE(item.contains("get"));
+    EXPECT_EQ(item.contains("put"), member != "sensor") << member;
+  }
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, LocalFunctionDoesNotProbeTypesOfPeerMembers) {
+  GenerationChangingServices services;
+  services.schemas_.peer_only = true;
+  App app;
+  app.id = "sensor";
+  app.source = "peer:owner";
+  app.topics.publishes = {"/reading"};
+  app.services = {{"ping", "/ping", "std_srvs/srv/Trigger", std::nullopt}};
+  Function function;
+  function.id = "measure";
+  function.hosts = {app.id};
+  services.cache.update_all({}, {}, {app}, {function});
+  services.cache.update_topic_types({{"/reading", "sensor_msgs/msg/Range"}});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  std::function<http::Result<dto::Health>(http::TypedRequest)> put = &noop_cap_handler;
+  routes.put<dto::Health>("/functions/{function_id}/data/{data_id}", std::move(put)).tag("Data");
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  const auto data = generator.generate("/functions/measure/data");
+  ASSERT_TRUE(data.has_value());
+  EXPECT_TRUE(data->at("paths").contains("/functions/measure/data//reading"));
+  const auto ops = generator.generate("/functions/measure/operations");
+  ASSERT_TRUE(ops.has_value());
+  EXPECT_TRUE(ops->at("paths").contains("/functions/measure/operations/ping"));
+
+  auto local = app;
+  local.id = "local";
+  local.source = "manifest";
+  local.topics.publishes.clear();
+  local.topics.subscribes = {"/reading"};
+  function.hosts.push_back(local.id);
+  services.schemas_.peer_only = false;
+  services.schemas_.unavailable = "sensor_msgs/msg/Range";
+  services.cache.update_all({}, {}, {app, local}, {function});
+  services.cache.update_topic_types({{"/reading", "sensor_msgs/msg/Range"}});
+  const auto mixed = generator.generate("/functions/measure/data");
+  ASSERT_TRUE(mixed.has_value());
+  EXPECT_FALSE(mixed->at("paths").contains("/functions/measure/data//reading"));
+  const std::string path = "/functions/measure/data/sensor:/reading";
+  ASSERT_TRUE(mixed->at("paths").contains(path));
+  EXPECT_FALSE(mixed->at("paths").at(path).contains("put"));
+
+  services.schemas_.peer_only = true;
+  const auto peer = generator.generate(path);
+  ASSERT_TRUE(peer.has_value());
+  ASSERT_TRUE(peer->at("paths").contains(path));
+  EXPECT_FALSE(peer->at("paths").at(path).contains("put"));
+  services.schemas_.peer_only = false;
+
+  std::swap(local.topics, app.topics);
+  services.cache.update_all({}, {}, {app, local}, {function});
+  services.cache.update_topic_types({{"/reading", "sensor_msgs/msg/Range"}});
+  const auto writable = generator.generate("/functions/measure/data");
+  ASSERT_TRUE(writable.has_value());
+  EXPECT_TRUE(writable->at("paths").at(path).contains("put"));
+  services.schemas_.peer_only = true;
+  const auto writable_peer = generator.generate(path);
+  ASSERT_TRUE(writable_peer.has_value());
+  EXPECT_TRUE(writable_peer->at("paths").at(path).contains("put"));
+}
+
+TEST(CapabilityGeneratorCacheRaceTest, MissingTypeCanRecoverWithinOneGeneration) {
+  GenerationChangingServices services;
+  App app;
+  app.id = "sensor";
+  app.topics.publishes = {"/reading", "/other"};
+  app.services = {{"ping", "/ping", "std_srvs/srv/Trigger", std::nullopt}};
+  services.cache.update_apps({app});
+  services.cache.update_topic_types({{"/reading", "sensor_msgs/msg/Range"}, {"/other", "std_msgs/msg/Bool"}});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  RouteRegistry routes;
+  populate_test_routes(routes);
+  CapabilityGenerator generator(ctx, nullptr, &routes, "localhost", 8080);
+
+  services.schemas_.unavailable = "sensor_msgs/msg/Range";
+  auto partial = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(partial.has_value());
+  EXPECT_FALSE(partial->at("paths").contains("/apps/sensor/data//reading"));
+  EXPECT_TRUE(partial->at("paths").contains("/apps/sensor/data//other"));
+  EXPECT_EQ(generator.cache_entry_count(), 0u);
+  EXPECT_FALSE(generator.generate("/apps/sensor/data/reading").has_value());
+
+  services.schemas_.unavailable.clear();
+  auto full = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(full.has_value());
+  EXPECT_TRUE(full->at("paths").contains("/apps/sensor/data//reading"));
+  EXPECT_EQ(generator.cache_entry_count(), 1u);
+
+  // A package can also disappear after a successful document was cached.
+  // The first interface was already verified before the second went missing.
+  int probes = 0;
+  services.schemas_.on_lookup = [&](const std::string & type) {
+    if (type == "sensor_msgs/msg/Range") {
+      ++probes;
+    }
+  };
+  services.schemas_.unavailable = "std_msgs/msg/Bool";
+  auto first_only = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(first_only.has_value());
+  EXPECT_TRUE(first_only->at("paths").contains("/apps/sensor/data//reading"));
+  EXPECT_FALSE(first_only->at("paths").contains("/apps/sensor/data//other"));
+  EXPECT_EQ(probes, 1);
+  services.schemas_.on_lookup = {};
+  services.schemas_.unavailable = "sensor_msgs/msg/Range";
+  auto reduced = generator.generate("/apps/sensor/data");
+  ASSERT_TRUE(reduced.has_value());
+  EXPECT_FALSE(reduced->at("paths").contains("/apps/sensor/data//reading"));
+  EXPECT_TRUE(reduced->at("paths").contains("/apps/sensor/data//other"));
+  services.schemas_.unavailable.clear();
+  EXPECT_EQ(full, generator.generate("/apps/sensor/data"));
+
+  services.schemas_.unrelated = "std_msgs/msg/Bool";
+  EXPECT_TRUE(generator.generate("/apps/sensor/data/reading").has_value());
+  services.schemas_.unrelated = "sensor_msgs/msg/Range";
+  EXPECT_TRUE(generator.generate("/apps/sensor/data/other").has_value());
+  services.schemas_.unrelated = "std_srvs/srv/Trigger";
+  EXPECT_TRUE(generator.generate("/apps/sensor/data/unknown").has_value());
+  services.schemas_.unrelated = "sensor_msgs/msg/Range";
+  EXPECT_TRUE(generator.generate("/apps/sensor/operations/ping").has_value());
+
+  services.schemas_.unrelated.clear();
+  services.schemas_.unavailable = "absent_pkg/srv/Reset";
+  app.services.push_back({"reset", "/reset", services.schemas_.unavailable, std::nullopt});
+  services.cache.update_apps({app});
+  EXPECT_FALSE(generator.generate("/apps/sensor/operations/reset").has_value());
+  EXPECT_TRUE(generator.generate("/apps/sensor/operations/ping").has_value());
+  EXPECT_TRUE(generator.generate("/apps/sensor/operations/unknown").has_value());
+
+  app.services.back().full_path = "/legacy/reset";
+  app.services.push_back({"reset", "/reset", "std_srvs/srv/Trigger", std::nullopt});
+  services.cache.update_apps({app});
+  const auto root = generator.generate("/apps/sensor/operations//reset");
+  ASSERT_TRUE(root.has_value());
+  EXPECT_TRUE(root->at("paths").contains("/apps/sensor/operations//reset"));
+  EXPECT_FALSE(generator.generate("/apps/sensor/operations/reset").has_value());
+}
 
 TEST(CapabilityGeneratorCacheRaceTest, DataDocumentUsesOneEntityGeneration) {
   GenerationChangingServices services;

@@ -24,18 +24,22 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
+#include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/entity_path_utils.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/handlers/trigger_handlers.hpp"
+#include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/managers/lock_manager.hpp"
 #include "ros2_medkit_gateway/core/models/entity_capabilities.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/error_info.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
+#include "ros2_medkit_gateway/dto/entities.hpp"
+#include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/http/detail/forward_response_scope.hpp"
 
 using json = nlohmann::json;
@@ -503,8 +507,8 @@ bool drop_unserved_capabilities(nlohmann::json & caps, const ResourceSwitches & 
 /// also in `x-medkit.capabilities`, the copy a Component detail carries.
 /// The peer may serve it, but the request for it reaches this gateway first,
 /// and this gateway answers it 404. True when anything was removed.
-bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & switches) {
-  if (!switches.any_off() || !body.is_object()) {
+bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & switches, const std::string & described) {
+  if (!body.is_object()) {
     return false;
   }
   bool dropped = false;
@@ -520,6 +524,14 @@ bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & swi
     dropped = drop_unserved_capabilities(*caps, switches) || dropped;
   }
   if (const auto x_medkit = body.find("x-medkit"); x_medkit != body.end() && x_medkit->is_object()) {
+    if (described != "data") {
+      dropped = x_medkit->erase("data_descriptions") > 0 || dropped;
+      dropped = x_medkit->erase("data_id_unavailable") > 0 || dropped;
+    }
+    if (described != "operations") {
+      dropped = x_medkit->erase("operation_descriptions") > 0 || dropped;
+      dropped = x_medkit->erase("operation_id_unavailable") > 0 || dropped;
+    }
     if (const auto caps = x_medkit->find("capabilities"); caps != x_medkit->end()) {
       dropped = drop_unserved_capabilities(*caps, switches) || dropped;
     }
@@ -558,7 +570,7 @@ bool drop_unserved_resources(nlohmann::json & body, const ResourceSwitches & swi
 /// type the peer said go into the message through quote_peer_text.
 void rewrite_forwarded_discovery(const std::string & peer_path, const std::string & peer, const std::string & peer_url,
                                  httplib::Response & res, const std::shared_ptr<const PeerIdIndex> & peer_ids,
-                                 const ResourceSwitches & switches) {
+                                 const ResourceSwitches & switches, const std::string & described) {
   if (const auto shape = judge_peer_json(res.body); shape != PeerJsonShape::kAcceptable) {
     refuse_forwarded_discovery(res, peer, describe_peer_json_shape(shape));
     return;
@@ -595,7 +607,7 @@ void rewrite_forwarded_discovery(const std::string & peer_path, const std::strin
     }
     detail_type = segment->type;
   }
-  const bool dropped = detail_type && drop_unserved_resources(body, switches);
+  const bool dropped = detail_type && drop_unserved_resources(body, switches, described);
   // The items of a relationship collection are of the type the relationship
   // lists when they name none the walk recognizes.
   switch (rewrite_to_served_ids(body, peer, peer_url, peer_ids, detail_type, relationship_items(peer_path))) {
@@ -860,9 +872,10 @@ void drop_unserved_watchers(httplib::Response & res, const ResourceSwitches & sw
 /// absolute URI is the peer's entity URI only on its scheme, host and port.
 void serve_forwarded_answer(const httplib::Request & req, const std::string & peer_path, const std::string & peer,
                             const std::string & peer_url, httplib::Response & res,
-                            const std::shared_ptr<const PeerIdIndex> & peer_ids, const ResourceSwitches & switches) {
+                            const std::shared_ptr<const PeerIdIndex> & peer_ids, const ResourceSwitches & switches,
+                            const std::string & described = {}) {
   if (req.method == "GET" && res.status == 200 && is_discovery_route(req.path)) {
-    rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches);
+    rewrite_forwarded_discovery(peer_path, peer, peer_url, res, peer_ids, switches, described);
   } else {
     if (req.method == "GET" && switches.any_off()) {
       if (const auto route = watcher_route(req.path); route && route->id.empty()) {
@@ -879,6 +892,29 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
 }
 
 }  // namespace
+
+std::string HandlerContext::described_collection(const http::TypedRequest & req) const {
+  if (!req.fan_out_disabled()) {
+    return {};
+  }
+  const auto & query = req.query<dto::ResourceAvailabilityQuery>();
+  const bool data = query.data_docs.value_or(false);
+  if (data == query.operation_docs.value_or(false)) {
+    return {};  // No request or two contradictory requests.
+  }
+  const std::string resource = data ? "data" : "operations";
+  if (!resource_switches_.on(resource)) {
+    return {};
+  }
+  // An entity detail can be public while its resources are protected.
+  if (auth_config_.enabled) {
+    const AuthRequest read{"GET", child_resource_path(req.path(), resource), req.header("Authorization")};
+    if (!auth_manager_ || !AuthMiddleware(auth_config_, auth_manager_).process(read).allowed) {
+      return {};
+    }
+  }
+  return resource;
+}
 
 http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(const http::TypedRequest & req,
                                                                             const std::string & entity_id,
@@ -1027,7 +1063,18 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
           }
         }
       }
-      if (auto body = body_on_peer(raw_req, entity_info)) {
+      const bool discovery = raw_req.method == "GET" && is_discovery_route(raw_req.path);
+      const auto described = discovery ? described_collection(req) : std::string{};
+      if (discovery && described.empty() &&
+          (raw_req.params.count("x-medkit-data-docs") || raw_req.params.count("x-medkit-data-id") ||
+           raw_req.params.count("x-medkit-operation-docs") || raw_req.params.count("x-medkit-operation-id"))) {
+        httplib::Request on_peer = raw_req;
+        on_peer.params.erase("x-medkit-data-docs");
+        on_peer.params.erase("x-medkit-data-id");
+        on_peer.params.erase("x-medkit-operation-docs");
+        on_peer.params.erase("x-medkit-operation-id");
+        aggregation_mgr_->forward_request(entity_info.peer_name, on_peer, *tl_forward_response, peer_path);
+      } else if (auto body = body_on_peer(raw_req, entity_info)) {
         httplib::Request on_peer = raw_req;
         on_peer.body = std::move(*body);
         aggregation_mgr_->forward_request(entity_info.peer_name, on_peer, *tl_forward_response, peer_path);
@@ -1035,7 +1082,7 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
         aggregation_mgr_->forward_request(entity_info.peer_name, raw_req, *tl_forward_response, peer_path);
       }
       serve_forwarded_answer(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
-                             entity_info.peer_ids, resource_switches_);
+                             entity_info.peer_ids, resource_switches_, described);
     }
     return tl::unexpected(ErrorVariant{http::Forwarded{}});
   }
@@ -1043,12 +1090,13 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
   return entity_info;
 }
 
-http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::TypedRequest & req,
-                                                                const MemberRef & member,
-                                                                const std::string & member_resource_path,
-                                                                json error_params,
-                                                                PeerMemberRoute * forwarded_to) const {
+http::Result<MemberDispatch> HandlerContext::dispatch_to_member(
+    const http::TypedRequest & req, const MemberRef & member, const std::string & member_resource_path,
+    json error_params, PeerMemberRoute * forwarded_to, const std::optional<std::string> & expected_peer) const {
   const std::string & member_id = member.id;
+  const auto changed_owner = [&]() {
+    return tl::unexpected(ErrorInfo{ERR_RESOURCE_NOT_FOUND, "Member owner changed", 404, std::move(error_params)});
+  };
   if (member_id.empty()) {
     return MemberDispatch::kServeLocally;
   }
@@ -1068,6 +1116,9 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   }
 
   if (aggregation_mgr_ == nullptr) {
+    if (expected_peer && !expected_peer->empty()) {
+      return changed_owner();
+    }
     return MemberDispatch::kServeLocally;
   }
 
@@ -1113,6 +1164,9 @@ http::Result<MemberDispatch> HandlerContext::dispatch_to_member(const http::Type
   for (auto latest = cache.get_peer_id_index(); latest != peer_ids; latest = cache.get_peer_id_index()) {
     peer_ids = std::move(latest);
     look_up_member();
+  }
+  if (expected_peer && (collection.empty() || peer.value_or("") != *expected_peer)) {
+    return changed_owner();
   }
   if (collection.empty() || !peer) {
     return MemberDispatch::kServeLocally;
@@ -1228,15 +1282,8 @@ bool HandlerContext::is_member_available(const MemberRef & member) const {
   const auto & cache = services_.entity_cache();
   switch (member.type) {
     case SovdEntityType::APP:
-      if (auto app = cache.get_app(member.id)) {
-        return entity_available(*app);
-      }
-      return true;
     case SovdEntityType::COMPONENT:
-      if (auto component = cache.get_component(member.id)) {
-        return entity_available(*component);
-      }
-      return true;
+      return cache.get_member_status(member).available;
     case SovdEntityType::AREA:
       if (auto area = cache.get_area(member.id)) {
         return entity_available(*area);
@@ -1338,7 +1385,10 @@ std::vector<std::string> HandlerContext::resolve_app_host_fqns(const ThreadSafeE
 }
 
 std::optional<std::vector<std::string>> HandlerContext::peer_capability_names(const EntityInfo & entity,
-                                                                              const std::string & auth_header) const {
+                                                                              const std::string & auth_header,
+                                                                              dto::ResourceDescriptions * peer_items,
+                                                                              const std::string & resource_id,
+                                                                              const std::string & resource) const {
   if (aggregation_mgr_ == nullptr || !entity.is_remote || !entity.available) {
     return std::nullopt;
   }
@@ -1360,7 +1410,15 @@ std::optional<std::vector<std::string>> HandlerContext::peer_capability_names(co
     case SovdEntityType::UNKNOWN:
       return std::nullopt;
   }
-  const std::string peer_path = path_on_peer(std::string("/api/v1/") + collection + "/" + entity.id, entity);
+  auto peer_path = path_on_peer(std::string("/api/v1/") + collection + "/" + entity.id, entity);
+  const std::string kind = resource == "data" ? "data" : "operation";
+  if (peer_items) {
+    httplib::Params params{{"x-medkit-" + kind + "-docs", "true"}};
+    if (!resource_id.empty()) {
+      params.emplace("x-medkit-" + kind + "-id", resource_id);
+    }
+    peer_path = httplib::append_query_params(peer_path, params);
+  }
   const auto detail = aggregation_mgr_->get_json_from_peer(entity.peer_name, peer_path, auth_header);
   if (!detail.has_value() || !detail->is_object()) {
     return std::nullopt;
@@ -1369,12 +1427,50 @@ std::optional<std::vector<std::string>> HandlerContext::peer_capability_names(co
   if (caps == detail->end() || !caps->is_array()) {
     return std::nullopt;
   }
+  std::optional<bool> unavailable;
+  if (peer_items) {
+    const auto ext = detail->find("x-medkit");
+    if (ext != detail->end() && ext->is_object()) {
+      const auto flag = ext->find(kind + "_id_unavailable");
+      if (!resource_id.empty() && flag != ext->end() && flag->is_boolean()) {
+        unavailable = flag->get<bool>();
+      }
+      const auto items = ext->find(kind + "_descriptions");
+      if (items != ext->end() && items->is_array()) {
+        if (resource == "data") {
+          auto & topics = peer_items->topics.emplace();
+          for (const auto & item : *items) {
+            auto parsed = dto::JsonReader<dto::XMedkitRos2>::read(item);
+            if (!parsed || !parsed->topic || parsed->topic->empty()) {
+              peer_items->topics.reset();
+              break;
+            }
+            topics.push_back(std::move(*parsed));
+          }
+        } else {
+          auto & operations = peer_items->operations.emplace();
+          for (const auto & item : *items) {
+            auto parsed = dto::JsonReader<dto::OperationDescription>::read(item);
+            if (!parsed || parsed->id.empty()) {
+              peer_items->operations.reset();
+              break;
+            }
+            operations.push_back(std::move(*parsed));
+          }
+        }
+      }
+    }
+  }
   std::vector<std::string> names;
   for (const auto & cap : *caps) {
     const auto name = cap.is_object() ? cap.find("name") : cap.end();
-    if (name != cap.end() && name->is_string()) {
+    if (name != cap.end() && name->is_string() && !(unavailable.has_value() && *name == resource)) {
       names.push_back(name->get<std::string>());
     }
+  }
+  // The queried route can exist even if no item qualified for a collection link.
+  if (unavailable == false) {
+    names.emplace_back(resource);
   }
   return names;
 }

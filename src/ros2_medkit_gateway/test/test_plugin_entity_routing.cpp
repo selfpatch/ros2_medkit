@@ -14,13 +14,21 @@
 
 #include <gtest/gtest.h>
 
+#include "../src/openapi/capability_generator.hpp"
+#include "../src/openapi/route_registry.hpp"
+#include "null_gateway_services.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/core/providers/data_provider.hpp"
 #include "ros2_medkit_gateway/core/providers/fault_provider.hpp"
 #include "ros2_medkit_gateway/core/providers/operation_provider.hpp"
 #include "ros2_medkit_gateway/dto/data.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
+#include "ros2_medkit_gateway/dto/health.hpp"
 #include "ros2_medkit_gateway/dto/operations.hpp"
+#include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
+#include "ros2_medkit_gateway/http/typed_router.hpp"
+#include "ros2_medkit_gateway/ros2/ros2_type_schema_provider.hpp"
 
 using namespace ros2_medkit_gateway;
 // json alias already available via ros2_medkit_gateway namespace headers
@@ -168,6 +176,91 @@ TEST(PluginEntityRouting, MultiplePluginsOwnDifferentEntities) {
 // =============================================================================
 // Provider Routing Tests (with in-process plugins via add_plugin)
 // =============================================================================
+
+TEST(PluginEntityRouting, RoutedComponentUsesPeerCollectionsBeforeLocalProviders) {
+  struct Services final : test_support::NullGatewayServices {
+    PluginManager plugins;
+    PluginManager * plugin_manager() override {
+      return &plugins;
+    }
+  } services;
+  services.plugins.add_plugin(std::make_unique<MockDataOpPlugin>());
+  services.plugins.add_plugin(std::make_unique<MockBarePlugin>());
+  constexpr auto type = SovdEntityType::COMPONENT;
+  services.plugins.register_entity_ownership("test_plugin", {{type, "full"}});
+  services.plugins.register_entity_ownership("bare_plugin", {{type, "bare"}});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  ThreadSafeEntityCache cache;
+  Component full;
+  full.id = "full";
+  full.routed_to = "owner";
+  full.peer_serves_data = false;
+  full.peer_serves_operations = false;
+  Component bare;
+  bare.id = "bare";
+  bare.routed_to = "owner";
+  bare.peer_serves_data = true;
+  bare.peer_serves_operations = true;
+  cache.update_components({full, bare});
+  const auto hidden = handlers::served_capabilities(type, full.id, ctx, cache);
+  handlers::ResourceDiscovery discovery;
+  discovery.collection = "operations";
+  const auto visible =
+      handlers::served_capabilities(type, bare.id, ctx, cache, nullptr, {}, false, nullptr, &discovery);
+  EXPECT_FALSE(discovery.items.operations.has_value());
+  for (const auto * name : {"data", "operations"}) {
+    EXPECT_FALSE(handlers::has_capability(hidden, name)) << name;
+    EXPECT_TRUE(handlers::has_capability(visible, name)) << name;
+  }
+}
+
+TEST(PluginEntityRouting, PluginDocumentsDoNotRequireLocalRosTypes) {
+  struct Services final : test_support::NullGatewayServices {
+    ThreadSafeEntityCache cache;
+    PluginManager plugins;
+    ros2::Ros2TypeSchemaProvider schemas;
+    const ThreadSafeEntityCache & entity_cache() const override {
+      return cache;
+    }
+    PluginManager * plugin_manager() override {
+      return &plugins;
+    }
+    TypeSchemaProvider * type_schemas() override {
+      return &schemas;
+    }
+  } services;
+  Component component;
+  component.id = "ecu";
+  component.source = "plugin";
+  component.topics.publishes = {"/test_data"};
+  component.services = {{"test_op", "/test_op", "absent_pkg/srv/Reset", std::nullopt}};
+  services.cache.update_components({component});
+  services.cache.update_topic_types({{"/test_data", "absent_pkg/msg/Reading"}});
+  services.plugins.add_plugin(std::make_unique<MockDataOpPlugin>());
+  services.plugins.register_entity_ownership("test_plugin", {{SovdEntityType::COMPONENT, component.id}});
+  handlers::HandlerContext ctx(services, CorsConfig{}, AuthConfig{}, TlsConfig{}, nullptr);
+  handlers::ResourceDiscovery discovery;
+  discovery.collection = "operations";
+  const auto caps = handlers::served_capabilities(SovdEntityType::COMPONENT, component.id, ctx, &discovery);
+  EXPECT_TRUE(handlers::has_capability(caps, "operations"));
+  EXPECT_FALSE(discovery.items.operations.has_value());
+  openapi::RouteRegistry routes;
+  for (const auto * suffix : {"/data", "/data/{data_id}", "/operations", "/operations/{operation_id}"}) {
+    std::function<http::Result<dto::Health>(http::TypedRequest)> handler = [](http::TypedRequest) {
+      return dto::Health{};
+    };
+    routes.get<dto::Health>(std::string("/components/{component_id}") + suffix, std::move(handler)).tag("Test");
+  }
+  openapi::CapabilityGenerator generator(ctx, &services.plugins, &routes, "localhost", 8080);
+  const auto data = generator.generate("/components/ecu/data");
+  const auto ops = generator.generate("/components/ecu/operations");
+  ASSERT_TRUE(data.has_value());
+  ASSERT_TRUE(ops.has_value());
+  EXPECT_TRUE(data->at("paths").contains("/components/ecu/data//test_data"));
+  EXPECT_TRUE(ops->at("paths").contains("/components/ecu/operations/test_op"));
+  EXPECT_TRUE(generator.generate("/components/ecu/data/test_data").has_value());
+  EXPECT_TRUE(generator.generate("/components/ecu/operations/test_op").has_value());
+}
 
 TEST(PluginEntityRouting, DataProviderResolvedForOwnedEntity) {
   PluginManager mgr;

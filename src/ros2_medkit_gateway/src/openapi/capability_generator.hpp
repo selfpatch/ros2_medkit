@@ -29,7 +29,9 @@
 
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
+#include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/dto/entity_capability.hpp"
+#include "ros2_medkit_gateway/dto/x_medkit.hpp"
 
 namespace ros2_medkit_gateway {
 
@@ -122,16 +124,21 @@ class CapabilityGenerator {
   /// Is `resolved.resource_collection` served for the entity? A collection that
   /// is a capability (capability_collections) must be listed by the entity; any
   /// other one is a plugin route described without a capability, and is.
-  bool lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  bool lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache,
+                        dto::ResourceDescriptions & peer_items) const;
   /// The collection names that are capabilities, for an entity of `type`: every
   /// core capability, and those a plugin registered for the type.
   std::vector<std::string> capability_collections(SovdEntityType type) const;
   /// The capabilities this gateway serves for the entity: served_capabilities,
   /// and for an entity served from a peer only those the peer lists as well.
-  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const std::string & id,
-                                                         const ThreadSafeEntityCache & cache) const;
-  nlohmann::json generate_resource_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
-  nlohmann::json generate_specific_resource(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const;
+  std::vector<dto::EntityCapability> entity_capabilities(SovdEntityType type, const ResolvedPath & resolved,
+                                                         const ThreadSafeEntityCache & cache,
+                                                         dto::ResourceDescriptions * peer_items = nullptr) const;
+  nlohmann::json generate_resource_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache,
+                                              const dto::ResourceDescriptions & peer_items) const;
+  std::optional<nlohmann::json> generate_specific_resource(const ResolvedPath & resolved,
+                                                           const ThreadSafeEntityCache & cache,
+                                                           const dto::ResourceDescriptions & peer_items) const;
 
   /// Cheap indexed existence checks for the entity and each parent.
   static bool entity_ids_exist(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache);
@@ -206,8 +213,10 @@ class CapabilityGenerator {
   /// Adds nothing for a resource the cache does not hold, deliberately: the
   /// projected item route already describes what the gateway will do with the
   /// request, and a hand-built item with an empty schema would say less.
-  void add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved, const std::string & entity_path,
-                               const ThreadSafeEntityCache & cache) const;
+  /// Return false for a known, individually requested item the owner cannot
+  /// serve. Its projected routes (including executions) must be withheld too.
+  bool add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved, const std::string & entity_path,
+                               const ThreadSafeEntityCache & cache, const dto::ResourceDescriptions & peer_items) const;
 
   /// Every path item the loaded plugins describe (via the optional
   /// `describe_plugin_routes` dlsym export), normalised into the shape the
@@ -276,7 +285,12 @@ class CapabilityGenerator {
   // have to deep-copy it. Text costs its own length and a hit hands the
   // handler bytes it can write straight out.
   mutable std::shared_mutex cache_mutex_;
-  mutable std::unordered_map<std::string, std::string> spec_cache_;
+  struct CachedDocument {
+    std::string text;
+    std::vector<std::pair<std::string, TypeUse>> required;
+    size_t bytes;
+  };
+  mutable std::unordered_map<std::string, CachedDocument> spec_cache_;
   mutable size_t cache_bytes_{0};
   mutable uint64_t cached_generation_{0};
 };

@@ -77,6 +77,11 @@ struct Component {
   /// without a synthetic child App (#516).
   std::optional<bool> external;
 
+  /// A routed leaf gets its collections from the peer even when its detail
+  /// is served here. Missing capability lists on older peers leave these unknown.
+  std::optional<bool> peer_serves_data;
+  std::optional<bool> peer_serves_operations;
+
   /**
    * @brief Convert to JSON representation
    * @return JSON object with component data
@@ -216,7 +221,8 @@ inline bool operator==(const Component & a, const Component & b) {
          a.original_id == b.original_id && a.routed_to == b.routed_to && a.contributors == b.contributors &&
          a.services == b.services && a.actions == b.actions && a.topics == b.topics &&
          a.host_metadata == b.host_metadata && a.identity == b.identity && a.external == b.external &&
-         a.declared_source == b.declared_source && a.available == b.available;
+         a.declared_source == b.declared_source && a.available == b.available &&
+         a.peer_serves_data == b.peer_serves_data && a.peer_serves_operations == b.peer_serves_operations;
 }
 inline bool operator!=(const Component & a, const Component & b) {
   return !(a == b);
