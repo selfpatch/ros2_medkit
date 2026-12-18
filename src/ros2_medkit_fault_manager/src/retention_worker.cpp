@@ -1053,12 +1053,10 @@ bool RetentionWorker::remember_directory(const std::string & path, bool opened_f
       const auto id = parent_id + "/" + directory_id(entry, parent.fd(), name.c_str());
       std::lock_guard<std::mutex> lock(mutex_);
       if (opened_for_capture) {
-        // Keep the binding even if the optional long-lived parent descriptor
-        // cannot be duplicated. A partial bag can still be staged by identity.
-        const auto known = live_directories_.find(path);
-        if (known != live_directories_.end() && known->second != id) {
-          return false;  // A new directory cannot replace a writer's proven identity.
-        }
+        // A new writer may reuse a stale cached name. Preserve the previous
+        // identity until this writer's parent descriptor has been retained.
+        // For a first writer, keep its proven identity even when dup fails so
+        // the aborted bag can still be staged for identity-bound cleanup.
         live_directories_.try_emplace(path, id);
         const auto key = capture_root_key(root.parent_path());
         auto & roots = capture_roots_[key];
@@ -1066,12 +1064,21 @@ bool RetentionWorker::remember_directory(const std::string & path, bool opened_f
           return captured.identity == parent_id;
         });
         if (known_root == roots.end()) {
+          if (capture_parent_dup_for_test_) {
+            capture_parent_dup_for_test_();
+          }
           const int held = ::dup(parent.fd());
           check(held);
-          roots.push_back(CaptureRoot{parent_id, held, capture_root_authoritative_});
+          try {
+            roots.push_back(CaptureRoot{parent_id, held, capture_root_authoritative_});
+          } catch (...) {
+            ::close(held);
+            throw;
+          }
         } else if (capture_root_authoritative_) {
           known_root->authoritative = true;
         }
+        live_directories_.insert_or_assign(path, id);
       } else {
         live_directories_.emplace(path, id);
       }

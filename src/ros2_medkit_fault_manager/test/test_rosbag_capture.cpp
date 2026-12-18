@@ -1772,17 +1772,24 @@ TEST_F(RosbagCaptureIntegrationTest, FailedWriterOpenDoesNotDiscardAPreviousBind
   capture.stop();
 }
 
-TEST_F(RosbagCaptureTest, OpenBindingDoesNotReplaceAPreviousDirectoryIdentity) {
-  const auto path = (temp_dir_ / "recording").string();
-  ASSERT_TRUE(std::filesystem::create_directory(path));
+TEST_F(RosbagCaptureTest, FailedParentDescriptorDoesNotReplacePreviousDirectoryIdentity) {
+  const auto root = temp_dir_ / "recording_root";
+  const auto path = (root / "recording").string();
+  ASSERT_TRUE(std::filesystem::create_directories(path));
   RetentionWorker worker(test_log_sink(), "capture_identity", RetentionWorker::Mode::kInline, storage_.get());
   ASSERT_TRUE(worker.remember_directory(path, true));
   const auto original = worker.remembered_directory_id(path);
   ASSERT_TRUE(original.has_value());
 
-  std::filesystem::rename(path, path + ".original");
-  ASSERT_TRUE(std::filesystem::create_directory(path));
+  std::filesystem::rename(root, root.string() + ".original");
+  ASSERT_TRUE(std::filesystem::create_directories(path));
+  bool attempted = false;
+  RetentionWorkerTestAccess::before_capture_parent_dup(worker, [&]() {
+    attempted = true;
+    throw std::runtime_error("parent descriptor unavailable");
+  });
   EXPECT_FALSE(worker.remember_directory(path, true));
+  EXPECT_TRUE(attempted);
   EXPECT_EQ(worker.remembered_directory_id(path), original);
 }
 

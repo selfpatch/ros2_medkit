@@ -32,6 +32,9 @@ class RetentionWorkerTestAccess {
                                                std::function<void(const std::string &)> hook) {
     worker.journal_cleanup_before_isolation_for_test_ = std::move(hook);
   }
+  static void before_capture_parent_dup(RetentionWorker & worker, std::function<void()> hook) {
+    worker.capture_parent_dup_for_test_ = std::move(hook);
+  }
   static void finish_removal(RetentionWorker & worker, const core::FreedRecording & recording) {
     worker.finish_removal(recording);
   }

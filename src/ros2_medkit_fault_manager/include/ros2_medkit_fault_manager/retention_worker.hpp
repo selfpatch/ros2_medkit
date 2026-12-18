@@ -81,8 +81,8 @@ class RetentionWorker {
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
 
   /// Remember a live recording before a later loss of parent search permission.
-  /// A newly opened capture must not replace a previously bound identity at
-  /// the same path; discovery also preserves the existing binding.
+  /// A newly opened capture replaces a stale cached identity only after its
+  /// parent descriptor is retained; discovery preserves the existing binding.
   /// False when the writer's directory could not be fully registered.
   bool remember_directory(const std::string & path, bool opened_for_capture = false);
   /// Whether this worker has observed and bound the directory at this path.
@@ -175,6 +175,7 @@ class RetentionWorker {
   std::set<std::pair<std::string, std::string>> active_retries_;
   std::unordered_set<std::string> journal_roots_;
   std::function<void(const std::string &)> journal_cleanup_before_isolation_for_test_;
+  std::function<void()> capture_parent_dup_for_test_;
   std::unordered_map<std::string, std::string> live_directories_;
   struct CaptureRoot {
     std::string identity;

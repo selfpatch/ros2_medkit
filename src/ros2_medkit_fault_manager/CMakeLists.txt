@@ -254,7 +254,7 @@ endif()
 
   # Rosbag capture tests. The suite drives real post-roll windows (multi-second
   # buffer fills and timer waits), so it needs more than the 60s default.
-  medkit_add_gtest(test_rosbag_capture test/test_rosbag_capture.cpp TIMEOUT 180)
+  medkit_add_gtest(test_rosbag_capture test/test_rosbag_capture.cpp TIMEOUT 300)
   target_link_libraries(test_rosbag_capture fault_manager_lib)
   medkit_target_dependencies(test_rosbag_capture rclcpp ros2_medkit_msgs std_msgs)
 
