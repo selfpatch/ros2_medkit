@@ -164,7 +164,7 @@ class RetentionWorker {
   bool journal_unstored_locked(const RosbagFileInfo & row, int & held_fd);
   void schedule_journal_retry(const std::string & root);
   const std::string & journal_owner_id();
-  void finish_removal(const core::FreedRecording & recording);
+  void finish_removal(const core::FreedRecording & recording, bool * storage_failure = nullptr);
   void thread_loop();
   void run_job(const Job & job);
 

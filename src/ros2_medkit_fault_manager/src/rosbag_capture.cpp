@@ -2258,11 +2258,15 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
     const bool own = freed && (new_path.empty() ? freed->recording_id == new_recording_id : freed->path == new_path);
     const size_t bytes = own ? calculate_bag_size(freed->path) : 0;
     bool removal_storage_failure = false;
-    if (freed && !gone && !retention_worker_->remove_recording(*freed, !own, &removal_storage_failure)) {
-      if (removal_storage_failure) {
-        storage_failed = true;
-        break;
-      }
+    bool unlink_succeeded = true;
+    if (freed && !gone) {
+      unlink_succeeded = retention_worker_->remove_recording(*freed, !own, &removal_storage_failure);
+    }
+    if (removal_storage_failure) {
+      storage_failed = true;
+      break;
+    }
+    if (!unlink_succeeded) {
       // A partial unlink may have freed enough. The pending links hide this path from the
       // next step, so even a pass where every candidate fails terminates.
       space = measure_free_space();

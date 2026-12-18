@@ -128,6 +128,38 @@ class TestRosbagQuota(RetentionCase):
                     for index in (1, 2):
                         self.assert_recording_present(f'OLD_{index}', old[index])
 
+    def test_failed_pending_finalization_stops_quota_after_first_unlink(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    self.new_scratch()
+                base = {'snapshots.rosbag.max_bags_per_fault': 0,
+                        'snapshots.rosbag.auto_cleanup': False}
+                with self.fm_run(**base) as fm:
+                    old = [self.record(fm, f'OLD_{index}', 1) for index in range(3)]
+                sqlite_exec(self.db, 'CREATE TRIGGER refuse_finish_pending '
+                            'BEFORE DELETE ON rosbag_files '
+                            "WHEN OLD.removal_pending <> '' "
+                            "BEGIN SELECT RAISE(FAIL, 'finish unavailable'); END")
+                quota = {**base, 'snapshots.rosbag.max_total_storage_mb': 3}
+                if configured:
+                    quota.update(rules({'defaults.priority': 10,
+                                        'fault_codes.NEW.priority': 100,
+                                        'fault_codes.NEW.over_quota': 'keep'}))
+                with self.fm_run(**quota) as fm:
+                    mark = fm.mark()
+                    self.record(fm, 'NEW', 1)
+                    self.assertIsNotNone(fm.wait_line('Failed to finalize removal', since=mark),
+                                         fm.output()[-3000:])
+                    with sqlite3.connect(self.db) as db:
+                        pending = [row[0] for row in db.execute(
+                            'SELECT DISTINCT file_path FROM rosbag_files '
+                            "WHERE removal_pending <> ''")]
+                    self.assertFalse(os.path.exists(old[0]))
+                    self.assertEqual(pending, [old[0]], fm.output()[-3000:])
+                    for index in (1, 2):
+                        self.assert_recording_present(f'OLD_{index}', old[index])
+
     def test_burst_shared_recording(self):
         """A recording shared by two faults counts once towards the quota and is evicted whole."""
         with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 0,

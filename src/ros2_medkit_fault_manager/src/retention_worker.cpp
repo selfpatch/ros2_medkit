@@ -2411,7 +2411,7 @@ void RetentionWorker::retry_removals() {
   }
 }
 
-void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
+void RetentionWorker::finish_removal(const core::FreedRecording & recording, bool * storage_failure) {
   if (storage_ && recording.reason != core::RemovalReason::kStale &&
       recording.reason != core::RemovalReason::kClientDelete) {
     try {
@@ -2438,7 +2438,16 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
         // A pre-upgrade basename can be valid while its suffixed journal name
         // is impossible on this filesystem. No such marker can exist.
         const bool adjacent_possible = name_limit < 0 || marker_name.size() <= static_cast<size_t>(name_limit);
-        if (charged_journal_present(recording.path, identity, journal_owner_id(), adjacent_possible, parent.fd())) {
+        std::string owner;
+        try {
+          owner = journal_owner_id();
+        } catch (...) {
+          if (storage_failure) {
+            *storage_failure = true;
+          }
+          throw;
+        }
+        if (charged_journal_present(recording.path, identity, owner, adjacent_possible, parent.fd())) {
           // The pending row is the only durable charge for an adjacent,
           // fallback or isolated journal. Keep it until marker cleanup. The
           // configured storage root may have moved since this row was stored,
@@ -2448,7 +2457,14 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
           return;
         }
       }
-      storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
+      try {
+        storage_->finish_rosbag_removal(recording.path, recording.removal_progress);
+      } catch (...) {
+        if (storage_failure) {
+          *storage_failure = true;
+        }
+        throw;
+      }
     } catch (const std::exception & e) {
       core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to finalize removal of '%s': %s",
                  recording.path.c_str(), e.what());
@@ -2588,7 +2604,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     isolation_lock.unlock();
   }
   if (pending) {
-    finish_removal(current);
+    finish_removal(current, storage_failure);
   }
   if (!removed || !log_success) {
     return true;
