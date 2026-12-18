@@ -621,11 +621,6 @@ recordings, and is cleared and healed on its own.
    - The gateway's entity freeze-frame store keys frames by fault code, so the records of one
      ``per_source`` code replace each other's frame there. The fault manager's own frame and
      snapshots are per record.
-   - Correlation mutes and auto-clears symptoms by fault code. A ``per_source`` symptom is not
-     auto-cleared by its root cause, nor is a shared record of it left from before the switch.
-   - Clearing or healing one record of a ``per_source`` root cause ends the root for the whole
-     code: a shared symptom is unmuted or auto-cleared while another record of the root is still
-     ``CONFIRMED``.
 
 Snapshot Configuration
 ----------------------

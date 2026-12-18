@@ -139,7 +139,7 @@ prefix (for example ``/robot1/fault_manager/events``).
    # could not be read, carries the commit time of the change.
    builtin_interfaces/Time timestamp
 
-   # Symptom codes auto-cleared with root cause (correlation feature)
+   # Symptom codes auto-cleared with a root cause that was cleared or healed (correlation feature)
    string[] auto_cleared_codes
 
 **Event Types:**
@@ -162,14 +162,16 @@ prefix (for example ``/robot1/fault_manager/events``).
 MutedFaultInfo.msg
 ~~~~~~~~~~~~~~~~~~
 
-Information about correlated (muted) symptom faults.
+One muted symptom record.
 
 .. code-block:: text
 
-   string fault_code       # The muted symptom's fault code
-   string root_cause_code  # Root cause that triggered muting
-   string rule_id          # Correlation rule ID that matched
-   uint32 delay_ms         # Time delay from root cause [ms]
+   string fault_code            # The muted record's fault code
+   string root_cause_code       # Root cause that mutes it now
+   string root_cause_source_id  # Owner of that root cause record
+   string rule_id               # Correlation rule ID that matched
+   uint32 delay_ms              # Time delay from root cause [ms]
+   string source_id             # Owner of the muted record
 
 ClusterInfo.msg
 ~~~~~~~~~~~~~~~
@@ -184,10 +186,12 @@ Auto-detected fault cluster information.
    string label                   # Cluster label (e.g., "Communication Storm")
    string representative_code     # Primary fault code for display
    string representative_severity # Severity of representative fault
-   string[] fault_codes           # All fault codes in cluster
-   uint32 count                   # Number of faults
+   string[] fault_codes           # Fault code of each member record
+   uint32 count                   # Number of member records
    builtin_interfaces/Time first_at  # First fault timestamp
    builtin_interfaces/Time last_at   # Last fault timestamp
+   string[] fault_owners          # Owner of each member record, same order
+   string representative_owner    # Owner of the representative record
 
 Services
 --------
@@ -263,7 +267,8 @@ root-cause fault also clears every symptom that the correlation engine
 attributes to it via ``auto_clear_with_root`` rules; the cleared
 symptom codes are returned in ``auto_cleared_codes``. When ``true``,
 only the requested ``fault_code`` is cleared and ``auto_cleared_codes``
-is empty. The gateway's per-entity ``DELETE
+is empty. Either way the cleared root cause ends its relations: the symptoms it
+muted are unmuted, and it no longer mutes later reports. The gateway's per-entity ``DELETE
 /{entity-path}/faults/{fault_code}`` route sets this to ``true`` so
 that an operator with access to one entity cannot cascade-clear
 correlated symptoms reported by apps in other entities. The global
@@ -275,10 +280,12 @@ cluster-wide clearing still works.
    ``skip_correlation_auto_clear`` was added in ``ros2_medkit_msgs`` post-0.4.0,
    and ``source_id`` after it. ``source_id`` was also added to ``GetFault``,
    ``GetSnapshots`` and ``GetRosbag`` (request), ``fault_owners`` to ``GetRosbag``
-   (response), and ``owner`` to ``Fault``. Adding a field changes the type hash.
-   Eight interfaces change: ``Fault``, ``FaultEvent``, ``ListFaults`` and
-   ``ListFaultsForEntity`` (they contain ``Fault``), and ``ClearFault``,
-   ``GetFault``, ``GetSnapshots`` and ``GetRosbag``. ``ReportFault`` keeps its
+   (response), ``owner`` to ``Fault``, ``source_id`` to ``MutedFaultInfo``, and
+   ``fault_owners`` and ``representative_owner`` to ``ClusterInfo``. Adding a
+   field changes the type hash. Ten interfaces change: ``Fault``, ``FaultEvent``,
+   ``ListFaults`` and ``ListFaultsForEntity`` (they contain ``Fault``),
+   ``MutedFaultInfo`` and ``ClusterInfo``, and ``ClearFault``, ``GetFault``,
+   ``GetSnapshots`` and ``GetRosbag``. ``ReportFault`` keeps its
    hash, so reporters that were not rebuilt keep working. Every other client of
    the fault manager must be rebuilt against this ``ros2_medkit_msgs``, including
    out-of-tree callers that use ``ros2 service call`` or a generated client.
