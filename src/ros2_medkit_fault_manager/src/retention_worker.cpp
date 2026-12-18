@@ -867,10 +867,9 @@ bool charged_journal_present(const std::string & path, const std::string & expec
          scan_isolated(fallback.fd(), fallback_root);
 }
 
-bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
+bool remove_pending(FaultStorage & storage, core::FreedRecording & recording, const std::string & owner_id) {
   const auto & path = recording.path;
   auto & progress = recording.removal_progress;
-  const auto owner_id = journal_owner(storage);
   // Let the kernel resolve the configured parent, including symlinks followed by "..".
   const auto root = recording_path(path);
   const auto name = root.filename().string();
@@ -1042,7 +1041,10 @@ const char * removal_reason_name(core::RemovalReason reason) {
 
 }  // namespace
 
-bool RetentionWorker::remember_directory(const std::string & path, bool opened_for_capture) {
+bool RetentionWorker::remember_directory(const std::string & path, bool opened_for_capture, bool * newly_bound) {
+  if (newly_bound) {
+    *newly_bound = false;
+  }
   try {
     const auto root = recording_path(path);
     const StorageDirectory parent(root.parent_path());
@@ -1057,7 +1059,11 @@ bool RetentionWorker::remember_directory(const std::string & path, bool opened_f
         // identity until this writer's parent descriptor has been retained.
         // For a first writer, keep its proven identity even when dup fails so
         // the aborted bag can still be staged for identity-bound cleanup.
-        live_directories_.try_emplace(path, id);
+        const auto [binding, inserted] = live_directories_.try_emplace(path, id);
+        (void)binding;
+        if (newly_bound) {
+          *newly_bound = inserted;
+        }
         const auto key = capture_root_key(root.parent_path());
         auto & roots = capture_roots_[key];
         const auto known_root = std::find_if(roots.begin(), roots.end(), [&](const CaptureRoot & captured) {
@@ -1079,6 +1085,9 @@ bool RetentionWorker::remember_directory(const std::string & path, bool opened_f
           known_root->authoritative = true;
         }
         live_directories_.insert_or_assign(path, id);
+        if (newly_bound) {
+          *newly_bound = true;
+        }
       } else {
         live_directories_.emplace(path, id);
       }
@@ -1721,6 +1730,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           name.compare(name.size() - suffix_size, suffix_size, kUnstoredJournalSuffix) != 0) {
         continue;
       }
+      std::optional<UnstoredJournal> trusted_journal;
       try {
         struct stat marker_info {};
         if (::lstat(marker.c_str(), &marker_info) == -1) {
@@ -1759,6 +1769,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           // Another manager's database owns this recording and its journal.
           continue;
         }
+        trusted_journal = journal;
         const auto root = recording_path(journal.row.file_path);
         const StorageDirectory parent(root.parent_path());
         const auto prefix = directory_id(parent.fd()) + "/";
@@ -1905,27 +1916,53 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
         // removal scheduled without letting marker maintenance block a new bag.
         bool charged = false;
         try {
-          if (scan_root == fallback_journal_root().string()) {
-            throw std::runtime_error("fallback journal needs its original path from a valid marker");
+          if (trusted_journal) {
+            // The owned journal was read through its verified inode. A public
+            // replacement or unavailable old parent does not invalidate its
+            // charge, but still must never authorize deletion of that name.
+            const auto & journal = *trusted_journal;
+            const auto pending = storage_->get_pending_rosbag_removal(journal.row.file_path);
+            if (pending && pending->recording_id == journal.row.recording_id &&
+                pending->created_at_ns == journal.row.created_at_ns) {
+              std::string progress = pending->removal_progress;
+              const auto & identity = journal.directory_id;
+              if (progress.empty()) {
+                storage_->set_rosbag_removal_progress(journal.row.file_path, identity);
+                progress = identity;
+              }
+              if (progress == identity || progress == "empty:" + identity || progress == "missing:" + identity) {
+                if (!has_removal_retry(journal.row.file_path, progress)) {
+                  schedule_retry(
+                      {journal.row.file_path, journal.row.recording_id, core::RemovalReason::kRetry, progress}, false);
+                }
+                charged = true;
+              }
+            }
           }
-          const auto original = (marker.parent_path() / name.substr(0, name.size() - suffix_size)).string();
-          for (const auto & row : storage_->get_pending_rosbag_removals()) {
-            if (row.removal_progress.find('/') == std::string::npos || !same_recording_path(row.file_path, original)) {
-              continue;
+          if (!charged) {
+            if (scan_root == fallback_journal_root().string()) {
+              throw std::runtime_error("fallback journal needs its original path from a valid marker");
             }
-            std::error_code path_error;
-            const auto status = std::filesystem::symlink_status(original, path_error);
-            const bool public_name_gone = path_error == std::errc::no_such_file_or_directory ||
-                                          (!path_error && status.type() == std::filesystem::file_type::not_found);
-            if (!public_name_gone && !pending_directory_found(original, row.removal_progress)) {
-              continue;  // A replacement bag at this path cannot borrow the old row's charge.
+            const auto original = (marker.parent_path() / name.substr(0, name.size() - suffix_size)).string();
+            for (const auto & row : storage_->get_pending_rosbag_removals()) {
+              if (row.removal_progress.find('/') == std::string::npos ||
+                  !same_recording_path(row.file_path, original)) {
+                continue;
+              }
+              std::error_code path_error;
+              const auto status = std::filesystem::symlink_status(original, path_error);
+              const bool public_name_gone = path_error == std::errc::no_such_file_or_directory ||
+                                            (!path_error && status.type() == std::filesystem::file_type::not_found);
+              if (!public_name_gone && !pending_directory_found(original, row.removal_progress)) {
+                continue;  // A replacement bag at this path cannot borrow the old row's charge.
+              }
+              if (!has_removal_retry(row.file_path, row.removal_progress)) {
+                schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress},
+                               false);
+              }
+              charged = true;
+              break;
             }
-            if (!has_removal_retry(row.file_path, row.removal_progress)) {
-              schedule_retry({row.file_path, row.recording_id, core::RemovalReason::kRetry, row.removal_progress},
-                             false);
-            }
-            charged = true;
-            break;
           }
         } catch (const std::exception & lookup_error) {
           core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
@@ -2406,7 +2443,7 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
     std::error_code ec;
     if (pending) {
       std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
-      removed = remove_pending(*storage_, current);
+      removed = remove_pending(*storage_, current, journal_owner_id());
     } else {
       removed = std::filesystem::remove_all(recording.path, ec) != 0;
     }

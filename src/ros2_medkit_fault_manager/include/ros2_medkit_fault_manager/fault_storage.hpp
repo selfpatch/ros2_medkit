@@ -232,6 +232,9 @@ struct RosbagApplyResult {
   /// Each path left with no live link, including a rejected new recording persisted as pending,
   /// once, in ascending order. The caller decides what to do with the directory.
   std::vector<std::string> orphaned_paths;
+  /// Directory identities committed with a deferred removal. The retention
+  /// layer fills this from the same change set it submitted to storage.
+  std::map<std::string, std::string> bound_removals;
 };
 
 /// Thrown by FaultStorage::apply_rosbag_changes() when a commit was sent and the storage cannot tell

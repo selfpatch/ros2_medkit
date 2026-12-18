@@ -1772,6 +1772,39 @@ TEST_F(RosbagCaptureIntegrationTest, FailedWriterOpenDoesNotDiscardAPreviousBind
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, FailedParentDescriptorDuringCaptureStagesPartialBag) {
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.0;
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "capture_identity", RetentionWorker::Mode::kInline,
+                                                  storage_.get());
+  auto retention =
+      std::make_shared<RosbagRetention>(*storage_, RosbagRetentionLimits{}, test_log_sink(), "capture_identity");
+  RosbagCapture capture(node_.get(), storage_.get(), config, create_snapshot_config(), retention, worker);
+  std::string bag_path;
+  bool attempted = false;
+  capture.set_before_writer_open_hook_for_test([&](const std::string & path) {
+    bag_path = path;
+  });
+  RetentionWorkerTestAccess::before_capture_parent_dup(*worker, [&]() {
+    attempted = true;
+    throw std::runtime_error("parent descriptor unavailable");
+  });
+
+  capture.start();
+  fill_buffer("/failed_parent_descriptor");
+  capture.on_fault_confirmed("FAILED_PARENT_DESCRIPTOR");
+  capture.wait_for_stored_recordings();
+
+  ASSERT_TRUE(attempted);
+  ASSERT_FALSE(bag_path.empty());
+  const auto pending = storage_->get_pending_rosbag_removals();
+  const bool charged = std::any_of(pending.begin(), pending.end(), [&](const RosbagFileInfo & row) {
+    return row.file_path == bag_path && !row.removal_progress.empty();
+  });
+  EXPECT_TRUE(!std::filesystem::exists(bag_path) || charged) << "the partial bag was left unaccounted";
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureTest, FailedParentDescriptorDoesNotReplacePreviousDirectoryIdentity) {
   const auto root = temp_dir_ / "recording_root";
   const auto path = (root / "recording").string();
@@ -5033,4 +5066,52 @@ TEST(RosbagCapture, FloorPassKeepsDisplacedBoundRecordingCharged) {
   rclcpp::shutdown();
   std::error_code ec;
   std::filesystem::remove_all(base, ec);
+}
+
+TEST_F(RosbagCaptureIntegrationTest, OpenTimeFloorRejectsDisplacedCandidate) {
+  const auto root = temp_dir_ / "floor_admission";
+  const auto hidden = temp_dir_ / "floor_admission_hidden";
+  const auto old_path = root / "fault_OLD_1";
+  ASSERT_TRUE(std::filesystem::create_directories(old_path));
+  std::ofstream(old_path / "data.mcap") << "payload";
+  RosbagFileInfo old;
+  old.fault_code = "OLD";
+  old.recording_id = "fault_OLD_1";
+  old.file_path = old_path.string();
+  old.format = "mcap";
+  old.size_bytes = 7;
+  old.created_at_ns = 1;
+  seed_rosbag_rows(*storage_, {old});
+  for (const auto & code : {"OLD", "NEW"}) {
+    storage_->report_fault_event(code, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "floor",
+                                 "/node", 1000, ros2_medkit_fault_manager::DebounceConfig{});
+  }
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "floor_admission", RetentionWorker::Mode::kInline,
+                                                  storage_.get());
+  ASSERT_TRUE(worker->remember_directory(old.file_path, true));
+  auto retention =
+      std::make_shared<RosbagRetention>(*storage_, RosbagRetentionLimits{}, test_log_sink(), "floor_admission");
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["min_free_disk_mb"] = int64_t{1} << 40;
+  auto parsed = ros2_medkit_fault_manager::core::RetentionPolicy::parse(params);
+  ASSERT_TRUE(parsed.errors.empty());
+  retention->set_policy(ros2_medkit_fault_manager::core::RetentionMode::kConfigured,
+                        std::make_shared<const ros2_medkit_fault_manager::core::RetentionPolicy>(*parsed.policy));
+  auto config = create_rosbag_config();
+  config.storage_path = root.string();
+  config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), config, create_snapshot_config(), retention, worker);
+  std::filesystem::rename(root, hidden);
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  bool opened = false;
+  capture.set_before_writer_open_hook_for_test([&](const std::string &) {
+    opened = true;
+  });
+  capture.start();
+  fill_buffer("/floor_displaced_admission");
+  capture.on_fault_confirmed("NEW");
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(opened) << "the displaced recording cannot reclaim space on the measured volume";
+  EXPECT_FALSE(storage_->get_rosbag_file("NEW").has_value());
+  capture.stop();
 }

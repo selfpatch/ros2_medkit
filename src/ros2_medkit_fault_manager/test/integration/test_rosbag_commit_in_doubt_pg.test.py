@@ -133,6 +133,7 @@ class PgCutProxy:
         self._lock = threading.Lock()
         self._mode = None
         self._statement = STORE_STATEMENT
+        self._skip_matches = 0
         self._picked = None
         self._links = []
         self.cut = threading.Event()
@@ -144,10 +145,11 @@ class PgCutProxy:
         self.port = self._listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
-    def arm(self, mode, statement=STORE_STATEMENT):
+    def arm(self, mode, statement=STORE_STATEMENT, skip_matches=0):
         with self._lock:
             self._mode = mode
             self._statement = statement
+            self._skip_matches = skip_matches
             self._picked = None
             self.cut_backend_pid = None
             self.cut.clear()
@@ -206,11 +208,14 @@ class PgCutProxy:
         with self._lock:
             if (self._mode is not None and self._picked is None and kind in (b'P', b'Q')
                     and self._statement in body):
-                self._picked = link
-                if self._mode == self.STATEMENT:
-                    link.close()
-                    self._act(link)
-                    return False
+                if self._skip_matches > 0:
+                    self._skip_matches -= 1
+                else:
+                    self._picked = link
+                    if self._mode == self.STATEMENT:
+                        link.close()
+                        self._act(link)
+                        return False
             is_commit = kind == b'Q' and body.rstrip(b'\0').strip().upper() == b'COMMIT'
             if self._mode is not None and self._picked is link and is_commit:
                 if self._mode == self.ABORTED:
@@ -537,6 +542,7 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             healthy = self.record(fm, 'HEALTHY', 1)
             stale, mark = self.arm_forget(fm, 'STALE', mode)
             listed = self.answer(fm, lambda: self.client.list_rosbags(all_recordings=True))
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC))
             self.assertTrue(listed.success, listed.error_message)
             self.assertEqual(list(listed.file_paths), [healthy])
             self.assertEqual(list(listed.fault_codes), ['HEALTHY'])
@@ -550,6 +556,25 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
 
     def test_list_serves_healthy_after_aborted_uncertain_forget(self):
         self.check_list_serves_healthy_after_uncertain_forget(PgCutProxy.ABORTED)
+
+    def test_list_serves_healthy_after_one_cleanup_then_uncertain_forget(self):
+        with self.fm_run() as fm:
+            healthy = self.record(fm, 'HEALTHY_AFTER_TWO_STALE', 1)
+            later = self.record(fm, 'SECOND_STALE', 1)
+            first = self.record(fm, 'FIRST_STALE', 1)
+            shutil.rmtree(first)
+            shutil.rmtree(later)
+            self.proxy.arm(PgCutProxy.ABORTED, FORGET_STATEMENT, skip_matches=1)
+            mark = fm.mark()
+            listed = self.answer(fm, lambda: self.client.list_rosbags(all_recordings=True))
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC))
+            self.assertTrue(listed.success, listed.error_message + '\n' + fm.output()[-3000:])
+            self.assertEqual(list(listed.file_paths), [healthy])
+            self.assertEqual(list(listed.fault_codes), ['HEALTHY_AFTER_TWO_STALE'])
+            self.assertEqual(self.rows_of(first), [])
+            self.assertEqual(self.rows_of(later), [('SECOND_STALE',)])
+            self.assertEqual(fm.count_lines(STALE_CLEANUP_WARN, since=mark), 1,
+                             fm.output()[-3000:])
 
     def record_cleared(self, fm, code):
         """Record `code`, clear it, and return the bag path of the recording it alone links."""

@@ -260,7 +260,8 @@ class RosbagRetention {
 
   /// Remove only the live links at @p paths, then release protection in the same hold.
   /// A basename may name a different recording under a moved storage path.
-  RemovalOutcome forget_paths_and_release(const std::vector<std::string> & paths);
+  RemovalOutcome forget_paths_and_release(const std::vector<std::string> & paths,
+                                          const std::unordered_set<std::string> & keep_protected = {});
 
   /// Whether protect_paths() holds a path or protect_all_recordings() holds every one.
   bool holds_protection();

@@ -1476,7 +1476,9 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     // Bind its identity while this is still the directory opened for capture.
     // A cap or quota decision can release it before the store returns, and a
     // replacement at the same path must survive.
-    if (!retention_worker_->remember_directory(bag_path, true)) {
+    bool newly_bound = false;
+    if (!retention_worker_->remember_directory(bag_path, true, &newly_bound)) {
+      bound_this_open = newly_bound;
       throw std::runtime_error("cannot bind newly opened recording directory");
     }
     bound_this_open = true;
@@ -2090,7 +2092,7 @@ bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
   }
   core::SpaceScope unreclaimable;
   try {
-    list_unreclaimable(unreclaimable);
+    list_unreclaimable(unreclaimable, true);
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(),
                 "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
@@ -2116,7 +2118,7 @@ bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
   return false;
 }
 
-void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
+void RosbagCapture::list_unreclaimable(core::SpaceScope & scope, bool for_admission) const {
   std::error_code ec;
   const auto measured = nearest_existing(storage_root(config_.storage_path, ec), ec);
   struct stat measured_stat {};
@@ -2131,6 +2133,8 @@ void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
         const auto same_parent = retention_worker_->remembered_parent_matches(row.file_path);
         if (!same_parent || *same_parent) {
           scope.missing_paths.insert(row.file_path);
+        } else if (for_admission) {
+          scope.other_device_paths.insert(row.file_path);
         }
         // A replaced parent makes the old bag invisible at the public name.
         // Keep it eligible for a bound pending removal instead of deleting its

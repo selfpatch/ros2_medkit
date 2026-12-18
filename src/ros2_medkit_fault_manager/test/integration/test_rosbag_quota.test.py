@@ -1072,6 +1072,46 @@ class TestRosbagQuota(RetentionCase):
                             fm.output()[-3000:])
             self.assertFalse(os.path.exists(path))
 
+    def test_replaced_charged_partial_does_not_block_unrelated_capture(self):
+        held = []
+
+        def block(path):
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as handle:
+                handle.write(b'x')
+            os.chmod(child, 0o555)
+            held.append(child)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3,
+                            'snapshots.rosbag.duration_after_sec': 3.0,
+                            **rules({'fault_codes.OVERSIZED.over_quota': 'drop'})}) as fm:
+            path, stored = self.record_growing(fm, 'OVERSIZED', 4, during_window=block)
+            self.assertFalse(stored)
+            self.assertEqual(self.row_paths('OVERSIZED'), [path])
+
+        original = path + '.original'
+        os.rename(path, original)
+        os.mkdir(path)
+        pathlib.Path(path, 'sentinel').write_bytes(b'replacement')
+        try:
+            with self.fm_run(without_permission_override=True,
+                             **{'snapshots.rosbag.max_total_storage_mb': 10}) as fm:
+                fresh = self.record(fm, 'FRESH', 0.25)
+                self.assertEqual(self.row_paths('OVERSIZED'), [path])
+                self.assertEqual(self.row_paths('FRESH'), [fresh])
+                self.assertEqual(pathlib.Path(path, 'sentinel').read_bytes(), b'replacement')
+        finally:
+            shutil.rmtree(path)
+            os.rename(original, path)
+        os.chmod(held[0], 0o755)
+        with self.fm_run() as fm:
+            cleared = poll(lambda: not self.row_paths('OVERSIZED') and not os.path.exists(path),
+                           timeout=70)
+            self.assertTrue(cleared, fm.output()[-3000:])
+
     def test_open_check_counts_the_post_roll(self):
         """The estimate adds the post-fault window: a buffer that fits alone is refused."""
         with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 5,

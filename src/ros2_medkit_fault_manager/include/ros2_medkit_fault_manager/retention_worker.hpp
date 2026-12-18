@@ -84,7 +84,9 @@ class RetentionWorker {
   /// A newly opened capture replaces a stale cached identity only after its
   /// parent descriptor is retained; discovery preserves the existing binding.
   /// False when the writer's directory could not be fully registered.
-  bool remember_directory(const std::string & path, bool opened_for_capture = false);
+  /// On failure, @p newly_bound reports whether this call retained its first
+  /// observed identity so the caller can still stage the partial recording.
+  bool remember_directory(const std::string & path, bool opened_for_capture = false, bool * newly_bound = nullptr);
   /// Whether this worker has observed and bound the directory at this path.
   bool has_remembered_directory(const std::string & path) const;
   /// The identity captured before a removal decision. No file-system lookup:

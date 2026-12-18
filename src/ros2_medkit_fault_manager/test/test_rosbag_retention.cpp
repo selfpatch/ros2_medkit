@@ -390,6 +390,19 @@ class FailingHandoffStorage : public FailingOwnerStorage {
   bool handoff_unavailable{false};
 };
 
+class OneFailedPendingLookupStorage : public InMemoryFaultStorage {
+ public:
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override {
+    if (fail_next_pending_lookup) {
+      fail_next_pending_lookup = false;
+      throw std::runtime_error("pending lookup temporarily unavailable");
+    }
+    return InMemoryFaultStorage::get_pending_rosbag_removal(path);
+  }
+
+  mutable bool fail_next_pending_lookup{false};
+};
+
 /// Storage whose reads the quota decision needs fail on demand.
 class FailingPolicyReadStorage : public InMemoryFaultStorage {
  public:
@@ -2280,6 +2293,35 @@ TEST_F(RosbagRetentionStore, PreUpgradeLongNameFinalizesWithoutImpossibleJournal
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
+TEST_F(RosbagRetentionStore, PreparedJournalOwnerFinalizesMultiplePendingBagsDuringOwnerOutage) {
+  FailingOwnerStorage storage;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  ASSERT_TRUE(worker.prepare_journal_owner());
+  std::vector<ros2_medkit_fault_manager::core::FreedRecording> pending_jobs;
+  for (int i = 0; i != 2; ++i) {
+    const auto name = "owner_outage_" + std::to_string(i);
+    const auto path = (dir_ / name).string();
+    std::filesystem::create_directory(path);
+    std::ofstream(std::filesystem::path(path) / "data") << "keep";
+    ASSERT_TRUE(worker.remember_directory(path));
+    const auto identity = worker.remembered_directory_id(path);
+    ASSERT_TRUE(identity.has_value());
+    auto pending = unstored_row(path, name);
+    pending.removal_progress = *identity;
+    RosbagChangeSet changes;
+    changes.defer_removal = true;
+    changes.pending_insert.push_back(pending);
+    ASSERT_EQ(storage.apply_rosbag_changes(changes).orphaned_paths.size(), 1u);
+    pending_jobs.push_back({path, pending.recording_id, RemovalReason::kRetry, *identity});
+  }
+  storage.owner_unavailable = true;
+  for (const auto & job : pending_jobs) {
+    EXPECT_TRUE(worker.remove_recording(job));
+    EXPECT_FALSE(std::filesystem::exists(job.path));
+  }
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
 TEST_F(RosbagRetentionStore, FailedParentDupKeepsWriterDirectoryIdentity) {
   InMemoryFaultStorage storage;
   const auto path = (dir_ / "fd_limited").string();
@@ -2299,6 +2341,32 @@ TEST_F(RosbagRetentionStore, FailedParentDupKeepsWriterDirectoryIdentity) {
   EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "FD_LIMITED")),
             RetentionWorker::UnstoredRemoval::kRemoved);
   EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+}
+
+TEST_F(RosbagRetentionStore, CommittedClearKeepsItsBindingThroughFailedFirstPendingLookup) {
+  OneFailedPendingLookupStorage storage;
+  storage.report_fault_event("LOOKUP", fd::ReportKind::kFailed, kSeverityError, "lookup", "/node", 1000,
+                             DebounceConfig{});
+  auto bag = row("LOOKUP", "fault_LOOKUP_1", 1000);
+  {
+    RetentionWorker original(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+    ASSERT_TRUE(original.remember_directory(bag.file_path));
+    bag.directory_identity = *original.remembered_directory_id(bag.file_path);
+  }
+  seed_rosbag_rows(storage, {bag});
+  RetentionWorker restarted(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
+  retention.set_removal_binding([&restarted](const std::string & path) {
+    return restarted.remembered_directory_id(path);
+  });
+  const auto removal = retention.on_fault_cleared("LOOKUP");
+  ASSERT_EQ(removal.unlink_paths.size(), 1u);
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  storage.fail_next_pending_lookup = true;
+  EXPECT_FALSE(restarted.remove_recording(removal.unlink_paths.front()));
+  restarted.retry_removals();
+  EXPECT_FALSE(std::filesystem::exists(bag.file_path));
   EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 

@@ -267,6 +267,7 @@ class FaultManagerNode : public rclcpp::Node {
 
   /// Run a pending storage check. On the executor thread: the own-fault pass, GetRosbag and ListRosbags.
   void retry_rosbag_storage_check();
+  void recover_legacy_rosbag_on_request();
 
   /// The storage check ran: the store hook stops recording the recordings it stores.
   void storage_check_finished();

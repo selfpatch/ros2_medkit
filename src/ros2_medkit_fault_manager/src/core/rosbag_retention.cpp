@@ -56,16 +56,17 @@ void keep_live_links(std::vector<RosbagFileInfo> & rows, const std::vector<Rosba
 }
 
 /// The freed recordings of @p paths, each with its recording id from @p recording_ids.
-std::vector<FreedRecording> freed(const std::vector<std::string> & paths,
+std::vector<FreedRecording> freed(const RosbagApplyResult & applied,
                                   const std::unordered_map<std::string, std::string> & recording_ids,
                                   RemovalReason reason) {
   std::vector<FreedRecording> out;
-  out.reserve(paths.size());
-  for (const auto & path : paths) {
+  out.reserve(applied.orphaned_paths.size());
+  for (const auto & path : applied.orphaned_paths) {
     const auto known = recording_ids.find(path);
     const std::string id =
         known != recording_ids.end() && !known->second.empty() ? known->second : rosbag_recording_id(path);
-    out.push_back({path, id, reason});
+    const auto binding = applied.bound_removals.find(path);
+    out.push_back({path, id, reason, binding == applied.bound_removals.end() ? "" : binding->second});
   }
   return out;
 }
@@ -278,6 +279,7 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes,
   // stale cleanup. Publish before the worker can touch a directory; include an uncertain commit.
   try {
     auto result = storage_.apply_rosbag_changes(bound);
+    result.bound_removals = std::move(bound.bound_removals);
     ++removal_revision_;
     return result;
   } catch (const RosbagCommitInDoubt &) {
@@ -599,7 +601,7 @@ bool RosbagRetention::apply_store(const RosbagChangeSet & changes,
                                   StoreOutcome & outcome) {
   try {
     if (!is_empty(changes)) {
-      outcome.unlink_paths = freed(apply(changes).orphaned_paths, recording_ids, RemovalReason::kCap);
+      outcome.unlink_paths = freed(apply(changes), recording_ids, RemovalReason::kCap);
     }
   } catch (const RosbagCommitInDoubt & e) {
     // The caller logs it: the bag stays, and no eviction runs on rows that may not exist.
@@ -695,7 +697,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
         continue;
       }
       const std::unordered_map<std::string, std::string> ids{{victim.path, victim.recording_id}};
-      append_unique(outcome.unlink_paths, freed(apply(eviction).orphaned_paths, ids, RemovalReason::kQuota));
+      append_unique(outcome.unlink_paths, freed(apply(eviction), ids, RemovalReason::kQuota));
       dispatch_removals(outcome.unlink_paths, protection);
     }
     // A cap or quota victim may still be charged. Apply the rule to the actual total,
@@ -705,7 +707,7 @@ StoreOutcome RosbagRetention::store_ranked(const std::vector<RosbagFileInfo> & r
     }
     if (!fits && decision.drop_if_over) {
       RosbagChangeSet discard = removal_for_path(storage_, rows.front().file_path);
-      append_unique(outcome.unlink_paths, freed(apply(discard).orphaned_paths, recording_ids, RemovalReason::kQuota));
+      append_unique(outcome.unlink_paths, freed(apply(discard), recording_ids, RemovalReason::kQuota));
       dispatch_removals(outcome.unlink_paths, protection);
       outcome.new_rows_stored = false;
       outcome.result = StoreResult::kDroppedOverQuota;
@@ -1330,7 +1332,7 @@ RemovalOutcome RosbagRetention::trim_to_caps(const std::vector<std::string> & fa
   if (changes.remove.empty()) {
     return outcome;
   }
-  outcome.unlink_paths = freed(apply(changes).orphaned_paths, recording_ids, RemovalReason::kCap);
+  outcome.unlink_paths = freed(apply(changes), recording_ids, RemovalReason::kCap);
   outcome.removed_rows = changes.remove.size();
   return outcome;
 }
@@ -1427,14 +1429,15 @@ RemovalOutcome RosbagRetention::forget_and_release(const std::vector<std::string
   return outcome;
 }
 
-RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::string> & paths) {
+RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::string> & paths,
+                                                         const std::unordered_set<std::string> & keep_protected) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::unordered_set<std::string> selected(paths.begin(), paths.end());
   auto rows = storage_.get_all_rosbag_files();
-  std::unordered_set<std::string> unverified;
+  std::unordered_set<std::string> protected_paths = keep_protected;
   for (const auto & row : rows) {
     if (!row.publication_verified) {
-      unverified.insert(row.file_path);
+      protected_paths.insert(row.file_path);
     }
   }
   rows.erase(std::remove_if(rows.begin(), rows.end(),
@@ -1449,7 +1452,7 @@ RemovalOutcome RosbagRetention::forget_paths_and_release(const std::vector<std::
   auto outcome = remove(rows, changes, RemovalReason::kStale);
   // An unverified row is still a charged, hidden recovery record even when
   // the public directory is missing on the returned volume.
-  protected_ = std::move(unverified);
+  protected_ = std::move(protected_paths);
   outside_quota_.clear();
   protect_all_ = false;
   return outcome;
@@ -1544,9 +1547,9 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
     return {};
   }
 
-  std::vector<std::string> orphaned;
+  RosbagApplyResult applied;
   try {
-    orphaned = apply(changes, &known_unbound).orphaned_paths;
+    applied = apply(changes, &known_unbound);
   } catch (const RosbagCommitInDoubt & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Rosbag age sweep: the outcome of removing %zu link(s) is unknown; their directories stay: %s",
@@ -1566,10 +1569,15 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
   SweepOutcome outcome;
   outcome.removed_links = changes.remove.size();
   // An orphaned path is the path of a link this pass removed.
-  for (const auto & path : orphaned) {
+  for (const auto & path : applied.orphaned_paths) {
     const auto freed_path = freed_by_path.find(path);
     if (freed_path != freed_by_path.end()) {
-      outcome.unlink_paths.push_back(freed_path->second);
+      auto job = freed_path->second;
+      const auto binding = applied.bound_removals.find(path);
+      if (binding != applied.bound_removals.end()) {
+        job.removal_progress = binding->second;
+      }
+      outcome.unlink_paths.push_back(std::move(job));
     }
   }
   return outcome;
@@ -1689,9 +1697,9 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
   // touching a path that may since have been reused, even if its parent is gone.
   changes.defer_removal = scope.missing_paths.count(chosen->path) == 0;
   changes.remove = chosen->links;
-  std::vector<std::string> orphaned;
+  RosbagApplyResult applied;
   try {
-    orphaned = apply(changes).orphaned_paths;
+    applied = apply(changes);
   } catch (const RosbagCommitInDoubt & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Rosbag free-space pass: the outcome of removing recording '%s' is unknown; its directory stays: %s",
@@ -1713,8 +1721,11 @@ SpaceStep RosbagRetention::evict_one_for_space(const SpaceScope & scope) {
   }
   step.result = SpaceStep::Result::kRemoved;
   // Every row of the path went in this change set, so no row names the directory any more.
-  if (std::find(orphaned.begin(), orphaned.end(), chosen->path) != orphaned.end()) {
-    step.recording = FreedRecording{chosen->path, chosen->recording_id, RemovalReason::kFreeSpace};
+  if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), chosen->path) !=
+      applied.orphaned_paths.end()) {
+    const auto binding = applied.bound_removals.find(chosen->path);
+    step.recording = FreedRecording{chosen->path, chosen->recording_id, RemovalReason::kFreeSpace,
+                                    binding == applied.bound_removals.end() ? "" : binding->second};
   }
   return step;
 }
@@ -2038,7 +2049,7 @@ void RosbagRetention::evict(size_t max_bytes, const std::string & keep_recording
     if (changes.remove.empty()) {
       continue;
     }
-    append_unique(out.unlink_paths, freed(apply(changes).orphaned_paths, recording_by_path, RemovalReason::kQuota));
+    append_unique(out.unlink_paths, freed(apply(changes), recording_by_path, RemovalReason::kQuota));
     dispatch_removals(out.unlink_paths, protection);
   }
   if (protection.all || !protection.paths.empty()) {
@@ -2056,7 +2067,7 @@ RemovalOutcome RosbagRetention::remove(const std::vector<RosbagFileInfo> & rows,
   for (const auto & row : rows) {
     recording_ids.emplace(row.file_path, row.recording_id);
   }
-  outcome.unlink_paths = freed(apply(changes).orphaned_paths, recording_ids, reason);
+  outcome.unlink_paths = freed(apply(changes), recording_ids, reason);
   outcome.removed_rows = rows.size();
   return outcome;
 }

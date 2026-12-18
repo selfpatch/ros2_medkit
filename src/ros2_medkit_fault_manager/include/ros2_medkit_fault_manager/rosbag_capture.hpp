@@ -355,8 +355,10 @@ class RosbagCapture {
   /// fails otherwise, or without write and search permission for this process on the directory or
   /// its parent; other device on another file system than the nearest existing directory of the
   /// storage path.
+  /// At admission, a displaced parent cannot free space on the measured
+  /// filesystem. The later sweep can still stage its bound pending removal.
   /// @throws a storage failure
-  void list_unreclaimable(core::SpaceScope & scope) const;
+  void list_unreclaimable(core::SpaceScope & scope, bool for_admission = false) const;
 
   /// After a stored recording created at @p created_at_ns: post a floor pass for it to the retention
   /// worker. Each step reads its priority.
