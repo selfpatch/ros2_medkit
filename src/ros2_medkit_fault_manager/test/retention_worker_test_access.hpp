@@ -35,6 +35,10 @@ class RetentionWorkerTestAccess {
   static void finish_removal(RetentionWorker & worker, const core::FreedRecording & recording) {
     worker.finish_removal(recording);
   }
+  static bool journal_root_scheduled(RetentionWorker & worker, const std::string & root) {
+    std::lock_guard<std::mutex> lock(worker.mutex_);
+    return worker.journal_roots_.count(root) != 0;
+  }
   static bool publish_journal(RetentionWorker & worker, const RosbagFileInfo & row) {
     std::lock_guard<std::mutex> lock(worker.journal_mutex_);
     int held_fd = -1;

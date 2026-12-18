@@ -1540,6 +1540,44 @@ class GatedMetadataStorage : public InMemoryFaultStorage {
   std::string bag_path;
 };
 
+/// Hold an older quota victim after the incoming row commits, so a clear can
+/// release the incoming bag while the store is outside the retention lock.
+class GatedQuotaVictimStorage : public InMemoryFaultStorage {
+ public:
+  RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override {
+    if (std::any_of(changes.remove.begin(), changes.remove.end(), [](const auto & link) {
+          return link.fault_code == "QUOTA_VICTIM";
+        })) {
+      std::unique_lock<std::mutex> lock(gate_mutex);
+      entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait_for(lock, std::chrono::seconds(30), [this]() {
+        return released;
+      });
+    }
+    return InMemoryFaultStorage::apply_rosbag_changes(changes);
+  }
+
+  bool wait_entered(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    return gate_cv.wait_for(lock, timeout, [this]() {
+      return entered;
+    });
+  }
+
+  void release() {
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    released = true;
+    gate_cv.notify_all();
+  }
+
+ private:
+  std::mutex gate_mutex;
+  std::condition_variable gate_cv;
+  bool entered{false};
+  bool released{false};
+};
+
 class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
  protected:
   void spin_for(std::chrono::milliseconds duration) {
@@ -1675,6 +1713,77 @@ TEST_F(RosbagCaptureIntegrationTest, FullFaultLifecycleWithNoMessages) {
   // Stop capture
   capture.stop();
   EXPECT_FALSE(capture.is_running());
+}
+
+TEST_F(RosbagCaptureIntegrationTest, FailedWriterOpenLeavesAReplacementDirectoryUntouched) {
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.0;
+  RosbagCapture capture(node_.get(), storage_.get(), config, create_snapshot_config());
+  std::string foreign_path;
+  capture.set_before_writer_open_hook_for_test([&](const std::string & path) {
+    foreign_path = path;
+    if (!std::filesystem::create_directory(path)) {
+      throw std::runtime_error("replacement directory could not be created");
+    }
+    std::ofstream(std::filesystem::path(path) / "sentinel") << "foreign recording";
+    throw std::runtime_error("simulated writer open failure after path replacement");
+  });
+  capture.start();
+  fill_buffer("/failed_open_replacement");
+  capture.on_fault_confirmed("FAILED_OPEN_REPLACEMENT");
+  capture.wait_for_stored_recordings();
+
+  ASSERT_FALSE(foreign_path.empty()) << "the writer-open failure was not exercised";
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(foreign_path) / "sentinel"));
+  EXPECT_FALSE(storage_->get_rosbag_file("FAILED_OPEN_REPLACEMENT").has_value());
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, FailedWriterOpenDoesNotDiscardAPreviousBinding) {
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.0;
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "capture_identity", RetentionWorker::Mode::kInline,
+                                                  storage_.get());
+  auto retention =
+      std::make_shared<RosbagRetention>(*storage_, RosbagRetentionLimits{}, test_log_sink(), "capture_identity");
+  RosbagCapture capture(node_.get(), storage_.get(), config, create_snapshot_config(), retention, worker);
+  std::string foreign_path;
+  capture.set_before_writer_open_hook_for_test([&](const std::string & path) {
+    foreign_path = path;
+    if (!std::filesystem::create_directory(path) || !worker->remember_directory(path, true)) {
+      throw std::runtime_error("previous directory could not be bound");
+    }
+    std::filesystem::rename(path, path + ".previous");
+    if (!std::filesystem::create_directory(path)) {
+      throw std::runtime_error("replacement directory could not be created");
+    }
+    std::ofstream(std::filesystem::path(path) / "sentinel") << "foreign recording";
+    throw std::runtime_error("writer failed before binding the replacement");
+  });
+  capture.start();
+  fill_buffer("/failed_open_prior_binding");
+  capture.on_fault_confirmed("FAILED_OPEN_PRIOR_BINDING");
+  capture.wait_for_stored_recordings();
+
+  ASSERT_FALSE(foreign_path.empty());
+  EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(foreign_path) / "sentinel"));
+  EXPECT_TRUE(std::filesystem::is_directory(foreign_path + ".previous"));
+  EXPECT_TRUE(storage_->get_pending_rosbag_removals().empty()) << "a failed open staged an unrelated recording";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureTest, OpenBindingDoesNotReplaceAPreviousDirectoryIdentity) {
+  const auto path = (temp_dir_ / "recording").string();
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  RetentionWorker worker(test_log_sink(), "capture_identity", RetentionWorker::Mode::kInline, storage_.get());
+  ASSERT_TRUE(worker.remember_directory(path, true));
+  const auto original = worker.remembered_directory_id(path);
+  ASSERT_TRUE(original.has_value());
+
+  std::filesystem::rename(path, path + ".original");
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  EXPECT_FALSE(worker.remember_directory(path, true));
+  EXPECT_EQ(worker.remembered_directory_id(path), original);
 }
 
 TEST_F(RosbagCaptureIntegrationTest, AcknowledgingKeepsAHistoryTheOperatorConfiguredToKeep) {
@@ -2251,6 +2360,67 @@ TEST_F(RosbagCaptureIntegrationTest, AClearWhileTheRowIsStoredTakesTheRowWithIt)
   capture.wait_for_stored_recordings();
   EXPECT_TRUE(gated.get_rosbag_files("CLEARED_IN_STORE").empty()) << "a cleared fault kept its row";
   EXPECT_FALSE(std::filesystem::exists(bag_path)) << "a cleared fault kept its bag";
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, AClearDuringQuotaEvictionDoesNotBlockTheNextCapture) {
+  GatedQuotaVictimStorage storage;
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.3;
+  config.max_total_storage_mb = 0;
+  config.auto_cleanup = true;
+
+  RosbagFileInfo victim;
+  victim.fault_code = "QUOTA_VICTIM";
+  victim.recording_id = "fault_QUOTA_VICTIM_1000";
+  victim.file_path = (temp_dir_ / victim.recording_id).string();
+  victim.format = "mcap";
+  victim.size_bytes = 1;
+  victim.created_at_ns = 1000;
+  std::filesystem::create_directory(victim.file_path);
+  std::ofstream(std::filesystem::path(victim.file_path) / "data") << "victim";
+  seed_rosbag_rows(storage, {victim});
+
+  rclcpp::Clock clock;
+  storage.report_fault_event("CLEAR_DURING_EVICTION", fd::ReportKind::kFailed,
+                             ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "eviction race", "/node",
+                             clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+  RosbagCapture capture(node_.get(), &storage, config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/clear_during_eviction_probe");
+  capture.on_fault_confirmed("CLEAR_DURING_EVICTION");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!storage.wait_entered(std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(10));
+  }
+  const bool entered = storage.wait_entered(std::chrono::milliseconds(0));
+  if (!entered) {
+    storage.release();
+    capture.stop();
+    FAIL() << "the committed incoming row did not reach quota eviction";
+    return;
+  }
+  const auto incoming = storage.get_rosbag_file("CLEAR_DURING_EVICTION");
+  if (!incoming) {
+    storage.release();
+    capture.stop();
+    FAIL() << "the incoming row was not committed before quota eviction";
+    return;
+  }
+  const auto incoming_path = incoming->file_path;
+  const bool fault_cleared = storage.clear_fault("CLEAR_DURING_EVICTION");
+  capture.on_fault_cleared("CLEAR_DURING_EVICTION");
+  const bool cleared = storage.get_rosbag_files("CLEAR_DURING_EVICTION").empty();
+  storage.release();
+  capture.wait_for_stored_recordings();
+  ASSERT_TRUE(fault_cleared);
+  ASSERT_TRUE(cleared);
+  ASSERT_FALSE(std::filesystem::exists(incoming_path));
+
+  fill_buffer("/after_clear_during_eviction");
+  capture.on_fault_confirmed("AFTER_EVICTION_CLEAR");
+  EXPECT_TRUE(wait_for_row(storage, "AFTER_EVICTION_CLEAR", std::chrono::milliseconds(8000)))
+      << "the completed clear left the next capture blocked by an unconfirmed discard";
   capture.stop();
 }
 

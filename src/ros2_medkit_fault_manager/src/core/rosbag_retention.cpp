@@ -233,7 +233,8 @@ RosbagRetention::RosbagRetention(FaultStorage & storage, RosbagRetentionLimits l
   , state_(std::make_shared<const RetentionPolicyState>()) {
 }
 
-RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
+RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes,
+                                         const std::unordered_set<std::string> * known_unbound) {
   if (changes.remove.empty() && changes.remove_recordings.empty() && changes.pending_insert.empty()) {
     return storage_.apply_rosbag_changes(changes);
   }
@@ -241,6 +242,9 @@ RosbagApplyResult RosbagRetention::apply(const RosbagChangeSet & changes) {
   if (changes.defer_removal && removal_binding_) {
     const auto bind = [&](const std::string & path) {
       if (bound.bound_removals.count(path) == 0) {
+        if (known_unbound && known_unbound->count(path) != 0) {
+          return;
+        }
         // A remount may make the worker rediscover a different directory at
         // this name. The identity saved by the writer owns the live row.
         std::optional<std::string> persisted;
@@ -347,11 +351,6 @@ bool RosbagRetention::clear_decision(const std::optional<StatusAction> & on_clea
   }
   // The default: only a cap of exactly 1 loses its recording on a clear, a longer history is kept.
   return limits_.auto_cleanup && cap == 1;
-}
-
-void RosbagRetention::protect_paths(std::unordered_set<std::string> paths) {
-  auto outside = paths;
-  protect_paths(std::move(paths), std::move(outside));
 }
 
 void RosbagRetention::protect_paths(std::unordered_set<std::string> paths,
@@ -1468,6 +1467,7 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
   changes.defer_removal = true;
   // The first removed link of each path names the recording and the reason.
   std::unordered_map<std::string, FreedRecording> freed_by_path;
+  std::unordered_set<std::string> known_unbound;
   try {
     const auto rows = storage_.get_all_rosbag_files();
     if (rows.empty()) {
@@ -1506,6 +1506,30 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
       changes.remove.push_back({row.fault_code, row.file_path});
       freed_by_path.emplace(row.file_path, FreedRecording{row.file_path, id, reason});
     }
+    if (removal_binding_) {
+      // The sweep already has the complete row snapshot. Bind each selected
+      // path from that snapshot instead of reading its recording once more.
+      for (const auto & row : rows) {
+        if (freed_by_path.count(row.file_path) == 0 || row.directory_identity.empty()) {
+          continue;
+        }
+        auto [known, inserted] = changes.bound_removals.emplace(row.file_path, row.directory_identity);
+        if (!inserted && known->second != row.directory_identity) {
+          throw std::runtime_error("recording links have conflicting directory identities");
+        }
+      }
+      for (const auto & entry : freed_by_path) {
+        const auto & path = entry.first;
+        if (changes.bound_removals.count(path) == 0) {
+          const auto identity = removal_binding_(path);
+          if (identity && !identity->empty()) {
+            changes.bound_removals.emplace(path, *identity);
+          } else {
+            known_unbound.insert(path);
+          }
+        }
+      }
+    }
     log_protected("age sweep", skipped);
   } catch (const std::exception & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
@@ -1522,7 +1546,7 @@ SweepOutcome RosbagRetention::sweep_expired(int64_t now_ns) {
 
   std::vector<std::string> orphaned;
   try {
-    orphaned = apply(changes).orphaned_paths;
+    orphaned = apply(changes, &known_unbound).orphaned_paths;
   } catch (const RosbagCommitInDoubt & e) {
     logf(log_sink_, LogLevel::kWarn, logger_name_,
          "Rosbag age sweep: the outcome of removing %zu link(s) is unknown; their directories stay: %s",

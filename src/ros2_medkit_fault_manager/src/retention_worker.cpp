@@ -602,6 +602,20 @@ std::string journal_owner(FaultStorage & storage) {
   return storage.get_or_create_rosbag_journal_owner_id(random_owner_id());
 }
 
+nlohmann::json unstored_journal_contents(const RosbagFileInfo & row, const std::string & directory_id,
+                                         const std::string & owner_id) {
+  return {{"version", 1},
+          {"fault_code", row.fault_code},
+          {"recording_id", row.recording_id},
+          {"file_path", row.file_path},
+          {"format", row.format},
+          {"duration_sec", row.duration_sec},
+          {"size_bytes", row.size_bytes},
+          {"created_at_ns", row.created_at_ns},
+          {"directory_id", directory_id},
+          {"owner_id", owner_id}};
+}
+
 UnstoredJournal read_unstored_journal(const std::filesystem::path & marker, int fd) {
   struct stat info {};
   check(::fstat(fd, &info));
@@ -1041,7 +1055,11 @@ bool RetentionWorker::remember_directory(const std::string & path, bool opened_f
       if (opened_for_capture) {
         // Keep the binding even if the optional long-lived parent descriptor
         // cannot be duplicated. A partial bag can still be staged by identity.
-        live_directories_.insert_or_assign(path, id);
+        const auto known = live_directories_.find(path);
+        if (known != live_directories_.end() && known->second != id) {
+          return false;  // A new directory cannot replace a writer's proven identity.
+        }
+        live_directories_.try_emplace(path, id);
         const auto key = capture_root_key(root.parent_path());
         auto & roots = capture_roots_[key];
         const auto known_root = std::find_if(roots.begin(), roots.end(), [&](const CaptureRoot & captured) {
@@ -1302,16 +1320,14 @@ bool RetentionWorker::discard_recording_locked(const std::string & path) {
     return false;
   }
   try {
-    if (!journal_owner_id_) {
-      journal_owner_id_ = journal_owner(*storage_);
-    }
+    const auto & owner = journal_owner_id();
     std::lock_guard<std::mutex> isolation_lock(isolation_mutex_);
     remove_bound_directory(
         path, expected_id,
         [&]() {
-          mark_unstored_journal_empty(path, expected_id, *journal_owner_id_);
+          mark_unstored_journal_empty(path, expected_id, owner);
         },
-        *journal_owner_id_);
+        owner);
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Failed to discard recording '%s': %s", path.c_str(),
                e.what());
@@ -1378,20 +1394,8 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
     if (expected_id.rfind(directory_id(parent.fd()) + "/", 0) != 0) {
       throw std::runtime_error("writer-bound recording parent changed before journal publication");
     }
-    if (!journal_owner_id_) {
-      journal_owner_id_ = journal_owner(*storage_);
-    }
-    const auto & owner = *journal_owner_id_;
-    const nlohmann::json contents = {{"version", 1},
-                                     {"fault_code", row.fault_code},
-                                     {"recording_id", row.recording_id},
-                                     {"file_path", row.file_path},
-                                     {"format", row.format},
-                                     {"duration_sec", row.duration_sec},
-                                     {"size_bytes", row.size_bytes},
-                                     {"created_at_ns", row.created_at_ns},
-                                     {"directory_id", expected_id},
-                                     {"owner_id", owner}};
+    const auto & owner = journal_owner_id();
+    const auto contents = unstored_journal_contents(row, expected_id, owner);
     try {
       File file(
           ::openat(parent.fd(), temporary_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -1434,22 +1438,11 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
       if (root_info.st_uid != ::geteuid() || (root_info.st_mode & 0077) != 0) {
         throw std::runtime_error("fallback recording journal is not private to this process owner");
       }
-      if (!journal_owner_id_) {
-        journal_owner_id_ = journal_owner(*storage_);
-      }
+      const auto & owner = journal_owner_id();
       const auto fallback_marker = fallback_journal_path(row.file_path);
       const auto fallback_marker_name = fallback_marker.filename().string();
       const auto temporary = ".unstored_tmp_" + random_owner_id();
-      const nlohmann::json contents = {{"version", 1},
-                                       {"fault_code", row.fault_code},
-                                       {"recording_id", row.recording_id},
-                                       {"file_path", row.file_path},
-                                       {"format", row.format},
-                                       {"duration_sec", row.duration_sec},
-                                       {"size_bytes", row.size_bytes},
-                                       {"created_at_ns", row.created_at_ns},
-                                       {"directory_id", expected_id},
-                                       {"owner_id", *journal_owner_id_}};
+      const auto contents = unstored_journal_contents(row, expected_id, owner);
       File file(::openat(parent.fd(), temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
       try {
         check(::flock(file.fd(), LOCK_EX));
@@ -1484,8 +1477,7 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
       File published(::openat(parent.fd(), fallback_marker_name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
       check(::flock(published.fd(), LOCK_EX));
       const auto journal = read_unstored_journal(fallback_marker, published.fd());
-      if (journal.row.file_path != row.file_path || journal.directory_id != expected_id ||
-          journal.owner_id != *journal_owner_id_) {
+      if (journal.row.file_path != row.file_path || journal.directory_id != expected_id || journal.owner_id != owner) {
         throw std::runtime_error("fallback recording journal belongs to another recording");
       }
       held_fd = ::dup(published.fd());
@@ -1563,7 +1555,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
     if (std::find(applied.orphaned_paths.begin(), applied.orphaned_paths.end(), row.file_path) ==
         applied.orphaned_paths.end()) {
       try {
-        remove_unstored_journal(row.file_path, bound.removal_progress, *journal_owner_id_,
+        remove_unstored_journal(row.file_path, bound.removal_progress, journal_owner_id(),
                                 journal_cleanup_before_isolation_for_test_);
       } catch (const std::exception &) {
         // Recovery will inspect the conflicting live row before any unlink.
@@ -1581,7 +1573,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
                row.file_path.c_str(), e.what());
     if (discard_recording_locked(row.file_path)) {
       try {
-        remove_unstored_journal(row.file_path, bound.removal_progress, *journal_owner_id_,
+        remove_unstored_journal(row.file_path, bound.removal_progress, journal_owner_id(),
                                 journal_cleanup_before_isolation_for_test_);
       } catch (const std::exception & cleanup_error) {
         core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
@@ -1600,7 +1592,7 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
     return UnstoredRemoval::kPending;
   }
   try {
-    remove_unstored_journal(row.file_path, bound.removal_progress, *journal_owner_id_,
+    remove_unstored_journal(row.file_path, bound.removal_progress, journal_owner_id(),
                             journal_cleanup_before_isolation_for_test_);
     for (const auto & current : storage_->get_pending_rosbag_removals()) {
       if (current.file_path == row.file_path) {
@@ -1616,13 +1608,16 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
   return UnstoredRemoval::kRemoved;
 }
 
-bool RetentionWorker::prepare_journal_owner() {
-  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
-  if (journal_owner_id_) {
-    return true;
-  }
-  try {
+const std::string & RetentionWorker::journal_owner_id() {
+  std::call_once(journal_owner_once_, [this]() {
     journal_owner_id_ = journal_owner(*storage_);
+  });
+  return journal_owner_id_;
+}
+
+bool RetentionWorker::prepare_journal_owner() {
+  try {
+    journal_owner_id();
     return true;
   } catch (const std::exception & e) {
     core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot prepare rosbag journal owner: %s", e.what());
@@ -1752,10 +1747,7 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           continue;
         }
         auto journal = read_unstored_journal(marker, journal_file.fd());
-        if (!journal_owner_id_) {
-          journal_owner_id_ = journal_owner(*storage_);
-        }
-        if (journal.owner_id != *journal_owner_id_) {
+        if (journal.owner_id != journal_owner_id()) {
           // The default storage root can be the shared system temp directory.
           // Another manager's database owns this recording and its journal.
           continue;
@@ -2332,12 +2324,12 @@ void RetentionWorker::finish_removal(const core::FreedRecording & recording) {
         // A pre-upgrade basename can be valid while its suffixed journal name
         // is impossible on this filesystem. No such marker can exist.
         const bool adjacent_possible = name_limit < 0 || marker_name.size() <= static_cast<size_t>(name_limit);
-        if (!journal_owner_id_) {
-          journal_owner_id_ = journal_owner(*storage_);
-        }
-        if (charged_journal_present(recording.path, identity, *journal_owner_id_, adjacent_possible, parent.fd())) {
+        if (charged_journal_present(recording.path, identity, journal_owner_id(), adjacent_possible, parent.fd())) {
           // The pending row is the only durable charge for an adjacent,
-          // fallback or isolated journal. Keep it until marker cleanup.
+          // fallback or isolated journal. Keep it until marker cleanup. The
+          // configured storage root may have moved since this row was stored,
+          // so retry the marker's own parent rather than only the new root.
+          schedule_journal_retry(root.parent_path().string());
           schedule_retry(recording, true);
           return;
         }

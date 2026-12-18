@@ -106,6 +106,11 @@ class RosbagCapture {
     publication_retry_hook_ = std::move(hook);
   }
 
+  /// Inject a failure between reserving a bag name and opening its writer.
+  void set_before_writer_open_hook_for_test(std::function<void(const std::string &)> hook) {
+    before_writer_open_hook_for_test_ = std::move(hook);
+  }
+
   // Non-copyable, non-movable
   RosbagCapture(const RosbagCapture &) = delete;
   RosbagCapture & operator=(const RosbagCapture &) = delete;
@@ -515,6 +520,7 @@ class RosbagCapture {
   rclcpp::Node * node_;
   FaultStorage * storage_;
   std::function<void()> publication_retry_hook_;
+  std::function<void(const std::string &)> before_writer_open_hook_for_test_;
   RosbagConfig config_;
   SnapshotConfig snapshot_config_;
 

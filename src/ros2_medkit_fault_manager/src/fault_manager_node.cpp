@@ -1552,17 +1552,12 @@ bool FaultManagerNode::retention_pass() {
   if (publication_retry_requested_.exchange(false)) {
     if (!reconcile_unverified_rosbags()) {
       publication_retry_requested_.store(true);
-      again = true;
-    } else if (publication_retry_requested_.load()) {
-      // Only the unresolved paths need another publication attempt. The
-      // storage inventory can still run for other recordings.
-      again = true;
-    } else {
-      // A verified or quarantined row may release its old path protection.
-      storage_check_pending_ = true;
-      retry_rosbag_storage_check();
-      again = again || storage_check_pending_ || publication_retry_requested_.load();
     }
+    // Each recovered row can release its path protection independently of
+    // other rows that still need publication retries.
+    storage_check_pending_ = true;
+    retry_rosbag_storage_check();
+    again = again || storage_check_pending_ || publication_retry_requested_.load();
   }
   if (release_pending_) {
     const auto removed = forget_missing_and_release();
@@ -2102,13 +2097,8 @@ void FaultManagerNode::storage_found_again(const std::string & reason) {
   }
   arm_retention_timer();
   if (storage_fault_action_ != StorageFaultAction::kNone) {
-    try {
-      storage_fault_step();
-    } catch (const core::AuditFailClosedError &) {
-      throw;
-    } catch (const std::exception & e) {
-      RCLCPP_WARN(get_logger(), "Rosbag storage fault clear failed, retrying: %s", e.what());
-    }
+    // Keep the timer armed, and let a refused clear fail the current request.
+    storage_fault_step();
   }
 }
 

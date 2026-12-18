@@ -1410,19 +1410,16 @@ void RosbagCapture::discard_active_writer(const std::string & bag_path, const st
 }
 
 void RosbagCapture::discard_partial_recording(const std::string & bag_path, const std::string & fault_code) {
+  // A failed open does not prove that the name still refers to this writer's
+  // directory. Never stage or unlink an unbound path that another writer may own.
+  if (!retention_worker_->has_remembered_directory(bag_path)) {
+    return;
+  }
   std::error_code path_error;
   const auto status = std::filesystem::symlink_status(bag_path, path_error);
-  if (path_error == std::errc::no_such_file_or_directory ||
-      (!path_error && status.type() == std::filesystem::file_type::not_found)) {
-    if (!retention_worker_->has_remembered_directory(bag_path)) {
-      return;  // Writer::open failed before it created a directory.
-    }
-  }
-  if (!path_error && status.type() != std::filesystem::file_type::directory) {
+  if (!path_error && status.type() != std::filesystem::file_type::directory &&
+      status.type() != std::filesystem::file_type::not_found) {
     RCLCPP_WARN(node_->get_logger(), "Partial recording path '%s' is no longer a directory", bag_path.c_str());
-    if (!retention_worker_->has_remembered_directory(bag_path)) {
-      return;
-    }
   }
   RosbagFileInfo row;
   row.fault_code = fault_code;
@@ -1454,8 +1451,12 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     return std::nullopt;
   }
   std::string bag_path = std::move(*claimed);
+  bool bound_this_open = false;
 
   try {
+    if (before_writer_open_hook_for_test_) {
+      before_writer_open_hook_for_test_(bag_path);
+    }
     rosbag2_storage::StorageOptions storage_options;
     storage_options.uri = bag_path;
     storage_options.storage_id = config_.format;
@@ -1478,6 +1479,7 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     if (!retention_worker_->remember_directory(bag_path, true)) {
       throw std::runtime_error("cannot bind newly opened recording directory");
     }
+    bound_this_open = true;
 
     // Published into the member only once it is open, under writer_mutex_ and
     // nested inside plugin_mutex(). This is the one place the two are held
@@ -1493,10 +1495,12 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
 
   } catch (const std::exception & e) {
     RCLCPP_ERROR(node_->get_logger(), "Failed to open bag file '%s': %s", bag_path.c_str(), e.what());
-    // Writer::open may have created part of the directory before it threw.
-    // Bind that directory and stage it before any destructive cleanup.
-    retention_worker_->remember_directory(bag_path, true);
-    discard_partial_recording(bag_path, fault_code);
+    // The writer may have created a partial directory, but a failed open does
+    // not prove that the current name still refers to it. Only a binding made
+    // while the writer was open permits cleanup.
+    if (bound_this_open) {
+      discard_partial_recording(bag_path, fault_code);
+    }
     release_bag_path_claim(bag_path);
     return std::nullopt;
   }
@@ -1834,19 +1838,14 @@ std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_pa
   try {
     std::error_code status_error;
     const auto status = std::filesystem::symlink_status(bag_path, status_error);
-    if (status_error || (status.type() != std::filesystem::file_type::directory &&
-                         status.type() != std::filesystem::file_type::regular)) {
+    if (status_error || status.type() != std::filesystem::file_type::directory) {
       RCLCPP_WARN(node_->get_logger(), "Recording path '%s' is unavailable for size measurement", bag_path.c_str());
       return std::nullopt;
     }
-    if (status.type() == std::filesystem::file_type::directory) {
-      for (const auto & entry : std::filesystem::recursive_directory_iterator(bag_path)) {
-        if (entry.is_regular_file()) {
-          total_size += entry.file_size();
-        }
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(bag_path)) {
+      if (entry.is_regular_file()) {
+        total_size += entry.file_size();
       }
-    } else {
-      total_size = std::filesystem::file_size(bag_path);
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Failed to calculate bag size for '%s': %s", bag_path.c_str(), e.what());
@@ -1940,9 +1939,9 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
                 bag_path.c_str());
     try {
       auto quarantine = retention_->quarantine_displaced(bag_path);
-      if (quarantine.removed_rows == 0) {
-        retention_worker_->discard_unstored_recording(pending_row);
-      }
+      // A concurrent clear can already have removed this committed row and its
+      // directory. It owns that cleanup; a second unstored discard would leave
+      // an unbound recovery marker that blocks later captures.
       for (const auto & recording : quarantine.unlink_paths) {
         retention_worker_->remove_recording(recording);
       }

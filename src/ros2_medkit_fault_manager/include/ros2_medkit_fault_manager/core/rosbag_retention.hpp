@@ -239,7 +239,6 @@ class RosbagRetention {
   /// Keep every row of @p paths: each removal decision below skips them, and every quota decision leaves
   /// their sizes out, as they are not on the filesystem new recordings are written to. Replaces the set, or the
   /// protection of every recording, held before. While a set is held, each decision logs the rows it skipped at DEBUG.
-  void protect_paths(std::unordered_set<std::string> paths);
   void protect_paths(std::unordered_set<std::string> paths, std::unordered_set<std::string> outside_quota);
 
   /// These pending paths still belong to the directory under a remounted disk.
@@ -593,7 +592,8 @@ class RosbagRetention {
   RemovalOutcome remove(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                         RemovalReason reason);
 
-  RosbagApplyResult apply(const RosbagChangeSet & changes);
+  RosbagApplyResult apply(const RosbagChangeSet & changes,
+                          const std::unordered_set<std::string> * known_unbound = nullptr);
   std::atomic<uint64_t> removal_revision_{0};
   FaultStorage & storage_;
   const RosbagRetentionLimits limits_;

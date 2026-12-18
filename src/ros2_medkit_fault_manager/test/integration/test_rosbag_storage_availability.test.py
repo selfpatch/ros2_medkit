@@ -164,6 +164,41 @@ class TestRosbagStorageAvailability(RetentionCase):
                             fm.output()[-3000:])
             self.assertEqual(self.row_paths('UNVERIFIED'), [missing])
 
+    def test_one_recovered_unverified_bag_can_clear_while_another_remains_missing(self):
+        with self.fm_run() as fm:
+            recovered = self.record(fm, 'RECOVERED', 0.5)
+            missing = self.record(fm, 'STILL_MISSING', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code IN ('RECOVERED', 'STILL_MISSING')")
+        recovered_hidden = recovered + '.hidden'
+        missing_hidden = missing + '.hidden'
+        os.rename(recovered, recovered_hidden)
+        os.rename(missing, missing_hidden)
+        try:
+            with self.fm_run() as fm:
+                os.rename(recovered_hidden, recovered)
+
+                def recovered_verified():
+                    with sqlite3.connect(self.db) as conn:
+                        row = conn.execute('SELECT publication_verified FROM rosbag_files '
+                                           "WHERE fault_code = 'RECOVERED'").fetchone()
+                    return row is not None and row[0] == 1
+
+                verified = poll(recovered_verified,
+                                timeout=(RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE)
+                self.assertTrue(verified,
+                                fm.output()[-3000:])
+                self.assertEqual(self.row_paths('STILL_MISSING'), [missing])
+                self.assertTrue(self.client.clear('RECOVERED').success)
+                self.assertTrue(poll(lambda: not self.row_paths('RECOVERED'),
+                                     timeout=(RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE),
+                                fm.output()[-3000:])
+                self.assertFalse(os.path.exists(recovered))
+                self.assertTrue(os.path.isdir(missing_hidden))
+        finally:
+            if os.path.isdir(missing_hidden):
+                os.rename(missing_hidden, missing)
+
     def test_unverified_bag_on_marked_volume_counts_against_drop_quota(self):
         with self.fm_run() as fm:
             path = self.record(fm, 'UNVERIFIED', 2)
@@ -479,15 +514,11 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                listing = self.client.list_rosbags(all_recordings=True)
-                self.assertTrue(listing.success)
-                self.assertEqual(self.recording_ids(listing), [os.path.basename(first)])
+                self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
                 self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
                 self.assertIsNotNone(fm.wait_line(AVAILABLE_AGAIN), fm.output()[-3000:])
-                self.assertIsNotNone(
-                    fm.wait_line(r'Rosbag storage fault clear failed, retrying: '
-                                 r'.*database is locked'),
-                    fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
+                                     fm.output()[-3000:])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()
@@ -1351,16 +1382,11 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                listing = self.client.list_rosbags(all_recordings=True)
-                self.assertTrue(listing.success)
-                self.assertEqual(self.recording_ids(listing),
-                                 [os.path.basename(second), os.path.basename(first)])
+                self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
                 self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
                 self.assertEqual(store_markers(self.storage), [store_id])
-                self.assertIsNotNone(
-                    fm.wait_line(r'Rosbag storage fault clear failed, retrying: '
-                                 r'.*database is locked'),
-                    fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
+                                     fm.output()[-3000:])
             finally:
                 lock.execute('ROLLBACK')
                 lock.close()

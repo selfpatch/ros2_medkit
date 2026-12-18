@@ -717,8 +717,8 @@ Traversal uses open directory descriptors. After restart an unbound ``pending`` 
 requires manual verification even if its path is absent, since a different mounted volume can
 hide the original directory. Before the final ``rmdir`` the
 worker saves ``empty:`` followed by the identity (or ``missing:`` with the parent identity
-and a unique token if already absent). A missing-phase retry checks that the same parent
-still has no directory before it finalizes the pending row.
+and a unique token if already absent). A missing-phase retry keeps the pending row
+charged for manual recovery because the original directory cannot be identified.
 It advances its in-memory phase before the database write: a lost commit reply cannot make
 the same process recurse into the directory again. A retry persists the empty phase before
 ``rmdir``. From then on it can only remove that empty directory. The worker calls

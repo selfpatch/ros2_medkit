@@ -81,8 +81,8 @@ class RetentionWorker {
   bool remove_recording(const core::FreedRecording & recording, bool log_success = true);
 
   /// Remember a live recording before a later loss of parent search permission.
-  /// A newly opened capture replaces a stale cached identity at the same path;
-  /// discovery of an existing row must preserve the identity already bound there.
+  /// A newly opened capture must not replace a previously bound identity at
+  /// the same path; discovery also preserves the existing binding.
   /// False when the writer's directory could not be fully registered.
   bool remember_directory(const std::string & path, bool opened_for_capture = false);
   /// Whether this worker has observed and bound the directory at this path.
@@ -160,6 +160,7 @@ class RetentionWorker {
   bool discard_recording_locked(const std::string & path);
   bool journal_unstored_locked(const RosbagFileInfo & row, int & held_fd);
   void schedule_journal_retry(const std::string & root);
+  const std::string & journal_owner_id();
   void finish_removal(const core::FreedRecording & recording);
   void thread_loop();
   void run_job(const Job & job);
@@ -184,7 +185,8 @@ class RetentionWorker {
   bool capture_root_authoritative_{true};
   std::mutex journal_mutex_;
   std::mutex isolation_mutex_;
-  std::optional<std::string> journal_owner_id_;
+  std::once_flag journal_owner_once_;
+  std::string journal_owner_id_;
   std::unordered_map<std::string, RosbagFileInfo> unconfirmed_unstored_;  ///< Under journal_mutex_
   std::mutex retry_batch_mutex_;
   Clock::time_point retry_due_{Clock::time_point::max()};

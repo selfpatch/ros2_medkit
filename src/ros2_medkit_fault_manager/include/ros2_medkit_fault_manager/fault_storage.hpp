@@ -473,19 +473,9 @@ class FaultStorage {
   virtual bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) = 0;
 
   /// Unfinished directory removals, including every pending link of a shared recording.
-  virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const {
-    return rosbag_inventory().pending;
-  }
-  /// Read one pending path before a worker touches it. Persistent backends
-  /// override this with an indexed lookup rather than scanning the inventory.
-  virtual std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const {
-    for (const auto & row : get_pending_rosbag_removals()) {
-      if (row.file_path == path) {
-        return row;
-      }
-    }
-    return std::nullopt;
-  }
+  virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const = 0;
+  /// Read one pending path before a worker touches it.
+  virtual std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const = 0;
 
   /// Save the directory identity before recursion, then the empty directory before rmdir.
   virtual void set_rosbag_removal_progress(const std::string & path, const std::string & id) = 0;
