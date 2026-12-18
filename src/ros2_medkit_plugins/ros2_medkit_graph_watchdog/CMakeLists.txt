@@ -30,48 +30,16 @@ find_package(ament_cmake REQUIRED)
 find_package(ros2_medkit_gateway REQUIRED)
 find_package(ros2_medkit_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
-# The reused gateway parameter transport includes rcl_interfaces message headers directly;
-# it built only through rclcpp's transitive exports.
-find_package(rcl_interfaces REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(tf2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 
-# ros2_medkit_gateway only exports its include directories via ament (no
-# installed gateway_core/gateway_ros2 library - see its CMakeLists.txt), so
-# ros2_medkit_gateway exports its include dirs but installs no library target,
-# so these non-header-only helpers must be compiled in. Their
-# headers must come from the SAME tree: the installed package can be older than
-# the workspace, and then a reused source fails to see its own members.
-set(GATEWAY_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../ros2_medkit_gateway"
-    CACHE PATH "Path to ros2_medkit_gateway source (for reused non-header-only helpers)")
-set(GATEWAY_SRC_INCLUDE_DIR "${GATEWAY_SRC_DIR}/include")
-set(LIFECYCLE_STATE_READER_SOURCES
-  ${GATEWAY_SRC_DIR}/src/core/status/lifecycle_status_helpers.cpp
-  ${GATEWAY_SRC_DIR}/src/ros2/status/ros2_lifecycle_state_reader.cpp
-  ${GATEWAY_SRC_DIR}/src/ros2_common/helper_node.cpp)
-# Fail early with a clear message if the reused gateway sources are missing
-# (e.g. building the package outside the workspace),
-# instead of a later non-obvious compile error.
-foreach(_gw_src ${LIFECYCLE_STATE_READER_SOURCES})
-  if(NOT EXISTS "${_gw_src}")
-    message(FATAL_ERROR
-      "ros2_medkit_graph_watchdog: required gateway source not found: ${_gw_src}. "
-      "Set -DGATEWAY_SRC_DIR to the ros2_medkit_gateway source tree "
-      "(default assumes the standard workspace layout).")
-  endif()
-endforeach()
-
-set(PARAMETER_TRANSPORT_SOURCES
-  ${GATEWAY_SRC_DIR}/src/ros2/transports/ros2_parameter_transport.cpp)
-foreach(_gw_src ${PARAMETER_TRANSPORT_SOURCES})
-  if(NOT EXISTS "${_gw_src}")
-    message(FATAL_ERROR
-      "ros2_medkit_graph_watchdog: required gateway source not found: ${_gw_src}. "
-      "Set -DGATEWAY_SRC_DIR to the ros2_medkit_gateway source tree.")
-  endif()
-endforeach()
+# medkit_target_dependencies links the gateway's exported targets. A headers-only
+# gateway would let the module build with unresolved symbols and fail at load time.
+if(NOT TARGET ros2_medkit_gateway::plugin_support)
+  message(FATAL_ERROR "Rebuild or update ros2_medkit_gateway to provide ros2_medkit_gateway::plugin_support")
+endif()
 
 install(DIRECTORY include/ DESTINATION include)
 
@@ -83,12 +51,10 @@ add_library(ros2_medkit_graph_watchdog MODULE
   src/detector_registry.cpp
   src/lifecycle_watcher.cpp
   src/reliability_gate.cpp
-  ${LIFECYCLE_STATE_READER_SOURCES}
-  ${PARAMETER_TRANSPORT_SOURCES}
   ${DETECTOR_SRCS})
-target_include_directories(ros2_medkit_graph_watchdog PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+target_include_directories(ros2_medkit_graph_watchdog PRIVATE include)
 medkit_target_dependencies(ros2_medkit_graph_watchdog
-  ros2_medkit_gateway rclcpp rcl_interfaces ros2_medkit_msgs lifecycle_msgs tf2_msgs geometry_msgs)
+  ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs tf2_msgs geometry_msgs)
 target_link_libraries(ros2_medkit_graph_watchdog nlohmann_json::nlohmann_json)
 install(TARGETS ros2_medkit_graph_watchdog LIBRARY DESTINATION lib/${PROJECT_NAME})
 
@@ -126,39 +92,39 @@ if(BUILD_TESTING)
 
   find_package(ament_cmake_gtest REQUIRED)
   find_package(rosgraph_msgs REQUIRED)
+  find_package(rcl_interfaces REQUIRED)
   # test_param_drift_integration.cpp includes rcutils/logging.h directly.
   find_package(rcutils REQUIRED)
 
   medkit_add_gtest(test_warmup_tracker test/test_warmup_tracker.cpp)
-  target_include_directories(test_warmup_tracker PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_warmup_tracker PRIVATE include)
 
   medkit_add_gtest(test_fault_request test/test_fault_request.cpp)
-  target_include_directories(test_fault_request PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_fault_request PRIVATE include)
   medkit_target_dependencies(test_fault_request ros2_medkit_msgs)
 
   medkit_add_gtest(test_detector
     test/test_detector.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_detector PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_detector PRIVATE include)
   medkit_target_dependencies(test_detector rclcpp ros2_medkit_msgs ros2_medkit_gateway lifecycle_msgs)
   target_link_libraries(test_detector nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_detector_registry
     test/test_detector_registry.cpp
     src/detector_registry.cpp)
-  target_include_directories(test_detector_registry PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_detector_registry PRIVATE include)
   medkit_target_dependencies(test_detector_registry rclcpp ros2_medkit_msgs)
   target_link_libraries(test_detector_registry nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_detector_config test/test_detector_config.cpp)
-  target_include_directories(test_detector_config PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_detector_config PRIVATE include)
   medkit_target_dependencies(test_detector_config rclcpp ros2_medkit_msgs)
   target_link_libraries(test_detector_config nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_watchdog_clock test/test_watchdog_clock.cpp)
-  target_include_directories(test_watchdog_clock PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+  target_include_directories(test_watchdog_clock PRIVATE include)
   medkit_target_dependencies(test_watchdog_clock rclcpp rosgraph_msgs)
 
   medkit_add_gtest(test_graph_watchdog_plugin
@@ -168,9 +134,8 @@ if(BUILD_TESTING)
     src/detector_registry.cpp
     src/reliability_gate.cpp
     src/lifecycle_watcher.cpp
-    src/detectors/node_death_detector.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_graph_watchdog_plugin PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/detectors/node_death_detector.cpp)
+  target_include_directories(test_graph_watchdog_plugin PRIVATE include)
   medkit_target_dependencies(test_graph_watchdog_plugin
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_graph_watchdog_plugin nlohmann_json::nlohmann_json)
@@ -183,26 +148,23 @@ if(BUILD_TESTING)
     src/detector_registry.cpp
     src/reliability_gate.cpp
     src/lifecycle_watcher.cpp
-    src/detectors/node_death_detector.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_graph_watchdog_private_context PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/detectors/node_death_detector.cpp)
+  target_include_directories(test_graph_watchdog_private_context PRIVATE include)
   medkit_target_dependencies(test_graph_watchdog_private_context
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_graph_watchdog_private_context nlohmann_json::nlohmann_json)
 
   medkit_add_gtest(test_lifecycle_watcher
     test/test_lifecycle_watcher.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_watcher PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_watcher PRIVATE include)
   medkit_target_dependencies(test_lifecycle_watcher ros2_medkit_gateway rclcpp lifecycle_msgs)
 
   medkit_add_gtest(test_reliability_gate
     test/test_reliability_gate.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_reliability_gate PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_reliability_gate PRIVATE include)
   medkit_target_dependencies(test_reliability_gate ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_reliability_gate nlohmann_json::nlohmann_json)
 
@@ -251,9 +213,8 @@ if(BUILD_TESTING)
   medkit_add_gtest(test_lifecycle_shutdown_suppressor
     test/test_lifecycle_shutdown_suppressor.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_shutdown_suppressor PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_shutdown_suppressor PRIVATE include)
   medkit_target_dependencies(test_lifecycle_shutdown_suppressor ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_lifecycle_shutdown_suppressor nlohmann_json::nlohmann_json)
 
@@ -273,9 +234,8 @@ if(BUILD_TESTING)
     src/detectors/node_death_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_node_death_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_node_death_integration PRIVATE include)
   medkit_target_dependencies(test_node_death_integration
     ros2_medkit_gateway rclcpp rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_node_death_integration nlohmann_json::nlohmann_json)
@@ -295,8 +255,7 @@ if(BUILD_TESTING)
     src/detectors/qos_mismatch_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
+    src/lifecycle_watcher.cpp)
   target_include_directories(test_qos_mismatch_integration PRIVATE include)
   medkit_target_dependencies(test_qos_mismatch_integration
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs std_msgs)
@@ -307,8 +266,7 @@ if(BUILD_TESTING)
     src/detectors/orphan_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
+    src/lifecycle_watcher.cpp)
   target_include_directories(test_orphan_integration PRIVATE include)
   medkit_target_dependencies(test_orphan_integration
     ros2_medkit_gateway rclcpp ros2_medkit_msgs lifecycle_msgs std_msgs sensor_msgs)
@@ -322,10 +280,8 @@ if(BUILD_TESTING)
     src/detectors/param_drift_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES}
-    ${PARAMETER_TRANSPORT_SOURCES})
-  target_include_directories(test_param_drift_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_param_drift_integration PRIVATE include)
   medkit_target_dependencies(test_param_drift_integration
     ros2_medkit_gateway rclcpp rcl_interfaces rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_param_drift_integration nlohmann_json::nlohmann_json)
@@ -349,9 +305,8 @@ if(BUILD_TESTING)
     src/detectors/node_death_detector.cpp
     src/detector_registry.cpp
     src/reliability_gate.cpp
-    src/lifecycle_watcher.cpp
-    ${LIFECYCLE_STATE_READER_SOURCES})
-  target_include_directories(test_lifecycle_expectation_integration PRIVATE include ${GATEWAY_SRC_INCLUDE_DIR})
+    src/lifecycle_watcher.cpp)
+  target_include_directories(test_lifecycle_expectation_integration PRIVATE include)
   medkit_target_dependencies(test_lifecycle_expectation_integration
     ros2_medkit_gateway rclcpp rcutils ros2_medkit_msgs lifecycle_msgs)
   target_link_libraries(test_lifecycle_expectation_integration nlohmann_json::nlohmann_json)

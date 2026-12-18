@@ -143,11 +143,11 @@ Reliability core
   force. The handler runs on an HTTP thread while ``tick()`` runs on the tick thread and
   holds no lock a detector takes, so a ``status_json()`` implementation must build its
   payload from atomics and must not block.
-- **Build note.** ``LifecycleWatcher`` reuses the gateway's own
-  lifecycle-state helpers (``lifecycle_status_helpers.cpp``,
-  ``ros2_lifecycle_state_reader.cpp``) compiled in via ``GATEWAY_SRC_DIR`` -
-  the same non-header-only reuse pattern other gateway plugins use - rather than reimplementing lifecycle-state
-  parsing.
+- **Build note.** The plugin and its tests use the installed gateway headers
+  and ``ros2_medkit_gateway::plugin_support``. This shared library supplies
+  the lifecycle reader, helper nodes and parameter transport to both the
+  gateway and the watchdog. The ROS-free lifecycle service lookup is inline
+  in ``core/status/lifecycle_state_reader.hpp``.
 
 Detectors
 ---------
