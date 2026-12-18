@@ -209,9 +209,12 @@ class RosbagCaptureTest : public ::testing::Test {
     node_ = std::make_shared<rclcpp::Node>("test_rosbag_capture_node");
     storage_ = std::make_unique<InMemoryFaultStorage>();
 
-    // Create temp directory for test bags
-    temp_dir_ = std::filesystem::temp_directory_path() / "rosbag_capture_test";
-    std::filesystem::create_directories(temp_dir_);
+    // Each case needs its own root: a killed or concurrent test process must
+    // never leave an isolation intent or bag for a later case to consume.
+    auto pattern = (std::filesystem::temp_directory_path() / "rosbag_capture_test_XXXXXX").string();
+    auto * created = ::mkdtemp(pattern.data());
+    ASSERT_NE(created, nullptr);
+    temp_dir_ = created;
   }
 
   void TearDown() override {
@@ -1835,6 +1838,68 @@ TEST_F(RosbagCaptureIntegrationTest, StoringARecordingDoesNotHoldTheExecutor) {
   capture.stop();
 }
 
+TEST_F(RosbagCaptureIntegrationTest, ClosedPostRollOnUnavailableVolumeKeepsChargeUntilRecovery) {
+  GatedMetadataStorage gated;
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), &gated, config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/unavailable_volume_probe");
+  capture.on_fault_confirmed("FIRST_STORED");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!gated.wait_entered(std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(gated.wait_entered(std::chrono::seconds(1)));
+
+  fill_buffer("/unavailable_volume_probe");
+  capture.on_fault_confirmed("SECOND_LOST");
+  spin_for(std::chrono::milliseconds(700));
+  std::filesystem::path second_path;
+  for (const auto & entry : std::filesystem::directory_iterator(temp_dir_)) {
+    if (entry.is_directory() && entry.path().filename().string().find("SECOND_LOST") != std::string::npos) {
+      second_path = entry.path();
+      break;
+    }
+  }
+  if (second_path.empty()) {
+    gated.release();
+    FAIL() << "the second post-roll writer did not create its bag";
+  }
+  ASSERT_TRUE(std::filesystem::exists(second_path / "metadata.yaml"))
+      << "the post-roll writer must have closed before the volume disappears";
+
+  const auto hidden_root = temp_dir_.string() + ".unmounted";
+  std::filesystem::rename(temp_dir_, hidden_root);
+  std::filesystem::create_directory(temp_dir_);
+  gated.release();
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(gated.get_rosbag_file("SECOND_LOST").has_value());
+  const auto pending = gated.get_pending_rosbag_removals();
+  const auto charged = std::find_if(pending.begin(), pending.end(), [&](const auto & row) {
+    return row.file_path == second_path.string();
+  });
+  EXPECT_NE(charged, pending.end()) << "the unavailable recording must keep a pending charge";
+  if (charged != pending.end()) {
+    EXPECT_GE(charged->size_bytes, 50u * 1024u * 1024u);
+  }
+  capture.stop();
+  std::filesystem::remove(temp_dir_);
+  std::filesystem::rename(hidden_root, temp_dir_);
+  // The fault manager's startup inventory passes persisted pending rows to a
+  // fresh retention worker after the original storage directory returns.
+  RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
+  for (const auto & row : gated.get_pending_rosbag_removals()) {
+    restarted.remove_recording({row.file_path, row.recording_id, ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+                                row.removal_progress});
+  }
+  EXPECT_FALSE(std::filesystem::exists(second_path));
+  const auto remaining = gated.get_pending_rosbag_removals();
+  EXPECT_TRUE(std::none_of(remaining.begin(), remaining.end(), [&](const auto & row) {
+    return row.file_path == second_path.string();
+  })) << "the returned original volume should permit cleanup";
+}
+
 TEST_F(RosbagCaptureIntegrationTest, CapLoserDoesNotUnlinkAReplacementDirectory) {
   GatedMetadataStorage gated;
   const auto future = (temp_dir_ / "future_cap_bag").string();
@@ -2361,7 +2426,6 @@ TEST_F(RosbagCaptureTest, LostMissingMarkerReplyNeverRecursesIntoRestoredDirecto
   storage.apply_rosbag_changes(changes);
 
   RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
-  worker.remember_directory(row.file_path);
   std::filesystem::rename(path, saved);
   ros2_medkit_fault_manager::core::FreedRecording removal{row.file_path, row.recording_id,
                                                           ros2_medkit_fault_manager::core::RemovalReason::kCleared, ""};
@@ -2373,6 +2437,35 @@ TEST_F(RosbagCaptureTest, LostMissingMarkerReplyNeverRecursesIntoRestoredDirecto
   worker.retry_removals();
   EXPECT_TRUE(std::filesystem::exists(sentinel));
   EXPECT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+}
+
+TEST_F(RosbagCaptureTest, BoundMissingRecordingRetainsChargeUntilItsDirectoryReturns) {
+  InMemoryFaultStorage storage;
+  const auto path = temp_dir_ / "bound_missing";
+  const auto saved = temp_dir_ / "bound_missing_saved";
+  std::filesystem::create_directory(path);
+  std::ofstream(path / "old") << "keep";
+  auto row = unstored_row(path.string(), "BOUND_MISSING");
+  row.size_bytes = 12;
+  seed_rosbag_rows(storage, {row});
+  RosbagChangeSet changes;
+  changes.defer_removal = true;
+  changes.remove.push_back({row.fault_code, row.file_path});
+  storage.apply_rosbag_changes(changes);
+
+  RetentionWorker worker(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(row.file_path);
+  std::filesystem::rename(path, saved);
+  ros2_medkit_fault_manager::core::FreedRecording removal{row.file_path, row.recording_id,
+                                                          ros2_medkit_fault_manager::core::RemovalReason::kCleared, ""};
+  worker.remove_recording(removal);
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u)
+      << "an absent bound name cannot prove the original bytes were freed";
+  EXPECT_EQ(storage.get_total_rosbag_storage_bytes(), 12u);
+  std::filesystem::rename(saved, path);
+  worker.retry_removals();
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
 }
 
 TEST_F(RosbagCaptureTest, FinalizationRetryNeverUnlinksTheSamePathAgain) {

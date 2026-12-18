@@ -1880,6 +1880,39 @@ TEST_F(RosbagRetentionStore, CompletedRetryKeepsChargeUntilObstructedMarkerIsCle
   }
 }
 
+TEST_F(RosbagRetentionStore, RestoredJournalFinalizesCompletedRetryBeforeQuotaAdmission) {
+  constexpr size_t kMiB = 1024 * 1024;
+  MarkerRemovalFailureStorage storage;
+  storage.fail_stage = false;
+  const auto path = (dir_ / "restored_completed_journal").string();
+  std::filesystem::create_directory(path);
+  std::ofstream(std::filesystem::path(path) / "old") << "old";
+  auto abandoned = unstored_row(path, "RESTORED");
+  abandoned.size_bytes = kMiB;
+  storage.marker = path + RetentionWorker::kUnstoredJournalSuffix;
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  ASSERT_TRUE(RetentionWorkerTestAccess::publish_journal(worker, abandoned));
+  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+  ASSERT_TRUE(storage.injected);
+  worker.retry_removals();
+  ASSERT_FALSE(std::filesystem::exists(path));
+  ASSERT_EQ(storage.get_pending_rosbag_removals().size(), 1u);
+  std::filesystem::remove_all(storage.marker);
+  std::filesystem::rename(storage.marker + ".saved", storage.marker);
+  ASSERT_TRUE(worker.recover_unstored(dir_.string()));
+  EXPECT_FALSE(std::filesystem::exists(storage.marker));
+  EXPECT_TRUE(storage.get_pending_rosbag_removals().empty())
+      << "completed removal must release its charge when the valid marker is cleared";
+  const auto healthy = row("HEALTHY", "fault_HEALTHY_1000", 1000, kMiB);
+  seed_rosbag_rows(storage, {healthy});
+  RosbagRetention retention(storage, limits(0, 2 * kMiB), test_log_sink(), kLogger);
+  const auto incoming = row("INCOMING", "fault_INCOMING_2000", 2000, kMiB);
+  const auto outcome = retention.store({incoming});
+  EXPECT_EQ(outcome.result, StoreResult::kStored);
+  EXPECT_TRUE(outcome.unlink_paths.empty()) << "stale journal charge evicted a healthy recording";
+}
+
 TEST_F(RosbagRetentionStore, SuccessfulJournalRecoveryFinalizesChargeBeforeNextCapture) {
   constexpr size_t kMiB = 1024 * 1024;
   InMemoryFaultStorage storage;

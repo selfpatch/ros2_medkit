@@ -1411,11 +1411,15 @@ void RosbagCapture::discard_partial_recording(const std::string & bag_path, cons
   const auto status = std::filesystem::symlink_status(bag_path, path_error);
   if (path_error == std::errc::no_such_file_or_directory ||
       (!path_error && status.type() == std::filesystem::file_type::not_found)) {
-    return;  // Writer::open failed before it created a directory.
+    if (!retention_worker_->has_remembered_directory(bag_path)) {
+      return;  // Writer::open failed before it created a directory.
+    }
   }
   if (!path_error && status.type() != std::filesystem::file_type::directory) {
     RCLCPP_WARN(node_->get_logger(), "Partial recording path '%s' is no longer a directory", bag_path.c_str());
-    return;
+    if (!retention_worker_->has_remembered_directory(bag_path)) {
+      return;
+    }
   }
   RosbagFileInfo row;
   row.fault_code = fault_code;
@@ -1818,13 +1822,20 @@ std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_pa
   size_t total_size = 0;
 
   try {
-    if (std::filesystem::is_directory(bag_path)) {
+    std::error_code status_error;
+    const auto status = std::filesystem::symlink_status(bag_path, status_error);
+    if (status_error || (status.type() != std::filesystem::file_type::directory &&
+                         status.type() != std::filesystem::file_type::regular)) {
+      RCLCPP_WARN(node_->get_logger(), "Recording path '%s' is unavailable for size measurement", bag_path.c_str());
+      return std::nullopt;
+    }
+    if (status.type() == std::filesystem::file_type::directory) {
       for (const auto & entry : std::filesystem::recursive_directory_iterator(bag_path)) {
         if (entry.is_regular_file()) {
           total_size += entry.file_size();
         }
       }
-    } else if (std::filesystem::is_regular_file(bag_path)) {
+    } else {
       total_size = std::filesystem::file_size(bag_path);
     }
   } catch (const std::exception & e) {

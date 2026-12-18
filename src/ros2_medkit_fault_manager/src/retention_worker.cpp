@@ -721,6 +721,12 @@ bool remove_pending(FaultStorage & storage, core::FreedRecording & recording) {
       // it to a new missing token if the final rmdir reply was lost.
       return false;
     }
+    if (!progress.empty()) {
+      // An opened recording can be invisible while its volume is unavailable.
+      // Its saved directory identity still owns the bytes; replacing it with a
+      // missing token would lose the only proof needed to retry on remount.
+      return false;
+    }
     std::random_device random;
     const auto missing = "missing:" + prefix + std::to_string(random()) + ":" + std::to_string(random()) + ":" +
                          std::to_string(random()) + ":" + std::to_string(random());
@@ -840,6 +846,11 @@ void RetentionWorker::remember_directory(const std::string & path, bool opened_f
   } catch (const std::system_error &) {
     // The first removal attempt will try to identify it again.
   }
+}
+
+bool RetentionWorker::has_remembered_directory(const std::string & path) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return live_directories_.find(path) != live_directories_.end();
 }
 
 void RetentionWorker::forget_directory(const std::string & path) {
@@ -1129,6 +1140,18 @@ bool RetentionWorker::recover_unstored(const std::string & storage_root) {
           // The original path is gone and no durable isolation owns it.
           try {
             remove_unstored_journal(journal.row.file_path);
+            // A previous retry may have removed the bound directory while the
+            // marker was obstructed. Clearing the restored marker completes
+            // that handoff, so retire its already-emptied charge now.
+            for (const auto & current : storage_->get_pending_rosbag_removals()) {
+              if (current.file_path != journal.row.file_path ||
+                  current.removal_progress != "empty:" + journal.directory_id) {
+                continue;
+              }
+              finish_removal(
+                  {current.file_path, current.recording_id, core::RemovalReason::kRetry, current.removal_progress});
+              break;
+            }
           } catch (const std::exception & e) {
             marker_cleanup_pending = true;
             core::logf(log_sink_, core::LogLevel::kWarn, logger_name_,
@@ -1654,6 +1677,14 @@ bool RetentionWorker::remove_recording(const core::FreedRecording & recording, b
       if (current.removal_progress.empty()) {
         current.reason = core::RemovalReason::kRetry;
       }
+      schedule_retry(current, false);
+    }
+    return false;
+  }
+  if (pending && !removed && current.removal_progress.rfind("empty:", 0) != 0) {
+    // A vanished public name is not proof that its bound directory was
+    // deleted. Keep the pending charge, and retry once the original returns.
+    if (!current.removal_progress.empty() && current.removal_progress.rfind("missing:", 0) != 0) {
       schedule_retry(current, false);
     }
     return false;

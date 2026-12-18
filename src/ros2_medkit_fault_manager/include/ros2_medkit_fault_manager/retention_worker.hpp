@@ -84,6 +84,8 @@ class RetentionWorker {
   /// A newly opened capture replaces a stale cached identity at the same path;
   /// discovery of an existing row must preserve the identity already bound there.
   void remember_directory(const std::string & path, bool opened_for_capture = false);
+  /// Whether this worker has observed and bound the directory at this path.
+  bool has_remembered_directory(const std::string & path) const;
   /// Retire a cached identity only when the path no longer resolves to that directory.
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
