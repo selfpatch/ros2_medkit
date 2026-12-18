@@ -46,6 +46,9 @@ from ros2_medkit_test_utils.launch_helpers import create_gateway_node, create_te
 
 
 PORT_TRIGGERS_OFF = get_test_port(1)
+# A closed stream's handler frees its SSE slot at the latest on the gateway's
+# 15 s keepalive (trigger_handlers.cpp), plus margin for a loaded runner.
+SSE_SLOT_RELEASE_TIMEOUT_SEC = 25.0
 
 
 def generate_test_description():
@@ -326,7 +329,19 @@ class TestTriggersData(GatewayTestCase):
             self.assertIn('payload', event, 'EventEnvelope must have payload')
 
     def _read_stream_lines(self, events_url, headers, want_data_lines):
-        """Read the stream's lines until want_data_lines `data:` lines arrived."""
+        """Read the stream's lines until want_data_lines `data:` lines arrived.
+
+        Opens only once every SSE slot is free. A stream the client closed
+        keeps its slot until its handler wakes: on an event it takes, or on
+        the 15 s keepalive. Handlers of one trigger race for each event, so
+        the live stream can win every one and leave the closed handler
+        asleep. With `sse.max_clients` at 2, two closed streams then hold
+        both slots and the next open gets 503 (CI run 50163722769, lyrical).
+        """
+        self.poll_endpoint_until(
+            '/health',
+            lambda d: d.get('x-medkit-sse', {}).get('connected_clients') == 0,
+            timeout=SSE_SLOT_RELEASE_TIMEOUT_SEC)
         lines = []
         data_lines = 0
         with requests.get(events_url, headers=headers, stream=True,

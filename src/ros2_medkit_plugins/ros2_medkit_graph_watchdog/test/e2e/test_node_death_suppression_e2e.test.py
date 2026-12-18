@@ -125,8 +125,10 @@ from harness import (  # noqa: E402, I100
     assert_process_exited,
     create_watchdog_test_launch,
     poll_detector_status,
+    poll_every_visible_node_tracked,
     poll_faults,
     prove_never_names_proof_catches_a_wrongly_scoped_absence,
+    wait_for_watchdog_ticks,
     wait_until_faults_endpoint_live,
     wait_until_watchdog_armed,
     watchdog_detector_status,
@@ -664,15 +666,17 @@ class TestSuppressionLifecycleCleanShutdown(unittest.TestCase):
         # moment a transition_event lands, while the admission happens on node_death's own next
         # tick. Deactivating in that gap leaves the key never admitted, the suppressor never
         # consulted, and the row green for a mechanism that never ran - which is exactly how it
-        # was vacuous before. A settled tracked_count is the detector's own signal that its
-        # sweep has caught up.
-        before_walk, admitted = _poll_stable_tracked_count(
-            PORT, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC, stable_seconds=3.0)
-        self.assertTrue(
-            admitted,
-            "node_death's tracked_count never settled while both fixtures were active, so this "
-            'row cannot tell whether the key it is about was ever admitted')
-        tracked_while_active = before_walk.get('tracked_count')
+        # was vacuous before. Two full watchdog ticks after both labels read "active" means
+        # node_death has run with the label in hand; then the count must cover EVERY visible
+        # node. A count that only held still for a few seconds was not enough: under ASan one
+        # node joined after such a baseline (4 -> 5 across the walk, CI run 50163722912).
+        wait_for_watchdog_ticks(self, PORT, 2, TICK_INTERVAL_MS)
+        tracked_while_active = poll_every_visible_node_tracked(
+            PORT, type(self)._client_node, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC)
+        self.assertIsNotNone(
+            tracked_while_active,
+            'node_death never tracked every visible node while both fixtures were active, so '
+            'this row cannot tell whether the key it is about was ever admitted')
 
         # The whole way down, one real transition at a time, each one confirmed on the status
         # route before the next: the suppressor classifies the LAST label the watcher saw, and
@@ -789,11 +793,11 @@ class TestSuppressionLifecycleCleanShutdownUnsuppressed(unittest.TestCase):
         # Same gate as the suppressed row, for the same reason: the route's label is the
         # watcher's and moves the instant a transition_event lands, while admission happens on
         # node_death's own next tick.
-        _, admitted = _poll_stable_tracked_count(
-            PORT, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC, stable_seconds=3.0)
-        self.assertTrue(
-            admitted,
-            "node_death's tracked_count never settled while both fixtures were active")
+        wait_for_watchdog_ticks(self, PORT, 2, TICK_INTERVAL_MS)
+        self.assertIsNotNone(
+            poll_every_visible_node_tracked(
+                PORT, type(self)._client_node, DETECTOR_ID_NODE_DEATH, timeout=ARM_TIMEOUT_SEC),
+            'node_death never tracked every visible node while both fixtures were active')
 
         change_state_service = f'/{CLEAN_NODE}/change_state'
         for transition_id, reached in (
