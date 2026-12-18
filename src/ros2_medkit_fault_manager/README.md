@@ -19,9 +19,10 @@ shared record of its code (owner `*`) and keeps its `reporting_sources` as writt
 frame, snapshots, recording links and near misses attach to that record. All of it runs in one
 transaction.
 
-The rebuild is one way, and opening a migrated store with an earlier release is unsupported. A copy
-of `faults.db` taken before the upgrade is the only way back: restore it instead of pointing the
-earlier release at the migrated file.
+The rebuild is one way, and opening a migrated store with an earlier release is unsupported. A backup
+taken before the upgrade is the only way back: stop the fault manager, then copy `faults.db` together
+with `faults.db-wal` and `faults.db-shm` (the store runs in WAL mode, so the newest faults can still be
+in `faults.db-wal`). Restore all three instead of pointing the earlier release at the migrated file.
 
 A PostgreSQL database written by an earlier release is migrated in place on the first connection, by
 the same rules: the primary keys on the fault code become unique indexes over `(fault_code, owner)`

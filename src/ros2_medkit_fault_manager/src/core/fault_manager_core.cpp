@@ -539,7 +539,8 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
     // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
     warn_on_conflicting_debounce_policy(report.fault_code, report.source_id, resolved_config);
 
-    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit.
+    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit. A FAILED
+    // that leaves the record HEALED (hysteresis) is not an active fault yet, so it neither mutes nor roots.
     bool should_mute = false;
     if (correlation_ && failed) {
       auto correlation_result = correlation_->process_fault(
@@ -601,10 +602,6 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
     // an acknowledged clear.
     if (just_healed) {
       publish(fd::fault_event_type::kCleared);
-      // A healed record has ended: its muted symptoms are unmuted and keep their status.
-      if (correlation_) {
-        correlation_->process_clear(id.fault_code);
-      }
     }
 
     // Append tamper-evident audit records for the transitions that just happened.
@@ -689,15 +686,11 @@ void FaultManagerCore::announce_queued_writes_locked() {
            unknown_reason.c_str());
       continue;
     }
-    // A cleared record ends its relations whatever the flag says; the flag only skips the cascade.
     std::vector<FaultId> symptoms;
-    if (correlation_) {
-      auto clear_result = correlation_->process_clear(clear.id.fault_code);
-      if (!clear.skip_correlation_auto_clear) {
-        // Every record is shared, so a symptom code names its one record.
-        for (const auto & symptom_code : clear_result.auto_cleared_codes) {
-          symptoms.push_back(FaultId{symptom_code, kSharedOwner});
-        }
+    if (correlation_ && !clear.skip_correlation_auto_clear) {
+      // Every record is shared, so a symptom code names its one record.
+      for (const auto & symptom_code : correlation_->process_clear(clear.id.fault_code).auto_cleared_codes) {
+        symptoms.push_back(FaultId{symptom_code, kSharedOwner});
       }
     }
     ClearOutcome outcome;
@@ -821,20 +814,14 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
     return outcome;
   }
 
-  // Then the correlation engine. A cleared record ends its relations whatever the flag says: its muted
-  // symptoms are unmuted and it stops muting later reports. Symptoms come back as the exact records the
-  // root cause muted.
   // `skip_correlation_auto_clear` lets the caller opt out of cascade-clearing
   // correlated symptom faults. Per-entity DELETE routes set it to true
   // so they cannot reach across entity boundaries via the correlation graph.
   std::vector<FaultId> symptoms;
-  if (correlation_) {
-    auto clear_result = correlation_->process_clear(id.fault_code);
-    if (!skip_correlation_auto_clear) {
-      // Every record is shared, so a symptom code names its one record.
-      for (const auto & symptom_code : clear_result.auto_cleared_codes) {
-        symptoms.push_back(FaultId{symptom_code, kSharedOwner});
-      }
+  if (correlation_ && !skip_correlation_auto_clear) {
+    // Every record is shared, so a symptom code names its one record.
+    for (const auto & symptom_code : correlation_->process_clear(id.fault_code).auto_cleared_codes) {
+      symptoms.push_back(FaultId{symptom_code, kSharedOwner});
     }
   }
 
@@ -850,25 +837,14 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
   return outcome;
 }
 
-void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
-                                      const std::vector<FaultId> & symptoms, int64_t cleared_at_ns, bool late,
-                                      ClearOutcome & outcome, std::vector<FaultId> * auto_cleared) {
+std::string FaultManagerCore::clear_symptoms(const FaultId & root, const std::vector<FaultId> & symptoms,
+                                             const char * audit_source, std::vector<std::string> & cleared_codes,
+                                             std::vector<FaultId> * cleared_ids) {
   const std::string & logger = config_.logger_name;
-  const std::string & code = id.fault_code;
-
-  // Evict cooldown tracking for the cleared record and the auto-cleared symptoms
-  last_capture_times_.erase(id);
-  for (const auto & symptom_id : symptoms) {
-    last_capture_times_.erase(symptom_id);
-  }
-
-  // Auto-clear correlated symptoms, each read before its own commit. A storage error stops this loop; the
-  // clears committed so far are announced and listed. A symptom clear of unknown outcome is queued like a
-  // ClearFault and is not listed in this clear's event.
-  std::vector<std::string> auto_cleared_codes;
   std::string symptom_error;
   for (const auto & symptom_id : symptoms) {
     const std::string & symptom_code = symptom_id.fault_code;
+    last_capture_times_.erase(symptom_id);
     std::optional<fd::FaultRecord> symptom;
     try {
       symptom = storage_->get_fault(symptom_id);
@@ -889,27 +865,40 @@ void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd
       break;
     } catch (const std::exception & e) {
       logf(log_, LogLevel::kError, logger, "Auto-clear of symptom '%s' of '%s' failed: %s", symptom_code.c_str(),
-           code.c_str(), e.what());
+           root.fault_code.c_str(), e.what());
       symptom_error = storage_unavailable(e);
       break;
     }
-    // The cascade goes one level: a cleared symptom that was itself a root releases its own symptoms.
-    if (correlation_) {
-      correlation_->process_clear(symptom_id.fault_code);
-    }
     if (symptom) {
       symptom->status = fd::fault_status::kCleared;
-      audit_transition(kTransitionCleared, *symptom, "clear_service", clock_.now_ns());
+      audit_transition(kTransitionCleared, *symptom, audit_source, clock_.now_ns());
     }
     logf(log_, LogLevel::kDebug, logger, "Auto-cleared symptom: %s (root cause: %s)", symptom_code.c_str(),
-         code.c_str());
+         root.fault_code.c_str());
     // Also cleanup rosbag for auto-cleared records
     hooks_.on_cleared(symptom_id);
-    auto_cleared_codes.push_back(symptom_code);
-    if (auto_cleared) {
-      auto_cleared->push_back(symptom_id);
+    cleared_codes.push_back(symptom_code);
+    if (cleared_ids) {
+      cleared_ids->push_back(symptom_id);
     }
   }
+
+  return symptom_error;
+}
+
+void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
+                                      const std::vector<FaultId> & symptoms, int64_t cleared_at_ns, bool late,
+                                      ClearOutcome & outcome, std::vector<FaultId> * auto_cleared) {
+  const std::string & logger = config_.logger_name;
+  const std::string & code = id.fault_code;
+
+  // Evict cooldown tracking for the cleared record
+  last_capture_times_.erase(id);
+
+  // Auto-clear correlated symptoms. A storage error stops the loop; the clears committed so far are announced and
+  // listed. A symptom clear of unknown outcome is queued like a ClearFault and is not listed in this clear's event.
+  std::vector<std::string> auto_cleared_codes;
+  const std::string symptom_error = clear_symptoms(id, symptoms, "clear_service", auto_cleared_codes, auto_cleared);
 
   outcome.auto_cleared_codes = auto_cleared_codes;
   if (auto_cleared_codes.empty()) {

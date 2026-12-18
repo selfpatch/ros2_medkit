@@ -395,6 +395,11 @@ class FaultManagerCore {
   void announce_queued_writes_locked();
   /// Decides one queued report from @p fault, its fault as read now.
   void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault);
+  /// Clears the correlated @p symptoms of the record @p root that ended, each read before its own commit and
+  /// audited with @p audit_source. A storage error stops the loop and is returned; the symptoms cleared before it
+  /// are in @p cleared_codes (and @p cleared_ids when set). An empty return means every symptom was cleared.
+  std::string clear_symptoms(const FaultId & root, const std::vector<FaultId> & symptoms, const char * audit_source,
+                             std::vector<std::string> & cleared_codes, std::vector<FaultId> * cleared_ids);
   /// Clears the correlated @p symptoms of the cleared record @p id, then publishes the event and the audit
   /// records. @p fault is the record as read before the clear; no event without it. A @p late clear's event and
   /// audit record carry @p cleared_at_ns, a direct one's the time now. A storage error stops the symptom loop;
