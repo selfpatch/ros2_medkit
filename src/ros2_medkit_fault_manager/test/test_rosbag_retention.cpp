@@ -1657,11 +1657,15 @@ TEST_F(RosbagRetentionStore, RecoveryWaitsForJournalLeaseAndRechecksItsName) {
   if (child == 0) {
     ::close(state_pipe[0]);
     const char ready = 'r';
-    static_cast<void>(::write(state_pipe[1], &ready, 1));
+    if (::write(state_pipe[1], &ready, 1) != 1) {
+      ::_exit(3);
+    }
     RetentionWorker recovery(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
     const bool recovered = recovery.recover_unstored(dir_.string());
     const char finished = 'f';
-    static_cast<void>(::write(state_pipe[1], &finished, 1));
+    if (::write(state_pipe[1], &finished, 1) != 1) {
+      ::_exit(4);
+    }
     ::close(state_pipe[1]);
     ::_exit(recovered ? 0 : 2);
   }

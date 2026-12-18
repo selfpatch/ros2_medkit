@@ -668,6 +668,18 @@ void remove_unstored_journal(const std::string & path, const std::string & expec
   }
   for (const auto & marker : candidates) {
     try {
+      // A fresh process normally has no private fallback directory. Its
+      // absence means this candidate has no marker; the adjacent parent is
+      // still opened below so a displaced recording fails closed.
+      if (marker.parent_path() == fallback_journal_root()) {
+        std::error_code root_error;
+        if (!std::filesystem::exists(marker.parent_path(), root_error)) {
+          if (root_error) {
+            throw std::system_error(root_error);
+          }
+          continue;
+        }
+      }
       const StorageDirectory parent(marker.parent_path());
       File sync_dir(::openat(parent.fd(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
       check(::flock(sync_dir.fd(), LOCK_EX));
