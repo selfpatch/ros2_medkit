@@ -3716,10 +3716,13 @@ TEST_F(RosbagRetentionStore, JournalOwnerInitializesOnceDuringConcurrentFinaliza
     return worker.prepare_journal_owner();
   });
   const bool entered = storage.wait_entered();
+  std::promise<void> finalizing_started;
+  auto finalizing_started_future = finalizing_started.get_future();
   auto finalizing = std::async(std::launch::async, [&]() {
+    finalizing_started.set_value();
     RetentionWorkerTestAccess::finish_removal(worker, {path, pending.recording_id, RemovalReason::kRetry, progress});
   });
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(finalizing_started_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   storage.release();
   EXPECT_TRUE(entered);
   EXPECT_TRUE(preparing.get());

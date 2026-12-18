@@ -86,6 +86,15 @@ def generate_test_description():
 
 class TestRosbagStorageAvailability(RetentionCase):
 
+    def wait_retention_passes(self, fm, count):
+        """Observe completed retention timer passes before asserting stable state."""
+        since = fm.mark()
+        for _ in range(count):
+            seen, index = fm.wait_line_at(r'Retention config fault pass: ', since=since,
+                                          timeout=30 * SCALE)
+            self.assertIsNotNone(seen, fm.output()[-3000:])
+            since = index + 1
+
     def assert_hidden_from_fault_and_snapshots(self, code):
         detail = self.client.get_fault(code)
         self.assertTrue(detail.success, detail.error_message)
@@ -1380,6 +1389,7 @@ class TestRosbagStorageAvailability(RetentionCase):
                     "SELECT file_path FROM rosbag_files WHERE fault_code = 'FRESH'").fetchone()
             self.assertIsNotNone(fresh)
             self.assertTrue(os.path.isdir(fresh[0]))
+            recovery_mark = fm.mark()
             sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
 
             def publication_verified():
@@ -1391,7 +1401,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             verification_timeout = (RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE
             verified = poll(publication_verified, timeout=verification_timeout)
             self.assertTrue(verified, fm.output()[-3000:])
-            time.sleep(2 * RETENTION_TIMER_SEC * SCALE)
+            self.assertIsNotNone(fm.wait_line('Retention config fault timer cancelled',
+                                              since=recovery_mark), fm.output()[-3000:])
             self.assertEqual(sorted(self.stored_rows()), sorted(old_rows + [('FRESH', fresh[0])]))
             self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
             self.assertEqual(store_markers(self.storage), [])
@@ -1413,7 +1424,7 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertIsNotNone(fm.wait_line('awaits metadata publication retry', since=mark),
                                  fm.output()[-3000:])
             self.assertEqual(len(self.row_paths('FRESH')), 1)
-            time.sleep(2 * RETENTION_TIMER_SEC * SCALE)
+            self.wait_retention_passes(fm, 2)
             mark = fm.mark()
             self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
             self.assertTrue(self.client.report('NEXT').accepted)
@@ -1501,7 +1512,7 @@ class TestRosbagStorageAvailability(RetentionCase):
                 served = self.client.get_rosbag('HEALTHY')
                 self.assertTrue(served.success, served.error_message)
                 self.assertEqual(served.file_path, healthy)
-                time.sleep(3 * RETENTION_TIMER_SEC * SCALE)
+                self.wait_retention_passes(fm, 3)
                 self.assertEqual(self.storage_fault_statuses(), [])
                 self.assertEqual(self.row_paths('DISPLACED'), [displaced])
                 self.assertEqual(pathlib.Path(displaced, 'sentinel').read_bytes(), b'replacement')
@@ -1541,7 +1552,7 @@ class TestRosbagStorageAvailability(RetentionCase):
                 self.assertTrue(served.success, served.error_message)
                 self.assertEqual(served.file_path, healthy)
                 self.wait_storage_fault('CLEARED')
-                time.sleep(3 * RETENTION_TIMER_SEC * SCALE)
+                self.wait_retention_passes(fm, 3)
                 self.assertEqual(self.row_paths('DISPLACED'), [displaced])
                 shutil.rmtree(displaced)
                 os.rename(original, displaced)
@@ -1622,17 +1633,19 @@ class TestRosbagStorageAvailability(RetentionCase):
             with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
                 self.assertFalse(self.client.get_rosbag('DISPLACED').success)
                 self.assertTrue(self.client.get_rosbag('HIGH').success)
-                time.sleep(3 * RETENTION_TIMER_SEC * SCALE)
+                self.wait_retention_passes(fm, 3)
                 self.assertEqual(self.row_paths('DISPLACED'), [displaced])
                 staged = capacity + '.new'
                 pathlib.Path(staged).write_text(f'{FLOOR_MB * MIB}\n')
                 os.replace(staged, capacity)
+                restored_mark = fm.mark()
                 shutil.rmtree(displaced)
                 os.rename(original, displaced)
                 restored = True
                 self.assertTrue(poll(lambda: not self.row_paths('DISPLACED'), timeout=30),
                                 fm.output()[-3000:])
-                time.sleep(2 * RETENTION_TIMER_SEC * SCALE)
+                self.assertIsNotNone(fm.wait_line('Retention config fault timer cancelled',
+                                                  since=restored_mark), fm.output()[-3000:])
                 self.assertEqual(self.row_paths('HIGH'), [high], fm.output()[-3000:])
                 self.assertTrue(os.path.isdir(high))
                 self.assertTrue(self.client.get_rosbag('HIGH').success)
