@@ -14,24 +14,15 @@
 
 #include "ros2_medkit_gateway/trigger_fault_subscriber.hpp"
 
-#include <utility>
-
 #include "ros2_medkit_gateway/fault_manager_paths.hpp"
 
 namespace ros2_medkit_gateway {
 
-TriggerFaultSubscriber::TriggerFaultSubscriber(rclcpp::Node * node, ResourceChangeNotifier & notifier)
-  : source_(*node, build_fault_manager_events_topic(node)), feed_(source_, notifier) {
+TriggerFaultSubscriber::TriggerFaultSubscriber(rclcpp::Node * node, ResourceChangeNotifier & notifier,
+                                               const ThreadSafeEntityCache & cache)
+  : source_(*node, build_fault_manager_events_topic(node)), feed_(source_, notifier, cache) {
   RCLCPP_INFO(node->get_logger(), "TriggerFaultSubscriber initialized, subscribed to %s",
               build_fault_manager_events_topic(node).c_str());
-}
-
-void TriggerFaultSubscriber::set_node_to_entity_resolver(NodeToEntityFn resolver) {
-  feed_.set_node_to_entity_resolver(std::move(resolver));
-}
-
-void TriggerFaultSubscriber::set_entity_types_resolver(EntityTypesFn entity_types) {
-  feed_.set_entity_types_resolver(std::move(entity_types));
 }
 
 }  // namespace ros2_medkit_gateway

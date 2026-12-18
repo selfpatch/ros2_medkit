@@ -14,9 +14,6 @@
 
 #pragma once
 
-#include <functional>
-#include <string>
-
 #include "rclcpp/rclcpp.hpp"
 #include "ros2_medkit_gateway/core/faults/trigger_fault_feed.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
@@ -38,23 +35,9 @@ class TriggerFaultSubscriber {
    * @brief Construct the subscriber.
    * @param node ROS 2 node for creating the subscription (caller manages lifetime)
    * @param notifier ResourceChangeNotifier to forward events to
+   * @param cache Entity cache used to resolve reporting sources. Must outlive this subscriber.
    */
-  TriggerFaultSubscriber(rclcpp::Node * node, ResourceChangeNotifier & notifier);
-
-  /// Callback to resolve ROS node FQN to manifest entity ID.
-  /// Returns manifest entity ID, or empty string if not resolvable.
-  using NodeToEntityFn = TriggerFaultFeed::NodeToEntityFn;
-
-  /// Set the node-to-entity resolver for manifest entity ID lookup.
-  /// Write-once: call it before the ROS executor starts spinning.
-  void set_node_to_entity_resolver(NodeToEntityFn resolver);
-
-  /// The entity types a fault under a bare id is a change of.
-  using EntityTypesFn = TriggerFaultFeed::EntityTypesFn;
-
-  /// Set the lookup of the entity types that hold a bare reporting id.
-  /// Write-once: call it before the ROS executor starts spinning.
-  void set_entity_types_resolver(EntityTypesFn entity_types);
+  TriggerFaultSubscriber(rclcpp::Node * node, ResourceChangeNotifier & notifier, const ThreadSafeEntityCache & cache);
 
   ~TriggerFaultSubscriber() = default;
   TriggerFaultSubscriber(const TriggerFaultSubscriber &) = delete;
