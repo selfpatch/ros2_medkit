@@ -489,7 +489,9 @@ std::filesystem::path recording_path(const std::string & path) {
 }
 
 std::string capture_root_key(const std::filesystem::path & path) {
-  return std::filesystem::absolute(path.empty() ? std::filesystem::path(".") : path).lexically_normal().string();
+  // Resolve every component in the kernel's order: a symlink before ".." can
+  // lead to a different parent than a lexical collapse would choose.
+  return std::filesystem::weakly_canonical(path.empty() ? std::filesystem::path(".") : path).string();
 }
 
 bool same_recording_path(const std::string & stored, const std::string & scanned) {
@@ -892,6 +894,24 @@ bool RetentionWorker::matches_remembered_directory(const std::string & path) con
   }
 }
 
+std::optional<bool> RetentionWorker::remembered_parent_matches(const std::string & path) const {
+  std::string expected;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto known = live_directories_.find(path);
+    if (known == live_directories_.end()) {
+      return std::nullopt;
+    }
+    expected = known->second;
+  }
+  try {
+    const StorageDirectory parent(recording_path(path).parent_path());
+    return expected.rfind(directory_id(parent.fd()) + "/", 0) == 0;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
 void RetentionWorker::set_capture_root_authoritative(bool authoritative) {
   std::lock_guard<std::mutex> lock(mutex_);
   capture_root_authoritative_ = authoritative;
@@ -901,7 +921,7 @@ bool RetentionWorker::has_displaced_capture(const std::string & storage_root) {
   std::optional<std::string> current_parent;
   const auto root_path = capture_root_key(recording_path(storage_root));
   try {
-    const StorageDirectory parent(root_path);
+    const StorageDirectory parent(recording_path(storage_root));
     current_parent = directory_id(parent.fd());
   } catch (const std::exception &) {
     // The old root can be temporarily absent. Its writer and pending identities
@@ -1118,25 +1138,6 @@ bool RetentionWorker::journal_unstored_locked(const RosbagFileInfo & row, int & 
                row.file_path.c_str(), e.what());
     return false;
   }
-}
-
-RetentionWorker::UnstoredDiscardResult RetentionWorker::journal_and_discard_unstored(const RosbagFileInfo & row) {
-  std::lock_guard<std::mutex> journal_lock(journal_mutex_);
-  int held_fd = -1;
-  if (!journal_unstored_locked(row, held_fd)) {
-    return UnstoredDiscardResult::kJournalFailed;
-  }
-  File journal_lease(held_fd);
-  if (!discard_recording_locked(row.file_path)) {
-    return UnstoredDiscardResult::kDiscardFailed;
-  }
-  try {
-    remove_unstored_journal(row.file_path);
-  } catch (const std::exception & e) {
-    core::logf(log_sink_, core::LogLevel::kWarn, logger_name_, "Cannot clear unstored recording journal '%s': %s",
-               row.file_path.c_str(), e.what());
-  }
-  return UnstoredDiscardResult::kRemoved;
 }
 
 RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(const RosbagFileInfo & row,

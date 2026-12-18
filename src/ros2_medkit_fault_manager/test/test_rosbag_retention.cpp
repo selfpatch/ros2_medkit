@@ -2068,6 +2068,25 @@ TEST_F(RosbagRetentionStore, RelativeCaptureRootStillProtectsTheOpenedVolume) {
   EXPECT_FALSE(worker.has_displaced_capture(root.string()));
 }
 
+TEST_F(RosbagRetentionStore, CaptureRootFollowsSymlinkBeforeDotDot) {
+  namespace fs = std::filesystem;
+  InMemoryFaultStorage storage;
+  fs::create_directories(dir_ / "actual/child");
+  fs::create_directory_symlink(dir_ / "actual/child", dir_ / "link");
+  const auto root = dir_ / "link/../bags";
+  fs::create_directory(root);
+  const auto path = (root / "opened").string();
+  fs::create_directory(path);
+  fs::create_directory(dir_ / "bags");
+  std::ofstream(dir_ / "bags/foreign") << "keep";
+  RetentionWorker worker(test_log_sink(), kLogger, RetentionWorker::Mode::kInline, &storage);
+  worker.remember_directory(path, true);
+  EXPECT_FALSE(worker.has_displaced_capture(root.string()));
+  EXPECT_EQ(worker.discard_unstored_recording(unstored_row(path, "LINK"), RemovalReason::kRetry),
+            RetentionWorker::UnstoredRemoval::kRemoved);
+  EXPECT_TRUE(fs::exists(dir_ / "bags/foreign"));
+}
+
 TEST_F(RosbagRetentionStore, UncertainPendingCommitHasRestartRecoveryOwner) {
   for (const bool committed : {false, true}) {
     UncertainPendingStorage storage;

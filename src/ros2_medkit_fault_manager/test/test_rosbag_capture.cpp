@@ -64,6 +64,7 @@ using ros2_medkit_fault_manager::RosbagApplyResult;
 using ros2_medkit_fault_manager::RosbagCapture;
 using ros2_medkit_fault_manager::RosbagChangeSet;
 using ros2_medkit_fault_manager::RosbagConfig;
+using ros2_medkit_fault_manager::RosbagFileInfo;
 using ros2_medkit_fault_manager::SnapshotConfig;
 using ros2_medkit_fault_manager::core::RosbagRetention;
 using ros2_medkit_fault_manager::core::RosbagRetentionLimits;
@@ -1506,7 +1507,7 @@ class GatedMetadataStorage : public InMemoryFaultStorage {
       gate_cv.wait_for(lock, std::chrono::seconds(30), [this]() {
         return released;
       });
-      if (fail_on_release) {
+      if (fail_on_release && (!fail_live_only || !changes.insert.empty())) {
         throw std::runtime_error("metadata store unavailable");
       }
     }
@@ -1531,6 +1532,7 @@ class GatedMetadataStorage : public InMemoryFaultStorage {
   bool entered = false;
   bool released = false;
   bool fail_on_release = false;
+  bool fail_live_only = false;
   std::string bag_path;
 };
 
@@ -2033,6 +2035,70 @@ TEST_F(RosbagCaptureIntegrationTest, FailedStoreDoesNotUnlinkAReplacementDirecto
   capture.wait_for_stored_recordings();
   EXPECT_TRUE(std::filesystem::exists(sentinel)) << "failed metadata cleanup removed a replacement directory";
   EXPECT_FALSE(gated.get_rosbag_file("STORE_RACE").has_value());
+  capture.stop();
+}
+
+TEST_F(RosbagCaptureIntegrationTest, FailedLiveStoreWithBlockedJournalKeepsPendingAcrossRestart) {
+  GatedMetadataStorage gated;
+  gated.fail_on_release = true;
+  gated.fail_live_only = true;
+  auto config = create_rosbag_config();
+  config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), &gated, config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/failed_store_journal_probe");
+  capture.on_fault_confirmed("STORE_JOURNAL_DENIED");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!gated.wait_entered(std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline) {
+    spin_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(gated.wait_entered(std::chrono::seconds(5)));
+  std::string bag_path;
+  {
+    std::lock_guard<std::mutex> lock(gated.gate_mutex);
+    bag_path = gated.bag_path;
+  }
+  const auto marker = bag_path + RetentionWorker::kUnstoredJournalSuffix;
+  std::filesystem::create_directory(marker);
+  gated.release();
+  capture.wait_for_stored_recordings();
+  EXPECT_FALSE(gated.get_rosbag_file("STORE_JOURNAL_DENIED").has_value());
+  const auto pending = gated.get_pending_rosbag_removals();
+  ASSERT_EQ(pending.size(), 1u);
+  EXPECT_EQ(pending.front().file_path, bag_path);
+  EXPECT_FALSE(pending.front().removal_progress.empty());
+  capture.stop();
+  std::filesystem::remove(marker);
+  RetentionWorker restarted(test_log_sink(), "test_rosbag_capture", RetentionWorker::Mode::kInline, &gated);
+  EXPECT_TRUE(restarted.remove_recording({bag_path, pending.front().recording_id,
+                                          ros2_medkit_fault_manager::core::RemovalReason::kRetry,
+                                          pending.front().removal_progress}));
+  EXPECT_TRUE(gated.get_pending_rosbag_removals().empty());
+  EXPECT_FALSE(std::filesystem::exists(bag_path));
+}
+
+TEST_F(RosbagCaptureIntegrationTest, NormalCaptureFollowsSymlinkBeforeDotDot) {
+  namespace fs = std::filesystem;
+  fs::create_directories(temp_dir_ / "actual/child");
+  fs::create_directory_symlink(temp_dir_ / "actual/child", temp_dir_ / "link");
+  const auto storage_root = temp_dir_ / "link/../bags";
+  fs::create_directory(storage_root);
+  fs::create_directory(temp_dir_ / "bags");
+  std::ofstream(temp_dir_ / "bags/foreign") << "keep";
+  auto config = create_rosbag_config();
+  config.storage_path = storage_root.string();
+  config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), config, create_snapshot_config());
+  capture.start();
+  fill_buffer("/symlink_dotdot_probe");
+  capture.on_fault_confirmed("LINK_DOTDOT");
+  spin_for(std::chrono::milliseconds(900));
+  capture.wait_for_stored_recordings();
+  const auto row = storage_->get_rosbag_file("LINK_DOTDOT");
+  ASSERT_TRUE(row.has_value());
+  EXPECT_TRUE(fs::exists(row->file_path));
+  EXPECT_TRUE(fs::exists(temp_dir_ / "actual/bags" / fs::path(row->file_path).filename()));
+  EXPECT_TRUE(fs::exists(temp_dir_ / "bags/foreign"));
   capture.stop();
 }
 
@@ -4580,4 +4646,59 @@ TEST(RosbagCapture, FloorPassWarnsOnceWhenTheStepFails) {
   rclcpp::shutdown();
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+TEST(RosbagCapture, FloorPassKeepsDisplacedBoundRecordingCharged) {
+  rclcpp::init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("floor_displaced_node");
+  InMemoryFaultStorage storage;
+  const auto base = std::filesystem::temp_directory_path() / ("floor_displaced_" + std::to_string(::getpid()));
+  const auto root = base / "bags";
+  const auto hidden = base / "old_bags";
+  const auto bag = root / "fault_FLOOR_HIDDEN_1";
+  std::filesystem::create_directories(bag);
+  std::ofstream(bag / "data.mcap") << "payload";
+  RosbagFileInfo row;
+  row.fault_code = "FLOOR_HIDDEN";
+  row.recording_id = ros2_medkit_fault_manager::rosbag_recording_id(bag.string());
+  row.file_path = bag.string();
+  row.format = "mcap";
+  row.size_bytes = 7;
+  row.created_at_ns = 1;
+  seed_rosbag_rows(storage, {row});
+
+  RosbagConfig config;
+  config.enabled = false;
+  config.storage_path = root.string();
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "test_rosbag_capture",
+                                                  RetentionWorker::Mode::kInline, &storage);
+  worker->remember_directory(bag.string(), true);
+  auto retention =
+      std::make_shared<RosbagRetention>(storage, RosbagRetentionLimits{}, test_log_sink(), "test_rosbag_capture");
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["min_free_disk_mb"] = int64_t{1} << 40;
+  auto parsed = ros2_medkit_fault_manager::core::RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  retention->set_policy(ros2_medkit_fault_manager::core::RetentionMode::kConfigured,
+                        std::make_shared<const ros2_medkit_fault_manager::core::RetentionPolicy>(*parsed.policy));
+  {
+    RosbagCapture capture(node.get(), &storage, config, SnapshotConfig{}, retention, worker);
+    std::filesystem::rename(root, hidden);
+    std::filesystem::create_directory(root);
+    worker->post("floor", [&capture]() {
+      capture.run_floor_pass("", 0);
+    });
+    const auto pending = storage.get_pending_rosbag_removals();
+    EXPECT_EQ(pending.size(), 1u) << "the bare mount made the original bag look genuinely absent";
+    EXPECT_FALSE(storage.get_rosbag_file("FLOOR_HIDDEN").has_value());
+    std::filesystem::remove(root);
+    std::filesystem::rename(hidden, root);
+    worker->retry_removals();
+    EXPECT_TRUE(storage.get_pending_rosbag_removals().empty());
+    EXPECT_FALSE(std::filesystem::exists(bag));
+  }
+  node.reset();
+  rclcpp::shutdown();
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
 }

@@ -88,6 +88,9 @@ class RetentionWorker {
   bool has_remembered_directory(const std::string & path) const;
   /// True only when the public name still resolves to the directory bound when the writer opened it.
   bool matches_remembered_directory(const std::string & path) const;
+  /// Whether a remembered recording still has the parent directory where it was first observed.
+  /// An unknown path has no saved identity and returns nullopt.
+  std::optional<bool> remembered_parent_matches(const std::string & path) const;
   /// A capture on a root already known unavailable at startup cannot claim it as the original volume.
   void set_capture_root_authoritative(bool authoritative);
   /// A captured directory under this root is currently hidden by a different parent directory.
@@ -96,10 +99,6 @@ class RetentionWorker {
   /// A newer registration at the same path survives a delayed stale cleanup.
   void forget_directory(const std::string & path);
 
-  enum class UnstoredDiscardResult { kJournalFailed, kDiscardFailed, kRemoved };
-  /// Keep the journal and directory handoff exclusive of recovery, including
-  /// recovery in another process using the same storage root.
-  UnstoredDiscardResult journal_and_discard_unstored(const RosbagFileInfo & row);
   enum class UnstoredRemoval { kRemoved, kPending, kInDoubt };
   /// Stage an unserved bag as charged pending before removing it. If storage
   /// definitely rejects the stage, publish a restart journal before deletion.

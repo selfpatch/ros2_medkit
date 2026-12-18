@@ -1982,14 +1982,14 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
     // be able to evict it.
-    const auto discard = retention_worker_->journal_and_discard_unstored(pending_row);
-    if (discard == RetentionWorker::UnstoredDiscardResult::kJournalFailed) {
+    const auto discard = retention_worker_->discard_unstored_recording(pending_row, core::RemovalReason::kRetry);
+    if (discard == RetentionWorker::UnstoredRemoval::kInDoubt) {
       RCLCPP_WARN(node_->get_logger(),
-                  "Failed to store rosbag metadata for '%s' (%s); discard journal could not be "
-                  "saved, so the directory is preserved",
+                  "Failed to store rosbag metadata for '%s' (%s); a durable cleanup owner could not be "
+                  "confirmed, so the directory is preserved",
                   bag_path.c_str(), outcome.error.c_str());
-    } else if (discard == RetentionWorker::UnstoredDiscardResult::kDiscardFailed) {
-      RCLCPP_WARN(node_->get_logger(), "Failed to store rosbag metadata for '%s' (%s); the bag awaits journal recovery",
+    } else if (discard == RetentionWorker::UnstoredRemoval::kPending) {
+      RCLCPP_WARN(node_->get_logger(), "Failed to store rosbag metadata for '%s' (%s); the bag awaits removal retry",
                   bag_path.c_str(), outcome.error.c_str());
     } else {
       RCLCPP_WARN(node_->get_logger(),
@@ -2069,8 +2069,15 @@ void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
     struct stat recording {};
     if (::lstat(row.file_path.c_str(), &recording) != 0) {
       // After another error (EACCES, ELOOP, EIO) the directory may exist: its rows stay.
-      if (errno == ENOENT || errno == ENOTDIR) {
-        scope.missing_paths.insert(row.file_path);
+      const int lookup_error = errno;
+      if (lookup_error == ENOENT || lookup_error == ENOTDIR) {
+        const auto same_parent = retention_worker_->remembered_parent_matches(row.file_path);
+        if (!same_parent || *same_parent) {
+          scope.missing_paths.insert(row.file_path);
+        }
+        // A replaced parent makes the old bag invisible at the public name.
+        // Keep it eligible for a bound pending removal instead of deleting its
+        // row as stale metadata.
       } else {
         scope.unremovable_paths.insert(row.file_path);
       }

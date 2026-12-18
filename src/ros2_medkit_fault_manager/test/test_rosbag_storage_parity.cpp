@@ -44,9 +44,12 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "retention_worker_test_access.hpp"
+#include "ros2_medkit_fault_manager/core/retention_policy.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/retention_worker.hpp"
+#include "ros2_medkit_fault_manager/rosbag_capture.hpp"
+#include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
 #ifdef POSTGRES_SUPPORT
 #include "ros2_medkit_fault_manager/postgres_fault_storage.hpp"
@@ -327,6 +330,62 @@ TYPED_TEST(RosbagRetentionParityTest, StagedMissingJournalAllowsUnrelatedWork) {
   EXPECT_TRUE(restarted.recover_unstored(this->dir_.string()));
   restarted.retry_removals();
   EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+}
+
+TYPED_TEST(RosbagRetentionParityTest, FreeSpacePassKeepsDisplacedBagChargedAcrossRestart) {
+  namespace fs = std::filesystem;
+  rclcpp::init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("parity_displaced_floor");
+  const auto root = this->dir_ / "bags";
+  const auto hidden = this->dir_ / "old_bags";
+  const auto bag_path = root / "fault_DISPLACED_1";
+  fs::create_directories(bag_path);
+  std::ofstream(bag_path / "data.mcap") << "payload";
+  RosbagFileInfo bag;
+  bag.fault_code = "DISPLACED";
+  bag.file_path = bag_path.string();
+  bag.recording_id = rosbag_recording_id(bag.file_path);
+  bag.format = "mcap";
+  bag.size_bytes = 7;
+  bag.created_at_ns = 1;
+  seed_rosbag_rows(*this->storage_, {bag});
+
+  auto worker = std::make_shared<RetentionWorker>(test_log_sink(), "rosbag_retention_parity",
+                                                  RetentionWorker::Mode::kInline, this->storage_.get());
+  worker->remember_directory(bag.file_path, true);
+  auto retention = std::make_shared<RosbagRetention>(*this->storage_, RosbagRetentionLimits{}, test_log_sink(),
+                                                     "rosbag_retention_parity");
+  ros2_medkit_fault_manager::core::FlatParams params;
+  params["min_free_disk_mb"] = int64_t{1} << 40;
+  auto parsed = ros2_medkit_fault_manager::core::RetentionPolicy::parse(params);
+  EXPECT_TRUE(parsed.errors.empty());
+  retention->set_policy(ros2_medkit_fault_manager::core::RetentionMode::kConfigured,
+                        std::make_shared<const ros2_medkit_fault_manager::core::RetentionPolicy>(*parsed.policy));
+  ros2_medkit_fault_manager::RosbagConfig config;
+  config.enabled = false;
+  config.storage_path = root.string();
+  {
+    ros2_medkit_fault_manager::RosbagCapture capture(node.get(), this->storage_.get(), config,
+                                                     ros2_medkit_fault_manager::SnapshotConfig{}, retention, worker);
+    fs::rename(root, hidden);
+    fs::create_directory(root);
+    EXPECT_TRUE(capture.run_floor_pass("", 0));
+  }
+  const auto pending = this->storage_->get_pending_rosbag_removals();
+  EXPECT_EQ(pending.size(), 1u);
+  fs::remove(root);
+  fs::rename(hidden, root);
+  worker.reset();
+  RetentionWorker restarted(test_log_sink(), "rosbag_retention_parity", RetentionWorker::Mode::kInline,
+                            this->storage_.get());
+  if (!pending.empty()) {
+    EXPECT_TRUE(restarted.remove_recording(
+        {bag.file_path, bag.recording_id, RemovalReason::kRetry, pending.front().removal_progress}));
+  }
+  EXPECT_TRUE(this->storage_->get_pending_rosbag_removals().empty());
+  EXPECT_FALSE(fs::exists(bag_path));
+  node.reset();
+  rclcpp::shutdown();
 }
 
 TYPED_TEST(RosbagRetentionParityTest, RecordingIdIsTheBasenameOfEveryStoredRow) {

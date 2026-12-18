@@ -636,6 +636,9 @@ class TestRosbagStorageAvailability(RetentionCase):
                 if legacy:
                     self.make_legacy(self.storage)
                 self.unmount()
+                with self.fm_run() as first_restart:
+                    self.assert_started_unavailable(first_restart, [('ONLY', path)])
+                    self.assertEqual(self.row_paths('ONLY'), [path])
                 with self.fm_run() as fm:
                     self.assert_started_unavailable(fm, [('ONLY', path)])
                     self.mount()

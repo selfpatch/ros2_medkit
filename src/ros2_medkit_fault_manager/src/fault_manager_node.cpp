@@ -1881,13 +1881,11 @@ void FaultManagerNode::recheck_store_marker() {
   std::string error;
   // A legacy store may have only pending recordings. They never reach the
   // public listing or download loop, but can still prove that the disk returned.
-  if (!unavailable_store_id_ || unavailable_store_id_new_) {
-    for (const auto & recording : startup_removals_) {
-      if (unavailable_paths_.count(recording.path) != 0 &&
-          RetentionWorker::pending_directory_found(recording.path, recording.removal_progress)) {
-        recorded_directory_found(recording.path);
-        return;
-      }
+  for (const auto & recording : startup_removals_) {
+    if (unavailable_paths_.count(recording.path) != 0 &&
+        RetentionWorker::pending_directory_found(recording.path, recording.removal_progress)) {
+      recorded_directory_found(recording.path);
+      return;
     }
   }
   if (!unavailable_store_id_) {
@@ -1901,8 +1899,16 @@ void FaultManagerNode::recheck_store_marker() {
 }
 
 void FaultManagerNode::recorded_directory_found(const std::string & path) {
-  if (!storage_unavailable_ || (unavailable_store_id_ && !unavailable_store_id_new_) ||
-      unavailable_paths_.count(path) == 0) {
+  if (!storage_unavailable_ || unavailable_paths_.count(path) == 0) {
+    return;
+  }
+  if (unavailable_store_id_ && !unavailable_store_id_new_ &&
+      std::none_of(startup_removals_.begin(), startup_removals_.end(), [&](const core::FreedRecording & pending) {
+        return pending.path == path && RetentionWorker::pending_directory_found(path, pending.removal_progress);
+      })) {
+    // An established marker is still required for ordinary live rows. Only a
+    // saved pending identity from before this unavailable startup may prove
+    // that the original volume returned without that marker.
     return;
   }
   const auto store_id = unavailable_store_id_;
