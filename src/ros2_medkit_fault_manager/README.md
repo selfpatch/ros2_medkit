@@ -17,8 +17,8 @@ source that reported it, and a clear ends the whole record. A code listed with `
 severity, timestamps, freeze frame, snapshots, near-miss series and rosbag links, and is cleared and
 healed on its own. `ReportFault` refuses `*` as a `source_id`.
 
-The services that act on a single record (`~/clear_fault`, `~/get_fault`) carry a `source_id`
-request field. It names the record it owns (`*` for a shared
+The services that act on a single record (`~/clear_fault`, `~/get_fault`, `~/get_snapshots`,
+`~/get_rosbag`) carry a `source_id` request field. It names the record it owns (`*` for a shared
 one). When no record has that owner, it names the record that source reports into, so a client that
 knows only a reporting source still reaches the shared record of a default code. Leaving it empty is
 unscoped and applies to the one record of the `fault_code` that is not CLEARED. With several active
@@ -164,8 +164,8 @@ That single-writer property also shapes what each fault of a burst gets. Nothing
 | `snapshots.max_message_size`          | int      | `65536`         | Maximum message size in bytes (larger messages skipped)                                                                    |
 | `snapshots.default_topics`            | string[] | `[]`            | Topics to capture for all faults                                                                                           |
 | `snapshots.config_file`               | string   | `""`            | Path to YAML config for `fault_specific` and `patterns`                                                                    |
-| `snapshots.recapture_cooldown_sec`    | double   | `60.0`          | Min seconds between captures for the same fault code.                                                                      |
-| `snapshots.max_per_fault`             | int      | `10`            | Max snapshots retained per fault.                                                                                          |
+| `snapshots.recapture_cooldown_sec`    | double   | `60.0`          | Min seconds between captures for the same fault record. Per-source records of one code confirming while its capture is queued or running share that capture. |
+| `snapshots.max_per_fault`             | int      | `10`            | Max snapshots retained per fault record.                                                                                   |
 | `snapshots.capture_pool_size`         | int      | `2`             | Max concurrent capture threads under a fault storm (>= 1). Parallelizes snapshot capture only; rosbag stays single-writer. |
 | `snapshots.capture_queue_depth`       | int      | `16`            | Max pending captures before the full-queue policy applies (>= 1).                                                          |
 | `snapshots.capture_queue_full_policy` | string   | `reject_newest` | Drop of a full queue among the lowest priorities: `reject_newest` (the newest) or `drop_oldest` (the oldest).              |
@@ -208,7 +208,10 @@ whichever is configured, if its plugin is unavailable at startup the FaultManage
 logs a warning naming the missing package and falls back to the other one
 automatically, disabling capture only if neither loads. Both `rosbag2_storage_mcap`
 and `rosbag2_storage_default_plugins` (which carries the sqlite3 plugin) are runtime
-dependencies of this package, so a normal install pulls in both backends. See
+dependencies of this package, so a normal install pulls in both backends. The ring
+buffer keeps `duration_sec` of history measured on the steady clock, so a wall-clock
+step (NTP, a VM host sync) neither empties it nor keeps a message past the window; the
+bag still records each message's wall-clock receipt time. See
 `docs/config/fault-manager.rst` and `docs/tutorials/snapshots.rst` for the full
 parameter list and recording lifecycle.
 
@@ -257,7 +260,7 @@ while no recording is stored is not detected.
 `max_bags` cap, `keep_first`, `on_healed` and `on_cleared` (`keep` or `delete`) and `max_age_sec` (`active`,
 `healed`, `cleared`) per fault, from four levels: fault code, the first matching pattern of
 `pattern_order`, severity, defaults. They are read at startup and validated, and each one given at startup can be
-changed while the node runs (see below). Each fault code keeps at most its
+changed while the node runs (see below). Each fault record keeps at most its
 rule's `max_bags` recordings (`max_bags_per_fault` when no level sets it, `0` = no cap); with `keep_first` and a
 `max_bags` of 2 or more the first recording stays and the second oldest goes. "First" is the oldest recording of
 the fault code still stored. A heal deletes a fault's recordings with `on_healed: delete` (default `keep`; HEALED
@@ -477,7 +480,7 @@ depend on the retention configuration.
 
 ## Advanced: Tamper-Evident Audit Log
 
-An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a fault reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row with source `auto_heal`, so the fault's END is in the timeline and is not confused with a manual `cleared`. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack); there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop, and a client delete of a recording as one `rosbag_deleted` row per linked fault, with the fault's status at the delete, source `delete_rosbag` and description `rosbag <recording_id> deleted`. It is **off by default** because it adds a write and storage cost per transition.
+An optional append-only, hash-chained audit log records every fault state transition (`occurred`, `confirmed`, `healed`, `cleared`) so the fault history is independently verifiable. Auto-recovery (a record reaching the healing threshold via PASSED events) is recorded as a distinct `healed` row, so the record's END is in the timeline and is not confused with a manual `cleared`. The `source` of a row says what drove it: the reporting source for a row a report drove (`occurred`, `confirmed`), and the mechanism for an automatic one - `auto_confirm_timer` (time-based confirmation), `auto_heal` (healing threshold reached), `startup_reclassify` (a stale HEALED record turned CLEARED at start), `clear_service` (an operator clear) and `correlation_auto_clear` (a symptom cleared with its root cause). The `owner` of a row is the owner of a per-source record, and empty for a shared record, so a row of a shared record is the row it was before the field existed and every existing chain still verifies. The manager has no acknowledge action separate from clearing, so `~/clear_fault` is recorded as `cleared` (clear == ack), and there is no `ack` kind. The log also records its own lifecycle with `logging_activated` / `logging_deactivated` markers at start and stop, and a client delete of a recording as one `rosbag_deleted` row per linked record, with the record's status at the delete, source `delete_rosbag` and description `rosbag <recording_id> deleted`. Every row records the record's stored severity at the transition (see [Severity](#severity)). It is **off by default** because it adds a write and storage cost per transition.
 
 Each transition appends one immutable row holding `record_hash = sha256(prev_hash + canonical(event))` (OpenSSL EVP SHA-256), the `prev_hash` it links to, and a monotonic `seq`. The hash is computed once at insert and never recomputed. A persisted chain head lets the chain resume across restarts. The log is stored in its own SQLite database (separate from the fault store) and is treated as append-only: the manager only ever inserts rows, and `BEFORE UPDATE` / `BEFORE DELETE` triggers reject out-of-band edits (the guarded rotation prune excepted).
 

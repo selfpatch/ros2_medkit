@@ -14,7 +14,8 @@
 #
 # GetRosbag.srv - Retrieve rosbag file information for a fault.
 #
-# Returns the path to the rosbag file that was recorded when a fault was confirmed.
+# Returns the path to the rosbag file that was recorded when a fault record was
+# confirmed. A recording is linked per record, identified by (fault_code, owner).
 # The rosbag contains time-window recording of configured topics before and after
 # the fault confirmation event.
 
@@ -47,8 +48,9 @@ string file_path
 # as the bulk-data id.
 string recording_id
 
-# Every fault this recording covers - a burst of correlated faults shares one bag.
-# Callers authorize a download against this set, not against a single code.
+# Every fault record this recording covers - a burst of correlated faults shares one bag.
+# One entry per record, so a code appears once per owner that holds it. Callers authorize a
+# download against this set, not against a single code. fault_owners is parallel to this array.
 string[] fault_codes
 
 # The owner of each record the recording covers, index-aligned with fault_codes ("*" for a shared

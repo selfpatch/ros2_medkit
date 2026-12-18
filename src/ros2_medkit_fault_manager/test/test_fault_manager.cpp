@@ -2325,6 +2325,100 @@ TEST_F(LegacyOwnedRecordTest, AMigratedRecordIsTheSharedRecordOfItsCode) {
   EXPECT_EQ(cleared->fault.status, Fault::STATUS_CLEARED);
 }
 
+/// GetRosbag over the wire, with the links written straight into the node's store: the
+/// recording itself comes from a background capture this suite does not run, and what
+/// is under test is how the handler reports the links, not how they got there.
+class GetRosbagAttachedCodesTest : public FaultEventPublishingTest {
+ protected:
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    auto overrides = FaultEventPublishingTest::fault_manager_overrides();
+    overrides.push_back(per_source_codes({"BURST_CODE", "BURST_FIRST", "BURST_SECOND"}));
+    return overrides;
+  }
+
+  void SetUp() override {
+    FaultEventPublishingTest::SetUp();
+    get_rosbag_client_ = test_node_->create_client<GetRosbag>(ns_ + "/fault_manager/get_rosbag");
+    ASSERT_TRUE(get_rosbag_client_->wait_for_service(std::chrono::seconds(5)));
+
+    // The handler serves a link only while its bag is on disk, so the directory has to
+    // exist for the response to be an answer rather than a reap.
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    bag_path_ = std::filesystem::temp_directory_path() / ("test_get_rosbag_" + std::to_string(dist(gen)));
+    std::filesystem::create_directories(bag_path_);
+  }
+
+  void TearDown() override {
+    get_rosbag_client_.reset();
+    FaultEventPublishingTest::TearDown();
+    std::error_code ec;
+    std::filesystem::remove_all(bag_path_, ec);
+  }
+
+  /// Link one record to the single shared recording, the way a burst does.
+  void link_recording(const std::string & fault_code, const std::string & owner) {
+    ros2_medkit_fault_manager::RosbagFileInfo info;
+    info.fault_code = fault_code;
+    info.owner = owner;
+    info.file_path = bag_path_.string();
+    info.format = "mcap";
+    info.duration_sec = 5.0;
+    info.size_bytes = 100;
+    info.created_at_ns = 1000;
+    seed_rosbag_rows(fault_manager_->get_storage_for_test(), {info});
+  }
+
+  std::optional<GetRosbag::Response> call_get_rosbag(const std::string & fault_code, const std::string & source_id) {
+    auto request = std::make_shared<GetRosbag::Request>();
+    request->fault_code = fault_code;
+    request->source_id = source_id;
+
+    auto future = get_rosbag_client_->async_send_request(request);
+    if (!spin_until_future_ready(future)) {
+      return std::nullopt;
+    }
+    return *future.get();
+  }
+
+  std::filesystem::path bag_path_;
+  rclcpp::Client<GetRosbag>::SharedPtr get_rosbag_client_;
+};
+
+// fault_codes and owners are parallel, one entry per record the recording is attached to. Two
+// owners of one code are two links to the one bag, so the code is listed once per owner and the
+// caller can tell whose record each entry is.
+TEST_F(GetRosbagAttachedCodesTest, ACodeHeldByTwoOwnersIsListedOncePerOwner) {
+  ASSERT_TRUE(call_report_fault("BURST_CODE", Fault::SEVERITY_CRITICAL, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("BURST_CODE", Fault::SEVERITY_CRITICAL, "/owner_b"));
+  link_recording("BURST_CODE", "/owner_a");
+  link_recording("BURST_CODE", "/owner_b");
+
+  auto response = call_get_rosbag("BURST_CODE", "/owner_a");
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success) << response->error_message;
+  EXPECT_EQ(response->fault_codes, (std::vector<std::string>{"BURST_CODE", "BURST_CODE"}));
+  EXPECT_EQ(response->fault_owners.size(), response->fault_codes.size());
+  std::vector<std::string> owners(response->fault_owners.begin(), response->fault_owners.end());
+  std::sort(owners.begin(), owners.end());
+  EXPECT_EQ(owners, (std::vector<std::string>{"/owner_a", "/owner_b"}));
+}
+
+// A burst of two different codes on one bag reports both, in first-seen order, with their owners.
+TEST_F(GetRosbagAttachedCodesTest, EveryDistinctCodeOfTheBurstIsReported) {
+  ASSERT_TRUE(call_report_fault("BURST_FIRST", Fault::SEVERITY_CRITICAL, "/owner_a"));
+  ASSERT_TRUE(call_report_fault("BURST_SECOND", Fault::SEVERITY_CRITICAL, "/owner_a"));
+  link_recording("BURST_FIRST", "/owner_a");
+  link_recording("BURST_SECOND", "/owner_a");
+
+  auto response = call_get_rosbag("BURST_FIRST", "/owner_a");
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success) << response->error_message;
+  EXPECT_EQ(response->fault_codes, (std::vector<std::string>{"BURST_FIRST", "BURST_SECOND"}));
+  EXPECT_EQ(response->fault_owners, (std::vector<std::string>{"/owner_a", "/owner_a"}));
+}
+
 class FreezeFrameRetentionTest : public FaultEventPublishingTest {
  protected:
   std::vector<rclcpp::Parameter> fault_manager_overrides() override {
@@ -3050,17 +3144,23 @@ TEST_F(FaultAuditIntegrationTest, TransitionsAppendVerifiableChain) {
   EXPECT_EQ(records[2].event.transition, ros2_medkit_fault_manager::kTransitionConfirmed);
   EXPECT_EQ(records[3].event.transition, ros2_medkit_fault_manager::kTransitionCleared);
   EXPECT_EQ(records[1].event.fault_code, "AUDIT_FAULT");
+  // The rows a report drove name the reporting source, the clear row its mechanism. A shared record has no owner.
+  EXPECT_EQ(records[1].event.source_id, "/plc/pump");
   EXPECT_EQ(records[2].event.source_id, "/plc/pump");
+  EXPECT_EQ(records[3].event.source_id, ros2_medkit_fault_manager::kAuditSourceClearService);
+  for (size_t i = 1; i < records.size(); ++i) {
+    EXPECT_TRUE(records[i].event.owner.empty()) << "row " << i;
+  }
 
   auto result = audit.verify();
   EXPECT_TRUE(result.ok) << result.error;
   EXPECT_EQ(result.checked, 4);
 }
 
-// Completeness: an auto-healed fault must record its END. One FAILED confirms the
-// fault (occurred + confirmed); two PASSED drive the debounce counter to the
-// healing threshold, which must append a distinct "healed" row (source auto_heal),
-// and the full occurred -> confirmed -> healed chain must verify.
+// Completeness: an auto-healed record must record its END. One FAILED confirms the
+// record (occurred + confirmed), two PASSED drive the debounce counter to the
+// healing threshold, which must append a distinct "healed" row. That row names its mechanism.
+// The full occurred -> confirmed -> healed chain must verify.
 TEST_F(FaultAuditIntegrationTest, AutoHealAppendsHealedRow) {
   auto send_report = [&](uint8_t event_type) {
     auto req = std::make_shared<ReportFault::Request>();
@@ -3099,7 +3199,7 @@ TEST_F(FaultAuditIntegrationTest, AutoHealAppendsHealedRow) {
   EXPECT_EQ(transitions[0], ros2_medkit_fault_manager::kTransitionOccurred);
   EXPECT_EQ(transitions[1], ros2_medkit_fault_manager::kTransitionConfirmed);
   EXPECT_EQ(transitions[2], ros2_medkit_fault_manager::kTransitionHealed);
-  EXPECT_EQ(heal_source, "auto_heal");
+  EXPECT_EQ(heal_source, ros2_medkit_fault_manager::kAuditSourceAutoHeal);
 
   auto result = audit.verify();
   EXPECT_TRUE(result.ok) << result.error;
@@ -3218,10 +3318,10 @@ TEST(FaultAuditTimerTest, TimerConfirmationAppendsConfirmedAuditRow) {
   config.confirmation_threshold = -3;
   config.auto_confirm_after_sec = 0.2;
   rclcpp::Clock clock(RCL_SYSTEM_TIME);
-  node->get_storage_for_test().report_fault_event(FaultId{"AUTO_CONF_1", kSharedOwner}, fd::ReportKind::kFailed,
+  node->get_storage_for_test().report_fault_event(FaultId{"AUTO_CONF_1", "/robot/src"}, fd::ReportKind::kFailed,
                                                   Fault::SEVERITY_ERROR, "stuck", "/robot/src",
                                                   clock.now().nanoseconds(), config);
-  ASSERT_EQ(node->get_storage().get_fault(FaultId{"AUTO_CONF_1", kSharedOwner})->status, Fault::STATUS_PREFAILED);
+  ASSERT_EQ(node->get_storage().get_fault({"AUTO_CONF_1", "/robot/src"})->status, Fault::STATUS_PREFAILED);
 
   // Spin until a confirmed audit row appears or the budget expires (the wall
   // timer fires once per second).
@@ -3243,7 +3343,7 @@ TEST(FaultAuditTimerTest, TimerConfirmationAppendsConfirmedAuditRow) {
   }
 
   EXPECT_TRUE(saw_confirmed) << "timer-driven confirmation was not audited";
-  EXPECT_EQ(node->get_storage().get_fault(FaultId{"AUTO_CONF_1", kSharedOwner})->status, Fault::STATUS_CONFIRMED);
+  EXPECT_EQ(node->get_storage().get_fault({"AUTO_CONF_1", "/robot/src"})->status, Fault::STATUS_CONFIRMED);
   EXPECT_TRUE(audit->verify().ok);
 }
 
@@ -3256,13 +3356,13 @@ void seed_healed_fault(const std::string & db_path, const std::string & fault_co
   config.healing_enabled = true;
   config.healing_threshold = 3;
   rclcpp::Clock clock;
-  seed.report_fault_event(FaultId{fault_code, kSharedOwner}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "stale",
+  seed.report_fault_event(FaultId{fault_code, "/robot/src"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "stale",
                           "/robot/src", clock.now().nanoseconds(), config);
   for (int i = 0; i < 4; ++i) {
-    seed.report_fault_event(FaultId{fault_code, kSharedOwner}, fd::ReportKind::kPassed, 0, "", "/robot/src",
+    seed.report_fault_event(FaultId{fault_code, "/robot/src"}, fd::ReportKind::kPassed, 0, "", "/robot/src",
                             clock.now().nanoseconds(), config);
   }
-  ASSERT_EQ(seed.get_fault(FaultId{fault_code, kSharedOwner})->status, Fault::STATUS_HEALED);
+  ASSERT_EQ(seed.get_fault({fault_code, "/robot/src"})->status, Fault::STATUS_HEALED);
 }
 
 std::filesystem::path make_temp_dir(const char * prefix) {
@@ -3297,7 +3397,7 @@ TEST(FaultAuditStartupReclassifyTest, StartupReclassifyAppendsClearedRow) {
     });
     auto node = std::make_shared<FaultManagerNode>(options);
 
-    EXPECT_EQ(node->get_storage().get_fault(FaultId{"STALE_HEALED", kSharedOwner})->status, Fault::STATUS_CLEARED);
+    EXPECT_EQ(node->get_storage().get_fault({"STALE_HEALED", "/robot/src"})->status, Fault::STATUS_CLEARED);
 
     const auto * audit = node->get_audit_log_for_test();
     ASSERT_NE(audit, nullptr);
@@ -3305,7 +3405,8 @@ TEST(FaultAuditStartupReclassifyTest, StartupReclassifyAppendsClearedRow) {
     for (const auto & rec : audit->read()) {
       if (rec.event.fault_code == "STALE_HEALED") {
         EXPECT_EQ(rec.event.transition, ros2_medkit_fault_manager::kTransitionCleared);
-        EXPECT_EQ(rec.event.source_id, "startup_reclassify");
+        EXPECT_EQ(rec.event.source_id, ros2_medkit_fault_manager::kAuditSourceStartupReclassify);
+        EXPECT_EQ(rec.event.owner, "/robot/src") << "a per-source record's row names its owner";
         EXPECT_EQ(rec.event.status, Fault::STATUS_CLEARED);
         ++cleared_rows;
       }
@@ -3334,7 +3435,7 @@ TEST(FaultAuditStartupReclassifyTest, DisabledAuditStillReclassifies) {
     });
     auto node = std::make_shared<FaultManagerNode>(options);
 
-    EXPECT_EQ(node->get_storage().get_fault(FaultId{"STALE_HEALED", kSharedOwner})->status, Fault::STATUS_CLEARED);
+    EXPECT_EQ(node->get_storage().get_fault({"STALE_HEALED", "/robot/src"})->status, Fault::STATUS_CLEARED);
     EXPECT_EQ(node->get_audit_log_for_test(), nullptr);
     EXPECT_FALSE(std::filesystem::exists(dir / "fault_audit.db"));
   }

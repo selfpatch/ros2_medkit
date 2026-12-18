@@ -260,7 +260,13 @@ unscoped: the call applies to the one record of the ``fault_code`` that is not `
 several active records, a code configured shared means its shared record; any other code fails
 with ``success=false`` and a ``message`` beginning ``ambiguous:`` that lists the owners. With no
 active record, a shared code means its shared record and a code with one record means that one.
-An ambiguous call clears nothing. ``GetFault`` carries the same field and resolves the same way.
+An ambiguous call clears nothing. ``GetFault``, ``GetSnapshots`` and ``GetRosbag`` carry
+the same field and resolve the same way. On ``GetRosbag`` it scopes the ``fault_code``
+lookup only, and the ``recording_id`` path ignores it.
+
+``GetRosbag`` answers with ``fault_codes`` and ``fault_owners``, parallel arrays with one entry per
+fault record the recording is attached to. A burst of several per-source records of one code
+lists the code once per owner. A shared record is one entry carrying the owner ``*``.
 
 When ``skip_correlation_auto_clear`` is ``false`` (default), clearing a
 root-cause fault also clears every symptom that the correlation engine

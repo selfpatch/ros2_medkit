@@ -526,6 +526,50 @@ TEST_F(FaultAuditLogTest, AnchorTriggersRejectOutOfBandWrites) {
   FaultAuditLog reopened(path_, 3);
   EXPECT_TRUE(reopened.verify().ok);
 }
+// A log written before the owner column existed: reopening adds the column, the old chain still
+// verifies (its rows hash without an owner), and rows of per-source records chain on after it.
+TEST_F(FaultAuditLogTest, ALogFromBeforeTheOwnerColumnUpgradesAndStillVerifies) {
+  {
+    FaultAuditLog log(path_);
+    log.append(make_event("F1", kTransitionOccurred, 100));
+    log.append(make_event("F1", kTransitionConfirmed, 200));
+  }
+  // The pre-upgrade schema: no owner column.
+  raw_exec(path_, std::string(kDropTriggers) + "ALTER TABLE audit_log DROP COLUMN owner");
+  ASSERT_EQ(raw_exec_rc(path_, "SELECT owner FROM audit_log"), SQLITE_ERROR);
+
+  FaultAuditLog reopened(path_);
+  auto before = reopened.verify();
+  EXPECT_TRUE(before.ok) << before.error;
+  EXPECT_EQ(before.checked, 2);
+
+  auto event = make_event("F2", kTransitionConfirmed, 300);
+  event.owner = "/line_a/plc";
+  EXPECT_EQ(reopened.append(event), 3);
+  auto after = reopened.verify();
+  EXPECT_TRUE(after.ok) << after.error;
+  EXPECT_EQ(after.checked, 3);
+
+  const auto rows = reopened.read();
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].event.owner, "");
+  EXPECT_EQ(rows[1].event.owner, "");
+  EXPECT_EQ(rows[2].event.owner, "/line_a/plc");
+}
+
+// The owner of a per-source row is part of its hash: moving the row to another record is tampering.
+TEST_F(FaultAuditLogTest, EditingTheOwnerOfARowFailsVerify) {
+  {
+    FaultAuditLog log(path_);
+    auto event = make_event("F1", kTransitionConfirmed, 100);
+    event.owner = "/line_a/plc";
+    log.append(event);
+    ASSERT_TRUE(log.verify().ok);
+  }
+  raw_exec(path_, std::string(kDropTriggers) + "UPDATE audit_log SET owner = '/line_b/plc' WHERE seq = 1");
+  FaultAuditLog reopened(path_);
+  EXPECT_FALSE(reopened.verify().ok);
+}
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);

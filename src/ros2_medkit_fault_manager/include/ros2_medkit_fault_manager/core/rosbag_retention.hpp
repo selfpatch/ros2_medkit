@@ -345,8 +345,8 @@ class RosbagRetention {
   /// @throws a storage failure; no row changed then, except with RosbagCommitInDoubt
   RemovalOutcome apply_status_action_if_current(StatusChange change, const FaultId & id);
 
-  /// Apply the current cap (max_bags, keep_first) of each record of @p ids to its stored recordings,
-  /// as a store applies it, in one change set: a protected
+  /// Apply the current cap (max_bags, keep_first) of each record of @p ids to its stored recordings
+  /// (a per_source code caps every source's record on its own), as a store applies it, in one change set: a protected
   /// recording is neither counted nor removed. The freed directories carry RemovalReason::kCap.
   /// @throws a storage failure, a fault read included; no row changed then, except with
   ///         RosbagCommitInDoubt
