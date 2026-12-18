@@ -95,12 +95,13 @@ images, stylesheets, fonts, `.txt` files, `conf.py` and `Doxyfile` under `docs/`
 - **Quality:** `clang-format` and the other ament linters, the static coverage-scope check, which fails if a package compiles production C++ without opting into coverage instrumentation, and two source gates (`check_no_naked_subscriptions.sh`, `check_handlers_typed_query.sh`). Jazzy only
 - **clang-tidy:** on a pull request this is incremental - it analyses the `.cpp` and `.hpp` files the branch changed, and does not run at all when the branch changes none. The full sweep over the compilation database runs on pushes to `main`
 - **Sanitizers:** the unit and integration suites again under ASan + UBSan and under TSan, on Jazzy. Only packages that include the shared sanitizer module are instrumented; `ros2_medkit_fault_detection`, `ros2_medkit_sovd_service_interface` and the integration-test fixture executables are not
+- **Role lists:** the integration tests labelled `role_lists` run in `role-lists`, on all three distros from a Release build, and are left out of the Build & Test sweeps above. The sanitizer jobs run them in their shards. The two also labelled `timing_budget` compare response times, which holds only in an optimized build without instrumentation, so they run only in `role-lists`
 - **Documentation:** Sphinx build with `-W` plus linkcheck, on any pull request touching `docs/`, `src/` or `scripts/`
 - **OPC-UA plugin:** the OpenPLC-based integration suite, on any pull request touching the plugin, the gateway plugin/provider headers or `ros2_medkit_msgs`
 
 Reported on pushes to `main`, not run on pull requests:
 
-- **Coverage:** Debug build with coverage instrumentation. Reports are archived as artifacts and uploaded to [Codecov](https://codecov.io/gh/selfpatch/ros2_medkit)
+- **Coverage:** Debug build with coverage instrumentation, without the tests labelled `timing_budget`. Reports are archived as artifacts and uploaded to [Codecov](https://codecov.io/gh/selfpatch/ros2_medkit)
 
 These jobs keep each test's result and duration (`ctest --output-junit`): Build & Test (each distro, and its graph_watchdog and PostgreSQL jobs), the Sanitizers (graph_watchdog included) and Coverage. Quality's linter tests, clang-tidy and the OPC-UA plugin workflow keep none. The last job of each CI and Quality run turns them, with every job's minutes, into one `test-ledger-rows` artifact. A new push to a pull request cancels the CI, Quality and OPC-UA runs of the older commit; a cancelled run writes no rows, so the ledger leaves its tests and minutes out. A daily workflow ([`.github/workflows/test-ledger.yml`](.github/workflows/test-ledger.yml)) merges those rows and reports, over the last 8 days, which tests failed and passed on the same git tree in the same job, which tests failed with no pass, the slowest tests and the minutes of each job.
 

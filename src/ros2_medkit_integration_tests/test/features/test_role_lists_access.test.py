@@ -81,8 +81,7 @@ def generate_test_description():
     nodes = create_demo_nodes(['temp_sensor', 'calibration', 'lidar_sensor', 'role_probe'])
     return launch.LaunchDescription([
         *gateways.values(),
-        launch.actions.TimerAction(
-            period=2.0, actions=[*nodes, create_fault_manager_node()]),
+        *nodes, create_fault_manager_node(),
         launch_testing.actions.ReadyToTest(),
     ]), gateways
 
@@ -93,7 +92,7 @@ _observed = {}
 
 def client(name, port):
     if name not in _clients:
-        _clients[name] = RoleClient(port, prefix=name, fixture='demo')
+        _clients[name] = RoleClient(port, prefix=name)
     return _clients[name]
 
 

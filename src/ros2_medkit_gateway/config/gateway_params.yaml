@@ -450,10 +450,13 @@ ros2_medkit_gateway:
       # still limited by the table above; a list can only take access away.
       # Keys: auth.roles.<viewer|operator|configurator>.<GET|POST|PUT|DELETE>,
       # each a list of addresses relative to /api/v1. Absent means ["/**"], all
-      # the role's level allows. [""] closes that method for the role. admin
-      # takes no list. Needs auth.enabled true and require_auth_for "all".
-      # Entries: "/**", "/faults", "/**/<family>", "/<type>/<id-pattern>" for a
-      # whole entity and what is below it, and "/<type>/<id-pattern>/<family>".
+      # the role's level allows. [""] adds no entries: for that method the role
+      # keeps only what a weaker role is allowed. admin takes no list. Needs
+      # auth.enabled true and require_auth_for "all".
+      # Entries: "/**", "/faults[/<resource>]", "/**/<family>[/<resource>]",
+      # "/<type>/<id-pattern>" for a whole entity and what is below it, and
+      # "/<type>/<id-pattern>/<family>[/<resource>]". <type> may be "*", and
+      # "/<resource>" names one resource of the family.
       # A write list must not reach beyond what the role can read. Entity
       # entries need a manifest for areas and sub-components.
       #
@@ -466,8 +469,8 @@ ros2_medkit_gateway:
       #       PUT: [""]
       #       DELETE: [""]
       #
-      # hide_inaccessible must stay false: the gateway refuses to start with it
-      # true, because filtering responses to a role's view is not available yet.
+      # hide_inaccessible: true shows a role only what its GET lists grant plus the
+      # way to it. Needs auth.enabled true and require_auth_for "all".
       hide_inaccessible: false
 
     # Bulk Data Storage Configuration

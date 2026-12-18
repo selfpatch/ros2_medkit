@@ -37,6 +37,7 @@ struct AuthRequest {
   std::string method;
   std::string path;
   std::optional<std::string> authorization_header;
+  const void * request_id{nullptr};  // identity of the HTTP request, for the view its decision reads
 };
 
 /**

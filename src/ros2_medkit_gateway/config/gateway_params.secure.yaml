@@ -76,6 +76,7 @@ ros2_medkit_gateway:
       #   roles:
       #     viewer:
       #       GET: ["/faults"]
+      # hide_inaccessible: true also hides from a role what it may not read.
       # See docs/tutorials/authentication.rst for the entry forms.
 
     # Rate limiting - ON to bound abuse / runaway clients.

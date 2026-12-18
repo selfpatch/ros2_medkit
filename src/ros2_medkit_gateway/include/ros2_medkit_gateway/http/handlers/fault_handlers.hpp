@@ -256,7 +256,8 @@ class FaultHandlers {
    * Every entity of `source_to_entities` that holds the record by the scope rule
    * (one of its reporting sources is the entity's source or a path child of it)
    * is checked as `validate_lock_access` checks a route's entity, its parent
-   * chain included. The refusal is the first denial, in entity id order.
+   * chain included. The refusal is the first denial, in entity id order. It names
+   * neither the entity nor its lock when the caller's role does not see the entity.
    */
   std::optional<ErrorInfo>
   record_lock_refusal(const http::TypedRequest & req, const nlohmann::json & fault,

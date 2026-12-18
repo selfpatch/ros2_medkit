@@ -20,6 +20,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -36,6 +37,7 @@
 #include "ros2_medkit_gateway/dto/json_reader.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
+#include "ros2_medkit_gateway/http/handlers/list_filter.hpp"
 
 namespace ros2_medkit_gateway {
 namespace handlers {
@@ -409,8 +411,47 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
     return tl::unexpected(flatten_validator_error(entity_result.error()));
   }
 
+  auto view = ctx_.view(req);
+  if (!view) {
+    return tl::unexpected(view.error());
+  }
+  const ListFilter filter(*view, entity_result->type, entity_id, "configurations");
+
   const auto & cache = ctx_.services().entity_cache();
   auto agg_configs = cache.get_entity_configurations(entity_result->sovd_type(), entity_id);
+
+  // A grant with a member half names the owning member whatever the member count, so a component
+  // with one app is read by member too.
+  const bool by_member = agg_configs.is_aggregated || (filter.active() && entity_result->type != EntityType::APP);
+
+  // A member that no grant of the collection names owns nothing the caller may read: it is not asked.
+  if (filter.active() && by_member) {
+    auto & nodes = agg_configs.nodes;
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                               [&](const NodeConfigInfo & node) {
+                                 return !filter.may_query(node.app_id);
+                               }),
+                nodes.end());
+  }
+
+  // A member another gateway owns is asked through that gateway, one request per named member.
+  std::vector<NodeConfigInfo> peer_members;
+  if (filter.active() && by_member) {
+    auto & nodes = agg_configs.nodes;
+    for (const auto & member : cache.get_members(entity_result->sovd_type(), entity_id)) {
+      if (member.type == SovdEntityType::APP && member_is_peer_contributed(cache, member)) {
+        NodeConfigInfo info;
+        info.app_id = member.id;
+        info.entity_id = entity_id;
+        peer_members.push_back(std::move(info));
+      }
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                               [&](const NodeConfigInfo & node) {
+                                 return member_is_peer_contributed(cache, MemberRef{SovdEntityType::APP, node.app_id});
+                               }),
+                nodes.end());
+  }
 
   dto::Collection<dto::ConfigurationMetaData, dto::ConfigListXMedkit> response;
   dto::ConfigListXMedkit xm;
@@ -421,6 +462,8 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 
   json all_parameters = json::array();
   std::vector<std::string> queried_nodes;
+  std::unordered_set<std::string> shown_nodes;    // nodes that own a listed item
+  std::unordered_set<std::string> shown_members;  // members that own a listed item
 
   if (!agg_configs.nodes.empty()) {
     auto * config_mgr = ctx_.services().configuration_manager();
@@ -428,6 +471,7 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 
     bool any_success = false;
     ParameterErrorAccumulator errors;            // worst failure to surface if no node answers
+    ParameterErrorAccumulator named_errors;      // the same, over nodes a grant names
     std::vector<std::string> unavailable_nodes;  // 503-class: node down/unresponsive
     std::vector<std::string> failed_nodes;       // other per-node failures
 
@@ -441,7 +485,19 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 
         if (result.data.is_array()) {
           for (const auto & param : result.data) {
-            response.items.push_back(make_meta_item(param, node_info, agg_configs.is_aggregated));
+            auto meta = make_meta_item(param, node_info, agg_configs.is_aggregated);
+            if (!filter.keeps(meta.id) && by_member && !agg_configs.is_aggregated) {
+              auto qualified = make_meta_item(param, node_info, true);
+              if (filter.keeps(qualified.id)) {
+                meta = std::move(qualified);
+              }
+            }
+            if (!filter.keeps(meta.id)) {
+              continue;
+            }
+            shown_nodes.insert(node_info.node_fqn);
+            shown_members.insert(node_info.app_id);
+            response.items.push_back(std::move(meta));
 
             // Also track the full parameter details (with x-medkit source/node)
             // inside the x-medkit `parameters` array. Free-form JSON because the
@@ -456,6 +512,12 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
         }
       } else {
         errors.add(result);
+        // A node is named in the answer only when a grant names its member itself.
+        const bool reported = !filter.active() || filter.names(node_info.app_id);
+        if (!reported) {
+          continue;
+        }
+        named_errors.add(result);
         // A per-node failure never discards the nodes that answered. A 503-class
         // failure (node down/unresponsive) is an availability gap named in
         // `unavailable_nodes`; any other failure is named in `failed_nodes`.
@@ -474,7 +536,10 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
       // outage returns 503 to match GET /{entity}/configurations/{param}; name
       // every failed node so the outage is diagnosable.
       const auto & cls = errors.classification();
-      json details{{"details", errors.worst().error_message}, {"entity_id", entity_id}};
+      json details{{"entity_id", entity_id}};
+      if (!filter.active() || !unavailable_nodes.empty() || !failed_nodes.empty()) {
+        details["details"] = (filter.active() ? named_errors : errors).worst().error_message;
+      }
       if (!unavailable_nodes.empty()) {
         details["unavailable_nodes"] = unavailable_nodes;
       }
@@ -485,6 +550,10 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
           make_error(cls.status_code, cls.error_code, "Failed to list parameters from any node", std::move(details)));
     }
 
+    if (filter.active()) {
+      keep_named(queried_nodes, shown_nodes);
+      keep_named(agg_configs.source_ids, shown_members);
+    }
     xm.parameters = all_parameters;
     if (!agg_configs.source_ids.empty()) {
       xm.source_ids = agg_configs.source_ids;
@@ -522,8 +591,46 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   const auto & raw_req = req.raw_for_framework();
 #pragma GCC diagnostic pop
-  auto fan_out = fan_out_collection<dto::ConfigurationMetaData>(
-      ctx_.aggregation_manager(), raw_req, &entity_result->peer_targets, &entity_result->member_routes);
+  FanOutResult<dto::ConfigurationMetaData> fan_out;
+  if (filter.active() && by_member) {
+    auto * agg = ctx_.aggregation_manager();
+    for (const auto & member : peer_members) {
+      const auto app = cache.get_app(member.app_id);
+      const auto peer = agg != nullptr && app ? agg->find_owning_peer(*app) : std::nullopt;
+      if (!peer || !filter.may_query(member.app_id) || raw_req.has_header("X-Medkit-No-Fan-Out")) {
+        continue;
+      }
+      const std::string peer_id = peer_entity_id(*app, *peer);
+      const std::vector<std::string> targets = {*peer};
+      auto answer = agg->fan_out_get(api_path("/apps/" + peer_id + "/configurations"),
+                                     raw_req.get_header_value("Authorization"), &targets);
+      if (answer.is_partial) {
+        fan_out.partial = true;
+        fan_out.failed_peers.insert(fan_out.failed_peers.end(), answer.failed_peers.begin(), answer.failed_peers.end());
+        fan_out.peer_failures.insert(fan_out.peer_failures.end(), answer.peer_failures.begin(),
+                                     answer.peer_failures.end());
+      }
+      if (!answer.merged_items.is_array()) {
+        continue;
+      }
+      for (const auto & raw : answer.merged_items) {
+        auto parsed = dto::JsonReader<dto::ConfigurationMetaData>::read(raw);
+        if (!parsed) {
+          continue;
+        }
+        // The peer spells the item as it sees the member; this gateway names it by member.
+        auto item = std::move(parsed.value());
+        item.id = member.app_id + ":" + item.id;
+        dto::ConfigXMedkitItem item_xm;
+        item_xm.source = member.app_id;
+        item.x_medkit = std::move(item_xm);
+        fan_out.items.push_back(std::move(item));
+      }
+    }
+  } else {
+    fan_out = fan_out_collection<dto::ConfigurationMetaData>(
+        ctx_.aggregation_manager(), raw_req, &entity_result->peer_targets, &entity_result->member_routes);
+  }
   // A peer names the member that owns a parameter as its own tree names it,
   // in the source and in the member half of the id (`x:gain`). An App whose id
   // collided with a local one is merged under `<peer>__<id>`, so `x` names the
@@ -580,6 +687,15 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
     }
     return served_member_id(entity_result->peer_ids, peer, owner->second);
   };
+  // Only items the filter keeps are listed; their members are shown.
+  const auto keep = [&](dto::ConfigurationMetaData && item) {
+    if (filter.keeps(item.id)) {
+      if (item.x_medkit.has_value() && item.x_medkit->source.has_value()) {
+        shown_members.insert(*item.x_medkit->source);
+      }
+      response.items.push_back(std::move(item));
+    }
+  };
   for (size_t index = 0; index < fan_out.items.size(); ++index) {
     auto & item = fan_out.items[index];
     const std::string peer_name = index < fan_out.item_peers.size() ? fan_out.item_peers[index] : std::string{};
@@ -597,7 +713,7 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
         item.x_medkit.emplace();
       }
       item.x_medkit->source = *member;
-      response.items.push_back(std::move(item));
+      keep(std::move(item));
       continue;
     }
     if (!peer_name.empty()) {
@@ -614,8 +730,9 @@ ConfigHandlers::list_configurations(const http::TypedRequest & req) {
       }
       item.id = std::move(*id);
     }
-    response.items.push_back(std::move(item));
+    keep(std::move(item));
   }
+  keep_shown_dropped(fan_out.dropped_items, filter);
   apply_fan_out_observability(xm, fan_out);
 
   response.x_medkit = std::move(xm);
@@ -946,8 +1063,22 @@ ConfigHandlers::delete_all_configurations(const http::TypedRequest & req) {
     return tl::unexpected(lock_err.error());
   }
 
+  auto view = ctx_.view(req);
+  if (!view) {
+    return tl::unexpected(view.error());
+  }
+  const ListFilter filter(*view, entity.type, entity_id, "configurations");
+
   const auto & cache = ctx_.services().entity_cache();
   auto agg_configs = cache.get_entity_configurations(entity.sovd_type(), entity_id);
+  if (filter.active() && agg_configs.is_aggregated) {
+    auto & nodes = agg_configs.nodes;
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                               [&](const NodeConfigInfo & node) {
+                                 return !filter.may_query(node.app_id);
+                               }),
+                nodes.end());
+  }
 
   auto * config_mgr = ctx_.services().configuration_manager();
   bool all_reset = true;
@@ -992,7 +1123,7 @@ ConfigHandlers::delete_all_configurations(const http::TypedRequest & req) {
       // Apps only: a parameter belongs to a ROS node, an App is what carries
       // one, and a peer-owned Component's Apps are members in their own right.
       // Naming the Component too would report the same gap twice.
-      if (member.type != SovdEntityType::APP) {
+      if (member.type != SovdEntityType::APP || !filter.may_query(member.id)) {
         continue;
       }
       auto app = cache.get_app(member.id);

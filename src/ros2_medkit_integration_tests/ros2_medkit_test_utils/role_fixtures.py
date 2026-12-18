@@ -17,11 +17,12 @@
 import os
 import subprocess
 import tempfile
-import time
 
 from ament_index_python.packages import get_package_prefix
 
+from ros2_medkit_test_utils.constants import get_time_scale
 from ros2_medkit_test_utils.role_access import is_rbac_denied, reached
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 # Area chain plant > line > cell, a component chain rack > shelf, a component with an
 # area and a parent component, and parent cycles of each kind. Apps are bound to demo
@@ -142,7 +143,7 @@ def stop_process(process, timeout=15):
     if process.poll() is None:
         process.send_signal(2)
         try:
-            process.wait(timeout=timeout)
+            process.wait(timeout=timeout * get_time_scale())
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
@@ -154,9 +155,10 @@ def wait_for_data(client, expected, timeout=60.0):
     A hybrid gateway links graph topics to a declared app one refresh after the
     app appears.
     """
-    deadline = time.monotonic() + timeout
     missing = expected
-    while time.monotonic() < deadline:
+
+    def linked():
+        nonlocal missing
         missing = {}
         for app_id, topics in expected.items():
             response = client.request('admin', 'GET', f'/apps/{app_id}/data')
@@ -164,10 +166,10 @@ def wait_for_data(client, expected, timeout=60.0):
                 if response.status_code == 200 else set()
             if not topics <= listed:
                 missing[app_id] = topics - listed
-        if not missing:
-            return
-        time.sleep(0.5)
-    raise AssertionError(f'topics not linked after {timeout}s: {missing}')
+        return not missing
+
+    if not wait_until(linked, timeout=timeout, interval=0.5):
+        raise AssertionError(f'topics not linked after {timeout}s: {missing}')
 
 
 def admin_reaches(client, method, path, any_status=False):

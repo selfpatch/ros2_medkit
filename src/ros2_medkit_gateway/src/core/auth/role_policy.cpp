@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
+#include <unordered_map>
 #include <utility>
 
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
@@ -31,12 +33,16 @@ constexpr std::array<const char *, 4> kEntityTypes = {"areas", "components", "ap
 constexpr std::array<const char *, 4> kServerRoutes = {"health", "version-info", "docs", "auth"};
 constexpr std::array<const char *, 3> kPublicServerRoutes = {"/", "/health", "/version-info"};
 
-// Families an entry may name. A family the gateway registers but that is not
-// listed here is refused, so a route added later is closed until it is landed.
+// Families an entry may name: the landed families. An entry that names another family is
+// refused, so a route added later stays closed to lists until its family is listed here.
 constexpr std::array<const char *, 17> kLandedEntityFamilies = {
     "data",          "data-categories", "data-groups", "operations",    "configurations", "faults",
     "logs",          "status",          "docs",        "components",    "subareas",       "contains",
     "subcomponents", "hosts",           "depends-on",  "is-located-on", "belongs-to"};
+// Collections whose lists the flag filters per resource.
+constexpr std::array<const char *, 4> kResourceCollections = {"data", "operations", "configurations", "faults"};
+// Collections whose items on a grouping entity are named `member:item`.
+constexpr std::array<const char *, 3> kMemberQualifiedFamilies = {"data", "operations", "configurations"};
 constexpr std::array<const char *, 1> kLandedGlobalFamilies = {"faults"};
 
 template <typename Array>
@@ -235,6 +241,9 @@ struct RolePolicy::Context {
   std::string pattern_type;  // type of the entry under test when the address is a descendant of it
   mutable bool lineage_ready{false};
   mutable std::vector<EntityKey> lineage;
+  mutable bool members_ready{false};
+  mutable std::vector<std::string> members;  // members of the addressed entity
+  mutable std::optional<bool> hosts_apps;    // the addressed component hosts an app
 };
 
 RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const Environment & env)
@@ -293,6 +302,9 @@ RolePolicy::RolePolicy(RoleLists lists, std::vector<RouteShape> routes, const En
         }
         if (!shape.templ.family.empty() && !contains(entity_families_, shape.templ.family)) {
           entity_families_.push_back(shape.templ.family);
+        }
+        if (shape.route.method == "GET" && !shape.templ.family.empty()) {
+          get_families_.emplace(shape.templ.entity_type, shape.templ.family);
         }
       }
     } else {
@@ -458,7 +470,7 @@ bool RolePolicy::covers(const Entry & entry, const Address & address, const Cont
       }
       const bool type_ok = entry.type == "**" || type_matches(entry.type, address.entity_type);
       const bool id_ok = entry.type == "**" || wildcard_match(entry.id, address.entity_id);
-      return type_ok && id_ok && (!entry.has_resource || covers_resource(entry, address));
+      return type_ok && id_ok && (!entry.has_resource || covers_entity_resource(entry, address, ctx));
     }
     case EntryKind::kEntityWhole:
       return covers_whole_entity(entry, address, ctx);
@@ -469,6 +481,68 @@ bool RolePolicy::covers(const Entry & entry, const Address & address, const Cont
 // A resource entry covers one resource and its sub-routes; the collection has no resource ID.
 bool RolePolicy::covers_resource(const Entry & entry, const Address & address) {
   return !address.resource_id.empty() && wildcard_match(entry.resource, address.resource_id);
+}
+
+// A resource entry against the ID the family's handler reads. An entry with a member half, and any
+// entry on an ID the handler does not split, matches the whole ID. An entry without a member half
+// matches the item half of a split ID when the member half names a member: `gain` covers
+// `app:gain` in every member `app`.
+bool RolePolicy::covers_entity_resource(const Entry & entry, const Address & address, const Context & ctx) {
+  if (address.resource_id.empty()) {
+    return false;
+  }
+  const size_t colon = member_split(address, ctx);
+  if (colon == std::string::npos || entry.resource.find(':') != std::string::npos) {
+    return wildcard_match(entry.resource, address.resource_id);
+  }
+  const std::string_view id(address.resource_id);
+  return wildcard_match(entry.resource, id.substr(colon + 1)) && is_member(address, id.substr(0, colon), ctx);
+}
+
+// Where the family's handler splits `member:item`, or npos. Configurations split at the first colon
+// after a member other than the entity (`address_parameter`). Data and operations split at the first
+// colon when the entity's collection is aggregated (`parse_member_qualified_id`): an area or a
+// function always, a component when it hosts an app.
+size_t RolePolicy::member_split(const Address & address, const Context & ctx) {
+  if (address.entity_type == "apps" || !contains(kMemberQualifiedFamilies, address.family)) {
+    return std::string::npos;
+  }
+  const size_t colon = address.resource_id.find(':');
+  if (colon == std::string::npos) {
+    return colon;
+  }
+  if (address.family == "configurations") {
+    const std::string_view prefix = std::string_view(address.resource_id).substr(0, colon);
+    const bool splits = colon != 0 && colon + 1 != address.resource_id.size() && prefix != address.entity_id &&
+                        is_member(address, prefix, ctx);
+    return splits ? colon : std::string::npos;
+  }
+  if (address.entity_type != "components" || ctx.pattern_ids) {
+    // An area or a function always aggregates. Startup sees no tree: a component may host apps.
+    return colon;
+  }
+  if (!ctx.hosts_apps.has_value()) {
+    ctx.hosts_apps = ctx.tree != nullptr && !ctx.tree->get_apps_for_component(address.entity_id).empty();
+  }
+  return *ctx.hosts_apps ? colon : std::string::npos;
+}
+
+bool RolePolicy::is_member(const Address & address, std::string_view member, const Context & ctx) {
+  if (ctx.pattern_ids) {
+    // Startup sees no tree: the prefix may name a member.
+    return true;
+  }
+  const auto type = entity_type_of(address.entity_type);
+  if (ctx.tree == nullptr || !type) {
+    return false;
+  }
+  if (!ctx.members_ready) {
+    for (auto & ref : ctx.tree->get_members(*type, address.entity_id)) {
+      ctx.members.push_back(std::move(ref.id));
+    }
+    ctx.members_ready = true;
+  }
+  return std::find(ctx.members.begin(), ctx.members.end(), member) != ctx.members.end();
 }
 
 // A whole-entity entry covers the entity, its landed families and every entity below it.
@@ -554,16 +628,545 @@ const std::vector<std::string> & RolePolicy::warnings() const {
 }
 
 bool RolePolicy::allows(UserRole role, std::string_view method, const Address & address,
-                        const ThreadSafeEntityCache * tree) const {
+                        const ThreadSafeEntityCache * tree, VisibilityPtr * shared) const {
   if (role == UserRole::ADMIN || address.kind == AddressKind::kServer || !is_listed_method(method) || !any_narrowed_) {
     return true;
   }
   Context ctx;
   ctx.tree = tree;
-  if (!allowed_by_lists(role, method, address, ctx)) {
+  if (!allowed_by_lists(role, method, address, ctx) &&
+      !(method == "GET" && lists_.hide_inaccessible && on_the_way(role, address, tree, shared))) {
     return false;
   }
   return method == "GET" || !narrowed(role) || grants_cover(role, "GET", address, ctx);
+}
+
+bool EntitySet::contains(std::string_view type, std::string_view id) const {
+  if (everything_) {
+    return true;
+  }
+  std::string key;
+  key.reserve(type.size() + 1 + id.size());
+  key.append(type).push_back('/');
+  key.append(id);
+  return keys_.count(key) != 0;
+}
+
+bool EntitySet::knows(std::string_view type, std::string_view id) const {
+  std::string key;
+  key.reserve(type.size() + 1 + id.size());
+  key.append(type).push_back('/');
+  key.append(id);
+  return known_.count(key) != 0;
+}
+
+bool RolePolicy::filters(UserRole role) const {
+  return lists_.hide_inaccessible && role != UserRole::ADMIN && !list_of(role, "GET").is_default;
+}
+
+bool RolePolicy::filters_docs(UserRole role) const {
+  return lists_.hide_inaccessible && role != UserRole::ADMIN;
+}
+
+bool RolePolicy::may_call(UserRole role, std::string_view method, const Address & address,
+                          const ThreadSafeEntityCache * tree, VisibilityPtr * shared) const {
+  return admits(role, address) && allows(role, method, address, tree, shared);
+}
+
+bool RolePolicy::may_call_some_resource(UserRole role, std::string_view method, const Address & address,
+                                        const ThreadSafeEntityCache * tree, VisibilityPtr * shared) const {
+  if (may_call(role, method, address, tree, shared)) {
+    return true;
+  }
+  if (address.kind != AddressKind::kEntity || address.resource_id.empty()) {
+    return false;
+  }
+  // A resource an entry names stands for one concrete resource: a pattern matches its own text.
+  const auto names_here = [&](const Entry & entry) {
+    return entry.kind == EntryKind::kEntityFamily && entry.has_resource && entry.family == address.family &&
+           (entry.type == "**" ||
+            (type_matches(entry.type, address.entity_type) && wildcard_match(entry.id, address.entity_id)));
+  };
+  // A write also needs a read grant, so a read entry can name the resource too.
+  std::vector<std::string_view> methods = {method};
+  if (method != "GET") {
+    methods.emplace_back("GET");
+  }
+  for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    for (const std::string_view list_method : methods) {
+      for (const Entry & entry : list_of(static_cast<UserRole>(level), list_method).entries) {
+        if (!names_here(entry)) {
+          continue;
+        }
+        Address concrete = address;
+        concrete.resource_id = entry.resource;
+        if (may_call(role, method, concrete, tree, shared)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool RolePolicy::may_ever_call(UserRole role, std::string_view method, std::string_view openapi_path) const {
+  if (role == UserRole::ADMIN) {
+    return true;
+  }
+  const auto found = std::find_if(shapes_.begin(), shapes_.end(), [&](const Shape & shape) {
+    return shape.route.method == method && shape.route.openapi_path == openapi_path;
+  });
+  if (found == shapes_.end()) {
+    return false;
+  }
+  const Shape & shape = *found;
+  if (!admits(role, shape.templ)) {
+    return false;
+  }
+  // Docs of an entity list are on the way to the granted, so the docs route opens for every role.
+  if (shape.templ.kind == AddressKind::kServer || shape.docs_subtree || !is_listed_method(method) || !any_narrowed_) {
+    return true;
+  }
+  for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    const auto current = static_cast<UserRole>(level);
+    if (current != role && !admits(current, shape.templ)) {
+      break;
+    }
+    const RoleList & list = list_of(current, method);
+    if (list.is_default) {
+      return true;
+    }
+    if (std::any_of(list.entries.begin(), list.entries.end(), [&](const Entry & entry) {
+          return reaches_ever(entry, shape);
+        })) {
+      return true;
+    }
+  }
+  return method == "GET" && lists_.hide_inaccessible && opened_on_the_way(role, shape);
+}
+
+// An entry can cover some address of the route, the entities below a whole area or component included.
+bool RolePolicy::reaches_ever(const Entry & entry, const Shape & shape) const {
+  if (can_reach(entry, shape)) {
+    return true;
+  }
+  if (entry.kind != EntryKind::kEntityWhole || shape.templ.kind != AddressKind::kEntity ||
+      !(shape.templ.family.empty() || contains(kLandedEntityFamilies, shape.templ.family))) {
+    return false;
+  }
+  const std::string & below = shape.templ.entity_type;
+  return (entry.type == "areas" && (below == "areas" || below == "components" || below == "apps")) ||
+         (entry.type == "components" && (below == "components" || below == "apps"));
+}
+
+// Entity types the role's GET entries can make visible, directly or as an ancestor.
+std::set<std::string> RolePolicy::visible_types(UserRole role) const {
+  std::set<std::string> direct;
+  for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    const RoleList & list = list_of(static_cast<UserRole>(level), "GET");
+    if (list.is_default) {
+      return std::set<std::string>(kEntityTypes.begin(), kEntityTypes.end());
+    }
+    for (const Entry & entry : list.entries) {
+      for (const char * type : kEntityTypes) {
+        if (entry.kind == EntryKind::kEntityWhole) {
+          const bool below = (entry.type == "areas" && std::string_view(type) != "functions") ||
+                             (entry.type == "components" &&
+                              (std::string_view(type) == "components" || std::string_view(type) == "apps"));
+          if (type_matches(entry.type, type) || below) {
+            direct.insert(type);
+          }
+        } else if (entry.kind == EntryKind::kEntityFamily) {
+          const bool has_route = entry.family == "docs" || get_families_.count({type, entry.family}) != 0;
+          if (has_route && (entry.type == "**" || type_matches(entry.type, type))) {
+            direct.insert(type);
+          }
+        }
+      }
+    }
+  }
+  std::set<std::string> seen = direct;
+  if (direct.count("apps") != 0) {
+    seen.insert("components");
+  }
+  if (seen.count("components") != 0) {
+    seen.insert("areas");
+  }
+  return seen;
+}
+
+// The flag opens the route on the way to something the role's entries grant.
+bool RolePolicy::opened_on_the_way(UserRole role, const Shape & shape) const {
+  const Address & route = shape.templ;
+  if (route.kind == AddressKind::kEntityList) {
+    return true;
+  }
+  if (route.kind != AddressKind::kEntity || shape.has_resource) {
+    return false;
+  }
+  if (contains(kResourceCollections, route.family)) {
+    for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+      const RoleList & list = list_of(static_cast<UserRole>(level), "GET");
+      if (list.is_default) {
+        return true;
+      }
+      for (const Entry & entry : list.entries) {
+        if (entry.kind == EntryKind::kEntityFamily && entry.has_resource && entry.family == route.family &&
+            (entry.type == "**" || type_matches(entry.type, route.entity_type))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  const auto seen = visible_types(role);
+  std::string leads_to;
+  if (route.family.empty()) {
+    leads_to = route.entity_type;
+  } else if (route.entity_type == "areas" && route.family == "subareas") {
+    leads_to = "areas";
+  } else if ((route.entity_type == "areas" && (route.family == "components" || route.family == "contains")) ||
+             (route.entity_type == "components" && route.family == "subcomponents")) {
+    leads_to = "components";
+  } else if (route.entity_type == "components" && route.family == "hosts") {
+    leads_to = "apps";
+  }
+  return !leads_to.empty() && seen.count(leads_to) != 0;
+}
+
+Address RolePolicy::address_of(std::string_view type, std::string_view id, std::string_view family,
+                               std::string_view resource) const {
+  std::string path = api_prefix_;
+  path.append("/").append(type).append("/").append(id);
+  if (!family.empty()) {
+    path.append("/").append(family);
+  }
+  if (!resource.empty()) {
+    path.append("/").append(resource);
+  }
+  return classify_inner("GET", path, 0);
+}
+
+bool RolePolicy::may_read(UserRole role, const Address & address, const ThreadSafeEntityCache * tree,
+                          VisibilityPtr * shared) const {
+  return admits(role, address) && allows(role, "GET", address, tree, shared);
+}
+
+bool RolePolicy::grants_resource_in(UserRole role, std::string_view type, std::string_view id,
+                                    std::string_view family) const {
+  for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    const RoleList & list = list_of(static_cast<UserRole>(level), "GET");
+    if (list.is_default) {
+      return true;
+    }
+    for (const Entry & entry : list.entries) {
+      if (entry.kind == EntryKind::kEntityFamily && entry.has_resource && entry.family == family &&
+          (entry.type == "**" || (type_matches(entry.type, type) && wildcard_match(entry.id, id)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+struct RolePolicy::Collection::State {
+  const RolePolicy * policy{nullptr};
+  UserRole role{UserRole::ADMIN};
+  Address base;           // the collection, resource left empty
+  bool templated{false};  // base is a resource route; only the resource ID changes per element
+  std::string type;
+  std::string id;
+  std::string family;
+  bool all{false};
+  Context ctx;
+};
+
+RolePolicy::Collection RolePolicy::collection_of(UserRole role, std::string_view type, std::string_view id,
+                                                 std::string_view family, const ThreadSafeEntityCache * tree) const {
+  Collection result;
+  if (!filters(role)) {
+    return result;
+  }
+  auto state = std::make_shared<Collection::State>();
+  state->policy = this;
+  state->role = role;
+  state->type = std::string(type);
+  state->id = std::string(id);
+  state->family = std::string(family);
+  state->ctx.tree = tree;
+  state->base = address_of(type, id, family, "");
+  const Address probe = address_of(type, id, family, "x");
+  state->templated = probe.kind == AddressKind::kEntity && probe.family == family && !probe.resource_id.empty();
+  if (state->templated) {
+    state->base.min_role = probe.min_role;
+    state->base.read_min_role = probe.read_min_role;
+  }
+  state->all = admits(role, state->base) && allowed_by_lists(role, "GET", state->base, state->ctx);
+  result.state_ = std::move(state);
+  return result;
+}
+
+bool RolePolicy::Collection::filtering() const {
+  return state_ != nullptr;
+}
+
+bool RolePolicy::Collection::holds_all() const {
+  return state_ == nullptr || state_->all;
+}
+
+bool RolePolicy::Collection::reads(std::string_view resource_id) const {
+  if (holds_all()) {
+    return true;
+  }
+  const State & s = *state_;
+  // An operation id with an `executions` segment is routed as the executions of a shorter id: decide
+  // such an element by classifying its own address.
+  const bool routed_apart = s.family == "operations" && [&] {
+    const std::string_view id(resource_id);
+    for (size_t at = id.find("/executions"); at != std::string_view::npos; at = id.find("/executions", at + 1)) {
+      const size_t end = at + 11;
+      if (end == id.size() || id[end] == '/') {
+        return true;
+      }
+    }
+    return false;
+  }();
+  if (!s.templated || routed_apart) {
+    return s.policy->may_read(s.role, s.policy->address_of(s.type, s.id, s.family, resource_id), s.ctx.tree);
+  }
+  Address address = s.base;
+  const std::string raw(resource_id);
+  address.resource_id = s.family == "data" ? normalize_data_resource(raw) : normalize_resource(raw);
+  return !address.resource_id.empty() && s.policy->admits(s.role, address) &&
+         s.policy->allowed_by_lists(s.role, "GET", address, s.ctx);
+}
+
+bool RolePolicy::Collection::names_member(std::string_view member) const {
+  if (holds_all()) {
+    return true;
+  }
+  const State & s = *state_;
+  return s.policy->member_named(s.role, s.base, member, s.ctx);
+}
+
+bool RolePolicy::Collection::names_member_explicitly(std::string_view member) const {
+  if (holds_all()) {
+    return true;
+  }
+  const State & s = *state_;
+  return s.policy->member_named(s.role, s.base, member, s.ctx, true);
+}
+
+bool RolePolicy::member_named(UserRole role, const Address & base, std::string_view member, const Context & ctx,
+                              bool explicit_only) const {
+  const RoleList & list = list_of(role, "GET");
+  if (list.is_default) {
+    return true;
+  }
+  for (const Entry & entry : list.entries) {
+    if (entry.kind == EntryKind::kEntityFamily && entry.has_resource) {
+      Entry whole = entry;
+      whole.has_resource = false;
+      if (!covers(whole, base, ctx)) {
+        continue;
+      }
+      // A resource with no member half is owned by a member nobody can name before asking.
+      const size_t colon = entry.resource.find(':');
+      if (colon == std::string::npos ? !explicit_only
+                                     : wildcard_match(std::string_view(entry.resource).substr(0, colon), member)) {
+        return true;
+      }
+    } else if (covers(entry, base, ctx)) {
+      return true;
+    }
+  }
+  if (role == UserRole::VIEWER) {
+    return false;
+  }
+  const auto weaker = static_cast<UserRole>(static_cast<int>(role) - 1);
+  return admits(weaker, base) && member_named(weaker, base, member, ctx, explicit_only);
+}
+
+VisibilityPtr RolePolicy::snapshot(UserRole role, const ThreadSafeEntityCache & tree) const {
+  auto result = std::make_shared<EntitySet>();
+  const uint64_t generation = tree.generation();
+  result->generation_ = generation;
+  std::vector<const Entry *> entries;
+  for (int level = static_cast<int>(role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    const RoleList & list = list_of(static_cast<UserRole>(level), "GET");
+    if (list.is_default) {
+      result->everything_ = true;
+      return result;
+    }
+    for (const Entry & entry : list.entries) {
+      entries.push_back(&entry);
+    }
+  }
+
+  result->nodes_ = tree.get_topology();
+  if (tree.generation() != generation) {
+    result->generation_.reset();
+  }
+  const auto & nodes = result->nodes_;
+  const auto key_of = [](std::string_view type, const std::string & id) {
+    std::string key(type);
+    key.push_back('/');
+    key += id;
+    return key;
+  };
+  std::unordered_map<std::string, size_t> index;
+  index.reserve(nodes.size());
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const std::string key = key_of(type_name_of(nodes[i].type), nodes[i].id);
+    index.emplace(key, i);
+    result->known_.insert(key);
+  }
+  std::vector<std::vector<size_t>> parents(nodes.size());
+  std::vector<std::vector<size_t>> children(nodes.size());
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    for (const auto & [parent_type, parent_id] : nodes[i].parents) {
+      const auto found = index.find(key_of(type_name_of(parent_type), parent_id));
+      if (found != index.end()) {
+        parents[i].push_back(found->second);
+        children[found->second].push_back(i);
+      }
+    }
+  }
+
+  // A node is covered when a whole-entity entry names it or a parent is covered, and seen
+  // directly when covered or when a family entry names it for a type that has that family.
+  std::vector<char> direct(nodes.size(), 0);
+  std::vector<size_t> pending;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const std::string type = type_name_of(nodes[i].type);
+    for (const Entry * entry : entries) {
+      if (entry->kind == EntryKind::kEntityFamily) {
+        const bool has_route = entry->family == "docs" || get_families_.count({type, entry->family}) != 0;
+        if (has_route &&
+            (entry->type == "**" || (type_matches(entry->type, type) && wildcard_match(entry->id, nodes[i].id)))) {
+          direct[i] = 1;
+        }
+      } else if (entry->kind == EntryKind::kEntityWhole && type_matches(entry->type, type) &&
+                 wildcard_match(entry->id, nodes[i].id)) {
+        pending.push_back(i);
+      }
+    }
+  }
+  while (!pending.empty()) {
+    const size_t current = pending.back();
+    pending.pop_back();
+    if (direct[current] == 2) {
+      continue;
+    }
+    direct[current] = 2;
+    for (const size_t child : children[current]) {
+      pending.push_back(child);
+    }
+  }
+
+  // Every ancestor of a directly seen node is seen, each node marked once.
+  std::vector<char> seen(nodes.size(), 0);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    if (direct[i] == 0) {
+      continue;
+    }
+    pending.assign(1, i);
+    while (!pending.empty()) {
+      const size_t current = pending.back();
+      pending.pop_back();
+      if (seen[current] != 0) {
+        continue;
+      }
+      seen[current] = 1;
+      result->keys_.insert(key_of(type_name_of(nodes[current].type), nodes[current].id));
+      for (const size_t parent : parents[current]) {
+        pending.push_back(parent);
+      }
+    }
+  }
+  return result;
+}
+
+// A relation list leads on the way to the granted when it holds an entity the role sees. The docs
+// of an address follow the address; their content is filtered by the same view.
+bool RolePolicy::on_the_way(UserRole role, const Address & address, const ThreadSafeEntityCache * tree,
+                            VisibilityPtr * shared) const {
+  if (tree == nullptr) {
+    return false;
+  }
+  if (address.kind == AddressKind::kEntityList) {
+    return true;
+  }
+  if (address.kind != AddressKind::kEntity) {
+    return false;
+  }
+  if (address.resource_id.empty() && contains(kResourceCollections, address.family) &&
+      get_families_.count({address.entity_type, address.family}) != 0 &&
+      grants_resource_in(role, address.entity_type, address.entity_id, address.family)) {
+    return true;
+  }
+  const bool area_relation =
+      address.entity_type == "areas" &&
+      (address.family == "subareas" || address.family == "components" || address.family == "contains");
+  const bool component_relation =
+      address.entity_type == "components" && (address.family == "subcomponents" || address.family == "hosts");
+  if (!address.family.empty() && !area_relation && !component_relation) {
+    return false;
+  }
+  VisibilityPtr local;
+  VisibilityPtr & view = shared != nullptr ? *shared : local;
+  if (view == nullptr) {
+    view = snapshot(role, *tree);
+  }
+  if (view->everything_) {
+    return true;
+  }
+  if (!view->contains(address.entity_type, address.entity_id)) {
+    return false;
+  }
+  if (address.family.empty()) {
+    return true;
+  }
+
+  // Areas whose components `contains` lists: the area and every area below it.
+  std::set<std::string> areas = {address.entity_id};
+  if (address.family == "contains") {
+    for (bool grown = true; grown;) {
+      grown = false;
+      for (const auto & node : view->nodes_) {
+        if (node.type != SovdEntityType::AREA || areas.count(node.id) != 0) {
+          continue;
+        }
+        const bool below = std::any_of(node.parents.begin(), node.parents.end(), [&](const auto & parent) {
+          return parent.first == SovdEntityType::AREA && areas.count(parent.second) != 0;
+        });
+        if (below) {
+          areas.insert(node.id);
+          grown = true;
+        }
+      }
+    }
+  }
+  SovdEntityType wanted_type = SovdEntityType::APP;
+  SovdEntityType parent_type = SovdEntityType::COMPONENT;
+  if (address.family == "subareas") {
+    wanted_type = SovdEntityType::AREA;
+    parent_type = SovdEntityType::AREA;
+  } else if (address.family == "components" || address.family == "contains") {
+    wanted_type = SovdEntityType::COMPONENT;
+    parent_type = SovdEntityType::AREA;
+  } else if (address.family == "subcomponents") {
+    wanted_type = SovdEntityType::COMPONENT;
+  }
+  return std::any_of(view->nodes_.begin(), view->nodes_.end(), [&](const auto & node) {
+    if (node.type != wanted_type || !view->contains(type_name_of(node.type), node.id)) {
+      return false;
+    }
+    return std::any_of(node.parents.begin(), node.parents.end(), [&](const auto & parent) {
+      return parent.first == parent_type && (parent_type == SovdEntityType::AREA ? areas.count(parent.second) != 0
+                                                                                 : parent.second == address.entity_id);
+    });
+  });
 }
 
 // The route has a resource position and, when that position is a literal, the entry can match it.
@@ -697,13 +1300,12 @@ void RolePolicy::check(const Environment & env) {
   constexpr const char * kAboveCeiling = "entry is above the role's level";
   constexpr const char * kWiderThanRead = "write is wider than read";
   constexpr const char * kNoEffect = "list has no effect";
-  constexpr const char * kNotSupported = "entry form not supported yet";
-  constexpr const char * kFlagUnavailable = "hide_inaccessible is not available yet";
+  constexpr const char * kClosedFamily = "entry names a family closed to role lists";
   constexpr const char * kHybridFallback = "hybrid discovery fell back to runtime_only";
   constexpr const char * kPublicBypass = "public route bypasses the role lists";
 
-  // Parse every list first, so a syntax error is found whichever rule would have fired next.
   std::string first_narrowed;
+  // Rule: unknown keys. The node already refuses them where it reads the parameters.
   for (const auto & [role, methods] : lists_.entries) {
     if (role == UserRole::ADMIN) {
       fail("auth.roles.admin", kUnknownKey, "admin takes no entries");
@@ -908,13 +1510,13 @@ void RolePolicy::check(const Environment & env) {
     }
   }
 
-  // Rule: an entry form that has not landed.
+  // Rule: an entry names a family outside the landed families.
   for (const UserRole role : kListedRoles) {
     for (const char * method : kListedMethods) {
       for (const auto & entry : list_of(role, method).entries) {
         if (!supported(entry)) {
-          fail_entry(param_label(role, method), entry.text, kNotSupported,
-                     "an entry may not name a family that is not open to lists");
+          fail_entry(param_label(role, method), entry.text, kClosedFamily,
+                     "an entry may not name a family closed to role lists");
         }
       }
     }
@@ -924,10 +1526,6 @@ void RolePolicy::check(const Environment & env) {
   if (any_narrowed_ && !env.hybrid_fallback_cause.empty()) {
     fail(first_narrowed, kHybridFallback,
          env.hybrid_fallback_cause + "; fix discovery.manifest_path or leave the role lists at their defaults");
-  }
-
-  if (lists_.hide_inaccessible) {
-    fail("auth.hide_inaccessible", kFlagUnavailable, "leave it unset or false");
   }
 
   // Rule: a public route is answered with no role, so it would be a hole through the lists.
@@ -940,10 +1538,12 @@ void RolePolicy::check(const Environment & env) {
       if (!parsed) {
         continue;
       }
+      // A docs address of a server route is served by the docs route.
       const Address address = classify(parsed->method, parsed->path);
-      if (address.kind != AddressKind::kServer || !contains(kPublicServerRoutes, address.server_route)) {
+      if (address.kind != AddressKind::kServer || address.docs ||
+          !contains(kPublicServerRoutes, address.server_route)) {
         fail_entry("auth.public_routes", raw, kPublicBypass,
-                   "with role lists only \"/\", \"/health\" and \"/version-info\" may be public");
+                   "with role lists only \"/\", \"/health\" and \"/version-info\" may be public, not their /docs");
       }
     }
   }

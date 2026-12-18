@@ -31,6 +31,7 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/role_policy.hpp"
+#include "ros2_medkit_gateway/core/auth/role_view.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -450,9 +451,14 @@ class HandlerContext {
   };
 
   /// The caller, or nullopt when no role policy is in force (auth off, or every
-  /// list at its default). The token is validated again here; a failure is a
-  /// 401 `rbac_refusal`.
+  /// list at its default and `auth.hide_inaccessible` off). The token is
+  /// validated again here; a failure is a 401 `rbac_refusal`.
   tl::expected<std::optional<Caller>, ErrorInfo> caller(const http::TypedRequest & req) const;
+
+  /// What the caller may see. Hides nothing without `auth.hide_inaccessible` or for admin.
+  /// With the flag, a role whose own `GET` list is narrowed sees only what it may read, and
+  /// every role but admin gets its `/docs` cut. The error is the one of `caller`.
+  tl::expected<auth::RoleView, ErrorInfo> view(const http::TypedRequest & req) const;
 
   /// An RBAC refusal raised in a handler. It is rendered as the middleware's
   /// OAuth2 body: 403 `insufficient_scope`, or 401 `invalid_token`.

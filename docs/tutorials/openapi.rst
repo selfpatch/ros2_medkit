@@ -30,6 +30,12 @@ Entity-level specs reflect the actual capabilities of each entity at
 runtime. Plugin-registered vendor routes also appear when the requested
 path matches a plugin route prefix.
 
+With ``auth.hide_inaccessible`` on, every role but ``admin`` is described
+only what it may use, its lists at their defaults or not: the root spec leaves
+out the operations the role can never call, and a scoped spec holds exactly the
+operations the role may call on that entity and the paths that carry one. ``admin`` gets the full spec.
+See :ref:`role-view`.
+
 Swagger UI
 ----------
 

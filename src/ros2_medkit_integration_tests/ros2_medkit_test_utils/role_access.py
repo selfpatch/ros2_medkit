@@ -21,11 +21,16 @@ token, so every helper here sends one. The allow signal of a role-list test is
 """
 
 import concurrent.futures
-import time
 
 import requests
 
-from ros2_medkit_test_utils.constants import API_BASE_PATH, DISCOVERY_INTERVAL, DISCOVERY_TIMEOUT
+from ros2_medkit_test_utils.constants import (
+    API_BASE_PATH,
+    DISCOVERY_INTERVAL,
+    DISCOVERY_TIMEOUT,
+    get_time_scale,
+)
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 ROLES = ('viewer', 'operator', 'configurator', 'admin')
 
@@ -40,17 +45,15 @@ def client_entries(prefix='rl'):
     return [f'{prefix}_{role}:{prefix}_{role}_secret:{role}' for role in ROLES]
 
 
-# Admin replies per fixture. Admin is never limited by lists, so gateways that serve
-# the same fixture under different lists share what admin got on an address.
-_ADMIN_REPLIES = {}
-
-
 class RoleClient:
-    """Issues requests to one gateway as each of the four roles."""
+    """Issues requests to one gateway as each of the four roles.
 
-    def __init__(self, port, prefix='rl', host='127.0.0.1', fixture=None):
-        key = port if fixture is None else fixture
-        self.admin_replies = _ADMIN_REPLIES.setdefault(key, {})
+    ``admin_replies`` holds what admin got on an address of this gateway, so the admin
+    precondition of a sweep is always read from the gateway the sweep judges.
+    """
+
+    def __init__(self, port, prefix='rl', host='127.0.0.1'):
+        self.admin_replies = {}
         self.root = f'http://{host}:{port}'
         self.base = f'{self.root}{API_BASE_PATH}'
         self.prefix = prefix
@@ -64,9 +67,10 @@ class RoleClient:
         """Return a bearer token for ``role``, polling until the gateway issues one."""
         if role in self._tokens:
             return self._tokens[role]
-        deadline = time.monotonic() + deadline_s
         last = None
-        while time.monotonic() < deadline:
+
+        def issued():
+            nonlocal last
             try:
                 response = self._session.post(
                     f'{self.base}/auth/authorize',
@@ -75,16 +79,19 @@ class RoleClient:
                         'client_id': f'{self.prefix}_{role}',
                         'client_secret': f'{self.prefix}_{role}_secret',
                     },
-                    timeout=5,
+                    timeout=5 * get_time_scale(),
                 )
-                if response.status_code == 200:
-                    self._tokens[role] = response.json()['access_token']
-                    return self._tokens[role]
-                last = f'{response.status_code} {response.text[:200]}'
             except requests.RequestException as exc:
                 last = str(exc)
-            time.sleep(0.5)
-        raise AssertionError(f'no token for {role} within {deadline_s}s (last: {last})')
+                return None
+            last = f'{response.status_code} {response.text[:200]}'
+            return response.json()['access_token'] if response.status_code == 200 else None
+
+        token = wait_until(issued, timeout=deadline_s, interval=0.5)
+        if token is None:
+            raise AssertionError(f'no token for {role} within {deadline_s}s (last: {last})')
+        self._tokens[role] = token
+        return token
 
     def headers(self, role):
         return {'Authorization': f'Bearer {self.token(role)}'}
@@ -95,7 +102,7 @@ class RoleClient:
         A write without a body gets an empty JSON object: without a
         Content-Length the server waits for a body that never arrives.
         """
-        kwargs.setdefault('timeout', 15)
+        kwargs.setdefault('timeout', 15 * get_time_scale())
         headers = dict(kwargs.pop('headers', {}))
         headers.update(self.headers(role))
         if method in ('POST', 'PUT', 'PATCH') and 'json' not in kwargs and 'data' not in kwargs:
@@ -124,23 +131,26 @@ class RoleClient:
         The base class polls without a token, which under ``require_auth_for:
         all`` reads an empty tree as done.
         """
-        deadline = time.monotonic() + DISCOVERY_TIMEOUT
         missing = None
-        while time.monotonic() < deadline:
+
+        def discovered():
+            nonlocal missing
             try:
                 apps = self.request('admin', 'GET', '/apps')
                 areas = self.request('admin', 'GET', '/areas')
-                if apps.status_code == 200 and areas.status_code == 200:
-                    app_ids = {a.get('id') for a in apps.json().get('items', [])}
-                    area_ids = {a.get('id') for a in areas.json().get('items', [])}
-                    missing = (set(required_apps) - app_ids, set(required_areas) - area_ids)
-                    if len(app_ids) >= min_apps and not missing[0] and not missing[1]:
-                        return
             except requests.RequestException:
-                pass
-            time.sleep(DISCOVERY_INTERVAL)
-        raise AssertionError(
-            f'discovery incomplete after {DISCOVERY_TIMEOUT}s (missing: {missing})')
+                return False
+            if apps.status_code != 200 or areas.status_code != 200:
+                return False
+            app_ids = {a.get('id') for a in apps.json().get('items', [])}
+            area_ids = {a.get('id') for a in areas.json().get('items', [])}
+            missing = (set(required_apps) - app_ids, set(required_areas) - area_ids)
+            return len(app_ids) >= min_apps and not missing[0] and not missing[1]
+
+        if not wait_until(discovered, timeout=DISCOVERY_TIMEOUT, interval=DISCOVERY_INTERVAL,
+                          scale=False):
+            raise AssertionError(
+                f'discovery incomplete after {DISCOVERY_TIMEOUT}s (missing: {missing})')
 
     def probe_sse(self, role, path, read_timeout=3.0):
         """Return an ``Outcome`` for a stream route; the stream is closed after the headers.
@@ -151,7 +161,7 @@ class RoleClient:
         try:
             with self._session.get(
                 f'{self.base}{path}', headers=self.headers(role), stream=True,
-                timeout=(5, read_timeout),
+                timeout=(5 * get_time_scale(), read_timeout * get_time_scale()),
             ) as response:
                 return Outcome(response.status_code, is_rbac_denied(response), reached(response))
         except requests.exceptions.ReadTimeout:
@@ -241,7 +251,7 @@ def rbac_outcome(client, role, method, path, **kwargs):
 
     ``role`` None sends no credential. A write without a body gets ``{}``.
     """
-    kwargs.setdefault('timeout', 15)
+    kwargs.setdefault('timeout', 15 * get_time_scale())
     kwargs.setdefault('headers', {} if role is None else client.headers(role))
     if method in ('POST', 'PUT') and 'json' not in kwargs and 'data' not in kwargs:
         kwargs['json'] = {}

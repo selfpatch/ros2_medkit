@@ -21,7 +21,6 @@ second gateway pair a peer's app collides with a local id, so the remote id chan
 the entry names an id, and each id gets what its own owner serves.
 """
 
-import time
 import unittest
 
 import launch
@@ -48,6 +47,7 @@ from ros2_medkit_test_utils.role_fixtures import (
     TREE_MANIFEST,
     write_manifest,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORT_G = get_test_port(0)
 PORT_P = get_test_port(1)
@@ -72,7 +72,8 @@ def generate_test_description():
         port=PORT_G, name='ch_g',
         extra_params=gateway_params(
             LISTS_G, prefix='ch_g',
-            extra={'discovery.mode': 'hybrid', 'discovery.manifest_path': MANIFEST}))
+            extra={'discovery.mode': 'hybrid', 'discovery.manifest_path': MANIFEST,
+                   'auth.hide_inaccessible': True}))
     gateway_p = create_gateway_node(
         port=PORT_P, name='ch_p',
         extra_params=gateway_params(
@@ -91,7 +92,7 @@ def generate_test_description():
     nodes = create_demo_nodes(['rpm_sensor', 'calibration'])
     return launch.LaunchDescription([
         gateway_g, gateway_p, gateway_q,
-        launch.actions.TimerAction(period=2.0, actions=[*nodes, create_fault_manager_node()]),
+        *nodes, create_fault_manager_node(),
         launch_testing.actions.ReadyToTest(),
     ]), {'gw_g': gateway_g, 'gw_p': gateway_p, 'gw_q': gateway_q}
 
@@ -101,17 +102,12 @@ _clients = {}
 
 def client(name, port):
     if name not in _clients:
-        _clients[name] = RoleClient(port, prefix=name, fixture=name)
+        _clients[name] = RoleClient(port, prefix=name)
     return _clients[name]
 
 
 def wait_for(condition, what, timeout=45.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return
-        time.sleep(0.5)
-    raise AssertionError(f'{what} not seen within {timeout}s')
+    wait_until(condition, timeout=timeout, interval=0.5, message=f'{what} not seen')
 
 
 def app_ids(c):
@@ -121,6 +117,13 @@ def app_ids(c):
 
 def topics(response):
     return {i['id'] for i in response.json().get('items', [])} if response.ok else set()
+
+
+def data_doc(c, role, data_path):
+    """Return the paths of a role's document of a data collection."""
+    response = c.request(role, 'GET', f'{data_path}/docs')
+    assert response.status_code == 200, f'{role} {data_path}/docs: {response.status_code}'
+    return set(response.json()['paths'])
 
 
 class TestGateway:
@@ -180,6 +183,120 @@ class TestUndeclaredNodeInHybrid(TestGateway, unittest.TestCase):
         self.assertEqual(gone.status_code, 404)
 
 
+class TestViewFollowsTheTree(TestGateway, unittest.TestCase):
+    """With the flag on, a list shows a new node exactly when an entry matches it."""
+
+    def listed(self, role):
+        response = self.c.request(role, 'GET', '/apps')
+        self.assertEqual(response.status_code, 200, role)
+        return {a['id'] for a in response.json()['items']}
+
+    def test_a_new_node_without_a_grant_is_in_admins_list_and_not_in_the_viewers(self):
+        c = self.c
+        self.assertNotIn('fresh_node', self.listed('admin'))
+        self.assertNotIn('fresh_node', self.listed('viewer'))
+        node = self.start(PROBE, 'fresh_node', '/late')
+        wait_for(lambda: 'fresh_node' in app_ids(c), 'fresh_node as an app')
+        self.assertIn('fresh_node', self.listed('admin'))
+        self.assertNotIn('fresh_node', self.listed('viewer'))
+        self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', '/apps/fresh_node')))
+        self.stop(node)
+        wait_for(lambda: 'fresh_node' not in app_ids(c), 'fresh_node gone')
+        self.assertNotIn('fresh_node', self.listed('viewer'))
+
+    def test_a_new_node_an_entry_matches_is_listed_from_its_first_appearance_to_its_end(self):
+        c = self.c
+        self.assertNotIn('granted_view', self.listed('viewer'))
+        node = self.start(PROBE, 'granted_view', '/late')
+        wait_for(lambda: 'granted_view' in app_ids(c), 'granted_view as an app')
+        self.assertIn('granted_view', self.listed('viewer'))
+        self.assertEqual(c.request('viewer', 'GET', '/apps/granted_view').status_code, 200)
+        self.stop(node)
+        wait_for(lambda: 'granted_view' not in app_ids(c), 'granted_view gone')
+        self.assertNotIn('granted_view', self.listed('viewer'))
+        self.assertNotIn('granted_view', self.listed('admin'))
+
+    def test_a_declared_app_keeps_its_place_offline_and_online(self):
+        c = self.c
+        inside, outside = 'a-temp', 'a-probe'
+        before = self.listed('viewer')
+        self.assertIn(inside, before)
+        self.assertNotIn(outside, before)
+        self.assertIn(outside, self.listed('admin'))
+        temp = self.start(TEMP, 'temp_sensor', '/powertrain/engine')
+        probe = self.start(PROBE, 'role_probe', '/probe')
+        probe_data = '/apps/a-probe/data'
+        wait_for(lambda: '/probe/battery' in topics(c.request('admin', 'GET', probe_data)),
+                 'a-probe online')
+        self.assertIn(inside, self.listed('viewer'))
+        self.assertNotIn(outside, self.listed('viewer'))
+        self.stop(temp)
+        self.stop(probe)
+        wait_for(lambda: not topics(c.request('admin', 'GET', probe_data)), 'a-probe offline')
+        self.assertIn(inside, self.listed('viewer'))
+        self.assertNotIn(outside, self.listed('viewer'))
+        self.assertIn(outside, self.listed('admin'))
+
+
+class TestDocsFollowTheTree(TestGateway, unittest.TestCase):
+    """With the flag on, a document changes when a node appears only if the node is in the view."""
+
+    def doc(self, role, path):
+        return self.c.request(role, 'GET', '/docs' if path == '/' else f'{path}/docs')
+
+    def paths(self, role, path):
+        response = self.doc(role, path)
+        self.assertEqual(response.status_code, 200, f'{role} {path}/docs')
+        return set(response.json()['paths'])
+
+    # @verifies REQ_INTEROP_002
+    def test_documents_before_and_after_a_granted_and_an_ungranted_node_appear(self):
+        c = self.c
+        granted, fresh = '/apps/granted_doc', '/apps/fresh_doc'
+        kept = ('/', '/areas/plant', '/apps')
+        before = {path: self.doc('viewer', path) for path in kept}
+        for path, response in before.items():
+            self.assertEqual(response.status_code, 200, path)
+        # A data document of an app names that app's own topics.
+        for path in (granted, fresh, f'{granted}/data', f'{fresh}/data'):
+            self.assertEqual(self.doc('admin', path).status_code, 404, path)
+        for path in (granted, f'{granted}/data'):
+            self.assertEqual(self.doc('viewer', path).status_code, 404, path)
+            self.assertFalse(is_rbac_denied(self.doc('viewer', path)), path)
+        self.assertTrue(is_rbac_denied(self.doc('viewer', fresh)))
+        self.assertTrue(is_rbac_denied(self.doc('viewer', f'{fresh}/data')))
+
+        self.start(PROBE, 'granted_doc', '/late')
+        self.start(PROBE, 'fresh_doc', '/late')
+        wait_for(lambda: {'granted_doc', 'fresh_doc'} <= app_ids(c), 'both nodes as apps')
+        for path in (granted, fresh):
+            wait_for(lambda path=path: '/late/battery' in topics(
+                c.request('admin', 'GET', f'{path}/data')), f'{path} data')
+
+        admin = self.paths('admin', granted)
+        self.assertTrue({f'{granted}/data', f'{granted}/locks'} <= admin)
+        shown = self.paths('viewer', granted)
+        self.assertIn(granted, shown)
+        self.assertIn(f'{granted}/data', shown)
+        self.assertNotIn(f'{granted}/locks', shown)
+        self.assertIn(f'{fresh}/locks', self.paths('admin', fresh))
+        self.assertTrue(is_rbac_denied(self.doc('viewer', fresh)))
+        self.assertIn(f'{granted}/data//late/battery', self.paths('viewer', f'{granted}/data'))
+        self.assertIn(f'{fresh}/data//late/battery', self.paths('admin', f'{fresh}/data'))
+        self.assertTrue(is_rbac_denied(self.doc('viewer', f'{fresh}/data')))
+        for path, response in before.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.doc('viewer', path).content, response.content)
+
+        for node in list(self.nodes):
+            self.stop(node)
+        wait_for(lambda: not {'granted_doc', 'fresh_doc'} & app_ids(c), 'both nodes gone')
+        gone = self.doc('viewer', granted)
+        self.assertFalse(is_rbac_denied(gone))
+        self.assertEqual(gone.status_code, 404)
+        self.assertTrue(is_rbac_denied(self.doc('viewer', fresh)))
+
+
 class TestDeclaredAppComesOnline(TestGateway, unittest.TestCase):
 
     def test_an_app_under_a_granted_area_is_covered_offline_and_online(self):
@@ -198,11 +315,17 @@ class TestDeclaredAppComesOnline(TestGateway, unittest.TestCase):
         self.assertEqual(online.status_code, 200)
         self.assertIn('/powertrain/engine/temperature', topics(online))
         self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', outside)))
+        # The data document of a covered app gains the topic; the other app's stays refused.
+        item = f'{inside}//powertrain/engine/temperature'
+        self.assertIn(item, data_doc(c, 'viewer', inside))
+        self.assertIn(f'{outside}//probe/battery', data_doc(c, 'admin', outside))
+        self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', f'{outside}/docs')))
         self.stop(temp)
         self.stop(probe)
         wait_for(lambda: not topics(c.request('admin', 'GET', inside)), 'a-temp offline')
         self.assertEqual(c.request('viewer', 'GET', inside).status_code, 200)
         self.assertTrue(is_rbac_denied(c.request('viewer', 'GET', outside)))
+        self.assertNotIn(item, data_doc(c, 'viewer', inside))
 
 
 class TestPeerIdCollision(unittest.TestCase):

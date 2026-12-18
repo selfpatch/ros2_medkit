@@ -435,6 +435,17 @@ class ThreadSafeEntityCache {
   std::vector<std::pair<SovdEntityType, std::string>> get_lineage(SovdEntityType type,
                                                                   const std::string & entity_id) const;
 
+  /// One entity and the parents it has in the cache.
+  struct TopologyNode {
+    SovdEntityType type{SovdEntityType::UNKNOWN};
+    std::string id;
+    std::vector<std::pair<SovdEntityType, std::string>> parents;
+  };
+
+  /// Every entity with its parents, read under one shared lock. A parent is listed only
+  /// when it exists in the cache, by the same edges as `get_lineage`.
+  std::vector<TopologyNode> get_topology() const;
+
   /// Entity ids that contribute the resources of `entity_id`.
   ///
   /// A grouping entity - an Area, a Function, or a Component with children -

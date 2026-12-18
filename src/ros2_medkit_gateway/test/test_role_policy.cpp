@@ -390,14 +390,16 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
         {{UserRole::OPERATOR, "DELETE"}, kClosed}},
        "write is wider than read"},
       {"operator GET with nothing to narrow", {{{UserRole::OPERATOR, "GET"}, {"/**/data"}}}, "list has no effect"},
-      {"non-landed family", {{{UserRole::VIEWER, "GET"}, {"/**/bulk-data"}}}, "entry form not supported yet"},
-      {"non-landed global", {{{UserRole::VIEWER, "GET"}, {"/updates"}}}, "entry form not supported yet"},
+      {"non-landed family",
+       {{{UserRole::VIEWER, "GET"}, {"/**/bulk-data"}}},
+       "entry names a family closed to role lists"},
+      {"non-landed global", {{{UserRole::VIEWER, "GET"}, {"/updates"}}}, "entry names a family closed to role lists"},
       {"entity resource of a non-landed family",
        {{{UserRole::VIEWER, "GET"}, {"/apps/x/bulk-data/rosbags"}}},
-       "entry form not supported yet"},
+       "entry names a family closed to role lists"},
       {"entity non-landed family",
        {{{UserRole::VIEWER, "GET"}, {"/apps/x/bulk-data"}}},
-       "entry form not supported yet"},
+       "entry names a family closed to role lists"},
       {"entity id with a bad character", {{{UserRole::VIEWER, "GET"}, {"/apps/x%20y"}}}, "entry does not parse"},
       {"entity entry above the ceiling",
        {{{UserRole::VIEWER, "POST"}, {"/apps/x"}}},
@@ -424,14 +426,12 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
        "write is wider than read"},
       {"resource of a non-landed global",
        {{{UserRole::VIEWER, "GET"}, {"/updates/u1"}}},
-       "entry form not supported yet"},
-      {"flag", {}, "hide_inaccessible is not available yet"},
+       "entry names a family closed to role lists"},
   };
   for (const auto & c : cases) {
     SCOPED_TRACE(c.name);
     auto env = closed_env();
     RoleLists lists = make(c.lists);
-    lists.hide_inaccessible = c.name == "flag";
     try {
       RolePolicy policy(lists, routes(), env);
       ADD_FAILURE() << "started";
@@ -441,7 +441,7 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
     }
   }
 
-  // Rule 1: the auth state in force.
+  // Rule 2: the auth state in force.
   auto off = closed_env();
   off.auth_enabled = false;
   EXPECT_NE(refusal(narrowed_viewer, off).find("role lists need authentication on every request"), std::string::npos);
@@ -453,7 +453,7 @@ TEST(RolePolicyStartup, EveryRefusalNamesItsRule) {
   EXPECT_NE(refusal(narrowed_viewer, none).find("role lists need authentication on every request"), std::string::npos);
   EXPECT_EQ(refusal({}, off), "");  // no lists: any auth state starts
 
-  // Rule 10.
+  // Rule 9: a public route.
   auto pub = closed_env();
   pub.public_routes = {"GET /api/v1/apps"};
   EXPECT_NE(refusal(narrowed_viewer, pub).find("public route bypasses the role lists"), std::string::npos);

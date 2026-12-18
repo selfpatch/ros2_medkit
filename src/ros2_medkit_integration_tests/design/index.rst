@@ -151,7 +151,7 @@ focuses on one area of functionality and launches only the nodes it needs.
    * - ``test_discovery_heuristic``
      - Heuristic app naming from node graph
    * - ``test_role_lists_defaults``
-     - No role lists, and every list set to ``/**``, behave as before
+     - Without role lists the built-in table alone decides, and every list set to ``/**`` lets through what no lists let through
    * - ``test_role_lists_startup``
      - Each role list rule that stops the gateway at start, and configurations that start
    * - ``test_role_lists_access``
@@ -159,17 +159,39 @@ focuses on one area of functionality and launches only the nodes it needs.
    * - ``test_role_lists_families``
      - Family entries, inheritance and the write-needs-read rule, checked against every registered route
    * - ``test_role_lists_order``
-     - Entry order and repetition change nothing; the two entity wildcards agree
+     - Entry order and repetition change nothing; removing a key restores access
+   * - ``test_role_lists_wildcards``
+     - The two entity wildcards, ``/**/<family>`` and ``/*/*/<family>``, allow the same routes
    * - ``test_role_lists_resources``
      - Entries that name one resource: the address of every route under four bindings, spellings, ``*`` across ``/``, collection list, entity and entity list
    * - ``test_role_lists_trailing_slash``
      - A path with a trailing ``/`` is authorized like the same path without it, for every role and level
    * - ``test_role_lists_entities``
      - Entity entries, the entity tree, aggregated addresses, write-needs-read and data bound to the entity; resource entries on topics, parameters and member-prefixed ids, and a topic that appears later
+   * - ``test_role_lists_member_split``
+     - ``<member>:<item>`` read as the family's handler reads it: a parameter named after the component's own ID, the component's own ID as an operation member half, and an entry without a member half against the item half
+   * - ``test_role_lists_forwarded_errors``
+     - A forwarded error of a collection the role holds in part, as a JSON object, a JSON array and an HTML page from a peer in the test process: status kept, fixed JSON body
    * - ``test_role_lists_churn``
-     - Entities that appear and vanish; a peer id that collides with a local one
+     - Entities that appear and vanish, as seen through the lists, the view and ``/docs``; a peer id that collides with a local one
    * - ``test_role_lists_aggregation``
-     - A refused request is not forwarded; narrowed data through a component and a remote app; a resource named like the peer prefix
+     - A refused request is not forwarded; narrowed data through a component and a remote app; a resource named like the peer prefix; with the flag, a remote entity's detail, relation list and collection lists, and a list merged from the peer, filtered here; the members of a shared area asked one by one and qualified (also one whose own id starts with the peer prefix), relation items renamed in ``id`` and ``href`` only, a renamed app's data value that spells the peer's address of the app kept as sent, forwarded fault counts, a peer fault named like a local app, plugin bodies behind a peer
+   * - ``test_hide_inaccessible_surfaces``
+     - With ``auth.hide_inaccessible``: entity lists, relation lists, capabilities and member fields show only what the role sees; every listed element is readable and every readable one is listed; the walk from the area list to a granted app; flag off and default roles unchanged
+   * - ``test_hide_inaccessible_unchanged``
+     - With ``auth.hide_inaccessible``: what the flag leaves as it is still names entities outside the role's view: ``depends-on`` and ``is-located-on`` references, a fault's ``reporting_sources``, the entity of a global fault stream frame and lifecycle action links
+   * - ``test_hide_inaccessible_lists``
+     - With ``auth.hide_inaccessible``: ``data``, ``operations``, ``configurations`` and ``faults`` lists, the parameter copy and member fields, an unnamed member that is not asked, plugin lists with and without an ID field, a parameter declared later, plugin errors and list metadata scrubbed for a partial holder, operation ids with an ``executions`` segment, ``component_count`` with external components and with an explicit ``external: false`` app, the bulk reset outcome, the technician; listed if and only if readable on components of several members, plugin lists, the executions of an action and the lists of a narrowed configurator that inherits from two weaker roles; a bare wildcard on a component of several members lists what it matches in each member
+   * - ``test_hide_inaccessible_docs``
+     - With ``auth.hide_inaccessible``: entity and resource ``/docs`` hold what the role may read and call, the main ``/docs`` the operations it can call somewhere (no plugin route); every template a role passed on the fixture is documented to it; with the flag off every role gets admin's document, with it on admin gets the flag-off document and a role at its default lists keeps what its level can call; two roles in both orders, and a burst past the cache bound, each judged within one cache generation
+   * - ``test_hide_inaccessible_whole_view``
+     - With ``auth.hide_inaccessible``: every route on every address of a tree with a plugin and a peer, searched field by field for names outside each role's view
+   * - ``test_hide_inaccessible_example``
+     - The three-level example of the authentication tutorial, read from the page, starts and each client can do what the text says and is refused what it says
+   * - ``test_hide_inaccessible_scale``
+     - Parameter service calls counted at the node (an unnamed member is not queried), and the viewer's list within 1.5 times admin's, at 300 parameters with 30 entries and at 2000 with 800
+   * - ``test_hide_inaccessible_deep_tree``
+     - The viewer's app list, component list and the relation list of the deepest component within 1.5 times admin's, on an area chain and a component chain eight levels each with a thousand apps below them
    * - ``test_role_lists_runtime_only``
      - Entity entries in ``runtime_only``: host component on and off, area entry, warnings
 

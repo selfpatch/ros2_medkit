@@ -27,6 +27,7 @@
 #include "route_registry.hpp"
 #include "schema_builder.hpp"
 
+#include "ros2_medkit_gateway/core/auth/role_view.hpp"
 #include "ros2_medkit_gateway/core/config.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/dto/entity_capability.hpp"
@@ -96,10 +97,17 @@ class CapabilityGenerator {
   ///
   /// This is the form the cache holds and the form the `/docs` routes serve,
   /// so a served document is never a copy of a parsed DOM.
+  ///
+  /// `view` is the caller's view. Unless it describes all, the document keeps
+  /// what the role may use: in the main document the operations it can call on
+  /// some address, in a scoped document the operations it may call on that
+  /// entity and the paths that carry at least one of them.
+  ///
   /// `auth_header` is presented to a peer asked what one of its entities serves
   /// (the scoped /docs of an entity this gateway serves from a peer). Such a
   /// document depends on the peer's answer, so it is never cached.
   std::optional<std::string> generate_serialized(const std::string & base_path,
+                                                 const auth::RoleView & view = auth::RoleView(),
                                                  const std::string & auth_header = "") const;
 
   /// The same document parsed.
@@ -226,6 +234,11 @@ class CapabilityGenerator {
   /// returns still goes through `generate_impl`'s document-wide pass.
   std::optional<nlohmann::json> build_document(const std::string & base_path) const;
 
+  /// Drop from `document` what `view` may not use: in the main document the
+  /// operations it can never call, in a scoped one the operations it may not
+  /// call on that path. A path left without an operation goes.
+  static void keep_usable(nlohmann::json & document, bool main_document, const auth::RoleView & view);
+
   /// Rewrite every per-operation `security` requirement so it states what the
   /// running gateway's auth middleware does to that operation, whichever
   /// producer wrote it. See the implementation for the two configurations.
@@ -244,9 +257,9 @@ class CapabilityGenerator {
   [[nodiscard]] static bool adopt_projected_framework(nlohmann::json & item, const nlohmann::json & paths,
                                                       const std::string & sibling_key);
 
-  /// Build a cache key and return its generation, invalidating the cache if
-  /// the entity cache generation has changed.
-  std::pair<std::string, uint64_t> get_cache_key(const std::string & path) const;
+  /// Build a cache key for the given path and audience and return its
+  /// generation, invalidating the cache if the entity cache generation has changed.
+  std::pair<std::string, uint64_t> get_cache_key(const std::string & path, const std::string & audience) const;
 
   /// Look up a previously cached document by key.
   std::optional<std::string> lookup_cache(const std::string & key) const;

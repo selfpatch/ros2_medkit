@@ -21,7 +21,6 @@ and grants nothing. The gateway logs one warning at startup for each entry that
 names a specific app or an area.
 """
 
-import time
 import unittest
 
 import launch
@@ -38,6 +37,7 @@ from ros2_medkit_test_utils.role_fixtures import (
     TREE_MANIFEST,
     write_manifest,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.startup_probe import closed_params, output_so_far, running_gateway
 
 PORT = get_test_port()
@@ -64,14 +64,12 @@ def params(host_enabled, mode=None, **extra):
 
 
 def wait_for_nodes(client):
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
+    def discovered():
         response = client.request('admin', 'GET', '/apps')
         ids = {a['id'] for a in response.json().get('items', [])}
-        if {'temp_sensor', 'rpm_sensor'} <= ids:
-            return
-        time.sleep(0.5)
-    raise AssertionError('demo nodes not discovered')
+        return {'temp_sensor', 'rpm_sensor'} <= ids
+
+    wait_until(discovered, timeout=60.0, interval=0.5, message='demo nodes not discovered')
 
 
 def host_id(client):

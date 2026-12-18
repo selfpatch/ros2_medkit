@@ -32,7 +32,9 @@ from ament_index_python.packages import get_package_prefix
 import requests
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH, get_time_scale
+from ros2_medkit_test_utils.ros_graph import wait_until
 
+READY_LINE = 'Medkit Gateway ready on'
 SANITIZER_MARKERS = ('AddressSanitizer', 'ThreadSanitizer', 'runtime error:', 'LeakSanitizer')
 
 _AUTH_ENV = ('MEDKIT_AUTH_DISABLED', 'MEDKIT_JWT_SECRET', 'MEDKIT_CLIENTS')
@@ -95,7 +97,7 @@ def _executable():
 
 def _health_status(port):
     url = f'http://127.0.0.1:{port}{API_BASE_PATH}/health'
-    return requests.get(url, timeout=2).status_code
+    return requests.get(url, timeout=2 * get_time_scale()).status_code
 
 
 def _spawn(params, env):
@@ -139,65 +141,77 @@ def run_must_exit(params, env=None, timeout=45.0):
     return StartupResult(None if hung else process.returncode, output, elapsed, hung=hung)
 
 
-def run_must_start(params, port, env=None, timeout=45.0, settle=1.0):
-    """Start the gateway, wait for it to answer HTTP, then stop it.
+def _output(log):
+    """Read the log so far; the child shares its file offset, so no seek."""
+    return os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0).decode(errors='replace')
 
-    ``started`` is true when the process was still alive and answering (any of
-    200, 401, 403) ``settle`` seconds after it first answered.
+
+def _answers(port):
+    try:
+        return _health_status(port) in (200, 401, 403)
+    except requests.RequestException:
+        return False
+
+
+def run_must_start(params, port, env=None, timeout=45.0):
+    """Start the gateway, wait until it is ready and answers HTTP, then stop it.
+
+    ``started`` is true when the process logged its ready line, answered (any of
+    200, 401, 403) and was still alive after both.
     """
-    timeout *= get_time_scale()
     started = time.monotonic()
     process, params_file, log = _spawn(params, env)
-    answered = False
-    while time.monotonic() - started < timeout and process.poll() is None:
-        try:
-            status = _health_status(port)
-            if status in (200, 401, 403):
-                answered = True
-                break
-        except requests.RequestException:
-            pass
-        time.sleep(0.25)
-    if answered:
-        time.sleep(settle)
-    alive = process.poll() is None
+    wait_until(
+        lambda: process.poll() is not None or (READY_LINE in _output(log) and _answers(port)),
+        timeout=timeout, interval=0.25)
+    ready = process.poll() is None and READY_LINE in _output(log) and _answers(port)
     elapsed = time.monotonic() - started
-    if alive:
+    if process.poll() is None:
         process.send_signal(signal.SIGINT)
     output, hung = _finish(process, params_file, log, 30 * get_time_scale())
-    return StartupResult(
-        process.returncode, output, elapsed, started=answered and alive, hung=hung)
+    return StartupResult(process.returncode, output, elapsed, started=ready, hung=hung)
+
+
+def _stop(process, params_file, log):
+    """Interrupt the process if it still runs and wait for it; return (output, hung)."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGINT)
+    return _finish(process, params_file, log, 30 * get_time_scale())
 
 
 @contextlib.contextmanager
 def running_gateway(params, port, env=None, timeout=45.0):
     """Run a gateway for the length of the ``with`` block and stop it afterwards.
 
-    Raises ``AssertionError`` when the process exits or never answers.
+    Raises ``AssertionError`` when the process exits or never answers, and, after a
+    block that passed, when the stop is not clean: an exit code other than 0, a kill
+    after the stop timeout or a sanitizer report.
     """
-    timeout *= get_time_scale()
     process, params_file, log = _spawn(params, env)
     try:
-        deadline = time.monotonic() + timeout
-        while True:
-            if process.poll() is not None:
-                log.seek(0)
-                raise AssertionError(f'gateway exited with {process.returncode}:\n{log.read()}')
-            try:
-                status = _health_status(port)
-                if status in (200, 401, 403):
-                    break
-            except requests.RequestException:
-                pass
-            if time.monotonic() > deadline:
-                raise AssertionError(f'gateway did not answer in {timeout}s')
-            time.sleep(0.25)
+        answered = wait_until(lambda: process.poll() is not None or _answers(port),
+                              timeout=timeout, interval=0.25)
+        if process.poll() is not None:
+            raise AssertionError(f'gateway exited with {process.returncode}:\n{_output(log)}')
+        if not answered:
+            raise AssertionError(f'gateway did not answer in {timeout}s')
         process.medkit_log = log
         yield process
-    finally:
-        if process.poll() is None:
-            process.send_signal(signal.SIGINT)
-        _finish(process, params_file, log, 30 * get_time_scale())
+    except BaseException:
+        _stop(process, params_file, log)
+        raise
+    output, hung = _stop(process, params_file, log)
+    result = StartupResult(None if hung else process.returncode, output, 0.0, hung=hung)
+    problems = []
+    if result.hung:
+        problems.append('killed after the stop timeout')
+    elif result.exit_code != 0:
+        problems.append(f'exit code {result.exit_code}')
+    if result.sanitizer_reports:
+        problems.append(f'sanitizer report {result.sanitizer_reports}')
+    if problems:
+        raise AssertionError(
+            f'gateway did not stop cleanly ({", ".join(problems)}):\n{result.output[-4000:]}')
 
 
 def output_so_far(process):

@@ -397,6 +397,11 @@ of the route's declaration. ``RouteRegistry::route_shapes()`` gives the lists
 the same registrations, in the same order, so they judge the route the router
 will dispatch.
 
+With ``auth.hide_inaccessible`` on, every role but ``admin`` is served the
+document cut to what it may use (see "Documents" in :doc:`role_lists`). The cut
+only removes paths and operations; an operation that stays publishes its declared
+role, and the ``components`` section is the one generated for the full document.
+
 What the registry cannot see needs a residual, and
 ``AuthConfig::residual_route_permissions()`` is the whole of it: ADMIN's four
 wildcards, ``GET`` / ``POST`` / ``PUT`` / ``DELETE`` on ``/api/v1/**``. Three
