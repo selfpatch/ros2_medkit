@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,6 +51,17 @@ enum class UserRole {
  * `RouteRegistry::route_permissions()` expands each declaration upward.
  */
 using RoutePermissions = std::unordered_map<UserRole, std::unordered_set<std::string>>;
+
+namespace auth {
+
+/// Per-role lists as configured, keyed by role and then by upper-case HTTP
+/// method. A missing method key means the default list, `{"/**"}`.
+struct RoleLists {
+  std::map<UserRole, std::map<std::string, std::vector<std::string>>> entries;
+  bool hide_inaccessible{false};
+};
+
+}  // namespace auth
 
 /**
  * @brief Authentication requirement level
@@ -96,6 +108,9 @@ struct AuthConfig {
 
   // Pre-configured clients (for development/testing)
   std::vector<ClientCredentials> clients;
+
+  /// Per-role narrowing of what the built-in role table allows.
+  auth::RoleLists role_lists;
 
   /// Permission entries for the routes the `RouteRegistry` does not hold.
   ///

@@ -27,6 +27,7 @@
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 #include "ros2_medkit_gateway/core/fault_trigger_engine.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
@@ -2819,6 +2820,25 @@ void RESTServer::setup_routes() {
   if (auth_manager_) {
     auth_manager_->add_route_permissions(route_registry_->route_permissions(API_BASE_PATH));
     auth_manager_->add_route_permissions(AuthConfig::residual_route_permissions());
+  }
+
+  // The per-role lists, compiled against the routes just registered. Built
+  // whether or not authentication is on, so a list written for a gateway that
+  // is not enforcing is refused instead of being ignored.
+  try {
+    auth::RolePolicy::Environment policy_env;
+    policy_env.auth_enabled = auth_config_.enabled;
+    policy_env.require_auth_for = auth_config_.require_auth_for;
+    policy_env.public_routes = auth_config_.public_routes;
+    policy_env.api_prefix = API_BASE_PATH;
+    auto policy =
+        std::make_shared<const auth::RolePolicy>(auth_config_.role_lists, route_registry_->route_shapes(), policy_env);
+    if (auth_manager_) {
+      auth_manager_->set_role_policy(std::move(policy), nullptr);
+    }
+  } catch (const auth::PolicyConfigError & e) {
+    MEDKIT_LOG_FATAL(log::Logger("rest_server"), "%s", e.what());
+    throw;
   }
 
   report_route_metadata_issues();

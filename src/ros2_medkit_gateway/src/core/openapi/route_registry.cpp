@@ -1717,6 +1717,27 @@ RoutePermissions RouteRegistry::route_permissions(const std::string & api_prefix
   return permissions;
 }
 
+std::vector<auth::RouteShape> RouteRegistry::route_shapes() const {
+  std::vector<auth::RouteShape> shapes;
+  shapes.reserve(routes_.size());
+  for (const auto & route : routes_) {
+    auth::RouteShape shape;
+    shape.method = route.method_;
+    std::transform(shape.method.begin(), shape.method.end(), shape.method.begin(), [](unsigned char c) {
+      return std::toupper(c);
+    });
+    shape.openapi_path = route.path_;
+    shape.regex_path = route.regex_path_;
+    if (route.role_declared_) {
+      shape.min_role = route.required_role_;
+    } else {
+      shape.min_role = UserRole::ADMIN;
+    }
+    shapes.push_back(std::move(shape));
+  }
+  return shapes;
+}
+
 std::vector<std::string> RouteRegistry::to_endpoint_list(const std::string & api_prefix) const {
   std::vector<std::string> endpoints;
   endpoints.reserve(routes_.size());

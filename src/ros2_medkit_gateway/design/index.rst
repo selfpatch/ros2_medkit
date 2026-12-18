@@ -825,5 +825,6 @@ Additional Design Documents
    hardening
    lifecycle
    openapi_derivation
+   role_lists
    plugin_entity_notifications
    ros2_subscription_architecture

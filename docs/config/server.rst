@@ -1249,6 +1249,68 @@ default for local development.
      - ``[]``
      - Pre-configured clients as ``"client_id:client_secret:role"`` strings. ``MEDKIT_CLIENTS`` replaces the list when ``MEDKIT_JWT_SECRET`` is set. Read back as ``<id>:<sentinel>:<role>``. With authentication on, a secret equal to a placeholder (``<set at start>``, ``<from MEDKIT_CLIENTS>``, ``<from MEDKIT_JWT_SECRET>``) stops the gateway; with it off no client is registered.
 
+   * - ``auth.roles.<role>.<METHOD>``
+     - string[]
+     - ``["/**"]``
+     - Narrows what ``viewer``, ``operator`` or ``configurator`` may call with ``GET``, ``POST``, ``PUT`` or ``DELETE``. Twelve keys, read at start. An entry is an address relative to ``/api/v1``. Absent or ``["/**"]`` means everything the role's level allows; ``[""]`` allows nothing for that method. A list only takes access away from the built-in table. ``admin`` takes no list. See :ref:`role-lists`.
+   * - ``auth.hide_inaccessible``
+     - bool
+     - ``false``
+     - Reserved. ``true`` stops the gateway at start.
+
+.. _role-list-refusals:
+
+Role lists that stop the gateway
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A configuration the gateway cannot honour ends the process with exit code 1 and
+one ``FATAL`` line that names the parameter, the entry and the rule. The first
+rule that fires decides.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Phrase in the message
+     - Cause
+   * - ``role lists need authentication on every request``
+     - A list is narrowed and authentication is not in force for every request:
+       ``auth.enabled`` is false, ``require_auth_for`` is not ``all``, or
+       ``MEDKIT_AUTH_DISABLED`` turned authentication off. The state in force is
+       judged, so a gateway whose environment forces ``all`` starts.
+   * - ``unknown key under auth.roles``
+     - A role other than ``viewer``, ``operator`` or ``configurator``, any key
+       under ``admin``, or a method other than the four in upper case.
+   * - ``entry does not parse``
+     - Unknown entity type, family or global route; a server route (``/health``,
+       ``/version-info``, ``/docs``, ``/auth/...``); ``/`` alone; an entity list
+       such as ``/apps``; an empty segment or trailing ``/``; an entry that
+       starts with ``/api/v1``.
+   * - ``entry is above the role's level``
+     - No route of that method at or below the role's level can match the entry,
+       for example any ``POST`` entry on ``viewer``.
+   * - ``write is wider than read``
+     - A ``POST``, ``PUT`` or ``DELETE`` list reaches a route the role's ``GET``
+       lists (its own and those of weaker roles) do not grant. The default
+       ``["/**"]`` counts too: narrow the write list, or set it to ``[""]``.
+   * - ``list has no effect``
+     - A narrowed list on a role that already inherits every route of that
+       method at its level from a weaker role.
+   * - ``entry form not supported yet``
+     - A form other than ``/**``, a global family (``/faults``), ``/**/<family>``
+       and ``/*/*/<family>``, or a family that has not been opened to lists
+       (``bulk-data``, ``triggers``, ``cyclic-subscriptions``, ``locks``,
+       ``scripts``, ``fault-triggers``, ``/updates``).
+   * - ``hide_inaccessible is not available yet``
+     - ``auth.hide_inaccessible`` is true.
+   * - ``public route bypasses the role lists``
+     - A list is narrowed and ``auth.public_routes`` names a route other than
+       ``/``, ``/health`` or ``/version-info``. A public route is answered with
+       no role, so on any other route it would be a hole through the lists.
+
+A scalar where a list is expected is refused by ROS 2 itself when the parameter
+is declared; the message names the parameter.
+
 .. note::
 
    The three variables ``MEDKIT_JWT_SECRET``, ``MEDKIT_CLIENTS`` and

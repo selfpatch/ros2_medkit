@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 
 #include <jwt-cpp/jwt.h>
 #include <openssl/crypto.h>
@@ -383,6 +384,30 @@ void AuthManager::add_route_permissions(const RoutePermissions & permissions) {
   }
 }
 
+void AuthManager::set_role_policy(std::shared_ptr<const auth::RolePolicy> policy, const ThreadSafeEntityCache * tree) {
+  role_policy_ = std::move(policy);
+  role_tree_ = tree;
+}
+
+const auth::RolePolicy * AuthManager::role_policy() const {
+  return role_policy_.get();
+}
+
+AuthorizationResult AuthManager::apply_role_policy(UserRole role, const std::string & method,
+                                                   const std::string & path) const {
+  AuthorizationResult result;
+  result.authorized = true;
+  if (role_policy_ == nullptr || role_policy_->is_default()) {
+    return result;
+  }
+  if (!role_policy_->allows(role, method, role_policy_->classify(method, path), role_tree_)) {
+    result.authorized = false;
+    result.error = "Insufficient permissions";
+    result.required_permission = method + ":" + path;
+  }
+  return result;
+}
+
 AuthorizationResult AuthManager::check_authorization(UserRole role, const std::string & method,
                                                      const std::string & path) const {
   AuthorizationResult result;
@@ -403,8 +428,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
   // Check exact match first
   if (permissions.count(permission_key) > 0) {
-    result.authorized = true;
-    return result;
+    return apply_role_policy(role, method, path);
   }
 
   // Check wildcard patterns
@@ -425,8 +449,7 @@ AuthorizationResult AuthManager::check_authorization(UserRole role, const std::s
 
     // Check path pattern
     if (matches_path(pattern_path, path)) {
-      result.authorized = true;
-      return result;
+      return apply_role_policy(role, method, path);
     }
   }
 

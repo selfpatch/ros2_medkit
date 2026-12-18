@@ -80,6 +80,19 @@ ros2 launch ros2_medkit_integration_tests demo_nodes.launch.py
 | `long_calibration` | `/powertrain/engine` | Action | Fibonacci-based long-running action |
 | `dual_calibration` | `/testrig/dual` | Services + Actions | `left/calibrate` and `right/calibrate`, `left/sweep` and `right/sweep` - one provider carrying each operation short name twice, so the ROS path is the only id that separates the copies |
 
+### Role list tests
+
+Tests named `test_role_lists_*` and `test_hide_inaccessible_*` carry the CTest
+label `role_lists`, which selects them in a local run. Helpers:
+`ros2_medkit_test_utils/role_access.py` (a token per role, the RBAC-denial
+predicate, route sweeps) and `startup_probe.py` (runs `gateway_node` as a child
+that must start or must refuse to). `demo_role_probe_node` (`role_probe`)
+publishes topics with awkward names and declares `param_count` parameters.
+
+```bash
+ctest --test-dir build/ros2_medkit_integration_tests -L role_lists --output-on-failure
+```
+
 ### Crash reports
 
 Every demo binary installs a fatal-signal handler before anything else runs.

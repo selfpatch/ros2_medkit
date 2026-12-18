@@ -351,6 +351,10 @@ This means:
   new scripts or delete existing ones.
 - A **configurator** (or **admin**) has full control over the script library.
 
+The table shows the built-in roles. A role narrowed with ``auth.roles.*`` lists
+(see :ref:`role-lists`) cannot use scripts at all in this delivery; a role left
+at its default lists keeps the permissions above.
+
 File Size Limits
 ~~~~~~~~~~~~~~~~
 

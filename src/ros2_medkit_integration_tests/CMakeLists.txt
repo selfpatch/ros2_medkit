@@ -121,6 +121,10 @@ add_executable(demo_dynamic_param_node demo_nodes/dynamic_param_node.cpp)
 target_include_directories(demo_dynamic_param_node PRIVATE ${_demo_include_dir})
 medkit_target_dependencies(demo_dynamic_param_node rclcpp)
 
+add_executable(demo_role_probe_node demo_nodes/role_probe_node.cpp)
+target_include_directories(demo_role_probe_node PRIVATE ${_demo_include_dir})
+medkit_target_dependencies(demo_role_probe_node rclcpp std_msgs std_srvs)
+
 set(_demo_targets
   demo_engine_temp_sensor
   demo_engine_temp_monitor
@@ -141,6 +145,7 @@ set(_demo_targets
   unreadable_lifecycle
   demo_unresponsive_param_node
   demo_dynamic_param_node
+  demo_role_probe_node
 )
 # demo_node_main.hpp uses std::filesystem, which needs libstdc++fs before GCC 9.1.
 foreach(_target ${_demo_targets})
@@ -490,10 +495,15 @@ if(BUILD_TESTING)
     if(test_name IN_LIST _MDNS_PORT_TESTS)
       list(APPEND _test_env "MEDKIT_TEST_MDNS_EXCLUSIVE=1")
     endif()
+    set(_test_labels "integration;feature")
+    if(test_name MATCHES "^test_(role_lists|hide_inaccessible)_")
+      # Selects the role list tests: ctest -L role_lists.
+      list(APPEND _test_labels "role_lists")
+    endif()
     medkit_add_launch_test(${test_name} ${test_file}
       TIMEOUT ${_test_timeout}
       DOMAINS ${_test_domains}
-      LABELS "integration;feature"
+      LABELS "${_test_labels}"
       ENV ${_test_env}
     )
     # medkit_add_launch_test registers nothing in a system package build.

@@ -445,6 +445,11 @@ works with or without it:
      retries: 3
      start_period: 15s
 
+With role lists (``auth.roles.*``) the health route is the one public route
+that stays allowed: ``GET /api/v1/health``, ``/`` and ``/version-info`` may be
+public, any other entry in ``auth.public_routes`` stops the gateway at start.
+The probe above, which accepts 401, needs no entry at all.
+
 Production Considerations
 -------------------------
 

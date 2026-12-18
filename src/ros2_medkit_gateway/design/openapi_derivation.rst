@@ -390,6 +390,13 @@ is what keeps the slash-spanning parameters and the ``<entity-path>/docs``
 catch-all reachable. Roles are expanded upward, because ``AuthConfig`` stores no
 inheritance and ``check_authorization`` looks up exactly one role's set.
 
+The role a route publishes is the built-in ceiling. ``auth.roles.*`` lists
+(:doc:`role_lists`) may narrow a role below it; the document keeps publishing
+the declared role, because the lists are deployment configuration and not part
+of the route's declaration. ``RouteRegistry::route_shapes()`` gives the lists
+the same registrations, in the same order, so they judge the route the router
+will dispatch.
+
 What the registry cannot see needs a residual, and
 ``AuthConfig::residual_route_permissions()`` is the whole of it: ADMIN's four
 wildcards, ``GET`` / ``POST`` / ``PUT`` / ``DELETE`` on ``/api/v1/**``. Three

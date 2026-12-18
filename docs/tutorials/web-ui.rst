@@ -113,6 +113,14 @@ Connecting to ros2_medkit
    ``cors_allowed_origins:=http://localhost:3000,http://127.0.0.1:3000``. The list
    replaces the defaults, and an empty value turns CORS off.
 
+Authentication
+~~~~~~~~~~~~~~
+
+The web UI does not log in. Against a gateway running ``require_auth_for: "all"``
+(the secure profile, or any gateway with role lists) every request it sends is
+refused with 401, so the entity tree stays empty. Use it against a gateway with
+authentication off, or put it behind something that adds a bearer token.
+
 Using the Interface
 -------------------
 
