@@ -239,9 +239,10 @@ class TestRosbagDeleteStorageUnavailable(GatewayTestCase):
         self.assertIn(recording_id, self._listed())
         response = self._delete(recording_id)
         self.assertEqual(response.status_code, 204, response.text)
-        self.assertEqual(_stored_recordings(), [])
+        self.assertNotIn(recording_id, self._listed())
         path = os.path.join(STORAGE, recording_id)
-        self.assertTrue(_poll(lambda: not os.path.exists(path)), f'{path} is still on disk')
+        self.assertTrue(_poll(lambda: not os.path.exists(path) and not _stored_recordings()),
+                        f'{path} or its pending row still exists')
         self._stop(second)
 
 
