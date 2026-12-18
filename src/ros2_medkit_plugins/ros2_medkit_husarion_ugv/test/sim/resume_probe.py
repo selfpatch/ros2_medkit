@@ -112,8 +112,29 @@ def main():
         # The plugin's own count of PASSED calls, which the relay's lag does not touch.
         return get(base + 'fault_report_counts').get(code, none)['passed']
 
-    def wait_new(code):
-        n0 = passed(code)
+    def wait_tick():
+        # Waits for a new PASSED request of the steady code and returns the tail code's count from
+        # the last relay read before it. The tail request comes later in the same tick, but the
+        # relay can take both in before the probe polls again (seen on jazzy): a count of the tail
+        # code taken after the steady code moved already holds this tick's request, and a wait for
+        # a new one then ends a whole report interval late.
+        poll_s = a.poll_s
+        codes = read_relay(a.relay)
+        n0 = codes.get(a.steady_code, none)['passed']
+        tail0 = codes.get(a.tail_code, none)['passed'] if a.tail_code else 0
+        while True:
+            if time.monotonic() > end:
+                raise SystemExit(f'no report tick seen for {a.steady_code}')
+            time.sleep(poll_s)  # nosemgrep: medkit-test-sleep -- relay poll, no test_utils here
+            codes = read_relay(a.relay)
+            if codes.get(a.steady_code, none)['passed'] != n0:
+                return tail0
+            if a.tail_code:
+                tail0 = codes.get(a.tail_code, none)['passed']
+
+    def wait_new(code, n0=None):
+        if n0 is None:
+            n0 = passed(code)
         while passed(code) == n0:
             if time.monotonic() > end:
                 raise SystemExit(f'no report tick seen for {code}')
@@ -147,11 +168,11 @@ def main():
                 last_change = now
             time.sleep(a.poll_s)
         if len(step) > 2 and step[2]:
-            wait_new(a.steady_code)
+            tail0 = wait_tick()
             res['steady_at_tick'] = passed(a.steady_code)
             res['tick'] = time.monotonic() - t_event
             if a.tail_code:
-                wait_new(a.tail_code)
+                wait_new(a.tail_code, tail0)
             if a.quiet_s and not a.tail_code:
                 total = prefix_total()
                 quiet_since = time.monotonic()
