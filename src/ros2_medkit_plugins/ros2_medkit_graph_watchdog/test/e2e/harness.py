@@ -46,6 +46,7 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_fault_manager_node,
     create_gateway_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 API_BASE_PATH = '/api/v1'
 
@@ -420,6 +421,51 @@ def watchdog_detector_status(port, detector_id, timeout=5.0):
         return None
     status = response.json().get('x-medkit-watchdog', {})
     return (status.get('detectors') or {}).get(detector_id)
+
+
+def poll_every_visible_node_tracked(port, client_node, detector_id, timeout=30.0, interval=0.25):
+    """Return `detector_id`'s `tracked_count` once it tracks every visible node on the graph.
+
+    The expected set is the graph as `client_node` sees it, so a node that GET /apps does not
+    list yet still counts. Each node must be listed on GET /apps, and the count must equal the
+    number of nodes.
+
+    Use it for any `tracked_count` baseline. A count that merely holds still for a few seconds
+    is not one: under ASan a node can wait longer than that for its first admission, and it
+    then joins after the baseline and reads as a change the row did not make.
+
+    Returns the count, or ``None`` on timeout.
+    """
+    base = f'http://127.0.0.1:{port}{API_BASE_PATH}'
+    last_seen = 'nothing read yet'
+
+    def all_tracked():
+        nonlocal last_seen
+        # Hidden nodes, the gateway's helper nodes among them, are never Apps.
+        graph = {f"{namespace.rstrip('/')}/{name}"
+                 for name, namespace in client_node.get_node_names_and_namespaces()
+                 if not name.startswith('_')}
+        listed = set()
+        try:
+            response = requests.get(f'{base}/apps', timeout=5)
+            if response.status_code == 200:
+                listed = {item.get('x-medkit', {}).get('ros2', {}).get('node')
+                          for item in response.json().get('items', [])}
+        except requests.exceptions.RequestException:
+            pass
+        block = watchdog_detector_status(port, detector_id, timeout=5.0)
+        count = block.get('tracked_count') if block else None
+        last_seen = (f'graph {sorted(graph)}, unlisted {sorted(graph - listed)}, '
+                     f'tracked_count {count}')
+        # Only a non-empty graph passes, so a returned count is at least 1 (truthy).
+        return count if graph and graph <= listed and count == len(graph) else None
+
+    count = wait_until(all_tracked, timeout=timeout, interval=interval, scale=False)
+    if count is not None:
+        return count
+    print(f'poll_every_visible_node_tracked({detector_id!r}) timed out after {timeout}s; '
+          f'last seen: {last_seen}')
+    return None
 
 
 def watchdog_tick(port, timeout=5.0):

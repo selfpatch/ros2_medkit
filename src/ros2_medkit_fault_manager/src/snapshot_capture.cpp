@@ -223,7 +223,8 @@ bool SnapshotCapture::seed_capture_seq() {
   return true;
 }
 
-void SnapshotCapture::capture(const std::string & fault_code) {
+void SnapshotCapture::capture(const FaultId & id) {
+  const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     RCLCPP_DEBUG(node_->get_logger(), "Snapshot capture disabled, skipping for fault '%s'", fault_code.c_str());
     return;
@@ -236,7 +237,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
   // per-fault opt-out (explicit_match == true) and must NOT fall through here.
   bool entity_scoped = false;
   if (topics.empty() && !explicit_match && config_.entity_default) {
-    topics = resolve_entity_topics(fault_code);
+    topics = resolve_entity_topics(id);
     entity_scoped = !topics.empty();
   }
   if (topics.empty()) {
@@ -288,6 +289,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
   // saying which values were dropped.
   for (auto & row : rows) {
     row.capture_id = capture_id;
+    row.owner = id.owner;
   }
 
   // capture() runs on a pool worker while clear_fault runs on the service thread,
@@ -298,7 +300,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
   // asked to retain snapshots there is no such promise, so the batch stands.
   // Absent is not cleared: a caller driving the capture directly still stores.
   // Mirrors rosbag_capture's wants_a_row.
-  const auto fault = storage_->get_fault(fault_code);
+  const auto fault = storage_->get_fault(id);
   const bool acknowledged_mid_capture = fault.has_value() && fault->status == fd::fault_status::kCleared;
   if (acknowledged_mid_capture && !storage_->retains_snapshots_on_clear()) {
     RCLCPP_DEBUG(node_->get_logger(), "Dropping capture for '%s' - acknowledged while it ran", fault_code.c_str());
@@ -306,7 +308,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
     storage_->store_snapshots(rows);
   }
 
-  // Persist the compact freeze-frame keyed by fault_code (retained across clear_fault).
+  // Persist the compact freeze-frame keyed by the record (retained across clear_fault).
   // Only reached for faults with a configured capture set (unconfigured codes returned
   // early above and get no row). If nothing was publishing at confirmation time the row
   // holds an empty object, recording that a configured capture ran but sampled nothing.
@@ -321,7 +323,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
                    fault_code.c_str());
       return;
     }
-    auto existing = storage_->get_freeze_frame(fault_code);
+    auto existing = storage_->get_freeze_frame(id);
     if (existing.has_value() && existing->data != "{}") {
       RCLCPP_WARN(node_->get_logger(), "Nothing captured for fault '%s'; keeping previously retained freeze-frame",
                   fault_code.c_str());
@@ -331,6 +333,7 @@ void SnapshotCapture::capture(const std::string & fault_code) {
 
   FreezeFrameData frame;
   frame.fault_code = fault_code;
+  frame.owner = id.owner;
   frame.data = freeze_frame.dump();
   frame.captured_at_ns = get_wall_clock_ns();
   storage_->store_freeze_frame(frame);
@@ -364,7 +367,8 @@ std::vector<std::string> SnapshotCapture::resolve_topics(const std::string & fau
   return {};
 }
 
-std::vector<std::string> SnapshotCapture::resolve_entity_topics(const std::string & fault_code) const {
+std::vector<std::string> SnapshotCapture::resolve_entity_topics(const FaultId & id) const {
+  const std::string & fault_code = id.fault_code;
   // Bound the on-demand sweep: each silent-but-published topic costs up to
   // timeout_sec, so a node with many declared topics must not stall a capture
   // pool worker indefinitely.
@@ -375,7 +379,7 @@ std::vector<std::string> SnapshotCapture::resolve_entity_topics(const std::strin
   // pool worker with no outer catch, and storage_->get_fault() can throw on
   // the sqlite backend. Any failure degrades to "no entity-default capture".
   try {
-    auto fault = storage_->get_fault(fault_code);
+    auto fault = storage_->get_fault(id);
     if (!fault || fault->reporting_sources.empty()) {
       return {};
     }

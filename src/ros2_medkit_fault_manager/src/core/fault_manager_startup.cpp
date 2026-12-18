@@ -313,17 +313,16 @@ CoreParts build_core_parts(const FaultManagerConfig & config, LogSink & sink) {
   return parts;
 }
 
-std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
-                                                 const FaultCodeThresholdResolver * fault_code_resolver,
-                                                 const DebounceConfig & global_debounce, bool audit_enabled,
-                                                 LogSink & sink, const std::string & logger,
-                                                 const ReclassifyAuditFn & audit) {
+std::vector<FaultId> reclassify_stale_healed(FaultStorage & storage,
+                                             const FaultCodeThresholdResolver * fault_code_resolver,
+                                             const DebounceConfig & global_debounce, bool audit_enabled, LogSink & sink,
+                                             const std::string & logger, const ReclassifyAuditFn & audit) {
   try {
     // Read before the commit: a committed reclassification never depends on a later read for its audit record.
-    std::map<std::string, fd::FaultRecord> healed;
+    std::map<FaultId, fd::FaultRecord> healed;
     if (audit_enabled) {
-      for (auto & fault : storage.list_faults(false, 0, {fd::fault_status::kHealed})) {
-        healed.emplace(fault.fault_code, std::move(fault));
+      for (auto & entry : storage.list_fault_entries(false, 0, {fd::fault_status::kHealed})) {
+        healed.emplace(std::move(entry.id), std::move(entry.record));
       }
     }
     auto reclassified =
@@ -336,12 +335,12 @@ std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
     if (!reclassified.empty()) {
       if (audit_enabled) {
         const int64_t reclassified_at_ns = wall_clock_ns();
-        for (const auto & fault_code : reclassified) {
-          // Nothing else writes during startup, so every reclassified code was read above.
-          const auto found = healed.find(fault_code);
+        for (const auto & id : reclassified) {
+          // Nothing else writes during startup, so every reclassified record was read above.
+          const auto found = healed.find(id);
           if (found != healed.end()) {
             found->second.status = fd::fault_status::kCleared;
-            audit(found->second, reclassified_at_ns);
+            audit(id, found->second, reclassified_at_ns);
           }
         }
       }
@@ -355,6 +354,51 @@ std::vector<std::string> reclassify_stale_healed(FaultStorage & storage,
          e.what());
   }
   return {};
+}
+
+void warn_on_identity_mode_mismatch(FaultStorage & storage, const FaultCodeThresholdResolver * fault_code_resolver,
+                                    LogSink & sink, const std::string & logger) {
+  std::vector<FaultEntry> entries;
+  try {
+    entries = storage.list_fault_entries(false, 0,
+                                         {fd::fault_status::kPrefailed, fd::fault_status::kPrepassed,
+                                          fd::fault_status::kConfirmed, fd::fault_status::kHealed});
+  } catch (const FaultStorage::IgnorableConnectionException & e) {
+    logf(sink, LogLevel::kWarn, logger, "Startup identity check not done, fault storage unavailable: %s", e.what());
+    return;
+  }
+
+  // Owners of the active records of each code, and whether any of them disagrees with the configured mode.
+  struct CodeState {
+    std::vector<std::string> owners;
+    bool mismatch{false};
+  };
+  std::map<std::string, CodeState> codes;
+  for (const auto & entry : entries) {
+    const bool per_source = fault_code_resolver != nullptr && fault_code_resolver->per_source(entry.id.fault_code);
+    auto & state = codes[entry.id.fault_code];
+    state.owners.push_back(entry.id.owner);
+    if ((entry.id.owner == kSharedOwner) == per_source) {
+      state.mismatch = true;
+    }
+  }
+
+  for (const auto & [code, state] : codes) {
+    if (!state.mismatch) {
+      continue;
+    }
+    const bool per_source = fault_code_resolver != nullptr && fault_code_resolver->per_source(code);
+    std::string owners;
+    for (const auto & owner : state.owners) {
+      owners += (owners.empty() ? "" : ", ") + owner;
+    }
+    logf(sink, LogLevel::kWarn, logger,
+         "Fault code '%s' is configured %s but holds active records owned by (%s). Stored records keep the identity "
+         "they were written with; new reports go into the configured one.",
+         code.c_str(),
+         per_source ? "per_source: one record per reporting source" : "shared: one record for all sources",
+         owners.c_str());
+  }
 }
 
 }  // namespace ros2_medkit_fault_manager::core

@@ -26,13 +26,16 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
 #include "ros2_medkit_msgs/srv/report_fault.hpp"
 #include "test_log_sink.hpp"
 
+using ros2_medkit_fault_manager::FaultId;
 using ros2_medkit_fault_manager::InMemoryFaultStorage;
+using ros2_medkit_fault_manager::kSharedOwner;
 using ros2_medkit_fault_manager::SnapshotCapture;
 using ros2_medkit_fault_manager::SnapshotConfig;
 
@@ -111,7 +114,7 @@ TEST_F(SnapshotCaptureTest, DisabledCaptureSkipsProcessing) {
   capture.capture("TEST_FAULT");
 
   // No snapshots should be stored when disabled
-  auto snapshots = storage_->get_snapshots("TEST_FAULT");
+  auto snapshots = storage_->get_snapshots(FaultId{"TEST_FAULT", kSharedOwner});
   EXPECT_TRUE(snapshots.empty());
 }
 
@@ -230,7 +233,7 @@ TEST_F(SnapshotCaptureTest, EmptyConfigurationHandledGracefully) {
   capture.capture("ANY_FAULT");
 
   // Should not crash, just log that no topics configured
-  auto snapshots = storage_->get_snapshots("ANY_FAULT");
+  auto snapshots = storage_->get_snapshots(FaultId{"ANY_FAULT", kSharedOwner});
   EXPECT_TRUE(snapshots.empty());
 }
 
@@ -259,11 +262,11 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureHandlesNonExistentTopic) {
   capture.capture("TEST_FAULT");
 
   // Should timeout gracefully, no snapshot stored
-  auto snapshots = storage_->get_snapshots("TEST_FAULT");
+  auto snapshots = storage_->get_snapshots(FaultId{"TEST_FAULT", kSharedOwner});
   EXPECT_TRUE(snapshots.empty());
 
   // A configured capture that sampled nothing still records an empty {} frame.
-  auto frame = storage_->get_freeze_frame("TEST_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"TEST_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   EXPECT_EQ(frame->data, "{}");
 }
@@ -325,7 +328,7 @@ TEST_F(SnapshotCaptureTest, CaptureWritesFreezeFrameFromConfiguredTopic) {
 
   capture.capture("PLC_PRESSURE_HIGH");
 
-  auto frame = storage_->get_freeze_frame("PLC_PRESSURE_HIGH");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_PRESSURE_HIGH", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/pressure"));
@@ -359,11 +362,48 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureReadsALatchedTopicPublishedOnce) {
 
   capture.capture("PLC_SETPOINT_REJECTED");
 
-  auto frame = storage_->get_freeze_frame("PLC_SETPOINT_REJECTED");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_SETPOINT_REJECTED", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/setpoint"));
   EXPECT_DOUBLE_EQ(parsed["/plc/setpoint"]["data"].get<double>(), 18.5);
+}
+
+// A per_source record keeps its own readings: the capture for {code, source} is stored under that
+// owner, so GetFault on the record lists them and clearing the record removes them. Nothing may
+// land on the shared record of the code, which does not exist for a per_source code.
+TEST_F(SnapshotCaptureTest, CaptureForAPerSourceRecordIsStoredUnderItsOwner) {
+  auto pub = node_->create_publisher<std_msgs::msg::Float64>("/plc/flow", rclcpp::QoS(1).reliable().transient_local());
+  std_msgs::msg::Float64 msg;
+  msg.data = 7.25;
+  pub->publish(msg);
+
+  SnapshotConfig config;
+  config.enabled = true;
+  config.background_capture = false;
+  config.timeout_sec = 5.0;
+  config.fault_specific["PLC_FLOW_LOW"] = {"/plc/flow"};
+  SnapshotCapture capture(node_.get(), storage_.get(), config);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return node_->count_publishers("/plc/flow") > 0;
+      },
+      std::chrono::seconds(5)));
+
+  const FaultId record{"PLC_FLOW_LOW", "/line_a/plc"};
+  capture.capture(record);
+
+  auto frame = storage_->get_freeze_frame(record);
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_EQ(frame->owner, "/line_a/plc");
+  EXPECT_DOUBLE_EQ(nlohmann::json::parse(frame->data)["/plc/flow"]["data"].get<double>(), 7.25);
+  auto snapshots = storage_->get_snapshots(record);
+  ASSERT_EQ(snapshots.size(), 1u);
+  EXPECT_EQ(snapshots[0].owner, "/line_a/plc");
+
+  const FaultId shared{"PLC_FLOW_LOW", kSharedOwner};
+  EXPECT_FALSE(storage_->get_freeze_frame(shared).has_value());
+  EXPECT_TRUE(storage_->get_snapshots(shared).empty());
 }
 
 // A latched publisher with a history depth above one retains several samples and replays them
@@ -395,7 +435,7 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureKeepsTheNewestSampleALatchedPublisher
 
   capture.capture("PLC_RECIPE_ABORTED");
 
-  auto frame = storage_->get_freeze_frame("PLC_RECIPE_ABORTED");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_RECIPE_ABORTED", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/recipe_step"));
@@ -435,7 +475,7 @@ TEST_F(SnapshotCaptureTest, OnDemandCaptureOfABusyLatchedTopicEndsLongBeforeTheT
   capture.capture("PLC_HEARTBEAT_LOST");
   const auto capture_took = std::chrono::steady_clock::now() - capture_start;
 
-  auto frame = storage_->get_freeze_frame("PLC_HEARTBEAT_LOST");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_HEARTBEAT_LOST", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/heartbeat"));
@@ -518,7 +558,7 @@ TEST_F(SnapshotCaptureTest, EmptyRecaptureKeepsRetainedFreezeFrame) {
     capture.capture("PLC_FLOW_LOW");
   }
 
-  auto frame = storage_->get_freeze_frame("PLC_FLOW_LOW");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_FLOW_LOW", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   ASSERT_NE(frame->data, "{}");
 
@@ -533,7 +573,7 @@ TEST_F(SnapshotCaptureTest, EmptyRecaptureKeepsRetainedFreezeFrame) {
 
   capture.capture("PLC_FLOW_LOW");
 
-  auto retained = storage_->get_freeze_frame("PLC_FLOW_LOW");
+  auto retained = storage_->get_freeze_frame(FaultId{"PLC_FLOW_LOW", kSharedOwner});
   ASSERT_TRUE(retained.has_value());
   auto parsed = nlohmann::json::parse(retained->data);
   ASSERT_TRUE(parsed.contains("/plc/flow"));
@@ -572,7 +612,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesFreezeFrame) {
   while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
     spin_some_once(node_);
     capture.capture("PLC_TEMP_HIGH");
-    auto frame = storage_->get_freeze_frame("PLC_TEMP_HIGH");
+    auto frame = storage_->get_freeze_frame(FaultId{"PLC_TEMP_HIGH", kSharedOwner});
     got_frame = frame.has_value() && frame->data != "{}";
     if (!got_frame) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -580,14 +620,14 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesFreezeFrame) {
   }
   ASSERT_TRUE(got_frame);
 
-  auto frame = storage_->get_freeze_frame("PLC_TEMP_HIGH");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_TEMP_HIGH", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/temperature"));
   EXPECT_DOUBLE_EQ(parsed["/plc/temperature"]["data"].get<double>(), 91.5);
 
   // The cache path also stores a per-topic snapshot.
-  auto snapshots = storage_->get_snapshots("PLC_TEMP_HIGH");
+  auto snapshots = storage_->get_snapshots(FaultId{"PLC_TEMP_HIGH", kSharedOwner});
   ASSERT_FALSE(snapshots.empty());
   EXPECT_EQ(snapshots.back().topic, "/plc/temperature");
   EXPECT_EQ(snapshots.back().message_type, "std_msgs/msg/Float64");
@@ -616,7 +656,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesALatchedTopicPublishedBeforeS
   while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
     spin_some_once(node_);
     capture.capture("PLC_MODE_FAULT");
-    auto frame = storage_->get_freeze_frame("PLC_MODE_FAULT");
+    auto frame = storage_->get_freeze_frame(FaultId{"PLC_MODE_FAULT", kSharedOwner});
     got_frame = frame.has_value() && frame->data != "{}";
     if (!got_frame) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -624,7 +664,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureCachesALatchedTopicPublishedBeforeS
   }
   ASSERT_TRUE(got_frame);
 
-  auto frame = storage_->get_freeze_frame("PLC_MODE_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"PLC_MODE_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/plc/mode"));
@@ -657,7 +697,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsABestEffortPublisherThatJoinsA
     best_effort_pub->publish(msg);
     spin_some_once(node_);
     capture.capture("DRIVE_SPEED_FAULT");
-    auto frame = storage_->get_freeze_frame("DRIVE_SPEED_FAULT");
+    auto frame = storage_->get_freeze_frame(FaultId{"DRIVE_SPEED_FAULT", kSharedOwner});
     got_frame = frame.has_value() && frame->data != "{}";
     if (!got_frame) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -665,7 +705,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsABestEffortPublisherThatJoinsA
   }
   ASSERT_TRUE(got_frame);
 
-  auto frame = storage_->get_freeze_frame("DRIVE_SPEED_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"DRIVE_SPEED_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/drive/speed"));
@@ -698,7 +738,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsAVolatilePublisherThatJoinsATr
     volatile_pub->publish(msg);
     spin_some_once(node_);
     capture.capture("TANK_LEVEL_FAULT");
-    auto frame = storage_->get_freeze_frame("TANK_LEVEL_FAULT");
+    auto frame = storage_->get_freeze_frame(FaultId{"TANK_LEVEL_FAULT", kSharedOwner});
     got_frame = frame.has_value() && frame->data != "{}";
     if (!got_frame) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -706,7 +746,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureHearsAVolatilePublisherThatJoinsATr
   }
   ASSERT_TRUE(got_frame);
 
-  auto frame = storage_->get_freeze_frame("TANK_LEVEL_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"TANK_LEVEL_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/tank/level"));
@@ -740,7 +780,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureSubscribesToATopicThatAppearsAfterS
   while (!got_frame && std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
     spin_some_once(node_);
     capture.capture("PLC_LATE_TEMP_HIGH");
-    auto frame = storage_->get_freeze_frame("PLC_LATE_TEMP_HIGH");
+    auto frame = storage_->get_freeze_frame(FaultId{"PLC_LATE_TEMP_HIGH", kSharedOwner});
     got_frame = frame.has_value() && frame->data != "{}";
     if (!got_frame) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -748,7 +788,7 @@ TEST_F(SnapshotCaptureTest, BackgroundCaptureSubscribesToATopicThatAppearsAfterS
   }
   ASSERT_TRUE(got_frame) << "the background cache never carried " << topic << ", which appeared after startup";
 
-  auto parsed = nlohmann::json::parse(storage_->get_freeze_frame("PLC_LATE_TEMP_HIGH")->data);
+  auto parsed = nlohmann::json::parse(storage_->get_freeze_frame(FaultId{"PLC_LATE_TEMP_HIGH", kSharedOwner})->data);
   ASSERT_TRUE(parsed.contains(topic));
   EXPECT_DOUBLE_EQ(parsed[topic]["data"].get<double>(), 77.25);
 
@@ -784,7 +824,7 @@ class ConfiguredTopicNameTest : public SnapshotCaptureTest {
     SnapshotCapture capture(node_.get(), storage_.get(), config);
     capture.capture(fault_code);
 
-    auto frame = storage_->get_freeze_frame(fault_code);
+    auto frame = storage_->get_freeze_frame(FaultId{fault_code, kSharedOwner});
     return frame.has_value() ? nlohmann::json::parse(frame->data) : nlohmann::json::object();
   }
 };
@@ -871,7 +911,7 @@ TEST_F(SnapshotCaptureTest, UnconfiguredFaultWritesNoFreezeFrame) {
 
   capture.capture("UNMAPPED_FAULT");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("UNMAPPED_FAULT").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"UNMAPPED_FAULT", kSharedOwner}).has_value());
 }
 
 // @verifies REQ_INTEROP_088
@@ -883,7 +923,7 @@ TEST_F(SnapshotCaptureTest, DisabledCaptureWritesNoFreezeFrame) {
 
   capture.capture("ANY_FAULT");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("ANY_FAULT").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"ANY_FAULT", kSharedOwner}).has_value());
 }
 
 // Entity-default (zero-config) capture tests. The reporting source is this
@@ -894,9 +934,9 @@ class EntityDefaultCaptureTest : public SnapshotCaptureTest {
   /// Store a CONFIRMED fault whose reporting source is this test node.
   void store_fault_from_this_node(const std::string & fault_code) {
     ros2_medkit_fault_manager::DebounceConfig debounce;  // threshold -1: first FAILED confirms
-    storage_->report_fault_event(fault_code, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
-                                 "test fault", node_->get_fully_qualified_name(), rclcpp::Clock().now().nanoseconds(),
-                                 debounce);
+    storage_->report_fault_event(FaultId{fault_code, kSharedOwner}, fd::ReportKind::kFailed,
+                                 ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "test fault",
+                                 node_->get_fully_qualified_name(), rclcpp::Clock().now().nanoseconds(), debounce);
   }
 
   /// Wait until this node's publisher on @p topic is visible on the graph.
@@ -935,7 +975,7 @@ TEST_F(EntityDefaultCaptureTest, EntityDefaultCapturesSourceNodeTopics) {
 
   capture.capture("ENTITY_FAULT");
 
-  auto frame = storage_->get_freeze_frame("ENTITY_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"ENTITY_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   ASSERT_TRUE(parsed.contains("/entity/own_metric"));
@@ -959,7 +999,7 @@ TEST_F(EntityDefaultCaptureTest, EntityDefaultDisabledWritesNoFreezeFrame) {
 
   capture.capture("OPTED_OUT_FAULT");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("OPTED_OUT_FAULT").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"OPTED_OUT_FAULT", kSharedOwner}).has_value());
 }
 
 // @verifies REQ_INTEROP_088
@@ -989,7 +1029,7 @@ TEST_F(EntityDefaultCaptureTest, ExplicitConfigWinsOverEntityDefault) {
 
   capture.capture("CONFIGURED_FAULT");
 
-  auto frame = storage_->get_freeze_frame("CONFIGURED_FAULT");
+  auto frame = storage_->get_freeze_frame(FaultId{"CONFIGURED_FAULT", kSharedOwner});
   ASSERT_TRUE(frame.has_value());
   auto parsed = nlohmann::json::parse(frame->data);
   // Only the explicitly configured topic is captured, never the node's other topics.
@@ -1028,8 +1068,8 @@ TEST_F(EntityDefaultCaptureTest, ExplicitEmptyConfigEntryOptsOutOfEntityDefault)
   capture.capture("OPTED_OUT_SPECIFIC");
   capture.capture("OPTED_OUT_PATTERN_X");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("OPTED_OUT_SPECIFIC").has_value());
-  EXPECT_FALSE(storage_->get_freeze_frame("OPTED_OUT_PATTERN_X").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"OPTED_OUT_SPECIFIC", kSharedOwner}).has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"OPTED_OUT_PATTERN_X", kSharedOwner}).has_value());
 }
 
 // @verifies REQ_INTEROP_088
@@ -1040,12 +1080,13 @@ TEST_F(EntityDefaultCaptureTest, UnresolvableSourceWritesNoRow) {
 
   // Plugin-style bare entity id: not a live node, resolves to no topics.
   ros2_medkit_fault_manager::DebounceConfig debounce;
-  storage_->report_fault_event("PLC_FAULT", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
-                               "plc fault", "beckhoff_plc_app", rclcpp::Clock().now().nanoseconds(), debounce);
+  storage_->report_fault_event(FaultId{"PLC_FAULT", kSharedOwner}, fd::ReportKind::kFailed,
+                               ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "plc fault", "beckhoff_plc_app",
+                               rclcpp::Clock().now().nanoseconds(), debounce);
 
   capture.capture("PLC_FAULT");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("PLC_FAULT").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"PLC_FAULT", kSharedOwner}).has_value());
 }
 
 // @verifies REQ_INTEROP_088
@@ -1062,8 +1103,9 @@ TEST_F(EntityDefaultCaptureTest, BarePluginIdNeverMatchesSameNamedNode) {
   SnapshotCapture capture(node_.get(), storage_.get(), config);
 
   ros2_medkit_fault_manager::DebounceConfig debounce;
-  storage_->report_fault_event("BARE_ID_FAULT", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
-                               "plugin fault", node_->get_name(), rclcpp::Clock().now().nanoseconds(), debounce);
+  storage_->report_fault_event(FaultId{"BARE_ID_FAULT", kSharedOwner}, fd::ReportKind::kFailed,
+                               ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "plugin fault", node_->get_name(),
+                               rclcpp::Clock().now().nanoseconds(), debounce);
 
   ScopedPublisherThread pub_thread([&pub](std::atomic<bool> & stop) {
     while (!stop.load()) {
@@ -1077,7 +1119,7 @@ TEST_F(EntityDefaultCaptureTest, BarePluginIdNeverMatchesSameNamedNode) {
 
   capture.capture("BARE_ID_FAULT");
 
-  EXPECT_FALSE(storage_->get_freeze_frame("BARE_ID_FAULT").has_value());
+  EXPECT_FALSE(storage_->get_freeze_frame(FaultId{"BARE_ID_FAULT", kSharedOwner}).has_value());
 }
 
 namespace {
@@ -1095,8 +1137,9 @@ void await_publisher(const std::shared_ptr<rclcpp::Node> & node, const std::stri
 /// Put the fault in the store as CONFIRMED, the way a real confirmation would.
 void confirm_fault(ros2_medkit_fault_manager::FaultStorage * storage, const std::string & code) {
   rclcpp::Clock clock;
-  storage->report_fault_event(code, fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "test",
-                              "/node", clock.now().nanoseconds(), ros2_medkit_fault_manager::DebounceConfig{});
+  storage->report_fault_event(FaultId{code, kSharedOwner}, fd::ReportKind::kFailed,
+                              ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "test", "/node", clock.now().nanoseconds(),
+                              ros2_medkit_fault_manager::DebounceConfig{});
 }
 
 }  // namespace
@@ -1141,7 +1184,7 @@ TEST_F(SnapshotCaptureTest, CaptureIdContinuesFromWhatStorageAlreadyHolds) {
   confirm_fault(storage_.get(), "SEEDED_FAULT");
   capture.capture("SEEDED_FAULT");
 
-  const auto rows = storage_->get_snapshots("SEEDED_FAULT");
+  const auto rows = storage_->get_snapshots(FaultId{"SEEDED_FAULT", kSharedOwner});
   ASSERT_FALSE(rows.empty());
   EXPECT_GT(rows.front().capture_id, 41) << "the new capture outranks everything already stored";
 }
@@ -1201,11 +1244,11 @@ TEST_F(SnapshotCaptureTest, CaptureIdIsSeededOnTheFirstCaptureWhenTheStoreWasUnr
 
   // Still unreachable: no capture runs with an unseeded counter.
   capture->capture("LATE_SEED_FAULT");
-  EXPECT_TRUE(storage.get_snapshots("LATE_SEED_FAULT").empty());
+  EXPECT_TRUE(storage.get_snapshots(FaultId{"LATE_SEED_FAULT", kSharedOwner}).empty());
 
   storage.reachable = true;
   capture->capture("LATE_SEED_FAULT");
-  const auto rows = storage.get_snapshots("LATE_SEED_FAULT");
+  const auto rows = storage.get_snapshots(FaultId{"LATE_SEED_FAULT", kSharedOwner});
   ASSERT_FALSE(rows.empty());
   EXPECT_GT(rows.front().capture_id, 41) << "the new capture outranks everything already stored";
 }
@@ -1234,11 +1277,11 @@ TEST_F(SnapshotCaptureTest, ACaptureFinishingAfterAcknowledgementIsNotStored) {
   await_publisher(node_, "/plc/acked");
 
   confirm_fault(storage_.get(), "ACKED_FAULT");
-  ASSERT_TRUE(storage_->clear_fault("ACKED_FAULT"));
+  ASSERT_TRUE(storage_->clear_fault(FaultId{"ACKED_FAULT", kSharedOwner}));
 
   capture.capture("ACKED_FAULT");
 
-  EXPECT_TRUE(storage_->get_snapshots("ACKED_FAULT").empty())
+  EXPECT_TRUE(storage_->get_snapshots(FaultId{"ACKED_FAULT", kSharedOwner}).empty())
       << "acknowledgement promised these were gone; the batch must not resurrect them";
 }
 
@@ -1267,11 +1310,11 @@ TEST_F(SnapshotCaptureTest, ACaptureFinishingAfterAcknowledgementIsStoredWhenEvi
   await_publisher(node_, "/plc/retained");
 
   confirm_fault(storage_.get(), "RETAINED_FAULT");
-  ASSERT_TRUE(storage_->clear_fault("RETAINED_FAULT"));
+  ASSERT_TRUE(storage_->clear_fault(FaultId{"RETAINED_FAULT", kSharedOwner}));
 
   capture.capture("RETAINED_FAULT");
 
-  EXPECT_FALSE(storage_->get_snapshots("RETAINED_FAULT").empty());
+  EXPECT_FALSE(storage_->get_snapshots(FaultId{"RETAINED_FAULT", kSharedOwner}).empty());
 }
 
 int main(int argc, char ** argv) {

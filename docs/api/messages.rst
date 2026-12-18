@@ -15,7 +15,17 @@ Messages
 Fault.msg
 ~~~~~~~~~
 
-Core fault data model representing an aggregated fault condition.
+Core fault data model representing one fault record.
+
+A record is identified by the pair (``fault_code``, owner). A code listed with
+``per_source: true`` in ``fault_thresholds.yaml`` has one record per reporting source, owned by
+the ``source_id`` of the ``ReportFault`` call. Every other code has one record shared by all
+its sources, owned by the reserved id ``*``. Each record has its own status, debounce counter,
+``occurrence_count``, severity and timestamps, and is cleared on its own.
+
+``owner`` names the record a ``Fault`` describes. Passed back as ``source_id``, it addresses exactly
+that record, also when a stored shared record and a per-source record of one source carry the same
+``reporting_sources`` after the code changed from shared to ``per_source``.
 
 .. code-block:: text
 
@@ -49,8 +59,13 @@ Core fault data model representing an aggregated fault condition.
    # Current fault status (PREFAILED, PREPASSED, CONFIRMED, HEALED, CLEARED)
    string status
 
-   # List of source identifiers that have reported this fault
+   # Every source that reported this record: one for a per-source record, all of
+   # them for a shared one.
    string[] reporting_sources
+
+   # Owner of the record this Fault describes: the reporting source of a
+   # per-source record, "*" for a shared record.
+   string owner
 
 **Severity Constants:**
 
@@ -190,7 +205,8 @@ Report a fault event to the FaultManager.
    uint8 event_type    # EVENT_FAILED (0) or EVENT_PASSED (1)
    uint8 severity      # Fault.SEVERITY_* constant (for FAILED events)
    string description  # Human-readable description
-   string source_id    # Fully qualified node name (e.g., "/powertrain/temp_sensor")
+   string source_id    # Fully qualified node name (e.g., "/powertrain/temp_sensor").
+                       # Owns the record of a per_source code. "*" is reserved and refused.
 
 **Response:**
 
@@ -216,7 +232,7 @@ Report a fault event to the FaultManager.
 ClearFault.srv
 ~~~~~~~~~~~~~~
 
-Clear/acknowledge a fault.
+Clear/acknowledge one fault record.
 
 **Request:**
 
@@ -224,14 +240,23 @@ Clear/acknowledge a fault.
 
    string fault_code                # Fault code to clear
    bool   skip_correlation_auto_clear  # Opt out of correlation cascade clear
+   string source_id                 # Owner of the record, or a source that reports into it
 
 **Response:**
 
 .. code-block:: text
 
-   bool success            # True if fault was found and cleared
+   bool success            # True if the record was found and cleared
    string message          # Status message or error description
    string[] auto_cleared_codes  # Symptoms auto-cleared with root cause
+
+``source_id`` names the owner of the record to clear (``*`` for a shared record). When no
+record has that owner, it names the record that source reports into. Leaving it empty is
+unscoped: the call applies to the one record of the ``fault_code`` that is not ``CLEARED``. With
+several active records, a code configured shared means its shared record; any other code fails
+with ``success=false`` and a ``message`` beginning ``ambiguous:`` that lists the owners. With no
+active record, a shared code means its shared record and a code with one record means that one.
+An ambiguous call clears nothing. ``GetFault`` carries the same field and resolves the same way.
 
 When ``skip_correlation_auto_clear`` is ``false`` (default), clearing a
 root-cause fault also clears every symptom that the correlation engine
@@ -247,11 +272,12 @@ cluster-wide clearing still works.
 
 .. note::
 
-   Added in ``ros2_medkit_msgs`` post-0.4.0. Adding a request field
-   changes the service type hash, so out-of-tree callers that invoke
-   ``/fault_manager/clear_fault`` directly via ``ros2 service call`` or
-   a generated client must rebuild against the new ``ros2_medkit_msgs``
-   release to keep talking to ``fault_manager``.
+   ``skip_correlation_auto_clear`` was added in ``ros2_medkit_msgs`` post-0.4.0,
+   and ``source_id`` after it (the same field was added to ``GetFault``, and
+   ``owner`` to ``Fault``). Adding a field changes the type hash, so every client
+   of the fault manager's services and topics must be rebuilt against this
+   ``ros2_medkit_msgs``. This includes out-of-tree callers that use ``ros2
+   service call`` or a generated client.
 
 ListFaults.srv
 ~~~~~~~~~~~~~~
