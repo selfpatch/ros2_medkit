@@ -266,6 +266,9 @@ class FaultManagerCore {
   /// the code is configured per_source, else the one record shared by every source. The only place
   /// that builds a record identity from a (code, source) pair.
   FaultId record_id_for(const std::string & fault_code, const std::string & source_id) const;
+  /// The shared records of the symptom codes a root cause's end cascades to; codes configured
+  /// per_source are left out until correlation works per record.
+  std::vector<FaultId> shared_symptom_ids(const std::vector<std::string> & codes) const;
 
   /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
   std::vector<fd::FaultRecord> list_for_entity(const std::string & entity_id);

@@ -189,11 +189,20 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
       // The record the id owns, which is how a shared record (owner `*`) is addressed. Otherwise the
       // record this source reports into, so a client that only knows a reporting source reaches the
       // shared record of a default code.
+      // An owned record that is CLEARED is history once the code sends this source to another record
+      // (per_source was removed): the call then means the record the source reports into, if it exists.
       FaultId id{fault_code, source_id};
+      const FaultId routed = record_id_for(fault_code, source_id);
       if (storage_->contains(id)) {
-        return id;
+        if (routed == id || !storage_->contains(routed)) {
+          return id;
+        }
+        const auto owned = storage_->get_fault(id);
+        if (owned && owned->status != fd::fault_status::kCleared) {
+          return id;
+        }
       }
-      id = record_id_for(fault_code, source_id);
+      id = routed;
       if (!storage_->contains(id)) {
         error = "Fault not found: " + fault_code + " (source " + source_id + ")";
         if (not_found) {
@@ -256,6 +265,19 @@ std::optional<FaultId> FaultManagerCore::resolve_target_locked(const std::string
     error = storage_unavailable(e);
     return std::nullopt;
   }
+}
+
+std::vector<FaultId> FaultManagerCore::shared_symptom_ids(const std::vector<std::string> & codes) const {
+  // Correlation is keyed by code until it works per record, so a symptom code names its shared record. A
+  // code configured per_source is left out: its records are not the shared one, and an old shared record
+  // left from before the switch must not be cleared again in their place.
+  std::vector<FaultId> ids;
+  for (const auto & code : codes) {
+    if (!(fault_code_resolver_ && fault_code_resolver_->per_source(code))) {
+      ids.push_back(FaultId{code, kSharedOwner});
+    }
+  }
+  return ids;
 }
 
 FaultId FaultManagerCore::record_id_for(const std::string & fault_code, const std::string & source_id) const {
@@ -775,11 +797,7 @@ void FaultManagerCore::announce_queued_writes_locked() {
     }
     std::vector<FaultId> symptoms;
     if (correlation_ && !clear.skip_correlation_auto_clear) {
-      // Muting is keyed by code until muted faults carry owners, so a symptom code names its shared
-      // record. A per_source symptom has none; announce_clear skips it.
-      for (const auto & symptom_code : correlation_->process_clear(clear.id.fault_code).auto_cleared_codes) {
-        symptoms.push_back(FaultId{symptom_code, kSharedOwner});
-      }
+      symptoms = shared_symptom_ids(correlation_->process_clear(clear.id.fault_code).auto_cleared_codes);
     }
     ClearOutcome outcome;
     outcome.success = true;
@@ -908,11 +926,7 @@ ClearOutcome FaultManagerCore::clear_locked(const std::string & code, const std:
   // so they cannot reach across entity boundaries via the correlation graph.
   std::vector<FaultId> symptoms;
   if (correlation_ && !skip_correlation_auto_clear) {
-    // Muting is keyed by code until muted faults carry owners, so a symptom code names its shared
-    // record. A per_source symptom has none; announce_clear skips it.
-    for (const auto & symptom_code : correlation_->process_clear(id.fault_code).auto_cleared_codes) {
-      symptoms.push_back(FaultId{symptom_code, kSharedOwner});
-    }
+    symptoms = shared_symptom_ids(correlation_->process_clear(id.fault_code).auto_cleared_codes);
   }
 
   outcome.success = cleared;

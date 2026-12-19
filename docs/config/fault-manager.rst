@@ -590,12 +590,16 @@ recordings, and is cleared and healed on its own.
   with no entry. Any other value (``yes``, ``3``) rejects the whole file with an error, the same as
   any other malformed value in it. Entity overrides do not carry the key.
 - ``ReportFault`` refuses ``*`` as a ``source_id``, because it names the shared record.
-- The services that act on one record (``ClearFault``, ``GetFault``) take a ``source_id``. It names the record it owns (``*`` for the shared one). When no
-  record has that owner, it names the record that source reports into, so a client that knows only a
+- The services that act on one record (``ClearFault``, ``GetFault``, ``GetSnapshots``, ``GetRosbag``)
+  take a ``source_id``. It names the record it owns (``*`` for the shared one). When no record has
+  that owner, or the owned record is ``CLEARED`` while the code now sends that source's reports to
+  another record, it names the record that source reports into, so a client that knows only a
   reporting source still reaches the shared record of a default code. An empty ``source_id`` applies
   to the one record of the code that is not ``CLEARED``. With several active records, a code
-  configured shared means its shared record; any other code is refused as ``ambiguous:``. With no
-  active record, a shared code means its shared record and a code with one record means that one.
+  configured shared means its shared record only while that record is active; otherwise the call is
+  refused as ``ambiguous:``, and an old per-source record left from before a switch to shared is
+  reached with its ``source_id``. With no active record, a shared code means its shared record and a
+  code with one record means that one.
 - A record belongs to an entity when the entity is one of its ``reporting_sources``.
 - The file is read at startup. When a code is switched between the two modes, the records already
   stored keep the identity they were written with, and new reports go to the configured one. The
@@ -610,13 +614,18 @@ recordings, and is cleared and healed on its own.
    Not yet per record in this release:
 
    - The gateway does not send ``source_id`` with ``GetFault`` and ``ClearFault``, so for a
-     ``per_source`` code with two or more active records its fault routes answer 404 (the
-     unscoped call is ambiguous).
+     ``per_source`` code with two or more records its single-fault routes answer 404 (the
+     unscoped call is ambiguous) unless exactly one of them is active, also when none is.
+   - ``DELETE /faults`` and ``DELETE /{entity}/faults`` answer 204 and clear nothing when every
+     unscoped clear they send is refused as ambiguous.
    - The gateway's entity freeze-frame store keys frames by fault code, so the records of one
      ``per_source`` code replace each other's frame there. The fault manager's own frame and
      snapshots are per record.
    - Correlation mutes and auto-clears symptoms by fault code. A ``per_source`` symptom is not
-     auto-cleared by its root cause.
+     auto-cleared by its root cause, nor is a shared record of it left from before the switch.
+   - Clearing or healing one record of a ``per_source`` root cause ends the root for the whole
+     code: a shared symptom is unmuted or auto-cleared while another record of the root is still
+     ``CONFIRMED``.
 
 Snapshot Configuration
 ----------------------
@@ -637,8 +646,8 @@ Basic Snapshot Settings
          max_message_size: 65536           # Max message size in bytes (64KB)
          default_topics: []                # Topics to capture for all faults
          config_file: ""                   # Path to YAML config file
-         recapture_cooldown_sec: 60.0      # Min seconds between snapshot captures per fault
-         max_per_fault: 10                 # Max snapshots stored per fault code (0 = unlimited)
+         recapture_cooldown_sec: 60.0      # Min seconds between snapshot captures per fault record
+         max_per_fault: 10                 # Max snapshots stored per fault record (0 = unlimited)
          capture_pool_size: 2              # Max concurrent capture threads (1-64)
          capture_queue_depth: 16           # Max pending captures before policy applies (1-65536)
          capture_queue_full_policy: reject_newest  # reject_newest | drop_oldest
@@ -679,11 +688,11 @@ Basic Snapshot Settings
      - Path to YAML file with fault-specific snapshot configurations.
    * - ``snapshots.recapture_cooldown_sec``
      - ``60.0``
-     - Minimum seconds between snapshot captures for the same fault code.
+     - Minimum seconds between snapshot captures for the same fault record.
        Prevents snapshot storms when a fault is reported repeatedly. Set to 0 to disable.
    * - ``snapshots.max_per_fault``
      - ``10``
-     - Maximum number of snapshot rows stored per fault code. One confirmation
+     - Maximum number of snapshot rows stored per fault record. One confirmation
        writes one row per configured topic, and those rows are evicted together:
        past the limit the OLDEST capture set is dropped whole. A capture larger
        than the cap is kept anyway rather than torn, since half a freeze frame is
@@ -745,7 +754,7 @@ Capture continuous rosbag recordings around fault events.
            max_buffer_mb: 256              # Ring-buffer RAM cap
            max_bag_size_mb: 50             # Max size per bag file
            max_total_storage_mb: 500       # Max total storage
-           max_bags_per_fault: 1           # Recordings kept per fault code
+           max_bags_per_fault: 1           # Recordings kept per fault record
            auto_cleanup: true              # Auto-delete old bags
 
 .. list-table::
@@ -832,7 +841,7 @@ Capture continuous rosbag recordings around fault events.
        that does not fit is dropped. See :ref:`rosbag-retention-rules`.
    * - ``rosbag.max_bags_per_fault``
      - ``1``
-     - How many recordings one fault code keeps. Past the cap the oldest is
+     - How many recordings one fault record keeps. Past the cap the oldest is
        unlinked, so the default reproduces the historical behaviour exactly: a
        new recording replaces the previous one. ``0`` means unlimited, bounded
        only by ``max_total_storage_mb``. ``3`` is a reasonable value for a fault

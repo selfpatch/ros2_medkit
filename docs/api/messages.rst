@@ -273,11 +273,18 @@ cluster-wide clearing still works.
 .. note::
 
    ``skip_correlation_auto_clear`` was added in ``ros2_medkit_msgs`` post-0.4.0,
-   and ``source_id`` after it (the same field was added to ``GetFault``, and
-   ``owner`` to ``Fault``). Adding a field changes the type hash, so every client
-   of the fault manager's services and topics must be rebuilt against this
-   ``ros2_medkit_msgs``. This includes out-of-tree callers that use ``ros2
-   service call`` or a generated client.
+   and ``source_id`` after it. ``source_id`` was also added to ``GetFault``,
+   ``GetSnapshots`` and ``GetRosbag`` (request), ``fault_owners`` to ``GetRosbag``
+   (response), and ``owner`` to ``Fault``. Adding a field changes the type hash.
+   Eight interfaces change: ``Fault``, ``FaultEvent``, ``ListFaults`` and
+   ``ListFaultsForEntity`` (they contain ``Fault``), and ``ClearFault``,
+   ``GetFault``, ``GetSnapshots`` and ``GetRosbag``. ``ReportFault`` keeps its
+   hash, so reporters that were not rebuilt keep working. Every other client of
+   the fault manager must be rebuilt against this ``ros2_medkit_msgs``, including
+   out-of-tree callers that use ``ros2 service call`` or a generated client.
+   A peer that was not rebuilt gets no error: on Jazzy with Fast DDS it gets no
+   fault events and its ``ListFaults``, ``GetFault`` and ``ClearFault`` calls
+   never answer, and with Cyclone DDS ``ListFaults`` returns wrong entries.
 
 ListFaults.srv
 ~~~~~~~~~~~~~~

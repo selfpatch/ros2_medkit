@@ -565,11 +565,13 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
     return fault_code == kCommsLostFaultCode ? ClearOrigin::LinkState : ClearOrigin::DeviceAlarm;
   }
 
-  // Build the ClearFault request for one fault code.
-  // ``skip_correlation_auto_clear`` goes on the wire verbatim (see ClearOrigin
-  // for who sets it and why). Static so the wire field is assertable without a
-  // fault manager.
+  // Build the ClearFault request for one fault code. ``source_id`` is the
+  // entity id the fault was reported under, so a code configured per_source
+  // clears this entity's record. ``skip_correlation_auto_clear`` goes on the
+  // wire verbatim (see ClearOrigin for who sets it and why). Static so the wire
+  // fields are assertable without a fault manager.
   static ros2_medkit_msgs::srv::ClearFault::Request make_clear_fault_request(const std::string & fault_code,
+                                                                             const std::string & source_id,
                                                                              bool skip_correlation_auto_clear);
 
   // One entry in the bounded buffer of fault dispatches held while the
@@ -651,7 +653,9 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
                          const std::string & severity_str, const std::string & message);
   // ``origin`` says why the clear is being sent, which decides both the wire
   // flag and how the pending buffer ranks it. See ClearOrigin.
-  void send_clear_fault(const std::string & fault_code, ClearOrigin origin = ClearOrigin::DeviceAlarm);
+  // ``source_id`` is the entity id the fault was reported under.
+  void send_clear_fault(const std::string & source_id, const std::string & fault_code,
+                        ClearOrigin origin = ClearOrigin::DeviceAlarm);
 
   // Record that a link-state decision about PLC_COMMS_LOST is due.
   //

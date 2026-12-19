@@ -2011,7 +2011,7 @@ void FaultManagerNode::handle_get_snapshots(
 
   // Which record
   std::string resolve_error;
-  const auto target = core_->resolve_target(request->fault_code, std::string(), resolve_error);
+  const auto target = core_->resolve_target(request->fault_code, request->source_id, resolve_error);
   if (!target) {
     response->success = false;
     response->error_message = resolve_error;
@@ -2129,6 +2129,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
   // An id that names no recording is therefore not an answer yet, only a miss.
   std::optional<RosbagFileInfo> rosbag_info;
   std::vector<std::string> attached_codes;
+  std::vector<std::string> attached_owners;
   std::string subject;
 
   if (!request->recording_id.empty()) {
@@ -2155,6 +2156,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       rosbag_info = rows.front();
       for (const auto & row : rows) {
         attached_codes.push_back(row.fault_code);
+        attached_owners.push_back(row.owner);
       }
     } else if (request->fault_code.empty()) {
       response->success = false;
@@ -2174,7 +2176,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
 
     // Which record
     std::string resolve_error;
-    const auto target = core_->resolve_target(request->fault_code, std::string(), resolve_error);
+    const auto target = core_->resolve_target(request->fault_code, request->source_id, resolve_error);
     if (!target) {
       response->success = false;
       response->error_message = resolve_error;
@@ -2199,6 +2201,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     try {
       for (const auto & row : storage_->get_rosbag_files_by_recording(rosbag_info->recording_id)) {
         attached_codes.push_back(row.fault_code);
+        attached_owners.push_back(row.owner);
       }
     } catch (const FaultStorage::IgnorableConnectionException & e) {
       RCLCPP_WARN(get_logger(), "Failed to connect with the fault storage server: %s", e.what());
@@ -2207,7 +2210,8 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
       return;
     }
     if (attached_codes.empty()) {
-      attached_codes.push_back(request->fault_code);
+      attached_codes.push_back(target->fault_code);
+      attached_owners.push_back(target->owner);
     }
   }
 
@@ -2258,6 +2262,7 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
   response->file_path = rosbag_info->file_path;
   response->recording_id = rosbag_info->recording_id;
   response->fault_codes = attached_codes;
+  response->fault_owners = attached_owners;
   response->format = rosbag_info->format;
   response->duration_sec = rosbag_info->duration_sec;
   response->size_bytes = core::rosbag_served_bytes(rosbag_info->file_path, rosbag_info->size_bytes);
