@@ -179,10 +179,14 @@ class TestFaultIdentityRestart(unittest.TestCase):
             rclpy.spin_once(self.node, timeout_sec=0.1)
         self.fail('the stopped fault manager is still listed in the graph')
 
-    def _start(self, db_path, thresholds):
+    def _start(self, db_path, thresholds, correlation=None):
         """Start the fault manager on db_path with a thresholds file, and wait until it answers."""
         self._wait_until_service_is_gone()
         thresholds_file = self._write('thresholds.yaml', thresholds)
+        correlation_line = ''
+        if correlation:
+            correlation_line = \
+                f"    correlation.config_file: {self._write('correlation.yaml', correlation)}\n"
         params = self._write('params.yaml', (
             'fault_manager:\n'
             '  ros__parameters:\n'
@@ -192,6 +196,7 @@ class TestFaultIdentityRestart(unittest.TestCase):
             '    snapshots.enabled: false\n'
             '    snapshots.rosbag.enabled: false\n'
             f'    fault_thresholds.config_file: {thresholds_file}\n'
+            + correlation_line
         ))
         process = FaultManagerProcess(self.exe, params)
         self.addCleanup(process.kill)
@@ -333,20 +338,22 @@ class TestFaultIdentityRestart(unittest.TestCase):
         finally:
             self._stop(process)
 
-    def test_unscoped_clears_after_a_switch_to_shared_reach_every_active_record(self):
-        """A per_source record left active by a switch to shared stays reachable."""
+    def test_unscoped_call_after_switch_to_shared_means_shared_record_only_while_active(self):
+        """Per_source records left active by a switch to shared are reached by source_id."""
         db_path = self._path('unscoped_switch.db')
         process = self._start(
             db_path, 'U.SWITCH:\n  per_source: true\n  confirmation_threshold: -1\n')
         try:
             self._report('U.SWITCH', '/a')
+            self._report('U.SWITCH', '/b')
         finally:
             self._stop(process)
 
         process = self._start(db_path, 'U.SWITCH:\n  confirmation_threshold: -1\n')
         try:
-            self._report('U.SWITCH', '/b')
-            # Two active records: the code is configured shared, so the call means the shared one.
+            self._report('U.SWITCH', '/c')
+            # Three active records: the code is configured shared, so the call means the shared
+            # one.
             first = self._get('U.SWITCH')
             self.assertTrue(first.success, first.error_message)
             self.assertEqual(first.fault.owner, '*')
@@ -354,18 +361,99 @@ class TestFaultIdentityRestart(unittest.TestCase):
             request = ClearFault.Request()
             request.fault_code = 'U.SWITCH'
             self.assertTrue(self._call(self.clear, request).success)
-            # The shared record is cleared now; the one left active is the record of /a.
-            left = self._get('U.SWITCH')
-            self.assertTrue(left.success, left.error_message)
-            self.assertEqual(left.fault.owner, '/a')
-            self.assertEqual(left.fault.status, Fault.STATUS_CONFIRMED)
+            # The shared record is CLEARED now. Picking it would answer success and end nothing, so
+            # with two old records active the unscoped calls are refused.
+            refused_get = self._get('U.SWITCH')
+            self.assertFalse(refused_get.success)
+            self.assertIn('ambiguous', refused_get.error_message)
+            refused = self._call(self.clear, request)
+            self.assertFalse(refused.success)
+            self.assertIn('(/a, /b)', refused.message)
 
-            self.assertTrue(self._call(self.clear, request).success)
+            for owner in ('/a', '/b'):
+                scoped = ClearFault.Request()
+                scoped.fault_code = 'U.SWITCH'
+                scoped.source_id = owner
+                self.assertTrue(self._call(self.clear, scoped).success, owner)
             self.assertEqual(
                 sorted((r.owner, r.status) for r in self._records('U.SWITCH')),
-                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CLEARED)])
+                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CLEARED),
+                 ('/b', Fault.STATUS_CLEARED)])
             # Nothing active: the shared record of a shared code.
             self.assertEqual(self._get('U.SWITCH').fault.owner, '*')
+        finally:
+            self._stop(process)
+
+    def test_a_cleared_owned_record_does_not_hide_the_record_the_source_reports_into(self):
+        """After per_source is removed, a scoped call reaches the shared record, not the old."""
+        db_path = self._path('cleared_owned.db')
+        process = self._start(
+            db_path, 'X.OWNED:\n  per_source: true\n  confirmation_threshold: -1\n')
+        try:
+            self._report('X.OWNED', '/a')
+            request = ClearFault.Request()
+            request.fault_code = 'X.OWNED'
+            request.source_id = '/a'
+            self.assertTrue(self._call(self.clear, request).success)
+        finally:
+            self._stop(process)
+
+        process = self._start(db_path, 'X.OWNED:\n  confirmation_threshold: -1\n')
+        try:
+            self._report('X.OWNED', '/a')
+            self.assertEqual(
+                sorted((r.owner, r.status) for r in self._records('X.OWNED')),
+                [('*', Fault.STATUS_CONFIRMED), ('/a', Fault.STATUS_CLEARED)])
+            got = self._get('X.OWNED', '/a')
+            self.assertTrue(got.success, got.error_message)
+            self.assertEqual((got.fault.owner, got.fault.status), ('*', Fault.STATUS_CONFIRMED))
+
+            request = ClearFault.Request()
+            request.fault_code = 'X.OWNED'
+            request.source_id = '/a'
+            self.assertTrue(self._call(self.clear, request).success)
+            self.assertEqual(
+                sorted((r.owner, r.status) for r in self._records('X.OWNED')),
+                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CLEARED)])
+            # Both CLEARED: /a still means the record it reports into.
+            self.assertEqual(self._get('X.OWNED', '/a').fault.owner, '*')
+        finally:
+            self._stop(process)
+
+    def test_a_root_clear_leaves_the_old_shared_record_of_a_per_source_symptom_alone(self):
+        """A symptom code switched to per_source is not auto-cleared via its old shared record."""
+        db_path = self._path('per_source_symptom.db')
+        process = self._start(db_path, 'S.SYM:\n  confirmation_threshold: -1\n')
+        try:
+            self._report('S.SYM', '/a')
+            request = ClearFault.Request()
+            request.fault_code = 'S.SYM'
+            self.assertTrue(self._call(self.clear, request).success)
+        finally:
+            self._stop(process)
+
+        correlation = (
+            'correlation:\n  enabled: true\n  rules:\n'
+            '    - id: r\n      name: "R"\n      mode: hierarchical\n'
+            '      root_cause:\n        codes: ["S.ROOT"]\n'
+            '      symptoms:\n        - codes: ["S.SYM"]\n'
+            '      window_ms: 30000\n      mute_symptoms: true\n'
+            '      auto_clear_with_root: true\n')
+        process = self._start(
+            db_path, 'S.SYM:\n  per_source: true\n  confirmation_threshold: -1\n', correlation)
+        try:
+            self._report('S.ROOT', '/root')
+            self._report('S.SYM', '/a')
+            request = ClearFault.Request()
+            request.fault_code = 'S.ROOT'
+            response = self._call(self.clear, request)
+            self.assertTrue(response.success, response.message)
+            # Correlation is keyed by code: the per-source record is not cleared, and the old
+            # shared record must not be cleared again and reported in its place.
+            self.assertEqual(list(response.auto_cleared_codes), [])
+            self.assertEqual(
+                sorted((r.owner, r.status) for r in self._records('S.SYM')),
+                [('*', Fault.STATUS_CLEARED), ('/a', Fault.STATUS_CONFIRMED)])
         finally:
             self._stop(process)
 
@@ -420,6 +508,11 @@ class TestFaultIdentityRestart(unittest.TestCase):
 
         process = self._start(db_path, 'UNRELATED.CODE:\n  confirmation_threshold: -1\n')
         try:
+            # Every stored record is shared and every code is configured shared: the store matches
+            # its configuration, so the startup check (done before _start returns) names nothing.
+            self.assertFalse(
+                [line for line in process.seen if 'is configured' in line],
+                'a non-empty store that matches its configuration must not warn')
             # Each code is one record, with every source it recorded.
             self.assertEqual(self._sources_of_records('MIG.CODE'), [['/s1', '/s2']])
             self.assertEqual(self._sources_of_records('MIG.OLD'), [['/s3']])
