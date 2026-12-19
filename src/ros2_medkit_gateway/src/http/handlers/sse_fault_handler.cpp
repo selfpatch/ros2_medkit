@@ -167,9 +167,14 @@ std::deque<SSEFaultHandler::QueuedEvent>::iterator SSEFaultHandler::find_superse
   // is unique on the gateway that raised it and nowhere else, so two peers
   // reporting the same record are reporting two faults. Treating either as the
   // newer state of the other would delete a live fault from a client's view.
+  // The record's owner names it. An event without one (from a peer whose fault
+  // manager predates owners) falls back to its first reporting source.
   auto supersede_key = [](const QueuedEvent & queued) {
-    const auto & sources = queued.event.fault.reporting_sources;
-    const std::string owner = sources.empty() ? std::string{} : sources.front();
+    const auto & fault = queued.event.fault;
+    std::string owner = fault.owner;
+    if (owner.empty() && !fault.reporting_sources.empty()) {
+      owner = fault.reporting_sources.front();
+    }
     return queued.peer + '\0' + queued.event.fault.fault_code + '\0' + owner;
   };
   std::unordered_map<std::string, std::size_t> newest_index;

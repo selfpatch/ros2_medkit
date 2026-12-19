@@ -200,12 +200,42 @@ TriggerHost make_trigger_host(const TriggerHostConfig & config, ResourceChangeNo
     host.manager->set_log_manager(log_manager);
   }
   // A fault event matches an entity when its scope holds the record's owner, the rule of
-  // GET /{entity}/faults?status=all. Clear and heal events included.
-  host.manager->set_collection_scope_fn("faults", [cache](const std::string & entity_type,
-                                                          const std::string & entity_id, const nlohmann::json & fault) {
-    return faults::fault_in_source_scope(
-        fault, faults::resolve_entity_source_fqns(*cache, entity_type_from_collection_segment(entity_type), entity_id));
-  });
+  // GET /{entity}/faults?status=all. Clear and heal events included. A bare id (a source without '/')
+  // names entities by id: the entities of any type that hold it, and those above an app that holds it. An id
+  // no entity holds yet matches by id alone, so a trigger restored before discovery fires for it.
+  host.manager->set_collection_scope_fn(
+      "faults", [cache](const std::string & entity_type, const std::string & entity_id, const nlohmann::json & fault) {
+        const auto type = entity_type_from_collection_segment(entity_type);
+        if (faults::fault_in_source_scope(fault, faults::resolve_entity_source_fqns(*cache, type, entity_id))) {
+          return true;
+        }
+        const auto sources = fault.find("reporting_sources");
+        if (sources == fault.end() || !sources->is_array()) {
+          return false;
+        }
+        const auto under = apps_under(*cache, entity_id, entity_type);
+        return std::any_of(sources->begin(), sources->end(), [&](const nlohmann::json & src) {
+          if (!src.is_string()) {
+            return false;
+          }
+          const auto & id = src.get_ref<const std::string &>();
+          if (id.empty() || id.find('/') != std::string::npos) {
+            return false;
+          }
+          if (std::find(under.begin(), under.end(), id) != under.end()) {
+            return true;
+          }
+          if (id != entity_id) {
+            return false;
+          }
+          const SovdEntityType all[] = {SovdEntityType::APP, SovdEntityType::COMPONENT, SovdEntityType::AREA,
+                                        SovdEntityType::FUNCTION};
+          const bool held = std::any_of(std::begin(all), std::end(all), [&](SovdEntityType t) {
+            return cache->has_entity(t, id);
+          });
+          return !held || cache->has_entity(type, id);
+        });
+      });
   // A log trigger checks each entry by the rule GET /{entity}/logs lists by: the entity's log scope and
   // severity_filter, read at dispatch, against the logger name and level the entry carries.
   host.manager->set_collection_scope_fn("logs", [cache, log_manager](const std::string & entity_type,

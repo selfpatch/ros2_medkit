@@ -378,9 +378,9 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
   return descriptors;
 }
 
-tl::expected<std::vector<nlohmann::json>, ErrorInfo>
-list_scoped_rosbag_rows(FaultManager & fault_mgr, const std::set<std::string> & scope,
-                        std::vector<std::string> * unavailable) {
+tl::expected<std::vector<nlohmann::json>, ErrorInfo> list_scoped_rosbag_rows(FaultManager & fault_mgr,
+                                                                             const std::set<std::string> & scope,
+                                                                             std::vector<std::string> * unavailable) {
   const auto add_unavailable = [unavailable](const FaultResult & listed) {
     if (unavailable == nullptr) {
       return;

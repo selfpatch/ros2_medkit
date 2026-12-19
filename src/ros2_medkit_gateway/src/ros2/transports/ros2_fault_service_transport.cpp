@@ -267,9 +267,10 @@ FaultResult Ros2FaultServiceTransport::list_faults(const std::string & source_id
     for (const auto & muted : response->muted_faults) {
       // source_id is what makes the entry addressable: a muted record is one
       // record, and its code alone names as many as there are sources
-      // reporting it.
+      // reporting it. root_cause_source_id does the same for the root cause.
       muted_array.push_back({{"fault_code", muted.fault_code},
                              {"root_cause_code", muted.root_cause_code},
+                             {"root_cause_source_id", muted.root_cause_source_id},
                              {"rule_id", muted.rule_id},
                              {"delay_ms", muted.delay_ms},
                              {"source_id", muted.source_id}});

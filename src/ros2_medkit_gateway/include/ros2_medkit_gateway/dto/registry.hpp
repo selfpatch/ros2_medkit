@@ -53,9 +53,9 @@ using AllDtos = std::tuple<
     XMedkitCollection, EntityCapability, AreaListItem, AreaDetail, ComponentListItem, ComponentDetail, AppListItem,
     AppDetail, FunctionListItem, FunctionDetail, Collection<AreaListItem>, Collection<ComponentListItem>,
     Collection<AppListItem>, Collection<FunctionListItem>, FaultRecordRef, FaultListItemXMedkit, FaultListItem,
-    Collection<FaultListItem, FaultListXMedkit>,
-    Collection<FaultListItem, FaultListAggXMedkit>, FaultListXMedkit, FaultListAggXMedkit, FaultStatus, FaultItem,
-    FaultEnvironmentData, FaultXMedkit, FaultDetail, FaultListResult, FaultDetailResult, FaultClearResult,
+    Collection<FaultListItem, FaultListXMedkit>, Collection<FaultListItem, FaultListAggXMedkit>, FaultListXMedkit,
+    FaultListAggXMedkit, FaultStatus, FaultItem, FaultEnvironmentData, FaultXMedkit, FaultDetail, FaultListResult,
+    FaultDetailResult, FaultClearResult,
     // Fault-trigger (threshold-rule) domain DTOs
     FaultTriggerRule, FaultTriggerRuleCreateRequest, FaultTriggerRuleList, XMedkitOperationItem,
     XMedkitOperationExecution, OperationItem, Collection<OperationItem>, OperationDetail, OperationExecution,

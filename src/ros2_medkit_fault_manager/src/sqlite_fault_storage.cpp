@@ -1873,15 +1873,16 @@ std::vector<RosbagFileInfo> SqliteFaultStorage::list_rosbags_for_entity(const st
     return result;
   }
 
-  // The rows whose record has a reporting source equal to the entity: a node below it is another
-  // entity. EXISTS keeps a row once when several of its record's sources match.
+  // The rows whose record has a reporting source equal to the entity or below it on path segments.
+  // substr() rather than LIKE, which reads '_' and '%' in ROS names as wildcards. EXISTS keeps a row
+  // once when several of its record's sources match.
   SqliteStatement stmt(db_,
                        "SELECT r.fault_code, r.owner, r.recording_id, r.file_path, r.format, r.duration_sec, "
                        "r.size_bytes, r.created_at_ns "
                        "FROM rosbag_files r "
                        "JOIN faults f ON r.fault_code = f.fault_code AND r.owner = f.owner "
                        "WHERE EXISTS (SELECT 1 FROM json_each(f.reporting_sources) j "
-                       "WHERE j.value = ?1) "
+                       "WHERE j.value = ?1 OR substr(j.value, 1, length(?1) + 1) = ?1 || '/') "
                        "ORDER BY r.created_at_ns DESC, r.id DESC");
 
   stmt.bind_text(1, entity_fqn);

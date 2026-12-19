@@ -1944,6 +1944,12 @@ TEST_F(SqliteFaultStorageTest, ListRosbagsForEntityFiltersCorrectly) {
   // Get rosbags for unknown entity
   auto unknown_rosbags = storage_->list_rosbags_for_entity("/unknown/entity");
   EXPECT_TRUE(unknown_rosbags.empty());
+
+  // A node below the entity is the entity's; a name that only starts with it is not.
+  auto parent_rosbags = storage_->list_rosbags_for_entity("/powertrain");
+  ASSERT_EQ(parent_rosbags.size(), 1u);
+  EXPECT_EQ(parent_rosbags[0].fault_code, "ENTITY_FAULT_1");
+  EXPECT_TRUE(storage_->list_rosbags_for_entity("/powertrain/mot").empty());
 }
 
 TEST_F(SqliteFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {

@@ -609,19 +609,6 @@ recordings, and is cleared and healed on its own.
   code, keeping its ``reporting_sources``, with its snapshots, freeze frame, recordings and near
   misses attached to it.
 
-.. note::
-
-   Not yet per record in this release:
-
-   - The gateway does not send ``source_id`` with ``GetFault`` and ``ClearFault``, so for a
-     ``per_source`` code with two or more records its single-fault routes answer 404 (the
-     unscoped call is ambiguous) unless exactly one of them is active, also when none is.
-   - ``DELETE /faults`` and ``DELETE /{entity}/faults`` answer 204 and clear nothing when every
-     unscoped clear they send is refused as ambiguous.
-   - The gateway's entity freeze-frame store keys frames by fault code, so the records of one
-     ``per_source`` code replace each other's frame there. The fault manager's own frame and
-     snapshots are per record.
-
 Snapshot Configuration
 ----------------------
 

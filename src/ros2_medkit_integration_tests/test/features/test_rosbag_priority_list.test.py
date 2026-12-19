@@ -316,8 +316,10 @@ class TestRosbagPriorityList(GatewayTestCase):
         self.assertIn(advertised, [uri.replace('/api/v1', '') for uri in _bulk_data_uris(fault)])
         self.assertEqual(self._status(advertised), 200)
 
-    def test_08_a_fault_of_the_child_and_another_app_is_not_the_parents(self):
-        """A fault of A's child and of B: A neither shows it nor downloads it; B downloads it.
+    def test_08_a_fault_of_the_child_and_another_app_is_both_apps(self):
+        """A fault of A's child and of B: a record belongs to every app holding one of its sources.
+
+        A's scope holds the child's path, B's holds B: both show the fault and download its bag.
 
         @verifies REQ_INTEROP_073
         """
@@ -325,12 +327,12 @@ class TestRosbagPriorityList(GatewayTestCase):
         self._report('CHILD_AND_B', Fault.SEVERITY_ERROR, FQN_B)
         recording_id = self._wait_descriptor(f'/apps/{APP_B}', 'CHILD_AND_B')['id']
 
-        self.assertNotIn(recording_id, self._ids(APP_A))
-        self.assertEqual(self._status(f'/apps/{APP_A}/faults/CHILD_AND_B'), 404)
-        base = f'/apps/{APP_A}/bulk-data/rosbags/{recording_id}'
-        self.assertEqual(self._status(base), 404)
-        self.assertEqual(self._status(f'{base}/manifest'), 404)
-        self.assertEqual(self._status(f'/apps/{APP_B}/bulk-data/rosbags/{recording_id}'), 200)
+        self.assertIn(recording_id, self._ids(APP_A))
+        self.assertEqual(self._status(f'/apps/{APP_A}/faults/CHILD_AND_B'), 200)
+        for app in (APP_A, APP_B):
+            base = f'/apps/{app}/bulk-data/rosbags/{recording_id}'
+            self.assertEqual(self._status(base), 200, app)
+            self.assertEqual(self._status(f'{base}/manifest'), 200, app)
 
 
 @launch_testing.post_shutdown_test()
