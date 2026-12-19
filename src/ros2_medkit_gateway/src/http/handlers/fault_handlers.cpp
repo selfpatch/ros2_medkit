@@ -357,9 +357,8 @@ tl::expected<dto::FaultDetailResult, FaultResult> FaultHandlers::fault_detail(co
     // The frames of the record this detail presents, named by its owner.
     env_data_json = merge_entity_freeze_frames(std::move(env_data_json), capture->frames_for(fault_code, owner));
   }
-  return wrap_detail_result(
-      dto::JsonWriter<dto::FaultDetail>::write(build_sovd_fault_response(
-          item, env_data_json, entity_path, ctx_.resource_switches().on("bulk-data"))));
+  return wrap_detail_result(dto::JsonWriter<dto::FaultDetail>::write(
+      build_sovd_fault_response(item, env_data_json, entity_path, ctx_.resource_switches().on("bulk-data"))));
 }
 
 bool FaultHandlers::fault_in_source_scope(const json & fault, const std::set<std::string> & source_fqns) {
@@ -1071,15 +1070,19 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
         // record it reaches is addressed by code. When the fault_manager holds the
         // code at all, only the records in this entity's scope are cleared, each
         // with its owner. A fault manager that cannot be read answers 503: the
-        // route cannot tell a record it holds from one it does not.
+        // route cannot tell a record it holds from one it does not. A gateway
+        // with no fault manager has no store to hold the code, so the code is
+        // the plugin's own.
         auto * fault_mgr = ctx_.services().fault_manager();
+        FaultResult held;
         if (fault_mgr == nullptr) {
-          return tl::make_unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Failed to clear fault",
-                                                json{{entity_info.id_field, entity_id}, {"fault_code", fault_code}}));
+          held.success = true;
+          held.data = json{{"faults", json::array()}};
+        } else {
+          held = fault_mgr->list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
+                                        /*include_cleared=*/true, /*include_healed=*/true,
+                                        /*include_muted=*/true, /*include_clusters=*/false);
         }
-        auto held = fault_mgr->list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
-                                           /*include_cleared=*/true, /*include_healed=*/true,
-                                           /*include_muted=*/true, /*include_clusters=*/false);
         if (!held.success) {
           return tl::make_unexpected(classify_fault_failure(held.failure, held.error_message, "Failed to clear fault",
                                                             entity_info.id_field, entity_id, fault_code));

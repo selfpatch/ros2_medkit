@@ -763,7 +763,8 @@ TEST(ResourceChangeNotifier, NotifyExceptSkipsOnlyTheNamedSubscription) {
     other_got.push_back(change.resource_path);
   });
 
-  notifier.notify_except(skipped, "logs", SovdEntityType::UNKNOWN, "", "marker", nlohmann::json::object(), ChangeType::CREATED);
+  notifier.notify_except(skipped, "logs", SovdEntityType::UNKNOWN, "", "marker", nlohmann::json::object(),
+                         ChangeType::CREATED);
   notifier.notify_except(0, "logs", SovdEntityType::UNKNOWN, "", "all", nlohmann::json::object(), ChangeType::CREATED);
   notifier.notify("logs", SovdEntityType::UNKNOWN, "", "plain", nlohmann::json::object(), ChangeType::CREATED);
   // Dispatches what is queued, then joins the worker.
@@ -811,7 +812,8 @@ TEST(ResourceChangeNotifier, NotifyExceptKeepsItsSkipThroughQueueOverflow) {
     if (skips[static_cast<size_t>(i)] == 0) {
       notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", {{"index", i}}, ChangeType::CREATED);
     } else {
-      notifier.notify_except(skips[static_cast<size_t>(i)], "logs", SovdEntityType::UNKNOWN, "", "", {{"index", i}}, ChangeType::CREATED);
+      notifier.notify_except(skips[static_cast<size_t>(i)], "logs", SovdEntityType::UNKNOWN, "", "", {{"index", i}},
+                             ChangeType::CREATED);
     }
   }
   release_blocker.release();

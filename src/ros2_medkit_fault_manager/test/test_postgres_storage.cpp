@@ -325,7 +325,7 @@ TEST_F(PgFaultStorageTest, DebounceCountersAreIndependentPerOwner) {
 
 // ListRosbags(entity_fqn) lists a recording when a reporting source of its record equals entity_fqn; a node
 // below it is another entity. PostgreSQL answers as SQLite and the in-memory store do.
-TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesExactlyAsTheOtherStores) {
+TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesOnPathSegmentsAsTheOtherStores) {
   ros2_medkit_fault_manager::SqliteFaultStorage sqlite((temp_root_ / "parity.db").string(), test_log_sink());
   InMemoryFaultStorage memory;
   const std::vector<std::pair<std::string, FaultStorage *>> stores{
@@ -365,7 +365,7 @@ TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesExactlyAsTheOtherStores) {
   }
 
   const std::vector<std::pair<std::string, std::vector<std::string>>> expected{
-      {"owner-a", {}},
+      {"owner-a", {"rec_4000", "rec_2000", "rec_1000"}},
       {"owner-a/x", {"rec_1000"}},
       {"owner-a/z", {"rec_4000"}},
       {"owner-a2", {"rec_3000"}},
@@ -2315,6 +2315,12 @@ TEST_F(PgFaultStorageTest, ListRosbagsForEntityFiltersCorrectly) {
   // Get rosbags for unknown entity
   auto unknown_rosbags = storage_->list_rosbags_for_entity("/unknown/entity");
   EXPECT_TRUE(unknown_rosbags.empty());
+
+  // A node below the entity is the entity's; a name that only starts with it is not.
+  auto parent_rosbags = storage_->list_rosbags_for_entity("/powertrain");
+  ASSERT_EQ(parent_rosbags.size(), 1u);
+  EXPECT_EQ(parent_rosbags[0].fault_code, "ENTITY_FAULT_1");
+  EXPECT_TRUE(storage_->list_rosbags_for_entity("/powertrain/mot").empty());
 }
 
 TEST_F(PgFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {

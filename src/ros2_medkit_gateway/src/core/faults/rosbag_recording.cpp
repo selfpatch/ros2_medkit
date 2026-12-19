@@ -60,37 +60,6 @@ bool scope_holds_fault_manager(const FaultManager & fault_manager, const std::se
   return !fqn.empty() && scope.count(fqn) != 0;
 }
 
-RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
-                               const std::set<std::string> & scope, std::vector<std::string> * in_scope_codes) {
-  if (scope_holds_fault_manager(fault_manager, scope)) {
-    if (in_scope_codes != nullptr) {
-      in_scope_codes->insert(in_scope_codes->end(), fault_codes.begin(), fault_codes.end());
-    }
-    return RecordingScope::kInScope;
-  }
-  bool unanswered = false;
-  bool in_scope = false;
-  for (const auto & code : fault_codes) {
-    const auto fault = fault_manager.get_fault(code, "");
-    // The list's rule, or the rule by which GET {entity}/faults/{code} advertises the download.
-    if (fault.success && (fault_reported_by_any(fault.data, scope) || fault_in_source_scope(fault.data, scope))) {
-      if (in_scope_codes == nullptr) {
-        return RecordingScope::kInScope;
-      }
-      in_scope_codes->push_back(code);
-      in_scope = true;
-      continue;
-    }
-    if (!fault.success && fault.failure == FaultFailure::Unavailable) {
-      unanswered = true;  // a later fault can still put the recording in scope
-    }
-  }
-  if (in_scope) {
-    return RecordingScope::kInScope;
-  }
-  return unanswered ? RecordingScope::kUnavailable : RecordingScope::kNotInScope;
-}
-
 FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<std::string> & source_filters) {
   const std::set<std::string> scope(source_filters.begin(), source_filters.end());
   if (scope_holds_fault_manager(fault_manager, scope)) {

@@ -1468,8 +1468,9 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
     return {};
   }
   return run_in_transaction("list_rosbags_for_entity", [&](pqxx::work & tx) {
-    // The rows whose record has a reporting source equal to the entity: a node below it is another
-    // entity. EXISTS keeps a row once when several of its record's sources match.
+    // The rows whose record has a reporting source equal to the entity or below it on path segments.
+    // left() rather than LIKE, which reads '_' and '%' in ROS names as wildcards. EXISTS keeps a row
+    // once when several of its record's sources match.
     auto res =
         execute(tx,
                 "SELECT r.fault_code, r.owner, r.recording_id, r.file_path, r.format, r.duration_sec, r.size_bytes, "
@@ -1477,7 +1478,7 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
                 "FROM rosbag_files r "
                 "JOIN faults f ON r.fault_code = f.fault_code AND r.owner = f.owner "
                 "WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(f.reporting_sources::jsonb) AS j(value) "
-                "WHERE j.value = $1) "
+                "WHERE j.value = $1 OR left(j.value, length($1) + 1) = $1 || '/') "
                 "ORDER BY r.created_at_ns DESC, r.id DESC",
                 entity_fqn);
 

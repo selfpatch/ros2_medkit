@@ -674,10 +674,12 @@ TEST_F(TriggerManagerTest, CollectionScope_DecidesFromPayloadNotFromEntityId) {
   ASSERT_TRUE(area.has_value());
   ASSERT_TRUE(app.has_value());
 
-  notifier_.notify("faults", SovdEntityType::APP, "goal_status", "/F1", json{{"owner_type", "areas"}, {"owner_id", "plant"}});
+  notifier_.notify("faults", SovdEntityType::APP, "goal_status", "/F1",
+                   json{{"owner_type", "areas"}, {"owner_id", "plant"}});
   // A later change for the app proves the earlier one was already judged:
   // the notifier delivers in order on one worker.
-  notifier_.notify("faults", SovdEntityType::UNKNOWN, "", "/F2", json{{"owner_type", "apps"}, {"owner_id", "goal_status"}});
+  notifier_.notify("faults", SovdEntityType::UNKNOWN, "", "/F2",
+                   json{{"owner_type", "apps"}, {"owner_id", "goal_status"}});
 
   ASSERT_TRUE(manager_->wait_for_event(app->id, std::chrono::milliseconds(2000)));
   auto app_event = manager_->consume_pending_event(app->id);

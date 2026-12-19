@@ -801,8 +801,13 @@ std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const 
     if (fault_it == faults_.end()) {
       continue;
     }
-    // Only a source equal to the entity: a node below it is another entity.
-    if (fault_it->second.reporting_sources.count(entity_fqn) > 0) {
+    // A source of the entity: equal to it or below it on path segments.
+    const auto & sources = fault_it->second.reporting_sources;
+    if (std::any_of(sources.begin(), sources.end(), [&entity_fqn](const std::string & source) {
+          return source == entity_fqn ||
+                 (source.size() > entity_fqn.size() && source.compare(0, entity_fqn.size(), entity_fqn) == 0 &&
+                  source[entity_fqn.size()] == '/');
+        })) {
       rows.push_back(&row);
     }
   }
