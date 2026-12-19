@@ -46,6 +46,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "rcutils/logging.h"
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
@@ -1531,22 +1532,20 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
   }
 
   /// Publish @p data once and spin until the capture has stamped it. Before a
-  /// confirmation only the message callback reads @p clock.
+  /// confirmation only the message callback reads @p clock. @p timeout is
+  /// unscaled: wait_until scales it.
   bool deliver(const rclcpp::Publisher<std_msgs::msg::String>::SharedPtr & pub, const SteppedWallClock & clock,
                const std::string & data, std::chrono::milliseconds timeout) {
     const uint64_t reads_before = clock.reads();
     std_msgs::msg::String msg;
     msg.data = data;
     pub->publish(msg);
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-      spin_some_once(node_);
-      if (clock.reads() > reads_before) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    return false;
+    return medkit_test::wait_until(
+        [&]() {
+          spin_some_once(node_);
+          return clock.reads() > reads_before;
+        },
+        timeout, std::chrono::milliseconds(2));
   }
 
   /// Every std_msgs/String payload in the bag of @p row, in bag order.
@@ -1733,11 +1732,11 @@ TEST_F(RosbagCaptureIntegrationTest, AForwardWallClockStepKeepsTheBufferedHistor
   std::vector<std::string> sent;
   for (int i = 0; i < 5; ++i) {
     sent.push_back("before_step_" + std::to_string(i));
-    ASSERT_TRUE(deliver(pub, clock, sent.back(), scaled(std::chrono::milliseconds(5000))));
+    ASSERT_TRUE(deliver(pub, clock, sent.back(), std::chrono::milliseconds(5000)));
   }
   clock.step(window * 10);
   sent.emplace_back("after_step");
-  ASSERT_TRUE(deliver(pub, clock, sent.back(), scaled(std::chrono::milliseconds(5000))));
+  ASSERT_TRUE(deliver(pub, clock, sent.back(), std::chrono::milliseconds(5000)));
 
   const FaultId id = rec("WALL_STEP_FORWARD");
   capture.on_fault_confirmed(id);
@@ -1765,7 +1764,7 @@ TEST_F(RosbagCaptureIntegrationTest, ABackwardWallClockStepStillPrunesByTheStead
   SteppedWallClock clock;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
   ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
-  const auto timeout = scaled(std::chrono::milliseconds(5000));
+  const auto timeout = std::chrono::milliseconds(5000);
 
   ASSERT_TRUE(deliver(pub, clock, "stale", timeout));
   const auto stale_at = std::chrono::steady_clock::now();
@@ -2525,11 +2524,11 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
     RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config);
 
     capture.start();
-    const auto discovery_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (node_->count_subscribers(rosbag_config.topics) < 1 &&
-           std::chrono::steady_clock::now() < discovery_deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    medkit_test::wait_until(
+        [&]() {
+          return node_->count_subscribers(rosbag_config.topics) >= 1;
+        },
+        std::chrono::seconds(10), std::chrono::milliseconds(20));
     ASSERT_GE(node_->count_subscribers(rosbag_config.topics), 1u) << "the capture never subscribed to its topic";
     ASSERT_EQ(node_->count_subscribers(unrelated_topic), 0u) << "the capture subscribed to a topic it was not given";
 
@@ -2539,6 +2538,7 @@ TEST_F(RosbagCaptureIntegrationTest, ZeroMessagePostFaultOnlyBagFinalizesCleanly
       msg.data = "unrelated";
       while (!stop_traffic.load()) {
         unrelated_pub->publish(msg);
+        // nosemgrep: medkit-test-sleep-cpp -- paces the unrelated publisher, not a wait
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
       }
     });
