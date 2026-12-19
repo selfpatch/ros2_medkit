@@ -1173,7 +1173,8 @@ Fields:
      - What happens to a new recording that cannot fit the storage quota.
    * - ``max_bags``
      - integer ``0`` or more, default ``rosbag.max_bags_per_fault``
-     - Recordings kept per fault code. ``0`` means no cap, only the quota applies.
+     - Recordings kept per fault record (per fault code and source for a ``per_source`` code). ``0``
+       means no cap, only the quota applies.
    * - ``keep_first``
      - ``true`` or ``false`` (default)
      - With a ``max_bags`` of 2 or more, keep the first recording plus the ``max_bags - 1`` newest.
@@ -1193,12 +1194,13 @@ Fields:
        older than the limit. ``active`` means PREFAILED, PREPASSED or CONFIRMED: a fault reported
        once and never again ages out while it is still CONFIRMED.
 
-**The cap per fault code.** When a recording is stored, each of its fault codes keeps at most its rule's
-``max_bags`` recordings, resolved with the fault's severity as it is stored now. Over the cap the
-oldest recording of the code is removed. With ``keep_first`` and a ``max_bags`` of 2 or more the first
-recording is never removed by the cap: the code keeps it plus the ``max_bags - 1`` newest, and the
-second oldest goes. "First" is the oldest recording of the fault code still stored: once the quota has
-removed it, the next oldest is first. ``keep_first`` with a ``max_bags`` of 0 or 1 is ignored, and each
+**The cap per fault record.** When a recording is stored, each of its fault records keeps at most its
+rule's ``max_bags`` recordings, resolved with the fault's severity as it is stored now. The rule is
+chosen by fault code, the count is per record, so a ``per_source`` code with N records keeps up to N
+times ``max_bags``. Over the cap the oldest recording of the record is removed. With ``keep_first``
+and a ``max_bags`` of 2 or more the first recording is never removed by the cap: the record keeps it
+plus the ``max_bags - 1`` newest, and the second oldest goes. "First" is the oldest recording of the
+fault record still stored: once the quota has removed it, the next oldest is first. ``keep_first`` with a ``max_bags`` of 0 or 1 is ignored, and each
 store of that fault code logs a warning. A fault that cannot be read when a recording is stored keeps
 all its recordings in that store, with a warning; the next store decides again. A fault that is
 reported again at a higher severity takes the cap of the higher severity.
