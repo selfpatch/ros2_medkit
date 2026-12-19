@@ -738,16 +738,16 @@ except the quota sweep and ``capture_priorities``:
   current severity, and ``max_bags_per_fault`` in ``kUnconfigured``. ``0`` means no cap. In
   ``kDegraded`` no cap is applied and a clear drops no row: a cap or a delete taken from the defaults
   could remove history that a rule keeps. With ``keep_first``
-  and a cap of 2 or more the first link of the code (the oldest stored link, in the backends' order
+  and a cap of 2 or more the first link of the record (the oldest stored link, in the backends' order
   ``created_at_ns`` then insertion, read before the change) is never a cap loser, so an incoming row
   that upserts it does not make another link first. ``keep_first`` with a cap below 2 is ignored, with
-  one warning per fault code and store. A fault that cannot be read is not capped in that store and
+  one warning per fault record and store. A fault that cannot be read is not capped in that store and
   keeps its row, with one warning per fault and store, also when the clear default read it first. A
   new row that loses the cap is not inserted, and its directory is removed like any other the cap
   frees. The quota runs after the hold: each eviction is one atomic apply, and a clear may land
   between two. A clear on the core mutex so waits for one store's hold, never for a sweep; on
   PostgreSQL each of its storage calls waits for at most the sweep's current call. With
-  PostgreSQL that hold is one fault read and one rosbag read per fault code of the recording, plus
+  PostgreSQL that hold is one fault read and one rosbag read per fault record of the recording, plus
   one apply. Without rules (``RetentionMode::kUnconfigured``) the quota evicts the oldest
   recordings first. With rules (``kConfigured``) the hold decides everything before it applies
   anything: it predicts the total after the insert and the cap (the sum per path of the largest
@@ -861,7 +861,7 @@ except the quota sweep and ``capture_priorities``:
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then
 says nothing about the delete action in between. ``RosbagRetention`` keeps, under a lock of its own, a
-counter per fault code that each deleting clear, heal and startup reclassification advances. A code
+counter per fault record that each deleting clear, heal and startup reclassification advances. A code
 reads it when it joins a recording: ``RosbagCapture::on_fault_confirmed`` reads it before the
 attach and before the open, so the primary and every attached code carry the value they read. A
 code already in the recording that confirms again inside the window carries the value of that
@@ -869,8 +869,8 @@ confirmation: the detach can miss a delete action (a removal that throws, a heal
 post-roll is published), and the older value would drop the new episode's row. The
 values travel with the recording (``ClosedRecording::delete_generations``, and the inline store
 path), and ``store`` drops the row of a code whose counter moved since; a recording that keeps no
-row is discarded (``kAllFaultsCleared``). The map holds one entry per code that ever had a delete
-action and is looked up only by code. A code that joins after the delete action keeps its row,
+row is discarded (``kAllFaultsCleared``). The map holds one entry per record that ever had a delete
+action and is looked up only by record. A code that joins after the delete action keeps its row,
 unless the store finds its fault still HEALED or CLEARED with delete: the capture of a confirmation
 runs on the capture pool, so it can join after a heal that came later than the confirmation.
 
@@ -1093,7 +1093,7 @@ recording alone exceeds it.
    gets there) or the recording is protected, ``kFaultActive`` with those codes when a linked
    fault is neither CLEARED nor HEALED, else ``kDelete`` with the rows and the linked codes.
 2. ``FaultManagerCore::record_rosbag_deleted`` under the core mutex reads each linked fault and
-   appends one ``rosbag_deleted`` event per code with ``FaultAuditLog::append_all``, in one
+   appends one ``rosbag_deleted`` event per record with ``FaultAuditLog::append_all``, in one
    transaction. The event is written before the rows go: it records the decision. A failed fault
    read, or with ``audit_log.fail_closed`` a failed append, answers ``storage_unavailable`` and
    nothing is deleted. Without ``fail_closed`` a failed append is logged and counted as a dropped
