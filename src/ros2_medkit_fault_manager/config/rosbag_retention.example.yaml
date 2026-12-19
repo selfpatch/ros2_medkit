@@ -27,8 +27,9 @@
 # Below it, whole recordings are deleted one at a time in the eviction order below, and the free
 # space is measured again after each one. A recording on another filesystem is never deleted by it,
 # nor one whose directory the fault manager cannot write to or look up. A recording whose
-# directory does not exist loses its rows without a measurement. A pass ends after a removal that
-# failed or that did not raise the free blocks (root reserve included); the next pass carries on.
+# directory does not exist loses its rows without a measurement. Failed unlinks stay counted and
+# hidden for retry. The pass measures again and can try the next recording. A successful removal
+# that did not raise the free blocks (root reserve included) ends the pass.
 # Keep it at 0 where removing a recording frees no space (snapshots that include storage_path,
 # hard links to its files): each pass removes a recording and gains nothing.
 # After a store the new recording deletes only recordings of a lower priority and older ones of its

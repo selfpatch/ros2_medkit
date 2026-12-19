@@ -135,6 +135,50 @@ class TestRosbagStatusActions(RetentionCase):
         self.assertEqual(len(fresh), 1, fresh)
         return os.path.join(self.storage, fresh[0])
 
+    def test_detached_postroll_bag_stays_pending_after_failed_discard(self):
+        """Clear and heal detach the last code, but failed unlink must remain charged."""
+        cases = {
+            'clear': ({'snapshots.rosbag.auto_cleanup': False,
+                       **rules({'defaults.on_cleared': 'delete'})},
+                      lambda: self.assertTrue(self.client.clear('DETACHED').success)),
+            'heal': ({**HEALING, **rules({'defaults.on_healed': 'delete'})},
+                     lambda: self.heal('DETACHED')),
+        }
+        for action, (params, detach) in cases.items():
+            with self.subTest(action):
+                self.new_scratch()
+                with self.fm_run(without_permission_override=True,
+                                 **{'snapshots.rosbag.duration_after_sec': 3.0,
+                                    **params}) as fm:
+                    path = self.open_window(fm, 'DETACHED')
+                    child = os.path.join(path, 'held')
+                    os.mkdir(child)
+                    with open(os.path.join(child, 'data'), 'wb') as handle:
+                        handle.write(b'keep')
+                    os.chmod(child, 0o555)
+                    self.addCleanup(lambda p=child: os.chmod(p, 0o755)
+                                    if os.path.isdir(p) else None)
+                    detach()
+                    self.assertIsNotNone(
+                        fm.wait_line('could not be discarded after all its faults cleared'),
+                        fm.output()[-3000:])
+                    self.assertEqual(self.row_paths('DETACHED'), [path])
+                    self.assertFalse(self.client.get_rosbag('DETACHED').success)
+                    listing = self.client.list_rosbags(all_recordings=True)
+                    self.assertTrue(listing.success, listing.error_message)
+                    self.assertNotIn(os.path.basename(path), listing.recording_ids)
+                private = os.path.join(os.path.dirname(path),
+                                       f'.ros2_medkit_removing_{os.geteuid()}')
+                isolated = [os.path.join(private, name, 'held')
+                            for name in os.listdir(private) if name.startswith('bag_')
+                            and os.path.isdir(os.path.join(private, name, 'held'))]
+                self.assertEqual(len(isolated), 1)
+                os.chmod(isolated[0], 0o755)
+                with self.fm_run() as fm:
+                    self.assertTrue(poll(lambda: not self.row_paths('DETACHED')),
+                                    fm.output()[-3000:])
+                    self.assertFalse(os.path.exists(path))
+
     def assert_window_open(self, fm, code, mark):
         self.assertEqual(fm.count_lines(WINDOW_CLOSED.format(code), since=mark), 0,
                          'the post-fault window closed too early:\n' + fm.output()[-3000:])
@@ -159,9 +203,9 @@ class TestRosbagStatusActions(RetentionCase):
 
             mark = fm.mark()
             self.heal('PRE')
-            self.assertEqual(self.row_paths('PRE'), [])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('PRE'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('PRE'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
     def test_heal_keeps_by_default(self):
@@ -193,9 +237,9 @@ class TestRosbagStatusActions(RetentionCase):
             path = self.record(fm, 'CLR_DEL', 0.25)
             mark = fm.mark()
             self.assertTrue(self.client.clear('CLR_DEL').success)
-            self.assertEqual(self.row_paths('CLR_DEL'), [])
             self.assertIsNotNone(fm.wait_line(CLEAR_CLEANUP.format('CLR_DEL'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('CLR_DEL'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(CLEARED_REMOVAL, since=mark), 1)
 
@@ -223,9 +267,9 @@ class TestRosbagStatusActions(RetentionCase):
                 path = self.record(fm, 'DEF_ONE', 0.25)
                 mark = fm.mark()
                 self.assertTrue(self.client.clear('DEF_ONE').success)
-                self.assertEqual(self.row_paths('DEF_ONE'), [])
                 self.assertIsNotNone(fm.wait_line(CLEAR_CLEANUP.format('DEF_ONE'), since=mark),
                                      fm.output()[-3000:])
+                self.assertEqual(self.row_paths('DEF_ONE'), [])
                 self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
         with self.subTest('cap 3 keeps'):
@@ -252,12 +296,12 @@ class TestRosbagStatusActions(RetentionCase):
             mark = fm.mark()
             self.heal('LVL_WARN')
             self.heal('LVL_ERR')
-            self.assertEqual(self.row_paths('LVL_WARN'), [])
             self.assertEqual(self.row_paths('LVL_ERR'), [error])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('LVL_WARN'), since=mark),
                                  fm.output()[-3000:])
             self.assertIsNotNone(fm.wait_line(HEAL_KEEPS.format('LVL_ERR'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('LVL_WARN'), [])
             self.assertFalse(os.path.exists(warn), f'{warn} is still on disk')
             self.assertTrue(os.path.isdir(error), f'{error} is gone')
 
@@ -426,9 +470,9 @@ class TestRosbagStatusActions(RetentionCase):
                 for episode in range(2, 5):
                     mark = fm.mark()
                     self.heal('FLAPS')
-                    self.assertEqual(self.row_paths('FLAPS'), [])
                     self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('FLAPS'), since=mark),
                                          fm.output()[-3000:])
+                    self.assertEqual(self.row_paths('FLAPS'), [])
                     self.assertFalse(os.path.exists(path), f'{path} is still on disk')
                     fresh = self.reconfirm(fm, 'FLAPS')
                     self.assertIsNotNone(fresh, f'episode {episode} has no recording:\n'
@@ -501,9 +545,9 @@ class TestRosbagStatusActions(RetentionCase):
                 self.assert_rules_valid(fm)
                 self.assertIsNotNone(fm.wait_line(RECLASSIFIED), fm.output()[-3000:])
                 self.assertEqual(self.client.get_fault('STALE').fault.status, 'CLEARED')
-                self.assertEqual(self.row_paths('STALE'), [])
                 removed = f'Recording removed: {os.path.basename(path)} (fault cleared)'
                 self.assertIsNotNone(fm.wait_line(re.escape(removed)), fm.output()[-3000:])
+                self.assertEqual(self.row_paths('STALE'), [])
                 self.assertFalse(os.path.exists(path), f'{path} is still on disk')
 
         for name, run2 in (('rules without on_cleared keep it', rules({'defaults.priority': 10})),
@@ -577,6 +621,11 @@ class TestRosbagStatusActions(RetentionCase):
                         'CLEARED', 'ODD')
             listing = self.client.list_rosbags(all_recordings=True)
             self.assertEqual(list(listing.deletable), [True])
+            mark = fm.mark()
             deleted = self.client.delete_rosbag(recording_id, ['ODD'])
             self.assertTrue(deleted.success, deleted.error_message)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertNotIn(recording_id, listing.recording_ids)
+            removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
+            self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
             self.assertEqual(self.row_paths('ODD'), [])

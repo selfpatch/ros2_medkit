@@ -15,10 +15,12 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <optional>
 #include <random>
@@ -1609,9 +1611,10 @@ namespace {
 /// A bag directory on disk plus the two sizes a recording has: the storage file the
 /// download hands over, and the directory total the storage quota is charged.
 struct ReportedBag {
-  explicit ReportedBag(const std::string & label) {
-    dir = std::filesystem::temp_directory_path() /
-          ("fm_reported_bag_" + std::to_string(::getpid()) + "_" + label + "_" + std::to_string(counter++));
+  explicit ReportedBag(const std::string & label, const std::string & recording_name = "") {
+    root = std::filesystem::temp_directory_path() /
+           ("fm_reported_bag_" + std::to_string(::getpid()) + "_" + label + "_" + std::to_string(counter++));
+    dir = recording_name.empty() ? root : root / recording_name;
     std::filesystem::create_directories(dir);
 
     {
@@ -1636,7 +1639,7 @@ struct ReportedBag {
 
   ~ReportedBag() {
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(root, ec);
   }
 
   ReportedBag(const ReportedBag &) = delete;
@@ -1658,6 +1661,7 @@ struct ReportedBag {
   }
 
   static constexpr const char * storage_file = "recording_0.db3";
+  std::filesystem::path root;
   std::filesystem::path dir;
   size_t footprint{0};
   size_t served{0};
@@ -1677,7 +1681,11 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   ASSERT_GT(bag.footprint, bag.served) << "metadata.yaml did not land, so there is nothing to tell apart";
 
   ASSERT_TRUE(call_report_fault("SERVED_BYTES_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {bag.row_for("SERVED_BYTES_FAULT")});
+  auto row = bag.row_for("SERVED_BYTES_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   auto response = call_get_fault("SERVED_BYTES_FAULT");
   ASSERT_TRUE(response.has_value());
@@ -1695,9 +1703,144 @@ TEST_F(FaultEventPublishingTest, GetFaultReportsARecordingsServedBytesNotItsFoot
   EXPECT_NE(rosbag_snapshot->size_bytes, bag.footprint) << "the directory total is the quota's figure, not the API's";
 
   // The row itself is untouched: the quota still sees the whole recording.
-  auto row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
-  ASSERT_TRUE(row.has_value());
-  EXPECT_EQ(row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
+  auto stored_row = fault_manager_->get_storage().get_rosbag_file("SERVED_BYTES_FAULT");
+  ASSERT_TRUE(stored_row.has_value());
+  EXPECT_EQ(stored_row->size_bytes, bag.footprint) << "reporting must not have rewritten what the quota counts";
+}
+
+TEST_F(FaultEventPublishingTest, GetFaultDropsOnlyTheRemovedPathWhenRecordingIdsCollide) {
+  ReportedBag removed("get_fault_removed", "same_recording");
+  ReportedBag kept("get_fault_kept", "same_recording");
+  ASSERT_TRUE(call_report_fault("SAME_ID_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+
+  auto removed_row = removed.row_for("SAME_ID_FAULT");
+  auto kept_row = kept.row_for("SAME_ID_FAULT");
+  removed_row.created_at_ns += 1;
+  for (auto * row : {&removed_row, &kept_row}) {
+    auto identity = fault_manager_->bind_rosbag_directory_for_test(row->file_path);
+    ASSERT_TRUE(identity.has_value());
+    row->directory_identity = *identity;
+  }
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {removed_row, kept_row});
+
+  // The service's core read has already chosen both paths. Remove one before its
+  // revision check, just as a concurrent retention pass can do during metadata I/O.
+  fault_manager_->set_get_fault_after_read_hook_for_test([&](auto & retention) {
+    retention.forget_path(removed_row.file_path);
+  });
+  auto response = call_get_fault("SAME_ID_FAULT");
+  fault_manager_->set_get_fault_after_read_hook_for_test({});
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success);
+  const auto & snapshots = response->environment_data.snapshots;
+  const auto rosbag_count = std::count_if(snapshots.begin(), snapshots.end(), [](const auto & snapshot) {
+    return snapshot.type == ros2_medkit_msgs::msg::Snapshot::TYPE_ROSBAG;
+  });
+  EXPECT_EQ(rosbag_count, 1);
+  const auto live = fault_manager_->get_storage().get_rosbag_files("SAME_ID_FAULT");
+  ASSERT_EQ(live.size(), 1u);
+  EXPECT_EQ(live.front().file_path, kept_row.file_path);
+}
+
+TEST_F(FaultEventPublishingTest, GetFaultRejectsAReplacementAtTheSamePath) {
+  ReportedBag original("get_fault_replaced", "same_recording");
+  ReportedBag replacement("get_fault_replacement", "same_recording");
+  ASSERT_TRUE(call_report_fault("REPLACED_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+
+  auto row = original.row_for("REPLACED_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
+
+  bool replaced = false;
+  std::optional<std::string> replacement_identity;
+  fault_manager_->set_get_fault_after_read_hook_for_test([&](auto & retention) {
+    retention.forget_path(row.file_path);
+    std::filesystem::rename(original.dir, original.root / "retired");
+    std::filesystem::rename(replacement.dir, original.dir);
+    replacement_identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path, true);
+    if (!replacement_identity) {
+      return;
+    }
+    auto new_row = row;
+    new_row.directory_identity = *replacement_identity;
+    new_row.created_at_ns += 1000;
+    seed_rosbag_rows(fault_manager_->get_storage_for_test(), {new_row});
+    replaced = true;
+  });
+  auto response = call_get_fault("REPLACED_FAULT");
+  fault_manager_->set_get_fault_after_read_hook_for_test({});
+  ASSERT_TRUE(replaced);
+  ASSERT_TRUE(response.has_value());
+  ASSERT_TRUE(response->success);
+  const auto & snapshots = response->environment_data.snapshots;
+  EXPECT_EQ(std::count_if(snapshots.begin(), snapshots.end(),
+                          [](const auto & snapshot) {
+                            return snapshot.type == ros2_medkit_msgs::msg::Snapshot::TYPE_ROSBAG;
+                          }),
+            0);
+  const auto live = fault_manager_->get_storage().get_rosbag_files("REPLACED_FAULT");
+  ASSERT_EQ(live.size(), 1u);
+  ASSERT_TRUE(replacement_identity.has_value());
+  EXPECT_EQ(live.front().directory_identity, *replacement_identity);
+  EXPECT_NE(live.front().directory_identity, row.directory_identity);
+}
+
+TEST_F(FaultEventPublishingTest, EntityListDoesNotAdvertiseARecordingIdSharedByAnotherEntity) {
+  ReportedBag first("entity_collision_first", "shared_recording");
+  ReportedBag second("entity_collision_second", "shared_recording");
+  ASSERT_TRUE(call_report_fault("ENTITY_COLLISION_FIRST", Fault::SEVERITY_ERROR, "/first_node"));
+  ASSERT_TRUE(call_report_fault("ENTITY_COLLISION_SECOND", Fault::SEVERITY_ERROR, "/second_node"));
+
+  auto first_row = first.row_for("ENTITY_COLLISION_FIRST");
+  auto second_row = second.row_for("ENTITY_COLLISION_SECOND");
+  for (auto * row : {&first_row, &second_row}) {
+    auto identity = fault_manager_->bind_rosbag_directory_for_test(row->file_path);
+    ASSERT_TRUE(identity.has_value());
+    row->directory_identity = *identity;
+  }
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {first_row, second_row});
+
+  const std::string ns = test_node_->get_namespace();
+  auto get_client = test_node_->create_client<GetRosbag>(ns + "/fault_manager/get_rosbag");
+  ASSERT_TRUE(get_client->wait_for_service(std::chrono::seconds(5)));
+  auto get_request = std::make_shared<GetRosbag::Request>();
+  get_request->recording_id = "shared_recording";
+  auto get_future = get_client->async_send_request(get_request);
+  ASSERT_TRUE(spin_until_future_ready(get_future));
+  auto got = get_future.get();
+  EXPECT_FALSE(got->success) << "the download must refuse an ambiguous id";
+  EXPECT_NE(got->error_message.find("multiple directories"), std::string::npos);
+
+  auto detail = call_get_fault("ENTITY_COLLISION_FIRST");
+  ASSERT_TRUE(detail.has_value());
+  ASSERT_TRUE(detail->success) << detail->error_message;
+  EXPECT_EQ(std::count_if(detail->environment_data.snapshots.begin(), detail->environment_data.snapshots.end(),
+                          [](const auto & snapshot) {
+                            return snapshot.type == ros2_medkit_msgs::msg::Snapshot::TYPE_ROSBAG;
+                          }),
+            0)
+      << "fault detail must not advertise a download URL that GetRosbag refuses";
+
+  auto list_client = test_node_->create_client<ListRosbags>(ns + "/fault_manager/list_rosbags");
+  ASSERT_TRUE(list_client->wait_for_service(std::chrono::seconds(5)));
+  auto list_request = std::make_shared<ListRosbags::Request>();
+  list_request->entity_fqn = "/first_node";
+  auto list_future = list_client->async_send_request(list_request);
+  ASSERT_TRUE(spin_until_future_ready(list_future));
+  auto listed = list_future.get();
+  ASSERT_TRUE(listed->success) << listed->error_message;
+  EXPECT_TRUE(listed->recording_ids.empty()) << "the entity list must not advertise an id its download refuses";
+  EXPECT_EQ(listed->unavailable_recording_ids, (std::vector<std::string>{"shared_recording"}));
+
+  auto all_request = std::make_shared<ListRosbags::Request>();
+  all_request->all_recordings = true;
+  auto all_future = list_client->async_send_request(all_request);
+  ASSERT_TRUE(spin_until_future_ready(all_future));
+  auto all = all_future.get();
+  ASSERT_TRUE(all->success) << all->error_message;
+  EXPECT_EQ(all->file_paths.size(), 2u) << "the full ROS inventory retains both physical directories";
 }
 
 // The other three services that quote a recording's size. GetFault above covers the
@@ -1708,7 +1851,10 @@ TEST_F(FaultEventPublishingTest, EveryRosbagServiceReportsTheServedBytes) {
   ASSERT_GT(bag.footprint, bag.served) << "metadata.yaml did not land, so there is nothing to tell apart";
 
   ASSERT_TRUE(call_report_fault("ALL_SERVICES_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  const auto row = bag.row_for("ALL_SERVICES_FAULT");
+  auto row = bag.row_for("ALL_SERVICES_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
   seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   const std::string ns = test_node_->get_namespace();
@@ -1770,7 +1916,11 @@ TEST_F(FaultEventPublishingTest, GetSnapshotsDoesNotAdvertiseARouteThatWasRemove
   ReportedBag bag("no_download_url");
 
   ASSERT_TRUE(call_report_fault("NO_URL_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
-  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {bag.row_for("NO_URL_FAULT")});
+  auto row = bag.row_for("NO_URL_FAULT");
+  auto identity = fault_manager_->bind_rosbag_directory_for_test(row.file_path);
+  ASSERT_TRUE(identity.has_value());
+  row.directory_identity = *identity;
+  seed_rosbag_rows(fault_manager_->get_storage_for_test(), {row});
 
   auto client = test_node_->create_client<GetSnapshots>(std::string(test_node_->get_namespace()) +
                                                         "/fault_manager/get_snapshots");
@@ -3049,6 +3199,89 @@ TEST(StorageBackendParityTest, MixedEntityThresholdsProduceTheSameSeries) {
 TEST(InMemoryNearMissTest, EmptyForUnknownFault) {
   InMemoryFaultStorage storage;
   EXPECT_TRUE(storage.get_near_misses("NEVER_REPORTED").empty());
+}
+
+// The storage-return release must wait for the same publication interval that
+// holds a newly inserted row unverified. Run it on a real node and capture.
+class RosbagPublicationReleaseTest : public ::testing::Test {
+ protected:
+  void verify_release_after_publication() {
+    const auto root =
+        std::filesystem::temp_directory_path() / ("test_publication_release_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directory(root);
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({{"storage_type", "memory"},
+                                 {"snapshots.rosbag.enabled", true},
+                                 {"snapshots.rosbag.storage_path", root.string()},
+                                 {"snapshots.rosbag.auto_cleanup", true}});
+    auto node = std::make_shared<FaultManagerNode>(options);
+    ASSERT_TRUE(node->rosbag_capture_);
+    auto & storage = node->get_storage_for_test();
+    storage.report_fault_event("RETURNED_NEW", fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "new", "/node", 1000,
+                               DebounceConfig{});
+    ros2_medkit_fault_manager::RosbagFileInfo row;
+    row.fault_code = "RETURNED_NEW";
+    row.recording_id = "returned_new";
+    row.file_path = (root / row.recording_id).string();
+    row.format = "mcap";
+    row.size_bytes = 12;
+    row.created_at_ns = 1000;
+    std::filesystem::create_directory(row.file_path);
+    const auto identity = node->bind_rosbag_directory_for_test(row.file_path);
+    ASSERT_TRUE(identity.has_value());
+    row.directory_identity = *identity;
+    row.publication_verified = false;
+    seed_rosbag_rows(storage, {row});
+    storage.set_rosbag_store_id("publication_release_test");
+    ASSERT_TRUE(node->write_store_marker(storage.get_rosbag_store_id()));
+    node->rosbag_retention_->protect_all_recordings();
+    node->release_pending_ = true;
+
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> resume;
+    auto resume_future = resume.get_future();
+    std::atomic<bool> held{false};
+    std::thread publisher([&]() {
+      node->rosbag_capture_->with_publication_idle([&]() {
+        held.store(true);
+        entered.set_value();
+        resume_future.wait();
+      });
+    });
+    const bool publication_held =
+        entered_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready && held.load();
+    std::optional<size_t> first;
+    if (publication_held) {
+      first = node->forget_missing_and_release();
+      node->storage_check_pending_ = true;
+      node->retention_pass();
+      EXPECT_TRUE(node->rosbag_retention_->holds_protection())
+          << "the timer released the returned volume while publication was active";
+      EXPECT_TRUE(node->release_pending_);
+    }
+    resume.set_value();
+    publisher.join();
+    ASSERT_TRUE(publication_held);
+    EXPECT_FALSE(first.has_value()) << "release ran while the writer still held an unverified row";
+    EXPECT_TRUE(node->release_pending_);
+    EXPECT_TRUE(node->rosbag_retention_->holds_protection());
+
+    ASSERT_TRUE(storage.verify_rosbag_publication(row.file_path, *identity));
+    const auto second = node->forget_missing_and_release();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_FALSE(node->release_pending_);
+    EXPECT_FALSE(node->rosbag_retention_->holds_protection());
+    ASSERT_TRUE(storage.clear_fault(row.fault_code));
+    const auto removal = node->rosbag_retention_->on_fault_cleared(row.fault_code);
+    EXPECT_EQ(removal.unlink_paths.size(), 1u) << "the newly verified recording stayed protected after the release";
+    node.reset();
+    std::filesystem::remove_all(root);
+  }
+};
+
+TEST_F(RosbagPublicationReleaseTest, ReturnedVolumeWaitsForPublicationAndThenReleasesNewRecording) {
+  verify_release_after_publication();
 }
 
 // --- Snapshot read path with retention enabled ---

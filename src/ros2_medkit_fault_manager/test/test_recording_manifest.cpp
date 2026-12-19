@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -82,6 +83,24 @@ TEST_F(RecordingManifestTest, Sha256MatchesKnownVectors) {
   write_file("empty", "");
   EXPECT_EQ(core::sha256_file_hex((bag_ / "abc").string()), kSha256OfAbc);
   EXPECT_EQ(core::sha256_file_hex((bag_ / "empty").string()), kSha256OfNothing);
+}
+
+TEST_F(RecordingManifestTest, HeldDirectoryCannotWriteManifestIntoReplacement) {
+  write_file("original.mcap", "abc");
+  write_metadata("mcap", {"original.mcap"});
+  const int directory_fd = ::open(bag_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ASSERT_GE(directory_fd, 0);
+  const auto original = root_ / "moved_original";
+  std::filesystem::rename(bag_, original);
+  std::filesystem::create_directory(bag_);
+  std::ofstream(bag_ / "replacement") << "keep";
+  const auto result = core::write_recording_manifest_at(directory_fd, bag_.string(), 42);
+  ::close(directory_fd);
+  ASSERT_FALSE(result.has_value()) << result.value_or("");
+  EXPECT_FALSE(std::filesystem::exists(bag_ / core::kRecordingManifestFile));
+  EXPECT_TRUE(std::filesystem::exists(bag_ / "replacement"));
+  const auto manifest = nlohmann::json::parse(std::ifstream(original / core::kRecordingManifestFile));
+  EXPECT_EQ(manifest["recording_id"], bag_.filename().string());
 }
 
 // @verifies REQ_INTEROP_088

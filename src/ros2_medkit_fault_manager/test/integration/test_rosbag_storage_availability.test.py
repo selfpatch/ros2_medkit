@@ -21,6 +21,7 @@ not mounted.
 """
 
 import errno
+import json
 import os
 import pathlib
 import re
@@ -36,12 +37,14 @@ import launch_testing.actions
 import launch_testing.util
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
+from ros2_medkit_msgs.srv import GetSnapshots
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
     AGE_REMOVAL, AGE_SEC, base_params, create_store_marker, FaultManager, FLOOR_PASS, HEALING,
-    MESSAGE_SIZE, MIB, NS_PER_SEC, poll, RetentionCase, rules, SCALE, sqlite_exec,
+    isolated_children, MESSAGE_SIZE, MIB, NS_PER_SEC, poll, RetentionCase, rules, SCALE,
+    sqlite_exec,
     sqlite_store_ids,
     STORAGE_CODE,
     STORAGE_UNAVAILABLE, STORE_MARKER_PREFIX, store_markers, SWEEP_EVERY_SECOND, SWEEP_LINE,
@@ -83,9 +86,321 @@ def generate_test_description():
 
 class TestRosbagStorageAvailability(RetentionCase):
 
+    def wait_retention_passes(self, fm, count):
+        """Observe completed retention timer passes before asserting stable state."""
+        since = fm.mark()
+        for _ in range(count):
+            seen, index = fm.wait_line_at(r'Retention config fault pass: ', since=since,
+                                          timeout=30 * SCALE)
+            self.assertIsNotNone(seen, fm.output()[-3000:])
+            since = index + 1
+
+    def assert_hidden_from_fault_and_snapshots(self, code):
+        detail = self.client.get_fault(code)
+        self.assertTrue(detail.success, detail.error_message)
+        self.assertFalse(any(snapshot.type == 'rosbag'
+                             for snapshot in detail.environment_data.snapshots))
+        request = GetSnapshots.Request()
+        request.fault_code = code
+        snapshots = self.client.call_node_service(GetSnapshots, 'get_snapshots', request)
+        self.assertTrue(snapshots.success, snapshots.error_message)
+        self.assertFalse(json.loads(snapshots.data)['rosbag']['available'])
+
     def recording_ids(self, listing):
         self.assertTrue(listing.success, listing.error_message)
         return list(listing.recording_ids)
+
+    def test_failed_publication_verification_hides_bag_until_retry(self):
+        def publication_row():
+            with sqlite3.connect(self.db) as conn:
+                return conn.execute(
+                    'SELECT file_path, directory_identity, publication_verified '
+                    "FROM rosbag_files WHERE fault_code = 'UNVERIFIED' AND removal_pending = ''"
+                ).fetchone()
+
+        with self.fm_run() as fm:
+            sqlite_exec(
+                self.db,
+                'CREATE TRIGGER refuse_publication BEFORE UPDATE OF publication_verified '
+                'ON rosbag_files WHEN NEW.publication_verified = 1 '
+                "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('UNVERIFIED').accepted)
+            publication_warning = (r'awaits metadata publication retry:.*'
+                                   r'publication temporarily unavailable')
+            self.assertIsNotNone(fm.wait_line(publication_warning), fm.output()[-3000:])
+            row = publication_row()
+            self.assertIsNotNone(row)
+            path, identity, verified = row
+            self.assertTrue(os.path.isdir(path))
+            self.assertTrue(identity)
+            self.assertEqual(verified, 0)
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertEqual(list(listing.file_paths), [])
+            self.assertEqual(self.recording_ids(listing), [])
+            self.assert_hidden_from_fault_and_snapshots('UNVERIFIED')
+            self.assertEqual(publication_row(), row)
+
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
+            self.assertTrue(poll(lambda: publication_row()[-1] == 1,
+                                 timeout=(RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE),
+                            fm.output()[-3000:])
+            served = self.client.get_rosbag('UNVERIFIED')
+            self.assertTrue(served.success, served.error_message)
+            self.assertEqual(served.file_path, path)
+
+    def test_visible_unverified_bag_still_obeys_clear_delete(self):
+        with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_clear_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'TO_CLEAR' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('TO_CLEAR').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
+                                 fm.output()[-3000:])
+            path = self.row_paths('TO_CLEAR')[0]
+            self.assertTrue(os.path.isdir(path))
+            retry_mark = fm.mark()
+            self.assertIsNotNone(fm.wait_line('publication recovery will retry', since=retry_mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(self.client.clear('TO_CLEAR').success)
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_clear_publication')
+
+            def resolved():
+                with sqlite3.connect(self.db) as conn:
+                    result = conn.execute('SELECT publication_verified FROM rosbag_files '
+                                          "WHERE fault_code = 'TO_CLEAR'").fetchone()
+                return result is None or result == (1,)
+
+            self.assertTrue(poll(resolved, timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('TO_CLEAR'), [], fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('TO_CLEAR').success)
+
+    def test_visible_unverified_bag_counts_toward_one_recording_cap(self):
+        with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
+                            'snapshots.rosbag.auto_cleanup': False}) as fm:
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_cap_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'CAPPED' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            retry_mark = fm.mark()
+            self.assertTrue(self.client.report('CAPPED').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
+                                 fm.output()[-3000:])
+            first = self.row_paths('CAPPED')[0]
+            self.assertIsNotNone(fm.wait_line('publication recovery will retry', since=retry_mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(self.client.clear('CAPPED').success)
+            self.assertEqual(self.row_paths('CAPPED'), [first])
+            self.assertTrue(os.path.isdir(first))
+            self.assertFalse(self.client.get_rosbag('CAPPED').success)
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('CAPPED').accepted)
+            self.assertTrue(poll(lambda: len(self.row_paths('CAPPED')) == 1 and
+                                 self.row_paths('CAPPED')[0] != first, timeout=30),
+                            fm.output()[-3000:])
+            second = self.row_paths('CAPPED')[0]
+            self.assertNotEqual(first, second)
+            self.assertTrue(poll(lambda: self.row_paths('CAPPED') == [second] and
+                                 not os.path.exists(first),
+                                 timeout=30), fm.output()[-3000:])
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_cap_publication')
+            self.assertTrue(poll(lambda: self.client.get_rosbag('CAPPED').success,
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('CAPPED'), [second])
+
+    def test_missing_unverified_bag_does_not_block_other_quota_cleanup(self):
+        with self.fm_run() as fm:
+            missing = self.record(fm, 'UNVERIFIED', 2)
+            eligible = self.record(fm, 'ELIGIBLE', 2)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        hidden = missing + '.hidden'
+        os.rename(missing, hidden)
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+            fresh = self.record(fm, 'FRESH', 2)
+            self.assertTrue(poll(lambda: not self.row_paths('ELIGIBLE')),
+                            fm.output()[-3000:])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [missing])
+            self.assertEqual(self.row_paths('FRESH'), [fresh])
+            self.assertTrue(os.path.isdir(hidden))
+            self.assertFalse(os.path.exists(eligible))
+        os.rename(hidden, missing)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
+                            fm.output()[-3000:])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [missing])
+
+    def test_one_recovered_unverified_bag_can_clear_while_another_remains_missing(self):
+        with self.fm_run() as fm:
+            recovered = self.record(fm, 'RECOVERED', 0.5)
+            missing = self.record(fm, 'STILL_MISSING', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code IN ('RECOVERED', 'STILL_MISSING')")
+        recovered_hidden = recovered + '.hidden'
+        missing_hidden = missing + '.hidden'
+        os.rename(recovered, recovered_hidden)
+        os.rename(missing, missing_hidden)
+        try:
+            with self.fm_run() as fm:
+                os.rename(recovered_hidden, recovered)
+
+                def recovered_verified():
+                    with sqlite3.connect(self.db) as conn:
+                        row = conn.execute('SELECT publication_verified FROM rosbag_files '
+                                           "WHERE fault_code = 'RECOVERED'").fetchone()
+                    return row is not None and row[0] == 1
+
+                verified = poll(recovered_verified,
+                                timeout=(RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE)
+                self.assertTrue(verified,
+                                fm.output()[-3000:])
+                self.assertEqual(self.row_paths('STILL_MISSING'), [missing])
+                self.assertTrue(self.client.clear('RECOVERED').success)
+                self.assertTrue(poll(lambda: not self.row_paths('RECOVERED'),
+                                     timeout=(RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE),
+                                fm.output()[-3000:])
+                self.assertFalse(os.path.exists(recovered))
+                self.assertTrue(os.path.isdir(missing_hidden))
+        finally:
+            if os.path.isdir(missing_hidden):
+                os.rename(missing_hidden, missing)
+
+    def test_unverified_bag_on_marked_volume_counts_against_drop_quota(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 2)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        hidden = path + '.hidden'
+        os.rename(path, hidden)
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3,
+                            **rules({'defaults.over_quota': 'drop'})}) as fm:
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FRESH').accepted)
+            self.assertIsNotNone(fm.wait_line("Not recording fault 'FRESH'"), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('FRESH'), [])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+            self.assertTrue(os.path.isdir(hidden))
+        os.rename(hidden, path)
+
+    def test_legacy_recording_replaced_after_start_is_never_served(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'LEGACY', 0.5)
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = '' "
+                    "WHERE fault_code = 'LEGACY'")
+        original = path + '.original'
+        with self.fm_run() as fm:
+            self.assertTrue(self.client.get_rosbag('LEGACY').success)
+            os.rename(path, original)
+            os.mkdir(path)
+            pathlib.Path(path, 'replacement').write_bytes(b'x' * (2 * MIB))
+            self.assertFalse(self.client.get_rosbag('LEGACY').success)
+            self.assertEqual(list(self.client.list_rosbags(all_recordings=True).file_paths), [])
+            self.assert_hidden_from_fault_and_snapshots('LEGACY')
+        shutil.rmtree(path)
+        os.rename(original, path)
+
+    def test_refused_publication_does_not_block_unrelated_clear(self):
+        with self.fm_run() as fm:
+            held = self.record(fm, 'UNVERIFIED', 0.5)
+            eligible = self.record(fm, 'ELIGIBLE', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        sqlite_exec(self.db, 'CREATE TRIGGER refuse_publication '
+                    'BEFORE UPDATE OF publication_verified '
+                    'ON rosbag_files WHEN NEW.publication_verified = 1 '
+                    "AND NEW.fault_code = 'UNVERIFIED' "
+                    "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+        with self.fm_run() as fm:
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+            self.assertTrue(self.client.get_rosbag('ELIGIBLE').success)
+            self.assertTrue(self.client.clear('ELIGIBLE').success)
+            self.assertTrue(poll(lambda: not self.row_paths('ELIGIBLE')), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('UNVERIFIED'), [held])
+            self.assertFalse(os.path.exists(eligible))
+        sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
+
+    def test_unreadable_quarantine_does_not_displace_live_unverified_bag(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        quarantine = os.path.join(self.storage, f'.ros2_medkit_removing_{os.geteuid()}')
+        os.symlink(os.path.basename(quarantine), quarantine)
+        try:
+            with self.fm_run() as fm:
+                self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
+                                fm.output()[-3000:])
+                self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+                self.assertTrue(os.path.isdir(path))
+        finally:
+            os.unlink(quarantine)
+
+    def test_missing_unverified_bag_keeps_recovery_row_after_remount(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 0.5)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        self.unmount()
+        saved = self.unmounted + '.saved-bag'
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, [('UNVERIFIED', path)])
+            os.rename(os.path.join(self.unmounted, os.path.basename(path)), saved)
+            self.mount()
+            self.client.list_rosbags(all_recordings=True)
+            self.assertEqual(self.row_paths('UNVERIFIED'), [path])
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+        os.rename(saved, path)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: self.client.get_rosbag('UNVERIFIED').success),
+                            fm.output()[-3000:])
+
+    def test_restart_quarantines_replaced_unverified_bag_with_saved_identity(self):
+        with self.fm_run() as fm:
+            path = self.record(fm, 'UNVERIFIED', 0.5)
+        with sqlite3.connect(self.db) as conn:
+            identity, size = conn.execute(
+                'SELECT directory_identity, size_bytes FROM rosbag_files '
+                "WHERE fault_code = 'UNVERIFIED'").fetchone()
+        self.assertTrue(identity)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET publication_verified = 0 '
+                    "WHERE fault_code = 'UNVERIFIED'")
+        original = path + '.original'
+        os.rename(path, original)
+        os.mkdir(path)
+        sentinel = os.path.join(path, 'replacement')
+        pathlib.Path(sentinel).write_text('keep')
+
+        def pending_progress():
+            with sqlite3.connect(self.db) as conn:
+                row = conn.execute(
+                    'SELECT removal_pending FROM rosbag_files WHERE file_path = ?', (path,)
+                ).fetchone()
+            return row[0] if row else None
+
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: pending_progress() == identity), fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('UNVERIFIED').success)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertEqual(list(listing.file_paths), [])
+            self.assertTrue(os.path.isfile(sentinel))
+            with sqlite3.connect(self.db) as conn:
+                charged = conn.execute(
+                    'SELECT size_bytes FROM rosbag_files WHERE file_path = ?', (path,)
+                ).fetchone()
+            self.assertEqual(charged, (size,))
+        os.remove(sentinel)
+        os.rmdir(path)
+        os.rename(original, path)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: pending_progress() is None and not os.path.exists(path),
+                                 timeout=70), fm.output()[-3000:])
 
     def start_unavailable(self, codes):
         """Record `codes`, unmount, and start a fault manager that finds no directory."""
@@ -271,8 +586,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock = sqlite3.connect(self.db, isolation_level=None, timeout=30.0)
             lock.execute('BEGIN EXCLUSIVE')
             try:
-                refused = self.client.list_rosbags(all_recordings=True)
-                self.assertFalse(refused.success)
+                self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
                 self.assertIsNotNone(fm.wait_line(AVAILABLE_AGAIN), fm.output()[-3000:])
                 self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
                                      fm.output()[-3000:])
@@ -431,7 +746,7 @@ class TestRosbagStorageAvailability(RetentionCase):
         # Healing off: the start reclassifies HEALS as CLEARED, and its rule deletes on a clear.
         with self.fm_run(**rules({'defaults.on_cleared': 'delete'})) as fm:
             self.assert_started_unavailable(fm, rows)
-            self.assertEqual(self.startup_check(fm).group(3), '0')
+            self.assertEqual(self.startup_check(fm, allow_retry=True).group(3), '0')
             self.assertEqual(self.client.get_fault('HEALS').fault.status, 'CLEARED')
             listing = self.client.list_rosbags(all_recordings=True)
             self.assertEqual(self.recording_ids(listing), [])
@@ -581,6 +896,288 @@ class TestRosbagStorageAvailability(RetentionCase):
                              sorted(rows + [('NEW_A', first), ('NEW_B', second)]))
             self.assertEqual(fm.count_lines(QUOTA_LINE, since=mark), 0, fm.output()[-3000:])
 
+    def test_retry_after_storage_directory_loses_search_permission(self):
+        """A store retry can still identify a live bag after a temporary parent access failure."""
+        with self.fm_run(without_permission_override=True) as fm:
+            path = self.record(fm, 'FIRST', 0.25)
+            os.chmod(self.storage, 0o600)
+            try:
+                self.assertTrue(self.client.clear('FIRST').success)
+                failed = fm.wait_line('Failed to remove recording')
+                self.assertIsNotNone(failed, fm.output()[-3000:])
+                self.assertEqual(self.row_paths('FIRST'), [path])
+            finally:
+                os.chmod(self.storage, 0o755)
+            self.record(fm, 'SECOND', 0.25)
+            self.assert_recording_gone('FIRST', path)
+
+    def test_restart_after_storage_directory_loses_search_permission(self):
+        """A restart retains the bound pending identity until parent search access returns."""
+        try:
+            with self.fm_run(without_permission_override=True) as fm:
+                path = self.record(fm, 'FIRST', 0.25)
+                os.chmod(self.storage, 0o600)
+                self.assertTrue(self.client.clear('FIRST').success)
+                self.assertIsNotNone(
+                    fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+                self.assertEqual(self.row_paths('FIRST'), [path])
+            with self.fm_run(without_permission_override=True) as fm:
+                self.assertEqual(self.row_paths('FIRST'), [path])
+                os.chmod(self.storage, 0o755)
+                self.assertTrue(
+                    poll(lambda: not self.row_paths('FIRST'), timeout=70), fm.output()[-3000:])
+                self.assertFalse(os.path.exists(path))
+        finally:
+            os.chmod(self.storage, 0o755)
+
+    def test_pending_only_store_recovers_on_a_hidden_lookup(self):
+        """A lookup miss still detects the return of a disk with only a pending removal."""
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.new_scratch()
+                with self.fm_run(without_permission_override=True) as fm:
+                    path = self.record(fm, 'ONLY', 0.25)
+                    os.chmod(path, 0)
+                    try:
+                        self.assertTrue(self.client.clear('ONLY').success)
+                        failed = fm.wait_line('Failed to remove recording')
+                        self.assertIsNotNone(failed, fm.output()[-3000:])
+                    finally:
+                        os.chmod(path, 0o755)
+                if legacy:
+                    self.make_legacy(self.storage)
+                self.unmount()
+                with self.fm_run() as first_restart:
+                    self.assert_started_unavailable(first_restart, [('ONLY', path)])
+                    self.assertEqual(self.row_paths('ONLY'), [path])
+                with self.fm_run() as fm:
+                    self.assert_started_unavailable(fm, [('ONLY', path)])
+                    self.mount()
+                    if legacy:
+                        self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
+                        self.assertEqual(self.row_paths('ONLY'), [path])
+                        self.assertTrue(os.path.isdir(path))
+                        self.wait_storage_fault('CONFIRMED')
+                    else:
+                        rid = os.path.basename(path)
+                        self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
+                        self.assertTrue(
+                            poll(lambda: not self.row_paths('ONLY')), fm.output()[-3000:])
+                        self.assert_recording_gone('ONLY', path)
+                        self.wait_storage_fault('CLEARED')
+
+    def test_legacy_pending_returned_before_second_restart_stays_charged_without_journal(self):
+        """A legacy progress without a traversal journal stays charged after return."""
+        with self.fm_run(without_permission_override=True) as fm:
+            path = self.record(fm, 'ONLY', 0.25)
+            os.chmod(path, 0)
+            try:
+                self.assertTrue(self.client.clear('ONLY').success)
+                self.assertIsNotNone(
+                    fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            finally:
+                os.chmod(path, 0o755)
+        self.make_legacy(self.storage)
+        self.unmount()
+        with self.fm_run() as first_restart:
+            self.assert_started_unavailable(first_restart, [('ONLY', path)])
+        self.mount()
+        with self.fm_run() as second_restart:
+            self.assert_started_unavailable(second_restart, [('ONLY', path)])
+            self.assertEqual(self.row_paths('ONLY'), [path])
+            self.assertTrue(os.path.isdir(path))
+
+    def test_pending_bare_mount_bag_does_not_authorize_old_store(self):
+        """A pending bag written on the bare mount cannot prove the old disk returned."""
+        rows = self.start_with_protected(2)
+        ((_, old),) = rows
+        (old_store_id,) = sqlite_store_ids(self.db)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assert_started_unavailable(fm, rows)
+            path = self.record(fm, 'NEW_A', 0.75)
+            os.chmod(path, 0)
+            self.addCleanup(lambda: os.chmod(path, 0o755) if os.path.isdir(path) else None)
+            self.assertTrue(self.client.clear('NEW_A').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+        bare = self.storage + '.bare'
+        os.rename(self.storage, bare)
+        with self.fm_run(without_permission_override=True) as restarted:
+            self.assert_started_unavailable(restarted, rows + [('NEW_A', path)])
+            os.rename(bare, self.storage)
+            for _ in range(3):
+                listing = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listing.success, listing.error_message)
+            self.assertFalse(poll(lambda: not self.row_paths('OLD'), timeout=2),
+                             restarted.output()[-3000:])
+            self.assertEqual(self.row_paths('OLD'), [old])
+            self.assertFalse(self.client.get_rosbag('OLD').success)
+            self.assertNotIn(old_store_id, store_markers(self.storage))
+            self.wait_storage_fault('CONFIRMED')
+
+    def test_legacy_pending_replacement_does_not_prove_disk_returned(self):
+        """A replacement at a pending path cannot release the missing old store."""
+        with self.fm_run(without_permission_override=True) as fm:
+            path = self.record(fm, 'ONLY', 0.25)
+            os.chmod(path, 0)
+            try:
+                self.assertTrue(self.client.clear('ONLY').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+            finally:
+                os.chmod(path, 0o755)
+        self.make_legacy(self.storage)
+        self.unmount()
+        os.mkdir(self.storage)
+        os.mkdir(path)
+        replacement = os.path.join(path, 'replacement')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, [('ONLY', path)])
+            self.assertTrue(os.path.isfile(replacement))
+            shutil.rmtree(self.storage)
+            self.mount()
+            self.assertFalse(self.client.list_rosbags(all_recordings=True).file_paths)
+            self.assertEqual(self.row_paths('ONLY'), [path])
+            self.assertTrue(os.path.isdir(path))
+            self.wait_storage_fault('CLEARED')
+
+    def test_legacy_pending_replacement_cannot_release_another_live_bag(self):
+        with self.fm_run(without_permission_override=True) as fm:
+            live = self.record(fm, 'STILL_MISSING', 0.25)
+            pending = self.record(fm, 'PENDING_REPLACED', 0.25)
+            os.chmod(pending, 0)
+            try:
+                self.assertTrue(self.client.clear('PENDING_REPLACED').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+            finally:
+                os.chmod(pending, 0o755)
+        self.make_legacy(self.storage)
+        self.unmount()
+        os.mkdir(self.storage)
+        os.mkdir(pending)
+        pathlib.Path(pending, 'replacement').write_bytes(b'keep')
+        try:
+            with self.fm_run() as fm:
+                self.wait_storage_fault('CONFIRMED')
+                before = sorted(self.stored_rows())
+                listed = self.client.list_rosbags(all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertEqual(list(listed.file_paths), [])
+                self.assertEqual(sorted(self.stored_rows()), before)
+                self.assertEqual(self.row_paths('STILL_MISSING'), [live])
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+                self.assertEqual(store_markers(self.storage), [])
+        finally:
+            shutil.rmtree(self.storage)
+            self.mount()
+
+    def test_visible_unbound_pending_still_costs_quota_when_store_unavailable(self):
+        """A missing marker does not exempt a visible pending bag from the quota."""
+        with self.fm_run() as fm:
+            path = self.record(fm, 'PENDING', 2)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE rosbag_files SET removal_pending = 'pending' WHERE file_path = ?",
+                       (path,))
+        markers = store_markers(self.storage)
+        self.assertEqual(len(markers), 1)
+        os.remove(os.path.join(self.storage, STORE_MARKER_PREFIX + markers[0]))
+        with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': 3,
+                            **rules({'fault_codes.NEW.over_quota': 'drop'})}) as fm:
+            self.assert_started_unavailable(fm, [('PENDING', path)])
+            mark = fm.mark()
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW').accepted)
+            self.assertIsNotNone(fm.wait_line("Not recording fault 'NEW'", since=mark),
+                                 fm.output()[-3000:])
+            self.assertFalse(self.row_paths('NEW'))
+            self.assertTrue(os.path.isdir(path))
+
+    def test_pending_removal_under_mount_does_not_evict_on_returned_disk(self):
+        """A blocked bare-mount recording belongs to the hidden filesystem after recovery."""
+        rows = self.start_with_protected(2)
+        ((_, old),) = rows
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
+            self.assert_started_unavailable(fm, rows)
+            path = self.record(fm, 'NEW_A', 0.75)
+            os.chmod(path, 0)
+            try:
+                self.assertTrue(self.client.clear('NEW_A').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+            finally:
+                os.chmod(path, 0o755)
+            os.rename(path, path + '.original')
+            os.mkdir(path)
+            sentinel = os.path.join(path, 'keep')
+            with open(sentinel, 'wb') as handle:
+                handle.write(b'keep')
+            self.record(fm, 'NEW_B', 0.75)
+            self.assertTrue(os.path.isfile(sentinel))
+            os.rename(self.storage, self.storage + '.hidden')
+            self.mount()
+            self.assertTrue(self.client.get_rosbag('OLD').success)
+            self.wait_storage_fault('CLEARED')
+            self.record(fm, 'NEW_C', 0.75)
+            self.assert_recording_present('OLD', old)
+            self.assertEqual(self.row_paths('NEW_A'), [path])
+
+    def test_visible_pending_removal_counts_after_second_unmount(self):
+        """A pending bag on the bare mount point costs quota when exposed again."""
+        rows = self.start_with_protected(2)
+        ((_, old),) = rows
+        params = {'snapshots.rosbag.max_total_storage_mb': 3,
+                  **rules({'fault_codes.OLD.priority': 100,
+                           'fault_codes.NEW_C.priority': 100,
+                           'fault_codes.NEW_D.priority': 10,
+                           'fault_codes.NEW_D.over_quota': 'drop'})}
+        with self.fm_run(without_permission_override=True, **params) as fm:
+            self.assert_started_unavailable(fm, rows)
+            pending_path = self.record(fm, 'NEW_A', 0.75)
+            held = os.path.join(pending_path, 'held')
+            os.mkdir(held)
+            with open(os.path.join(held, 'data'), 'wb') as stream:
+                stream.write(b'x')
+            os.chmod(held, 0o555)
+
+            def release_held():
+                for root in (self.storage, self.storage + '.hidden'):
+                    pending = os.path.join(root, os.path.basename(pending_path))
+                    for child in isolated_children(pending, 'held'):
+                        child.chmod(0o755)
+            self.addCleanup(release_held)
+            self.assertTrue(self.client.clear('NEW_A').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            isolated = isolated_children(pending_path, 'held')
+            self.assertEqual(len(isolated), 1)
+            os.rename(self.storage, self.storage + '.hidden')
+            self.mount()
+            self.assertTrue(self.client.get_rosbag('OLD').success)
+            self.wait_storage_fault('CLEARED')
+            current = self.record(fm, 'NEW_C', 0.75)
+            self.assert_recording_present('OLD', old)
+
+            self.unmount()
+            os.rename(self.storage + '.hidden', self.storage)
+            with sqlite3.connect(self.db) as db:
+                pending = db.execute(
+                    'SELECT removal_pending FROM rosbag_files WHERE file_path = ?',
+                    (pending_path,)).fetchall()
+            self.assertEqual(len(pending), 1)
+            self.assertNotEqual(pending[0][0], '')
+            self.assertEqual(len(isolated_children(pending_path, 'held')), 1)
+            self.assertFalse(os.path.exists(current))
+
+            mark = fm.mark()
+            self.client.publish_bytes(1, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW_D').accepted)
+            refused = fm.wait_line("Not recording fault 'NEW_D'", since=mark)
+            self.assertIsNotNone(refused, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('NEW_D'), [])
+            isolated_children(pending_path, 'held')[0].chmod(0o755)
+
     def test_quota_counts_every_recording_once_the_disk_is_back(self):
         # The call that finds the storage again: a listing of every recording, or a GetRosbag
         # that meets only OLD.
@@ -659,6 +1256,69 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.stored_rows(), [('FIRST', first)])
             self.assertEqual(self.storage_fault_statuses(), [])
 
+    def test_first_partial_postroll_on_hidden_volume_does_not_mark_bare_mount(self):
+        """A first writer on the disk must not mark its bare mount point after it disappears."""
+        os.mkdir(self.storage)
+        original_bag = None
+        with self.fm_run(**{'snapshots.rosbag.duration_after_sec': 3.0}) as fm:
+            self.assertEqual(store_markers(self.storage), [])
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FIRST_PARTIAL').accepted)
+            self.assertIsNotNone(
+                fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
+                fm.output()[-3000:])
+            bags = [name for name in os.listdir(self.storage) if 'fault_FIRST_PARTIAL_' in name]
+            self.assertEqual(len(bags), 1, bags)
+            original_bag = os.path.join(self.storage, bags[0])
+            self.unmount()
+            os.mkdir(self.storage)
+            self.assertIsNotNone(
+                fm.wait_line('cannot be measured and is staged for removal', since=mark),
+                fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('awaits durable removal', since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(store_markers(self.storage), [], fm.output()[-3000:])
+        self.assertTrue(os.path.isdir(os.path.join(
+            self.unmounted, os.path.basename(original_bag))))
+        shutil.rmtree(self.storage)
+        self.mount()
+        with self.fm_run() as fm:
+            self.assertIsNone(fm.proc.poll(), fm.output()[-3000:])
+            self.assertTrue(
+                poll(lambda: not os.path.exists(original_bag) and not self.stored_rows()),
+                fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
+
+    def test_first_partial_postroll_with_inaccessible_ancestor_keeps_charge(self):
+        """The store hook must not throw before a partial writer is journaled."""
+        parent = os.path.join(os.path.dirname(self.db), 'blocked_parent')
+        self.storage = os.path.join(parent, 'bags')
+        os.makedirs(self.storage)
+        self.addCleanup(os.chmod, parent, 0o755)
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.duration_after_sec': 3.0}) as fm:
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FIRST_PARTIAL').accepted)
+            self.assertIsNotNone(
+                fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
+                fm.output()[-3000:])
+            bags = [name for name in os.listdir(self.storage) if 'fault_FIRST_PARTIAL_' in name]
+            self.assertEqual(len(bags), 1, bags)
+            path = os.path.join(self.storage, bags[0])
+            os.chmod(parent, 0)
+            self.assertIsNotNone(
+                fm.wait_line('cannot be measured and is staged for removal', since=mark),
+                fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('awaits durable removal', since=mark),
+                                 fm.output()[-3000:])
+            self.assertIsNone(fm.proc.poll(), fm.output()[-3000:])
+            os.chmod(parent, 0o755)
+            self.assertTrue(
+                poll(lambda: not os.path.exists(path) and not self.row_paths('FIRST_PARTIAL'),
+                     timeout=70), fm.output()[-3000:])
+
     def new_scratch_in(self, parent):
         """Start a fresh database file and bag directory under `parent`."""
         tmp = tempfile.mkdtemp(prefix='rosbag_pin_', dir=parent)
@@ -708,6 +1368,375 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(sqlite_store_ids(self.db), [self.named_marker(fm)])
         self.assertEqual(store_markers(self.storage), [])
 
+    def test_publication_retry_on_bare_mount_does_not_claim_legacy_store(self):
+        _, old_rows = self.start_unavailable(('FIRST', 'SECOND'))
+        self.make_legacy(self.unmounted)
+        self.assertFalse(os.path.exists(self.storage))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, old_rows)
+            sqlite_exec(
+                self.db,
+                'CREATE TRIGGER refuse_publication BEFORE UPDATE OF publication_verified '
+                'ON rosbag_files WHEN NEW.publication_verified = 1 '
+                "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            mark = fm.mark()
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FRESH').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry', since=mark),
+                                 fm.output()[-3000:])
+            with sqlite3.connect(self.db) as conn:
+                fresh = conn.execute(
+                    "SELECT file_path FROM rosbag_files WHERE fault_code = 'FRESH'").fetchone()
+            self.assertIsNotNone(fresh)
+            self.assertTrue(os.path.isdir(fresh[0]))
+            recovery_mark = fm.mark()
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_publication')
+
+            def publication_verified():
+                with sqlite3.connect(self.db) as conn:
+                    row = conn.execute(
+                        "SELECT publication_verified FROM rosbag_files WHERE fault_code = 'FRESH'")
+                    return row.fetchone() == (1,)
+
+            verification_timeout = (RETENTION_TIMER_SEC + BUSY_TIMEOUT_SEC) * SCALE
+            verified = poll(publication_verified, timeout=verification_timeout)
+            self.assertTrue(verified, fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('Retention config fault timer cancelled',
+                                              since=recovery_mark), fm.output()[-3000:])
+            self.assertEqual(sorted(self.stored_rows()), sorted(old_rows + [('FRESH', fresh[0])]))
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+            self.assertEqual(store_markers(self.storage), [])
+
+    def test_visible_unverified_bag_on_bare_mount_counts_against_drop_quota(self):
+        _, old_rows = self.start_unavailable(('OLD',))
+        self.make_legacy(self.unmounted)
+        params = {'snapshots.rosbag.max_total_storage_mb': 3,
+                  **rules({'defaults.over_quota': 'drop'})}
+        with self.fm_run(**params) as fm:
+            self.assert_started_unavailable(fm, old_rows)
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_fresh_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'FRESH' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            mark = fm.mark()
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('FRESH').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry', since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(len(self.row_paths('FRESH')), 1)
+            self.wait_retention_passes(fm, 2)
+            mark = fm.mark()
+            self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEXT').accepted)
+            self.assertIsNotNone(fm.wait_line("Not recording fault 'NEXT'", since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(self.row_paths('NEXT'), [])
+            expected_rows = old_rows + [('FRESH', self.row_paths('FRESH')[0])]
+            self.assertEqual(sorted(self.stored_rows()), sorted(expected_rows))
+            self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+
+    def test_publication_recovery_runs_recording_priority_floor_pass(self):
+        with self.fm_run() as fm:
+            older = self.record(fm, 'OLDER', 1)
+        capacity = os.path.join(os.path.dirname(self.db), 'capacity')
+        with open(capacity, 'w') as handle:
+            handle.write(f'{FLOOR_MB * MIB + 7 * MIB // 4}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_new_publication '
+                        'BEFORE UPDATE OF publication_verified ON rosbag_files '
+                        "WHEN NEW.publication_verified = 1 AND NEW.fault_code = 'NEW' "
+                        "BEGIN SELECT RAISE(FAIL, 'publication temporarily unavailable'); END")
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW').accepted)
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry'),
+                                 fm.output()[-3000:])
+            self.assertEqual(len(self.row_paths('NEW')), 1)
+            self.assertEqual(self.row_paths('OLDER'), [older])
+            mark = fm.mark()
+            sqlite_exec(self.db, 'DROP TRIGGER refuse_new_publication')
+
+            def verified():
+                with sqlite3.connect(self.db) as conn:
+                    return conn.execute('SELECT publication_verified FROM rosbag_files '
+                                        "WHERE fault_code = 'NEW'").fetchone() == (1,)
+
+            self.assertTrue(poll(verified, timeout=30), fm.output()[-3000:])
+            self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(FREE_REMOVAL, since=mark), fm.output()[-3000:])
+
+    def test_recovered_floor_uses_path_when_two_roots_share_basename(self):
+        with self.fm_run() as fm:
+            old_high = self.record(fm, 'HIGH', 1)
+        self.storage = os.path.join(os.path.dirname(self.db), 'new_bags')
+        with self.fm_run() as fm:
+            mid = self.record(fm, 'MID', 1)
+            low = self.record(fm, 'LOW', 1)
+        namesake = os.path.join(self.storage, os.path.basename(old_high))
+        os.rename(low, namesake)
+        sqlite_exec(self.db, 'UPDATE rosbag_files SET file_path = ?, recording_id = ?, '
+                    'publication_verified = 0 WHERE file_path = ?',
+                    namesake, os.path.basename(old_high), low)
+        capacity = os.path.join(os.path.dirname(self.db), 'capacity_namesake')
+        with open(capacity, 'w') as handle:
+            handle.write(f'{FLOOR_MB * MIB + 3 * MIB // 2}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.HIGH.priority': 100,
+                           'fault_codes.MID.priority': 50,
+                           'fault_codes.LOW.priority': 5})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('LOW') and
+                                 not os.path.exists(namesake),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('MID'), [mid])
+            self.assertEqual(self.row_paths('HIGH'), [old_high])
+            self.assertTrue(os.path.isdir(mid))
+            self.assertTrue(os.path.isdir(old_high))
+
+    def test_replaced_verified_bag_does_not_flip_a_marked_store_fault(self):
+        with self.fm_run() as fm:
+            displaced = self.record(fm, 'DISPLACED', 0.25)
+            healthy = self.record(fm, 'HEALTHY', 0.25)
+        original = displaced + '.original'
+        os.rename(displaced, original)
+        os.mkdir(displaced)
+        pathlib.Path(displaced, 'sentinel').write_bytes(b'replacement')
+        restored = False
+        try:
+            with self.fm_run(**{**SWEEP_EVERY_SECOND,
+                                **rules({'fault_codes.DISPLACED.max_age_sec.active': 1})}) as fm:
+                self.assertFalse(self.client.get_rosbag('DISPLACED').success)
+                served = self.client.get_rosbag('HEALTHY')
+                self.assertTrue(served.success, served.error_message)
+                self.assertEqual(served.file_path, healthy)
+                self.wait_retention_passes(fm, 3)
+                self.assertEqual(self.storage_fault_statuses(), [])
+                self.assertEqual(self.row_paths('DISPLACED'), [displaced])
+                self.assertEqual(pathlib.Path(displaced, 'sentinel').read_bytes(), b'replacement')
+                self.assertEqual(fm.count_lines(STORAGE_UNAVAILABLE), 0, fm.output()[-3000:])
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+                restored = True
+
+                def cleared():
+                    return not self.row_paths('DISPLACED') and not os.path.exists(displaced)
+                self.assertTrue(poll(cleared, timeout=30), fm.output()[-3000:])
+        finally:
+            if not restored:
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+
+    def test_returned_marked_volume_rechecks_displaced_bag_after_other_lookup(self):
+        with self.fm_run() as fm:
+            displaced = self.record(fm, 'DISPLACED', 0.25)
+            healthy = self.record(fm, 'HEALTHY', 0.25)
+        self.unmount()
+        original = os.path.join(self.unmounted, os.path.basename(displaced) + '.original')
+        moved = os.path.join(self.unmounted, os.path.basename(displaced))
+        os.rename(moved, original)
+        os.mkdir(moved)
+        pathlib.Path(moved, 'sentinel').write_bytes(b'replacement')
+        restored = False
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'sweep_interval_sec': 86400,
+                           'fault_codes.DISPLACED.max_age_sec.active': 1})}
+        try:
+            with self.fm_run(**params) as fm:
+                self.assert_started_unavailable(fm, self.stored_rows())
+                self.mount()
+                original = displaced + '.original'
+                served = self.client.get_rosbag('HEALTHY')
+                self.assertTrue(served.success, served.error_message)
+                self.assertEqual(served.file_path, healthy)
+                self.wait_storage_fault('CLEARED')
+                self.wait_retention_passes(fm, 3)
+                self.assertEqual(self.row_paths('DISPLACED'), [displaced])
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+                restored = True
+                self.assertTrue(poll(lambda: not self.row_paths('DISPLACED'), timeout=30),
+                                fm.output()[-3000:])
+        finally:
+            if not restored:
+                shutil.rmtree(displaced, ignore_errors=True)
+                if os.path.exists(original):
+                    os.rename(original, displaced)
+
+    def test_unresolved_unstored_journal_does_not_block_independent_pending_retry(self):
+        params = {'snapshots.rosbag.duration_after_sec': 1.0,
+                  **rules({'defaults.on_cleared': 'delete'})}
+        with self.fm_run(without_permission_override=True, **params) as fm:
+            recoverable = self.record(fm, 'RECOVERABLE', 0.25)
+            held = pathlib.Path(recoverable, 'held')
+            held.mkdir()
+            (held / 'old').write_bytes(b'old')
+            held.chmod(0)
+            self.assertTrue(self.client.clear('RECOVERABLE').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording'), fm.output()[-3000:])
+            with sqlite3.connect(self.db) as db:
+                pending = db.execute('SELECT DISTINCT file_path FROM rosbag_files '
+                                     "WHERE removal_pending <> ''").fetchall()
+            self.assertEqual(pending, [(recoverable,)])
+
+            sqlite_exec(self.db, 'CREATE TRIGGER refuse_unstored_b '
+                        'BEFORE INSERT ON rosbag_files '
+                        "WHEN NEW.fault_code = 'BLOCKED_B' "
+                        "BEGIN SELECT RAISE(FAIL, 'B metadata unavailable'); END")
+            mark = fm.mark()
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('BLOCKED_B').accepted)
+            self.assertIsNotNone(fm.wait_line(r'Recording [\d.]+s more after fault confirmation',
+                                              since=mark),
+                                 fm.output()[-3000:])
+            names = [name for name in os.listdir(self.storage) if 'fault_BLOCKED_B_' in name]
+            self.assertEqual(len(names), 1)
+            blocked = os.path.join(self.storage, names[0])
+            blocked_child = pathlib.Path(blocked, 'held')
+            blocked_child.mkdir()
+            (blocked_child / 'old').write_bytes(b'old')
+            blocked_child.chmod(0)
+            self.assertIsNotNone(fm.wait_line('awaits journal recovery after a failed discard',
+                                              since=mark),
+                                 fm.output()[-3000:])
+        isolated = isolated_children(recoverable, 'held')
+        self.assertEqual(len(isolated), 1)
+        isolated[0].chmod(0o700)
+        self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
+        blocked_isolated = isolated_children(blocked, 'held')
+        self.assertEqual(len(blocked_isolated), 1)
+        hidden = blocked_isolated[0].parent
+        with self.fm_run(**params) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('RECOVERABLE') and
+                                 not os.path.exists(recoverable), timeout=30), fm.output()[-3000:])
+            self.assertTrue(os.path.isfile(blocked + '.ros2_medkit_unstored'))
+            self.assertTrue(hidden.is_dir())
+
+    def test_returned_directory_runs_age_check_without_unrelated_floor_eviction(self):
+        with self.fm_run() as fm:
+            displaced = self.record(fm, 'DISPLACED', 0.25)
+            high = self.record(fm, 'HIGH', 0.25)
+        original = displaced + '.original'
+        os.rename(displaced, original)
+        os.mkdir(displaced)
+        pathlib.Path(displaced, 'sentinel').write_bytes(b'replacement')
+        capacity = os.path.join(os.path.dirname(self.db), 'return_capacity')
+        pathlib.Path(capacity).write_text(f'{(FLOOR_MB + 10) * MIB}\n')
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.DISPLACED.max_age_sec.active': 1,
+                           'fault_codes.HIGH.priority': 100})}
+        restored = False
+        try:
+            with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+                self.assertFalse(self.client.get_rosbag('DISPLACED').success)
+                self.assertTrue(self.client.get_rosbag('HIGH').success)
+                self.wait_retention_passes(fm, 3)
+                self.assertEqual(self.row_paths('DISPLACED'), [displaced])
+                staged = capacity + '.new'
+                pathlib.Path(staged).write_text(f'{FLOOR_MB * MIB}\n')
+                os.replace(staged, capacity)
+                restored_mark = fm.mark()
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+                restored = True
+                self.assertTrue(poll(lambda: not self.row_paths('DISPLACED'), timeout=30),
+                                fm.output()[-3000:])
+                self.assertIsNotNone(fm.wait_line('Retention config fault timer cancelled',
+                                                  since=restored_mark), fm.output()[-3000:])
+                self.assertEqual(self.row_paths('HIGH'), [high], fm.output()[-3000:])
+                self.assertTrue(os.path.isdir(high))
+                self.assertTrue(self.client.get_rosbag('HIGH').success)
+                self.assertEqual(fm.count_lines(FREE_REMOVAL), 0, fm.output()[-3000:])
+        finally:
+            if not restored:
+                shutil.rmtree(displaced)
+                os.rename(original, displaced)
+
+    def test_found_live_bag_keeps_identity_while_storage_is_unavailable(self):
+        _, rows = self.start_unavailable(('OLD',))
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            fresh = self.record(fm, 'FRESH', 0.25)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertEqual(self.startup_check(fm).group(4), 'false')
+            self.assertTrue(os.path.isdir(fresh))
+            self.addCleanup(os.chmod, self.storage, 0o755)
+            os.chmod(self.storage, 0o600)
+            mark = fm.mark()
+            self.assertTrue(self.client.clear('FRESH').success)
+            self.assertIsNotNone(fm.wait_line('Failed to remove recording', since=mark),
+                                 fm.output()[-3000:])
+            self.assertIn(('FRESH', fresh), self.stored_rows())
+            os.chmod(self.storage, 0o755)
+            self.record(fm, 'TRIGGER', 0.25)
+            self.assertTrue(poll(lambda: not os.path.exists(fresh) and
+                                 not any(code == 'FRESH' for code, _ in self.stored_rows())),
+                            fm.output()[-3000:])
+            self.assertFalse(any(code == 'FRESH' for code, _ in self.stored_rows()))
+
+    def test_unreadable_marked_root_reports_storage_fault_until_recovery(self):
+        """A failed journal scan must still let the availability check report the storage fault."""
+        with self.fm_run() as fm:
+            recorded = self.record(fm, 'FIRST', 0.25)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.wait_storage_fault('CONFIRMED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+            shutil.rmtree(recorded)
+            self.assertEqual(self.recording_ids(self.client.list_rosbags(all_recordings=True)), [])
+            self.assertEqual(self.row_paths('FIRST'), [])
+
+    def test_legacy_root_recovers_after_repeated_unreadable_checks(self):
+        with self.fm_run() as fm:
+            recorded = self.record(fm, 'FIRST', 0.25)
+        self.make_legacy(self.storage)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.wait_storage_fault('CONFIRMED')
+            self.assertTrue(poll(lambda: fm.count_lines(r'rosbag storage check:') >= 3),
+                            fm.output()[-3000:])
+            (store_id,) = sqlite_store_ids(self.db)
+            self.assertEqual(store_markers(self.storage), [])
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(self.row_paths('FIRST'), [recorded])
+            self.assertEqual(store_markers(self.storage), [store_id])
+
+    def test_legacy_pending_root_recovers_after_repeated_unreadable_checks(self):
+        with self.fm_run(without_permission_override=True) as fm:
+            recorded = self.record(fm, 'ONLY', 0.25)
+            os.chmod(recorded, 0)
+            try:
+                self.assertTrue(self.client.clear('ONLY').success)
+                self.assertIsNotNone(fm.wait_line('Failed to remove recording'),
+                                     fm.output()[-3000:])
+                self.assertEqual(self.row_paths('ONLY'), [recorded])
+            finally:
+                os.chmod(recorded, 0o755)
+        self.make_legacy(self.storage)
+        self.addCleanup(os.chmod, self.storage, 0o755)
+        os.chmod(self.storage, 0)
+        with self.fm_run(without_permission_override=True) as fm:
+            self.assertIsNotNone(fm.wait_line(STORAGE_UNAVAILABLE), fm.output()[-3000:])
+            self.assertTrue(poll(lambda: fm.count_lines(r'rosbag storage check:') >= 3),
+                            fm.output()[-3000:])
+            (store_id,) = sqlite_store_ids(self.db)
+            os.chmod(self.storage, 0o755)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(store_markers(self.storage), [store_id])
+            self.assertEqual(self.row_paths('ONLY'), [recorded])
+            self.assertTrue(os.path.isdir(recorded))
+
     def test_store_from_before_the_marker_names_a_marker_to_create(self):
         rows = self.legacy_with_directories_removed(('FIRST',))
         with self.fm_run() as fm:
@@ -745,6 +1774,46 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.marker_state(fm), 'match')
             self.assertEqual(self.storage_fault_statuses(), ['CLEARED'])
 
+    def test_preupgrade_recording_without_identity_returns_on_first_request(self):
+        (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
+        self.make_legacy(self.unmounted)
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = ''")
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertEqual(sorted(listing.file_paths), sorted([first, second]))
+            self.assertTrue(self.client.get_rosbag('FIRST').success)
+            self.assertTrue(self.client.get_rosbag('SECOND').success)
+            self.wait_storage_fault('CLEARED')
+            self.assertEqual(sorted(self.stored_rows()), sorted(rows))
+
+    def test_returned_marked_legacy_recording_is_visible_to_first_get_fault(self):
+        (recorded,), rows = self.start_unavailable(('FIRST',))
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = ''")
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            detail = self.client.get_fault('FIRST')
+            self.assertTrue(detail.success, detail.error_message)
+            self.assertTrue(any(snapshot.type == 'rosbag' and snapshot.bulk_data_id ==
+                                os.path.basename(recorded)
+                                for snapshot in detail.environment_data.snapshots))
+
+    def test_returned_marked_legacy_recording_is_visible_to_first_get_snapshots(self):
+        (recorded,), rows = self.start_unavailable(('FIRST',))
+        sqlite_exec(self.db, "UPDATE rosbag_files SET directory_identity = ''")
+        with self.fm_run() as fm:
+            self.assert_started_unavailable(fm, rows)
+            self.mount()
+            request = GetSnapshots.Request()
+            request.fault_code = 'FIRST'
+            response = self.client.call_node_service(GetSnapshots, 'get_snapshots', request)
+            self.assertTrue(response.success, response.error_message)
+            self.assertTrue(json.loads(response.data)['rosbag']['available'])
+            self.assertTrue(os.path.isdir(recorded))
+
     def test_marker_of_a_store_from_before_the_marker_outlives_a_refused_clear(self):
         (first, second), rows = self.start_unavailable(('FIRST', 'SECOND'))
         self.make_legacy(self.unmounted)
@@ -757,6 +1826,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             lock.execute('BEGIN EXCLUSIVE')
             try:
                 self.assertFalse(self.client.list_rosbags(all_recordings=True).success)
+                self.assertEqual(self.storage_fault_statuses(), ['CONFIRMED'])
+                self.assertEqual(store_markers(self.storage), [store_id])
                 self.assertIsNotNone(fm.wait_line(r'ListRosbags failed: .*database is locked'),
                                      fm.output()[-3000:])
             finally:
@@ -827,6 +1898,97 @@ class TestRosbagStorageAvailability(RetentionCase):
             self.assertEqual(self.marker_state(fm), 'match')
             self.assertEqual(fm.count_lines(r'\[ERROR\]'), 0, fm.output()[-3000:])
 
+    def test_startup_counts_same_named_recordings_in_distinct_directories(self):
+        with self.fm_run() as fm:
+            old = self.record(fm, 'OLD', 0.25)
+        self.storage = os.path.join(os.path.dirname(self.db), 'moved', 'bags')
+        with self.fm_run() as fm:
+            fresh = self.record(fm, 'FRESH', 0.25)
+        # A storage_path move followed by a clock rollback can reuse a basename.
+        same_name = os.path.join(self.storage, os.path.basename(old))
+        os.rename(fresh, same_name)
+        with sqlite3.connect(self.db) as db:
+            db.execute('UPDATE rosbag_files SET file_path = ?, recording_id = ? '
+                       'WHERE file_path = ?',
+                       (same_name, os.path.basename(old), fresh))
+        with self.fm_run() as fm:
+            self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])
+            self.assertEqual(sorted(self.stored_rows()), [('FRESH', same_name), ('OLD', old)])
+            self.assertEqual(self.storage_fault_statuses(), [])
+            by_fault = self.client.get_rosbag('FRESH')
+            self.assertTrue(by_fault.success, by_fault.error_message)
+            self.assertEqual(by_fault.file_path, same_name)
+            self.assertEqual(list(by_fault.fault_codes), ['FRESH'])
+            by_id = self.client.get_rosbag(recording_id=os.path.basename(old))
+            self.assertFalse(by_id.success)
+            self.assertIn('multiple directories', by_id.error_message)
+        shutil.rmtree(old)
+        with self.fm_run() as fm:
+            self.assertEqual(self.startup_check(fm).group(2), '2', fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [('FRESH', same_name)])
+            self.assertTrue(os.path.isdir(same_name))
+
+    def test_listing_revalidates_facts_after_same_named_stale_cleanup(self):
+        """The listing that reaps a missing path must use the surviving bag's facts."""
+        with self.fm_run() as fm:
+            old = self.record(fm, 'OLD', 0.25)
+        self.storage = os.path.join(os.path.dirname(self.db), 'moved', 'bags')
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            fresh = self.record(fm, 'FRESH', 0.25)
+            self.assertTrue(self.client.clear('FRESH').success)
+        same_name = os.path.join(self.storage, os.path.basename(old))
+        os.rename(fresh, same_name)
+        with sqlite3.connect(self.db) as db:
+            db.execute('UPDATE rosbag_files SET file_path = ?, recording_id = ? '
+                       'WHERE file_path = ?',
+                       (same_name, os.path.basename(old), fresh))
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'fault_codes.OLD.priority': 100, 'fault_codes.FRESH.priority': 5})}
+        with self.fm_run(**params) as fm:
+            before = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(before.success, before.error_message)
+            self.assertEqual(sorted(before.file_paths), sorted([old, same_name]))
+            shutil.rmtree(old)
+            scoped = self.client.list_rosbags()
+            self.assertTrue(scoped.success, scoped.error_message)
+            self.assertEqual(list(scoped.file_paths), [same_name])
+            self.assertEqual(list(scoped.priorities), [5])
+            self.assertEqual(list(scoped.deletable), [True])
+            listed = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listed.success, listed.error_message)
+            self.assertEqual(list(listed.file_paths), [same_name])
+            self.assertEqual(list(listed.priorities), [5])
+            self.assertEqual(list(listed.deletable), [True])
+            self.assertEqual(self.stored_rows(), [('FRESH', same_name)])
+
+    def test_same_named_delete_and_listing_use_one_directory(self):
+        params = {'snapshots.rosbag.auto_cleanup': False,
+                  **rules({'fault_codes.OLD.priority': 100, 'fault_codes.FRESH.priority': 5})}
+        with self.fm_run(**params) as fm:
+            old = self.record(fm, 'OLD', 0.25)
+            self.assertTrue(self.client.clear('OLD').success)
+        self.storage = os.path.join(os.path.dirname(self.db), 'moved', 'bags')
+        with self.fm_run(**params) as fm:
+            fresh = self.record(fm, 'FRESH', 0.25)
+            self.assertTrue(self.client.clear('FRESH').success)
+        same_name = os.path.join(self.storage, os.path.basename(old))
+        os.rename(fresh, same_name)
+        with sqlite3.connect(self.db) as db:
+            db.execute('UPDATE rosbag_files SET file_path = ?, recording_id = ? '
+                       'WHERE file_path = ?', (same_name, os.path.basename(old), fresh))
+        with self.fm_run(**params) as fm:
+            listed = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listed.success, listed.error_message)
+            facts = {path: (priority, deletable) for path, priority, deletable in
+                     zip(listed.file_paths, listed.priorities, listed.deletable)}
+            self.assertEqual(facts, {old: (100, True), same_name: (5, True)})
+            deleted = self.client.delete_rosbag(os.path.basename(old), ['FRESH'])
+            self.assertTrue(deleted.success, deleted.error_message)
+            self.assertTrue(poll(lambda: self.stored_rows() == [('OLD', old)] and
+                                 not os.path.exists(same_name), timeout=30), fm.output()[-3000:])
+            self.assertTrue(os.path.isdir(old))
+            self.assertTrue(self.client.get_rosbag('OLD').success)
+
     def test_moved_storage_path_without_its_own_disk_stays_unavailable(self):
         with self.fm_run() as fm:
             old = self.record(fm, 'OLD', 0.25)
@@ -882,7 +2044,8 @@ class TestRosbagStorageAvailability(RetentionCase):
             mark = fm.mark()
             deleted = self.client.delete_rosbag(recording_id, ['PROTECTED'])
             self.assertTrue(deleted.success, deleted.error_message)
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PROTECTED').success)
             removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
             self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')

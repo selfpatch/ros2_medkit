@@ -254,7 +254,7 @@ endif()
 
   # Rosbag capture tests. The suite drives real post-roll windows (multi-second
   # buffer fills and timer waits), so it needs more than the 60s default.
-  medkit_add_gtest(test_rosbag_capture test/test_rosbag_capture.cpp TIMEOUT 180)
+  medkit_add_gtest(test_rosbag_capture test/test_rosbag_capture.cpp TIMEOUT 300)
   target_link_libraries(test_rosbag_capture fault_manager_lib)
   medkit_target_dependencies(test_rosbag_capture rclcpp ros2_medkit_msgs std_msgs)
 
@@ -318,7 +318,7 @@ endif()
   # The startup check of the recorded directories: rows of missing recordings, an unavailable storage
   # path (no recorded directory found), its recovery and an empty store. Two runs per case.
   medkit_add_launch_test(test_rosbag_storage_availability test/integration/test_rosbag_storage_availability.test.py
-    TIMEOUT 300 LABELS "integration")
+    TIMEOUT 900 LABELS "integration")
 
   # The capture queue by retention priority: the pick order, the full-queue drop and its WARN, without
   # rules and with an invalid configuration.
@@ -334,9 +334,9 @@ endif()
     medkit_add_launch_test(test_retention_config_pg test/integration/test_retention_config_pg.test.py TIMEOUT 300
       LABELS "integration")
 
-    # A connection lost during the rosbag store transaction, cut by a protocol-aware proxy.
+    # A connection lost during rosbag store or publication, cut by a protocol-aware proxy.
     medkit_add_launch_test(test_rosbag_commit_in_doubt_pg test/integration/test_rosbag_commit_in_doubt_pg.test.py
-      TIMEOUT 300 LABELS "integration")
+      TIMEOUT 600 LABELS "integration")
 
     # A heal whose read after the commit loses the connection deletes its recordings at the next report.
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py

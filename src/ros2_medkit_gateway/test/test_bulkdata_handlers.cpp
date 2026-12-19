@@ -173,6 +173,25 @@ TEST_F(BulkDataHandlersTest, ABurstCollapsesToOneDescriptorCarryingEveryFault) {
   EXPECT_DOUBLE_EQ(x["duration_sec"].get<double>(), 5.0);
 }
 
+TEST_F(BulkDataHandlersTest, OneIdInTwoDirectoriesIsNotAdvertisedAsOneDeletableBag) {
+  auto older = rosbag_row("ACTIVE", "collision");
+  older["file_path"] = "/var/bags/old/collision";
+  older["priority"] = 100;
+  older["deletable"] = false;
+  auto newer = rosbag_row("CLEARED", "collision");
+  newer["file_path"] = "/var/bags/new/collision";
+  newer["priority"] = 5;
+  newer["deletable"] = true;
+  EXPECT_TRUE(handlers::detail::fold_rosbag_rows_into_descriptors({newer, older}, {}).empty());
+  EXPECT_TRUE(handlers::detail::fold_rosbag_rows_into_descriptors({older, newer}, {}).empty());
+}
+
+TEST_F(BulkDataHandlersTest, AManagerUnavailableIdSuppressesItsOtherwiseLiveDescriptor) {
+  const auto available = rosbag_row("ACTIVE", "collision");
+  const std::set<std::string> unavailable{"collision"};
+  EXPECT_TRUE(handlers::detail::fold_rosbag_rows_into_descriptors({available}, {}, &unavailable).empty());
+}
+
 TEST_F(BulkDataHandlersTest, TheSameFaultTwiceOnOneRecordingIsNotListedTwice) {
   // Two source filters can both resolve to the same app, so the same row can
   // arrive twice. A repeated code in fault_codes would be visible in the API.

@@ -43,4 +43,9 @@ std::optional<std::string> build_recording_manifest(const std::string & bag_path
 ///         no manifest.
 std::optional<std::string> write_recording_manifest(const std::string & bag_path, int64_t created_at_ns);
 
+/// Write through an already verified recording directory fd, so replacement
+/// of its public name cannot redirect the manifest to a different recording.
+std::optional<std::string> write_recording_manifest_at(int directory_fd, const std::string & bag_path,
+                                                       int64_t created_at_ns);
+
 }  // namespace ros2_medkit_fault_manager::core

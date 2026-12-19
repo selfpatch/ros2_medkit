@@ -22,6 +22,7 @@ ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:p
 Each test creates its own database on it.
 """
 
+import json
 import os
 import pathlib
 import re
@@ -43,15 +44,20 @@ import psycopg2
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    EVENT_TIMEOUT_SEC, MESSAGE_SIZE, MIB, poll, RetentionCase,
+    EVENT_TIMEOUT_SEC, FLOOR_PASS, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
 )
+
+CAPACITY_ENV = 'ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE'
+FLOOR_MB = 64
+FREE_REMOVAL = r'Recording removed: (\S+) \(min_free_disk_mb\)'
 
 # The store transaction is the one that sends this statement, as a Parse or a Query message.
 STORE_STATEMENT = b'INSERT INTO rosbag_files'
-# The transaction that forgets a recording whose directory is gone.
-FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE recording_id'
+PENDING_INSERT_STATEMENT = b'removal_pending, directory_identity, publication_verified)'
+# The transaction that forgets one missing directory's links.
+FORGET_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2'
 # The transaction that removes links one by one, as DeleteRosbag does.
-LINK_DELETE_STATEMENT = b'DELETE FROM rosbag_files WHERE fault_code'
+LINK_DELETE_STATEMENT = b"UPDATE rosbag_files SET removal_pending = 'pending' WHERE fault_code"
 DELETE_REMOVAL = r'Recording removed: {} \(DELETE\)'
 IN_DOUBT_WARN = r"Recording '{path}' kept: the commit outcome of its rosbag metadata is unknown"
 STALE_CLEANUP_WARN = r"(Stale rows|Failed to remove the stale rows) of recording '"
@@ -131,6 +137,7 @@ class PgCutProxy:
         self._lock = threading.Lock()
         self._mode = None
         self._statement = STORE_STATEMENT
+        self._skip_matches = 0
         self._picked = None
         self._links = []
         self.cut = threading.Event()
@@ -142,10 +149,11 @@ class PgCutProxy:
         self.port = self._listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
-    def arm(self, mode, statement=STORE_STATEMENT):
+    def arm(self, mode, statement=STORE_STATEMENT, skip_matches=0):
         with self._lock:
             self._mode = mode
             self._statement = statement
+            self._skip_matches = skip_matches
             self._picked = None
             self.cut_backend_pid = None
             self.cut.clear()
@@ -204,11 +212,14 @@ class PgCutProxy:
         with self._lock:
             if (self._mode is not None and self._picked is None and kind in (b'P', b'Q')
                     and self._statement in body):
-                self._picked = link
-                if self._mode == self.STATEMENT:
-                    link.close()
-                    self._act(link)
-                    return False
+                if self._skip_matches > 0:
+                    self._skip_matches -= 1
+                else:
+                    self._picked = link
+                    if self._mode == self.STATEMENT:
+                        link.close()
+                        self._act(link)
+                        return False
             is_commit = kind == b'Q' and body.rstrip(b'\0').strip().upper() == b'COMMIT'
             if self._mode is not None and self._picked is link and is_commit:
                 if self._mode == self.ABORTED:
@@ -236,15 +247,81 @@ class PgCutProxy:
 
 class TestRosbagCommitInDoubtPostgres(RetentionCase):
 
+    def test_committed_publication_reply_still_runs_recording_floor(self):
+        with self.fm_run() as fm:
+            survivor = self.record(fm, 'SURVIVOR', 1)
+            older = self.record(fm, 'OLDER', 1)
+        survivor_bytes = sum(os.path.getsize(os.path.join(root, name))
+                             for root, _, names in os.walk(survivor) for name in names)
+        capacity = os.path.join(os.path.dirname(self.db), 'publication_capacity')
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4 + survivor_bytes}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.SURVIVOR.priority': 100})}
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.proxy.arm(PgCutProxy.COMMITTED,
+                           b'UPDATE rosbag_files SET publication_verified = TRUE')
+            mark = fm.mark()
+            self.client.publish_bytes(MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('NEW').accepted)
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line('awaits metadata publication retry', since=mark),
+                                 fm.output()[-3000:])
+            verified = self._query('SELECT publication_verified FROM rosbag_files '
+                                   "WHERE fault_code = 'NEW'")
+            self.assertEqual(verified, [(True,)])
+            self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(FREE_REMOVAL, since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FREE_REMOVAL, since=mark), 1)
+            self.assertIsNotNone(fm.wait_line(FLOOR_PASS, since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FLOOR_PASS, since=mark), 1, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('SURVIVOR'), [survivor])
+            self.assertTrue(os.path.isdir(survivor))
+
+    def test_committed_recovery_reply_still_runs_recording_floor(self):
+        with self.fm_run() as fm:
+            survivor = self.record(fm, 'SURVIVOR', 1)
+            older = self.record(fm, 'OLDER', 1)
+            fresh = self.record(fm, 'RECOVERED', 1)
+        self._execute('UPDATE rosbag_files SET publication_verified = FALSE '
+                      "WHERE fault_code = 'RECOVERED'")
+        capacity = os.path.join(os.path.dirname(self.db), 'recovery_capacity')
+        survivor_bytes = sum(os.path.getsize(os.path.join(root, name))
+                             for root, _, names in os.walk(survivor) for name in names)
+        pathlib.Path(capacity).write_text(f'{FLOOR_MB * MIB + 7 * MIB // 4 + survivor_bytes}\n')
+        params = {'snapshots.rosbag.max_bags_per_fault': 0,
+                  **rules({'min_free_disk_mb': FLOOR_MB, 'sweep_interval_sec': 86400,
+                           'fault_codes.SURVIVOR.priority': 100})}
+        self.proxy.arm(PgCutProxy.COMMITTED,
+                       b'UPDATE rosbag_files SET publication_verified = TRUE')
+        with self.fm_run(env_extra={CAPACITY_ENV: capacity}, **params) as fm:
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            verified = self._query('SELECT publication_verified FROM rosbag_files '
+                                   "WHERE fault_code = 'RECOVERED'")
+            self.assertEqual(verified, [(True,)])
+            self.assertTrue(poll(lambda: not self.row_paths('OLDER') and not os.path.exists(older),
+                                 timeout=30), fm.output()[-3000:])
+            self.assertEqual(self.row_paths('RECOVERED'), [fresh])
+            self.assertIsNotNone(fm.wait_line(FREE_REMOVAL), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FREE_REMOVAL), 1, fm.output()[-3000:])
+            self.assertIsNotNone(fm.wait_line(FLOOR_PASS), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(FLOOR_PASS), 1, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('SURVIVOR'), [survivor])
+            self.assertTrue(os.path.isdir(survivor))
+
     def setUp(self):
         super().setUp()
         base = os.environ.get('ROS2_MEDKIT_TEST_PG_CONN')
         self.assertTrue(base, 'ROS2_MEDKIT_TEST_PG_CONN is not set')
         self.admin_url = base
+        parts = urllib.parse.urlsplit(base)
+        if parts.hostname not in ('127.0.0.1', 'localhost', '::1') and not (
+                os.environ.get('GITHUB_ACTIONS') == 'true' and parts.hostname == 'postgres'):
+            self.skipTest('the SQL-inspecting fault proxy requires a local PostgreSQL server')
         self.database = 'rosbag_doubt_' + uuid.uuid4().hex[:12]
         self._admin('CREATE DATABASE ' + self.database)
         self.addCleanup(self._admin, f'DROP DATABASE IF EXISTS {self.database} WITH (FORCE)')
-        parts = urllib.parse.urlsplit(base)
         self.direct_url = urllib.parse.urlunsplit(parts._replace(path='/' + self.database))
         self.proxy = PgCutProxy(parts.hostname, parts.port or 5432)
         self.addCleanup(self.proxy.close)
@@ -324,6 +401,73 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
                          fm.output()[-3000:])
         self.assertEqual(fm.count_lines(rf'Bag file created: {escaped}', since=mark), 0,
                          fm.output()[-3000:])
+
+    def check_uncertain_partial_recovers(self, mode, read_only_root=False):
+        """Cut the pending insert of a real partial bag, then restart on the same PostgreSQL DB."""
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.duration_after_sec': 1.0}) as fm:
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('PARTIAL_PENDING').accepted)
+            self.assertIsNotNone(fm.wait_line(
+                r'Recording [\d.]+s more after fault confirmation', since=mark),
+                                 fm.output()[-3000:])
+            bags = [name for name in os.listdir(self.storage) if 'fault_PARTIAL_PENDING_' in name]
+            self.assertEqual(len(bags), 1, bags)
+            path = os.path.join(self.storage, bags[0])
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as stream:
+                stream.write(b'keep')
+            os.chmod(child, 0)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+            if read_only_root:
+                os.chmod(self.storage, 0o555)
+                self.addCleanup(lambda: os.chmod(self.storage, 0o755)
+                                if os.path.isdir(self.storage) else None)
+            self.proxy.arm(mode, PENDING_INSERT_STATEMENT)
+            self.assertIsNotNone(fm.wait_line(
+                'cannot be measured and is staged for removal', since=mark),
+                                 fm.output()[-3000:])
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC), fm.output()[-3000:])
+            outcome_line = ('Partial recording .* awaits durable removal' if read_only_root else
+                            'pending-removal commit outcome is unknown')
+            self.assertIsNotNone(fm.wait_line(outcome_line, since=mark), fm.output()[-3000:])
+            if read_only_root:
+                fallback = pathlib.Path('/var/tmp') / f'.ros2_medkit_unstored_{os.geteuid()}'
+                markers = []
+                for entry in fallback.glob('*.ros2_medkit_unstored'):
+                    try:
+                        contents = entry.read_text().removesuffix('E')
+                        if json.loads(contents).get('file_path') == path:
+                            markers.append(entry)
+                    except (OSError, ValueError):
+                        continue
+                self.assertEqual(len(markers), 1, fm.output()[-3000:])
+                os.chmod(self.storage, 0o755)
+            else:
+                self.assertTrue(os.path.isfile(path + '.ros2_medkit_unstored'),
+                                fm.output()[-3000:])
+        os.chmod(child, 0o755)
+        with self.fm_run() as fm:
+            self.assertTrue(
+                poll(lambda: not os.path.exists(path) and not self._query(
+                    'SELECT file_path FROM rosbag_files WHERE file_path = %s', path)),
+                fm.output()[-3000:])
+            self.assertEqual(self._query(
+                'SELECT file_path FROM rosbag_files WHERE file_path = %s', path), [])
+            self.assertFalse(os.path.exists(path + '.ros2_medkit_unstored'))
+            if read_only_root:
+                self.assertFalse(markers[0].exists())
+
+    def test_partial_pending_commit_cut_after_commit_recovers_on_restart(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.COMMITTED)
+
+    def test_partial_pending_commit_cut_before_commit_recovers_on_restart(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.ABORTED)
+
+    def test_partial_pending_cut_on_read_only_volume_uses_fallback_journal(self):
+        self.check_uncertain_partial_recovers(PgCutProxy.ABORTED, read_only_root=True)
 
     def test_commit_cut_after_the_server_committed_keeps_the_recording(self):
         with self.fm_run() as fm:
@@ -460,6 +604,45 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(self.rows_of(path), [])
             self.assertEqual(self.rows_of(older), [])
 
+    def check_list_serves_healthy_after_uncertain_forget(self, mode):
+        with self.fm_run() as fm:
+            healthy = self.record(fm, 'HEALTHY', 1)
+            stale, mark = self.arm_forget(fm, 'STALE', mode)
+            listed = self.answer(fm, lambda: self.client.list_rosbags(all_recordings=True))
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC))
+            self.assertTrue(listed.success, listed.error_message)
+            self.assertEqual(list(listed.file_paths), [healthy])
+            self.assertEqual(list(listed.fault_codes), ['HEALTHY'])
+            self.check_up_after_forget(fm, 'STALE', mark)
+            self.assertEqual(self.rows_of(healthy), [('HEALTHY',)])
+            expected = [] if mode == PgCutProxy.COMMITTED else [('STALE',)]
+            self.assertEqual(self.rows_of(stale), expected)
+
+    def test_list_serves_healthy_after_committed_uncertain_forget(self):
+        self.check_list_serves_healthy_after_uncertain_forget(PgCutProxy.COMMITTED)
+
+    def test_list_serves_healthy_after_aborted_uncertain_forget(self):
+        self.check_list_serves_healthy_after_uncertain_forget(PgCutProxy.ABORTED)
+
+    def test_list_serves_healthy_after_one_cleanup_then_uncertain_forget(self):
+        with self.fm_run() as fm:
+            healthy = self.record(fm, 'HEALTHY_AFTER_TWO_STALE', 1)
+            later = self.record(fm, 'SECOND_STALE', 1)
+            first = self.record(fm, 'FIRST_STALE', 1)
+            shutil.rmtree(first)
+            shutil.rmtree(later)
+            self.proxy.arm(PgCutProxy.ABORTED, FORGET_STATEMENT, skip_matches=1)
+            mark = fm.mark()
+            listed = self.answer(fm, lambda: self.client.list_rosbags(all_recordings=True))
+            self.assertTrue(self.proxy.cut.wait(EVENT_TIMEOUT_SEC))
+            self.assertTrue(listed.success, listed.error_message + '\n' + fm.output()[-3000:])
+            self.assertEqual(list(listed.file_paths), [healthy])
+            self.assertEqual(list(listed.fault_codes), ['HEALTHY_AFTER_TWO_STALE'])
+            self.assertEqual(self.rows_of(first), [])
+            self.assertEqual(self.rows_of(later), [('SECOND_STALE',)])
+            self.assertEqual(fm.count_lines(STALE_CLEANUP_WARN, since=mark), 1,
+                             fm.output()[-3000:])
+
     def record_cleared(self, fm, code):
         """Record `code`, clear it, and return the bag path of the recording it alone links."""
         path = self.record(fm, code, 1)
@@ -468,7 +651,7 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
         self.assertEqual(self.rows_of(path), [(code,)])
         return path
 
-    def test_delete_cut_at_commit_keeps_the_directory(self):
+    def test_delete_cut_at_commit_keeps_a_charged_retry(self):
         with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
             path = self.record_cleared(fm, 'DOUBT_DELETE')
             other = self.record_cleared(fm, 'DOUBT_DELETE_OTHER')
@@ -482,8 +665,12 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(answer.error_code, 'storage_unavailable', answer.error_message)
             self.assertIn('the commit outcome is unknown', answer.error_message)
             self.assertIsNone(fm.proc.poll(), 'the fault manager exited')
-            # The server committed: the rows are gone, the directory stays with no row.
-            self.assertEqual(self.rows_of(path), [])
+            # The server committed the pending transition, but no worker job
+            # was dispatched after the uncertain reply. Keep the charge and
+            # hide the bag until startup retries its original directory.
+            self.assertEqual(self.rows_of(path), [('DOUBT_DELETE',)])
+            self.assertFalse(self.answer(
+                fm, lambda: self.client.get_rosbag('DOUBT_DELETE')).success)
             self.assertTrue(poll(lambda: self.answer(
                 fm, lambda: self.client.get_fault('DOUBT_DELETE')).success),
                 'the fault manager never reached the server again')
@@ -498,3 +685,6 @@ class TestRosbagCommitInDoubtPostgres(RetentionCase):
             self.assertEqual(
                 fm.count_lines(DELETE_REMOVAL.format(re.escape(os.path.basename(path))),
                                since=mark), 0, fm.output()[-3000:])
+        with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
+            self.assertTrue(poll(lambda: self.rows_of(path) == [] and not os.path.exists(path)),
+                            fm.output()[-3000:])

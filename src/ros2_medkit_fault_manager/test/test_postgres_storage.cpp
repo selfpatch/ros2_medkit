@@ -2066,7 +2066,7 @@ TEST_F(PgFaultStorageTest, ListRosbagsForEntityFiltersCorrectly) {
 TEST_F(PgFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
   using ros2_medkit_fault_manager::RosbagFileInfo;
 
-  // A clear has to survive a DELETE that throws - a lock timeout, a full disk, a read-only
+  // A clear has to survive a pending mark that throws - a lock timeout, a full disk, a read-only
   // standby - without the bag being unlinked. A surviving row whose directory is gone fails
   // every later retrieval and keeps its bytes charged against the quota, which sums rows.
   // The storage primitive never unlinks, and the retention hands over nothing on a throw.
@@ -2076,14 +2076,14 @@ TEST_F(PgFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
 
   seed_rosbag_rows(*storage_, {make_rosbag("DELETE_FAILS", bag_dir.string(), 1000, 4)});
 
-  // Make the DELETE, and only the DELETE, fail. A dropped or renamed table would
+  // Fail only the transition to pending removal. A dropped or renamed table would
   // take the whole statement with it, and the ordering under test is between the
   // row change and the unlink.
   exec_raw(
       "CREATE FUNCTION block_rosbag_delete() RETURNS trigger AS $fn$ "
       "BEGIN RAISE EXCEPTION 'delete blocked'; END; $fn$ LANGUAGE plpgsql");
   exec_raw(
-      "CREATE TRIGGER block_rosbag_delete BEFORE DELETE ON rosbag_files "
+      "CREATE TRIGGER block_rosbag_delete BEFORE UPDATE OF removal_pending ON rosbag_files "
       "FOR EACH ROW EXECUTE PROCEDURE block_rosbag_delete()");
 
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_postgres_storage");
@@ -2091,9 +2091,8 @@ TEST_F(PgFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
 
   exec_raw("DROP TRIGGER block_rosbag_delete ON rosbag_files");
 
-  EXPECT_TRUE(storage_->get_rosbag_file("DELETE_FAILS").has_value()) << "the DELETE failed, so its row must remain";
-  EXPECT_TRUE(std::filesystem::exists(bag_dir))
-      << "the bag was unlinked before its row was deleted, so the surviving row now points at nothing";
+  EXPECT_TRUE(storage_->get_rosbag_file("DELETE_FAILS").has_value()) << "a failed mark must leave the row live";
+  EXPECT_TRUE(std::filesystem::exists(bag_dir)) << "a failed mark must leave the directory alone";
 }
 
 // @verifies REQ_INTEROP_073
@@ -2252,6 +2251,9 @@ TEST_F(PgFaultStorageTest, BulkDeleteRemovesTheBurstAndUnlinksTheBagOnce) {
   expect_unlinkable(root.unlink_paths);
   EXPECT_EQ(root.removed_rows, 1u);
   EXPECT_EQ(paths_of(root.unlink_paths), std::vector<std::string>{bag_path});
+  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 4096u);
+  std::filesystem::remove_all(bag_path);
+  storage_->finish_rosbag_removal(bag_path, "");
   EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
 }
 

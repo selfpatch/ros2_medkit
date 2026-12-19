@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -65,6 +66,7 @@ enum class RemovalReason {
   kAgeHealed,     ///< max_age_sec.healed
   kAgeCleared,    ///< max_age_sec.cleared
   kFreeSpace,     ///< min_free_disk_mb: the free space under the storage path is below the floor
+  kRetry,         ///< Resuming an unfinished removal after restart
   kClientDelete,  ///< A client deleted the recording (DeleteRosbag)
 };
 
@@ -76,11 +78,13 @@ bool age_exceeds(int64_t now_ns, int64_t last_failed_ns, int64_t limit_sec);
 /// Per fault code, the delete generation the code read at its latest confirmation into a recording.
 using DeleteGenerations = std::unordered_map<std::string, uint64_t>;
 
-/// A directory no row names any more: the caller removes it and logs the removal.
+/// A directory no live link names any more. Its pending links count until removal succeeds.
 struct FreedRecording {
   std::string path;
   std::string recording_id;
   RemovalReason reason{RemovalReason::kCap};
+  std::string removal_progress{};  ///< Resumes at the saved directory and phase after a failure.
+  bool fresh_pending{false};       ///< This process staged the row but has not traversed its directory.
 };
 
 enum class StoreResult {
@@ -89,15 +93,16 @@ enum class StoreResult {
   /// recorded. Nothing was stored.
   kAllFaultsCleared,
   kStoreFailed,       ///< The cap read or the insert failed. Nothing was stored.
-  kDroppedOverQuota,  ///< The recording does not fit the quota. Nothing was stored; the caller removes the bag.
+  kDroppedOverQuota,  ///< The recording does not fit. The caller discards it unless retention already did.
   kInDoubt,           ///< The rows may or may not be stored (RosbagCommitInDoubt); the caller keeps the bag.
 };
 
 struct StoreOutcome {
   enum class DropReason {
     kNone,
-    kOverQuotaDrop,  ///< over_quota: drop of the recording's rule
-    kDegradedQuota,  ///< Invalid configuration: the quota is a hard stop
+    kOverQuotaDrop,   ///< over_quota: drop of the recording's rule
+    kEvictionFailed,  ///< Retention already scheduled this bag for removal after earlier evictions fell short.
+    kDegradedQuota,   ///< Invalid configuration: the quota is a hard stop
   };
 
   StoreResult result{StoreResult::kStored};
@@ -125,6 +130,8 @@ struct RemovalOutcome {
 struct SpaceScope {
   /// The recording the pass runs for: deleted only when no other candidate is left. Empty: none.
   std::string own_recording_id;
+  /// Exact directory of the recording. IDs are basenames and can collide across storage roots.
+  std::string own_path;
   /// created_at_ns of own_recording_id. A recording created at or after it, at the priority of
   /// own_recording_id, is left to its own pass.
   int64_t own_created_at_ns{0};
@@ -147,6 +154,7 @@ struct DeleteDecision {
   std::vector<RosbagFileInfo> rows;             ///< With kDelete: every row of the recording
   std::vector<std::string> fault_codes;         ///< With kDelete and kFaultActive: the linked codes, each once
   std::vector<std::string> active_fault_codes;  ///< With kFaultActive: the linked codes neither CLEARED nor HEALED
+  std::string directory_identity;               ///< The selected directory, bound before the audit and row removal.
 };
 
 /// The removal of a decided delete (RosbagRetention::delete_recording).
@@ -209,6 +217,13 @@ class RosbagRetention {
   /// A status change that may delete a fault's recordings.
   enum class StatusChange { kCleared, kHealed, kReclassified };
 
+  /// Take before a client lookup. Revalidate links after filesystem work only if a
+  /// retention change could have made the result stale during the lookup.
+  uint64_t removal_revision() const {
+    return removal_revision_.load();
+  }
+  void discard_released(uint64_t revision, std::vector<RosbagFileInfo> & rows) const;
+
   /// Publish the rules. @p policy is null unless @p mode is kConfigured. Safe to call while
   /// decisions run: each decision uses the snapshot it loaded.
   void set_policy(RetentionMode mode, std::shared_ptr<const RetentionPolicy> policy);
@@ -225,16 +240,20 @@ class RosbagRetention {
   bool deletes_under(const RetentionPolicyState & state, StatusChange change, const std::string & fault_code,
                      uint8_t severity) const;
 
-  /// Keep every row of @p recording_ids: each removal decision below skips them, and every quota decision leaves
+  /// Keep every row of @p paths: each removal decision below skips them, and every quota decision leaves
   /// their sizes out, as they are not on the filesystem new recordings are written to. Replaces the set, or the
   /// protection of every recording, held before. While a set is held, each decision logs the rows it skipped at DEBUG.
-  void protect_recordings(std::unordered_set<std::string> recording_ids);
+  void protect_paths(std::unordered_set<std::string> paths, std::unordered_set<std::string> outside_quota);
 
-  /// Keep every row from each removal decision until protect_recordings() or release_recordings(). The quota still
+  /// These pending paths still belong to the directory under a remounted disk.
+  /// Keep them for retry but do not charge them to the visible volume.
+  void set_hidden_removals(std::unordered_set<std::string> paths);
+
+  /// Keep every row from each removal decision until protect_paths() or release_recordings(). The quota still
   /// counts their sizes.
   void protect_all_recordings();
 
-  /// Drop the set of protect_recordings() and the protection of protect_all_recordings().
+  /// Drop the set of protect_paths() and the protection of protect_all_recordings().
   void release_recordings();
 
   /// Remove every row of @p recording_ids, protected or not, then release_recordings(), in one hold of the mutex. No
@@ -243,14 +262,36 @@ class RosbagRetention {
   ///         rows may be gone
   RemovalOutcome forget_and_release(const std::vector<std::string> & recording_ids);
 
-  /// Whether protect_recordings() holds a recording or protect_all_recordings() holds every one.
+  /// Remove only the live links at @p paths, then release protection in the same hold.
+  /// A basename may name a different recording under a moved storage path.
+  RemovalOutcome forget_paths_and_release(const std::vector<std::string> & paths,
+                                          const std::unordered_set<std::string> & keep_protected = {});
+
+  /// Whether protect_paths() holds a path or protect_all_recordings() holds every one.
   bool holds_protection();
 
-  /// Called with the rows at the start of each store(), before any of them is written, on its thread and outside the
-  /// mutex: a recording exists under the storage path. Set before the first store and not changed later; it must not
-  /// throw.
+  /// Called before a newly captured recording is stored or staged for removal, outside the retention mutex.
+  /// The startup storage check uses its path and creation time to distinguish new recordings from old rows.
+  /// Set before capture starts and do not change it later; it must not throw.
   using StoreHook = std::function<void(const std::vector<RosbagFileInfo> & rows)>;
   void set_store_hook(StoreHook hook);
+  void track_new_recording(const RosbagFileInfo & row);
+
+  /// Like the store hook, installed before capture starts. Called outside the retention mutex
+  /// after each store-time cap or quota decision so the next step sees the actual freed bytes.
+  /// Without a consumer, store returns the plan in unlink_paths for the caller to execute.
+  /// The consumer returns true only for a storage failure; a filesystem error
+  /// still lets quota consider another eligible recording.
+  using StoreRemover = std::function<bool(const FreedRecording &)>;
+  void set_store_remover(StoreRemover remover);
+
+  /// Install before any removal decision. Returns an identity remembered when
+  /// the recording was opened or found on the verified storage volume. The
+  /// callback only reads memory and may run under the retention mutex.
+  using RemovalBinding = std::function<std::optional<std::string>(const std::string & path)>;
+  void set_removal_binding(RemovalBinding binding);
+  using UncertainRemovalHook = std::function<void(std::vector<FreedRecording>)>;
+  void set_uncertain_removal_hook(UncertainRemovalHook hook);
 
   /// Priority of a stored recording: the highest priority of the faults it is linked to, 0
   /// unless kConfigured.
@@ -262,23 +303,26 @@ class RosbagRetention {
   /// @throws a storage failure
   std::unordered_map<std::string, int64_t> recording_priorities(const std::vector<std::string> & recording_ids);
 
-  /// The priority and the delete eligibility of each of @p recording_ids, keyed by id: the status rule of
-  /// decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
-  /// distinct fault code, however many recordings. An id with no row is not deletable.
+  /// The priority and delete eligibility of each exact directory in @p paths, keyed by path: the status rule
+  /// of decide_delete(), without its scope and protection checks. One read of the rosbag rows and one read per
+  /// distinct fault code, however many recordings. A path with no row is not deletable.
+  /// If supplied, remove released links from @p revalidate using the same read as the facts.
   /// @throws a storage failure
   std::unordered_map<std::string, RecordingListFacts>
-  recording_list_facts(const std::vector<std::string> & recording_ids);
+  recording_list_facts(const std::vector<std::string> & paths, std::vector<RosbagFileInfo> * revalidate = nullptr,
+                       std::set<std::string> * ambiguous_ids = nullptr);
 
   /// The first step of a delete of @p recording_id: in one hold of the mutex, read its rows and each linked
   /// fault. kNotFound when no row has the id or none of @p scope_fault_codes is linked to it; kStorageUnavailable
-  /// when a read fails, a linked fault is not stored, or the recording is protected (protect_recordings()); then
+  /// when a read fails, scope matches multiple directories, a linked fault is not stored, or the recording is
+  /// protected (protect_paths()); then
   /// kFaultActive when a linked fault is neither CLEARED nor HEALED. Logs a WARN for each kStorageUnavailable.
   /// Removes nothing. Never throws.
   DeleteDecision decide_delete(const std::string & recording_id, const std::vector<std::string> & scope_fault_codes);
 
   /// The last step of a delete: in one hold of the mutex, remove the rows of @p rows (a kDelete decision) that
   /// are still stored, in one change set. Logs a WARN for kStorageUnavailable and kInDoubt. Never throws.
-  DeleteOutcome delete_recording(const std::vector<RosbagFileInfo> & rows);
+  DeleteOutcome delete_recording(const DeleteDecision & decision);
 
   /// Whether a new recording for @p fault_code may start. Checked only in kDegraded and for a
   /// fault whose rule says over_quota: drop. Refused when the storage, less what the cap and the
@@ -298,8 +342,11 @@ class RosbagRetention {
   /// reads the total again and stops at the quota.
   /// Precondition: no stored row names the recording's path, except links that @p rows upsert.
   /// Precondition: every row carries `recording_id == rosbag_recording_id(file_path)`, not empty.
+  /// `already_tracked` is true only when the caller notified the startup hook
+  /// before an earlier recovery or discard decision for this same capture.
   /// Never throws.
-  StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {});
+  StoreOutcome store(std::vector<RosbagFileInfo> rows, const DeleteGenerations & joined = {},
+                     bool already_tracked = false);
 
   /// The delete generation of @p fault_code: how many deleting clears, heals and startup
   /// reclassifications it had in this process. A code reads it when it joins a recording.
@@ -355,6 +402,13 @@ class RosbagRetention {
   /// @throws the storage failure; no row changed then, except with RosbagCommitInDoubt: the rows
   ///         may be gone
   RemovalOutcome forget_recording(const std::string & recording_id);
+
+  /// Remove only live links at @p path when its directory is gone.
+  RemovalOutcome forget_path(const std::string & path);
+
+  /// Atomically hide a just-published recording whose writer-bound directory
+  /// was displaced while storage was applying its metadata.
+  RemovalOutcome quarantine_displaced(const std::string & path);
 
   /// The age sweep at @p now_ns. Removes, in one change set, every link whose fault's age from its
   /// last FAILED report (last_occurred_ns) is over the max_age_sec of the fault's rule for its
@@ -418,10 +472,10 @@ class RosbagRetention {
   QuotaDecision decide_quota(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                              const RetentionPolicyState & state, FactsCache & cache);
 
-  /// Apply @p changes of a store. Lists the directories no row names any more in @p outcome.
+  /// Apply @p changes of a store. Lists the directories with no live links in @p outcome.
   /// False when the apply throws: kInDoubt in @p outcome for RosbagCommitInDoubt, else kStoreFailed.
-  bool apply_store(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
-                   const std::unordered_map<std::string, std::string> & recording_ids, StoreOutcome & outcome);
+  bool apply_store(const RosbagChangeSet & changes, const std::unordered_map<std::string, std::string> & recording_ids,
+                   StoreOutcome & outcome);
 
   /// Rule and status of a fault as the storage holds it now, read once per @p cache. A fault the
   /// storage does not hold counts as cleared with severity INFO. Without a policy the rule is the
@@ -443,8 +497,8 @@ class RosbagRetention {
   /// The priority of a stored recording under @p state: the highest priority of the faults it is linked to.
   /// Unset when no row names it. Expects mutex_ held.
   /// @throws a failure of a read
-  std::optional<int64_t> stored_recording_priority(const RetentionPolicyState & state,
-                                                   const std::string & recording_id);
+  std::optional<int64_t> stored_recording_priority(const RetentionPolicyState & state, const std::string & recording_id,
+                                                   const std::string & path = "");
 
   /// The recordings the floor may delete at @p priority_limit within @p scope, in eviction order. Counts the
   /// protected rows left out in @p skipped. Expects mutex_ held.
@@ -456,32 +510,35 @@ class RosbagRetention {
   /// keep_first keeps in the eviction order. Expects mutex_ held.
   std::map<std::string, std::string> first_paths(const std::vector<RosbagFileInfo> & rows) const;
 
-  /// Whether protect_recordings() or protect_all_recordings() holds @p recording_id. Expects mutex_ held.
-  bool is_protected(const std::string & recording_id) const;
+  /// Whether protect_paths() or protect_all_recordings() holds @p path. Expects mutex_ held.
+  bool is_protected(const std::string & path) const;
 
-  /// Whether the quota leaves @p recording_id out: protect_recordings() holds it. Expects mutex_ held.
-  bool outside_quota(const std::string & recording_id) const;
-
-  /// The bytes of @p rows the quota counts: the largest row per path, without the recordings outside_quota().
+  /// The bytes of live @p rows the quota counts: the largest row per path, without protected recordings.
   /// Expects mutex_ held.
   size_t quota_bytes(const std::vector<RosbagFileInfo> & rows) const;
 
-  /// The bytes of @p rows the quota counts, without the recordings in @p outside.
-  size_t quota_bytes(const std::vector<RosbagFileInfo> & rows, const std::unordered_set<std::string> & outside) const;
-
-  /// The stored bytes the quota counts, without the recordings in @p outside.
-  /// @throws a storage failure
-  size_t quota_total(const std::unordered_set<std::string> & outside) const;
+  /// The bytes of @p rows the quota counts, excluding recording IDs and, for pending rows only, exact hidden paths.
+  size_t quota_bytes(const std::vector<RosbagFileInfo> & rows, const std::unordered_set<std::string> & outside,
+                     const std::unordered_set<std::string> & hidden_paths = {}) const;
 
   /// The protection held when it was read, for a decision that runs after the hold.
   struct Protection {
-    bool all{false};                      ///< protect_all_recordings()
-    std::unordered_set<std::string> ids;  ///< protect_recordings(): also outside the quota
+    bool all{false};                                ///< protect_all_recordings()
+    std::unordered_set<std::string> paths;          ///< protected against removal
+    std::unordered_set<std::string> outside_quota;  ///< protected paths on a different volume
+    std::unordered_set<std::string> hidden_paths;   ///< pending paths hidden under a returned disk
   };
+
+  /// The stored bytes the quota counts using a stable protection snapshot.
+  /// @throws a storage failure
+  size_t quota_total(const Protection & protection) const;
 
   /// A copy of the protection. Expects mutex_ held. Protection only shrinks after startup, so the copy holds every
   /// recording protected while it is used.
   Protection protection() const;
+
+  /// Returns true if any committed removal could not read or write storage.
+  bool dispatch_removals(std::vector<FreedRecording> & paths, Protection & protection) const;
 
   /// One DEBUG line with the protected rows @p decision skipped, only while a set is held. Expects mutex_ held.
   void log_protected(const char * decision, size_t skipped) const;
@@ -536,13 +593,17 @@ class RosbagRetention {
 
   /// Quota eviction, without the mutex: @p protection is the copy read under it. @p out holds what was applied, also
   /// when this throws.
-  void evict(size_t max_bytes, const std::string & keep_recording_id, const Protection & protection, Eviction & out);
+  void evict(size_t max_bytes, const std::string & keep_recording_id, const std::string & keep_path,
+             Protection & protection, Eviction & out);
 
   /// Apply @p changes and count @p rows as removed. Each freed path takes its recording id from
   /// @p rows and the reason @p reason.
   RemovalOutcome remove(const std::vector<RosbagFileInfo> & rows, const RosbagChangeSet & changes,
                         RemovalReason reason);
 
+  RosbagApplyResult apply(const RosbagChangeSet & changes,
+                          const std::unordered_set<std::string> * known_unbound = nullptr);
+  std::atomic<uint64_t> removal_revision_{0};
   FaultStorage & storage_;
   const RosbagRetentionLimits limits_;
   LogSink & log_sink_;
@@ -555,9 +616,14 @@ class RosbagRetention {
   std::unordered_map<std::string, uint64_t> delete_generations_;
   /// Recordings no removal decision removes. Guarded by mutex_.
   std::unordered_set<std::string> protected_;
+  std::unordered_set<std::string> outside_quota_;
+  std::unordered_set<std::string> hidden_removals_;  ///< Exact pending paths, never recording IDs
   /// Set by protect_all_recordings(). Guarded by mutex_.
   bool protect_all_{false};
   StoreHook store_hook_;
+  StoreRemover store_remover_;
+  RemovalBinding removal_binding_;
+  UncertainRemovalHook uncertain_removal_hook_;
 };
 
 }  // namespace ros2_medkit_fault_manager::core

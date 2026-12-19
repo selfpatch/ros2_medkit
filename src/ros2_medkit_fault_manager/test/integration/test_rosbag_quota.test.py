@@ -43,7 +43,8 @@ from ros2_medkit_msgs.srv import ReportFault
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from rosbag_fm_harness import (  # noqa: E402
-    bag_dirs, dir_size, FM_NODE, KIB, MESSAGE_SIZE, MIB, poll, RetentionCase, rules,
+    bag_dirs, dir_size, FM_NODE, isolated_children, KIB, MESSAGE_SIZE, MIB, poll,
+    RetentionCase, rules,
     SERVICE_TIMEOUT_SEC, SEVERITY_CRITICAL, SEVERITY_ERROR, SEVERITY_WARN, SIZE_SLACK,
     sqlite_exec, storage_bytes, Ticker,
 )
@@ -95,6 +96,70 @@ class TestRosbagQuota(RetentionCase):
 
     def test_quota_evicts_oldest_first(self):
         self.check_quota_evicts_oldest_first()
+
+    def test_database_failure_stops_quota_before_hiding_other_recordings(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    self.new_scratch()
+                base = {'snapshots.rosbag.max_bags_per_fault': 0,
+                        'snapshots.rosbag.auto_cleanup': False}
+                with self.fm_run(**base) as fm:
+                    old = [self.record(fm, f'OLD_{index}', 1) for index in range(3)]
+                sqlite_exec(self.db, 'CREATE TRIGGER refuse_quota_pending_progress '
+                            'BEFORE UPDATE OF removal_pending ON rosbag_files '
+                            "WHEN OLD.removal_pending <> '' AND OLD.removal_pending <> 'pending' "
+                            "AND NEW.removal_pending <> '' "
+                            "BEGIN SELECT RAISE(FAIL, 'pending progress unavailable'); END")
+                quota = {**base, 'snapshots.rosbag.max_total_storage_mb': 3}
+                if configured:
+                    quota.update(rules({'defaults.priority': 10,
+                                        'fault_codes.NEW.priority': 100,
+                                        'fault_codes.NEW.over_quota': 'keep'}))
+                with self.fm_run(**quota) as fm:
+                    mark = fm.mark()
+                    self.record(fm, 'NEW', 1)
+                    self.assertIsNotNone(fm.wait_line('Failed to remove recording', since=mark),
+                                         fm.output()[-3000:])
+                    with sqlite3.connect(self.db) as db:
+                        pending = [row[0] for row in db.execute(
+                            'SELECT DISTINCT file_path FROM rosbag_files '
+                            "WHERE removal_pending <> ''")]
+                    self.assertEqual(pending, [old[0]], fm.output()[-3000:])
+                    for index in (1, 2):
+                        self.assert_recording_present(f'OLD_{index}', old[index])
+
+    def test_failed_pending_finalization_stops_quota_after_first_unlink(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                if configured:
+                    self.new_scratch()
+                base = {'snapshots.rosbag.max_bags_per_fault': 0,
+                        'snapshots.rosbag.auto_cleanup': False}
+                with self.fm_run(**base) as fm:
+                    old = [self.record(fm, f'OLD_{index}', 1) for index in range(3)]
+                sqlite_exec(self.db, 'CREATE TRIGGER refuse_finish_pending '
+                            'BEFORE DELETE ON rosbag_files '
+                            "WHEN OLD.removal_pending <> '' "
+                            "BEGIN SELECT RAISE(FAIL, 'finish unavailable'); END")
+                quota = {**base, 'snapshots.rosbag.max_total_storage_mb': 3}
+                if configured:
+                    quota.update(rules({'defaults.priority': 10,
+                                        'fault_codes.NEW.priority': 100,
+                                        'fault_codes.NEW.over_quota': 'keep'}))
+                with self.fm_run(**quota) as fm:
+                    mark = fm.mark()
+                    self.record(fm, 'NEW', 1)
+                    self.assertIsNotNone(fm.wait_line('Failed to finalize removal', since=mark),
+                                         fm.output()[-3000:])
+                    with sqlite3.connect(self.db) as db:
+                        pending = [row[0] for row in db.execute(
+                            'SELECT DISTINCT file_path FROM rosbag_files '
+                            "WHERE removal_pending <> ''")]
+                    self.assertFalse(os.path.exists(old[0]))
+                    self.assertEqual(pending, [old[0]], fm.output()[-3000:])
+                    for index in (1, 2):
+                        self.assert_recording_present(f'OLD_{index}', old[index])
 
     def test_burst_shared_recording(self):
         """A recording shared by two faults counts once towards the quota and is evicted whole."""
@@ -227,6 +292,12 @@ class TestRosbagQuota(RetentionCase):
                     f'CREATE TRIGGER {name} BEFORE {event} ON rosbag_files{condition} '
                     f"BEGIN SELECT RAISE(ABORT, 'pinned failure'); END")
 
+    def _pending_state(self, path):
+        with sqlite3.connect(self.db, timeout=30) as conn:
+            return conn.execute(
+                'SELECT removal_pending, size_bytes FROM rosbag_files WHERE file_path = ?',
+                (path,)).fetchone()
+
     def _confirm_expecting_failure(self, fm, code, mib, post_roll=False):
         mark = fm.mark()
         self.client.publish_bytes(int(mib * MIB) // (128 * 1024), 128 * 1024)
@@ -243,7 +314,7 @@ class TestRosbagQuota(RetentionCase):
         return failed.group(1)
 
     def test_store_failures(self):
-        """A failing store discards the new bag; a failing quota sweep keeps it."""
+        """A failed store discards safely or keeps a charged bag pending for retry."""
         with self.subTest('i: insert fails, bag discarded, no post-roll'):
             self.new_scratch()
             with self.fm_run() as fm:
@@ -262,15 +333,28 @@ class TestRosbagQuota(RetentionCase):
                 self.assertEqual(self.stored_rows(), [])
                 self.assertEqual(bag_dirs(self.storage), [])
 
-        with self.subTest('ii: the cap cannot delete, the store fails, the new bag is discarded'):
+        with self.subTest('ii: the cap cannot delete, the failed bag remains pending until retry'):
             self.new_scratch()
             with self.fm_run(**{'snapshots.rosbag.auto_cleanup': False}) as fm:
                 kept = self.record(fm, 'STORE_A', 1)
                 self.client.clear('STORE_A')
-                self._trigger('fail_delete', 'DELETE')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending')
                 bag = self._confirm_expecting_failure(fm, 'STORE_A', 1)
                 self.assertNotEqual(bag, kept)
-                self.assertFalse(os.path.exists(bag))
+                self.assertTrue(os.path.exists(bag))
+                self.assertEqual(self.stored_rows(), [('STORE_A', kept), ('STORE_A', bag)])
+                pending = self._pending_state(bag)
+                self.assertIsNotNone(pending)
+                self.assertNotIn(pending[0], ('', 'pending'))
+                self.assertGreaterEqual(pending[1], MIB)
+                listed = self.client.list_rosbags('', all_recordings=True)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertNotIn(os.path.basename(bag), listed.recording_ids)
+                sqlite_exec(self.db, 'DROP TRIGGER fail_removal')
+                self.assertTrue(
+                    poll(lambda: not os.path.exists(bag) and self._pending_state(bag) is None,
+                         timeout=90),
+                    fm.output()[-3000:])
                 self.assertEqual(self.stored_rows(), [('STORE_A', kept)])
                 self.assertEqual(bag_dirs(self.storage), [os.path.basename(kept)])
 
@@ -279,7 +363,7 @@ class TestRosbagQuota(RetentionCase):
             with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 0,
                                 'snapshots.rosbag.max_total_storage_mb': 3}) as fm:
                 first = self.record(fm, 'STORE_A', 2)
-                self._trigger('fail_delete', 'DELETE')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending')
                 mark = fm.mark()
                 second = self.record(fm, 'STORE_B', 2)
                 self.assertIsNotNone(
@@ -296,7 +380,7 @@ class TestRosbagQuota(RetentionCase):
                                 **rules({'defaults.priority': 10})}) as fm:
                 paths = {code: self.record(fm, code, 1)
                          for code in ('STORE_A', 'STORE_B', 'STORE_C')}
-                self._trigger('fail_delete', 'DELETE', 'STORE_B')
+                self._trigger('fail_removal', 'UPDATE OF removal_pending', 'STORE_B')
                 mark = fm.mark()
                 big = self.record(fm, 'STORE_D', 3)
                 self.assertIsNotNone(
@@ -329,7 +413,7 @@ class TestRosbagQuota(RetentionCase):
                 if DISCARDED_BEFORE_STORE in outcome.group(0):
                     discarded += 1
                 self.assertFalse(self.client.get_rosbag(code).success)
-                self.assertEqual(self.row_paths(code), [])
+                self.assertTrue(poll(lambda: not self.row_paths(code)))
                 self.assertTrue(poll(lambda: not os.path.exists(bag)),
                                 f'{bag} was kept for {code}')
         return discarded, no_data
@@ -413,7 +497,7 @@ class TestRosbagQuota(RetentionCase):
         self.assertEqual(bag_dirs(self.storage), [])
 
     def test_no_removal_line_for_a_missing_directory(self):
-        """A clear whose directory is already gone logs no removal of it."""
+        """A vanished directory remains pending without a false removal log."""
         with self.fm_run(**{'snapshots.rosbag.max_bags_per_fault': 1,
                             'snapshots.rosbag.auto_cleanup': True}) as fm:
             bag = self.record(fm, 'GONE_DIR', 1)
@@ -421,8 +505,20 @@ class TestRosbagQuota(RetentionCase):
             mark = fm.mark()
             self.assertTrue(self.client.clear('GONE_DIR').success)
             self.assertIsNotNone(
-                fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'GONE_DIR'", since=mark),
+                fm.wait_line(r'retention job done: clear', since=mark),
                 fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('GONE_DIR').success)
+            self.assertEqual(self.stored_rows(), [('GONE_DIR', bag)])
+            pending = self._pending_state(bag)
+            self.assertIsNotNone(pending)
+            self.assertNotIn(pending[0], ('', 'pending'))
+            self.assertGreaterEqual(pending[1], MIB)
+            self.assertIsNotNone(fm.wait_line(
+                r"Recording '.*' remains charged: directory is missing and "
+                r'removal cannot be confirmed',
+                since=mark), fm.output()[-3000:])
+            self.assertEqual(fm.count_lines(
+                r"Auto-cleanup: deleted bag file for fault 'GONE_DIR'", since=mark), 0)
             removed = f'Recording removed: {os.path.basename(bag)} '
             self.assertEqual(fm.count_lines(re.escape(removed), since=mark), 0,
                              fm.output()[-3000:])
@@ -993,23 +1089,106 @@ class TestRosbagQuota(RetentionCase):
 
         with self.subTest('the store has written its rows and still removes its victim'):
             self.new_scratch()
-            with self.fm_run(**params) as fm:
-                victim = self.record(fm, 'PEND_VICTIM', 2)
-                make_slow_to_remove(victim, VICTIM_FILES)
+            # Force a cap eviction. The pending victim still counts, so the 5 MiB quota
+            # fits the victim (1), PEND (2) and the next window (about 1), but not PEND twice.
+            capped = {**params, 'snapshots.rosbag.max_bags_per_fault': 1,
+                      'snapshots.rosbag.auto_cleanup': False}
+            with self.fm_run(without_permission_override=True, **capped) as fm:
+                victim = self.record(fm, 'PEND', 1)
+                self.assertTrue(self.client.clear('PEND').success)
+                held = pathlib.Path(victim, 'held')
+                held.mkdir()
+                (held / 'data').write_bytes(b'x')
+                held.chmod(0o555)
                 mark = fm.mark()
-                self.client.publish_bytes(3 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
+                self.client.publish_bytes(2 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND').accepted)
                 self.assertTrue(
-                    poll(lambda: any(code == 'PEND' for code, _ in self.stored_rows())),
+                    poll(lambda: any(path != victim for path in self.row_paths('PEND'))),
                     fm.output()[-3000:])
-                # The row is stored, its victim is still being removed and PEND is not logged yet.
-                self.assertTrue(os.path.exists(victim), 'the victim was already removed')
+                # The victim is isolated but its pending row still costs quota.
+                self.assertIn(victim, self.row_paths('PEND'))
+                self.assertTrue(poll(lambda: len(isolated_children(victim, 'held')) == 1),
+                                fm.output()[-3000:])
                 mark = fm.mark()
                 self.client.publish_bytes(1 * MIB // MESSAGE_SIZE, MESSAGE_SIZE)
                 self.assertTrue(self.client.report('PEND_DROP').accepted)
                 done = fm.wait_line(r'Bag file completed: (\S*fault_PEND_DROP_\d+)', since=mark)
                 self.assertIsNotNone(done, fm.output()[-3000:])
                 self.assertEqual(fm.count_lines(r"Not recording fault 'PEND_DROP'", since=mark), 0)
+            isolated_children(victim, 'held')[0].chmod(0o755)
+
+    def test_oversized_postroll_failed_discard_remains_pending(self):
+        held = []
+
+        def block(path):
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as handle:
+                handle.write(b'x')
+            os.chmod(child, 0o555)
+            held.append(child)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3,
+                            'snapshots.rosbag.duration_after_sec': 3.0,
+                            **rules({'fault_codes.OVERSIZED.over_quota': 'drop'})}) as fm:
+            path, stored = self.record_growing(fm, 'OVERSIZED', 4, during_window=block)
+            self.assertFalse(stored)
+            self.assertIn(path, self.row_paths('OVERSIZED'))
+            self.assertFalse(self.client.get_rosbag('OVERSIZED').success)
+            listing = self.client.list_rosbags(all_recordings=True)
+            self.assertTrue(listing.success, listing.error_message)
+            self.assertNotIn(os.path.basename(path), listing.recording_ids)
+        isolated = isolated_children(path, 'held')
+        self.assertEqual(len(isolated), 1)
+        isolated[0].chmod(0o755)
+        with self.fm_run() as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('OVERSIZED')),
+                            fm.output()[-3000:])
+            self.assertFalse(os.path.exists(path))
+
+    def test_replaced_charged_partial_does_not_block_unrelated_capture(self):
+        held = []
+
+        def block(path):
+            child = os.path.join(path, 'held')
+            os.mkdir(child)
+            with open(os.path.join(child, 'data'), 'wb') as handle:
+                handle.write(b'x')
+            os.chmod(child, 0o555)
+            held.append(child)
+            self.addCleanup(lambda: os.chmod(child, 0o755) if os.path.isdir(child) else None)
+
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.max_total_storage_mb': 3,
+                            'snapshots.rosbag.duration_after_sec': 3.0,
+                            **rules({'fault_codes.OVERSIZED.over_quota': 'drop'})}) as fm:
+            path, stored = self.record_growing(fm, 'OVERSIZED', 4, during_window=block)
+            self.assertFalse(stored)
+            self.assertEqual(self.row_paths('OVERSIZED'), [path])
+
+        isolated = isolated_children(path, 'held')
+        self.assertEqual(len(isolated), 1)
+        os.mkdir(path)
+        pathlib.Path(path, 'sentinel').write_bytes(b'replacement')
+        try:
+            with self.fm_run(without_permission_override=True,
+                             **{'snapshots.rosbag.max_total_storage_mb': 10}) as fm:
+                fresh = self.record(fm, 'FRESH', 0.25)
+                self.assertEqual(self.row_paths('OVERSIZED'), [path])
+                self.assertEqual(self.row_paths('FRESH'), [fresh])
+                self.assertEqual(pathlib.Path(path, 'sentinel').read_bytes(), b'replacement')
+            isolated[0].chmod(0o755)
+            with self.fm_run() as fm:
+                self.assertTrue(poll(lambda: not self.row_paths('OVERSIZED'), timeout=70),
+                                fm.output()[-3000:])
+                self.assertEqual(pathlib.Path(path, 'sentinel').read_bytes(), b'replacement')
+        finally:
+            if isolated[0].exists():
+                isolated[0].chmod(0o755)
+            shutil.rmtree(path)
 
     def test_open_check_counts_the_post_roll(self):
         """The estimate adds the post-fault window: a buffer that fits alone is refused."""

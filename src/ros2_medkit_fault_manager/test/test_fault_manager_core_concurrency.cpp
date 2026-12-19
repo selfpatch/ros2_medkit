@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,7 @@
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
+#include "test_rosbag_rows.hpp"
 
 namespace fd = ros2_medkit::fault_detection;
 namespace core = ros2_medkit_fault_manager::core;
@@ -134,6 +136,49 @@ struct Fixture {
     EXPECT_TRUE(core.report(seed).accepted);
   }
 };
+
+TEST(FaultManagerCoreConcurrency, PublicationLookupDoesNotBlockReports) {
+  Fixture fixture;
+  fd::FaultReport existing;
+  existing.fault_code = "BAG_LOOKUP";
+  existing.severity = fd::severity::kError;
+  existing.source_id = "/lookup";
+  ASSERT_TRUE(fixture.core.report(existing).accepted);
+  ros2_medkit_fault_manager::RosbagFileInfo bag;
+  bag.fault_code = existing.fault_code;
+  bag.recording_id = "fault_BAG_LOOKUP_1";
+  bag.file_path = "/tmp/fault_BAG_LOOKUP_1";
+  bag.created_at_ns = 1;
+  seed_rosbag_rows(fixture.core.storage(), {bag});
+
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto permit = release.get_future();
+  auto lookup = std::async(std::launch::async, [&]() {
+    return fixture.core.get(existing.fault_code, [&](const auto &) {
+      entered.set_value();
+      permit.wait();
+      return false;
+    });
+  });
+  if (entered.get_future().wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+    release.set_value();
+    lookup.wait();
+    FAIL() << "GetFault did not reach the publication check";
+  }
+  fd::FaultReport next;
+  next.fault_code = "REPORT_DURING_LOOKUP";
+  next.severity = fd::severity::kError;
+  next.source_id = "/report";
+  auto report = std::async(std::launch::async, [&]() {
+    return fixture.core.report(next);
+  });
+  const bool completed_while_blocked = report.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  release.set_value();
+  EXPECT_TRUE(completed_while_blocked);
+  EXPECT_TRUE(report.get().accepted);
+  EXPECT_TRUE(lookup.get().success);
+}
 
 std::string code_name(int index) {
   return "CODE_" + std::to_string(index);

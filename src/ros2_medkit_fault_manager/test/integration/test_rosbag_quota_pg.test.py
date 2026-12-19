@@ -25,9 +25,11 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import sys
 import threading
 import time
+import unittest
 import urllib.parse
 import uuid
 
@@ -56,8 +58,10 @@ WINDOW_CLOSED = "Post-fault window of '{}' closed"
 FOUND_AGAIN = r"Rosbag storage path '[^']+' is available again"
 MISSING_NOT_REMOVED = (r'Failed to remove the (?:stale rows of recording|rows of \d+ recordings '
                        r'whose directories are missing)')
-# The statement of a quota eviction; its parameter, sent in the same write, names the recording.
-EVICTION = b'DELETE FROM rosbag_files WHERE recording_id'
+# The statement of a path-scoped quota eviction. ClearFault can use the same
+# statement, so the proxy also requires a swept bag parameter in that write.
+EVICTION = (b"UPDATE rosbag_files SET removal_pending = 'pending' "
+            b'WHERE fault_code = $1 AND file_path = $2')
 # Server delay per reply while the proxy is slow. A sweep of SWEEP_RECORDINGS evictions then lasts
 # seconds, and a clear needs a fraction of it.
 REPLY_DELAY_SEC = 0.05
@@ -66,6 +70,59 @@ SWEEP_MIB = 0.25
 # A recording stored after the swept ones, larger than the excess the sweep starts with.
 FREED_MIB = 4
 SWEEPER_MIB = 5
+
+
+class EvictionStream:
+    """Recognize a swept path bound to the quota UPDATE across TCP read boundaries."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.startup_done = False
+        self.statements = {}
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        swept = []
+        while True:
+            header = 1 if self.startup_done else 0
+            if len(self.buffer) < header + 4:
+                break
+            size = struct.unpack('!I', self.buffer[header:header + 4])[0]
+            if size < 4 or size > 8 * 1024 * 1024:
+                raise ValueError('invalid PostgreSQL frontend frame length')
+            if len(self.buffer) < header + size:
+                break
+            kind = bytes(self.buffer[:header])
+            body = bytes(self.buffer[header + 4:header + size])
+            del self.buffer[:header + size]
+            self.startup_done = True
+            if kind == b'P':
+                name, _, sql = body.partition(b'\0')
+                self.statements[name] = EVICTION in sql.partition(b'\0')[0]
+            elif kind == b'B':
+                _, sep, rest = body.partition(b'\0')
+                if sep:
+                    statement, sep, params = rest.partition(b'\0')
+                    if sep and self.statements.get(statement, False):
+                        swept.extend(re.findall(rb'fault_SWEPT_[A-Za-z0-9_]+', params))
+        return swept
+
+
+class TestEvictionStream(unittest.TestCase):
+    def test_split_parse_and_bind_select_only_swept_eviction(self):
+        def frame(kind, body):
+            return kind + struct.pack('!I', len(body) + 4) + body
+
+        startup = struct.pack('!II', 8, 196608)
+        parse = frame(b'P', b'quota\0' + EVICTION + b'\0\0')
+        freed = frame(b'B', b'\0quota\0fault_FREED_0000000000000\0')
+        swept = frame(b'B', b'\0quota\0/tmp/fault_SWEPT_03_0000000000000\0')
+        stream = EvictionStream()
+        wire = startup + parse + freed + swept
+        found = []
+        for offset in range(0, len(wire), 3):
+            found.extend(stream.feed(wire[offset:offset + 3]))
+        self.assertEqual(found, [b'fault_SWEPT_03_0000000000000'])
 
 
 class SlowProxy:
@@ -107,15 +164,17 @@ class SlowProxy:
                              daemon=True).start()
 
     def _pipe(self, source, sink, from_client):
+        stream = EvictionStream() if from_client else None
         try:
             while True:
                 data = source.recv(65536)
                 if not data:
                     break
-                if from_client and EVICTION in data:
-                    with self._lock:
-                        self.evictions.append((time.monotonic(), data))
-                    self.first_eviction.set()
+                if from_client:
+                    for recording_id in stream.feed(data):
+                        with self._lock:
+                            self.evictions.append((time.monotonic(), recording_id))
+                        self.first_eviction.set()
                 if not from_client and self.slow.is_set():
                     # Simulates a slow server.
                     time.sleep(REPLY_DELAY_SEC)
@@ -195,6 +254,19 @@ class TestRosbagQuotaPostgres(RetentionCase):
 
     def storage_params(self):
         return {'storage_type': 'postgres', 'database_url': self.url}
+
+    def use_proxy(self, proxy, target):
+        # Inspect the SQL and parameters on this loopback test connection.
+        # libpq otherwise prefers TLS when the local PostgreSQL offers it.
+        if target.hostname not in ('127.0.0.1', 'localhost', '::1') and not (
+                os.environ.get('GITHUB_ACTIONS') == 'true' and target.hostname == 'postgres'):
+            self.skipTest('the SQL-inspecting quota proxy requires a local PostgreSQL server')
+        query = dict(urllib.parse.parse_qsl(target.query))
+        query['sslmode'] = 'disable'
+        query['gssencmode'] = 'disable'
+        self.url = urllib.parse.urlunsplit(target._replace(
+            netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}',
+            query=urllib.parse.urlencode(query)))
 
     def stored_rows(self):
         conn = psycopg2.connect(self.url)
@@ -364,7 +436,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
             self.assert_recording_present('PG_A', bag)
             mark = fm.mark()
             self.assertTrue(self.client.clear('PG_A').success)
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PG_A').success)
             # The line is logged once the directory is removed.
             self.assertIsNotNone(
                 fm.wait_line(r"Auto-cleanup: deleted bag file for fault 'PG_A'", since=mark),
@@ -377,8 +449,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
         target = urllib.parse.urlsplit(self.url)
         proxy = SlowProxy(target.hostname, target.port)
         self.addCleanup(proxy.close)
-        self.url = urllib.parse.urlunsplit(
-            target._replace(netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}'))
+        self.use_proxy(proxy, target)
         codes = [f'SWEPT_{index:02d}' for index in range(SWEEP_RECORDINGS)]
         quota_mib = SWEEP_RECORDINGS * SWEEP_MIB + 2
         # max_bags_per_fault stays 1: a larger cap keeps the recordings of a cleared fault, and
@@ -424,8 +495,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
         target = urllib.parse.urlsplit(self.url)
         proxy = SlowProxy(target.hostname, target.port)
         self.addCleanup(proxy.close)
-        self.url = urllib.parse.urlunsplit(
-            target._replace(netloc=f'{target.username}:{target.password}@127.0.0.1:{proxy.port}'))
+        self.use_proxy(proxy, target)
         codes = [f'SWEPT_{index:02d}' for index in range(SWEEP_RECORDINGS)]
         quota_mib = SWEEP_RECORDINGS * SWEEP_MIB + FREED_MIB + 2
         with self.fm_run(**{'snapshots.rosbag.max_total_storage_mb': int(quota_mib),
@@ -523,10 +593,11 @@ class TestRosbagQuotaPostgres(RetentionCase):
             deleted = self.client.delete_rosbag(recording_id, ['PG_DELETE'])
             self.assertTrue(deleted.success, deleted.error_message)
             self.assertEqual(deleted.error_code, '')
-            self.assertEqual(self.stored_rows(), [])
+            self.assertFalse(self.client.get_rosbag('PG_DELETE').success)
             # The worker logs the line once the directory is removed.
             removed = rf'Recording removed: {re.escape(recording_id)} \(DELETE\)'
             self.assertIsNotNone(fm.wait_line(removed, since=mark), fm.output()[-3000:])
+            self.assertEqual(self.stored_rows(), [])
             self.assertFalse(os.path.exists(bag), f'{bag} is still on disk')
             self.assertEqual(bag_dirs(self.storage), [])
             again = self.client.delete_rosbag(recording_id, ['PG_DELETE'])

@@ -336,6 +336,7 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
                                          "idx_rosbag_files_fault_created",
                                          "idx_rosbag_files_recording",
                                          "idx_rosbag_files_path",
+                                         "idx_rosbag_files_pending",
                                          "idx_rosbag_files_fault_path",
                                          "rosbag_store"};
   std::string names;
@@ -351,6 +352,35 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
     create_schema_objects(tx);
   }
 
+  // Check the catalog before ALTER: even an IF NOT EXISTS would take an exclusive lock on reconnect.
+  if (execute(tx,
+              "SELECT 1 FROM pg_attribute WHERE attrelid = 'rosbag_files'::regclass "
+              "AND attname = 'removal_pending' AND NOT attisdropped")
+          .empty()) {
+    execute(tx, "ALTER TABLE rosbag_files ADD COLUMN IF NOT EXISTS removal_pending TEXT NOT NULL DEFAULT ''");
+  }
+  if (execute(tx,
+              "SELECT 1 FROM pg_attribute WHERE attrelid = 'rosbag_files'::regclass "
+              "AND attname = 'directory_identity' AND NOT attisdropped")
+          .empty()) {
+    execute(tx, "ALTER TABLE rosbag_files ADD COLUMN IF NOT EXISTS directory_identity TEXT NOT NULL DEFAULT ''");
+  }
+  if (execute(tx,
+              "SELECT 1 FROM pg_attribute WHERE attrelid = 'rosbag_files'::regclass "
+              "AND attname = 'publication_verified' AND NOT attisdropped")
+          .empty()) {
+    execute(tx, "ALTER TABLE rosbag_files ADD COLUMN IF NOT EXISTS publication_verified BOOLEAN NOT NULL DEFAULT TRUE");
+  }
+  if (execute(tx,
+              "SELECT 1 FROM pg_class WHERE relnamespace = "
+              "(SELECT oid FROM pg_namespace WHERE nspname = current_schema()) "
+              "AND relname = 'idx_rosbag_files_pending'")
+          .empty()) {
+    execute(tx,
+            "CREATE INDEX IF NOT EXISTS idx_rosbag_files_pending ON rosbag_files(created_at_ns, id) "
+            "WHERE removal_pending <> ''");
+  }
+
   // CREATE TABLE IF NOT EXISTS keeps a table of another layout. Check the columns so that startup fails.
   execute(tx, R"(
       SELECT fault_code, severity, description, first_occurred_ns, last_occurred_ns, occurrence_count, status,
@@ -361,7 +391,8 @@ void PgFaultStorage::create_schema(pqxx::work & tx) const {
       SELECT id, fault_code, occurred_at_ns, debounce_counter, confirmation_threshold, severity, source_id,
              resulting_status
         FROM near_misses LIMIT 0;
-      SELECT id, fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns
+      SELECT id, fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns,
+             directory_identity, publication_verified
         FROM rosbag_files LIMIT 0;
       SELECT id, store_id FROM rosbag_store LIMIT 0;
     )");
@@ -441,7 +472,9 @@ void PgFaultStorage::create_schema_objects(pqxx::work & tx) const {
         format TEXT NOT NULL,
         duration_sec DOUBLE PRECISION NOT NULL,
         size_bytes BIGINT NOT NULL,
-        created_at_ns BIGINT NOT NULL
+        created_at_ns BIGINT NOT NULL,
+        directory_identity TEXT NOT NULL DEFAULT '',
+        publication_verified BOOLEAN NOT NULL DEFAULT TRUE
       );
       CREATE INDEX IF NOT EXISTS idx_rosbag_files_fault_code ON rosbag_files(fault_code);
       CREATE INDEX IF NOT EXISTS idx_rosbag_files_created_at ON rosbag_files(created_at_ns);
@@ -1200,9 +1233,26 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
   RosbagApplyResult result;
   const auto apply = [&](pqxx::work & tx) {
     std::set<std::string> candidates;
+    for (const auto & in : changes.insert) {
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending <> ''", in.file_path)
+               .empty()) {
+        throw std::runtime_error("Rosbag removal pending for " + in.file_path);
+      }
+    }
+    for (const auto & in : changes.pending_insert) {
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending <> ''", in.file_path)
+               .empty()) {
+        throw std::runtime_error("Rosbag removal already pending for " + in.file_path);
+      }
+    }
     for (const auto & link : changes.remove) {
-      auto res = execute(tx, "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 RETURNING file_path",
-                         link.fault_code, link.file_path);
+      auto res =
+          execute(tx,
+                  changes.defer_removal ? "UPDATE rosbag_files SET removal_pending = 'pending' WHERE fault_code = $1 "
+                                          "AND file_path = $2 AND removal_pending = '' RETURNING file_path"
+                                        : "DELETE FROM rosbag_files WHERE fault_code = $1 AND file_path = $2 "
+                                          "AND removal_pending = '' RETURNING file_path",
+                  link.fault_code, link.file_path);
       for (const auto & r : res) {
         candidates.insert(r["file_path"].as<std::string>());
       }
@@ -1211,7 +1261,13 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       if (recording_id.empty()) {
         continue;
       }
-      auto res = execute(tx, "DELETE FROM rosbag_files WHERE recording_id = $1 RETURNING file_path", recording_id);
+      auto res = execute(
+          tx,
+          changes.defer_removal
+              ? "UPDATE rosbag_files SET removal_pending = 'pending' WHERE recording_id = $1 AND removal_pending = '' "
+                "RETURNING file_path"
+              : "DELETE FROM rosbag_files WHERE recording_id = $1 AND removal_pending = '' RETURNING file_path",
+          recording_id);
       for (const auto & r : res) {
         candidates.insert(r["file_path"].as<std::string>());
       }
@@ -1220,25 +1276,83 @@ RosbagApplyResult PgFaultStorage::apply_rosbag_changes(const RosbagChangeSet & c
       const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
       execute(tx,
               "INSERT INTO rosbag_files "
-              "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns) "
-              "VALUES ($1, $2, $3, $4, $5, $6, $7) "
+              "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+              "directory_identity, publication_verified) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
               "ON CONFLICT (fault_code, file_path) DO UPDATE SET "
               "recording_id = EXCLUDED.recording_id, format = EXCLUDED.format, "
               "duration_sec = EXCLUDED.duration_sec, size_bytes = EXCLUDED.size_bytes, "
-              "created_at_ns = EXCLUDED.created_at_ns",
+              "created_at_ns = EXCLUDED.created_at_ns, directory_identity = EXCLUDED.directory_identity, "
+              "publication_verified = EXCLUDED.publication_verified",
               in.fault_code, recording_id, in.file_path, in.format, in.duration_sec,
-              static_cast<int64_t>(in.size_bytes), in.created_at_ns);
+              static_cast<int64_t>(in.size_bytes), in.created_at_ns, in.directory_identity, in.publication_verified);
+    }
+    for (const auto & in : changes.pending_insert) {
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = '' LIMIT 1", in.file_path)
+               .empty()) {
+        continue;
+      }
+      const bool released_here = candidates.count(in.file_path) != 0;
+      if (!execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending <> '' LIMIT 1",
+                   in.file_path)
+               .empty()) {
+        if (!released_here) {
+          throw std::runtime_error("Rosbag removal already pending for " + in.file_path);
+        }
+        execute(tx,
+                "UPDATE rosbag_files SET size_bytes = GREATEST(size_bytes, $2) "
+                "WHERE file_path = $1 AND removal_pending <> ''",
+                in.file_path, static_cast<int64_t>(in.size_bytes));
+        candidates.insert(in.file_path);
+        continue;
+      }
+      const std::string recording_id = in.recording_id.empty() ? rosbag_recording_id(in.file_path) : in.recording_id;
+      execute(tx,
+              "INSERT INTO rosbag_files "
+              "(fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+              "removal_pending, directory_identity, publication_verified) "
+              "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+              in.fault_code, recording_id, in.file_path, in.format, in.duration_sec,
+              static_cast<int64_t>(in.size_bytes), in.created_at_ns,
+              in.removal_progress.empty() ? "pending" : in.removal_progress, in.directory_identity,
+              in.publication_verified);
+      candidates.insert(in.file_path);
+    }
+    for (const auto & [path, identity] : changes.bound_removals) {
+      execute(tx,
+              "UPDATE rosbag_files SET directory_identity = "
+              "CASE WHEN directory_identity = '' THEN $2 ELSE directory_identity END "
+              "WHERE file_path = $1 AND removal_pending = 'pending'",
+              path, identity);
     }
     std::vector<std::string> orphaned;
     for (const auto & path : candidates) {
-      if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 LIMIT 1", path).empty()) {
+      if (execute(tx, "SELECT 1 FROM rosbag_files WHERE file_path = $1 AND removal_pending = '' LIMIT 1", path)
+              .empty()) {
         orphaned.push_back(path);
+      } else if (changes.defer_removal) {
+        execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending <> ''", path);
       }
     }
     return orphaned;
   };
   result.orphaned_paths = run_in_transaction("apply_rosbag_changes", apply, InDoubt::kRosbag);
   return result;
+}
+
+bool PgFaultStorage::verify_rosbag_publication(const std::string & path, const std::string & directory_identity) {
+  if (directory_identity.empty()) {
+    return false;
+  }
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("verify_rosbag_publication", [&](pqxx::work & tx) {
+    return !execute(tx,
+                    "UPDATE rosbag_files SET publication_verified = TRUE "
+                    "WHERE file_path = $1 AND directory_identity = $2 AND removal_pending = '' "
+                    "AND NOT EXISTS (SELECT 1 FROM rosbag_files AS other WHERE other.file_path = $1 "
+                    "AND other.removal_pending = '' AND other.directory_identity <> $2) RETURNING id",
+                    path, directory_identity)
+                .empty();
+  });
 }
 
 namespace {
@@ -1253,22 +1367,42 @@ RosbagFileInfo read_rosbag_row(const pqxx::row & r) {
   info.duration_sec = r["duration_sec"].as<double>();
   info.size_bytes = static_cast<size_t>(r["size_bytes"].as<int64_t>());
   info.created_at_ns = r["created_at_ns"].as<int64_t>();
+  info.directory_identity = r["directory_identity"].as<std::string>();
+  info.publication_verified = r["publication_verified"].as<bool>();
   return info;
 }
 
 constexpr const char * kRosbagColumns =
-    "fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns";
+    "fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, directory_identity, "
+    "publication_verified";
 
 }  // namespace
+
+void PgFaultStorage::set_rosbag_removal_progress(const std::string & path, const std::string & id) {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  run_in_transaction("set_rosbag_removal_progress", [&](pqxx::work & tx) {
+    execute(tx, "UPDATE rosbag_files SET removal_pending = $2 WHERE file_path = $1 AND removal_pending <> ''", path,
+            id);
+  });
+}
+
+void PgFaultStorage::finish_rosbag_removal(const std::string & path, const std::string & expected_progress) {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  run_in_transaction("finish_rosbag_removal", [&](pqxx::work & tx) {
+    execute(tx, "DELETE FROM rosbag_files WHERE file_path = $1 AND removal_pending = $2", path,
+            expected_progress.empty() ? "pending" : expected_progress);
+  });
+}
 
 std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files(const std::string & fault_code) const {
   std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_files", [&](pqxx::work & tx) {
-    auto res = execute(tx,
-                       std::string("SELECT ") + kRosbagColumns +
-                           " FROM rosbag_files WHERE fault_code = $1 ORDER BY created_at_ns DESC, id DESC",
-                       fault_code);
+    auto res = execute(
+        tx,
+        std::string("SELECT ") + kRosbagColumns +
+            " FROM rosbag_files WHERE removal_pending = '' AND fault_code = $1 ORDER BY created_at_ns DESC, id DESC",
+        fault_code);
 
     std::vector<RosbagFileInfo> result;
     for (const auto & r : res) {
@@ -1282,10 +1416,11 @@ std::vector<RosbagFileInfo> PgFaultStorage::get_rosbag_files_by_recording(const 
   std::lock_guard<FifoMutex> lock(mutex_);
 
   return run_in_transaction("get_rosbag_files_by_recording", [&](pqxx::work & tx) {
-    auto res = execute(tx,
-                       std::string("SELECT ") + kRosbagColumns +
-                           " FROM rosbag_files WHERE recording_id = $1 ORDER BY fault_code ASC",
-                       recording_id);
+    auto res =
+        execute(tx,
+                std::string("SELECT ") + kRosbagColumns +
+                    " FROM rosbag_files WHERE removal_pending = '' AND recording_id = $1 ORDER BY fault_code ASC",
+                recording_id);
 
     std::vector<RosbagFileInfo> result;
     for (const auto & r : res) {
@@ -1304,10 +1439,12 @@ std::optional<RosbagFileInfo> PgFaultStorage::get_rosbag_file(const std::string 
     // would serve an arbitrary recording - non-deterministically, which no test
     // catches reliably. id breaks the tie because a burst stamps one created_at_ns
     // across all its rows.
-    auto res = execute(tx,
-                       "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files WHERE fault_code = $1 ORDER BY created_at_ns DESC, id DESC LIMIT 1",
-                       fault_code);
+    auto res = execute(
+        tx,
+        "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns, "
+        "directory_identity, publication_verified "
+        "FROM rosbag_files WHERE removal_pending = '' AND fault_code = $1 ORDER BY created_at_ns DESC, id DESC LIMIT 1",
+        fault_code);
     if (res.empty()) {
       return std::nullopt;
     }
@@ -1329,27 +1466,61 @@ size_t PgFaultStorage::get_total_rosbag_storage_bytes() const {
   });
 }
 
-std::vector<RosbagFileInfo> PgFaultStorage::get_all_rosbag_files() const {
+RosbagInventory PgFaultStorage::rosbag_inventory() const {
   std::lock_guard<FifoMutex> lock(mutex_);
-
   return run_in_transaction("get_all_rosbag_files", [&](pqxx::work & tx) {
-    auto res = execute(tx,
-                       "SELECT fault_code, recording_id, file_path, format, duration_sec, size_bytes, created_at_ns "
-                       "FROM rosbag_files ORDER BY created_at_ns ASC, id ASC");
-
-    std::vector<RosbagFileInfo> result;
-    for (const auto & r : res) {
-      RosbagFileInfo info;
-      info.fault_code = r["fault_code"].as<std::string>();
-      info.recording_id = r["recording_id"].as<std::string>();
-      info.file_path = r["file_path"].as<std::string>();
-      info.format = r["format"].as<std::string>();
-      info.duration_sec = r["duration_sec"].as<double>();
-      info.size_bytes = static_cast<size_t>(r["size_bytes"].as<int64_t>());
-      info.created_at_ns = r["created_at_ns"].as<int64_t>();
-      result.push_back(info);
+    const auto result = execute(tx, std::string("SELECT ") + kRosbagColumns +
+                                        ", removal_pending FROM rosbag_files ORDER BY created_at_ns ASC, id ASC");
+    RosbagInventory inventory;
+    for (const auto & row : result) {
+      auto info = read_rosbag_row(row);
+      const auto state = row["removal_pending"].as<std::string>();
+      if (state != "pending") {
+        info.removal_progress = state;
+      }
+      (state.empty() ? inventory.live : inventory.pending).push_back(std::move(info));
     }
-    return result;
+    return inventory;
+  });
+}
+
+std::vector<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removals() const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_pending_rosbag_removals", [&](pqxx::work & tx) {
+    const auto result = execute(tx, std::string("SELECT ") + kRosbagColumns +
+                                        ", removal_pending FROM rosbag_files WHERE removal_pending <> '' "
+                                        "ORDER BY created_at_ns ASC, id ASC");
+    std::vector<RosbagFileInfo> pending;
+    pending.reserve(static_cast<size_t>(result.size()));
+    for (const auto & row : result) {
+      auto info = read_rosbag_row(row);
+      const auto state = row["removal_pending"].as<std::string>();
+      if (state != "pending") {
+        info.removal_progress = state;
+      }
+      pending.push_back(std::move(info));
+    }
+    return pending;
+  });
+}
+
+std::optional<RosbagFileInfo> PgFaultStorage::get_pending_rosbag_removal(const std::string & path) const {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_pending_rosbag_removal", [&](pqxx::work & tx) -> std::optional<RosbagFileInfo> {
+    const auto result = execute(tx,
+                                std::string("SELECT ") + kRosbagColumns +
+                                    ", removal_pending FROM rosbag_files WHERE file_path = $1 "
+                                    "AND removal_pending <> '' ORDER BY created_at_ns ASC, id ASC LIMIT 1",
+                                path);
+    if (result.empty()) {
+      return std::nullopt;
+    }
+    auto info = read_rosbag_row(result[0]);
+    const auto state = result[0]["removal_pending"].as<std::string>();
+    if (state != "pending") {
+      info.removal_progress = state;
+    }
+    return info;
   });
 }
 
@@ -1359,11 +1530,12 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
   return run_in_transaction("list_rosbags_for_entity", [&](pqxx::work & tx) {
     auto res = execute(
         tx,
-        "SELECT r.fault_code, r.recording_id, r.file_path, r.format, r.duration_sec, r.size_bytes, r.created_at_ns "
+        "SELECT r.fault_code, r.recording_id, r.file_path, r.format, r.duration_sec, r.size_bytes, r.created_at_ns, "
+        "r.directory_identity, r.publication_verified "
         "FROM rosbag_files r "
         "JOIN faults f ON r.fault_code = f.fault_code "
         "JOIN jsonb_array_elements_text(f.reporting_sources::jsonb) AS j(value) ON j.value = $1 "
-        "ORDER BY r.created_at_ns DESC, r.id DESC",
+        "WHERE r.removal_pending = '' ORDER BY r.created_at_ns DESC, r.id DESC",
         entity_fqn);
 
     std::vector<RosbagFileInfo> result;
@@ -1376,6 +1548,8 @@ std::vector<RosbagFileInfo> PgFaultStorage::list_rosbags_for_entity(const std::s
       info.duration_sec = r["duration_sec"].as<double>();
       info.size_bytes = static_cast<size_t>(r["size_bytes"].as<int64_t>());
       info.created_at_ns = r["created_at_ns"].as<int64_t>();
+      info.directory_identity = r["directory_identity"].as<std::string>();
+      info.publication_verified = r["publication_verified"].as<bool>();
       result.push_back(info);
     }
     return result;
@@ -1429,6 +1603,18 @@ void PgFaultStorage::set_rosbag_store_id(const std::string & store_id) {
             "INSERT INTO rosbag_store (id, store_id) VALUES (1, $1) "
             "ON CONFLICT(id) DO UPDATE SET store_id = excluded.store_id",
             store_id);
+  });
+}
+
+std::string PgFaultStorage::get_or_create_rosbag_journal_owner_id(const std::string & proposed) {
+  std::lock_guard<FifoMutex> lock(mutex_);
+  return run_in_transaction("get_or_create_rosbag_journal_owner_id", [&](pqxx::work & tx) {
+    execute(tx, "INSERT INTO rosbag_store (id, store_id) VALUES (2, $1) ON CONFLICT(id) DO NOTHING", proposed);
+    const auto rows = execute(tx, "SELECT store_id FROM rosbag_store WHERE id = 2");
+    if (rows.empty()) {
+      throw std::runtime_error("Rosbag journal owner was not saved");
+    }
+    return rows[0]["store_id"].as<std::string>();
   });
 }
 

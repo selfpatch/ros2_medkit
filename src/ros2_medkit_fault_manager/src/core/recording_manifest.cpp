@@ -89,8 +89,8 @@ std::optional<std::string> sha256_file_hex(const std::string & path) {
   return hex;
 }
 
-std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
-                                                    std::string & error) {
+static std::optional<std::string> build_recording_manifest_impl(const std::string & bag_path, int64_t created_at_ns,
+                                                                std::string & error, const std::string & recording_id) {
   const std::filesystem::path bag_dir(bag_path);
 
   std::string storage_id;
@@ -149,12 +149,18 @@ std::optional<std::string> build_recording_manifest(const std::string & bag_path
   }
 
   return "{\n  \"manifest_version\": " + std::to_string(kManifestVersion) +
-         ",\n  \"recording_id\": " + json_string(rosbag_recording_id(bag_path)) +
-         ",\n  \"format\": " + json_string(storage_id) + ",\n  \"created_at_ns\": " + std::to_string(created_at_ns) +
+         ",\n  \"recording_id\": " + json_string(recording_id) + ",\n  \"format\": " + json_string(storage_id) +
+         ",\n  \"created_at_ns\": " + std::to_string(created_at_ns) +
          ",\n  \"total_bytes\": " + std::to_string(total_bytes) + ",\n  \"files\": [" + files + "\n  ]\n}\n";
 }
 
-std::optional<std::string> write_recording_manifest(const std::string & bag_path, int64_t created_at_ns) {
+std::optional<std::string> build_recording_manifest(const std::string & bag_path, int64_t created_at_ns,
+                                                    std::string & error) {
+  return build_recording_manifest_impl(bag_path, created_at_ns, error, rosbag_recording_id(bag_path));
+}
+
+std::optional<std::string> write_recording_manifest_impl(const std::string & bag_path, int64_t created_at_ns,
+                                                         const std::string & recording_id) {
   const std::filesystem::path bag_dir(bag_path);
   const std::filesystem::path target = bag_dir / kRecordingManifestFile;
   std::error_code ec;
@@ -163,7 +169,7 @@ std::optional<std::string> write_recording_manifest(const std::string & bag_path
   }
 
   std::string error;
-  const auto text = build_recording_manifest(bag_path, created_at_ns, error);
+  const auto text = build_recording_manifest_impl(bag_path, created_at_ns, error, recording_id);
   if (!text) {
     return error;
   }
@@ -185,6 +191,28 @@ std::optional<std::string> write_recording_manifest(const std::string & bag_path
   }
   std::filesystem::remove(temp, ec);
   return std::string("cannot write ") + kRecordingManifestFile;
+}
+
+std::optional<std::string> write_recording_manifest(const std::string & bag_path, int64_t created_at_ns) {
+  return write_recording_manifest_impl(bag_path, created_at_ns, rosbag_recording_id(bag_path));
+}
+
+std::optional<std::string> write_recording_manifest_at(int directory_fd, const std::string & bag_path,
+                                                       int64_t created_at_ns) {
+#ifdef __linux__
+  // Every pathname used by the existing manifest builder now resolves through
+  // this held directory, even if its public name is exchanged during hashing.
+  return write_recording_manifest_impl("/proc/self/fd/" + std::to_string(directory_fd), created_at_ns,
+                                       rosbag_recording_id(bag_path));
+#elif defined(__APPLE__)
+  return write_recording_manifest_impl("/dev/fd/" + std::to_string(directory_fd), created_at_ns,
+                                       rosbag_recording_id(bag_path));
+#else
+  (void)directory_fd;
+  (void)bag_path;
+  (void)created_at_ns;
+  return std::string("held-directory manifest access unavailable on this platform");
+#endif
 }
 
 }  // namespace ros2_medkit_fault_manager::core
