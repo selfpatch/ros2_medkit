@@ -79,6 +79,7 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_fault_manager_node,
     create_gateway_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.service_round_trip import answer_once_each
 
 from std_msgs.msg import Float32
@@ -232,6 +233,11 @@ def generate_test_description():
     return (
         LaunchDescription([
             *gateways,
+            # The order is the point, not a readiness guess: the fault manager
+            # resolves an explicit topic's type only in its first 10 s, so the
+            # test's SIGNAL_TOPIC publisher has to exist first. setUpClass
+            # checks that it subscribed.
+            # nosemgrep: medkit-test-timer-action-start-delay -- publisher first, see above
             TimerAction(period=2.0, actions=[fault_manager]),
             launch_testing.actions.ReadyToTest(),
         ]),
@@ -361,6 +367,13 @@ class TestFaultScopeNotifications(GatewayTestCase):
         assert cls._report_client.wait_for_service(timeout_sec=30.0), \
             'report_fault service not available'
         answer_once_each(cls._reporter, (cls._report_client, cls._clear_client), 30.0, spin=False)
+
+        def fault_manager_subscribed():
+            return any(info.node_name == 'fault_manager'
+                       for info in cls._reporter.get_subscriptions_info_by_topic(SIGNAL_TOPIC))
+
+        wait_until(fault_manager_subscribed, timeout=FAULT_TIMEOUT, scale=False,
+                   message=f'the fault manager never subscribed to {SIGNAL_TOPIC}')
         cls._wait_for_entities()
         cls._host_component = cls._runtime_host_component()
         cls._report_counter = 0
@@ -380,15 +393,14 @@ class TestFaultScopeNotifications(GatewayTestCase):
 
     @classmethod
     def _wait_until(cls, what, condition, timeout=DISCOVERY_TIMEOUT):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        def holds():
             try:
-                if condition():
-                    return
+                return condition()
             except requests.exceptions.RequestException:
-                pass
-            time.sleep(0.5)
-        raise AssertionError(f'timed out after {timeout}s waiting for {what}')
+                return False
+
+        wait_until(holds, timeout=timeout, interval=0.5, scale=False,
+                   message=f'waiting for {what}')
 
     @classmethod
     def _app_online(cls, mode, app_id):
@@ -442,9 +454,7 @@ class TestFaultScopeNotifications(GatewayTestCase):
         request.description = 'fault scope notification test'
         request.source_id = source
         future = cls._report_client.call_async(request)
-        deadline = time.monotonic() + answer_within
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        wait_until(future.done, timeout=answer_within, interval=0.02)
         return future.done() and future.result().accepted
 
     @classmethod
@@ -469,9 +479,7 @@ class TestFaultScopeNotifications(GatewayTestCase):
         request.fault_code = code
         request.source_id = source
         future = cls._clear_client.call_async(request)
-        deadline = time.monotonic() + 10.0
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        wait_until(future.done, timeout=10.0, interval=0.02)
         assert future.done() and future.result().success, f'clear_fault {code} failed'
 
     @classmethod
@@ -490,14 +498,16 @@ class TestFaultScopeNotifications(GatewayTestCase):
             while pending and time.monotonic() < deadline:
                 code = cls._next_code('SCOPE_PRIME')
                 cls._send_report(code, '/scope/prime', answer_within=0.0)
-                settle = time.monotonic() + 1.0
-                while pending and time.monotonic() < settle:
+
+                def all_saw(code=code):
                     for mode in list(pending):
                         codes = {p.get('fault', {}).get('fault_code')
                                  for p in readers[mode].snapshot()}
                         if code in codes:
                             pending.discard(mode)
-                    time.sleep(0.1)
+                    return not pending
+
+                wait_until(all_saw, timeout=1.0, interval=0.1)
             assert not pending, \
                 f'no fault event reached {[(m, readers[m].error) for m in sorted(pending)]}'
             while not cls._send_report(cls._next_code('SCOPE_PRIME'), '/scope/prime',
@@ -537,12 +547,14 @@ class TestFaultScopeNotifications(GatewayTestCase):
             code = self._next_code('SCOPE_PROBE')
             self._report(code, source)
             probes.extend((reader, code) for reader in readers)
-        deadline = time.monotonic() + FAULT_TIMEOUT
         missing = list(probes)
-        while missing and time.monotonic() < deadline:
-            missing = [(reader, code) for reader, code in missing
-                       if code not in {c for c, _ in _trigger_events(reader)}]
-            time.sleep(0.2)
+
+        def all_arrived():
+            missing[:] = [(reader, code) for reader, code in missing
+                          if code not in {c for c, _ in _trigger_events(reader)}]
+            return not missing
+
+        wait_until(all_arrived, timeout=FAULT_TIMEOUT, interval=0.2, scale=False)
         return [f'{reader.label}: probe {code} never arrived; stream is not live '
                 f'(error: {reader.error}, events: {_trigger_events(reader)})'
                 for reader, code in missing]
@@ -744,11 +756,8 @@ class TestFaultScopeNotifications(GatewayTestCase):
                     for p in reader.snapshot() if 'fault' in p}
 
         last = (unowned, 'fault_confirmed')
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        while time.monotonic() < deadline:
-            if all(last in events(r) for r in streams.values()):
-                break
-            time.sleep(0.2)
+        wait_until(lambda: all(last in events(r) for r in streams.values()),
+                   timeout=FAULT_TIMEOUT, interval=0.2, scale=False)
 
         owner = {
             HYBRID: {detector_sub: 'detector-app', solo_sub: None},
@@ -804,11 +813,9 @@ class TestFaultScopeNotifications(GatewayTestCase):
 
     def _await_stream_event(self, streams, key):
         """Wait until every fault stream carries ``key``; returns the failures."""
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        while time.monotonic() < deadline:
-            if all(key in _stream_events(r) for r in streams.values()):
-                return []
-            time.sleep(0.2)
+        if wait_until(lambda: all(key in _stream_events(r) for r in streams.values()),
+                      timeout=FAULT_TIMEOUT, interval=0.2, scale=False):
+            return []
         return [f'{mode}: {key} never arrived on /faults/stream (error: {r.error}): '
                 f'{sorted(_stream_events(r))}' for mode, r in streams.items()
                 if key not in _stream_events(r)]
@@ -927,27 +934,28 @@ class TestFaultScopeNotifications(GatewayTestCase):
 
     def _wait_for_status(self, url, wanted):
         """Poll a download URL until it answers ``wanted``; a bag finalizes after the fault."""
-        deadline = time.monotonic() + ROSBAG_TIMEOUT
-        status = None
-        while time.monotonic() < deadline:
-            status = requests.get(url, timeout=10).status_code
-            if status == wanted:
-                return status
-            time.sleep(0.5)
-        return status
+        seen = {}
+
+        def answers():
+            seen['status'] = requests.get(url, timeout=10).status_code
+            return seen['status'] == wanted
+
+        wait_until(answers, timeout=ROSBAG_TIMEOUT, interval=0.5, scale=False)
+        return seen['status']
 
     def _listed_bag_codes(self, mode, entity_path, awaited):
         """Fault codes on the entity's rosbag descriptors, once ``awaited`` shows or time is up."""
-        deadline = time.monotonic() + ROSBAG_TIMEOUT
         codes = set()
-        while time.monotonic() < deadline:
+
+        def listed():
             response = requests.get(_url(mode, f'{entity_path}/bulk-data/rosbags'), timeout=10)
             self.assertEqual(response.status_code, 200, response.text)
-            codes = {code for item in response.json().get('items', [])
-                     for code in item.get('x-medkit', {}).get('fault_codes', [])}
-            if awaited in codes:
-                return codes
-            time.sleep(0.5)
+            codes.clear()
+            codes.update(code for item in response.json().get('items', [])
+                         for code in item.get('x-medkit', {}).get('fault_codes', []))
+            return awaited in codes
+
+        wait_until(listed, timeout=ROSBAG_TIMEOUT, interval=0.5, scale=False)
         return codes
 
 

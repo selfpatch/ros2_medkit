@@ -37,6 +37,7 @@
 #include <thread>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
@@ -272,15 +273,12 @@ class LogChangeOwnerTest : public ::testing::Test {
   }
 
   bool spin_until(const std::function<bool()> & done, std::chrono::nanoseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-      executor_->spin_some(50ms);
-      if (done()) {
-        return true;
-      }
-      std::this_thread::sleep_for(10ms);
-    }
-    return done();
+    return medkit_test::wait_until(
+        [&] {
+          executor_->spin_some(50ms);
+          return done();
+        },
+        std::chrono::duration_cast<std::chrono::milliseconds>(timeout), 10ms);
   }
 
   /// Publish numbered entries on `logger` until `recorder` gets one; discovery

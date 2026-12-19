@@ -32,7 +32,6 @@ import os
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 
 import launch_testing
@@ -45,6 +44,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 OWNER_A = 'owner-a'
@@ -248,12 +248,13 @@ class TestFaultRecordOwnership(GatewayTestCase):
         return trigger
 
     def _wait_events(self, events, code, count):
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        while time.monotonic() < deadline:
-            matched = [e for e in list(events) if e.get('payload', {}).get('fault_code') == code]
-            if len(matched) >= count:
-                return matched
-            time.sleep(0.1)
+        def matched():
+            found = [e for e in list(events) if e.get('payload', {}).get('fault_code') == code]
+            return found if len(found) >= count else None
+
+        found = wait_until(matched, timeout=FAULT_TIMEOUT, interval=0.1)
+        if found:
+            return found
         self.fail(f'{count} event(s) of {code} expected, got {list(events)}')
 
     def test_03_a_trigger_on_an_app_fires_for_a_shared_record_it_reported(self):

@@ -29,7 +29,6 @@ import atexit
 import os
 import shutil
 import tempfile
-import time
 import unittest
 
 import launch_testing
@@ -42,6 +41,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 OWNER_A = 'owner-a'
@@ -156,13 +156,14 @@ class TestFaultRecordingOwnership(GatewayTestCase):
 
     def _wait_listed(self, code, count):
         """Wait until the component lists `count` recordings of `code`, windows closed."""
-        deadline = time.monotonic() + RECORDING_TIMEOUT
-        while time.monotonic() < deadline:
+        def listed():
             ids = self._listed(f'components/{HUB}', code)
-            if len(ids) >= count:
-                self.assertEqual(len(ids), count, ids)
-                return ids
-            time.sleep(0.5)
+            return ids if len(ids) >= count else None
+
+        ids = wait_until(listed, timeout=RECORDING_TIMEOUT, interval=0.5)
+        if ids:
+            self.assertEqual(len(ids), count, ids)
+            return ids
         self.fail(f'{code}: {count} recording(s) expected under {HUB}')
 
     def _get(self, path):

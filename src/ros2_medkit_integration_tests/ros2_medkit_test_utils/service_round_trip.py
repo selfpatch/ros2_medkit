@@ -23,6 +23,8 @@ import time
 
 import rclpy
 
+from ros2_medkit_test_utils.ros_graph import wait_until
+
 # A request with no answer after this long is sent again.
 ANSWER_WAIT_SEC = 1.0
 
@@ -40,9 +42,7 @@ def call_until_answered(node, client, request, timeout_sec, *, spin=True,
         if spin:
             rclpy.spin_until_future_complete(node, future, timeout_sec=answer_wait_sec)
         else:
-            settle = time.monotonic() + answer_wait_sec
-            while not future.done() and time.monotonic() < settle:
-                time.sleep(0.02)
+            wait_until(future.done, timeout=answer_wait_sec, interval=0.02)
         if future.done():
             return future.result()
         client.remove_pending_request(future)

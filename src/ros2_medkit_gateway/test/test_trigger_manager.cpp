@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/condition_evaluator.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
@@ -1828,11 +1829,12 @@ TEST(RestoreReplay, OneShotTriggerAfterAFailedReplayFiresOnTheEarliestEntry) {
   t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(2), ChangeType::CREATED);
   t.notifier.notify("logs", SovdEntityType::UNKNOWN, "", "", log_item(3), ChangeType::CREATED);
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (t.manager->get("trig_logs").has_value() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  EXPECT_FALSE(t.manager->get("trig_logs").has_value()) << "a one-shot trigger ends when it fires";
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        return !t.manager->get("trig_logs").has_value();
+      },
+      std::chrono::seconds(2)))
+      << "a one-shot trigger ends when it fires";
   EXPECT_EQ(t.evaluator->seen(), (std::vector<std::string>{"log_1"})) << "it fires on the earliest entry";
 }
 

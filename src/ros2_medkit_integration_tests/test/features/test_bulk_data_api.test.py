@@ -42,6 +42,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, get_time_scale, ROSBAG_TIMEOUT
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 # The fault manager writes bag directories here, so a test can reach the files of a recording.
 ROSBAG_DIR = tempfile.mkdtemp(prefix='medkit_bulk_data_rosbags_')
@@ -120,15 +121,17 @@ class TestBulkDataApi(GatewayTestCase):
 
     def _bag_fault_codes(self, endpoint, wanted):
         """Fault codes on the rosbag descriptors of ``endpoint`` once ``wanted`` are all listed."""
-        deadline = time.monotonic() + ROSBAG_TIMEOUT
         codes = set()
-        while time.monotonic() < deadline:
+
+        def all_listed():
             data = self.get_json(endpoint)
-            codes = {code for item in data.get('items', [])
-                     for code in item.get('x-medkit', {}).get('fault_codes', [])}
-            if wanted <= codes:
-                return codes
-            time.sleep(0.5)
+            codes.clear()
+            codes.update(code for item in data.get('items', [])
+                         for code in item.get('x-medkit', {}).get('fault_codes', []))
+            return wanted <= codes
+
+        if wait_until(all_listed, timeout=ROSBAG_TIMEOUT, interval=0.5, scale=False):
+            return codes
         self.fail(f'{endpoint} never listed bags of {sorted(wanted - codes)}; '
                   f'listed {sorted(codes)}')
 
