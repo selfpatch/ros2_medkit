@@ -307,6 +307,16 @@ class HandlerContext {
   tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, const EntityInfo & entity,
                                                      const std::string & collection);
 
+  /// validate_lock_access() for the entity with id @p entity_id, of the first type
+  /// that holds it (Component, App, Area, Function). Meant for the shared
+  /// collections ("faults", "logs", "bulk-data"), which check every such type.
+  tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, const std::string & entity_id,
+                                                     const std::string & collection);
+
+  /// validate_lock_access() for the entity @p entity_type / @p entity_id.
+  tl::expected<void, ErrorInfo> validate_lock_access(const http::TypedRequest & req, SovdEntityType entity_type,
+                                                     const std::string & entity_id, const std::string & collection);
+
   /**
    * @brief Lock check of a write of `client_id` to `collection` of the entity `entity_type` / `entity_id`.
    *
