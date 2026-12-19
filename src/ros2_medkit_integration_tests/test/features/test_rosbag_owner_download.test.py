@@ -35,7 +35,6 @@ import atexit
 import os
 import shutil
 import tempfile
-import time
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
@@ -49,6 +48,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 OWNER_A = 'owner-a'
@@ -132,16 +132,13 @@ class TestRosbagOwnerDownload(GatewayTestCase):
 
     def _record_for(self, app_id):
         """Raise the app's own record and wait for its one finished recording."""
-        deadline = time.monotonic() + RECORDING_TIMEOUT
-        ids = []
-        while time.monotonic() < deadline:
+        def listed():
             # Re-sent until the recording is listed: the report is fire and
             # forget, and a repeat inside one occurrence changes nothing.
             self._report(app_id)
-            ids = self._recordings_listed_for(app_id)
-            if ids:
-                break
-            time.sleep(0.5)
+            return self._recordings_listed_for(app_id)
+
+        ids = wait_until(listed, timeout=RECORDING_TIMEOUT, interval=0.5) or []
         self.assertEqual(len(ids), 1, f'{app_id} should hold exactly one recording, got {ids}')
         return ids[0]
 

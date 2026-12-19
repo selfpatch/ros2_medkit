@@ -37,7 +37,6 @@ import json
 import os
 import tempfile
 import threading
-import time
 import unittest
 import uuid
 
@@ -60,6 +59,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.launch_helpers import create_fault_manager_node, create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.service_round_trip import answer_once_each
 
 RUNTIME_PORT = get_test_port(0)
@@ -187,18 +187,21 @@ def generate_test_description():
 # Helpers
 # --------------------------------------------------------------------------
 
-def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
+def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC, interval=0.3):
+    seen = {'last': None}
+
+    def holds():
         try:
-            last = predicate()
-            if last:
-                return last
+            seen['last'] = predicate()
         except requests.exceptions.RequestException as exc:
-            last = exc
-        time.sleep(0.3)
-    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={last!r}')
+            seen['last'] = exc
+            return None
+        return seen['last']
+
+    found = wait_until(holds, timeout=timeout, interval=interval, scale=False)
+    if found:
+        return found
+    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={seen["last"]!r}')
 
 
 def _status(url):
@@ -395,7 +398,7 @@ class TestLogSettingsMarkers(unittest.TestCase):
             def listed(u=url, p=path, lg=logger, t=token):
                 count[0] += 1
                 cls.probe.publish(lg, f'{t}-{count[0]}')
-                time.sleep(0.2)
+                # The next poll finds this entry or the next one.
                 return any(str(i.get('message', '')).startswith(t) for i in _listing(u, p))
             _poll(listed, what=f'{url}/{path} to list a warm-up entry')
 
@@ -507,17 +510,21 @@ class TestLogSettingsMarkers(unittest.TestCase):
             closing = f'{RUN}:done-{case}'
             for kick in kicks:
                 self.probe.publish(kick, closing)
-            deadline = time.monotonic() + SETTLE_TIMEOUT_SEC
             clean_polls = 0
             problems = []
-            while time.monotonic() < deadline and clean_polls < 2:
-                time.sleep(POLL_INTERVAL_SEC)
+
+            def clean_twice():
+                nonlocal clean_polls, problems
                 if all(_count(url, p, closing) == len(kicks) for p in paths):
                     problems = self._measure(url, streams, lists, watermarks, case, kicks,
                                              lookalike)
                 else:
                     problems = [f'{closing} is not listed everywhere yet']
                 clean_polls = clean_polls + 1 if not problems else 0
+                return clean_polls >= 2
+
+            wait_until(clean_twice, timeout=SETTLE_TIMEOUT_SEC, interval=POLL_INTERVAL_SEC,
+                       scale=False)
             same = []
             if lookalike:
                 same = [i for i in _listing(url, lookalike[1]) if i.get('message') == lookalike[0]]
@@ -622,12 +629,16 @@ class TestLogSettingsMarkers(unittest.TestCase):
             _poll(lambda: any(p.get('message') == sentinel for p in logs.snapshot()),
                   what='the logs trigger to deliver the sentinel', timeout=DELIVERY_TIMEOUT_SEC)
 
+            previous = [None]
+
             def settled():
-                first = (len(markers()), len(faults.snapshot()))
-                time.sleep(POLL_INTERVAL_SEC)
-                return first == (len(markers()), len(faults.snapshot())) and first
+                # Two samples one poll apart that agree.
+                now = (len(markers()), len(faults.snapshot()))
+                stable = now == previous[0]
+                previous[0] = now
+                return stable and now
             listed, firings = _poll(settled, what='the fault events to settle',
-                                    timeout=SETTLE_TIMEOUT_SEC)
+                                    timeout=SETTLE_TIMEOUT_SEC, interval=POLL_INTERVAL_SEC)
             fired = [_describe(p) for p in logs.snapshot()
                      if _is_marker_of(p.get('message', ''), 'fault')]
         finally:

@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/entity_freeze_frame_capture.hpp"
 #include "ros2_medkit_gateway/http/handlers/fault_handlers.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
@@ -631,15 +632,14 @@ TEST_F(EntityFreezeFrameCaptureTest, FramesRetainedAcrossClearAndOverwrittenOnRe
   // a new occurrence never serves the previous incident's values past confirm.
   provider_->set_temperature(99.0);
   const auto reconfirm = make_confirmed_event("PLC_CYCLING", {"plc_app"});
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  bool overwritten = false;
-  while (std::chrono::steady_clock::now() < deadline && !overwritten) {
-    publisher_->publish(reconfirm);
-    std::this_thread::sleep_for(20ms);
-    auto latest = capture.frames_for("PLC_CYCLING", "*");
-    overwritten = !latest.empty() && std::abs(latest[0].values.value("temperature", 0.0) - 99.0) < 1e-9;
-  }
-  EXPECT_TRUE(overwritten);
+  // Re-sent each poll: the next one finds this confirm or a later one.
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        publisher_->publish(reconfirm);
+        auto latest = capture.frames_for("PLC_CYCLING", "*");
+        return !latest.empty() && std::abs(latest[0].values.value("temperature", 0.0) - 99.0) < 1e-9;
+      },
+      5s, 20ms));
 }
 
 /// @verifies REQ_INTEROP_088

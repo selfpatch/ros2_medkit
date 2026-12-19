@@ -58,6 +58,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 OWNER_A = 'owner-a'
@@ -183,13 +184,15 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
         `statuses` maps a record's first reporting source to the status it must
         reach. Returns those records keyed the same way.
         """
-        deadline = time.monotonic() + FAULT_TIMEOUT
         found = {}
-        while time.monotonic() < deadline:
-            found = {item['reporting_sources'][0]: item for item in self._records(code)}
-            if all(found.get(src, {}).get('status') == want for src, want in statuses.items()):
-                return found
-            time.sleep(0.2)
+
+        def reached():
+            found.clear()
+            found.update({item['reporting_sources'][0]: item for item in self._records(code)})
+            return all(found.get(src, {}).get('status') == want for src, want in statuses.items())
+
+        if wait_until(reached, timeout=FAULT_TIMEOUT, interval=0.2):
+            return found
         self.fail(f'{code}: records {statuses} not reached; global list has {found}')
 
     def _raise(self, code, sources, *, confirmed=True):
@@ -213,14 +216,16 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
         self.assertEqual(sorted(detail['x-medkit']['reporting_sources']), sorted(sources))
 
     def _wait_status(self, code, source, want):
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        status = None
-        while time.monotonic() < deadline:
-            status = next((item['status'] for item in self._records(code)
-                           if source in item['reporting_sources']), None)
-            if status == want:
-                return
-            time.sleep(0.2)
+        seen = {}
+
+        def reached():
+            seen['status'] = next((item['status'] for item in self._records(code)
+                                   if source in item['reporting_sources']), None)
+            return seen['status'] == want
+
+        if wait_until(reached, timeout=FAULT_TIMEOUT, interval=0.2):
+            return
+        status = seen['status']
         self.fail(f'{code} of {source}: status {status}, expected {want}')
 
     def _raise_both(self):
@@ -510,8 +515,8 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
             self._report(OWNER_B, fault_code=STREAM_CODE)
 
             seen = {}
-            deadline = time.monotonic() + FAULT_TIMEOUT
-            while time.monotonic() < deadline and len(seen) < 2:
+
+            def both_hinted():
                 for frame in list(frames):
                     data = frame.get('data')
                     if data is None:
@@ -529,7 +534,9 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
                         'the hint must name the record the frame describes',
                     )
                     seen[hint['entity_id']] = hint
-                time.sleep(0.2)
+                return len(seen) >= 2
+
+            wait_until(both_hinted, timeout=FAULT_TIMEOUT, interval=0.2)
 
             self.assertEqual(
                 sorted(seen), [OWNER_A, OWNER_B],
@@ -575,15 +582,17 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
         deadline = time.monotonic() + FAULT_TIMEOUT
         while time.monotonic() < deadline:
             self._report(OWNER_A, fault_code=PRIME_CODE, times=2)
-            settle = min(time.monotonic() + 1.0, deadline)
-            while time.monotonic() < settle:
+
+            def primed():
                 for frame in list(frames):
                     data = frame.get('data')
-                    if data is None:
-                        continue
-                    if json.loads(data).get('fault', {}).get('fault_code') == PRIME_CODE:
-                        return
-                time.sleep(0.1)
+                    if data is not None and \
+                            json.loads(data).get('fault', {}).get('fault_code') == PRIME_CODE:
+                        return True
+                return False
+
+            if wait_until(primed, timeout=1.0, interval=0.1):
+                return
         raise AssertionError(
             f'no event for priming fault {PRIME_CODE} on /faults/stream within '
             f'{FAULT_TIMEOUT}s, events pipeline never went live'

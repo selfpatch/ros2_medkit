@@ -62,6 +62,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 RUNTIME_PORT = get_test_port(0)
 HYBRID_PORT = get_test_port(1)
@@ -302,18 +303,21 @@ def generate_test_description():
 # Helpers
 # --------------------------------------------------------------------------
 
-def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
+def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC, interval=POLL_INTERVAL_SEC):
+    seen = {'last': None}
+
+    def holds():
         try:
-            last = predicate()
-            if last:
-                return last
+            seen['last'] = predicate()
         except requests.exceptions.RequestException as exc:
-            last = exc
-        time.sleep(POLL_INTERVAL_SEC)
-    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={last!r}')
+            seen['last'] = exc
+            return None
+        return seen['last']
+
+    found = wait_until(holds, timeout=timeout, interval=interval, scale=False)
+    if found:
+        return found
+    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={seen["last"]!r}')
 
 
 def _status(url):
@@ -496,7 +500,7 @@ class RosoutProbe:
             nonlocal attempt
             attempt += 1
             self.publish(f'{prefix}{attempt}', logger_name)
-            time.sleep(0.2)
+            # The next poll finds this entry or the next one.
             return all(
                 any(m.startswith(prefix) for m in _listed(url, path)) for url, path in checks
             )
@@ -844,7 +848,7 @@ class TestUnreadEventCap(unittest.TestCase):
             for i, name in enumerate(names):
                 self.probe.publish(name, self.LOGGER)
                 if i % 50 == 49:
-                    time.sleep(0.2)
+                    time.sleep(0.2)  # nosemgrep: medkit-test-sleep -- paces the publisher
             self.assertTrue(barrier.wait_until(lambda: names[-1] in barrier.markers(),
                                                DELIVERY_TIMEOUT_SEC),
                             f'barrier stream got {len(barrier.markers())} markers')

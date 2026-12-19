@@ -31,7 +31,6 @@ records and refuses the clear of one.
 import os
 import sys
 import tempfile
-import time
 import unittest
 
 from ament_index_python.packages import get_package_share_directory
@@ -49,6 +48,7 @@ from ros2_medkit_test_utils.constants import (
     get_time_scale,
 )
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORT = get_test_port(0)
 BASE_URL = f'http://localhost:{PORT}{API_BASE_PATH}'
@@ -107,17 +107,20 @@ def generate_test_description():
 
 
 def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
+    seen = {'last': None}
+
+    def holds():
         try:
-            last = predicate()
-            if last:
-                return last
+            seen['last'] = predicate()
         except requests.exceptions.RequestException as exc:
-            last = exc
-        time.sleep(0.3)
-    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={last!r}')
+            seen['last'] = exc
+            return None
+        return seen['last']
+
+    found = wait_until(holds, timeout=timeout, interval=0.3, scale=False)
+    if found:
+        return found
+    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={seen["last"]!r}')
 
 
 def _get(path):

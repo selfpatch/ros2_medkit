@@ -52,6 +52,7 @@
 #include <ros2_medkit_msgs/srv/clear_fault.hpp>
 #include <ros2_medkit_msgs/srv/report_fault.hpp>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/plugins/ros_plugin_context.hpp"
 
@@ -2694,11 +2695,12 @@ nodes:
   ScopedExecutorSpin spinner({node, fault_manager});
 
   auto probe = node->create_client<ros2_medkit_msgs::srv::ReportFault>("/fault_manager/report_fault");
-  const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < ready_deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ReportFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ReportFault server never became discoverable";
 
   // The addressed entity is the COMPONENT, the resolved owner is the hosted app.
   // A record is (fault_code, owner), so the owner is what has to travel: sending
@@ -2710,17 +2712,19 @@ nodes:
   ros2_medkit_gateway::FaultProvider & provider = plugin;
   static_cast<void>(provider.clear_fault_record("owner_runtime", "SHARED_CODE", "tank"));
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::chrono::steady_clock::now() < deadline) {
-    {
-      std::lock_guard<std::mutex> lock(seen_mutex);
-      if (!cleared.empty()) {
-        break;
-      }
-    }
-    static_cast<void>(provider.clear_fault_record("owner_runtime", "SHARED_CODE", "tank"));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+  // Asserted below, after the plugin has shut down.
+  static_cast<void>(medkit_test::wait_until(
+      [&] {
+        {
+          std::lock_guard<std::mutex> lock(seen_mutex);
+          if (!cleared.empty()) {
+            return true;
+          }
+        }
+        static_cast<void>(provider.clear_fault_record("owner_runtime", "SHARED_CODE", "tank"));
+        return false;
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(50)));
 
   spinner.stop();
   plugin.shutdown();
@@ -2834,11 +2838,12 @@ nodes:
   ScopedExecutorSpin spinner({node, fault_manager});
 
   auto probe = node->create_client<ros2_medkit_msgs::srv::ReportFault>("/fault_manager/report_fault");
-  const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < ready_deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ReportFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ReportFault server never became discoverable";
 
   // Addressed to the component, owned by the app: the warning has to name the
   // owner the clear carried, which is not the entity in the request.
@@ -2961,11 +2966,12 @@ nodes:
   ScopedExecutorSpin spinner({node, fault_manager});
 
   auto probe = node->create_client<ros2_medkit_msgs::srv::ReportFault>("/fault_manager/report_fault");
-  const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < ready_deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ReportFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ReportFault server never became discoverable";
 
   // Control: while the plugin lives, a refusal reaches its sink.
   static_cast<void>(plugin->clear_fault_record("tank", "LIVE_CODE", "tank"));
@@ -3077,11 +3083,12 @@ nodes:
   // the RMW graph directly, so it flips without racing the spinning executor's
   // wait set.
   auto probe = node->create_client<ros2_medkit_msgs::srv::ReportFault>("/fault_manager/report_fault");
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ReportFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ReportFault server never became discoverable";
 
   std::atomic<bool> stop{false};
   std::vector<std::thread> threads;
@@ -3155,11 +3162,12 @@ nodes:
   plugin.set_context(ctx);
   ScopedExecutorSpin spinner({node, fault_manager});
   auto probe = node->create_client<ros2_medkit_msgs::srv::ReportFault>("/fault_manager/report_fault");
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ReportFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ReportFault server never became discoverable";
   std::remove(yaml_path.string().c_str());
 
   constexpr int kReports = 3000;
@@ -3255,25 +3263,23 @@ nodes:
 
   ScopedExecutorSpin spinner({node, fault_manager});
   auto probe = node->create_client<ros2_medkit_msgs::srv::ClearFault>("/fault_manager/clear_fault");
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!probe->service_is_ready() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe->service_is_ready()) << "stub ClearFault server never became discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20)))
+      << "stub ClearFault server never became discoverable";
 
   // The route's own entry point, not a helper it happens to call.
   const auto result = plugin.clear_fault("tank", "PLC_TANK_HIGH");
   ASSERT_TRUE(result.has_value());
 
-  const auto flush_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  bool delivered = false;
-  while (!delivered && std::chrono::steady_clock::now() < flush_deadline) {
-    {
-      std::lock_guard<std::mutex> lock(received_mutex);
-      delivered = !received.empty();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  const bool delivered = medkit_test::wait_until(
+      [&] {
+        std::lock_guard<std::mutex> lock(received_mutex);
+        return !received.empty();
+      },
+      std::chrono::seconds(10), std::chrono::milliseconds(20));
 
   spinner.stop();
   plugin.shutdown();
