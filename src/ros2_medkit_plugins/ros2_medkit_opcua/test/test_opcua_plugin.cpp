@@ -1928,12 +1928,14 @@ TEST(CommsLostProbeDue, AllFourConditionsHold) {
   EXPECT_FALSE(OpcuaPlugin::comms_lost_probe_due(true, true, false, false)) << "the store cannot be asked";
 }
 
-TEST(MakeClearFaultRequest, CarriesTheSkipFlagAndCodeVerbatim) {
-  const auto skipping = OpcuaPlugin::make_clear_fault_request(kCommsLostFaultCode, true);
+TEST(MakeClearFaultRequest, CarriesTheSkipFlagCodeAndSourceVerbatim) {
+  const auto skipping = OpcuaPlugin::make_clear_fault_request(kCommsLostFaultCode, "plc_a", true);
   EXPECT_EQ(skipping.fault_code, kCommsLostFaultCode);
+  // The entity the fault was reported under, so a per_source code clears that record.
+  EXPECT_EQ(skipping.source_id, "plc_a");
   EXPECT_TRUE(skipping.skip_correlation_auto_clear);
 
-  const auto cascading = OpcuaPlugin::make_clear_fault_request("PLC_TANK_HIGH", false);
+  const auto cascading = OpcuaPlugin::make_clear_fault_request("PLC_TANK_HIGH", "plc_a", false);
   EXPECT_EQ(cascading.fault_code, "PLC_TANK_HIGH");
   EXPECT_FALSE(cascading.skip_correlation_auto_clear);
 }

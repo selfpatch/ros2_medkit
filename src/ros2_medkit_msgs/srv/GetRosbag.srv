@@ -23,6 +23,10 @@
 # The fault_code to get rosbag for.
 string fault_code
 
+# With fault_code: the record whose newest recording to return, resolved like GetFault. Empty picks
+# the code's only record, or its one active record. Does not scope recording_id.
+string source_id
+
 # Address one specific recording instead. Tried before fault_code, and when it
 # names no recording the request falls back to fault_code - so a caller holding a
 # single identifier that may be either (a URL segment, say) can set both to it.
@@ -46,6 +50,10 @@ string recording_id
 # Every fault this recording covers - a burst of correlated faults shares one bag.
 # Callers authorize a download against this set, not against a single code.
 string[] fault_codes
+
+# The owner of each record the recording covers, index-aligned with fault_codes ("*" for a shared
+# record). Pass it as source_id to GetFault to check that exact record.
+string[] fault_owners
 
 # Storage format: "sqlite3" or "mcap"
 string format

@@ -23,6 +23,13 @@ second case the fault was cleared first, the report would reopen it, and the ser
 the COMMIT. The report is answered accepted=false either way. A later read decides: a committed
 report is announced, one that was not committed writes and announces nothing.
 
+The retention rules are invalid, so a confirmation raises ROSBAG_RETENTION_CONFIG_INVALID again.
+In the third case a per_source code has two active records, and the cut report confirms one of
+them. Before the fault manager reconnects, the test changes that record in the server, so the
+later read audits the confirmation and announces nothing. Only the retention pass then sees the
+confirmation: it reads the candidate by its owner, and an unscoped read of the code would be
+ambiguous.
+
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
 """
@@ -64,6 +71,11 @@ SIGN_CODE = 'COMMIT_IN_DOUBT_SIGN'
 SOURCE = '/commit_in_doubt_test'
 EVENT_TOPIC = '/fault_manager/events'
 SNAPSHOT_TOPIC = '/commit_in_doubt_test/reading'
+# per_source: each source has its own record of this code.
+CANDIDATE_CODE = 'COMMIT_IN_DOUBT_PER_SOURCE'
+CANDIDATE_SOURCE = '/commit_in_doubt_a'
+OTHER_SOURCE = '/commit_in_doubt_b'
+OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
 PUBLISH_PERIOD_SEC = 0.05
 WAIT_SEC = 60.0
 # A condition that asks the fault manager is checked at most this often.
@@ -74,6 +86,10 @@ FAILED_UPDATE = b'UPDATE faults SET severity'
 def _not_announced(code):
     return re.compile(
         r"ReportFault of '" + code + r"' is not announced: the read does not show its commit")
+
+
+def _audited_not_announced(code):
+    return re.compile(r"ReportFault of '" + code + r"' audited, not announced")
 
 
 def _drained(code):
@@ -108,6 +124,9 @@ def generate_test_description():
     _case['temp_dir'] = tempfile.mkdtemp(prefix='report_commit_in_doubt_pg_')
     _case['database'] = 'report_commit_in_doubt_' + uuid.uuid4().hex[:12]
     _admin('CREATE DATABASE ' + _case['database'])
+    thresholds = os.path.join(_case['temp_dir'], 'thresholds.yaml')
+    with open(thresholds, 'w') as handle:
+        handle.write(f'{CANDIDATE_CODE}:\n  per_source: true\n')
     parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
     proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
     proxy.accept_connections()
@@ -129,6 +148,13 @@ def generate_test_description():
             'snapshots.timeout_sec': 3.0,
             'audit_log.enabled': True,
             'audit_log.database_path': os.path.join(_case['temp_dir'], 'fault_audit.db'),
+            'fault_thresholds.config_file': thresholds,
+            # A negative priority is invalid: the rules are not used, the own fault is raised.
+            'snapshots.rosbag.enabled': True,
+            'snapshots.rosbag.topics': SNAPSHOT_TOPIC,
+            'snapshots.rosbag.format': 'sqlite3',
+            'snapshots.rosbag.storage_path': os.path.join(_case['temp_dir'], 'bags'),
+            'snapshots.rosbag.retention.defaults.priority': -1,
         }],
         sigterm_timeout='30',
         sigkill_timeout='15',
@@ -200,13 +226,13 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         return None
 
     @staticmethod
-    def _failed_report(code, severity=Fault.SEVERITY_ERROR):
+    def _failed_report(code, severity=Fault.SEVERITY_ERROR, source=SOURCE):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
         request.severity = severity
         request.description = 'commit in doubt test'
-        request.source_id = SOURCE
+        request.source_id = source
         return request
 
     def _poll(self, condition, what):
@@ -233,11 +259,12 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
             return response is not None and response.accepted
         self._poll(accepted, f'{request.fault_code} to be accepted')
 
-    def _direct_status(self, code):
+    def _direct_status(self, code, owner='*'):
         conn = psycopg2.connect(_database_url())
         try:
             with conn.cursor() as cur:
-                cur.execute('SELECT status FROM faults WHERE fault_code = %s', (code,))
+                cur.execute('SELECT status FROM faults WHERE fault_code = %s AND owner = %s',
+                            (code, owner))
                 row = cur.fetchone()
                 return row[0] if row else None
         finally:
@@ -266,13 +293,15 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         finally:
             conn.close()
 
-    def _cut_report(self, code, cut_at):
+    def _cut_report(self, code, cut_at, source=SOURCE, before_reconnect=None):
         """Send a FAILED report of an existing fault with the proxy armed; return its answer."""
         proxy = _case['proxy']
         proxy.arm(FAILED_UPDATE, cut_at)
-        response = self._answered(self._failed_report(code))
+        response = self._answered(self._failed_report(code, source=source))
         self.assertIsNotNone(response, f'the cut report of {code} got no answer')
         self.assertTrue(proxy.cut.is_set(), 'the proxy never cut the connection')
+        if before_reconnect is not None:
+            before_reconnect()
         proxy.accept_connections()
         return response
 
@@ -317,6 +346,45 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
                          'an occurrence was audited for a report the server never committed')
         proc_output.assertWaitFor(expected_output=_not_announced(COMMIT_LOST_CODE),
                                   process=fault_manager_node, timeout=WAIT_SEC)
+
+    def test_3_unannounced_confirmation_of_a_per_source_record_reraises(
+            self, proc_output, fault_manager_node):
+        self._poll(lambda: self._direct_status(OWN_CODE) == 'CONFIRMED',
+                   f'{OWN_CODE} to be raised for the invalid rules')
+        clear = self._poll(
+            lambda: self._call(self.clear_client, ClearFault.Request(fault_code=OWN_CODE)),
+            f'the clear of {OWN_CODE} to be answered')
+        self.assertTrue(clear.success, clear.message)
+        self.assertEqual(self._direct_status(OWN_CODE), 'CLEARED')
+        for source in (CANDIDATE_SOURCE, OTHER_SOURCE):
+            self._accepted_once(self._failed_report(CANDIDATE_CODE, source=source))
+            self.assertEqual(self._direct_status(CANDIDATE_CODE, source), 'PREFAILED')
+
+        def change_the_record():
+            # Stands for a later write the fault manager did not read first.
+            conn = psycopg2.connect(_database_url())
+            try:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute('UPDATE faults SET last_passed_ns = last_passed_ns + 1 '
+                                'WHERE fault_code = %s AND owner = %s',
+                                (CANDIDATE_CODE, CANDIDATE_SOURCE))
+                    self.assertEqual(cur.rowcount, 1)
+            finally:
+                conn.close()
+
+        response = self._cut_report(CANDIDATE_CODE, CUT_COMMIT_REPLY, source=CANDIDATE_SOURCE,
+                                    before_reconnect=change_the_record)
+        self.assertFalse(response.accepted)
+        self.assertEqual(self._direct_status(CANDIDATE_CODE, CANDIDATE_SOURCE), 'CONFIRMED',
+                         'the server did not commit the confirming report')
+        self.assertEqual(self._direct_status(CANDIDATE_CODE, OTHER_SOURCE), 'PREFAILED')
+
+        proc_output.assertWaitFor(expected_output=_audited_not_announced(CANDIDATE_CODE),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
+        self.assertEqual(self._confirmed_events(CANDIDATE_CODE), [])
+        self._poll(lambda: self._direct_status(OWN_CODE) == 'CONFIRMED',
+                   f'{OWN_CODE} to be raised again for the unannounced confirmation')
 
 
 @launch_testing.post_shutdown_test()
