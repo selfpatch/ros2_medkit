@@ -23,11 +23,9 @@ namespace ros2_medkit_gateway {
 
 namespace fd = ros2_medkit::fault_detection;
 
-TriggerFaultFeed::TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier,
-                                   NodeToEntityFn resolver, EntityTypesFn entity_types)
+TriggerFaultFeed::TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier, FaultOwnerFn resolver)
   : notifier_(notifier)
   , resolver_(std::move(resolver))
-  , entity_types_(std::move(entity_types))
   , subscription_(source.subscribe([this](const fd::FaultEventRecord & event) {
     on_event(event);
   })) {
@@ -37,35 +35,23 @@ TriggerFaultFeed::~TriggerFaultFeed() {
   subscription_.reset();
 }
 
-void TriggerFaultFeed::set_node_to_entity_resolver(NodeToEntityFn resolver) {
+void TriggerFaultFeed::set_fault_owner_resolver(FaultOwnerFn resolver) {
   resolver_ = std::move(resolver);
 }
 
-void TriggerFaultFeed::set_entity_types_resolver(EntityTypesFn entity_types) {
-  entity_types_ = std::move(entity_types);
-}
-
 void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
+  // A record without an owner is in no entity's scope.
+  if (event.fault.reporting_sources.empty() || event.fault.reporting_sources.front().empty()) {
+    return;
+  }
+  const auto & owner = event.fault.reporting_sources.front();
+
   nlohmann::json fault_json = fault_record_to_json(event.fault);
   fault_json["event_type"] = event.event_type;
 
-  // The resolver maps a reporting node to its App. Without a mapping the last path segment is the entity id.
   std::string entity_id;
-  bool node_app = false;
-  if (!event.fault.reporting_sources.empty()) {
-    const auto & source = event.fault.reporting_sources[0];
-    if (resolver_) {
-      entity_id = resolver_(source);
-    }
-    node_app = !entity_id.empty();
-    if (entity_id.empty()) {
-      const auto last_slash = source.rfind('/');
-      entity_id = (last_slash != std::string::npos) ? source.substr(last_slash + 1) : source;
-    }
-  }
-  // No entity: a catch-all match would be unintended.
-  if (entity_id.empty()) {
-    return;
+  if (resolver_) {
+    entity_id = resolver_(owner);
   }
 
   // Both fault_cleared and a heal remove the fault from the active set. The payload "status" tells them apart.
@@ -78,19 +64,9 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
 
   // The leading slash matches the resource_path that parse_resource_uri() gives a trigger.
   const std::string resource_path = "/" + event.fault.fault_code;
-  if (node_app) {
-    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
-    return;
-  }
-  // A bare id names no type: the fault is one change of the entities that hold
-  // the id. For an id no entity holds, or with no lookup, the change names no
-  // type and is matched by id alone: a trigger restored before discovery lists
-  // its entity fires, whatever the entity's type.
-  std::vector<SovdEntityType> types;
-  if (entity_types_) {
-    types = entity_types_(entity_id);
-  }
-  notifier_.notify_shared_id("faults", std::move(types), entity_id, resource_path, fault_json, change_type);
+  // The entity is informational (triggers match by the "faults" scope function): the owning App, or none.
+  notifier_.notify("faults", entity_id.empty() ? SovdEntityType::UNKNOWN : SovdEntityType::APP, entity_id,
+                   resource_path, fault_json, change_type);
 }
 
 }  // namespace ros2_medkit_gateway

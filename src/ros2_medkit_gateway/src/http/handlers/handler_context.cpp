@@ -261,6 +261,22 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_collection_access_typed(c
 tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::TypedRequest & req,
                                                                    const EntityInfo & entity,
                                                                    const std::string & collection) {
+  return validate_lock_access(req, entity.sovd_type(), entity.id, collection);
+}
+
+tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::TypedRequest & req,
+                                                                   const std::string & entity_id,
+                                                                   const std::string & collection) {
+  // Of the entities that hold this id, the first in the cache's order stands
+  // for them: for the shared collections check_lock_access() checks them all.
+  const auto types = services_.entity_cache().entity_types_of(entity_id);
+  return validate_lock_access(req, types.empty() ? SovdEntityType::APP : types.front(), entity_id, collection);
+}
+
+tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::TypedRequest & req,
+                                                                   SovdEntityType entity_type,
+                                                                   const std::string & entity_id,
+                                                                   const std::string & collection) {
   // Phase 1: If locking disabled, allow all access.
   auto * lock_mgr = services_.lock_manager();
   if (!lock_mgr) {
@@ -274,7 +290,7 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
   std::string client_id = client_id_opt.value_or(std::string{});
 
   // Phase 3: Check lock access.
-  const auto result = check_lock_access(entity.sovd_type(), entity.id, client_id, collection);
+  const auto result = check_lock_access(entity_type, entity_id, client_id, collection);
   if (result.allowed) {
     return {};
   }
@@ -285,11 +301,11 @@ tl::expected<void, ErrorInfo> HandlerContext::validate_lock_access(const http::T
   if (result.denied_code == "lock-required") {
     err.code = ERR_INVALID_REQUEST;
     err.params = json{{"details", "A lock must be held to modify this resource collection"},
-                      {"entity_id", entity.id},
+                      {"entity_id", entity_id},
                       {"collection", collection}};
   } else {
     err.code = ERR_LOCK_BROKEN;
-    err.params = json{{"entity_id", entity.id}, {"collection", collection}};
+    err.params = json{{"entity_id", entity_id}, {"collection", collection}};
     if (!result.denied_by_lock_id.empty()) {
       err.params["lock_id"] = result.denied_by_lock_id;
     }
