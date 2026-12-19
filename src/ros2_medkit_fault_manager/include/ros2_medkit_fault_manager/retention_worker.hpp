@@ -192,6 +192,8 @@ class RetentionWorker {
   std::mutex journal_mutex_;
   std::mutex isolation_mutex_;
   std::mutex journal_owner_mutex_;
+  std::condition_variable journal_owner_cv_;
+  bool journal_owner_loading_{false};
   bool journal_owner_initialized_{false};
   std::string journal_owner_id_;
   std::unordered_map<std::string, RosbagFileInfo> unconfirmed_unstored_;  ///< Under journal_mutex_

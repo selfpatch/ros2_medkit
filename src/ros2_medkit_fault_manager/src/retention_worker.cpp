@@ -2139,11 +2139,32 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
 }
 
 const std::string & RetentionWorker::journal_owner_id() {
-  std::lock_guard<std::mutex> lock(journal_owner_mutex_);
-  if (!journal_owner_initialized_) {
-    journal_owner_id_ = journal_owner(*storage_);
-    journal_owner_initialized_ = true;
+  std::unique_lock<std::mutex> lock(journal_owner_mutex_);
+  journal_owner_cv_.wait(lock, [this]() { return journal_owner_initialized_ || !journal_owner_loading_; });
+  if (journal_owner_initialized_) {
+    return journal_owner_id_;
   }
+  journal_owner_loading_ = true;
+  lock.unlock();
+  std::string owner;
+  try {
+    // Storage implementations may acquire their own mutex before returning.
+    // Do not hold the owner mutex across that call: another storage path can
+    // already hold its mutex when it asks for the cached owner.
+    owner = journal_owner(*storage_);
+  } catch (...) {
+    lock.lock();
+    journal_owner_loading_ = false;
+    lock.unlock();
+    journal_owner_cv_.notify_all();
+    throw;
+  }
+  lock.lock();
+  journal_owner_id_.swap(owner);
+  journal_owner_initialized_ = true;
+  journal_owner_loading_ = false;
+  lock.unlock();
+  journal_owner_cv_.notify_all();
   return journal_owner_id_;
 }
 
