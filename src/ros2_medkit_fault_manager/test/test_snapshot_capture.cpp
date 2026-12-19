@@ -26,6 +26,7 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 #include "ros2_medkit_fault_manager/snapshot_capture.hpp"
 #include "ros2_medkit_msgs/msg/fault.hpp"
@@ -391,12 +392,11 @@ void capture_flow_reading(const rclcpp::Node::SharedPtr & node, InMemoryFaultSto
   config.timeout_sec = 5.0;
   config.fault_specific["PLC_FLOW_LOW"] = {"/plc/flow"};
   SnapshotCapture capture(node.get(), &storage, config);
-  const auto start = std::chrono::steady_clock::now();
-  while (node->count_publishers("/plc/flow") == 0 &&
-         std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_GT(node->count_publishers("/plc/flow"), 0u);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&node]() {
+        return node->count_publishers("/plc/flow") > 0;
+      },
+      std::chrono::seconds(5), std::chrono::milliseconds(20)));
   capture.capture(record);
 }
 
