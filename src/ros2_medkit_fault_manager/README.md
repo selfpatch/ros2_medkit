@@ -125,8 +125,8 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 - **Persistent storage**: SQLite (default) or PostgreSQL backend ensures faults survive node restarts
 - **Debounce filtering** (optional): AUTOSAR DEM-style counter-based fault confirmation with per-entity and per-fault_code threshold overrides
 - **Snapshot capture**: Captures topic data when faults are confirmed for debugging (the value snapshots are deleted when the fault is cleared, unless `snapshots.retain_on_clear` is set)
-- **Near-miss series**: Appends one entry per FAILED report that moved the debounce counter without confirming, bounded per fault code and retained when the fault is cleared
-- **Freeze-frame retention**: One compact JSON freeze-frame per fault code, retained across `clear_fault` (see below)
+- **Near-miss series**: Appends one entry per FAILED report that moved the debounce counter without confirming, bounded per fault record and retained when the fault is cleared
+- **Freeze-frame retention**: One compact JSON freeze-frame per fault record, retained across `clear_fault` (see below)
 - **Fault correlation** (optional): Root cause analysis with symptom muting and auto-clear
 - **Tamper-evident audit log** (optional): Append-only, hash-chained record of fault state transitions for verifiable history
 
@@ -144,13 +144,13 @@ ros2 service call /fault_manager/clear_fault ros2_medkit_msgs/srv/ClearFault \
 | `report_fault_queue_depth`      | int    | `100`                              | Requests `~/report_fault` holds until read (1-65536, read-only); past it they are dropped without an answer |
 | `entity_thresholds.config_file` | string | `""`                               | Path to YAML file with per-entity debounce threshold overrides                  |
 | `fault_thresholds.config_file`  | string | `""`                               | Path to YAML file with per-fault_code debounce threshold overrides, applied on top of the entity ones |
-| `near_miss.max_per_fault`       | int    | `200`                              | Near-miss entries retained per fault code, oldest evicted first (0 = unlimited) |
+| `near_miss.max_per_fault`       | int    | `200`                              | Near-miss entries retained per fault record, oldest evicted first (0 = unlimited) |
 
 ### Snapshot Parameters
 
 Snapshots capture topic data when faults are confirmed for post-mortem debugging.
 
-Each confirm also writes a **freeze-frame**: a single compact JSON object mapping every captured topic to its value at confirmation time, keyed by fault code. It differs from per-topic snapshots in two ways: snapshots are deleted when the fault is cleared, while the freeze-frame is retained across `clear_fault` (once the snapshots are gone, `~/get_fault` serves the retained frame so the confirmed-state record stays available after acknowledgement); and a re-confirm that captures nothing (e.g. source publishers down) never overwrites an existing non-empty frame. A fault code with no configured capture set gets no freeze-frame row; a configured capture that samples nothing on its first run records an empty `{}` frame. Freeze-frame storage is bounded by the number of distinct fault codes (one row per code, replaced in place) and rows are never evicted.
+Each confirm also writes a **freeze-frame**: a single compact JSON object mapping every captured topic to its value at confirmation time, keyed by fault record (fault code and owner). It differs from per-topic snapshots in two ways: snapshots are deleted when the fault is cleared, while the freeze-frame is retained across `clear_fault` (once the snapshots are gone, `~/get_fault` serves the retained frame so the confirmed-state record stays available after acknowledgement); and a re-confirm that captures nothing (e.g. source publishers down) never overwrites an existing non-empty frame. A fault code with no configured capture set gets no freeze-frame row; a configured capture that samples nothing on its first run records an empty `{}` frame. Freeze-frame storage is bounded by the number of distinct fault records (one row per record, replaced in place) and rows are never evicted.
 
 Under a fault storm, captures are bounded by a worker pool (`capture_pool_size`) draining a bounded queue (`capture_queue_depth`). A free worker runs the waiting capture with the highest retention priority, oldest first among equals; a full queue drops the capture with the lowest priority, the new one included, and `capture_queue_full_policy` decides among equal priorities. Each drop logs one WARN with the fault code and the priority. Without valid retention rules every priority is 0: oldest first, and the policy alone decides the drop. The pool is shared and is created when snapshots **or** rosbag is enabled, so these parameters bound both. `capture_pool_size` parallelizes freeze-frame snapshot capture only - rosbag stays single-writer regardless of pool size, and correlated faults confirming inside one post-roll window share a single recording.
 
@@ -432,11 +432,11 @@ retained snapshots, because it records the most recent confirmation while the sn
 to earlier ones. `~/get_snapshots` returns one entry per topic and serves the newest capture of
 that topic, whichever storage backend is in use.
 
-The bound is **per fault code, not per database**. Fault codes are unbounded in cardinality, so a
-reporter emitting a stream of distinct codes still grows the table; the bound caps what any single
-code costs, not the total.
+The bound is **per fault record, not per database**. Fault codes and sources are unbounded in
+cardinality, so a reporter emitting a stream of distinct codes, or a `per_source` code reported by
+many sources, still grows the table; the bound caps what any single record costs, not the total.
 
-Retention is **bounded per fault code** by `near_miss.max_per_fault` (default 200), evicting the
+Retention is **bounded per fault record** by `near_miss.max_per_fault` (default 200), evicting the
 **oldest** entries first. That is the same direction as `snapshots.max_per_fault` and the rosbag
 cap, and for the same reason: a series frozen at boot says nothing about whether the rate is
 changing, and the evidence a technician wants is the evidence from the fault happening now. Set it

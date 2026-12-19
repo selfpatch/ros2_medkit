@@ -8,9 +8,9 @@
 # false, built-in false), on_healed (keep or delete, built-in keep), on_cleared (keep or delete,
 # built-in: the clear default below) and max_age_sec (keys active, healed, cleared; seconds, built-in
 # 0 = no limit; each key falls through on its own, an explicit 0 wins).
-# max_bags is the number of recordings kept per fault code, 0 = no cap. Over the cap the oldest
+# max_bags is the number of recordings kept per fault record, 0 = no cap. Over the cap the oldest
 # recording goes; with keep_first and a max_bags of 2 or more the first recording stays and the
-# second oldest goes. "First" is the oldest recording of the fault code still stored. keep_first
+# second oldest goes. "First" is the oldest recording of the fault record still stored. keep_first
 # with a max_bags below 2 is ignored with a warning.
 # on_healed and on_cleared run when the fault becomes HEALED or CLEARED. HEALED needs
 # healing_enabled: true. Without on_cleared a clear deletes the fault's recordings when
