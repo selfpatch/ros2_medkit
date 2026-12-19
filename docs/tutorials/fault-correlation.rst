@@ -395,6 +395,7 @@ Response always includes:
        {
          "fault_code": "MOTOR_COMM_001",
          "root_cause_code": "ESTOP_001",
+         "root_cause_source_id": "/safety/estop_monitor",
          "rule_id": "estop_cascade",
          "delay_ms": 150,
          "source_id": "/powertrain/motor_controller"

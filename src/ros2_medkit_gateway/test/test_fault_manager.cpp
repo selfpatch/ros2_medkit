@@ -877,6 +877,7 @@ TEST_F(FaultManagerTest, MutedFaultEntriesNameTheRecordTheyDescribe) {
         ros2_medkit_msgs::msg::MutedFaultInfo muted;
         muted.fault_code = "SHARED_SYMPTOM";
         muted.root_cause_code = "ROOT";
+        muted.root_cause_source_id = "app_a";
         muted.rule_id = "cascade";
         muted.delay_ms = 150;
         muted.source_id = "app_b";
@@ -898,6 +899,8 @@ TEST_F(FaultManagerTest, MutedFaultEntriesNameTheRecordTheyDescribe) {
   const auto & entry = result.data["muted_faults"][0];
   EXPECT_EQ(entry["fault_code"], "SHARED_SYMPTOM");
   EXPECT_EQ(entry["root_cause_code"], "ROOT");
+  ASSERT_TRUE(entry.contains("root_cause_source_id")) << "the root cause is a record too";
+  EXPECT_EQ(entry["root_cause_source_id"], "app_a");
   ASSERT_TRUE(entry.contains("source_id")) << "a muted entry must name the record's owner";
   EXPECT_EQ(entry["source_id"], "app_b");
 }

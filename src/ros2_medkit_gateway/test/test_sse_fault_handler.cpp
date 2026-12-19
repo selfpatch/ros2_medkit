@@ -501,6 +501,7 @@ TEST_F(SSEFaultHandlerTest, AnotherOwnersEventsDoNotSupersedeARecordsLastUpdate)
   handler_->handle_stream(req, res);  // cursor open, never drained while the buffer fills
 
   auto owned_by = [](FaultEvent event, const std::string & owner) {
+    event.fault.owner = owner;
     event.fault.reporting_sources = {owner};
     return event;
   };
@@ -525,6 +526,40 @@ TEST_F(SSEFaultHandlerTest, AnotherOwnersEventsDoNotSupersedeARecordsLastUpdate)
     }
   }
   EXPECT_EQ(owner_a_updates, 1) << "owner_a's last update was coalesced away by owner_b's events of the same code";
+
+  release_stream(res);
+}
+
+TEST_F(SSEFaultHandlerTest, ASharedRecordsUpdatesSupersedeEachOtherWhateverSourceReportedThem) {
+  // A shared record (owner "*") is one record however many sources report it.
+  // Its newer update supersedes an older one even when a different source
+  // reported it, so the key is the owner, not the first reporting source.
+  auto req = make_stream_request("127.0.0.1");
+  httplib::Response res;
+  handler_->handle_stream(req, res);  // cursor open, never drained while the buffer fills
+
+  auto shared_from = [](FaultEvent event, const std::string & source) {
+    event.fault.owner = "*";
+    event.fault.reporting_sources = {source};
+    return event;
+  };
+  enqueue_event(shared_from(make_fault_event(FaultEvent::EVENT_CONFIRMED, "SHARED", 1), "/source_a"));
+  enqueue_event(shared_from(make_fault_event(FaultEvent::EVENT_UPDATED, "SHARED", 2), "/source_a"));
+  for (int i = 1; i <= 149; ++i) {
+    enqueue_event(shared_from(make_fault_event(FaultEvent::EVENT_UPDATED, "SHARED", 100 + i), "/source_b"));
+  }
+
+  EXPECT_GT(handler_->coalesced_events(), 0u);
+  EXPECT_EQ(handler_->dropped_events(), 0u);
+
+  auto output = read_stream_once(res, 100);
+  for (auto pos = output.find("event: "); pos != std::string::npos; pos = output.find("event: ", pos + 1)) {
+    auto payload = parse_sse_payload(output.substr(pos));
+    if (payload["event_type"] == "fault_updated") {
+      EXPECT_NE(payload["timestamp"].get<double>(), 2.0)
+          << "the shared record's update from /source_a outlived a newer update of the same record";
+    }
+  }
 
   release_stream(res);
 }

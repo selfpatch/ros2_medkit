@@ -468,7 +468,9 @@ class PluginClearOwnerTest : public ::testing::Test {
     const std::string plugin_name = raw->name();
     auto * pmgr = node_->get_plugin_manager();
     pmgr->add_plugin(std::move(plugin));
-    pmgr->register_entity_ownership(plugin_name, {{ros2_medkit_gateway::SovdEntityType::COMPONENT, kComponent}, {ros2_medkit_gateway::SovdEntityType::APP, kHostedApp}, {ros2_medkit_gateway::SovdEntityType::APP, kOtherApp}});
+    pmgr->register_entity_ownership(plugin_name, {{ros2_medkit_gateway::SovdEntityType::COMPONENT, kComponent},
+                                                  {ros2_medkit_gateway::SovdEntityType::APP, kHostedApp},
+                                                  {ros2_medkit_gateway::SovdEntityType::APP, kOtherApp}});
     return raw;
   }
 

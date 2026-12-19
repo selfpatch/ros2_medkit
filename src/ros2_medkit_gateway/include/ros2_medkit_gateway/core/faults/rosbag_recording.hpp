@@ -62,16 +62,6 @@ enum class RecordingScope {
   kUnavailable,
 };
 
-/// Whether a recording attached to @p fault_codes downloads under an entity whose fault sources are
-/// @p scope. In scope when the scope holds the fault manager's FQN, or when an attached fault passes the
-/// list's rule (fault_reported_by_any()) or the fault route's rule (fault_in_source_scope()): every URL
-/// the list or a fault route shows downloads, and nothing else. Every rosbag route uses it.
-/// With @p in_scope_codes, every code is checked and each one that puts the recording in scope is appended
-/// there: every code when the scope holds the fault manager's FQN.
-RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
-                               const std::set<std::string> & scope,
-                               std::vector<std::string> * in_scope_codes = nullptr);
-
 /// Key of the ids of the recordings a listing left out although their rows are stored.
 inline constexpr const char * kUnavailableRecordingIds = "unavailable_recording_ids";
 
@@ -85,7 +75,7 @@ FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<
 std::vector<std::string> unavailable_recordings(const FaultResult & listed);
 
 enum class RecordingLookupStatus {
-  /// The recording exists and recording_scope() puts it in the entity's scope.
+  /// The recording exists and attached_recording_scope() puts it in the entity's scope.
   kFound,
   /// The fault manager answered and holds no recording with this id.
   kNotFound,
@@ -119,8 +109,7 @@ std::vector<AttachedRecord> attached_records(const nlohmann::json & rosbag);
 /// owner matches every record of its code. With @p in_scope_codes, every record is
 /// checked and the code of each one in scope is appended there once.
 bool attached_record_in_scope(const std::vector<AttachedRecord> & records, const nlohmann::json & faults,
-                              const std::set<std::string> & scope,
-                              std::vector<std::string> * in_scope_codes = nullptr);
+                              const std::set<std::string> & scope, std::vector<std::string> * in_scope_codes = nullptr);
 
 /// Whether the recording a GetRosbag answer @p rosbag describes is in the scope of an entity whose
 /// fault sources are @p scope: the scope holds the fault manager's FQN, or one of the records it is
