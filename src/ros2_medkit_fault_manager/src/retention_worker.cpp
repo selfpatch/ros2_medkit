@@ -2139,9 +2139,11 @@ RetentionWorker::UnstoredRemoval RetentionWorker::discard_unstored_recording(con
 }
 
 const std::string & RetentionWorker::journal_owner_id() {
-  std::call_once(journal_owner_once_, [this]() {
+  std::lock_guard<std::mutex> lock(journal_owner_mutex_);
+  if (!journal_owner_initialized_) {
     journal_owner_id_ = journal_owner(*storage_);
-  });
+    journal_owner_initialized_ = true;
+  }
   return journal_owner_id_;
 }
 

@@ -52,6 +52,8 @@ def generate_test_description():
     launch_description, context = create_test_launch(
         demo_nodes=['temp_sensor', 'rpm_sensor', 'lidar_sensor'],
         fault_manager=False,
+        # A reconnect can overlap with the server closing earlier SSE streams.
+        gateway_params={'sse.max_clients': 8, 'server.http_thread_pool_size': 16},
     )
     gateway_triggers_off = create_gateway_node(
         name='gateway_triggers_off',

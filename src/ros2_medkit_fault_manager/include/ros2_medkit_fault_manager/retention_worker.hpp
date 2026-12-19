@@ -191,7 +191,8 @@ class RetentionWorker {
   bool capture_root_authoritative_{true};
   std::mutex journal_mutex_;
   std::mutex isolation_mutex_;
-  std::once_flag journal_owner_once_;
+  std::mutex journal_owner_mutex_;
+  bool journal_owner_initialized_{false};
   std::string journal_owner_id_;
   std::unordered_map<std::string, RosbagFileInfo> unconfirmed_unstored_;  ///< Under journal_mutex_
   std::mutex retry_batch_mutex_;
