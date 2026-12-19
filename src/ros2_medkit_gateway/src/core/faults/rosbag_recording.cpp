@@ -197,6 +197,84 @@ std::optional<std::string> recording_file_path(const std::string & recording_pat
   return file_path.string();
 }
 
+std::vector<AttachedRecord> attached_records(const nlohmann::json & rosbag) {
+  std::vector<AttachedRecord> records;
+  const auto codes = rosbag.find("fault_codes");
+  if (codes == rosbag.end() || !codes->is_array()) {
+    return records;
+  }
+  // `owners` runs parallel to `fault_codes`. A fault manager that predates owners
+  // sends none, and every record it holds is shared, so the code alone names it.
+  const auto owners = rosbag.find("owners");
+  const bool has_owners = owners != rosbag.end() && owners->is_array() && owners->size() == codes->size();
+  records.reserve(codes->size());
+  for (std::size_t i = 0; i < codes->size(); ++i) {
+    const auto & code = (*codes)[i];
+    if (!code.is_string()) {
+      continue;
+    }
+    std::string owner;
+    if (has_owners && (*owners)[i].is_string()) {
+      owner = (*owners)[i].get<std::string>();
+    }
+    records.push_back(AttachedRecord{code.get<std::string>(), std::move(owner)});
+  }
+  return records;
+}
+
+bool attached_record_in_scope(const std::vector<AttachedRecord> & records, const nlohmann::json & faults,
+                              const std::set<std::string> & scope, std::vector<std::string> * in_scope_codes) {
+  if (!faults.is_array()) {
+    return false;
+  }
+  bool found = false;
+  for (const auto & fault : faults) {
+    if (!fault.is_object() || !fault_in_source_scope(fault, scope)) {
+      continue;
+    }
+    const std::string code = fault.value("fault_code", std::string{});
+    const std::string owner = stored_owner(fault);
+    if (std::any_of(records.begin(), records.end(), [&](const AttachedRecord & record) {
+          return record.fault_code == code && (record.owner.empty() || record.owner == owner);
+        })) {
+      if (in_scope_codes == nullptr) {
+        return true;
+      }
+      found = true;
+      if (std::find(in_scope_codes->begin(), in_scope_codes->end(), code) == in_scope_codes->end()) {
+        in_scope_codes->push_back(code);
+      }
+    }
+  }
+  return found;
+}
+
+RecordingScope attached_recording_scope(FaultManager & fault_manager, const nlohmann::json & rosbag,
+                                        const std::set<std::string> & scope,
+                                        std::vector<std::string> * in_scope_codes) {
+  const auto records = attached_records(rosbag);
+  if (scope_holds_fault_manager(fault_manager, scope)) {
+    if (in_scope_codes != nullptr) {
+      for (const auto & record : records) {
+        if (std::find(in_scope_codes->begin(), in_scope_codes->end(), record.fault_code) == in_scope_codes->end()) {
+          in_scope_codes->push_back(record.fault_code);
+        }
+      }
+    }
+    return RecordingScope::kInScope;
+  }
+  // Every status and muted records: a recording outlives its record's active state.
+  const auto held = fault_manager.list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
+                                              /*include_cleared=*/true, /*include_healed=*/true,
+                                              /*include_muted=*/true);
+  if (!held.success) {
+    return RecordingScope::kUnavailable;
+  }
+  return attached_record_in_scope(records, held.data.value("faults", nlohmann::json::array()), scope, in_scope_codes)
+             ? RecordingScope::kInScope
+             : RecordingScope::kNotInScope;
+}
+
 RecordingLookup find_recording(FaultManager & fault_manager, const std::string & recording_id,
                                const std::vector<std::string> & source_filters, bool all_scope_codes) {
   RecordingLookup lookup;
@@ -219,16 +297,11 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
       return lookup;
     }
 
+    // The recording is the entity's when one of the records it is attached to is in scope.
+    // Every status and muted records: a recording outlives its record's active state.
     const std::set<std::string> scope(source_filters.begin(), source_filters.end());
-    std::vector<std::string> codes;
-    if (rosbag.data.contains("fault_codes") && rosbag.data["fault_codes"].is_array()) {
-      for (const auto & code : rosbag.data["fault_codes"]) {
-        if (code.is_string()) {
-          codes.push_back(code.get<std::string>());
-        }
-      }
-    }
-    switch (recording_scope(fault_manager, codes, scope, all_scope_codes ? &lookup.scope_fault_codes : nullptr)) {
+    switch (attached_recording_scope(fault_manager, rosbag.data, scope,
+                                     all_scope_codes ? &lookup.scope_fault_codes : nullptr)) {
       case RecordingScope::kInScope:
         break;
       case RecordingScope::kNotInScope:
