@@ -24,7 +24,6 @@ the fault manager.
 
 import json
 import threading
-import time
 import unittest
 
 import launch_testing
@@ -38,6 +37,7 @@ from ros2_medkit_msgs.srv import ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, API_BASE_PATH, FAULT_TIMEOUT
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import create_test_launch
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 LIDAR_FQN = '/perception/lidar/lidar_sensor'
 
@@ -254,13 +254,13 @@ class TestTriggersFaults(GatewayTestCase):
         state, stop, _ = self._open_stream(self._events_url(trig))
         self.addCleanup(stop.set)
         code = f'TRIGGER_STREAM_PROBE_{trig["id"]}'
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        delivered = False
-        while time.monotonic() < deadline and not delivered:
+
+        def probe_delivered():
             self._report(code)
-            delivered = any(e.get('payload', {}).get('fault_code') == code
-                            for e in list(state['events']))
-            time.sleep(0.5)
+            return any(e.get('payload', {}).get('fault_code') == code
+                       for e in list(state['events']))
+
+        delivered = wait_until(probe_delivered, timeout=FAULT_TIMEOUT, interval=0.5, scale=False)
 
         self.assertIsNone(state['error'], f'event stream failed: {state["error"]}')
         self.assertIsNotNone(state['headers'], 'event stream never answered')
@@ -277,9 +277,8 @@ class TestTriggersFaults(GatewayTestCase):
         state, stop, _ = self._open_stream(self._events_url(trig))
         self.addCleanup(stop.set)
         self._report(f'TRIGGER_HEADERS_PROBE_{trig["id"]}')
-        deadline = time.monotonic() + FAULT_TIMEOUT
-        while state['headers'] is None and state['error'] is None and time.monotonic() < deadline:
-            time.sleep(0.2)
+        wait_until(lambda: state['headers'] is not None or state['error'] is not None,
+                   timeout=FAULT_TIMEOUT, interval=0.2, scale=False)
 
         self.assertIsNone(state['error'], f'event stream failed: {state["error"]}')
         self.assertIsNotNone(state['headers'], 'event stream never answered')

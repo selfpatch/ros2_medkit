@@ -25,6 +25,7 @@ from ros2_medkit_msgs.srv import ClearFault, ListFaults, ReportFault
 
 from ros2_medkit_test_utils.constants import API_BASE_PATH
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.service_round_trip import answer_once_each, call_until_answered
 
 TIMEOUT_SEC = 60.0
@@ -78,15 +79,20 @@ def detail_frames(port, entity_path, code):
 def wait_frames(port, entity_path, code, entities, *, ready=lambda frame: True,
                 timeout=TIMEOUT_SEC):
     """Poll until the detail serves a frame of each of ``entities`` that is ``ready``."""
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        last = detail_frames(port, entity_path, code)
+    seen = {}
+
+    def frames_ready():
+        last = seen['last'] = detail_frames(port, entity_path, code)
         if last and all(e in last['frames'] and ready(last['frames'][e]) for e in entities):
             return last
-        time.sleep(0.2)
+        return None
+
+    found = wait_until(frames_ready, timeout=timeout, interval=0.2)
+    if found:
+        return found
     raise AssertionError(
-        f'{entity_path}/faults/{code} on port {port}: no frames of {entities}; last {last}')
+        f'{entity_path}/faults/{code} on port {port}: no frames of {entities}; '
+        f'last {seen.get("last")}')
 
 
 def captured_at(frame):
@@ -153,10 +159,7 @@ class FaultManagerCalls:
             self.sentinels += 1
             code = f'{prefix}_{self.sentinels}'
             self.report(code, app)
-            wait_until = time.monotonic() + 5.0
-            while time.monotonic() < wait_until:
-                found = detail_frames(port, f'apps/{app}', code)
-                if found and app in found['frames']:
-                    return
-                time.sleep(0.2)
+            if wait_until(lambda: app in (detail_frames(port, f'apps/{app}', code) or {})
+                          .get('frames', {}), timeout=5.0, interval=0.2):
+                return
         raise AssertionError(f'no {prefix} code was framed on port {port}')

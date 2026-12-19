@@ -33,7 +33,6 @@ which this process creates, so they all belong to its app.
 import os
 import tempfile
 import threading
-import time
 import unittest
 
 from launch import LaunchDescription
@@ -52,6 +51,7 @@ from ros2_medkit_test_utils.launch_helpers import (
     create_fault_manager_node,
     create_gateway_node,
 )
+from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.service_round_trip import answer_once_each
 
 from std_msgs.msg import Float32
@@ -110,6 +110,11 @@ def generate_test_description():
     return (
         LaunchDescription([
             gateway,
+            # The order is the point, not a readiness guess: the fault manager
+            # resolves an explicit topic's type only in its first 10 s, so the
+            # test's SIGNAL_TOPIC publisher has to exist first. setUpClass
+            # checks that it subscribed.
+            # nosemgrep: medkit-test-timer-action-start-delay -- publisher first, see above
             TimerAction(period=2.0, actions=[fault_manager]),
             launch_testing.actions.ReadyToTest(),
         ]),
@@ -144,6 +149,13 @@ class TestRosbagListFaultStates(GatewayTestCase):
         answer_once_each(
             cls._owner, (cls._report_client, cls._clear_client), FAULT_TIMEOUT, spin=False)
 
+        def fault_manager_subscribed():
+            return any(info.node_name == 'fault_manager'
+                       for info in cls._owner.get_subscriptions_info_by_topic(SIGNAL_TOPIC))
+
+        wait_until(fault_manager_subscribed, timeout=FAULT_TIMEOUT, scale=False,
+                   message=f'the fault manager never subscribed to {SIGNAL_TOPIC}')
+
     @classmethod
     def tearDownClass(cls):
         cls._executor.shutdown()
@@ -165,9 +177,7 @@ class TestRosbagListFaultStates(GatewayTestCase):
     @staticmethod
     def _call(client, request, answer_within):
         future = client.call_async(request)
-        deadline = time.monotonic() + answer_within
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        wait_until(future.done, timeout=answer_within, interval=0.02)
         return future.result() if future.done() else None
 
     def _report(self, code, times=1, passed=False):
@@ -194,12 +204,15 @@ class TestRosbagListFaultStates(GatewayTestCase):
                 for code in item.get('x-medkit', {}).get('fault_codes', [])}
 
     def _wait_for_bags(self, codes):
-        deadline = time.monotonic() + ROSBAG_TIMEOUT
-        while time.monotonic() < deadline:
-            listed = self._bag_codes()
-            if codes <= listed:
-                return
-            time.sleep(0.5)
+        listed = set()
+
+        def all_listed():
+            listed.clear()
+            listed.update(self._bag_codes())
+            return codes <= listed
+
+        if wait_until(all_listed, timeout=ROSBAG_TIMEOUT, interval=0.5, scale=False):
+            return
         self.fail(f'bags of {sorted(codes - listed)} never listed; listed {sorted(listed)}')
 
     # @verifies REQ_INTEROP_072

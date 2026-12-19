@@ -52,6 +52,7 @@
 #include <variant>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/app.hpp"
 #include "ros2_medkit_gateway/core/discovery/models/component.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -482,14 +483,11 @@ class PluginClearOwnerTest : public ::testing::Test {
 
   bool wait_for_store(std::chrono::milliseconds timeout = 5s) {
     auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (probe->service_is_ready()) {
-        return true;
-      }
-      std::this_thread::sleep_for(20ms);
-    }
-    return false;
+    return medkit_test::wait_until(
+        [&] {
+          return probe->service_is_ready();
+        },
+        timeout, 20ms);
   }
 
   std::vector<std::pair<std::string, std::string>> cleared_snapshot() {
@@ -721,11 +719,12 @@ TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerCannotBeRea
   // call below fails on the read and not on a race with the service teardown.
   list_srv_.reset();
   auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
-  const auto deadline = std::chrono::steady_clock::now() + 5s;
-  while (probe->service_is_ready() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(20ms);
-  }
-  ASSERT_FALSE(probe->service_is_ready()) << "ListFaults is still discoverable";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return !probe->service_is_ready();
+      },
+      5s, 20ms))
+      << "ListFaults is still discoverable";
 
   RoutedRequest req(component_fault_path(), kComponentFaultPattern);
   ASSERT_TRUE(req.matched());

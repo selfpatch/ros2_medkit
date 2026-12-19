@@ -46,7 +46,7 @@ import unittest
 import uuid
 
 from launch import LaunchDescription
-from launch.actions import ExecuteProcess, RegisterEventHandler, TimerAction
+from launch.actions import ExecuteProcess, RegisterEventHandler
 from launch.event_handlers import OnProcessExit
 import launch_ros.actions
 import launch_testing
@@ -66,6 +66,7 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.launch_helpers import create_gateway_node
+from ros2_medkit_test_utils.ros_graph import wait_until
 
 PORT_PRIMARY = get_test_port(0)
 PORT_RESTARTED = get_test_port(1)
@@ -189,14 +190,10 @@ def generate_test_description():
                 OnProcessExit(target_action=owner_gate,
                               on_exit=[_app_node(RESTARTED_DOMAIN, OWNER_NAMESPACE)]),
             ),
-            TimerAction(
-                period=2.0,
-                actions=[
-                    _app_node(PRIMARY_DOMAIN, '/'),
-                    _app_node(PRIMARY_DOMAIN, OWNER_NAMESPACE),
-                    launch_testing.actions.ReadyToTest(),
-                ],
-            ),
+            # setUpClass waits until the primary gateway serves both apps.
+            _app_node(PRIMARY_DOMAIN, '/'),
+            _app_node(PRIMARY_DOMAIN, OWNER_NAMESPACE),
+            launch_testing.actions.ReadyToTest(),
         ]),
         {'primary': primary, 'restarted': restarted},
     )
@@ -216,18 +213,21 @@ def _open_gate(path):
         gate.write('open')
 
 
-def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC):
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
+def _poll(predicate, *, what, timeout=DISCOVERY_TIMEOUT_SEC, interval=0.3):
+    seen = {'last': None}
+
+    def holds():
         try:
-            last = predicate()
-            if last:
-                return last
+            seen['last'] = predicate()
         except requests.exceptions.RequestException as exc:
-            last = exc
-        time.sleep(0.3)
-    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={last!r}')
+            seen['last'] = exc
+            return None
+        return seen['last']
+
+    found = wait_until(holds, timeout=timeout, interval=interval, scale=False)
+    if found:
+        return found
+    raise AssertionError(f'timed out after {timeout}s waiting for {what}; last={seen["last"]!r}')
 
 
 def _at_least(items, count):
