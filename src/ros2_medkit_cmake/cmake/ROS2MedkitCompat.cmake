@@ -75,18 +75,13 @@ endmacro()
 # ---------------------------------------------------------------------------
 # medkit_find_cpp_httplib()
 # ---------------------------------------------------------------------------
-# Finds cpp-httplib in the [0.14, 0.20) range through a multi-tier fallback chain:
+# Finds cpp-httplib 0.14 or newer through a multi-tier fallback chain:
 #   1. pkg-config (Jazzy/Noble system package)
 #   2. cmake find_package(httplib) (source builds, Pixi)
 #   3. VENDORED_DIR parameter (bundled header-only copy, currently 0.14.3)
 #
 # On Humble/Jammy the system package is 0.10.x (too old); the vendored
 # fallback in ros2_medkit_gateway handles this automatically.
-#
-# On Lyrical/Resolute the system package is 0.26.x which removed the
-# multipart `Request::has_file` / `get_file_value` API used by
-# BulkDataHandlers, so we cap pkg-config at < 0.20 and fall back to the
-# vendored copy until the handler is migrated to the newer API (see #409).
 #
 # Creates a unified alias target `cpp_httplib_target` for consumers.
 # ---------------------------------------------------------------------------
@@ -95,36 +90,20 @@ macro(medkit_find_cpp_httplib)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(cpp_httplib IMPORTED_TARGET cpp-httplib>=0.14)
-    if(cpp_httplib_FOUND AND cpp_httplib_VERSION VERSION_GREATER_EQUAL "0.20")
-      message(STATUS "[MedkitCompat] cpp-httplib: system package ${cpp_httplib_VERSION} removes the multipart Request::has_file API; falling back to vendored 0.14")
-      # `unset` in a macro does not clear caller-scope variables set by
-      # pkg_check_modules, so explicitly mask FOUND to redirect through the
-      # find_package / VENDORED_DIR fallback chain below.
-      set(cpp_httplib_FOUND FALSE)
-    endif()
   endif()
   if(cpp_httplib_FOUND)
     add_library(cpp_httplib_target ALIAS PkgConfig::cpp_httplib)
     message(STATUS "[MedkitCompat] cpp-httplib: using pkg-config (${cpp_httplib_VERSION})")
   else()
     find_package(httplib QUIET)
-    # Cap this tier at [0.14, 0.20) like the pkg-config tier above: a future
-    # distro shipping httplibConfig.cmake for 0.26 would otherwise resolve here
-    # and skip the vendored fallback, even though 0.26 dropped the multipart
-    # Request::has_file API. RHEL 8 (EPEL) ships a config for 0.12, which lacks
-    # API the gateway uses. An unversioned config (deliberate source build) is
-    # trusted and passes through.
+    # RHEL 8 (EPEL) ships a config for 0.12, which lacks API the gateway uses.
+    # An unversioned config (deliberate source build) is trusted.
     set(_mfch_CONFIG_OK OFF)
     if(TARGET httplib::httplib)
-      if(NOT DEFINED httplib_VERSION)
-        set(_mfch_CONFIG_OK ON)
-      elseif(httplib_VERSION VERSION_LESS "0.14")
+      if(DEFINED httplib_VERSION AND httplib_VERSION VERSION_LESS "0.14")
         message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} is older than 0.14; falling back to vendored 0.14")
-      elseif(httplib_VERSION VERSION_LESS "0.20")
-        set(_mfch_CONFIG_OK ON)
       else()
-        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} removes the multipart "
-          "Request::has_file API; falling back to vendored 0.14")
+        set(_mfch_CONFIG_OK ON)
       endif()
     endif()
     if(_mfch_CONFIG_OK)

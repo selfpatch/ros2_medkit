@@ -77,6 +77,12 @@ TEST(TriggerParseResourceUriTest, MultiSegmentResourcePath) {
   EXPECT_EQ(result->resource_path, "/parent/child/value");
 }
 
+TEST(TriggerParseResourceUriTest, DecodesResourcePathLikeTheGateway) {
+  auto result = TriggerHandlers::parse_resource_uri("/api/v1/apps/node1/data/room%201+%u00b0C");
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->resource_path, u8"/room 1+\u00b0C");
+}
+
 TEST(TriggerParseResourceUriTest, InvalidMissingCollection) {
   auto result = TriggerHandlers::parse_resource_uri("/api/v1/apps/node1");
   EXPECT_FALSE(result.has_value());

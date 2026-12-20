@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -293,6 +294,66 @@ TEST_F(RouteRegistryTest, ToRegexPathHealthConvertsCleanly) {
 
   auto paths = registry_.to_openapi_paths();
   EXPECT_TRUE(paths.contains("/health"));
+}
+
+TEST_F(RouteRegistryTest, MultipartUploadPreservesFilesAndTextFields) {
+  using namespace ros2_medkit_gateway::http;
+  MultipartBody received;
+  registry_.multipart_upload<NoContent>(
+      "/upload", [&received](TypedRequest, MultipartBody body) -> Result<std::pair<NoContent, ResponseAttachments>> {
+        received = std::move(body);
+        return std::make_pair(NoContent{}, ResponseAttachments{});
+      });
+
+  httplib::Server server;
+  registry_.register_all(server, "/api/v1");
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread listener([&server]() {
+    server.listen_after_bind();
+  });
+  server.wait_until_ready();
+
+  const std::string file_bytes("abc\0def", 7);
+  const std::string request_body =
+      "--medkit\r\n"
+      "Content-Disposition: form-data; name=\"metadata\"\r\n"
+      "Content-Type: application/json\r\n\r\n"
+      "{\"id\":1}\r\n"
+      "--medkit\r\n"
+      "Content-Disposition: form-data; name=\"file\"; filename=\"data.bin\"\r\n"
+      "Content-Type: application/octet-stream\r\n\r\n" +
+      file_bytes +
+      "\r\n--medkit\r\n"
+      "Content-Disposition: form-data; name=\"description\"\r\n\r\n"
+      "first\r\n"
+      "--medkit\r\n"
+      "Content-Disposition: form-data; name=\"description\"\r\n\r\n"
+      "second\r\n"
+      "--medkit--\r\n";
+  httplib::Client client("127.0.0.1", port);
+  auto response = client.Post("/api/v1/upload", request_body, "multipart/form-data; boundary=medkit");
+  server.stop();
+  listener.join();
+
+  ASSERT_TRUE(response);
+  ASSERT_EQ(response->status, 204);
+  ASSERT_EQ(received.parts.size(), 4u);
+  std::map<std::string, std::vector<ros2_medkit_gateway::http::MultipartPart>> parts;
+  for (const auto & part : received.parts) {
+    parts[part.name].push_back(part);
+  }
+  ASSERT_EQ(parts["file"].size(), 1u);
+  EXPECT_EQ(parts["file"][0].filename, "data.bin");
+  EXPECT_EQ(parts["file"][0].content_type, "application/octet-stream");
+  EXPECT_EQ(parts["file"][0].content, file_bytes);
+  ASSERT_EQ(parts["metadata"].size(), 1u);
+  EXPECT_TRUE(parts["metadata"][0].filename.empty());
+  EXPECT_EQ(parts["metadata"][0].content_type, "application/json");
+  EXPECT_EQ(parts["metadata"][0].content, R"({"id":1})");
+  ASSERT_EQ(parts["description"].size(), 2u);
+  EXPECT_EQ(parts["description"][0].content, "first");
+  EXPECT_EQ(parts["description"][1].content, "second");
 }
 
 // =============================================================================

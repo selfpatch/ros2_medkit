@@ -48,16 +48,12 @@ else()
   set(_gwc_yaml_cpp yaml-cpp)
 endif()
 
-# A host-provided httplib::httplib is used only in [0.14, 0.20): 0.20 removed the multipart API
-# the handlers use, and versions before 0.14 lack API the gateway uses. An unversioned target is
-# trusted.
+# Versions before 0.14 lack API the gateway uses. An unversioned target is trusted.
 if(NOT TARGET cpp_httplib_target)
   add_library(cpp_httplib_target INTERFACE)
   set(_gwc_host_httplib OFF)
   if(TARGET httplib::httplib)
-    if(NOT DEFINED httplib_VERSION)
-      set(_gwc_host_httplib ON)
-    elseif(httplib_VERSION VERSION_GREATER_EQUAL "0.14" AND httplib_VERSION VERSION_LESS "0.20")
+    if(NOT DEFINED httplib_VERSION OR httplib_VERSION VERSION_GREATER_EQUAL "0.14")
       set(_gwc_host_httplib ON)
     endif()
   endif()

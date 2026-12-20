@@ -1076,8 +1076,13 @@ TEST_F(HandlerContextForwardingTest, TypedMultipartWrapperForwardsRemoteEntityUp
 
   auto s = start_fwd_server(reg);
   httplib::Client cli("127.0.0.1", s.port);
-  httplib::MultipartFormDataItems items{{"file", "payload-bytes", "f.bin", "application/octet-stream"}};
-  auto r = cli.Post("/api/v1/components/remote_sensor/bulk-data/cat1", items);
+  const std::string body =
+      "--medkit\r\n"
+      "Content-Disposition: form-data; name=\"file\"; filename=\"f.bin\"\r\n"
+      "Content-Type: application/octet-stream\r\n\r\n"
+      "payload-bytes\r\n"
+      "--medkit--\r\n";
+  auto r = cli.Post("/api/v1/components/remote_sensor/bulk-data/cat1", body, "multipart/form-data; boundary=medkit");
   expect_proxied_peer_unavailable(r);
 }
 
