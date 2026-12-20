@@ -113,6 +113,9 @@ def generate_test_description():
         # Negative threshold: a record confirms on its second FAILED event, and
         # each owner debounces on its own reports.
         fault_manager_params={
+            # test_077 expects no recording: on Lyrical the MCAP writer keeps
+            # an empty bag, so with capture on its bag URL answers 200.
+            'snapshots.rosbag.enabled': False,
             'confirmation_threshold': -2,
             'fault_thresholds.config_file': THRESHOLDS_PATH,
         },
