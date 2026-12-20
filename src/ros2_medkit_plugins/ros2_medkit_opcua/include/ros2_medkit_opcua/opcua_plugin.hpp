@@ -1011,6 +1011,16 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   // on the wire, so one further decision follows any that had a raise behind
   // it. Set on the poll thread, taken on the poll thread.
   std::atomic<bool> comms_lost_raise_since_decision_{false};
+  // The component id this process last raised PLC_COMMS_LOST under. Without a
+  // node map the raise goes under the stand-in id while the PLC is down, and the
+  // first connect renames the component to its nameplate id, so for a per_source
+  // code the record to probe and clear is the one the raise went into, not the
+  // current id. Empty until this process raises; the probe then asks for the
+  // current component id. Poll thread only.
+  std::string comms_lost_raised_under_;
+  // The source the last probe asked for, so the clear that follows its answer
+  // names the same record. Poll thread only.
+  std::string comms_lost_probe_source_;
   // How long a probe may stay outstanding (kDefaultFaultServiceTimeout unless
   // ``fault_service_timeout_ms`` says otherwise).
   std::chrono::milliseconds fault_service_timeout_{kDefaultFaultServiceTimeout};
