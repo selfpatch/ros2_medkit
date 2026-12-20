@@ -47,6 +47,7 @@ using ros2_medkit_gateway::FaultFailure;
 using ros2_medkit_gateway::FaultManager;
 using ros2_medkit_gateway::ResourceChange;
 using ros2_medkit_gateway::ResourceChangeNotifier;
+using ros2_medkit_gateway::SovdEntityType;
 using ros2_medkit_gateway::TriggerFaultSubscriber;
 using ros2_medkit_msgs::srv::ClearFault;
 using ros2_medkit_msgs::srv::GetFault;
@@ -645,6 +646,53 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsFaultNoAppOwns) {
   auto change = change_future.get();
   EXPECT_EQ(change.entity_id, "");
   EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::CREATED);
+
+  stop_spinning();
+  notifier.unsubscribe(subscription_id);
+}
+
+TEST_F(FaultManagerTest, TriggerFaultSubscriberSendsFaultUnderSharedIdAsOneChangeOfItsHolders) {
+  // An owner no app owns that is an entity id: one change listing the types
+  // that hold it, so each holder's plugin filter gets the fault.
+  node_ = std::make_shared<rclcpp::Node>("test_trigger_shared_owner",
+                                         rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
+  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+  executor_->add_node(node_);
+
+  ResourceChangeNotifier notifier;
+  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  subscriber.set_fault_owner_resolver([](const std::string & /*owner*/) -> std::string {
+    return "";
+  });
+  subscriber.set_entity_types_resolver([](const std::string & id) {
+    return id == "temp_sensor" ? std::vector<SovdEntityType>{SovdEntityType::COMPONENT, SovdEntityType::APP}
+                               : std::vector<SovdEntityType>{};
+  });
+
+  auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
+
+  std::promise<ResourceChange> change_promise;
+  auto change_future = change_promise.get_future();
+  auto subscription_id =
+      notifier.subscribe({"faults", "", "/SHARED_FAULT"}, [&change_promise](const ResourceChange & c) {
+        change_promise.set_value(c);
+      });
+
+  ASSERT_TRUE(wait_for_subscription_count("/fault_manager/events", 1u));
+  start_spinning();
+
+  ros2_medkit_msgs::msg::FaultEvent event;
+  event.event_type = "fault_confirmed";
+  event.fault.fault_code = "SHARED_FAULT";
+  event.fault.reporting_sources = {"temp_sensor"};
+  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
+  publisher->publish(event);
+
+  ASSERT_EQ(change_future.wait_for(2s), std::future_status::ready);
+  auto change = change_future.get();
+  EXPECT_EQ(change.entity_id, "temp_sensor");
+  EXPECT_EQ(change.entity_type, SovdEntityType::UNKNOWN);
+  EXPECT_EQ(change.entity_types, (std::vector<SovdEntityType>{SovdEntityType::COMPONENT, SovdEntityType::APP}));
 
   stop_spinning();
   notifier.unsubscribe(subscription_id);
