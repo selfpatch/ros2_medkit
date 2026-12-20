@@ -142,11 +142,6 @@ class TypedRequest {
     return req_.has_header("X-Medkit-No-Fan-Out");
   }
 
-  /// Request payload for routes using the body-less overload and a custom parser.
-  std::string_view body() const {
-    return req_.body;
-  }
-
   const std::string & method() const {
     return req_.method;
   }

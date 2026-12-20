@@ -779,9 +779,13 @@ void RESTServer::setup_routes() {
               if (!app_id) {
                 return tl::make_unexpected(app_id.error());
               }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+              const std::string & raw_body = req.raw_for_framework().body;
+#pragma GCC diagnostic pop
               nlohmann::json body;
               try {
-                body = nlohmann::json::parse(req.body());
+                body = nlohmann::json::parse(raw_body);
               } catch (const nlohmann::json::exception &) {
                 return tl::make_unexpected(ErrorInfo{ERR_INVALID_REQUEST, "request body is not valid JSON", 400});
               }
