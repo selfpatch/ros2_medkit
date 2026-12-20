@@ -472,7 +472,11 @@ void FaultManagerCore::capture_on_confirm(const FaultId & id, uint8_t severity) 
       break;
     case CaptureEnqueue::kEvictedOldest:
       last_capture_times_[id] = now;
-      last_capture_times_.erase(outcome.evicted_id);  // keeps the evicted record retriable
+      // Keeps the evicted record retriable, and every record that joined its capture.
+      last_capture_times_.erase(outcome.evicted_id);
+      for (const auto & joined : outcome.evicted_joined) {
+        last_capture_times_.erase(joined);
+      }
       break;
     case CaptureEnqueue::kDroppedNewest:  // not recorded: a later re-confirmation may still capture
     case CaptureEnqueue::kShuttingDown:
@@ -711,7 +715,8 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
       std::vector<std::string> healed_symptoms;
       if (correlation_) {
         const std::vector<FaultId> symptoms = correlation_->process_clear(id).auto_cleared_symptoms;
-        const std::string symptom_error = clear_symptoms(id, symptoms, kAuditSourceAutoHeal, healed_symptoms, nullptr);
+        const std::string symptom_error =
+            clear_symptoms(id, symptoms, kAuditSourceCorrelationAutoClear, healed_symptoms, nullptr);
         if (!symptom_error.empty()) {
           logf(log_, LogLevel::kWarn, logger, "Heal of '%s' cleared %zu of %zu symptoms: %s", id.fault_code.c_str(),
                healed_symptoms.size(), symptoms.size(), symptom_error.c_str());

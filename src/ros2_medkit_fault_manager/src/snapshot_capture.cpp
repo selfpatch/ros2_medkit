@@ -238,8 +238,12 @@ SnapshotCapture::Admission SnapshotCapture::admit(const FaultId & id) {
   return groups_.admit(id.fault_code, id.owner);
 }
 
-void SnapshotCapture::withdraw(const FaultId & id) {
-  groups_.withdraw(id.fault_code, id.owner);
+std::vector<FaultId> SnapshotCapture::withdraw(const FaultId & id) {
+  std::vector<FaultId> joined;
+  for (const auto & owner : groups_.withdraw(id.fault_code, id.owner)) {
+    joined.push_back(FaultId{id.fault_code, owner});
+  }
+  return joined;
 }
 
 void SnapshotCapture::capture(const FaultId & id) {
@@ -335,8 +339,12 @@ void SnapshotCapture::capture(const FaultId & id) {
     for (auto todo = groups_.take_unwritten(fault_code, id.owner, written); !todo.empty();
          todo = groups_.take_unwritten(fault_code, id.owner, written)) {
       for (const auto & owner : todo) {
-        persist_capture(FaultId{fault_code, owner}, rows, freeze_frame, captured_count, false, capture_id);
         written.insert(owner);
+        // todo is a copy: a member that confirmed again since then left for a capture of its own.
+        if (!groups_.still_member(fault_code, owner)) {
+          continue;
+        }
+        persist_capture(FaultId{fault_code, owner}, rows, freeze_frame, captured_count, false, capture_id);
       }
     }
   } catch (...) {

@@ -402,6 +402,8 @@ endif()
 
   medkit_add_launch_test(test_fault_snapshot_grouping
     test/integration/test_fault_snapshot_grouping.test.py TIMEOUT 200 LABELS "integration")
+  medkit_add_launch_test(test_fault_snapshot_grouping_rosbag
+    test/integration/test_fault_snapshot_grouping_rosbag.test.py TIMEOUT 200 LABELS "integration")
 
   medkit_add_launch_test(test_fault_snapshot_queue
     test/integration/test_fault_snapshot_queue.test.py TIMEOUT 330 LABELS "integration")

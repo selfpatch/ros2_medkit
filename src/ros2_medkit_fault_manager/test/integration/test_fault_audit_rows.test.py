@@ -57,6 +57,7 @@ RUN1_CODES = (
     'AU.SH.TIMER:\n' + TIMER +
     'AU.PS.TIMER:\n' + PER_SOURCE + TIMER +
     'AU.SH.HEAL:\n' + HEAL +
+    'AU.SH.HROOT:\n' + HEAL +
     'AU.PS.HEAL:\n' + PER_SOURCE + HEAL +
     'AU.PS.OP:\n' + PER_SOURCE +
     'AU.PS.ROOT:\n' + PER_SOURCE +
@@ -73,6 +74,8 @@ correlation:
       codes: ["AU.SH.SYM"]
     ps_sym:
       codes: ["AU.PS.SYM"]
+    heal_sym:
+      codes: ["AU.SH.HSYM"]
   rules:
     - id: sh_cascade
       name: "Shared cascade"
@@ -91,6 +94,16 @@ correlation:
         codes: ["AU.PS.ROOT"]
       symptoms:
         - pattern: ps_sym
+      window_ms: 5000
+      mute_symptoms: true
+      auto_clear_with_root: true
+    - id: heal_cascade
+      name: "Cascade of a healed root"
+      mode: hierarchical
+      root_cause:
+        codes: ["AU.SH.HROOT"]
+      symptoms:
+        - pattern: heal_sym
       window_ms: 5000
       mute_symptoms: true
       auto_clear_with_root: true
@@ -275,6 +288,11 @@ class TestFaultAuditRows(unittest.TestCase):
             self._report(clients, 'AU.PS.ROOT', '/root_node')
             self._report(clients, 'AU.PS.SYM', '/sym_node')
             self._clear(clients, 'AU.PS.ROOT')
+
+            # Correlation cascade of a root that heals: the symptom is cleared with its root.
+            self._report(clients, 'AU.SH.HROOT', '/root_node')
+            self._report(clients, 'AU.SH.HSYM', '/sym_node')
+            self._heal(clients, 'AU.SH.HROOT', '/root_node')
         finally:
             self._stop(proc, clients)
 
@@ -296,6 +314,10 @@ class TestFaultAuditRows(unittest.TestCase):
             ('occurred', '/root_node', ''), ('confirmed', '/root_node', ''),
             ('cleared', 'clear_service', '')])
         self.assertEqual(self._of(rows, 'AU.SH.SYM'), [
+            ('occurred', '/sym_node', ''), ('confirmed', '/sym_node', ''),
+            ('cleared', 'correlation_auto_clear', '')])
+
+        self.assertEqual(self._of(rows, 'AU.SH.HSYM'), [
             ('occurred', '/sym_node', ''), ('confirmed', '/sym_node', ''),
             ('cleared', 'correlation_auto_clear', '')])
 
