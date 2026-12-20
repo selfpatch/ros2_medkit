@@ -533,7 +533,7 @@ class TestFaultsOwnerIdentity(GatewayTestCase):
                         hint, f'a frame for {STREAM_CODE} carried no entity hint: {payload}'
                     )
                     self.assertEqual(
-                        hint['entity_id'], fault.get('source_id'),
+                        [hint['entity_id']], fault.get('reporting_sources'),
                         'the hint must name the record the frame describes',
                     )
                     seen[hint['entity_id']] = hint

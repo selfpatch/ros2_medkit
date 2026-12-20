@@ -846,7 +846,7 @@ TEST_F(FaultManagerTest, GetFaultSendsTheOwningSourceInTheRequest) {
 
   EXPECT_EQ(received_source, "app_b");
   ASSERT_TRUE(result.success) << result.error_message;
-  EXPECT_EQ(result.data["fault"]["source_id"], "app_b");
+  EXPECT_EQ(result.data["fault"]["reporting_sources"], nlohmann::json::array({"app_b"}));
 }
 
 // @verifies REQ_INTEROP_015
@@ -951,6 +951,39 @@ TEST_F(FaultManagerTest, MutedFaultEntriesNameTheRecordTheyDescribe) {
   EXPECT_EQ(entry["root_cause_source_id"], "app_a");
   ASSERT_TRUE(entry.contains("source_id")) << "a muted entry must name the record's owner";
   EXPECT_EQ(entry["source_id"], "app_b");
+}
+
+// A cluster of a per_source code lists one entry per record, so its codes repeat: the owners say
+// which record each entry is, and which record represents the cluster.
+TEST_F(FaultManagerTest, ClusterEntriesNameTheirRecords) {
+  auto service = node_->create_service<ListFaults>(
+      "/fault_manager/list_faults",
+      [](const std::shared_ptr<ListFaults::Request> & /*request*/, const std::shared_ptr<ListFaults::Response> & res) {
+        ros2_medkit_msgs::msg::ClusterInfo cluster;
+        cluster.cluster_id = "storm_1";
+        cluster.rule_id = "storm";
+        cluster.representative_code = "CLP_STORM";
+        cluster.representative_owner = "/b";
+        cluster.fault_codes = {"CLP_STORM", "CLP_STORM"};
+        cluster.fault_owners = {"/a", "/b"};
+        cluster.count = 2;
+        res->clusters.push_back(cluster);
+        res->cluster_count = 1;
+      });
+
+  start_spinning();
+  FaultManager fault_manager(std::make_shared<ros2_medkit_gateway::ros2::Ros2FaultServiceTransport>(node_.get()));
+  auto result = fault_manager.list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
+                                          /*include_cleared=*/false, /*include_healed=*/false,
+                                          /*include_muted=*/false, /*include_clusters=*/true);
+  stop_spinning();
+
+  ASSERT_TRUE(result.success) << result.error_message;
+  ASSERT_EQ(result.data["clusters"].size(), 1u);
+  const auto & entry = result.data["clusters"][0];
+  EXPECT_EQ(entry["fault_codes"], nlohmann::json::array({"CLP_STORM", "CLP_STORM"}));
+  EXPECT_EQ(entry["fault_owners"], nlohmann::json::array({"/a", "/b"}));
+  EXPECT_EQ(entry["representative_owner"], "/b");
 }
 
 int main(int argc, char ** argv) {

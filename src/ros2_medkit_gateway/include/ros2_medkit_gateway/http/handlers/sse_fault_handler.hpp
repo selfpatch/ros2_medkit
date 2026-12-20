@@ -237,6 +237,14 @@ class SSEFaultHandler {
    */
   void request_shutdown();
 
+  /// The fault event of a peer's stream payload, as the relay queues it: the event type, and the
+  /// fault code, owner and reporting sources that name the record (the supersede key reads them),
+  /// and the cascade's codes. Every field is type-checked; the peer chooses the types.
+  /// @param sse_event_type The SSE event name, used when the payload has no string event_type.
+  /// Public static for direct unit testing.
+  static ros2_medkit::fault_detection::FaultEventRecord relayed_fault_event(const nlohmann::json & payload,
+                                                                            const std::string & sse_event_type);
+
  private:
   /// Build the per-client streaming loop closure used by both `sse_stream`
   /// (typed RouteRegistry path) and `handle_stream` (legacy in-process test

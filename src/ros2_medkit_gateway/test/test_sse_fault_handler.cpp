@@ -1326,6 +1326,27 @@ TEST_F(SSEFaultHandlerTest, StreamDoesNotNameANonExternalComponent) {
   release_stream(res);
 }
 
+// The relay queues a peer's event under the same supersede key as a local one: the record's
+// owner, or its first reporting source. With the code alone, two records of one per_source code
+// on one peer would collapse into one event under backpressure.
+TEST(SSEFaultHandlerRelayTest, RelayedEventKeepsTheFieldsThatNameItsRecord) {
+  const auto payload = json::parse(R"({"event_type":"fault_updated","fault":{"fault_code":"PS","owner":"/a",)"
+                                   R"("reporting_sources":["/a",7]},"auto_cleared_codes":["S",1]})");
+  const auto record = SSEFaultHandler::relayed_fault_event(payload, "fault");
+  EXPECT_EQ(record.event_type, "fault_updated");
+  EXPECT_EQ(record.fault.fault_code, "PS");
+  EXPECT_EQ(record.fault.owner, "/a");
+  EXPECT_EQ(record.fault.reporting_sources, std::vector<std::string>{"/a"}) << "non-strings are skipped";
+  EXPECT_EQ(record.auto_cleared_codes, std::vector<std::string>{"S"});
+
+  // A peer that sends no owner: the first reporting source names the record.
+  const auto no_owner = SSEFaultHandler::relayed_fault_event(
+      json::parse(R"({"fault":{"fault_code":"PS","owner":3,"reporting_sources":["/b"]}})"), "fault_confirmed");
+  EXPECT_EQ(no_owner.event_type, "fault_confirmed");
+  EXPECT_TRUE(no_owner.fault.owner.empty());
+  EXPECT_EQ(no_owner.fault.reporting_sources, std::vector<std::string>{"/b"});
+}
+
 TEST_F(SSEFaultHandlerTest, RelayedPeerEventNamesTheEntityAsItIsServedHere) {
   // A peer whose stream sends one fault event, attributed by that peer to its
   // App `shared`, and then stays open until the test ends it.

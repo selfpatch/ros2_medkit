@@ -845,13 +845,15 @@ class TestUnreadEventCap(unittest.TestCase):
         barrier = EventStream(CAPPED_URL, self.PATH).start()
         try:
             names = [f'uc-{i:03d}' for i in range(self.COUNT)]
-            for i, name in enumerate(names):
-                self.probe.publish(name, self.LOGGER)
-                if i % 50 == 49:
-                    time.sleep(0.2)  # nosemgrep: medkit-test-sleep -- paces the publisher
-            self.assertTrue(barrier.wait_until(lambda: names[-1] in barrier.markers(),
-                                               DELIVERY_TIMEOUT_SEC),
-                            f'barrier stream got {len(barrier.markers())} markers')
+            # Paced by the barrier stream: each batch of 50 reached the gateway before the next.
+            for start in range(0, self.COUNT, 50):
+                batch = names[start:start + 50]
+                for name in batch:
+                    self.probe.publish(name, self.LOGGER)
+                last = batch[-1]
+                self.assertTrue(barrier.wait_until(lambda: last in barrier.markers(),
+                                                   DELIVERY_TIMEOUT_SEC),
+                                f'barrier stream got {len(barrier.markers())} markers')
             self.assertEqual([m for m in barrier.ordered_markers() if m.startswith('uc-')], names,
                              'every entry reached the gateway once, in order')
 
