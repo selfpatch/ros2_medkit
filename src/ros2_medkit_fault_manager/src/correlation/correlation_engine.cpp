@@ -87,36 +87,19 @@ ProcessFaultResult CorrelationEngine::process_fault(const FaultId & id, const st
 ProcessClearResult CorrelationEngine::process_clear(const FaultId & id) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  const std::string & fault_code = id.fault_code;
   ProcessClearResult result;
 
   // Check if this record is a root cause with symptoms. The lookup is by record, so the
   // cascade reaches exactly the records this root cause muted.
   auto it = root_to_symptoms_.find(id);
   if (it != root_to_symptoms_.end()) {
-    // Find the rule to check auto_clear_with_root
-    for (const auto & prc : pending_root_causes_) {
-      if (prc.fault_id == id) {
-        for (const auto & rule : config_.rules) {
-          if (rule.id == prc.rule_id && rule.auto_clear_with_root) {
-            result.auto_cleared_symptoms = it->second;
-            break;
-          }
-        }
-        break;
-      }
-    }
-
-    // Also check finalized root causes (not in pending anymore)
-    if (result.auto_cleared_symptoms.empty()) {
-      for (const auto & rule : config_.rules) {
-        if (rule.mode == CorrelationMode::HIERARCHICAL && rule.auto_clear_with_root) {
-          // Check if fault matches this rule's root cause
-          if (matcher_->matches_any(fault_code, rule.root_cause_codes)) {
-            result.auto_cleared_symptoms = it->second;
-            break;
-          }
-        }
+    // Each relation's own rule decides whether its symptom clears with this root. Another rule
+    // that lists the same root code has no say over a relation it did not make.
+    for (const auto & symptom_id : it->second) {
+      const auto rel = relations_.find({id, symptom_id});
+      const CorrelationRule * rule = rel != relations_.end() ? find_rule(rel->second.rule_id) : nullptr;
+      if (rule != nullptr && rule->auto_clear_with_root) {
+        result.auto_cleared_symptoms.push_back(symptom_id);
       }
     }
 
@@ -134,8 +117,8 @@ ProcessClearResult CorrelationEngine::process_clear(const FaultId & id) {
                                                       });
                                  }),
                   cleared.end());
-    for (auto delay_it = relation_delay_ms_.begin(); delay_it != relation_delay_ms_.end();) {
-      delay_it = delay_it->first.first == id ? relation_delay_ms_.erase(delay_it) : std::next(delay_it);
+    for (auto rel_it = relations_.begin(); rel_it != relations_.end();) {
+      rel_it = rel_it->first.first == id ? relations_.erase(rel_it) : std::next(rel_it);
     }
     for (const auto & symptom_id : released) {
       reconcile_muting(symptom_id);
@@ -227,28 +210,46 @@ bool CorrelationEngine::matches_symptom(const CorrelationRule & rule, const std:
   return !rule.inline_symptom_codes.empty() && matcher_->matches_any(fault_code, rule.inline_symptom_codes);
 }
 
+const CorrelationRule * CorrelationEngine::find_rule(const std::string & rule_id) const {
+  for (const auto & rule : config_.rules) {
+    if (rule.id == rule_id) {
+      return &rule;
+    }
+  }
+  return nullptr;
+}
+
+const std::pair<const std::pair<FaultId, FaultId>, CorrelationEngine::Relation> *
+CorrelationEngine::primary_relation(const FaultId & symptom) const {
+  const std::pair<const std::pair<FaultId, FaultId>, Relation> * best = nullptr;
+  bool best_mutes = false;
+  for (const auto & entry : relations_) {
+    if (entry.first.second != symptom) {
+      continue;
+    }
+    const CorrelationRule * rule = find_rule(entry.second.rule_id);
+    const bool mutes = rule != nullptr && rule->mute_symptoms;
+    if (best == nullptr || (mutes && !best_mutes) || (mutes == best_mutes && entry.second.seq > best->second.seq)) {
+      best = &entry;
+      best_mutes = mutes;
+    }
+  }
+  return best;
+}
+
+// The one writer of a record's muted entry. It reads every relation of the record, so the
+// report that made a relation and a later clear of another root agree on the entry.
 void CorrelationEngine::reconcile_muting(const FaultId & id) {
-  for (const auto & [root_id, symptoms] : root_to_symptoms_) {
-    if (std::find(symptoms.begin(), symptoms.end(), id) == symptoms.end()) {
-      continue;
-    }
-    // A root is bound to the first rule its code matches. That rule decides whether it mutes.
-    const auto root_rule_id = try_as_root_cause(root_id.fault_code);
-    if (!root_rule_id) {
-      continue;
-    }
-    for (const auto & rule : config_.rules) {
-      if (rule.id != *root_rule_id || !rule.mute_symptoms || !matches_symptom(rule, id.fault_code)) {
-        continue;
-      }
+  if (const auto * rel = primary_relation(id)) {
+    const CorrelationRule * rule = find_rule(rel->second.rule_id);
+    if (rule != nullptr && rule->mute_symptoms) {
       MutedFaultData muted;
       muted.fault_code = id.fault_code;
       muted.owner = id.owner;
-      muted.root_cause_code = root_id.fault_code;
-      muted.root_cause_owner = root_id.owner;
-      muted.rule_id = rule.id;
-      const auto delay_it = relation_delay_ms_.find({root_id, id});
-      muted.delay_ms = delay_it != relation_delay_ms_.end() ? delay_it->second : 0;
+      muted.root_cause_code = rel->first.first.fault_code;
+      muted.root_cause_owner = rel->first.first.owner;
+      muted.rule_id = rule->id;
+      muted.delay_ms = rel->second.delay_ms;
       muted_faults_[id] = muted;
       return;
     }
@@ -277,8 +278,8 @@ void CorrelationEngine::reconcile_muting(const FaultId & id) {
 }
 
 void CorrelationEngine::forget_symptom(const FaultId & id) {
-  for (auto delay_it = relation_delay_ms_.begin(); delay_it != relation_delay_ms_.end();) {
-    delay_it = delay_it->first.second == id ? relation_delay_ms_.erase(delay_it) : std::next(delay_it);
+  for (auto rel_it = relations_.begin(); rel_it != relations_.end();) {
+    rel_it = rel_it->first.second == id ? relations_.erase(rel_it) : std::next(rel_it);
   }
   for (auto & [root_id, symptoms] : root_to_symptoms_) {
     symptoms.erase(std::remove(symptoms.begin(), symptoms.end(), id), symptoms.end());
@@ -389,8 +390,9 @@ std::optional<ProcessFaultResult> CorrelationEngine::try_as_symptom(const FaultI
                                                                     std::chrono::steady_clock::time_point timestamp) {
   const std::string & fault_code = id.fault_code;
   // The symptom is tied to every root record still inside its window, so it stays
-  // muted until the last of them clears. The first match names the root cause.
-  std::optional<ProcessFaultResult> result;
+  // muted until the last of them clears. reconcile_muting() then decides the entry
+  // from all relations, and the result reports the same root, rule and delay.
+  bool tied = false;
   for (const auto & prc : pending_root_causes_) {
     for (const auto & rule : config_.rules) {
       if (rule.id != prc.rule_id || rule.mode != CorrelationMode::HIERARCHICAL) {
@@ -410,30 +412,35 @@ std::optional<ProcessFaultResult> CorrelationEngine::try_as_symptom(const FaultI
       if (std::find(symptoms.begin(), symptoms.end(), id) == symptoms.end()) {
         symptoms.push_back(id);
       }
-      const auto delay_ms = static_cast<uint32_t>(elapsed);
-      relation_delay_ms_[{prc.fault_id, id}] = delay_ms;
-
-      if (!result) {
-        result.emplace();
-        result->should_mute = rule.mute_symptoms;
-        result->root_cause_code = prc.fault_id.fault_code;
-        result->rule_id = rule.id;
-        result->delay_ms = delay_ms;
-        if (rule.mute_symptoms) {
-          MutedFaultData muted;
-          muted.fault_code = fault_code;
-          muted.owner = id.owner;
-          muted.root_cause_code = prc.fault_id.fault_code;
-          muted.root_cause_owner = prc.fault_id.owner;
-          muted.rule_id = rule.id;
-          muted.delay_ms = delay_ms;
-          muted_faults_[id] = muted;
-        }
+      // A relation keeps the rule of its first attach. Its delay and place follow the latest
+      // attach: pending entries run oldest first, so a root reported again leaves the delay
+      // behind its latest report, and the muted entry reads that same value.
+      auto [rel_it, inserted] = relations_.try_emplace({prc.fault_id, id});
+      if (inserted) {
+        rel_it->second.rule_id = rule.id;
       }
+      rel_it->second.delay_ms = static_cast<uint32_t>(elapsed);
+      rel_it->second.seq = next_relation_seq_++;
+      tied = true;
       break;
     }
   }
 
+  std::optional<ProcessFaultResult> result;
+  if (!tied) {
+    return result;
+  }
+  reconcile_muting(id);
+  const auto * rel = primary_relation(id);
+  const CorrelationRule * rule = rel != nullptr ? find_rule(rel->second.rule_id) : nullptr;
+  if (rule == nullptr) {
+    return result;
+  }
+  result.emplace();
+  result->should_mute = rule->mute_symptoms;
+  result->root_cause_code = rel->first.first.fault_code;
+  result->rule_id = rule->id;
+  result->delay_ms = rel->second.delay_ms;
   return result;
 }
 

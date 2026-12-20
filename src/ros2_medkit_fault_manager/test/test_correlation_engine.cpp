@@ -307,6 +307,107 @@ TEST_F(CorrelationEngineTest, SymptomStaysMutedUntilTheLastRootRecordClears) {
   EXPECT_EQ(0u, engine.get_muted_count());
 }
 
+// Two rules list one root code. The root binds to the first (no auto-clear); the second
+// (auto-clear) did not make the relation, so it must not clear the symptom.
+TEST_F(CorrelationEngineTest, OnlyTheRuleThatMadeTheRelationDecidesTheAutoClear) {
+  const std::string yaml = R"(
+correlation:
+  enabled: true
+  rules:
+    - id: keep_symptoms
+      mode: hierarchical
+      root_cause:
+        codes: ["ESTOP_001"]
+      symptoms:
+        - codes: ["MOTOR_*"]
+      window_ms: 1000
+      mute_symptoms: true
+      auto_clear_with_root: false
+    - id: clear_symptoms
+      mode: hierarchical
+      root_cause:
+        codes: ["ESTOP_001"]
+      symptoms:
+        - codes: ["MOTOR_*"]
+      window_ms: 1000
+      mute_symptoms: true
+      auto_clear_with_root: true
+)";
+  CorrelationEngine engine(parse_config_string(yaml));
+  const auto start = std::chrono::steady_clock::now();
+  engine.process_fault(rec("ESTOP_001"), "CRITICAL", start);
+  engine.process_fault(rec("MOTOR_COMM_FL"), "ERROR", start + 10ms);
+  ASSERT_TRUE(engine.is_muted(rec("MOTOR_COMM_FL")));
+
+  const auto cleared = engine.process_clear(rec("ESTOP_001"));
+  EXPECT_TRUE(cleared.auto_cleared_symptoms.empty());
+  EXPECT_FALSE(engine.is_muted(rec("MOTOR_COMM_FL")));
+}
+
+// A non-muting root first, a muting root second: the symptom's report and the muted entry
+// agree from the start, and clearing the non-muting root changes neither.
+TEST_F(CorrelationEngineTest, AMutingRootMutesTheSymptomEvenWhenANonMutingRootCameFirst) {
+  const std::string yaml = R"(
+correlation:
+  enabled: true
+  rules:
+    - id: watch_only
+      mode: hierarchical
+      root_cause:
+        codes: ["POWER_LOW"]
+      symptoms:
+        - codes: ["MOTOR_*"]
+      window_ms: 1000
+      mute_symptoms: false
+    - id: estop
+      mode: hierarchical
+      root_cause:
+        codes: ["ESTOP_001"]
+      symptoms:
+        - codes: ["MOTOR_*"]
+      window_ms: 1000
+      mute_symptoms: true
+)";
+  CorrelationEngine engine(parse_config_string(yaml));
+  const auto start = std::chrono::steady_clock::now();
+  engine.process_fault(rec("POWER_LOW"), "ERROR", start);
+  engine.process_fault(rec("ESTOP_001"), "CRITICAL", start + 10ms);
+  const auto symptom = engine.process_fault(rec("MOTOR_COMM_FL"), "ERROR", start + 30ms);
+  EXPECT_TRUE(symptom.should_mute);
+  EXPECT_EQ("ESTOP_001", symptom.root_cause_code);
+  EXPECT_EQ("estop", symptom.rule_id);
+  EXPECT_EQ(20u, symptom.delay_ms);
+  ASSERT_TRUE(engine.is_muted(rec("MOTOR_COMM_FL")));
+
+  engine.process_clear(rec("POWER_LOW"));
+  const auto muted = engine.get_muted_faults();
+  ASSERT_EQ(1u, muted.size());
+  EXPECT_EQ("ESTOP_001", muted[0].root_cause_code);
+  EXPECT_EQ(20u, muted[0].delay_ms);
+}
+
+// A root reported twice has two pending entries. The relation's delay is behind the root's
+// latest report, and the report, the muted entry and the entry rebuilt after another clear agree.
+TEST_F(CorrelationEngineTest, AReReportedRootKeepsOneDelayForItsRelation) {
+  CorrelationEngine engine(create_hierarchical_config());
+  const auto start = std::chrono::steady_clock::now();
+  engine.process_fault(rec("ESTOP_001"), "CRITICAL", start);
+  engine.process_fault(rec("ESTOP_001"), "CRITICAL", start + 50ms);
+  engine.process_fault(other("ESTOP_001"), "CRITICAL", start + 50ms);
+  const auto symptom = engine.process_fault(rec("MOTOR_COMM_FL"), "ERROR", start + 51ms);
+  EXPECT_EQ(1u, symptom.delay_ms);
+  ASSERT_EQ(1u, engine.get_muted_faults().size());
+  EXPECT_EQ(1u, engine.get_muted_faults()[0].delay_ms);
+
+  EXPECT_EQ(kOtherOwner, engine.get_muted_faults()[0].root_cause_owner);
+
+  engine.process_clear(other("ESTOP_001"));
+  const auto muted = engine.get_muted_faults();
+  ASSERT_EQ(1u, muted.size());
+  EXPECT_EQ(kOwner, muted[0].root_cause_owner);
+  EXPECT_EQ(1u, muted[0].delay_ms);
+}
+
 TEST_F(CorrelationEngineTest, UnrelatedFaultNotCorrelated) {
   auto config = create_hierarchical_config();
   CorrelationEngine engine(config);

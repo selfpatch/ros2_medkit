@@ -223,8 +223,21 @@ class CorrelationEngine {
   /// Muted records (record -> data)
   std::map<FaultId, MutedFaultData> muted_faults_;
 
-  /// Delay of a symptom record behind a root cause record, from the last attach ((root, symptom) -> ms)
-  std::map<std::pair<FaultId, FaultId>, uint32_t> relation_delay_ms_;
+  /// One (root record, symptom record) relation, as the hierarchical rule that made it saw it.
+  struct Relation {
+    uint32_t delay_ms{0};  ///< Delay of the symptom behind the root's latest report, at the last attach
+    std::string rule_id;   ///< The rule that made the relation: it alone decides muting and auto-clear
+    uint64_t seq{0};       ///< Order of the latest attach: the newest relation names the root cause
+  };
+  std::map<std::pair<FaultId, FaultId>, Relation> relations_;
+  uint64_t next_relation_seq_{0};
+
+  /// The relation that names the root cause of a symptom record: the one attached last whose
+  /// rule mutes, or else the one attached last. Null when the record is no symptom. Caller holds mutex_.
+  const std::pair<const std::pair<FaultId, FaultId>, Relation> * primary_relation(const FaultId & symptom) const;
+
+  /// The rule with this id, or null.
+  const CorrelationRule * find_rule(const std::string & rule_id) const;
 
   /// Active clusters (cluster_id -> cluster)
   std::map<std::string, Cluster> active_clusters_;

@@ -662,6 +662,11 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
         }
       }
     }
+    // The listing hides every record the engine holds muted, so the events follow the same
+    // state: a muted symptom reported again after its root's window publishes nothing either.
+    if (correlation_ && failed && !should_mute) {
+      should_mute = correlation_->is_muted(id);
+    }
 
     // Determine event type based on status transition
     bool just_confirmed = false;
