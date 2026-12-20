@@ -56,6 +56,72 @@ namespace ros2_medkit_fault_manager {
 
 namespace {
 
+/// Length of the valid UTF-8 sequence (RFC 3629) that starts at `s[i]`, or 0 when
+/// the bytes there are not one.
+size_t utf8_sequence_length(const std::string & s, size_t i) {
+  const auto at = [&s](size_t k) {
+    return static_cast<unsigned char>(s[k]);
+  };
+  const unsigned char lead = at(i);
+  size_t n = 0;
+  unsigned char lo = 0x80;
+  unsigned char hi = 0xBF;
+  if (lead >= 0xC2 && lead <= 0xDF) {
+    n = 2;
+  } else if (lead >= 0xE0 && lead <= 0xEF) {
+    n = 3;
+    lo = lead == 0xE0 ? 0xA0 : 0x80;
+    hi = lead == 0xED ? 0x9F : 0xBF;
+  } else if (lead >= 0xF0 && lead <= 0xF4) {
+    n = 4;
+    lo = lead == 0xF0 ? 0x90 : 0x80;
+    hi = lead == 0xF4 ? 0x8F : 0xBF;
+  } else {
+    return 0;
+  }
+  if (i + n > s.size() || at(i + 1) < lo || at(i + 1) > hi) {
+    return 0;
+  }
+  for (size_t k = i + 2; k < i + n; ++k) {
+    if (at(k) < 0x80 || at(k) > 0xBF) {
+      return 0;
+    }
+  }
+  return n;
+}
+
+/// The longest prefix of `s` whose JSON string body, as nlohmann's dump() with
+/// error_handler_t::replace writes it, fits in `max_bytes`. A control byte becomes
+/// `\u00XX` (6 bytes) and an invalid UTF-8 byte U+FFFD (3 bytes), so a raw byte cap
+/// alone does not bound the serialised report. A valid UTF-8 character is never split.
+std::string cut_to_json_bytes(const std::string & s, size_t max_bytes) {
+  size_t used = 0;
+  size_t i = 0;
+  while (i < s.size()) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    size_t in = 1;
+    size_t out = 1;
+    if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
+      out = 2;
+    } else if (c < 0x20) {
+      out = 6;
+    } else if (c >= 0x80) {
+      in = utf8_sequence_length(s, i);
+      out = in;
+      if (in == 0) {
+        in = 1;
+        out = 3;
+      }
+    }
+    if (used + out > max_bytes) {
+      break;
+    }
+    used += out;
+    i += in;
+  }
+  return s.substr(0, i);
+}
+
 /// Installable package name for the storage plugin backing `format`, empty for
 /// any other format.
 ///
@@ -1189,8 +1255,8 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   text.data = nlohmann::json{{"fault_code", fault_code},
                              {"event", failed ? "FAILED" : "PASSED"},
                              {"severity", severity},
-                             {"description", description.substr(0, kMaxReportDescriptionBytes)},
-                             {"source_id", source_id.substr(0, kMaxReportSourceIdBytes)},
+                             {"description", cut_to_json_bytes(description, kMaxReportDescriptionBytes)},
+                             {"source_id", cut_to_json_bytes(source_id, kMaxReportSourceIdBytes)},
                              {"stamp_ns", timestamp_ns}}
                   .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   auto serialized = std::make_shared<rclcpp::SerializedMessage>();
@@ -1871,8 +1937,19 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
     message_buffer_.clear();
     buffer_bytes_ = 0;
   }
+
+  auto opened = open_bag_writer(fault_code);
+  if (!opened) {
+    // The next fault within duration_sec needs this history. The raw reports stay
+    // in their rings: in message_buffer_ they would count toward max_buffer_mb and
+    // prune_buffer() could drop them for sensor data.
+    restore_buffer(std::move(messages_to_write));
+    return {FlushStatus::kIoError, ""};
+  }
+  const std::string bag_path = *opened;
+
   // The raw reports of the window go in as well, merged in time order so the bag
-  // reads as one timeline.
+  // reads as one timeline. Taken only once the bag is open (see above).
   auto reports = take_reports();
   if (!reports.empty()) {
     std::deque<BufferedMessage> merged;
@@ -1883,14 +1960,6 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
                });
     messages_to_write = std::move(merged);
   }
-
-  auto opened = open_bag_writer(fault_code);
-  if (!opened) {
-    // The next fault within duration_sec needs this history.
-    restore_buffer(std::move(messages_to_write));
-    return {FlushStatus::kIoError, ""};
-  }
-  const std::string bag_path = *opened;
 
   try {
     // Snapshot the entity filter once (empty = write everything) so the flush loop

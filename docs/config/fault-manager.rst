@@ -896,9 +896,10 @@ every topic mode (the ``entity`` filter does not apply to them).
      - every accepted report
      - One per ``ReportFault`` call the fault manager accepts, for every fault code:
        ``fault_code``, ``event`` (``FAILED``/``PASSED``), ``severity``, ``description``
-       (cut to 1024 bytes), ``source_id`` (cut to 256 bytes), ``stamp_ns``. Reports from the
+       and ``source_id`` (cut so each serialises to at most 1024 and 256 bytes of JSON, escapes
+       included), ``stamp_ns``. Reports from the
        ``duration_sec`` before the confirmation are included (at most 64 per code and
-       128 codes, held outside ``max_buffer_mb``, about 12 MiB at worst), then every
+       128 codes, held outside ``max_buffer_mb``, under 1.7 KiB each, about 14 MiB at worst), then every
        report during the window.
    * - ``/medkit/freeze_frame``
      - each confirmation
