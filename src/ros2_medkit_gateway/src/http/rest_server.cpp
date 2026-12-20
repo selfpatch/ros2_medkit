@@ -727,57 +727,35 @@ void RESTServer::setup_routes() {
 #endif
 
   // === Config-less fault-trigger (threshold-rule) routes (issue #235) ===
-  // Registered through RouteRegistry's raw() escape hatch (no typed DTO), so
-  // the CRUD is part of the generated OpenAPI spec / Swagger UI / endpoint
-  // list instead of being invisible to /api/v1/docs. Mounted at
-  // .../fault-triggers - a sibling of the SOVD notification `/triggers`
-  // collection, never overloading it. GET is public; POST/DELETE follow the
-  // gateway's write-auth policy (global pre-routing middleware).
   {
-    auto ft_json_error = [](httplib::Response & res, int status, const std::string & message,
-                            const char * error_code = nullptr) {
-      nlohmann::json err;
-      err["error_code"] = error_code ? error_code : (status == 404 ? ERR_RESOURCE_NOT_FOUND : ERR_INVALID_PARAMETER);
-      err["message"] = message;
-      res.status = status;
-      res.set_content(err.dump(2), "application/json");
+    constexpr unsigned int retry_after_seconds = 1;
+    const ErrorInfo engine_starting{ERR_SERVICE_UNAVAILABLE,
+                                    "The fault-trigger engine is still starting; retry shortly", 503,
+                                    nlohmann::json{{"resource", "fault-triggers"}}};
+    // Disabled resources are replaced by turn_off_resources before routing.
+    // For an enabled resource, the engine can appear after the REST server starts.
+    const auto engine_ready = [this] {
+      return services_.fault_trigger_engine() != nullptr;
     };
-
-    // The engine only exists when the feature is on and at least one plugin is
-    // loaded. Without it the resource is not supported: GatewayNode marks
-    // `fault-triggers` off by the same rule, so `RouteRegistry::turn_off_resources`
-    // answers these routes before they run. A handler that runs and finds no
-    // engine is therefore early on GatewayNode: the REST server starts inside its
-    // constructor, and main.cpp starts the engine afterwards. Answer 503 with
-    // Retry-After, not the 404 "not supported" that would tell a client the
-    // feature is absent. (A library host that builds no engine must turn the
-    // resource off itself, see the gateway README, or it answers 503 for good.)
-    auto ft_engine_absent = [](httplib::Response & res) {
-      nlohmann::json err;
-      err["error_code"] = ERR_SERVICE_UNAVAILABLE;
-      err["message"] = "The fault-trigger engine is still starting; retry shortly";
-      err["parameters"] = nlohmann::json{{"resource", "fault-triggers"}};
-      res.status = 503;
-      res.set_header("Retry-After", "1");
-      res.set_content(err.dump(2), "application/json");
+    const auto to_dto = [](const FaultTriggerRule & rule) {
+      return dto::FaultTriggerRule{rule.id,         rule.data_name, rule.op,    rule.threshold,
+                                   rule.fault_code, rule.severity,  rule.active};
     };
 
     route_registry_
-        ->raw("get", "/apps/{app_id}/fault-triggers",
-              [this, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
-                }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                nlohmann::json items = nlohmann::json::array();
-                for (const auto & r : engine->list(app_id)) {
-                  items.push_back(FaultTriggerEngine::rule_to_json(r));
-                }
-                res.status = 200;
-                res.set_content(nlohmann::json{{"items", items}}.dump(2), "application/json");
-              })
+        ->get<dto::FaultTriggerRuleList>(
+            "/apps/{app_id}/fault-triggers",
+            [this, to_dto](http::TypedRequest req) -> http::Result<dto::FaultTriggerRuleList> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+              dto::FaultTriggerRuleList result;
+              for (const auto & rule : services_.fault_trigger_engine()->list(*app_id)) {
+                result.items.push_back(to_dto(rule));
+              }
+              return result;
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::VIEWER)
         .summary("List fault-trigger rules")
@@ -786,58 +764,46 @@ void RESTServer::setup_routes() {
             "and auto-clears on recovery.")
         .operation_id("listFaultTriggers")
         .path_param("app_id", "App (entity) the rules are scoped to")
-        // `array of object` said nothing about a rule. The schema now comes
-        // from the same descriptor the engine's rule_to_json() field names are
-        // documented against.
-        .response<dto::FaultTriggerRuleList>(200, "Rule list")
-        // 503 while the engine is still starting (see ft_engine_absent).
-        .errors({503});
+        .success_description("Rule list")
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
 
+    // Keep POST's legacy JSON parser behind the typed response. The generic
+    // DTO reader uses invalid-request for field errors and rejects non-boolean
+    // active values; this endpoint uses invalid-parameter and defaults active.
+    using CreatedRule = http::Created<dto::FaultTriggerRule>;
     route_registry_
-        ->raw("post", "/apps/{app_id}/fault-triggers",
-              [this, ft_json_error, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
+        ->post<CreatedRule>(
+            "/apps/{app_id}/fault-triggers",
+            [this, to_dto](http::TypedRequest req) -> http::Result<std::pair<CreatedRule, http::ResponseAttachments>> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+              const std::string & raw_body = req.raw_for_framework().body;
+#pragma GCC diagnostic pop
+              nlohmann::json body;
+              try {
+                body = nlohmann::json::parse(raw_body);
+              } catch (const nlohmann::json::exception &) {
+                return tl::make_unexpected(ErrorInfo{ERR_INVALID_REQUEST, "request body is not valid JSON", 400});
+              }
+              auto created = services_.fault_trigger_engine()->create(*app_id, body);
+              if (!created) {
+                const auto & [status, message] = created.error();
+                const char * code = ERR_INVALID_PARAMETER;
+                if (status == 404) {
+                  code = ERR_ENTITY_NOT_FOUND;
+                } else if (status == 409) {
+                  code = ERR_PRECONDITION_NOT_FULFILLED;
                 }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                nlohmann::json body;
-                try {
-                  body = nlohmann::json::parse(req.body);
-                } catch (const nlohmann::json::exception &) {
-                  // Malformed request, not semantic validation - ERR_INVALID_REQUEST.
-                  ft_json_error(res, 400, "request body is not valid JSON", ERR_INVALID_REQUEST);
-                  return;
-                }
-                auto created = engine->create(app_id, body);
-                if (!created) {
-                  // The engine reports three statuses and they are three
-                  // different failures. Letting them all fall through to the
-                  // status-shaped default told a client that an unknown app was
-                  // a missing sub-resource and that a duplicate fault_code was a
-                  // malformed parameter it could fix by editing the body.
-                  const int status = created.error().first;
-                  const char * code = ERR_INVALID_PARAMETER;
-                  if (status == 404) {
-                    // The rule names an app the entity registry does not know.
-                    code = ERR_ENTITY_NOT_FOUND;
-                  } else if (status == 409) {
-                    // fault_code is the fault store's primary key, so uniqueness
-                    // is a precondition on the request, not a field format.
-                    code = ERR_PRECONDITION_NOT_FULFILLED;
-                  }
-                  ft_json_error(res, status, created.error().second, code);
-                  return;
-                }
-                // Raw route: the typed registry's automatic 201 `Location`
-                // declaration cannot reach here, so the header is set - and
-                // declared below - by hand. `req.path` already carries the API
-                // prefix, matching the form every other 201 uses.
-                res.set_header("Location", child_resource_path(req.path, created->id));
-                res.status = 201;
-                res.set_content(FaultTriggerEngine::rule_to_json(*created).dump(2), "application/json");
-              })
+                return tl::make_unexpected(ErrorInfo{code, message, status});
+              }
+              http::ResponseAttachments attachments;
+              attachments.with_location(child_resource_path(req.path(), created->id));
+              return std::make_pair(CreatedRule{to_dto(*created)}, std::move(attachments));
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::OPERATOR)
         .summary("Create a fault-trigger rule")
@@ -852,40 +818,34 @@ void RESTServer::setup_routes() {
         .operation_id("createFaultTrigger")
         .path_param("app_id", "App (entity) to scope the rule to")
         .request_body<dto::FaultTriggerRuleCreateRequest>("Fault-trigger rule definition")
-        .response<dto::FaultTriggerRule>(201, "Created rule")
-        .response_header(
-            201, openapi::ResponseHeader{"Location",
-                                         "Absolute path of the created rule, API prefix included (`/api/v1/...`).",
-                                         nlohmann::json{{"type", "string"}, {"format", "uri-reference"}}})
-        // 400/404 come from the registry's automatic response-level
-        // GenericError $ref; only 409 needs a manual declaration.
+        .success_description("Created rule")
         .response(409, "fault_code already used by another rule",
                   nlohmann::json{{"$ref", "#/components/schemas/GenericError"}})
-        // 503 while the engine is still starting (see ft_engine_absent).
-        .errors({503});
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
 
     route_registry_
-        ->raw("delete", "/apps/{app_id}/fault-triggers/{trigger_id}",
-              [this, ft_json_error, ft_engine_absent](const httplib::Request & req, httplib::Response & res) {
-                auto * engine = services_.fault_trigger_engine();
-                if (!engine) {
-                  ft_engine_absent(res);
-                  return;
-                }
-                const std::string app_id = req.matches.size() > 1 ? req.matches[1].str() : std::string{};
-                const std::string id = req.matches.size() > 2 ? req.matches[2].str() : std::string{};
-                std::optional<FaultTriggerEngine::ClearedFault> cleared_fault;
-                const auto & context = http::detail::request_context;
-                const bool audit_eligible = context.request == &req && context.audit_eligible;
-                if (!engine->remove(app_id, id, audit_eligible ? &cleared_fault : nullptr)) {
-                  ft_json_error(res, 404, "no such fault-trigger '" + id + "'");
-                  return;
-                }
-                if (cleared_fault) {
-                  http::TypedRequest(req).record_fault_clear(cleared_fault->code, cleared_fault->data);
-                }
-                res.status = 204;
-              })
+        ->del<http::NoContent>(
+            "/apps/{app_id}/fault-triggers/{trigger_id}",
+            [this](http::TypedRequest req) -> http::Result<http::NoContent> {
+              const auto app_id = req.path_param("1");
+              if (!app_id) {
+                return tl::make_unexpected(app_id.error());
+              }
+              const auto id = req.path_param("2");
+              if (!id) {
+                return tl::make_unexpected(id.error());
+              }
+              std::optional<FaultTriggerEngine::ClearedFault> cleared_fault;
+              auto * engine = services_.fault_trigger_engine();
+              if (!engine->remove(*app_id, *id, req.fault_audit_active() ? &cleared_fault : nullptr)) {
+                return tl::make_unexpected(
+                    ErrorInfo{ERR_RESOURCE_NOT_FOUND, "no such fault-trigger '" + *id + "'", 404});
+              }
+              if (cleared_fault) {
+                req.record_fault_clear(cleared_fault->code, cleared_fault->data);
+              }
+              return http::NoContent{};
+            })
         .tag("FaultTriggers")
         .requires_role(UserRole::OPERATOR)
         .summary("Delete a fault-trigger rule")
@@ -895,9 +855,8 @@ void RESTServer::setup_routes() {
         .operation_id("deleteFaultTrigger")
         .path_param("app_id", "App (entity) the rule is scoped to")
         .path_param("trigger_id", "Rule id as returned on create")
-        .response(204, "Deleted")
-        // 503 while the engine is still starting (see ft_engine_absent).
-        .errors({503});
+        .success_description("Deleted")
+        .gated_on(engine_ready, engine_starting, retry_after_seconds);
   }
 
   auto & reg = *route_registry_;
