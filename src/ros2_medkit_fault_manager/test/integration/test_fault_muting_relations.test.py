@@ -35,7 +35,7 @@ import launch_testing.actions
 import launch_testing.asserts
 import rclpy
 from rclpy.node import Node
-from ros2_medkit_msgs.msg import Fault
+from ros2_medkit_msgs.msg import Fault, FaultEvent
 from ros2_medkit_msgs.srv import ClearFault, ListFaults, ReportFault
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -64,7 +64,7 @@ THRESHOLDS = ''.join(
     f'{_code(v, "PS", role)}:\n  per_source: true\n'
     for v in VARIANTS for role in ('ROOT', 'T_X')) + ''.join(
     f'CL_{t}_PS_{role}:\n  per_source: true\n'
-    for t in ('TR', 'DL') for role in ('R1', 'R2', 'S')) + ''.join(
+    for t in ('TR', 'DL', 'EV') for role in ('R1', 'R2', 'S')) + ''.join(
     f'CL_F5_PS_{role}:\n  per_source: true\n' for role in ('X', 'Y', 'S_1'))
 CORRELATION = 'correlation:\n  enabled: true\n  patterns:\n' + ''.join(
     f'    mx_{v.lower()}_{m.lower()}:\n      codes: ["{_code(v, m, "T")}_*"]\n'
@@ -99,7 +99,7 @@ CORRELATION = 'correlation:\n  enabled: true\n  patterns:\n' + ''.join(
       window_ms: {SHORT_WINDOW_MS}
       mute_symptoms: true
       auto_clear_with_root: true
-""" for t in ('TR', 'DL') for m in MODES) + ''.join(
+""" for t in ('TR', 'DL', 'EV') for m in MODES) + ''.join(
     f"""    - id: f5_a_{m.lower()}
       name: "F5 A {m}"
       mode: hierarchical
@@ -178,6 +178,10 @@ class TestMutingRelations(unittest.TestCase):
         cls.report_client = cls.node.create_client(ReportFault, '/fault_manager/report_fault')
         cls.list_client = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
         cls.clear_client = cls.node.create_client(ClearFault, '/fault_manager/clear_fault')
+        cls.events = []
+        cls.event_sub = cls.node.create_subscription(
+            FaultEvent, '/fault_manager/events',
+            lambda msg: cls.events.append((msg.event_type, msg.fault.fault_code)), 100)
         clients = (cls.report_client, cls.list_client, cls.clear_client)
         for client in clients:
             assert client.wait_for_service(timeout_sec=TIMEOUT_SEC)
@@ -360,6 +364,34 @@ class TestMutingRelations(unittest.TestCase):
 
     def test_the_delay_moves_with_the_mute(self):
         self._each_mode(self._delay_follows_the_relation)
+
+    def _wait_for_event_of(self, code):
+        """Spin until an event for code arrives: events published before it arrived too."""
+        deadline = time.monotonic() + TIMEOUT_SEC
+        while not any(c == code for _, c in self.events):
+            self.assertLess(time.monotonic(), deadline, f'no event for {code}')
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+
+    def _muted_symptom_stays_quiet(self, mode):
+        root, symptom = f'CL_EV_{mode}_R1', f'CL_EV_{mode}_S'
+        owner = '/s' if mode == 'PS' else '*'
+        self._report(root, '/r')
+        self._report(symptom, '/s')
+        self.assertEqual(self._muted({symptom}), {(symptom, owner): root})
+        # After the root's window the report no longer ties the symptom to the root, but
+        # the record is still muted, so its new report must publish nothing.
+        self._cross_window(f'CL_EV_{mode}_SENT', '/s')
+        barrier = f'CL_EV_{mode}_BARRIER'
+        self.events.clear()
+        self._report(symptom, '/s')
+        self._report(barrier, '/b')
+        self._wait_for_event_of(barrier)
+        self.assertEqual([e for e in self.events if e[1] == symptom], [],
+                         'a muted symptom published an event after the window')
+        self.assertEqual(self._muted({symptom}), {(symptom, owner): root})
+
+    def test_a_muted_symptom_publishes_nothing_after_the_window(self):
+        self._each_mode(self._muted_symptom_stays_quiet)
 
 
 @launch_testing.post_shutdown_test()
