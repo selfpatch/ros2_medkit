@@ -156,14 +156,35 @@ class TriggerManager {
   /// The cursors a reader can resume from without loss: from `lowest` (the
   /// id just below the oldest event the log holds) to `newest` (the newest
   /// event's id, or the id just below the first one before any event).
-  /// `delivered` is the newest id any stream sent (mark_delivered), or
-  /// `lowest` if newer: a new stream starts there, so events that fired while
-  /// no stream was open still reach the next one.
+  /// `first` is the id just below the first event the trigger fired in this
+  /// run: a cursor from `first` to `lowest` is one of this run, behind the
+  /// log. `delivered` is the newest id any stream sent (mark_delivered); it
+  /// can be below `lowest` when the log dropped events no stream sent.
   struct StreamCursorRange {
+    uint64_t first;
     uint64_t lowest;
     uint64_t newest;
     uint64_t delivered;
   };
+
+  /// Where a new stream starts reading.
+  struct StreamStart {
+    /// The stream reads after this id. read_stream_events reports the events
+    /// after it that the log dropped as `lost`.
+    uint64_t cursor;
+    /// The client sent a Last-Event-ID that is not an id of this trigger in
+    /// this run (an earlier run, or not an id). The cursor is then the newest
+    /// event and the events the client missed are unknown.
+    bool unknown_id{false};
+  };
+
+  /// Cursor of a new stream. Without `last_event_id` it starts after the
+  /// newest event any stream sent, so events that fired while no stream was
+  /// open reach the next one. A `last_event_id` of this run resumes after
+  /// that id, also one the log has dropped events after. nullopt if the
+  /// trigger does not exist.
+  std::optional<StreamStart> open_stream(const std::string & trigger_id,
+                                         const std::optional<std::string> & last_event_id);
 
   /// Block until the trigger has an event after `cursor`, it stops being
   /// active, or the manager shuts down (true), or until timeout (false).
@@ -305,6 +326,8 @@ class TriggerManager {
     /// Stream id of the newest event, random per trigger and run. Guarded by
     /// mtx.
     uint64_t newest_stream_id{draw_first_stream_id() - 1};
+    /// Id just below the first event (StreamCursorRange::first).
+    const uint64_t first_stream_cursor{newest_stream_id};
     /// Newest id a stream sent (StreamCursorRange::delivered). Guarded by mtx.
     uint64_t delivered_stream_id{newest_stream_id};
     /// Cursor of wait_for_event / consume_pending_event. Guarded by mtx.

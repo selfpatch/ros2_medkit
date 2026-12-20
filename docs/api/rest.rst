@@ -3332,11 +3332,12 @@ Trigger Events (SSE Stream)
    id any stream sent, so a client has a cursor before the first event, and
    gets the events after it: those that fired while no stream was open, then
    the new ones. A stream opened with ``Last-Event-ID`` first replays the
-   events after that id. Any id the trigger no longer holds the events after -
-   one from an earlier gateway run, or one more than 100 events back - starts
-   the stream with an events-lost frame (below) and then goes on from the
-   newest event: events the client never got are gone, so re-read the
-   resource for its current value.
+   events after that id. When more than 100 events fired after ``n`` or after
+   the ``Last-Event-ID``, the stream first sends an events-lost frame (below)
+   with the count of the events the trigger no longer holds, then the 100 it
+   holds. An id from an earlier gateway run starts the stream with an
+   events-lost frame and then goes on from the newest event. Events the
+   client never got are gone, so re-read the resource for its current value.
 
    A brief disconnect does not by itself lose events. Each trigger keeps its
    newest 100 events, filled as conditions fire whether or not a client is
