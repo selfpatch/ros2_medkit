@@ -23,9 +23,11 @@ namespace ros2_medkit_gateway {
 
 namespace fd = ros2_medkit::fault_detection;
 
-TriggerFaultFeed::TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier, FaultOwnerFn resolver)
+TriggerFaultFeed::TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier, FaultOwnerFn resolver,
+                                   EntityTypesFn entity_types)
   : notifier_(notifier)
   , resolver_(std::move(resolver))
+  , entity_types_(std::move(entity_types))
   , subscription_(source.subscribe([this](const fd::FaultEventRecord & event) {
     on_event(event);
   })) {
@@ -37,6 +39,10 @@ TriggerFaultFeed::~TriggerFaultFeed() {
 
 void TriggerFaultFeed::set_fault_owner_resolver(FaultOwnerFn resolver) {
   resolver_ = std::move(resolver);
+}
+
+void TriggerFaultFeed::set_entity_types_resolver(EntityTypesFn entity_types) {
+  entity_types_ = std::move(entity_types);
 }
 
 void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
@@ -64,9 +70,21 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
 
   // The leading slash matches the resource_path that parse_resource_uri() gives a trigger.
   const std::string resource_path = "/" + event.fault.fault_code;
-  // The entity is informational (triggers match by the "faults" scope function): the owning App, or none.
-  notifier_.notify("faults", entity_id.empty() ? SovdEntityType::UNKNOWN : SovdEntityType::APP, entity_id,
-                   resource_path, fault_json, change_type);
+  // The entity is informational for triggers, which match by the "faults" scope function. Plugin filters match by it.
+  if (!entity_id.empty()) {
+    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
+    return;
+  }
+  // An owner that is itself an entity id (a fault reported under it) is one change of the entities that hold it.
+  std::vector<SovdEntityType> types;
+  if (entity_types_) {
+    types = entity_types_(owner);
+  }
+  if (!types.empty()) {
+    notifier_.notify_shared_id("faults", std::move(types), owner, resource_path, fault_json, change_type);
+    return;
+  }
+  notifier_.notify("faults", SovdEntityType::UNKNOWN, "", resource_path, fault_json, change_type);
 }
 
 }  // namespace ros2_medkit_gateway

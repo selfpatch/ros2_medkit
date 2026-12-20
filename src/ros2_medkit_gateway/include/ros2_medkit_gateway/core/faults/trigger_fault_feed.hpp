@@ -28,17 +28,22 @@ namespace ros2_medkit_gateway {
 ///
 /// Which triggers a change reaches is decided from the record's owner (its first reporting source) by the trigger
 /// manager's "faults" scope function, not from the change's entity id. The entity id is the app the resolver maps the
-/// owner to, or empty when no app owns it, and is informational. The resource path is "/" plus the fault code; the
-/// value is the fault JSON plus `event_type`. An event without an owner is dropped. The feed holds one subscription on
-/// the source, so other consumers can subscribe to the same source.
+/// owner to. An owner no app owns that is itself an entity id is one change of the types the entity-types lookup names
+/// for it (ResourceChangeNotifier::notify_shared_id()), so a plugin filter of a type holding the id gets it. Any other
+/// owner gives an empty entity id and no type. The entity id and types are informational for triggers. The resource
+/// path is "/" plus the fault code; the value is the fault JSON plus `event_type`. An event without an owner is
+/// dropped. The feed holds one subscription on the source, so other consumers can subscribe to the same source.
 class TriggerFaultFeed {
  public:
   /// Maps a record's owner (its reporting source) to the id of the app whose scope holds it, or "" when no app does.
   using FaultOwnerFn = std::function<std::string(const std::string & owner)>;
+  /// The types of the entities that hold an id (ThreadSafeEntityCache::entity_types_of() in the gateway).
+  using EntityTypesFn = std::function<std::vector<SovdEntityType>(const std::string &)>;
 
   /// Subscribes to `source` at once. `source` and `notifier` must outlive the feed.
   /// Destroying the feed ends its subscription and waits for a running callback.
-  TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier, FaultOwnerFn resolver = {});
+  TriggerFaultFeed(FaultEventSource & source, ResourceChangeNotifier & notifier, FaultOwnerFn resolver = {},
+                   EntityTypesFn entity_types = {});
   ~TriggerFaultFeed();
   TriggerFaultFeed(const TriggerFaultFeed &) = delete;
   TriggerFaultFeed & operator=(const TriggerFaultFeed &) = delete;
@@ -48,11 +53,15 @@ class TriggerFaultFeed {
   /// Replaces the resolver. Call it before events can arrive: it is not synchronised with delivery.
   void set_fault_owner_resolver(FaultOwnerFn resolver);
 
+  /// Replaces the entity-types lookup. Call it before events can arrive: it is not synchronised with delivery.
+  void set_entity_types_resolver(EntityTypesFn entity_types);
+
  private:
   void on_event(const ros2_medkit::fault_detection::FaultEventRecord & event);
 
   ResourceChangeNotifier & notifier_;
   FaultOwnerFn resolver_;
+  EntityTypesFn entity_types_;
   FaultEventSubscription subscription_;
 };
 
