@@ -1339,6 +1339,9 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
 
     if (trigger_fault_subscriber_) {
       trigger_fault_subscriber_->set_fault_owner_resolver(make_fault_owner_resolver(thread_safe_cache_));
+      trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & id) {
+        return thread_safe_cache_.entity_types_of(id);
+      });
     }
 
     RCLCPP_INFO(get_logger(), "Trigger subsystem: enabled (max=%d, storage=%s)", trigger_host_.max_triggers,
