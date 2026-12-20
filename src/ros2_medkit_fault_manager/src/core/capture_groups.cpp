@@ -31,6 +31,11 @@ CaptureGroups::Admission CaptureGroups::admit(const std::string & code, const st
     return Admission::kEnqueue;
   }
   Group & group = it->second;
+  if (group.running && group.left.count(owner) > 0) {
+    // Cleared and confirmed again (once more) while the run that it left still goes on.
+    solo_.emplace(code, owner);
+    return Admission::kEnqueue;
+  }
   const bool is_new = group.owners.insert(owner).second;
   if (!group.running || is_new) {
     // Queued: its one job samples after this confirmation. Running and new: the record is written
@@ -42,6 +47,7 @@ CaptureGroups::Admission CaptureGroups::admit(const std::string & code, const st
   // a pre-clear sample on a record cleared and confirmed again since, which the clear promised gone;
   // the cost is that a record healing and failing again keeps no sample of the healed occurrence.
   group.owners.erase(owner);
+  group.left.insert(owner);
   solo_.emplace(code, owner);
   return Admission::kEnqueue;
 }
@@ -90,22 +96,32 @@ std::set<std::string> CaptureGroups::take_unwritten(const std::string & code, co
   return todo;
 }
 
-void CaptureGroups::withdraw(const std::string & code, const std::string & owner) {
+std::set<std::string> CaptureGroups::withdraw(const std::string & code, const std::string & owner) {
   std::lock_guard<std::mutex> lock(mutex_);
+  std::set<std::string> members;
   const auto solo = solo_.find({code, owner});
   if (solo != solo_.end()) {
     solo_.erase(solo);
-    return;
+    return members;
   }
   auto it = groups_.find(code);
   if (it != groups_.end() && !it->second.running && it->second.primary == owner) {
+    members = std::move(it->second.owners);
+    members.erase(owner);
     groups_.erase(it);
   }
+  return members;
 }
 
 void CaptureGroups::drop(const std::string & code) {
   std::lock_guard<std::mutex> lock(mutex_);
   groups_.erase(code);
+}
+
+bool CaptureGroups::still_member(const std::string & code, const std::string & owner) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = groups_.find(code);
+  return it == groups_.end() || it->second.owners.count(owner) > 0;
 }
 
 bool CaptureGroups::has_group(const std::string & code) const {

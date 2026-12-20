@@ -165,3 +165,32 @@ TEST(CaptureGroupsTest, ASamplerWhoseGroupIsGoneWritesItsOwnRecordOnly) {
   groups.drop("F");
   EXPECT_EQ(write_all(groups, "F", "/a"), (Owners{"/a"}));
 }
+
+TEST(CaptureGroupsTest, AMemberConfirmingTwiceWhileItRunsNeverGetsTheRunningSample) {
+  CaptureGroups groups;
+  ASSERT_EQ(groups.admit("F", "/a"), Admission::kEnqueue);
+  ASSERT_EQ(groups.admit("F", "/b"), Admission::kJoined);
+  ASSERT_EQ(groups.start("F", "/a"), Start::kSample);
+  // /b is cleared and confirmed twice while the capture runs. Both occurrences are newer than
+  // the running sample, so each gets a job of its own and the run writes /a only.
+  EXPECT_EQ(groups.admit("F", "/b"), Admission::kEnqueue);
+  EXPECT_EQ(groups.admit("F", "/b"), Admission::kEnqueue);
+  EXPECT_FALSE(groups.still_member("F", "/b"));
+  EXPECT_EQ(write_all(groups, "F", "/a"), (Owners{"/a"}));
+  EXPECT_EQ(groups.start("F", "/b"), Start::kAlone);
+  EXPECT_EQ(groups.start("F", "/b"), Start::kAlone);
+}
+
+TEST(CaptureGroupsTest, AMemberThatLeavesWhileTheSamplerWritesIsSkipped) {
+  CaptureGroups groups;
+  ASSERT_EQ(groups.admit("F", "/a"), Admission::kEnqueue);
+  ASSERT_EQ(groups.admit("F", "/b"), Admission::kJoined);
+  ASSERT_EQ(groups.start("F", "/a"), Start::kSample);
+  const auto todo = groups.take_unwritten("F", "/a", {});
+  ASSERT_EQ(todo, (Owners{"/a", "/b"}));
+  // While /a is written, /b is cleared and confirmed again: the copy still names it.
+  EXPECT_TRUE(groups.still_member("F", "/b"));
+  EXPECT_EQ(groups.admit("F", "/b"), Admission::kEnqueue);
+  EXPECT_FALSE(groups.still_member("F", "/b"));
+  EXPECT_TRUE(groups.still_member("F", "/a"));
+}

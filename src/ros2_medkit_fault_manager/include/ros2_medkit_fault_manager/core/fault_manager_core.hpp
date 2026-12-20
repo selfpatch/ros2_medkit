@@ -70,6 +70,8 @@ enum class CaptureEnqueue {
 struct CaptureResult {
   CaptureEnqueue result{CaptureEnqueue::kNone};
   FaultId evicted_id;  ///< Set only for kEvictedOldest.
+  /// kEvictedOldest only: records that had joined the evicted capture. They lost it as well.
+  std::vector<FaultId> evicted_joined;
 };
 
 /// Snapshot and rosbag capture the core triggers. Called with the core mutex held; must not call back into the core.

@@ -600,8 +600,9 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
     capture_pool_ = std::make_unique<CaptureThreadPool>(
         static_cast<std::size_t>(capture_pool_size_), static_cast<std::size_t>(capture_queue_depth_),
         capture_queue_full_policy_, log_sink_,
-        [snap, bag, rosbag_mutex](const FaultId & id) {
-          if (snap) {
+        [snap, bag, rosbag_mutex, bag_only = bag_only_jobs_](const FaultId & id) {
+          // A joined record's snapshots come from the shared capture; its job records the bag only.
+          if (snap && !bag_only->take(id)) {
             snap->capture(id);
           }
           if (bag) {
@@ -741,18 +742,34 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   }
   // A per-source record whose code is already captured inside the cooldown shares that capture. Its
   // snapshots need no worker; only a recording still does.
-  if (snapshot_capture_ && snapshot_capture_->admit(id) == SnapshotCapture::Admission::kJoined && !rosbag_capture_) {
+  const bool joined = snapshot_capture_ && snapshot_capture_->admit(id) == SnapshotCapture::Admission::kJoined;
+  if (joined && !rosbag_capture_) {
     return {core::CaptureEnqueue::kAccepted, {}};
   }
+  if (joined) {
+    bag_only_jobs_->add(id);
+  }
   const EnqueueOutcome outcome = capture_pool_->enqueue(id, severity);
+  if (joined && outcome.result != EnqueueResult::kAccepted && outcome.result != EnqueueResult::kEvictedOldest) {
+    bag_only_jobs_->take(id);  // the job was not queued
+  }
   // Every drop is a lost recording: one WARN each, not throttled.
   const char * policy = capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest";
   switch (outcome.result) {
     case EnqueueResult::kAccepted:
       return {core::CaptureEnqueue::kAccepted, {}};
-    case EnqueueResult::kEvictedOldest:
-      if (snapshot_capture_ && outcome.evicted_id) {
-        snapshot_capture_->withdraw(*outcome.evicted_id);
+    case EnqueueResult::kEvictedOldest: {
+      std::vector<FaultId> evicted_joined;
+      if (outcome.evicted_id) {
+        // An evicted bag-only job takes its entry along; an evicted group frees its members' jobs to
+        // sample for themselves.
+        bag_only_jobs_->take(*outcome.evicted_id);
+        if (snapshot_capture_) {
+          evicted_joined = snapshot_capture_->withdraw(*outcome.evicted_id);
+        }
+        for (const auto & member : evicted_joined) {
+          bag_only_jobs_->take(member);
+        }
       }
       RCLCPP_WARN(get_logger(),
                   "Capture queue full (%s): dropped the pending capture of '%s' (priority %lld) for '%s' "
@@ -760,7 +777,8 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
                   policy, outcome.evicted_id ? outcome.evicted_id->fault_code.c_str() : "?",
                   static_cast<long long>(outcome.dropped_priority), fault_code.c_str(), capture_pool_size_,
                   capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
-      return {core::CaptureEnqueue::kEvictedOldest, outcome.evicted_id.value_or(FaultId{})};
+      return {core::CaptureEnqueue::kEvictedOldest, outcome.evicted_id.value_or(FaultId{}), std::move(evicted_joined)};
+    }
     case EnqueueResult::kDroppedNewest:
       if (snapshot_capture_) {
         snapshot_capture_->withdraw(id);

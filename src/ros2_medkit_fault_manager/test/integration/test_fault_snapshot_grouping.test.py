@@ -70,7 +70,22 @@ SNAPSHOTS_FILE = _temp_file(
     '  "XG_PROBE_.*":\n    - /grouping/counter\n')
 
 
-def generate_test_description():
+def make_test_description(rosbag_dir=None):
+    """Launch the fault manager; with @p rosbag_dir rosbag capture is on (see the _rosbag twin)."""
+    rosbag = {'snapshots.rosbag.enabled': False}
+    if rosbag_dir:
+        # One worker: the jobs of the joined records start only after the shared capture wrote
+        # them and closed, which is where a job that samples again would show a second capture.
+        rosbag = {
+            'snapshots.capture_pool_size': 1,
+            'snapshots.rosbag.enabled': True,
+            'snapshots.rosbag.topics': '/grouping/counter',
+            'snapshots.rosbag.format': 'mcap',
+            'snapshots.rosbag.storage_path': rosbag_dir,
+            'snapshots.rosbag.duration_sec': 5.0,
+            'snapshots.rosbag.duration_after_sec': 0.0,
+            'snapshots.rosbag.lazy_start': False,
+        }
     fault_manager_node = launch_ros.actions.Node(
         package='ros2_medkit_fault_manager',
         executable='fault_manager_node',
@@ -87,7 +102,7 @@ def generate_test_description():
             'snapshots.background_capture': False,
             'snapshots.timeout_sec': 5.0,
             'snapshots.capture_pool_size': 3,
-            'snapshots.rosbag.enabled': False,
+            **rosbag,
         }],
         sigterm_timeout='30',
         sigkill_timeout='15',
@@ -96,6 +111,10 @@ def generate_test_description():
         LaunchDescription([fault_manager_node, launch_testing.actions.ReadyToTest()]),
         {'fault_manager_node': fault_manager_node},
     )
+
+
+def generate_test_description():
+    return make_test_description()
 
 
 class TestSnapshotGrouping(unittest.TestCase):
@@ -215,6 +234,15 @@ class TestSnapshotGrouping(unittest.TestCase):
         self.assertEqual(
             {json.dumps(d['topics'], sort_keys=True) for d in captures},
             {json.dumps(captures[0]['topics'], sort_keys=True)})
+
+        # Each joined record still has a pool job when rosbag is on (the _rosbag twin, one worker).
+        # A probe queued after them has its snapshot only once those jobs ran; none of them may
+        # have sampled again.
+        self._report('XG_PROBE_DRAIN', '/grp/probe')
+        self._wait_snapshot('XG_PROBE_DRAIN', '')
+        for source in SOURCES:
+            self.assertEqual(self._wait_snapshot('XG.GROUP', source)['captured_at'],
+                             captures[0]['captured_at'], f'{source} was sampled again')
 
         # Three records carry the code, so an unscoped call is refused and returns no evidence.
         unscoped = self._snapshot('XG.GROUP', '')
