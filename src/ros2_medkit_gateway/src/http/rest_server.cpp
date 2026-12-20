@@ -1440,7 +1440,8 @@ void RESTServer::setup_routes() {
         // 503 when the fault store cannot be read - same unreachable-in-test
         // branch as the list route above.
         .errors({503})
-        .operation_id(std::string("clearAll") + capitalize(et.singular) + "Faults");
+        .operation_id(std::string("clearAll") + capitalize(et.singular) + "Faults")
+        .query<dto::FaultClearQuery>();
 
     // --- Logs ---
     // PR-403 commit 23: 3 log routes migrated to typed RouteRegistry API.

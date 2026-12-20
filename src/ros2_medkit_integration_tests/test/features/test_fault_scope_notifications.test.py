@@ -56,7 +56,6 @@ import time
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import rclpy
@@ -76,7 +75,9 @@ from ros2_medkit_test_utils.constants import (
 )
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
-    create_fault_manager_node,
+    fault_manager_params,
+    start_fault_manager_process,
+    stop_fault_manager_process,
     create_gateway_node,
 )
 from ros2_medkit_test_utils.ros_graph import wait_until
@@ -205,6 +206,17 @@ MANIFEST_PATH = _write_manifest()
 STREAM_CAPACITY = {'sse.max_clients': 40, 'server.http_thread_pool_size': 48}
 
 
+def _fault_manager_params():
+    return fault_manager_params(
+        rosbag_topics=[SIGNAL_TOPIC],
+        snapshot_topics=[SIGNAL_TOPIC],
+        # One FAILED report confirms; a later report from another source is
+        # a fault_updated event on the confirmed fault. Two PASSED reports heal.
+        extra_params={'confirmation_threshold': -1, 'healing_enabled': True,
+                      'healing_threshold': 1},
+    )
+
+
 def generate_test_description():
     manifest_params = {
         'discovery.manifest_path': MANIFEST_PATH,
@@ -222,23 +234,9 @@ def generate_test_description():
             extra_params={**STREAM_CAPACITY, **manifest_params,
                           'discovery.mode': 'manifest_only'}),
     ]
-    fault_manager = create_fault_manager_node(
-        rosbag_topics=[SIGNAL_TOPIC],
-        snapshot_topics=[SIGNAL_TOPIC],
-        # One FAILED report confirms; a later report from another source is
-        # a fault_updated event on the confirmed fault. Two PASSED reports heal.
-        extra_params={'confirmation_threshold': -1, 'healing_enabled': True,
-                      'healing_threshold': 1},
-    )
     return (
         LaunchDescription([
             *gateways,
-            # The order is the point, not a readiness guess: the fault manager
-            # resolves an explicit topic's type only in its first 10 s, so the
-            # test's SIGNAL_TOPIC publisher has to exist first. setUpClass
-            # checks that it subscribed.
-            # nosemgrep: medkit-test-timer-action-start-delay -- publisher first, see above
-            TimerAction(period=2.0, actions=[fault_manager]),
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateways[0]},
@@ -362,6 +360,9 @@ class TestFaultScopeNotifications(GatewayTestCase):
             cls._executor.add_node(node)
         cls._spin_thread = threading.Thread(target=cls._executor.spin, daemon=True)
         cls._spin_thread.start()
+        # The fault manager resolves an explicit topic's type only at startup, so it starts once
+        # the publisher above exists: the order is this code's, not a launch delay.
+        cls._fault_manager = start_fault_manager_process(_fault_manager_params())
 
         super().setUpClass()
         assert cls._report_client.wait_for_service(timeout_sec=30.0), \
@@ -381,11 +382,13 @@ class TestFaultScopeNotifications(GatewayTestCase):
 
     @classmethod
     def tearDownClass(cls):
+        exit_code = stop_fault_manager_process(cls._fault_manager)
         cls._executor.shutdown()
         cls._spin_thread.join(timeout=5)
         for node in [*cls._nodes, cls._reporter]:
             node.destroy_node()
         rclpy.shutdown()
+        assert exit_code == 0, f'the fault manager exited with {exit_code}'
 
     # ------------------------------------------------------------------
     # Fixture helpers

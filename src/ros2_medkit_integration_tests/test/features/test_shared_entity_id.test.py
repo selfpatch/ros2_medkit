@@ -379,6 +379,8 @@ class TestSharedEntityId(GatewayTestCase):
 
         self._report_fault(SHARED, 'PLUGIN_SHARED_FAULT')
         self._report_fault(UNHELD, 'PLUGIN_UNHELD_FAULT')
+        # An external App's source is its bare id, which a Component shares here.
+        self._report_fault(UNIT, 'PLUGIN_UNIT_FAULT')
         # The changes reach the filters in report order: a later fault under the
         # Component-only id ends what the earlier faults could have sent.
         self._report_fault(PLC, 'PLUGIN_MARKER')
@@ -396,10 +398,10 @@ class TestSharedEntityId(GatewayTestCase):
             untyped_marker = count('untyped', 'PLUGIN_MARKER')
             if untyped_marker == 0 or count('component', 'PLUGIN_MARKER') != untyped_marker:
                 return None
-            shared = {
-                count(name, 'PLUGIN_SHARED_FAULT') for name in ('untyped', 'app', 'component')
-            }
-            return d['changes'] if len(shared) == 1 else None
+            even = all(
+                len({count(name, code) for name in ('untyped', 'app', 'component')}) == 1
+                for code in ('PLUGIN_SHARED_FAULT', 'PLUGIN_UNIT_FAULT'))
+            return d['changes'] if even else None
 
         try:
             changes = self.poll_endpoint_until(FAULT_CHANGES, settled, timeout=30.0)
@@ -425,6 +427,18 @@ class TestSharedEntityId(GatewayTestCase):
             'component': [('Component', ('Component', 'App'))] * events,
             'function': [],
         }, f'the fault under {SHARED!r}, held by a Component and an App')
+
+        # The external App plc_unit and the Component plc_unit hold one id: the App's
+        # source resolves to the App, and the Component's filter still gets the change.
+        unit = got('PLUGIN_UNIT_FAULT')
+        unit_events = len(unit['app'])
+        self.assertGreaterEqual(unit_events, 1, f'the App filter got no change: {changes}')
+        self.assertEqual(unit, {
+            'untyped': [('Unknown', ('Component', 'App'))] * unit_events,
+            'app': [('App', ('Component', 'App'))] * unit_events,
+            'component': [('Component', ('Component', 'App'))] * unit_events,
+            'function': [],
+        }, f'the fault under {UNIT!r}, held by a Component and an external App')
 
         # One entity holds the marker's id: a change of its type, listing none.
         marker = got('PLUGIN_MARKER')

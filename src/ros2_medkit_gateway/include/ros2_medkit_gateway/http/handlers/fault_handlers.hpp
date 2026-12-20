@@ -162,18 +162,17 @@ class FaultHandlers {
   /**
    * @brief Scope check used by per-entity fault routes.
    *
-   * Returns true iff every entry in `fault["reporting_sources"]` is in scope
-   * for `source_fqns`. A source matches a scope FQN when it equals the FQN
-   * or is a strict path-child (i.e. `<fqn>/<...>`), so similarly named nodes
-   * like `/ns/node` and `/ns/node_extra` are not conflated.
+   * Returns true iff any string entry in `fault["reporting_sources"]` is in
+   * scope for `source_fqns`. A source matches a scope FQN when it equals the
+   * FQN or is a strict path-child (i.e. `<fqn>/<...>`), so similarly named
+   * nodes like `/ns/node` and `/ns/node_extra` are not conflated.
    *
    * A per_source record names one reporting source; a shared record names
-   * every source that reported it, and is in the entity's scope only when all
-   * of them are.
+   * every source that reported it, and is in the scope of each entity that
+   * holds one of them.
    *
-   * An empty scope set, an empty `reporting_sources` array, a missing
-   * `reporting_sources` field, or any non-string source entry all return
-   * false - there is no vacuous "all match" case.
+   * Non-string entries are skipped. An empty scope set, an empty or missing
+   * `reporting_sources`, or one with no string entry in scope returns false.
    *
    * Public for direct unit testing. Called through the per-entity routes.
    */
@@ -230,6 +229,21 @@ class FaultHandlers {
    */
   static std::unordered_map<std::string, std::set<std::string>>
   build_source_entity_map(const ThreadSafeEntityCache & cache);
+
+  /// Owners for a plugin FaultProvider clear of @p fault_code on a plugin entity, resolved as the
+  /// per-code DELETE resolves them. When the fault manager holds the code, each record of it in
+  /// the entity's scope with its stored owner (`*` for a shared record); a record locked through
+  /// another entity refuses the clear (409), or with @p skip_locked is left out. When the fault
+  /// manager does not hold the code, or its service does not answer, the code is the plugin's own:
+  /// one empty owner for the provider to resolve. An empty result means the fault manager holds
+  /// the code but no record of it is in scope.
+  tl::expected<std::vector<std::string>, ErrorInfo>
+  plugin_clear_owners(const http::TypedRequest & req, const EntityInfo & entity_info, const std::string & fault_code,
+                      const nlohmann::json & held_faults, bool skip_locked);
+
+  /// Every record the fault manager holds, for plugin_clear_owners(). A fault manager whose
+  /// service does not answer holds nothing the route can see: an empty array.
+  nlohmann::json held_records_for_plugin_clear();
 
  private:
   /**

@@ -272,6 +272,45 @@ void SSEFaultHandler::on_fault_event(const fd::FaultEventRecord & event) {
   enqueue(std::move(queued));
 }
 
+ros2_medkit::fault_detection::FaultEventRecord
+SSEFaultHandler::relayed_fault_event(const nlohmann::json & payload, const std::string & sse_event_type) {
+  ros2_medkit::fault_detection::FaultEventRecord record;
+  const auto & type_field = payload.find("event_type");
+  record.event_type =
+      (type_field != payload.end() && type_field->is_string()) ? type_field->get<std::string>() : sse_event_type;
+  if (payload.contains("fault") && payload["fault"].is_object()) {
+    const auto & fault = payload["fault"];
+    if (fault.contains("fault_code") && fault["fault_code"].is_string()) {
+      record.fault.fault_code = fault["fault_code"].get<std::string>();
+    }
+    // The supersede key names the record by its owner, or else its first reporting source, so
+    // two records of one per_source code on one peer stay two events under backpressure.
+    if (fault.contains("owner") && fault["owner"].is_string()) {
+      record.fault.owner = fault["owner"].get<std::string>();
+    }
+    if (fault.contains("reporting_sources") && fault["reporting_sources"].is_array()) {
+      for (const auto & source : fault["reporting_sources"]) {
+        if (source.is_string()) {
+          record.fault.reporting_sources.push_back(source.get<std::string>());
+        }
+      }
+    }
+  }
+  // The eviction pass never discards an entry that carries a cascade, because
+  // those symptom codes get no event of their own and exist nowhere else.
+  // Reading them back is what puts a relayed cascade under the same protection
+  // as a local one.
+  if (payload.contains("auto_cleared_codes") && payload["auto_cleared_codes"].is_array()) {
+    for (const auto & code : payload["auto_cleared_codes"]) {
+      if (code.is_string()) {
+        record.auto_cleared_codes.push_back(code.get<std::string>());
+      }
+    }
+  }
+
+  return record;
+}
+
 void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
   // The peer writes the event, and the payload is serialized again below once
   // the attribution is added, which recurses once per level: judged on its
@@ -297,26 +336,7 @@ void SSEFaultHandler::on_peer_event(const StreamEvent & event) {
   // numeric event_type would throw out of the relay's reader thread.
   QueuedEvent queued;
   queued.peer = event.peer_name;
-  const auto & type_field = payload.find("event_type");
-  queued.event.event_type =
-      (type_field != payload.end() && type_field->is_string()) ? type_field->get<std::string>() : event.event_type;
-  if (payload.contains("fault") && payload["fault"].is_object()) {
-    const auto & fault = payload["fault"];
-    if (fault.contains("fault_code") && fault["fault_code"].is_string()) {
-      queued.event.fault.fault_code = fault["fault_code"].get<std::string>();
-    }
-  }
-  // The eviction pass never discards an entry that carries a cascade, because
-  // those symptom codes get no event of their own and exist nowhere else.
-  // Reading them back is what puts a relayed cascade under the same protection
-  // as a local one.
-  if (payload.contains("auto_cleared_codes") && payload["auto_cleared_codes"].is_array()) {
-    for (const auto & code : payload["auto_cleared_codes"]) {
-      if (code.is_string()) {
-        queued.event.auto_cleared_codes.push_back(code.get<std::string>());
-      }
-    }
-  }
+  queued.event = relayed_fault_event(payload, event.event_type);
 
   // Attribution goes next to whatever the peer already put under x-medkit,
   // which for a fault event is the entity it resolved. Overwriting the object

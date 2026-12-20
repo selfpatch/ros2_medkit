@@ -355,15 +355,18 @@ void TriggerManager::sweep_orphaned_triggers() {
     if (shutdown_flag_.load()) {
       return;
     }
+    const ReplayFetch fetch = fetch_restore_replay(*state);
+    ReplayOutcome outcome;
     bool ended = false;
     {
       std::lock_guard<std::mutex> lock(state->mtx);
       if (state->info.status != TriggerStatus::ACTIVE || !state->active.load()) {
         continue;
       }
-      ended = replay_restored_locked(*state);
+      ended = replay_restored_locked(*state, fetch, outcome);
       state->cv.notify_all();
     }
+    finish_restore_replay(outcome);
     if (ended) {
       remove(id);
     }
@@ -1145,11 +1148,8 @@ std::optional<bool> TriggerManager::evaluate_locked(TriggerState & state, const 
   return fired;
 }
 
-bool TriggerManager::replay_restored_locked(TriggerState & state) {
-  // The sweep and the dispatch worker both call this; the first one replays.
-  if (!state.replay_pending.load()) {
-    return false;
-  }
+TriggerManager::ReplayFetch TriggerManager::fetch_restore_replay(const TriggerState & state) {
+  ReplayFetch fetch;
   RestoreReplayFn replay_fn;
   {
     std::lock_guard<std::mutex> lock(hierarchy_mutex_);
@@ -1159,18 +1159,36 @@ bool TriggerManager::replay_restored_locked(TriggerState & state) {
     }
   }
   if (!replay_fn) {
+    fetch.no_replay_fn = true;
+    return fetch;
+  }
+  fetch.items = replay_fn(state.info.entity_type, state.info.entity_id);
+  return fetch;
+}
+
+bool TriggerManager::replay_restored_locked(TriggerState & state, const ReplayFetch & fetch, ReplayOutcome & outcome) {
+  // The sweep and the dispatch worker both fetch; the first one under the lock replays.
+  if (!state.replay_pending.load()) {
+    return false;
+  }
+  if (fetch.no_replay_fn) {
     state.replay_pending.store(false);
     return false;
   }
-  auto items = replay_fn(state.info.entity_type, state.info.entity_id);
-  if (!items) {
+  if (!fetch.items) {
     return false;  // Entity not in the cache yet.
   }
   state.replay_pending.store(false);
 
+  outcome.trigger_id = state.info.id;
+  outcome.entity_id = state.info.entity_id;
+  outcome.log_settings = state.info.log_settings;
+  outcome.condition_type = state.info.condition_type;
+  outcome.resource_uri = state.info.resource_uri;
+
   bool evaluated_any = false;
   bool ended = false;
-  for (const auto & item : *items) {
+  for (const auto & item : *fetch.items) {
     if (item.is_object()) {
       auto id_it = item.find("id");
       if (id_it != item.end() && id_it->is_string()) {
@@ -1185,19 +1203,7 @@ bool TriggerManager::replay_restored_locked(TriggerState & state) {
     if (!*evaluated) {
       continue;
     }
-    if (state.info.log_settings.has_value() && log_manager_) {
-      const auto & ls = *state.info.log_settings;
-      try {
-        log_manager_->add_log_entry(state.info.entity_id, ls.value("severity", "info"),
-                                    ls.value("marker", "Trigger fired"),
-                                    {{"trigger_id", state.info.id},
-                                     {"condition_type", state.info.condition_type},
-                                     {"resource", state.info.resource_uri}},
-                                    notifier_sub_id_);
-      } catch (...) {
-        // Don't let log entry failure prevent trigger delivery
-      }
-    }
+    ++outcome.log_entries;
     if (!state.info.multishot) {
       state.info.status = TriggerStatus::TERMINATED;
       state.active.store(false);
@@ -1207,14 +1213,38 @@ bool TriggerManager::replay_restored_locked(TriggerState & state) {
   }
 
   if (evaluated_any && config_.on_restart_behavior == "restore" && state.info.persistent) {
-    (void)store_.save_state(state.info.id, state.previous_value);
+    outcome.saved_state = state.previous_value;
   }
-  if (ended && state.info.persistent) {
+  outcome.persist_terminated = ended && state.info.persistent;
+  return ended;
+}
+
+void TriggerManager::finish_restore_replay(const ReplayOutcome & outcome) {
+  // The rule of on_resource_change: the data was captured under state.mtx, the I/O runs after it is
+  // released, so a slow plugin or store blocks no stream or evaluation of the trigger.
+  if (outcome.log_settings.has_value() && log_manager_) {
+    const auto & ls = *outcome.log_settings;
+    for (size_t i = 0; i < outcome.log_entries; ++i) {
+      try {
+        log_manager_->add_log_entry(outcome.entity_id, ls.value("severity", "info"),
+                                    ls.value("marker", "Trigger fired"),
+                                    {{"trigger_id", outcome.trigger_id},
+                                     {"condition_type", outcome.condition_type},
+                                     {"resource", outcome.resource_uri}},
+                                    notifier_sub_id_);
+      } catch (...) {
+        // Don't let log entry failure prevent trigger delivery
+      }
+    }
+  }
+  if (outcome.saved_state) {
+    (void)store_.save_state(outcome.trigger_id, *outcome.saved_state);
+  }
+  if (outcome.persist_terminated) {
     nlohmann::json fields;
     fields["status"] = "TERMINATED";
-    (void)store_.update(state.info.id, fields);
+    (void)store_.update(outcome.trigger_id, fields);
   }
-  return ended;
 }
 
 void TriggerManager::on_resource_change(const ResourceChange & change) {
@@ -1283,6 +1313,12 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
       continue;
     }
 
+    // A pending restore replay reads what the entity lists before state->mtx is taken.
+    ReplayFetch replay_fetch;
+    if (state->replay_pending.load()) {
+      replay_fetch = fetch_restore_replay(*state);
+    }
+
     // A restored trigger whose entity a live change finds has seen it, as it
     // would at the next sweep; the sweep can then remove it once it is gone.
     if (!state->entity_seen.load() && entity_exists(*state)) {
@@ -1301,13 +1337,17 @@ void TriggerManager::on_resource_change(const ResourceChange & change) {
     // pending the live change is not judged: the replay that succeeds lists
     // it, after the entries logged before it.
     if (state->replay_pending.load()) {
-      const bool ended = replay_restored_locked(*state);
+      ReplayOutcome outcome;
+      const bool ended = replay_restored_locked(*state, replay_fetch, outcome);
       state->cv.notify_all();
+      sub_lock.unlock();
+      finish_restore_replay(outcome);
       if (ended) {
         terminated_triggers.push_back(trigger_id);
         continue;
       }
-      if (state->replay_pending.load()) {
+      sub_lock.lock();
+      if (state->info.status != TriggerStatus::ACTIVE || !state->active.load() || state->replay_pending.load()) {
         continue;
       }
     }
