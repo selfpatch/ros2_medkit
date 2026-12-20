@@ -184,4 +184,9 @@ if(BUILD_TESTING)
 
 endif()
 
-ament_package()
+# Ship the resolver with the exported target so consumers can recreate it
+# without loading the build-only ros2_medkit_cmake package.
+ament_package(CONFIG_EXTRAS
+  "${ros2_medkit_cmake_DIR}/ROS2MedkitYamlCpp.cmake"
+  cmake/ros2_medkit_serialization-extras.cmake
+)
