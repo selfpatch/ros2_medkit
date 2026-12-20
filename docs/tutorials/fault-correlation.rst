@@ -140,7 +140,8 @@ list holds only records of the current occurrence.
 
 Clearing the root cause ends its relations. A ``ClearFault`` without
 ``skip_correlation_auto_clear`` and a root cause that heals both cascade one level: the
-symptoms of a rule with ``auto_clear_with_root`` are cleared with it. With the flag, or
+symptoms whose relation was made by a rule with ``auto_clear_with_root`` are cleared
+with it. Another rule that lists the same root cause code does not decide for them. With the flag, or
 when a cascade clears the root cause, its symptoms are not cleared: they are released
 and keep their status. A symptom that another root record still holds is neither
 cleared nor released.
@@ -149,6 +150,18 @@ A record stays muted while any root cause that lists it under a muting rule, or 
 active ``show_as_single`` cluster, still mutes it. When the relation that muted it ends,
 a record that no other relation mutes is unmuted and shows in the default listing again.
 The reason shown under ``include_muted`` names the relation that mutes it now.
+Of several muting relations, the one the symptom was last tied to names the root cause. Its ``delay_ms`` is the
+time from the root cause's latest report to the symptom's latest report inside the window,
+and the report's result and ``include_muted`` show the same value. While a record is muted,
+a new report of it publishes no fault event, also after the root cause's window.
+
+.. note::
+
+   Relations, muting and the cascade live in the fault manager's memory only. After a
+   restart, also with SQLite or PostgreSQL storage, the stored records come back without
+   them: every record is listed, ``muted_count`` is 0, and a ``ClearFault`` of a former
+   root cause clears no symptoms (no ``auto_cleared_codes``) until the root cause and its
+   symptoms are reported again.
 
 Quick Start
 -----------
