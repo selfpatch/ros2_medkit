@@ -191,7 +191,7 @@ class Run:
         return proc, port
 
     def start_fault_manager(self, name, per_source=()):
-        """Start fault_manager_node with memory storage; codes in per_source get one record per source."""
+        """Start fault_manager_node (memory storage); per_source codes: one record per source."""
         log = self.workdir / f'{name}_fault_manager.log'
         args = ['-p', 'storage_type:=memory']
         if per_source:
