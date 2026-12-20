@@ -636,7 +636,8 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
     // not add an entry here either (the diagnostic bridge sends PASSED for every OK status).
     warn_on_conflicting_debounce_policy(id, report.source_id, resolved_config);
 
-    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit.
+    // Process through correlation engine (if enabled). Only FAILED events correlate, as of their commit. A FAILED
+    // that leaves the record HEALED (hysteresis) is not an active fault yet, so it neither mutes nor roots.
     bool should_mute = false;
     if (correlation_ && failed && fault_after->status != fd::fault_status::kHealed) {
       auto correlation_result = correlation_->process_fault(id, correlation::severity_to_string(report.severity),
