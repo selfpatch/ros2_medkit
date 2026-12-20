@@ -75,13 +75,16 @@ endmacro()
 # ---------------------------------------------------------------------------
 # medkit_find_cpp_httplib()
 # ---------------------------------------------------------------------------
-# Finds cpp-httplib 0.14 or newer through a multi-tier fallback chain:
+# Finds compatible cpp-httplib versions through a multi-tier fallback chain:
 #   1. pkg-config (Jazzy/Noble system package)
 #   2. cmake find_package(httplib) (source builds, Pixi)
 #   3. VENDORED_DIR parameter (bundled header-only copy, currently 0.14.3)
 #
 # On Humble/Jammy the system package is 0.10.x (too old); the vendored
 # fallback in ros2_medkit_gateway handles this automatically.
+# Upstream 0.19 through 0.27 reads request headers twice before returning
+# HTTP 414, delaying the response until the read timeout. Use the vendored
+# copy for those versions; 0.28 fixes the extra read.
 #
 # Creates a unified alias target `cpp_httplib_target` for consumers.
 # ---------------------------------------------------------------------------
@@ -91,7 +94,12 @@ macro(medkit_find_cpp_httplib)
   if(PkgConfig_FOUND)
     pkg_check_modules(cpp_httplib IMPORTED_TARGET cpp-httplib>=0.14)
   endif()
-  if(cpp_httplib_FOUND)
+  set(_mfch_PKG_OK ${cpp_httplib_FOUND})
+  if(cpp_httplib_FOUND AND cpp_httplib_VERSION VERSION_GREATER_EQUAL "0.19" AND cpp_httplib_VERSION VERSION_LESS "0.28")
+    set(_mfch_PKG_OK OFF)
+    message(STATUS "[MedkitCompat] cpp-httplib: pkg-config ${cpp_httplib_VERSION} has the HTTP 414 regression; skipping")
+  endif()
+  if(_mfch_PKG_OK)
     add_library(cpp_httplib_target ALIAS PkgConfig::cpp_httplib)
     message(STATUS "[MedkitCompat] cpp-httplib: using pkg-config (${cpp_httplib_VERSION})")
   else()
@@ -102,6 +110,8 @@ macro(medkit_find_cpp_httplib)
     if(TARGET httplib::httplib)
       if(DEFINED httplib_VERSION AND httplib_VERSION VERSION_LESS "0.14")
         message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} is older than 0.14; falling back to vendored 0.14")
+      elseif(DEFINED httplib_VERSION AND httplib_VERSION VERSION_GREATER_EQUAL "0.19" AND httplib_VERSION VERSION_LESS "0.28")
+        message(STATUS "[MedkitCompat] cpp-httplib: cmake config ${httplib_VERSION} has the HTTP 414 regression; falling back to vendored 0.14")
       else()
         set(_mfch_CONFIG_OK ON)
       endif()
@@ -125,6 +135,7 @@ macro(medkit_find_cpp_httplib)
   endif()
   unset(_mfch_VENDORED_DIR)
   unset(_mfch_CONFIG_OK)
+  unset(_mfch_PKG_OK)
 endmacro()
 
 # ---------------------------------------------------------------------------

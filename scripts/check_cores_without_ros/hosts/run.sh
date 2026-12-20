@@ -29,9 +29,12 @@ if [ -n "${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]; then cmake_extra+=("-DCMAKE_CXX_CO
 # The choice of httplib is checked at configure time; these hosts are not built.
 # Version 0.12 (RHEL 8, EPEL) lacks API the gateway uses: the target must be ignored.
 cmake -S "$here" -B /tmp/host_old -DHOST_HTTPLIB_VERSION=0.12.5 -DHOST_HTTPLIB_INCLUDE="$empty" -DHOST_HTTPLIB_GLOBAL=ON -DHOST_HTTPLIB_EXPECT_USED=OFF "${cmake_extra[@]}"
-# Check the minimum version and that the previous upper bound is gone.
-for version in 0.14.0 0.20.0 0.26.0; do
+# Check both supported ranges and the HTTP 414 regression interval.
+for version in 0.14.0 0.18.7 0.28.0; do
   cmake -S "$here" -B "/tmp/host_$version" -DHOST_HTTPLIB_VERSION="$version" -DHOST_HTTPLIB_INCLUDE="$vendored" -DHOST_HTTPLIB_GLOBAL=ON -DHOST_HTTPLIB_EXPECT_USED=ON "${cmake_extra[@]}"
+done
+for version in 0.19.0 0.20.0 0.26.0 0.27.0; do
+  cmake -S "$here" -B "/tmp/host_$version" -DHOST_HTTPLIB_VERSION="$version" -DHOST_HTTPLIB_INCLUDE="$empty" -DHOST_HTTPLIB_GLOBAL=ON -DHOST_HTTPLIB_EXPECT_USED=OFF "${cmake_extra[@]}"
 done
 
 # An unversioned target from find_package() is not GLOBAL: CMake 3.16 and 3.17 cannot alias it.

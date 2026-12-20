@@ -48,12 +48,15 @@ else()
   set(_gwc_yaml_cpp yaml-cpp)
 endif()
 
-# Versions before 0.14 lack API the gateway uses. An unversioned target is trusted.
+# Versions before 0.14 lack API the gateway uses. Versions 0.19 through 0.27
+# have an HTTP 414 regression (extra header read); 0.28 fixes it.
+# An unversioned target is trusted.
 if(NOT TARGET cpp_httplib_target)
   add_library(cpp_httplib_target INTERFACE)
   set(_gwc_host_httplib OFF)
   if(TARGET httplib::httplib)
-    if(NOT DEFINED httplib_VERSION OR httplib_VERSION VERSION_GREATER_EQUAL "0.14")
+    if(NOT DEFINED httplib_VERSION OR (httplib_VERSION VERSION_GREATER_EQUAL "0.14" AND
+        (httplib_VERSION VERSION_LESS "0.19" OR httplib_VERSION VERSION_GREATER_EQUAL "0.28")))
       set(_gwc_host_httplib ON)
     endif()
   endif()

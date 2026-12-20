@@ -124,6 +124,32 @@ int observe_peak_concurrency(std::size_t pool_size, int clients) {
 
 }  // namespace
 
+// A failed bind must not leave the server permanently decommissioned.
+TEST(HttpServerBindTest, can_bind_after_failed_attempt) {
+  HttpServerManager holder(TlsConfig{}, 1);
+  std::string error;
+  ASSERT_EQ(holder.bind("127.0.0.1", 0, 0, error), BindResult::kBound);
+  const int port = holder.bound_port();
+  std::thread listener([&holder] {
+    holder.listen_bound();
+  });
+  holder.get_server()->wait_until_ready();
+
+  HttpServerManager retrying(TlsConfig{}, 1);
+  EXPECT_EQ(retrying.bind("127.0.0.1", port, 0, error), BindResult::kFailed);
+
+  holder.stop();
+  listener.join();
+
+  ASSERT_EQ(retrying.bind("127.0.0.1", port, 0, error), BindResult::kBound);
+  std::thread retry_listener([&retrying] {
+    retrying.listen_bound();
+  });
+  retrying.get_server()->wait_until_ready();
+  retrying.stop();
+  retry_listener.join();
+}
+
 // A pool of 1 worker serializes requests: peak concurrency is exactly 1 even
 // when several clients connect simultaneously.
 TEST(HttpServerThreadPoolTest, single_worker_serializes_requests) {
