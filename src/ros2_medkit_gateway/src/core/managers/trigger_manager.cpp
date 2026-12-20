@@ -769,7 +769,25 @@ std::optional<TriggerManager::StreamCursorRange> TriggerManager::stream_cursor_r
   }
   std::lock_guard<std::mutex> sub_lock(state->mtx);
   const uint64_t lowest = state->newest_stream_id - state->events.size();
-  return StreamCursorRange{lowest, state->newest_stream_id, std::max(lowest, state->delivered_stream_id)};
+  return StreamCursorRange{state->first_stream_cursor, lowest, state->newest_stream_id, state->delivered_stream_id};
+}
+
+std::optional<TriggerManager::StreamStart>
+TriggerManager::open_stream(const std::string & trigger_id, const std::optional<std::string> & last_event_id) {
+  auto range = stream_cursor_range(trigger_id);
+  if (!range) {
+    return std::nullopt;
+  }
+  // No clamp to `lowest`: read_stream_events counts the events after the
+  // cursor that the log dropped and reports them as lost.
+  if (!last_event_id) {
+    return StreamStart{range->delivered, false};
+  }
+  const uint64_t resume_at = parse_last_event_id(*last_event_id);
+  if (resume_at < range->first || resume_at > range->newest) {
+    return StreamStart{range->newest, true};
+  }
+  return StreamStart{resume_at, false};
 }
 
 void TriggerManager::mark_delivered(const std::string & trigger_id, uint64_t id) {

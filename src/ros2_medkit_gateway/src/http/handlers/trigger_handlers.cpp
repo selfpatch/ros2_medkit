@@ -30,7 +30,6 @@
 #include "ros2_medkit_gateway/core/faults/freeze_frame_source.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
-#include "ros2_medkit_gateway/core/http/stream_ids.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
@@ -542,32 +541,28 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
   // Ids are the trigger's stream ids, given when an event fires, so a
   // reconnect can resume. Every stream reads the trigger's event log at its
   // own cursor (TriggerManager::read_stream_events): it gets every event and
-  // takes none from another stream. A Last-Event-ID the log can resume from
-  // replays the events after it. Any other id (one from an earlier run, or
-  // below events the log no longer holds) gets a lost frame first and the
-  // stream starts at the newest event. A client that sends none starts after
-  // the newest event any stream sent, so events that fired while no stream
-  // was open reach it, and gets an id-only block (no event fires in an
-  // EventSource), so a quiet trigger still leaves it a cursor to reconnect
-  // with.
+  // takes none from another stream. A Last-Event-ID of this trigger in this
+  // run replays the events after it; if the log dropped some of them, the
+  // first read sends a lost frame with their count before the rest. Any
+  // other id (one from an earlier run) gets a lost frame first and the stream
+  // starts at the newest event. A client that sends none starts after the
+  // newest event any stream sent, so events that fired while no stream was
+  // open reach it (with a lost frame if the log dropped some), and gets an
+  // id-only block (no event fires in an EventSource), so a quiet trigger
+  // still leaves it a cursor to reconnect with.
   std::string opening_frame;
   uint64_t cursor = 0;
-  if (auto range = mgr.stream_cursor_range(trigger_id)) {
-    cursor = range->newest;
-    const auto header = req.header("Last-Event-ID");
-    const uint64_t resume_at = header ? parse_last_event_id(*header) : 0;
-    if (header && range->lowest <= resume_at && resume_at <= range->newest) {
-      cursor = resume_at;
-    } else if (!header) {
-      cursor = range->delivered;
+  const auto header = req.header("Last-Event-ID");
+  if (auto start = mgr.open_stream(trigger_id, header)) {
+    cursor = start->cursor;
+    if (!header) {
       opening_frame = "id: " + std::to_string(cursor) + "\n\n";
-    } else {
+    } else if (start->unknown_id) {
       opening_frame = "data: " +
                       TriggerManager::events_lost_frame(
                           "Events may have been lost: Last-Event-ID '" + *header +
-                          "' is not an event this trigger's stream still holds (the gateway restarted, or more than " +
-                          std::to_string(TriggerManager::kMaxPendingEventsPerTrigger) +
-                          " events fired since). Re-read the resource for its current value.")
+                          "' is not an event of this trigger in this gateway run (the gateway restarted, or the "
+                          "trigger was created again). Re-read the resource for its current value.")
                           .dump() +
                       "\n\n";
     }
@@ -655,9 +650,12 @@ http::Result<http::SseStream> TriggerHandlers::sse_trigger_events(const http::Ty
       if (!sink.write(frame.c_str(), frame.size())) {
         return false;
       }
+      // Per event: a write that fails later in the batch must not leave the
+      // events already sent unmarked, or the next stream without
+      // Last-Event-ID gets them again.
       cursor = event.id;
+      mgr.mark_delivered(tid, cursor);
     }
-    mgr.mark_delivered(tid, cursor);
     return true;
   };
 

@@ -421,8 +421,39 @@ TEST_F(TriggerManagerTest, LogOverflowReportsLostEventsToAReaderBehindIt) {
   ASSERT_TRUE(range.has_value());
   EXPECT_EQ(range->lowest, cursor + 5);
   EXPECT_EQ(range->newest, cursor + static_cast<uint64_t>(fired));
-  EXPECT_EQ(range->delivered, range->lowest) << "a new stream starts at the oldest event held";
+  EXPECT_EQ(range->first, cursor);
+  EXPECT_EQ(range->delivered, cursor) << "no stream sent anything, also not what the log dropped";
   EXPECT_EQ(manager_->read_stream_events(created->id, range->lowest)->lost, 0u);
+
+  // A stream without Last-Event-ID starts at `delivered`, below the log: its
+  // first read reports the dropped events, then gets every event held.
+  auto fresh = manager_->open_stream(created->id, std::nullopt);
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_FALSE(fresh->unknown_id);
+  EXPECT_EQ(fresh->cursor, cursor);
+  auto fresh_read = manager_->read_stream_events(created->id, fresh->cursor);
+  EXPECT_EQ(fresh_read->lost, 5u);
+  EXPECT_EQ(fresh_read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+
+  // A Last-Event-ID of this run behind the log resumes there: lost count,
+  // then the events the log still holds (none skipped).
+  auto behind = manager_->open_stream(created->id, std::to_string(cursor + 2));
+  ASSERT_TRUE(behind.has_value());
+  EXPECT_FALSE(behind->unknown_id);
+  EXPECT_EQ(behind->cursor, cursor + 2);
+  auto behind_read = manager_->read_stream_events(created->id, behind->cursor);
+  EXPECT_EQ(behind_read->lost, 3u);
+  EXPECT_EQ(behind_read->events.size(), TriggerManager::kMaxPendingEventsPerTrigger);
+
+  // An id outside this run (below the first cursor, above the newest, or not
+  // a number) is unknown: the stream starts at the newest event.
+  for (const std::string id : {std::to_string(cursor - 1), std::to_string(range->newest + 1), std::string("abc")}) {
+    auto unknown = manager_->open_stream(created->id, id);
+    ASSERT_TRUE(unknown.has_value()) << id;
+    EXPECT_TRUE(unknown->unknown_id) << id;
+    EXPECT_EQ(unknown->cursor, range->newest) << id;
+  }
+  EXPECT_FALSE(manager_->open_stream("no_such_trigger", std::nullopt).has_value());
 
   // The trigger's own reader skips what the log dropped.
   auto oldest_left = manager_->consume_pending_event(created->id);
