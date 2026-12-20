@@ -71,17 +71,19 @@ void TriggerFaultFeed::on_event(const fd::FaultEventRecord & event) {
   // The leading slash matches the resource_path that parse_resource_uri() gives a trigger.
   const std::string resource_path = "/" + event.fault.fault_code;
   // The entity is informational for triggers, which match by the "faults" scope function. Plugin filters match by it.
-  if (!entity_id.empty()) {
-    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
-    return;
-  }
-  // An owner that is itself an entity id (a fault reported under it) is one change of the entities that hold it.
+  // An owner that is itself an entity id (a fault reported under it) is one change of every entity type that holds
+  // the id. It is checked first: an external app's source is its bare id, so the resolver names the app for an id
+  // that a component shares too, and that component's filters must get the change as well.
   std::vector<SovdEntityType> types;
   if (entity_types_) {
     types = entity_types_(owner);
   }
   if (!types.empty()) {
     notifier_.notify_shared_id("faults", std::move(types), owner, resource_path, fault_json, change_type);
+    return;
+  }
+  if (!entity_id.empty()) {
+    notifier_.notify("faults", SovdEntityType::APP, entity_id, resource_path, fault_json, change_type);
     return;
   }
   notifier_.notify("faults", SovdEntityType::UNKNOWN, "", resource_path, fault_json, change_type);

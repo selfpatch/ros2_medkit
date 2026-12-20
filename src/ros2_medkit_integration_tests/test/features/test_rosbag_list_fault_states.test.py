@@ -36,7 +36,6 @@ import threading
 import unittest
 
 from launch import LaunchDescription
-from launch.actions import TimerAction
 import launch_testing
 import launch_testing.actions
 import rclpy
@@ -48,7 +47,9 @@ from ros2_medkit_msgs.srv import ClearFault, ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, FAULT_TIMEOUT, ROSBAG_TIMEOUT
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
-    create_fault_manager_node,
+    fault_manager_params,
+    start_fault_manager_process,
+    stop_fault_manager_process,
     create_gateway_node,
 )
 from ros2_medkit_test_utils.ros_graph import wait_until
@@ -93,9 +94,8 @@ def _write_correlation_config():
     return path
 
 
-def generate_test_description():
-    gateway = create_gateway_node(extra_params={'discovery.mode': 'runtime_only'})
-    fault_manager = create_fault_manager_node(
+def _fault_manager_params():
+    return fault_manager_params(
         rosbag_topics=[SIGNAL_TOPIC],
         snapshot_topics=[SIGNAL_TOPIC],
         extra_params={
@@ -107,15 +107,13 @@ def generate_test_description():
             'correlation.config_file': _write_correlation_config(),
         },
     )
+
+
+def generate_test_description():
+    gateway = create_gateway_node(extra_params={'discovery.mode': 'runtime_only'})
     return (
         LaunchDescription([
             gateway,
-            # The order is the point, not a readiness guess: the fault manager
-            # resolves an explicit topic's type only in its first 10 s, so the
-            # test's SIGNAL_TOPIC publisher has to exist first. setUpClass
-            # checks that it subscribed.
-            # nosemgrep: medkit-test-timer-action-start-delay -- publisher first, see above
-            TimerAction(period=2.0, actions=[fault_manager]),
             launch_testing.actions.ReadyToTest(),
         ]),
         {'gateway_node': gateway},
@@ -142,6 +140,9 @@ class TestRosbagListFaultStates(GatewayTestCase):
         cls._executor.add_node(cls._owner)
         cls._spin_thread = threading.Thread(target=cls._executor.spin, daemon=True)
         cls._spin_thread.start()
+        # The fault manager resolves an explicit topic's type only at startup, so it starts once
+        # the publisher above exists: the order is this code's, not a launch delay.
+        cls._fault_manager = start_fault_manager_process(_fault_manager_params())
 
         super().setUpClass()
         assert cls._report_client.wait_for_service(timeout_sec=30.0), \
@@ -158,10 +159,12 @@ class TestRosbagListFaultStates(GatewayTestCase):
 
     @classmethod
     def tearDownClass(cls):
+        exit_code = stop_fault_manager_process(cls._fault_manager)
         cls._executor.shutdown()
         cls._spin_thread.join(timeout=5)
         cls._owner.destroy_node()
         rclpy.shutdown()
+        assert exit_code == 0, f'the fault manager exited with {exit_code}'
 
     @staticmethod
     def _report_request(code, source, passed):
@@ -240,8 +243,14 @@ class TestRosbagListFaultStates(GatewayTestCase):
             {PREFAILED: 'PREFAILED', PREPASSED: 'PREPASSED', CLEARED: 'CLEARED',
              HEALED: 'HEALED'})
         faults = self.get_json('/faults?status=all&include_muted=true')
-        muted = {m.get('fault_code') for m in faults.get('x-medkit', {}).get('muted_faults', [])}
-        self.assertIn(MUTED, muted)
+        muted = [m for m in faults.get('x-medkit', {}).get('muted_faults', [])
+                 if m.get('fault_code') == MUTED]
+        # A muted entry names its record and its root cause's record: both codes are shared
+        # here, so both owners are the shared record's '*'.
+        self.assertEqual(
+            [(m.get('source_id'), m.get('root_cause_code'), m.get('root_cause_source_id'))
+             for m in muted],
+            [('*', ROOT, '*')], f'muted entries of {MUTED}: {muted}')
 
         listed = self._bag_codes()
         self.assertTrue(every <= listed,

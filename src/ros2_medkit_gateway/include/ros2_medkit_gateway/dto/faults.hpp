@@ -612,7 +612,7 @@ inline constexpr auto dto_fields<FaultEntityListQuery> =
     std::make_tuple(field_enum("status", &FaultEntityListQuery::status, kFaultStatusFilterValues,
                                "Filter by fault status: pending, confirmed, cleared, healed, or all"));
 
-// FaultClearQuery - query parameters for DELETE /faults (clear all). Only the
+// FaultClearQuery - query parameters for DELETE /faults and DELETE /{entity}/faults (clear all). Only the
 // status filter applies; the correlation flags are list-only.
 struct FaultClearQuery {
   std::optional<std::string> status;

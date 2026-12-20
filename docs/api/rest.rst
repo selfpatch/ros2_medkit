@@ -1708,8 +1708,8 @@ Query and manage faults.
    holds the record's first reporting source. The last path segment of an owner
    is never read as an entity id.
 
-   An entity shows each ``fault_code`` once. The entry of a code covers every
-   record of it in the entity's scope: on an app, the record of its own source
+   An entity shows each ``fault_code`` once per gateway. The entry of a code
+   covers every record of it in the entity's scope: on an app, the record of its own source
    and the records of its sub-sources (``<owned>/<suffix>``); on a component, an
    area or a function, every record of the code under it. An entry of one record
    is that record. An entry of several records is their merge:
@@ -1723,6 +1723,13 @@ Query and manage faults.
    - ``reporting_sources``: the union
    - ``description`` and the detail's environment data: from the ``CONFIRMED``
      record that occurred last, else from the record that occurred last
+
+   An entity that two aggregated gateways both hold lists the records of each
+   gateway separately: the peer's entries are appended after this gateway's
+   merge, so one code can show once per gateway. The per-code ``GET``, the
+   per-code ``DELETE`` and the bulk ``DELETE`` read only this gateway's fault
+   manager: a ``DELETE`` clears this gateway's records and leaves the peer's
+   records as they are.
 
    ``x-medkit.records`` on a list item and on a detail names each record the
    entry covers: ``app_id`` and ``source_id`` (the owner) for a ``per_source``
@@ -1941,10 +1948,11 @@ Query and manage faults.
      entity, and no record is cleared
    - **500:** The code covers several records and the fault manager refused to
      clear at least one; ``parameters.failed_codes`` names the code
-   - **503:** Fault manager unavailable. This holds for an entity whose faults a
-     plugin serves as well: the gateway reads the fault manager to learn which
-     record the code names before it asks the plugin, and when that read fails
-     it does not ask the plugin at all.
+   - **503:** Fault manager unavailable. On an entity whose faults a plugin
+     serves, the gateway first reads the fault manager to learn which records
+     the code names. When the fault manager does not answer, the code is taken
+     as the plugin's own and the plugin gets the clear with an empty owner, as
+     on a gateway with no fault manager; the answer is then the plugin's.
 
 .. note::
 
@@ -3201,6 +3209,19 @@ in the entity's fault scope (see Faults Endpoints) - the rule by which
 matter: confirm, update, clear and heal events are all scoped this way, and the
 payload's ``status`` tells a clear (``CLEARED``) from a heal (``HEALED``). The
 trigger's condition then decides whether the event fires.
+
+A second rule matches a reporting source that is a bare id (no ``/``), as an
+external app or component reports under its own id. Such a source fires the
+triggers of each entity, of any type, whose id it is, and of the components,
+areas and functions above an app with that id: a component's direct apps, an
+area's components' direct apps, a function's hosting apps. The walk goes no
+further: it does not enter subareas, and it does not reach a function through a
+component that hosts it. A bare id that no entity holds yet fires the triggers
+of that id, so a trigger restored before discovery still sees it. This rule
+adds to the fault scope, so a trigger can fire for a fault its entity does not
+list: a fault reported under ``temp_sensor`` fires a trigger on
+``/apps/temp_sensor/faults`` even where ``GET /apps/temp_sensor/faults?status=all``
+does not list it.
 
 Changes of every collection reach the triggers through one gateway-wide queue
 of up to 10000 changes. Past that bound the oldest change is dropped and

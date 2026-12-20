@@ -56,6 +56,7 @@ CELL = 'ownership-cell'
 SHARED_CODE = 'OWNERSHIP_SHARED'
 PER_SOURCE_CODE = 'OWNERSHIP_PER_SOURCE'
 TRIGGER_CODE = 'OWNERSHIP_TRIGGER'
+STATUS_CODE = 'OWNERSHIP_STATUS'
 FAULT_TIMEOUT = 30.0
 CONFIG_DIR = tempfile.mkdtemp(prefix='medkit_record_ownership_')
 atexit.register(shutil.rmtree, CONFIG_DIR, True)
@@ -275,12 +276,29 @@ class TestFaultRecordOwnership(GatewayTestCase):
         first = self._wait_events(streams[OWNER_A], TRIGGER_CODE, 1)
         self.assertEqual(sorted(first[0]['payload']['reporting_sources']),
                          [OWNER_A, OWNER_B], first)
+        # The FaultListItem shape: a shared record has no top-level source_id.
+        self.assertNotIn('source_id', first[0]['payload'], first)
 
         # A second event reaching A means C's trigger saw the same changes.
         self._report(TRIGGER_CODE, OWNER_B)
         self._wait_events(streams[OWNER_A], TRIGGER_CODE, 2)
         self.assertEqual([e for e in list(streams[OWNER_C])
                           if e.get('payload', {}).get('fault_code') == TRIGGER_CODE], [])
+
+    def test_04_an_entity_bulk_delete_applies_its_status_filter(self):
+        """An unknown status is a 400 that clears nothing; a status picks what is cleared."""
+        self._report(STATUS_CODE, OWNER_C)
+        self._wait_sources(STATUS_CODE, [OWNER_C])
+
+        self.delete_request(f'/apps/{OWNER_C}/faults?status=bogus', expected_status=400)
+        self.delete_request(f'/apps/{OWNER_C}/faults?status=cleared')
+        statuses = [i['status'] for i in self._entries(f'apps/{OWNER_C}', STATUS_CODE, 'all')]
+        self.assertEqual(statuses, ['CONFIRMED'],
+                         'a bad or non-matching status cleared a CONFIRMED fault')
+
+        self.delete_request(f'/apps/{OWNER_C}/faults?status=confirmed')
+        statuses = [i['status'] for i in self._entries(f'apps/{OWNER_C}', STATUS_CODE, 'all')]
+        self.assertEqual(statuses, ['CLEARED'])
 
 
 @launch_testing.post_shutdown_test()

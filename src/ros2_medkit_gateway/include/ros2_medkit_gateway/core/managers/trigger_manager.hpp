@@ -398,9 +398,33 @@ class TriggerManager {
   /// resolve in `value` or its condition type has no evaluator.
   std::optional<bool> evaluate_locked(TriggerState & state, const nlohmann::json & value);
 
-  /// Run the pending restore replay if the entity is in the cache. Caller
-  /// holds state.mtx. Returns true when a one-shot trigger fired and ended.
-  bool replay_restored_locked(TriggerState & state);
+  /// What the entity lists for a restore replay, read without state.mtx: the
+  /// replay function calls into a plugin (get_logs) or the cache.
+  struct ReplayFetch {
+    bool no_replay_fn{false};                          ///< The collection has no replay: just end the pending replay.
+    std::optional<std::vector<nlohmann::json>> items;  ///< nullopt: the entity is not in the cache yet.
+  };
+  ReplayFetch fetch_restore_replay(const TriggerState & state);
+
+  /// The I/O a replay leaves to do once state.mtx is released.
+  struct ReplayOutcome {
+    std::string trigger_id;
+    std::string entity_id;
+    std::optional<nlohmann::json> log_settings;
+    std::string condition_type;
+    std::string resource_uri;
+    size_t log_entries{0};  ///< One marker per item that fired
+    std::optional<nlohmann::json> saved_state;
+    bool persist_terminated{false};
+  };
+
+  /// Run the pending restore replay from @p fetch. Caller holds state.mtx; the
+  /// I/O goes into @p outcome for finish_restore_replay(). Returns true when a
+  /// one-shot trigger fired and ended. A replay another caller already ran is skipped.
+  bool replay_restored_locked(TriggerState & state, const ReplayFetch & fetch, ReplayOutcome & outcome);
+
+  /// The log markers and store writes of a replay. Caller holds no state.mtx.
+  void finish_restore_replay(const ReplayOutcome & outcome);
 
   /// Check if a trigger has expired.
   bool is_expired(const TriggerState & state) const;

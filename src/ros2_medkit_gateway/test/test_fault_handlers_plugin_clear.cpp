@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -653,8 +654,9 @@ TEST_F(PluginClearOwnerTest, ComponentBulkClearSendsEachRecordsOwnOwner) {
 
   ASSERT_TRUE(result.has_value()) << result.error().message;
   ASSERT_EQ(plugin->clears.size(), 2u);
-  EXPECT_EQ(plugin->clears[0].owner, kHostedApp);
-  EXPECT_EQ(plugin->clears[1].owner, kOtherApp) << "each item's own source_id must travel with its clear";
+  std::set<std::string> owners{plugin->clears[0].owner, plugin->clears[1].owner};
+  EXPECT_EQ(owners, (std::set<std::string>{kHostedApp, kOtherApp}))
+      << "each item's own source_id must travel with its clear";
 }
 
 // The correlation engine mutes a symptom to keep it out of the default listing.
@@ -710,9 +712,8 @@ TEST_F(PluginClearOwnerTest, ResolutionClearsAnUnmutedRecordWithItsOwner) {
 // holds from a plugin-internal one, so it must not guess: calling the provider
 // with an empty owner answered 2xx while the record stayed untouched.
 // @verifies REQ_INTEROP_015
-TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerCannotBeRead) {
+TEST_F(PluginClearOwnerTest, PluginClearGoesToTheProviderWhenTheFaultManagerDoesNotAnswer) {
   auto * plugin = seed_topology();
-  plugin->fail_if_called = true;
   store_record(kCode, kHostedApp);
   ASSERT_TRUE(wait_for_store());
   // Take ListFaults away and wait until the graph agrees it is gone, so the
@@ -732,10 +733,38 @@ TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerCannotBeRea
 
   auto result = handlers_->clear_fault(typed);
 
-  ASSERT_FALSE(result.has_value()) << "a clear the gateway could not resolve must not report success";
-  EXPECT_EQ(result.error().http_status, 503);
-  EXPECT_EQ(result.error().code, ros2_medkit_gateway::ERR_SERVICE_UNAVAILABLE);
-  EXPECT_TRUE(plugin->clears.empty()) << "the provider was called without a resolved owner";
+  // No fault manager answers, so no store holds the code the route could see: the code is the
+  // plugin's own, as on a gateway with no fault manager, and goes with an empty owner.
+  ASSERT_TRUE(result.has_value()) << result.error().message;
+  ASSERT_EQ(plugin->clears.size(), 1u);
+  EXPECT_EQ(plugin->clears[0].owner, "");
+}
+
+// The bulk clear resolves a code the fault manager holds as the per-code clear does: a shared
+// record goes with its stored owner `*`, not with the source an item of the provider names.
+// @verifies REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, BulkClearSendsTheStoredOwnerOfASharedRecord) {
+  auto * plugin = seed_topology();
+  {
+    std::lock_guard<std::mutex> lock(store_mutex_);
+    auto shared = make_record(kCode, kHostedApp);
+    shared.owner = "*";
+    shared.reporting_sources = {kHostedApp, kOtherApp};
+    stored_faults_.push_back(shared);
+  }
+  plugin->listed_items_ = json::array({json{{"code", kCode}, {"source_id", kOtherApp}}});
+  ASSERT_TRUE(wait_for_store());
+
+  RoutedRequest req(std::string("/api/v1/components/") + kComponent + "/faults",
+                    R"(/api/v1/components/([^/]+)/faults)");
+  ASSERT_TRUE(req.matched());
+  ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+
+  auto result = handlers_->clear_all_faults(typed);
+
+  ASSERT_TRUE(result.has_value()) << result.error().message;
+  ASSERT_EQ(plugin->clears.size(), 1u);
+  EXPECT_EQ(plugin->clears[0].owner, "*") << "the per-code clear sends the shared record's stored owner";
 }
 
 // The positive control for the case above, on the same fixture and the same

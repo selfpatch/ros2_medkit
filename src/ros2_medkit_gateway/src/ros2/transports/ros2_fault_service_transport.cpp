@@ -291,7 +291,11 @@ FaultResult Ros2FaultServiceTransport::list_faults(const std::string & source_id
                                 {"label", cluster.label},
                                 {"representative_code", cluster.representative_code},
                                 {"representative_severity", cluster.representative_severity},
+                                // (fault_codes[i], fault_owners[i]) names a member record: a per_source code
+                                // is listed once per record.
+                                {"representative_owner", cluster.representative_owner},
                                 {"fault_codes", cluster.fault_codes},
+                                {"fault_owners", cluster.fault_owners},
                                 {"count", cluster.count},
                                 {"first_at", to_seconds(cluster.first_at)},
                                 {"last_at", to_seconds(cluster.last_at)}});
