@@ -283,9 +283,34 @@ bool rosbag_resolved_by_fault_code(const nlohmann::json & rosbag_data, const std
   return !resolved.empty() && resolved != requested_id;
 }
 
+std::string row_recording_id(const nlohmann::json & row) {
+  const auto id = row.value("recording_id", "");
+  return id.empty() ? rosbag_recording_id(row.value("file_path", "")) : id;
+}
+
+std::set<std::string> ambiguous_rosbag_ids(const std::vector<nlohmann::json> & rows) {
+  std::unordered_map<std::string, std::string> path_by_id;
+  std::set<std::string> ambiguous;
+  for (const auto & row : rows) {
+    const auto id = row_recording_id(row);
+    if (id.empty()) {
+      continue;
+    }
+    const auto path = row.value("file_path", "");
+    const auto [first, inserted] = path_by_id.emplace(id, path);
+    if (!inserted && first->second != path) {
+      ambiguous.insert(id);
+    }
+  }
+  return ambiguous;
+}
+
 std::vector<dto::BulkDataDescriptor>
 fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
-                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code) {
+                                  const std::unordered_map<std::string, nlohmann::json> & faults_by_code,
+                                  const std::set<std::string> * ambiguous_ids) {
+  const auto computed_ambiguous = ambiguous_ids ? std::set<std::string>{} : ambiguous_rosbag_ids(rows);
+  const auto & ambiguous = ambiguous_ids ? *ambiguous_ids : computed_ambiguous;
   struct RecordingEntry {
     std::string recording_id;
     std::string format;
@@ -304,11 +329,8 @@ fold_rosbag_rows_into_descriptors(const std::vector<nlohmann::json> & rows,
   for (const auto & row : rows) {
     // The fault manager supplies the recording id; falling back to the path
     // basename covers a peer or a replay predating that field.
-    std::string recording_id = row.value("recording_id", "");
-    if (recording_id.empty()) {
-      recording_id = rosbag_recording_id(row.value("file_path", ""));
-    }
-    if (recording_id.empty()) {
+    const auto recording_id = row_recording_id(row);
+    if (recording_id.empty() || ambiguous.count(recording_id) != 0) {
       continue;  // nothing addressable - a row with neither id nor path
     }
 
@@ -531,17 +553,32 @@ http::Result<dto::BulkDataDescriptorList> BulkDataHandlers::list_descriptors(con
     }
 
     dto::BulkDataDescriptorList rosbag_response;
-    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map);
-    // Stored, but its directory cannot be looked up now: a SOVD DataError, not an item.
-    const auto unavailable = faults::unavailable_recordings(rosbags_result);
-    if (!unavailable.empty()) {
+    const auto ambiguous = detail::ambiguous_rosbag_ids(all_rosbags);
+    // Stored, but not servable now: a SOVD DataError, not an item.
+    const auto unavailable_rows = faults::unavailable_recordings(rosbags_result);
+    const std::set<std::string> unavailable(unavailable_rows.begin(), unavailable_rows.end());
+    auto unaddressable = ambiguous;
+    unaddressable.insert(unavailable.begin(), unavailable.end());
+    rosbag_response.items = detail::fold_rosbag_rows_into_descriptors(all_rosbags, fault_map, &unaddressable);
+    if (!unavailable.empty() || !ambiguous.empty()) {
       dto::BulkDataListXMedkit x_medkit;
       x_medkit.errors.emplace();
-      for (const auto & recording_id : unavailable) {
+      for (const auto & recording_id : ambiguous) {
         dto::GenericError error;
         error.error_code = ERR_VENDOR_ERROR;
         error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;
-        error.message = "Recording " + recording_id + " is stored, but its directory cannot be looked up now";
+        error.message = "Recording " + recording_id + " names multiple directories";
+        error.parameters = json{{"recording_id", recording_id}};
+        x_medkit.errors->push_back(dto::DataError{"/items", std::move(error)});
+      }
+      for (const auto & recording_id : unavailable) {
+        if (ambiguous.count(recording_id) != 0) {
+          continue;
+        }
+        dto::GenericError error;
+        error.error_code = ERR_VENDOR_ERROR;
+        error.vendor_code = ERR_X_MEDKIT_RECORDING_UNAVAILABLE;
+        error.message = "Recording " + recording_id + " is stored but currently unavailable";
         error.parameters = json{{"recording_id", recording_id}};
         x_medkit.errors->push_back(dto::DataError{"/items", std::move(error)});
       }

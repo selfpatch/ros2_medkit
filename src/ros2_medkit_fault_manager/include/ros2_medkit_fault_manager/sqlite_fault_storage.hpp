@@ -82,15 +82,21 @@ class SqliteFaultStorage : public FaultStorage {
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
+  bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
   size_t get_total_rosbag_storage_bytes() const override;
-  std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
+  RosbagInventory rosbag_inventory() const override;
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override;
+  void set_rosbag_removal_progress(const std::string & path, const std::string & id) override;
+  void finish_rosbag_removal(const std::string & path, const std::string & expected_progress) override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
+  std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
   /// Get the database path

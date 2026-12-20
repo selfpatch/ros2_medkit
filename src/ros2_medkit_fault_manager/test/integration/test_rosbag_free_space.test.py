@@ -28,6 +28,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -833,6 +834,10 @@ class TestRosbagFreeSpace(RetentionCase):
         with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
             self.assert_test_capacity(fm)
             shutil.rmtree(warns[0])
+            # An earlier storage location can be gone in its entirety, including the parent.
+            absent = os.path.join(self.storage, 'absent', os.path.basename(warns[0]))
+            sqlite_exec(self.db, 'UPDATE rosbag_files SET file_path = ? WHERE fault_code = ?',
+                        absent, 'WARN_1')
             used = self.used()
             second = regular_bytes(warns[1])
             # The new recording is its payload plus some slack; deleting WARN_2 meets the floor.
@@ -922,45 +927,151 @@ class TestRosbagFreeSpace(RetentionCase):
             self.assertEqual(self.row_paths('WARN_NEW'), [])
             self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
 
-    def test_failed_removal_ends_the_pass(self):
-        """
-        A removal that fails ends the pass: its rows are gone, its directory stays.
+    def test_finalization_failure_stops_on_no_rise_and_preserves_replacement(self):
+        """A database-only retry must not remove another recording or a reused directory."""
+        first, second = self.record_warns(2)
+        sqlite_exec(self.db, 'CREATE TRIGGER fail_finish BEFORE DELETE ON rosbag_files '
+                             "BEGIN SELECT RAISE(ABORT, 'finish blocked'); END")
+        relay = CapacityRelay(self.capacity_file())
+        self.addCleanup(relay.release)
+        relay.start()
+        stuck = FLOOR - MIB
+        with self.capacity_run({**PRIORITIES, **SWEEP_EVERY_SECOND}) as fm:
+            self.assert_test_capacity(fm)
+            sent = self.answer_reads(fm, relay, 0, lambda n: stuck)
+            end, _ = self.wait_floor_pass(fm)
+            relay.finish(self.used() + FLOOR + MIB)
+            self.assertEqual(sent, [stuck, stuck])
+            self.assert_pass(end, 1, 'false', stuck)
+            self.assertEqual(fm.count_lines(NO_RISE), 1)
+            self.assertIn('Failed to finalize removal', fm.output())
+            self.assertFalse(os.path.exists(first))
+            self.assertEqual(self.row_paths('WARN_1'), [first])
+            self.assert_recording_present('WARN_2', second)
 
-        The oldest WARN directory holds a subdirectory without write permission, which the check
-        of the directory and its parent does not see; the fault manager runs without the
-        capabilities that would bypass it. A read after the failure would see more free space,
-        still below the floor, so only the failure ends the pass.
-        """
+        sqlite_exec(self.db, 'DROP TRIGGER fail_finish')
+        os.mkdir(first)
+        replacement = os.path.join(first, 'new-data')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run(**COMMON) as fm:
+            self.assertTrue(poll(lambda: not self.row_paths('WARN_1'), timeout=70),
+                            fm.output()[-3000:])
+            self.assert_recording_present('WARN_2', second)
+            # The terminal intent proves the original rmdir, while the new
+            # directory at the public name remains untouched.
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+
+    def test_failed_removal_keeps_its_rows_and_continues(self):
+        """A blocked child keeps the row but never exposes a partial bag or stalls the pass."""
         warns = self.record_warns(3)
         held = os.path.join(warns[0], 'held')
         os.mkdir(held)
         with open(os.path.join(held, 'data'), 'wb') as handle:
-            handle.write(b'\0' * MIB)
+            handle.write(b'x')
         self.block_removal(held)
         relay = CapacityRelay(self.capacity_file())
         self.addCleanup(relay.release)
-        # Before the start: the first periodic pass reads from the relay.
         relay.start()
-        low = FLOOR - 8 * MIB
+        low = FLOOR - MIB
         with self.capacity_run({**PRIORITIES, **SWEEP_EVERY_SECOND},
                                without_permission_override=True) as fm:
             self.assert_test_capacity(fm)
             self.assertFalse(has_permission_override(fm.proc.pid))
-            sent = self.answer_reads(fm, relay, 0, lambda n: low + n * MIB)
+            # The first unlink may free some files. The floor is met after the second.
+            sent = self.answer_reads(fm, relay, 0, lambda n: low if n < 2 else FLOOR)
             end, index = self.wait_floor_pass(fm)
-            self.assertEqual(self.free_removals(fm, 0, index), [], fm.output()[-3000:])
+            relay.finish(self.used() + FLOOR + MIB)
             failed = [re.search(FAILED_REMOVAL, line).group(1)
                       for line in fm.lines_between(0, index) if re.search(FAILED_REMOVAL, line)]
             self.assertEqual(failed, [warns[0]], fm.output()[-3000:])
-            self.assert_pass(end, 1, 'false', low)
-            self.assertEqual(sent, [low])
-            self.assertEqual(fm.count_lines(NO_RISE), 0, fm.output()[-3000:])
-            self.assertEqual(self.row_paths('WARN_1'), [])
-            self.assertTrue(os.path.isdir(warns[0]))
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
+            private = os.path.join(os.path.dirname(warns[0]),
+                                   f'.ros2_medkit_removing_{os.geteuid()}')
+            isolated = [os.path.join(private, name, 'held')
+                        for name in os.listdir(private) if name.startswith('bag_')
+                        and os.path.isdir(os.path.join(private, name, 'held'))]
+            self.assertEqual(len(isolated), 1)
+            self.assertTrue(os.path.isfile(os.path.join(isolated[0], 'data')))
+            self.assertFalse(self.client.get_rosbag('WARN_1').success)
+            rid = os.path.basename(warns[0])
+            self.assertFalse(self.client.get_rosbag(recording_id=rid).success)
+            for all_recordings in (False, True):
+                listed = self.client.list_rosbags(all_recordings=all_recordings)
+                self.assertTrue(listed.success, listed.error_message)
+                self.assertNotIn(rid, listed.recording_ids)
+            self.assertEqual(sent, [low, low, FLOOR])
+            self.assert_pass(end, 1, 'true', FLOOR)
+            self.assert_recording_gone('WARN_2', warns[1])
+            self.assert_recording_present('WARN_3', warns[2])
+            # The pending retry still tries this path after the floor is met.
+            self.wait_floor_pass(fm, since=index + 1)
+            retried_failure = (rf"Failed to remove recording '{re.escape(warns[0])}' "
+                               r'\((?:min_free_disk_mb|retry)\)')
+            self.assertGreaterEqual(fm.count_lines(retried_failure), 2, fm.output()[-3000:])
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
+
+        # A replacement at the public path must survive retries of the
+        # original, which is held in the private quarantine.
+        os.mkdir(warns[0])
+        replacement = os.path.join(warns[0], 'new-data')
+        with open(replacement, 'wb') as handle:
+            handle.write(b'keep')
+        with self.fm_run(without_permission_override=True, **COMMON):
+            self.assertEqual(self.row_paths('WARN_1'), [warns[0]])
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+
+        os.chmod(isolated[0], 0o755)
+        with self.fm_run(**COMMON) as fm:
+            # No floor or sweep now. The database remembers the unfinished removal.
+            self.assertTrue(poll(lambda: not self.row_paths('WARN_1')), fm.output()[-3000:])
+            with open(replacement, 'rb') as handle:
+                self.assertEqual(handle.read(), b'keep')
+            self.assert_recording_present('WARN_3', warns[2])
+
+    def test_database_failure_stops_floor_before_hiding_other_recordings(self):
+        warns = self.record_warns(3)
+        sqlite_exec(self.db, 'CREATE TRIGGER refuse_pending_progress '
+                    'BEFORE UPDATE OF removal_pending ON rosbag_files '
+                    "WHEN OLD.removal_pending <> '' AND OLD.removal_pending <> 'pending' "
+                    "AND NEW.removal_pending <> '' "
+                    "BEGIN SELECT RAISE(FAIL, 'pending progress unavailable'); END")
+        self.set_capacity(self.used() + FLOOR + 64 * MIB)
+        with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
+            self.assert_test_capacity(fm)
+            self.set_capacity(self.used() + FLOOR - MIB)
+            self.record(fm, 'CRIT', 1, severities={'CRIT': SEVERITY_CRITICAL})
+            self.wait_floor_pass(fm)
+            with sqlite3.connect(self.db) as conn:
+                pending = [row[0] for row in conn.execute(
+                    "SELECT DISTINCT file_path FROM rosbag_files WHERE removal_pending <> ''")]
+            self.assertEqual(pending, [warns[0]], fm.output()[-3000:])
+            self.assertFalse(self.client.get_rosbag('WARN_1').success)
             self.assert_recording_present('WARN_2', warns[1])
             self.assert_recording_present('WARN_3', warns[2])
-            # The next periodic pass may be waiting on the relay.
-            relay.finish(self.used() + FLOOR + 64 * MIB)
+
+    def test_failed_pending_finalization_stops_floor_after_first_unlink(self):
+        warns = self.record_warns(3)
+        sqlite_exec(self.db, 'CREATE TRIGGER refuse_finish_pending '
+                    'BEFORE DELETE ON rosbag_files '
+                    "WHEN OLD.removal_pending <> '' "
+                    "BEGIN SELECT RAISE(FAIL, 'finish unavailable'); END")
+        self.set_capacity(self.used() + FLOOR + 64 * MIB)
+        with self.capacity_run({**PRIORITIES, **NO_PERIODIC_PASS}) as fm:
+            self.assert_test_capacity(fm)
+            capacity = self.set_capacity(self.used() + FLOOR - 2 * MIB)
+            self.record(fm, 'CRIT', 1, severities={'CRIT': SEVERITY_CRITICAL})
+            end, _ = self.wait_floor_pass(fm)
+            with sqlite3.connect(self.db) as conn:
+                pending = [row[0] for row in conn.execute(
+                    "SELECT DISTINCT file_path FROM rosbag_files WHERE removal_pending <> ''")]
+            self.assertFalse(os.path.exists(warns[0]))
+            self.assertEqual(pending, [warns[0]], fm.output()[-3000:])
+            self.assert_recording_present('WARN_2', warns[1])
+            self.assert_recording_present('WARN_3', warns[2])
+            self.assert_pass(end, 1, 'false', capacity - self.used())
 
     def test_floor_off(self):
         """min_free_disk_mb: 0 is a configured retention with no floor: no pass, no removal."""

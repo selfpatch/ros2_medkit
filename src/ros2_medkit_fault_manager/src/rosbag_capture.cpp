@@ -338,7 +338,8 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
   own_log_sink_ = std::make_unique<ros2::RosLogSink>();
   const std::string logger_name = node_->get_logger().get_name();
   retention_ = std::make_shared<core::RosbagRetention>(*storage_, limits, *own_log_sink_, logger_name);
-  retention_worker_ = std::make_shared<RetentionWorker>(*own_log_sink_, logger_name, RetentionWorker::Mode::kInline);
+  retention_worker_ =
+      std::make_shared<RetentionWorker>(*own_log_sink_, logger_name, RetentionWorker::Mode::kInline, storage_);
   init(std::move(storage_probe));
 }
 
@@ -370,6 +371,14 @@ RosbagCapture::RosbagCapture(rclcpp::Node * node, FaultStorage * storage, const 
 }
 
 void RosbagCapture::init(StorageProbeFn storage_probe) {
+  retention_->set_removal_binding([worker = retention_worker_](const std::string & path) {
+    return worker->remembered_directory_id(path);
+  });
+  retention_->set_store_remover([worker = retention_worker_](const core::FreedRecording & recording) {
+    bool storage_failure = false;
+    worker->remove_recording(recording, true, &storage_failure);
+    return storage_failure;
+  });
   storage_probe_ = storage_probe ? std::move(storage_probe) : [this](const std::string & f) {
     return default_storage_probe(f);
   };
@@ -736,6 +745,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     {
       std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
       current_fault_code_ = fault_code;
+      current_origin_fault_code_ = fault_code;
       current_bag_path_ = bag_path;
       attached_fault_codes_.clear();
       recording_generations_ = {{fault_code, generation}};
@@ -776,7 +786,17 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
 
     const int64_t created_at_ns = get_wall_clock_ns();
     write_manifest(bag_path, created_at_ns);
-    size_t bag_size = calculate_bag_size(bag_path);
+    const auto measured = measure_bag_size(bag_path);
+    if (!measured) {
+      // An estimate must not become permanent metadata for a live recording.
+      // Stage the unreadable bag as charged pending and retry its removal.
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' cannot be measured and is staged for removal", bag_path.c_str());
+      discard_partial_recording(bag_path, fault_code);
+      std::lock_guard<std::mutex> lock(capture_topics_mutex_);
+      active_capture_topics_.clear();
+      return;
+    }
+    const size_t bag_size = *measured;
 
     RosbagFileInfo info;
     info.fault_code = fault_code;
@@ -793,7 +813,7 @@ void RosbagCapture::on_fault_confirmed(const std::string & fault_code) {
     info.size_bytes = bag_size;
     info.created_at_ns = created_at_ns;
 
-    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}})) {
+    if (store_rows_or_discard_bag({info}, bag_path, {{fault_code, generation}}, info)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file created: %s (%.2f MB)", bag_path.c_str(),
                   static_cast<double>(bag_size) / (1024.0 * 1024.0));
     }
@@ -1374,7 +1394,7 @@ std::string RosbagCapture::get_topic_type(const std::string & topic) const {
   return "";
 }
 
-void RosbagCapture::discard_active_writer(const std::string & bag_path) {
+void RosbagCapture::discard_active_writer(const std::string & bag_path, const std::string & fault_code) {
   // Same two-step shape as every other destruction site: out of the member under
   // writer_mutex_, then destroyed under plugin_mutex() with writer_mutex_ already
   // released. Resetting in place under writer_mutex_ - which is how this read
@@ -1388,19 +1408,57 @@ void RosbagCapture::discard_active_writer(const std::string & bag_path) {
   }
   destroy_writer_under_plugin_lock(closing_writer);
 
-  std::error_code ec;
-  std::filesystem::remove_all(bag_path, ec);
+  discard_partial_recording(bag_path, fault_code);
+}
+
+void RosbagCapture::discard_partial_recording(const std::string & bag_path, const std::string & fault_code) {
+  // A failed open does not prove that the name still refers to this writer's
+  // directory. Never stage or unlink an unbound path that another writer may own.
+  if (!retention_worker_->has_remembered_directory(bag_path)) {
+    return;
+  }
+  std::error_code path_error;
+  const auto status = std::filesystem::symlink_status(bag_path, path_error);
+  if (!path_error && status.type() != std::filesystem::file_type::directory &&
+      status.type() != std::filesystem::file_type::not_found) {
+    RCLCPP_WARN(node_->get_logger(), "Partial recording path '%s' is no longer a directory", bag_path.c_str());
+  }
+  RosbagFileInfo row;
+  row.fault_code = fault_code;
+  row.recording_id = rosbag_recording_id(bag_path);
+  row.file_path = bag_path;
+  row.format = config_.format;
+  row.created_at_ns = get_wall_clock_ns();
+  // A complete scan charges measured bytes. The shared size helper reserves a
+  // conservative charge if a failed writer leaves unreadable files.
+  row.size_bytes = calculate_bag_size(bag_path);
+  retention_->track_new_recording(row);
+  const auto removal = retention_worker_->discard_unstored_recording(row);
+  if (removal != RetentionWorker::UnstoredRemoval::kRemoved) {
+    RCLCPP_WARN(node_->get_logger(), "Partial recording '%s' awaits durable removal (%s)", bag_path.c_str(),
+                removal == RetentionWorker::UnstoredRemoval::kPending ? "pending" : "journal or uncertain commit");
+  }
 }
 
 std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fault_code) {
-  auto claimed = generate_bag_path(fault_code);
+  std::optional<std::string> claimed;
+  try {
+    claimed = generate_bag_path(fault_code);
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(node_->get_logger(), "Failed to reserve bag path for fault '%s': %s", fault_code.c_str(), e.what());
+    return std::nullopt;
+  }
   if (!claimed) {
     RCLCPP_ERROR(node_->get_logger(), "No free bag path for fault '%s'", fault_code.c_str());
     return std::nullopt;
   }
   std::string bag_path = std::move(*claimed);
+  bool bound_this_open = false;
 
   try {
+    if (before_writer_open_hook_for_test_) {
+      before_writer_open_hook_for_test_(bag_path);
+    }
     rosbag2_storage::StorageOptions storage_options;
     storage_options.uri = bag_path;
     storage_options.storage_id = config_.format;
@@ -1417,6 +1475,15 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
     writer->open(storage_options);
     // The directory exists now and keeps the name by itself.
     release_bag_path_claim(bag_path);
+    // Bind its identity while this is still the directory opened for capture.
+    // A cap or quota decision can release it before the store returns, and a
+    // replacement at the same path must survive.
+    bool newly_bound = false;
+    if (!retention_worker_->remember_directory(bag_path, true, &newly_bound)) {
+      bound_this_open = newly_bound;
+      throw std::runtime_error("cannot bind newly opened recording directory");
+    }
+    bound_this_open = true;
 
     // Published into the member only once it is open, under writer_mutex_ and
     // nested inside plugin_mutex(). This is the one place the two are held
@@ -1432,13 +1499,12 @@ std::optional<std::string> RosbagCapture::open_bag_writer(const std::string & fa
 
   } catch (const std::exception & e) {
     RCLCPP_ERROR(node_->get_logger(), "Failed to open bag file '%s': %s", bag_path.c_str(), e.what());
-    // Both guards above are gone by the time this runs (unwinding destroyed
-    // them), so discard_active_writer() is free to take them again in its own
-    // order. active_writer_ is untouched by a failed open - the writer only
-    // reaches the member once open() has returned - so this is here for the
-    // partial directory on disk. The path was free when it was claimed, so
-    // whatever is there now is this capture's.
-    discard_active_writer(bag_path);
+    // The writer may have created a partial directory, but a failed open does
+    // not prove that the current name still refers to it. Only a binding made
+    // while the writer was open permits cleanup.
+    if (bound_this_open) {
+      discard_partial_recording(bag_path, fault_code);
+    }
     release_bag_path_claim(bag_path);
     return std::nullopt;
   }
@@ -1457,8 +1523,36 @@ void RosbagCapture::restore_buffer(std::deque<BufferedMessage> messages) {
   prune_buffer();
 }
 
+void RosbagCapture::refresh_hidden_removals() {
+  try {
+    retention_->set_hidden_removals(RetentionWorker::hidden_removals(storage_->get_pending_rosbag_removals()));
+  } catch (const std::exception & e) {
+    // A stale exclusion would undercount the quota. Charge all pending rows until
+    // the inventory can be read again.
+    retention_->set_hidden_removals({});
+    RCLCPP_WARN(node_->get_logger(), "Could not refresh hidden rosbag removals: %s", e.what());
+  } catch (...) {
+    retention_->set_hidden_removals({});
+    RCLCPP_WARN(node_->get_logger(), "Could not refresh hidden rosbag removals: unknown error");
+  }
+}
+
 bool RosbagCapture::quota_admits_recording(const std::string & fault_code,
                                            const std::set<std::string> & entity_topics) {
+  std::error_code root_error;
+  const auto root = storage_root(config_.storage_path, root_error);
+  if (root_error || !retention_worker_->recover_unstored(root.string())) {
+    RCLCPP_WARN(node_->get_logger(), "Cannot start recording '%s' while an unstored bag awaits recovery",
+                fault_code.c_str());
+    return false;
+  }
+  if (!retention_worker_->prepare_journal_owner()) {
+    RCLCPP_WARN(node_->get_logger(), "Cannot start recording '%s' without a durable journal owner", fault_code.c_str());
+    return false;
+  }
+  if (retention_->policy_state()->mode != core::RetentionMode::kUnconfigured) {
+    refresh_hidden_removals();
+  }
   // Only what the flush writes: the entity topics when resolved, else the whole buffer.
   size_t buffered_bytes = 0;
   {
@@ -1583,7 +1677,7 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
 
   } catch (const std::exception & e) {
     RCLCPP_ERROR(node_->get_logger(), "Failed to write bag file '%s': %s", bag_path.c_str(), e.what());
-    discard_active_writer(bag_path);
+    discard_active_writer(bag_path, fault_code);
     return {FlushStatus::kIoError, ""};
   }
 }
@@ -1624,12 +1718,15 @@ std::string RosbagCapture::bag_directory_name(const std::string & fault_code, in
   // preset change from silently overrunning tomorrow.
   constexpr size_t kNameMax = 255;
   constexpr size_t kWriterSuffixBudget = 12;
+  // An unstored bag's sibling journal appends this suffix to the same component.
+  const size_t suffix_budget =
+      std::max(kWriterSuffixBudget, std::string(RetentionWorker::kUnstoredJournalSuffix).size());
   // 16 hex digits of digest plus the '_' separating them from the kept prefix.
   constexpr size_t kDigestFieldWidth = 17;
 
   const std::string prefix = "fault_";
   const std::string suffix = "_" + std::to_string(timestamp_ms);
-  const size_t fixed = prefix.size() + suffix.size() + kWriterSuffixBudget;
+  const size_t fixed = prefix.size() + suffix.size() + suffix_budget;
   const size_t code_budget = kNameMax > fixed ? kNameMax - fixed : 0;
 
   if (fault_code.size() <= code_budget) {
@@ -1652,7 +1749,7 @@ std::string RosbagCapture::bag_directory_name(const std::string & fault_code, in
 }
 
 std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & base_path, const std::string & fault_code,
-                                                         int64_t timestamp_ms) {
+                                                         int64_t timestamp_ms, FaultStorage * storage) {
   std::error_code ec;
   std::filesystem::create_directories(base_path, ec);
   if (ec) {
@@ -1666,10 +1763,34 @@ std::optional<std::string> RosbagCapture::claim_bag_path(const std::string & bas
       ec.clear();
       continue;
     }
-    if (!std::filesystem::exists(candidate, ec)) {
-      return candidate;
+    const bool occupied = std::filesystem::exists(candidate, ec);
+    if (!ec && !occupied) {
+      try {
+        bool reserved = false;
+        if (storage) {
+          const auto id = rosbag_recording_id(candidate);
+          const auto live = storage->get_rosbag_files_by_recording(id);
+          const auto names_path = [&candidate](const RosbagFileInfo & row) {
+            return row.file_path == candidate;
+          };
+          reserved = std::any_of(live.begin(), live.end(), names_path) ||
+                     storage->get_pending_rosbag_removal(candidate).has_value();
+        }
+        const auto marker = std::filesystem::symlink_status(candidate + RetentionWorker::kUnstoredJournalSuffix, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+          throw std::system_error(ec);
+        }
+        ec.clear();
+        if (!reserved && !std::filesystem::exists(marker)) {
+          return candidate;
+        }
+      } catch (...) {
+        release_bag_path_claim(candidate);
+        throw;
+      }
     }
     release_bag_path_claim(candidate);
+    ec.clear();
   }
   return std::nullopt;
 }
@@ -1692,29 +1813,49 @@ std::optional<std::string> RosbagCapture::generate_bag_path(const std::string & 
   auto now = std::chrono::system_clock::now();
   auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 
-  return claim_bag_path(base_path, fault_code, timestamp);
+  return claim_bag_path(base_path, fault_code, timestamp, storage_);
 }
 
 // Directory total: what the recording costs against max_total_storage_mb and what eviction frees.
 // The API reports the named storage files instead, see core::rosbag_served_bytes().
 size_t RosbagCapture::calculate_bag_size(const std::string & bag_path) const {
+  const auto measured = measure_bag_size(bag_path);
+  if (measured) {
+    return *measured;
+  }
+  // A partial scan cannot prove the remaining bytes are zero, so reserve at
+  // least a whole quota until the directory's removal completes.
+  const auto bound =
+      mib_to_bytes(static_cast<uint64_t>(std::max(config_.max_total_storage_mb, config_.max_bag_size_mb)));
+  return std::min<uint64_t>(bound, std::numeric_limits<size_t>::max());
+}
+
+std::optional<size_t> RosbagCapture::measure_bag_size(const std::string & bag_path) const {
+  if (!retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording path '%s' no longer names the writer-bound directory",
+                bag_path.c_str());
+    return std::nullopt;
+  }
   size_t total_size = 0;
 
   try {
-    if (std::filesystem::is_directory(bag_path)) {
-      for (const auto & entry : std::filesystem::recursive_directory_iterator(bag_path)) {
-        if (entry.is_regular_file()) {
-          total_size += entry.file_size();
-        }
+    std::error_code status_error;
+    const auto status = std::filesystem::symlink_status(bag_path, status_error);
+    if (status_error || status.type() != std::filesystem::file_type::directory) {
+      RCLCPP_WARN(node_->get_logger(), "Recording path '%s' is unavailable for size measurement", bag_path.c_str());
+      return std::nullopt;
+    }
+    for (const auto & entry : std::filesystem::recursive_directory_iterator(bag_path)) {
+      if (entry.is_regular_file()) {
+        total_size += entry.file_size();
       }
-    } else if (std::filesystem::is_regular_file(bag_path)) {
-      total_size = std::filesystem::file_size(bag_path);
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Failed to calculate bag size for '%s': %s", bag_path.c_str(), e.what());
+    return std::nullopt;
   }
 
-  return total_size;
+  return retention_worker_->matches_remembered_directory(bag_path) ? std::optional<size_t>(total_size) : std::nullopt;
 }
 
 int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_msg_wall_ns, int64_t now_steady_ns,
@@ -1741,47 +1882,145 @@ int64_t RosbagCapture::bounded_history_ns(int64_t now_wall_ns, int64_t oldest_ms
 }
 
 void RosbagCapture::write_manifest(const std::string & bag_path, int64_t created_at_ns) {
+  const int directory_fd = retention_worker_->open_remembered_directory(bag_path);
+  if (directory_fd < 0) {
+    RCLCPP_WARN(node_->get_logger(), "No manifest written for displaced recording '%s'", bag_path.c_str());
+    return;
+  }
   try {
-    if (const auto error = core::write_recording_manifest(bag_path, created_at_ns)) {
+    if (const auto error = core::write_recording_manifest_at(directory_fd, bag_path, created_at_ns)) {
       RCLCPP_WARN(node_->get_logger(), "No manifest written for recording '%s': %s", bag_path.c_str(), error->c_str());
     }
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "No manifest written for recording '%s': %s", bag_path.c_str(), e.what());
   }
+  ::close(directory_fd);
+}
+
+bool RosbagCapture::with_publication_idle(const std::function<void()> & action) {
+  std::unique_lock<std::mutex> lock(publication_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  action();
+  return true;
 }
 
 bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
-                                              const core::DeleteGenerations & joined) {
+                                              const core::DeleteGenerations & joined,
+                                              const RosbagFileInfo & pending_fallback) {
+  std::lock_guard<std::mutex> publication_lock(publication_mutex_);
   // Every row of one recording carries its created_at_ns.
   const int64_t created_at_ns = rows.empty() ? 0 : rows.front().created_at_ns;
-  auto outcome = retention_->store(std::move(rows), joined);
-  // On this thread, with the retention mutex released, and before the caller logs the stored bag.
-  for (const auto & recording : outcome.unlink_paths) {
-    retention_worker_->remove_recording(recording);
+  auto pending_row = rows.empty() ? pending_fallback : rows.front();
+  const auto directory_identity = retention_worker_->remembered_directory_id(bag_path);
+  if (!directory_identity || !retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced before metadata publication", bag_path.c_str());
+    discard_partial_recording(bag_path, pending_row.fault_code);
+    return false;
   }
+  for (auto & row : rows) {
+    row.directory_identity = *directory_identity;
+    row.publication_verified = false;
+  }
+  pending_row.directory_identity = *directory_identity;
+  pending_row.publication_verified = false;
+  // The startup inventory check can run during recovery or an early discard.
+  // Register this newly captured directory before either path can write a row.
+  retention_->track_new_recording(pending_row);
+  retention_worker_->retry_removals();
+  using UnstoredRemoval = RetentionWorker::UnstoredRemoval;
+  const auto remove_unstored = [&]() {
+    return retention_worker_->discard_unstored_recording(pending_row);
+  };
 
+  // The FIFO store worker has finished the preceding bag's journal handoff
+  // before reaching this decision. Import that journal now: the preceding
+  // bag's pending_bytes_ charge is retired when its store job returns.
+  std::error_code root_error;
+  const auto root = storage_root(config_.storage_path, root_error);
+  if (root_error || !retention_worker_->recover_unstored(root.string())) {
+    RCLCPP_WARN(node_->get_logger(), "Cannot store recording '%s' while an unstored bag awaits recovery",
+                bag_path.c_str());
+    remove_unstored();
+    return false;
+  }
+  refresh_hidden_removals();
+  auto outcome = retention_->store(std::move(rows), joined, true);
+  if (outcome.new_rows_stored && !retention_worker_->matches_remembered_directory(bag_path)) {
+    RCLCPP_WARN(node_->get_logger(), "Recording '%s' was displaced while its metadata was being stored",
+                bag_path.c_str());
+    try {
+      auto quarantine = retention_->quarantine_displaced(bag_path);
+      // A concurrent clear can already have removed this committed row and its
+      // directory. It owns that cleanup; a second unstored discard would leave
+      // an unbound recovery marker that blocks later captures.
+      for (const auto & recording : quarantine.unlink_paths) {
+        retention_worker_->remove_recording(recording);
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(node_->get_logger(), "Cannot quarantine displaced recording '%s': %s", bag_path.c_str(), e.what());
+      if (publication_retry_hook_) {
+        publication_retry_hook_(std::nullopt);
+      }
+    }
+    return false;
+  }
+  // The committed cap/quota victims keep their own bound pending work even if
+  // verification of the incoming row must be retried.
+  if (outcome.new_rows_stored) {
+    try {
+      if (!storage_->verify_rosbag_publication(bag_path, *directory_identity)) {
+        RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits verification of its metadata publication",
+                    bag_path.c_str());
+        if (publication_retry_hook_) {
+          publication_retry_hook_(pending_row);
+        }
+        return false;
+      }
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' awaits metadata publication retry: %s", bag_path.c_str(),
+                  e.what());
+      if (publication_retry_hook_) {
+        publication_retry_hook_(pending_row);
+      }
+      return false;
+    }
+  }
   if (outcome.result == core::StoreResult::kAllFaultsCleared) {
     // Every fault of the recording was cleared before its row was stored; nothing
-    // references the bag, so it goes the way auto-cleanup would have taken it.
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
-                bag_path.c_str());
+    // serves the bag. Stage its pending charge before unlink so a partial failure
+    // can be retried after restart.
+    const auto removal = remove_unstored();
+    if (removal == UnstoredRemoval::kRemoved) {
+      RCLCPP_INFO(node_->get_logger(), "Bag file discarded (all its faults cleared before it was stored): %s",
+                  bag_path.c_str());
+    } else if (removal == UnstoredRemoval::kPending) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Bag file '%s' could not be discarded after all its faults cleared; removal is pending and charged",
+                  bag_path.c_str());
+    }
     return false;
   }
 
   if (outcome.result == core::StoreResult::kDroppedOverQuota) {
+    if (outcome.drop_reason == core::StoreOutcome::DropReason::kEvictionFailed) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
+                  "(%zu bytes) after attempted evictions: over_quota is drop",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes);
+      return false;
+    }
     const char * reason = outcome.drop_reason == core::StoreOutcome::DropReason::kDegradedQuota
                               ? "the retention configuration is invalid, so the quota is a hard stop"
                               : "over_quota is drop";
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    if (ec) {
+    const auto removal = remove_unstored();
+    if (removal == UnstoredRemoval::kPending) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.max_total_storage_mb (%zu bytes): %s. "
-                  "It could not be removed (%s); the directory stays, unreachable and uncounted",
-                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason, ec.message().c_str());
-    } else {
+                  "Its partial directory remains pending and charged",
+                  bag_path.c_str(), outcome.recording_bytes, outcome.limit_bytes, reason);
+    } else if (removal == UnstoredRemoval::kRemoved) {
       RCLCPP_WARN(node_->get_logger(),
                   "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.max_total_storage_mb "
                   "(%zu bytes): %s",
@@ -1791,6 +2030,9 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   }
 
   if (outcome.result == core::StoreResult::kInDoubt) {
+    if (publication_retry_hook_) {
+      publication_retry_hook_(std::nullopt);
+    }
     // The row may be committed: removing the directory could lose a stored recording.
     RCLCPP_WARN(node_->get_logger(),
                 "Recording '%s' kept: the commit outcome of its rosbag metadata is unknown (%s). If its row was not "
@@ -1804,15 +2046,15 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
     // code, and quota accounting enumerates rows, so a kept directory would sit
     // on disk unreachable and uncounted, and the next full storage would not even
     // be able to evict it.
-    std::error_code ec;
-    std::filesystem::remove_all(bag_path, ec);
-    if (ec) {
-      // Say so rather than claim a discard that did not happen: what is left is the
-      // unreachable, uncounted directory the discard exists to prevent.
+    const auto discard = retention_worker_->discard_unstored_recording(pending_row);
+    if (discard == RetentionWorker::UnstoredRemoval::kInDoubt) {
       RCLCPP_WARN(node_->get_logger(),
-                  "Failed to store rosbag metadata for '%s' (%s), and the bag could not be removed either (%s); "
-                  "it is now unreachable and uncounted on disk",
-                  bag_path.c_str(), outcome.error.c_str(), ec.message().c_str());
+                  "Failed to store rosbag metadata for '%s' (%s); a durable cleanup owner could not be "
+                  "confirmed, so the directory is preserved",
+                  bag_path.c_str(), outcome.error.c_str());
+    } else if (discard == RetentionWorker::UnstoredRemoval::kPending) {
+      RCLCPP_WARN(node_->get_logger(), "Failed to store rosbag metadata for '%s' (%s); the bag awaits removal retry",
+                  bag_path.c_str(), outcome.error.c_str());
     } else {
       RCLCPP_WARN(node_->get_logger(),
                   "Failed to store rosbag metadata for '%s' (%s); discarded the bag, nothing could reference it",
@@ -1824,7 +2066,7 @@ bool RosbagCapture::store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, 
   // A failed quota leaves the rows stored, so the bag stays: the retention has logged it. A store whose cap
   // removed every new row kept nothing, and has no pass of its own.
   if (outcome.new_rows_stored) {
-    post_floor_pass(rosbag_recording_id(bag_path), created_at_ns);
+    post_floor_pass(rosbag_recording_id(bag_path), created_at_ns, bag_path);
   }
   return true;
 }
@@ -1834,13 +2076,13 @@ uint64_t RosbagCapture::floor_bytes() const {
   return state->policy ? mib_to_bytes(static_cast<uint64_t>(state->policy->min_free_disk_mb())) : uint64_t{0};
 }
 
-void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns) {
+void RosbagCapture::post_floor_pass(const std::string & recording_id, int64_t created_at_ns, const std::string & path) {
   if (floor_bytes() == 0) {
     return;
   }
   // The worker is drained before this capture is destroyed (see the constructor).
-  retention_worker_->post("floor", [this, recording_id, created_at_ns]() {
-    run_floor_pass(recording_id, created_at_ns);
+  retention_worker_->post("floor", [this, recording_id, created_at_ns, path]() {
+    run_floor_pass(recording_id, created_at_ns, path);
   });
 }
 
@@ -1855,7 +2097,7 @@ bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
   }
   core::SpaceScope unreclaimable;
   try {
-    list_unreclaimable(unreclaimable);
+    list_unreclaimable(unreclaimable, true);
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(),
                 "Could not read the storage for the min_free_disk_mb check of fault '%s'; recording it: %s",
@@ -1881,7 +2123,7 @@ bool RosbagCapture::floor_admits_recording(const std::string & fault_code) {
   return false;
 }
 
-void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
+void RosbagCapture::list_unreclaimable(core::SpaceScope & scope, bool for_admission) const {
   std::error_code ec;
   const auto measured = nearest_existing(storage_root(config_.storage_path, ec), ec);
   struct stat measured_stat {};
@@ -1891,8 +2133,17 @@ void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
     struct stat recording {};
     if (::lstat(row.file_path.c_str(), &recording) != 0) {
       // After another error (EACCES, ELOOP, EIO) the directory may exist: its rows stay.
-      if (errno == ENOENT || errno == ENOTDIR) {
-        scope.missing_paths.insert(row.file_path);
+      const int lookup_error = errno;
+      if (lookup_error == ENOENT || lookup_error == ENOTDIR) {
+        const auto same_parent = retention_worker_->remembered_parent_matches(row.file_path);
+        if (!same_parent || *same_parent) {
+          scope.missing_paths.insert(row.file_path);
+        } else if (for_admission) {
+          scope.other_device_paths.insert(row.file_path);
+        }
+        // A replaced parent makes the old bag invisible at the public name.
+        // Keep it eligible for a bound pending removal instead of deleting its
+        // row as stale metadata.
       } else {
         scope.unremovable_paths.insert(row.file_path);
       }
@@ -1901,6 +2152,17 @@ void RosbagCapture::list_unreclaimable(core::SpaceScope & scope) const {
     if (measured_known && recording.st_dev != measured_stat.st_dev) {
       scope.other_device_paths.insert(row.file_path);
       continue;
+    }
+    if (for_admission) {
+      const auto remembered = retention_worker_->remembered_directory_id(row.file_path);
+      const auto expected =
+          row.directory_identity.empty() ? remembered : std::optional<std::string>{row.directory_identity};
+      if (expected && RetentionWorker::live_directory_matches(row.file_path, *expected) != true) {
+        // The name now belongs to another directory; deleting it cannot free
+        // the bytes held by this row on its original filesystem.
+        scope.other_device_paths.insert(row.file_path);
+        continue;
+      }
     }
     // remove_all() empties the directory, then unlinks it from its parent.
     const auto parent = std::filesystem::path(row.file_path).parent_path();
@@ -1940,7 +2202,8 @@ std::optional<RosbagCapture::FreeSpace> RosbagCapture::measure_free_space() cons
   return FreeSpace{static_cast<uint64_t>(space.available), saturated_int64(static_cast<uint64_t>(space.free))};
 }
 
-bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns) {
+bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns,
+                                   const std::string & new_path) {
   uint64_t floor = floor_bytes();
   if (floor == 0) {
     return true;
@@ -1951,6 +2214,7 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
   bool storage_failed = false;
   core::SpaceScope scope;
   scope.own_recording_id = new_recording_id;
+  scope.own_path = new_path;
   scope.own_created_at_ns = new_created_at_ns;
   auto space = measure_free_space();
   // Read at each step: a runtime change of min_free_disk_mb applies to the next step of this pass.
@@ -1989,43 +2253,41 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
                    new_recording_id.c_str());
       break;
     }
-    ++removed;
     const auto & freed = step.recording;
     const bool gone = freed && scope.missing_paths.count(freed->path) != 0;
-    bool unlinked = true;
-    if (freed && freed->recording_id != new_recording_id) {
-      unlinked = retention_worker_->remove_recording(*freed);
-    } else if (freed) {
-      // The new recording itself: nothing of the same or a lower priority was left.
-      const size_t bytes = calculate_bag_size(freed->path);
-      std::error_code ec;
-      std::filesystem::remove_all(freed->path, ec);
-      if (ec) {
-        unlinked = false;
-        RCLCPP_WARN(node_->get_logger(),
-                    "Recording '%s' (%zu bytes) does not fit snapshots.rosbag.retention.min_free_disk_mb (%llu "
-                    "bytes free, the floor is %llu bytes). It could not be removed (%s); the directory stays, "
-                    "unreachable and uncounted",
-                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor), ec.message().c_str());
-      } else {
-        RCLCPP_WARN(node_->get_logger(),
-                    "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
-                    "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
-                    freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
-                    static_cast<unsigned long long>(floor));
-      }
+    const bool own = freed && (new_path.empty() ? freed->recording_id == new_recording_id : freed->path == new_path);
+    const size_t bytes = own ? calculate_bag_size(freed->path) : 0;
+    bool removal_storage_failure = false;
+    bool unlink_succeeded = true;
+    if (freed && !gone) {
+      unlink_succeeded = retention_worker_->remove_recording(*freed, !own, &removal_storage_failure);
     }
-    // The failed removal logged its WARN, and its rows are gone. The pass ends, so no other row goes.
-    if (!unlinked) {
-      break;
+    if (!unlink_succeeded) {
+      // A partial unlink may have freed enough. The pending links hide this path from the
+      // next step, so even a pass where every candidate fails terminates.
+      space = measure_free_space();
+      if (removal_storage_failure) {
+        storage_failed = true;
+        break;
+      }
+      continue;
+    }
+    ++removed;
+    if (own) {
+      RCLCPP_WARN(node_->get_logger(),
+                  "Recording '%s' (%zu bytes) dropped, it does not fit snapshots.rosbag.retention.min_free_disk_mb "
+                  "(%llu bytes free, the floor is %llu bytes): no recording of the same or a lower priority is left",
+                  freed->path.c_str(), bytes, static_cast<unsigned long long>(space->available),
+                  static_cast<unsigned long long>(floor));
     }
     // Its directory did not exist before the pass: the removal freed nothing to measure.
     if (gone) {
+      retention_worker_->forget_directory(freed->path);
       continue;
     }
     const int64_t before = space->free;
     space = measure_free_space();
+    storage_failed = removal_storage_failure;
     // Space freed late (btrfs, ZFS) or held by an open file does not show yet: the next pass carries on.
     // free, not available: below the root reserve available stays 0 while a removal frees blocks.
     if (space && space->free <= before) {
@@ -2034,6 +2296,9 @@ bool RosbagCapture::run_floor_pass(const std::string & new_recording_id, int64_t
                   "%llu bytes free: the measured free space did not go up after removing a recording; the next "
                   "pass carries on",
                   static_cast<unsigned long long>(floor), static_cast<unsigned long long>(space->available));
+      break;
+    }
+    if (storage_failed) {
       break;
     }
   }
@@ -2089,6 +2354,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   std::set<std::string> attached;
   core::DeleteGenerations generations;
   std::string fault_code;
+  std::string origin_fault_code;
   std::string bag_path;
   int64_t started_at_ns = 0;
   double recording_span_sec = 0.0;
@@ -2107,6 +2373,7 @@ void RosbagCapture::finalize_post_fault_recording() {
     attached.swap(attached_fault_codes_);
     generations.swap(recording_generations_);
     fault_code.swap(current_fault_code_);
+    origin_fault_code.swap(current_origin_fault_code_);
     bag_path.swap(current_bag_path_);
     // Taken here, under the lock that clears the guard: a confirmation racing this
     // finalise opens its own recording the moment the guard drops, and would
@@ -2184,6 +2451,7 @@ void RosbagCapture::finalize_post_fault_recording() {
   ClosedRecording recording;
   recording.bag_path = std::move(bag_path);
   recording.fault_code = std::move(fault_code);
+  recording.origin_fault_code = std::move(origin_fault_code);
   recording.attached_fault_codes = std::move(attached);
   recording.delete_generations = std::move(generations);
   recording.duration_sec = recording_span_sec;
@@ -2195,7 +2463,16 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
   try {
     const std::string & bag_path = recording.bag_path;
     write_manifest(bag_path, recording.created_at_ns);
-    size_t bag_size = calculate_bag_size(bag_path);
+    const auto measured = measure_bag_size(bag_path);
+    if (!measured) {
+      // The store worker may be handling a different writer now, so no shared
+      // byte counter can identify this bag's size. Keep it hidden and charged
+      // until the bound cleanup succeeds instead of storing an estimate.
+      RCLCPP_WARN(node_->get_logger(), "Recording '%s' cannot be measured and is staged for removal", bag_path.c_str());
+      discard_partial_recording(bag_path, recording.origin_fault_code);
+      return;
+    }
+    const size_t bag_size = *measured;
 
     RosbagFileInfo info;
     info.recording_id = rosbag_recording_id(bag_path);
@@ -2220,7 +2497,9 @@ void RosbagCapture::store_closed_recording(const ClosedRecording & recording) {
       rows.push_back(info);
     }
 
-    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations)) {
+    auto pending_fallback = info;
+    pending_fallback.fault_code = recording.origin_fault_code;
+    if (store_rows_or_discard_bag(std::move(rows), bag_path, recording.delete_generations, pending_fallback)) {
       RCLCPP_INFO(node_->get_logger(), "Bag file completed: %s (%.2f MB, %.1fs, %zu attached fault(s))",
                   bag_path.c_str(), static_cast<double>(bag_size) / (1024.0 * 1024.0), info.duration_sec,
                   recording.attached_fault_codes.size());

@@ -663,9 +663,12 @@ Rosbag storage primitive
 
 ``FaultStorage::apply_rosbag_changes(RosbagChangeSet)`` changes the rosbag rows of every backend
 in one transaction: ``insert`` upserts on ``(fault_code, file_path)``, ``remove`` drops links, and
-``remove_recordings`` drops every link of a recording id. It applies no per-fault cap and never
-unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path whose last link the call
-removed, once, so the caller decides what happens to the directory. A throw leaves every row as
+``remove_recordings`` drops every link of a recording id. ``pending_insert`` records a newly captured
+bag whose links all lost to the per-fault cap as pending before it is handed to the removal worker.
+It adds one charged, hidden row only when no live link still names the path. It applies no per-fault
+cap itself and never unlinks a file. ``RosbagApplyResult::orphaned_paths`` lists each path left
+without a live link, including a new pending bag, once, so the caller decides what happens to the
+directory. A throw leaves every row as
 it was: ``BEGIN IMMEDIATE`` in SQLite, one ``run_in_transaction`` in PostgreSQL, a copy swapped in
 under the mutex in memory. One exception: PostgreSQL throws ``RosbagCommitInDoubt`` when libpqxx
 does not know the outcome of the commit (``pqxx::in_doubt_error``, for example a connection lost
@@ -679,7 +682,55 @@ inserted row's recording id. The call throws ``std::invalid_argument`` before it
 With that rule, applying a set twice leaves the same rows and the second call returns no
 orphaned paths.
 
-It is the only write of the rosbag rows. The retention below makes every decision on top of it.
+For retention, ``defer_removal`` makes release of the last live links a transition to pending
+removal. SQLite and PostgreSQL add ``rosbag_files.removal_pending``. The default empty string
+means live, including existing rows. The value ``pending`` marks a new removal.
+Memory keeps pending links in a separate vector. A cap loser that refreshes an existing pending
+path created by the same transaction raises its charged size to the larger observed size. A path
+already pending before the transaction is rejected, so a new bag cannot replace the earlier
+removal's saved identity and progress. The same transaction removes
+released links outright when a live sibling remains. It rejects a new link to a pending path.
+Stale-row cleanup and explicit client deletes retain their immediate row deletion semantics.
+
+Pending rows are invisible to normal reads, including clear, heal and download. Retention
+advances a revision after a removal decision and before the worker can touch any directory.
+A concurrent listing, fault detail, snapshot or download checks that revision again after
+filesystem work. If it changed, the response is filtered against live rows. The listing
+recomputes priority and delete eligibility from the same surviving links. Lookup misses still check for the
+return of an unavailable store, even when its only recording is pending. The quota counts
+their bytes once per path. A single inventory read covers both states so a concurrent release
+cannot count a recording twice. The worker remembers a live directory's identity at
+registration or storage discovery so that a temporary loss of directory search permission
+does not prevent a later retry. Before removing any children the worker replaces
+``pending`` with the device, inode and birth time (where available) of the parent and
+the recording directory. A retry checks the parent even if the recording is now missing.
+After a successful storage check or marker recovery, pending removals bound to another
+parent and absent at their path are left out of the visible store's quota. They remain pending on their own
+filesystem. A pending-only indexed storage query avoids reading every live bag for this check.
+The startup check remembers the directories it finds for live rows even when the store
+marker is missing; an unbound pending retry must not occupy the identity cache that a
+new capture at the same path needs.
+``RosbagCapture`` refreshes that exclusion before the open-time and store-time
+quota decisions: if the visible disk disappears again and exposes the pending directory, its
+bytes count immediately. If the inventory cannot be read, every pending row remains charged.
+Traversal uses open directory descriptors. After restart an unbound ``pending`` row
+requires manual verification even if its path is absent, since a different mounted volume can
+hide the original directory. Before the final ``rmdir`` the
+worker saves ``empty:`` followed by the identity (or ``missing:`` with the parent identity
+and a unique token if already absent). A missing-phase retry keeps the pending row
+charged for manual recovery because the original directory cannot be identified.
+For an ordinary pending removal the worker publishes a charged journal before traversing
+children. It marks that journal empty when traversal finishes, before attempting the database
+phase write. A restart can reconcile the completed traversal from the journal even if the
+database rejected ``empty:``; it cannot recurse into children added afterwards. The worker
+also advances its in-memory phase before the database write. A retry persists the empty phase
+before ``rmdir``. From then on it can only remove that empty directory. The worker calls
+``finish_rosbag_removal`` only once the original directory is gone. It matches pending links
+by path and saved phase, so a delayed database-only retry cannot finalize a newer pending
+recording at a reused path. A failure at this last step retries only the database operation.
+A failed unlink is retried before the next store or periodic pass, or after one minute of
+inactivity. At startup the storage check includes pending directories and queues each pending
+path once after the store is available.
 
 Rosbag retention
 """"""""""""""""
@@ -717,6 +768,9 @@ except the quota sweep and ``capture_priorities``:
   also reads the rows and the faults the decision ranks. A recording that does not fit
   after every allowed eviction follows ``over_quota``: ``keep`` stores it over the limit,
   ``drop`` returns ``kDroppedOverQuota`` with nothing applied and the caller removes the bag.
+  If a planned eviction fails, the worker continues in rank order and checks the actual
+  quota again. If it still cannot fit, ``drop`` sends the new recording through the same
+  removal path and returns ``kEvictionFailed`` as the drop reason to avoid a second unlink.
   The quota is enforced when a new recording is stored: if the per-fault cap removes every new
   row (only when the new recording is older than the stored ones, after a backward clock step),
   nothing is evicted in that store.
@@ -744,8 +798,9 @@ except the quota sweep and ``capture_priorities``:
   ``deletable`` is the status rule of ``decide_delete``: every linked fault stored and CLEARED or
   HEALED. It leaves out the scope and the protection. ``ListRosbags`` reads them before its
   stale-row cleanup, so a cleanup that loses the connection does not fail the listing. A failure of
-  this read still does.
-- ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(rows)``: the two halves
+  this read still does. If removal races with the listing, it revalidates both served rows and
+  ``unavailable_recording_ids`` against the remaining live links.
+- ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(decision)``: the two halves
   of ``DeleteRosbag``, see below.
 - ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a
   fault, in one hold of the mutex, and the only decision of it. Each decides with the private
@@ -782,8 +837,7 @@ except the quota sweep and ``capture_priorities``:
   directories the change orphaned, each with ``RemovalReason::kAgeActive``, ``kAgeHealed`` or
   ``kAgeCleared`` (the reason of the path's first removed link), and the number of links removed. A
   read or apply failure logs one WARN and returns nothing; ``RosbagCommitInDoubt`` logs one WARN that
-  the outcome is unknown and returns nothing, so a committed removal leaves the directory without a
-  row, as in the store path. It does not advance a delete generation: the age of a fault whose
+  the outcome is unknown and returns nothing. A committed removal can resume at restart. It does not advance a delete generation: the age of a fault whose
   recording is still in flight was just restarted by its FAILED report.
 - ``evict_one_for_space(scope)``: one removal step of the free-space floor. ``SpaceScope`` holds the
   pass's own recording (``own_recording_id``, ``own_created_at_ns``; empty for the periodic pass),
@@ -1008,9 +1062,10 @@ creates the marker of that id, or of a new id it saves, so a clear the storage r
 lose it; a marker not written is retried by the own-fault timer (``marker_retry_``). Ending it
 (``storage_found_again``) sets ``release_pending_`` and calls ``forget_missing_and_release``: it
 reads every rosbag row and looks up each recording's directory once, outside the retention mutex,
-then ``RosbagRetention::forget_and_release`` removes the rows of every missing recording,
-protected or not, and drops the protection in one hold of the retention mutex. No store sees the
-protection gone while those rows still count. That also removes the rows of the recordings
+then ``RosbagRetention::forget_paths_and_release`` removes verified rows of missing recordings
+and drops the returned-volume protection in one hold of the retention mutex. Unverified rows
+stay hidden, charged, and protected until their original directory can be checked. No store sees
+the protection gone while those rows still count. The cleanup also removes rows of recordings
 written onto the bare mount point, which the mount hides; their rows would otherwise count toward
 the quota of the disk that came back. A read or a removal that throws logs one WARN, keeps the
 protection and ``release_pending_``, and each ``GetRosbag``, ``ListRosbags`` and own-fault pass
@@ -1019,8 +1074,8 @@ does not accept or that throws stays pending for the timer. A recording stored
 while the storage is unavailable never ends that state, also not at the next start: the marker is
 never written while it lasts, and a store from before the marker has a saved id from that start on.
 
-**Protected recordings.** ``protect_recordings`` and ``release_recordings`` set and drop, under the
-retention mutex, the recording ids no removal decision of ``RosbagRetention`` removes;
+**Protected recordings.** ``protect_paths`` and ``release_recordings`` set and drop, under the
+retention mutex, the paths no removal decision of ``RosbagRetention`` removes;
 ``protect_all_recordings`` protects every recording until either of them runs: the age sweep,
 ``evict_one_for_space`` and ``has_space_candidate_for_fault`` (through ``space_candidates``), the quota eviction
 (``decide_quota`` and ``evict``), the cap (``cap_changes`` neither counts nor removes them, and takes ``keep_first``'s first recording from
@@ -1031,10 +1086,12 @@ advances) and ``forget_recording``. ``decide_delete`` refuses a protected record
 ``kStorageUnavailable``: its directory is on a disk that is not mounted and would stay with no row.
 A decision skips their rows and, while a set is held, logs
 ``<decision>: skipped <n> protected rosbag row(s)`` once at DEBUG. Every quota decision leaves out the
-recordings ``protect_recordings`` holds (``outside_quota``, ``quota_bytes``, ``quota_total``):
+recordings marked ``outside_quota`` (``quota_bytes``, ``quota_total``):
 ``admits_new_recording``, the prediction of ``decide_quota`` that the degraded mode and
 ``over_quota: drop`` act on, and ``evict`` with the check after it in the oldest-first store. They are
-not on the filesystem new recordings are written to. ``evict`` runs after the hold on a copy of the
+not on the filesystem new recordings are written to. An unverified recording on the returned
+marked volume stays protected but its bytes count against that volume's quota. ``evict`` runs after
+the hold on a copy of the
 protection read under it (``protection``); the ranked evictions were picked under the hold. The
 protection only shrinks once the startup check set it, so neither evicts a recording protected
 meanwhile. ``release_recordings`` empties the set, so the
@@ -1097,18 +1154,20 @@ is taken but the generation lock, a leaf that ``delete_generation`` takes alone,
 call runs. The store worker calls the retention with no lock of
 ``RosbagCapture`` held and never takes the core mutex.
 
-The retention never unlinks and logs no removal. Each call returns the directories no row names
-any more, each with its recording id and the reason it was freed. Which thread removes them
-depends on the path:
+The retention hands the worker each directory with no live links, its recording id and the reason
+for removal. The thread depends on the path.
 
 - Store (the store worker, or the capture pool when there is no post-fault window): the store's
   own thread removes the cap victims, a new recording that lost the cap and the quota evictions,
   once the retention mutex is released and before "Bag file created" or "Bag file completed" is
   logged. The executor never runs a store. A bag that never got a row is discarded on the same
-  thread. A store in doubt (``kInDoubt``) returns no paths: the new directory stays, and a cap
-  victim's directory can stay with no row when the commit was applied.
+  thread. Its directory identity is captured when the writer opens; discard traverses through
+  directory descriptors and checks the saved identity again before ``rmdir``, so a replacement at
+  the path is left intact. A store in doubt (``kInDoubt``) returns no paths. The new directory stays and a committed
+  cap removal can resume at restart. Store-time removals run outside the mutex before the next
+  quota check, so a failed unlink can require another eligible victim.
 - Clear, heal, startup reclassification, stale rows and a client delete (the executor; stale rows
-  also in the startup storage check): the rows go inside the service call or the constructor. The node's
+  also in the startup storage check): the links are released inside the service call or the constructor. The node's
   ``RetentionWorker``, one thread with a FIFO queue, removes the directories, so the clear and
   report services return before a large bag is removed.
 - Age sweep (the retention worker): the periodic job calls ``sweep_expired`` with the system clock,
@@ -1136,22 +1195,19 @@ depends on the path:
   directory on this thread and measures again; it stops when the floor is met or no step is left. A
   step that returned a recording in ``missing_paths`` is not measured: its directory does not exist,
   so the pass takes the next step. The size a row lists is never used for the floor. It returns
-  false when a storage read or a step failed or the free space could not be read; a failed removal
-  and a measurement that did not rise end the pass with true.
+  false when a storage read or a step failed or the free space could not be read.
   When the step returns the new recording, the pass removes its directory and logs the drop line
   with ``min_free_disk_mb`` instead of a removal line. ``kFailed`` ends the pass with the step's WARN
   and no second read; ``kNoCandidate`` ends it below the floor with one WARN that names the floor and
   the free space. ``kOwnGone`` ends it with one DEBUG line: a clear removed the rows of the new
-  recording, so nothing is left to make room for. A removal that fails (``RetentionWorker::remove_recording`` false, or an error on
-  the new recording) ends the pass with its WARN and no second read: the step already removed the
-  rows, so the directory stays with no row, and the next pass carries on. The permission check does
-  not see ``EBUSY`` or an unwritable subdirectory, so such a recording still loses its rows, at most
-  one per pass. A measurement after a removal whose ``free`` is not above the one before it ends
+  recording, so nothing is left to make room for. An unlink failure logs one WARN. The pass
+  measures again and skips the pending recording while considering the remaining candidates.
+  A measurement after a successful removal whose ``free`` is not above the one before it ends
   the pass with one INFO line: a filesystem that frees space late (btrfs, ZFS) or a file held open
   shows nothing yet, and continuing would delete every candidate. ``available`` would stay 0 after
   a removal below the root reserve, so it does not measure progress. Every
   pass ends with ``floor pass: removed=<n> free=<bytes> floor=<bytes> met=<true|false>
-  source=<filesystem|test-capacity>`` at DEBUG; ``removed`` counts the steps, a recording in
+  source=<filesystem|test-capacity>`` at DEBUG; ``removed`` counts successful steps, a recording in
   ``missing_paths`` included. A failed measurement logs one WARN and ends the pass
   (``free=unknown``). For tests, ``ROS2_MEDKIT_TEST_STORAGE_CAPACITY_FILE``, read with
   ``std::getenv`` when the node's capture is built, replaces the measurement: the decimal capacity in
@@ -1184,8 +1240,7 @@ depends on the path:
 deadline one interval ahead. The thread waits on its condition variable until a job is posted, a
 stop is asked, the periodic job changes, or the deadline passes. At the deadline, with the queue
 empty, it runs the periodic job once and sets the next deadline one interval after the run ends, so
-periods missed behind a long job give one run. Without a periodic job the wait has no deadline and
-the thread does not wake on its own; ``clear_periodic()`` returns it to that state.
+periods missed behind a long job give one run. Without a periodic job or pending retries the wait has no deadline.
 ``drain_and_stop()`` ends the wait at once, runs the queued jobs and never the periodic job.
 ``Mode::kInline`` stores no periodic job: it has no thread to wait. The node sets the job last in its
 constructor, only when the policy is valid and ``runs_periodic()`` (``sweeps()`` or a

@@ -1445,7 +1445,7 @@ TEST_F(SqliteFaultStorageTest, ListRosbagsForEntityFiltersCorrectly) {
 TEST_F(SqliteFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
   using ros2_medkit_fault_manager::RosbagFileInfo;
 
-  // A clear has to survive a DELETE that throws - a busy, full or read-only database -
+  // A clear has to survive a pending mark that throws - a busy, full or read-only database -
   // without the bag being unlinked. A surviving row whose directory is gone fails every
   // later retrieval and keeps its bytes charged against the quota, which sums rows. The
   // storage primitive never unlinks, and the retention hands over nothing on a throw.
@@ -1462,12 +1462,12 @@ TEST_F(SqliteFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
   info.created_at_ns = 1000;
   seed_rosbag_rows(*storage_, {info});
 
-  // Make the DELETE, and only the DELETE, fail. A dropped or renamed table would
+  // Fail only the transition to pending removal. A dropped or renamed table would
   // take the preceding SELECT with it, and the unlink under test comes after that.
   sqlite3 * raw = nullptr;
   ASSERT_EQ(sqlite3_open(temp_db_path_.string().c_str(), &raw), SQLITE_OK);
   ASSERT_EQ(sqlite3_exec(raw,
-                         "CREATE TRIGGER block_rosbag_delete BEFORE DELETE ON rosbag_files "
+                         "CREATE TRIGGER block_rosbag_delete BEFORE UPDATE OF removal_pending ON rosbag_files "
                          "BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
                          nullptr, nullptr, nullptr),
             SQLITE_OK);
@@ -1476,9 +1476,8 @@ TEST_F(SqliteFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
   RosbagRetention retention(*storage_, RosbagRetentionLimits{}, test_log_sink(), "test_sqlite_storage");
   EXPECT_THROW(retention.on_fault_cleared("DELETE_FAILS"), std::runtime_error);
 
-  EXPECT_TRUE(storage_->get_rosbag_file("DELETE_FAILS").has_value()) << "the DELETE failed, so its row must remain";
-  EXPECT_TRUE(std::filesystem::exists(bag_dir))
-      << "the bag was unlinked before its row was deleted, so the surviving row now points at nothing";
+  EXPECT_TRUE(storage_->get_rosbag_file("DELETE_FAILS").has_value()) << "a failed mark must leave the row live";
+  EXPECT_TRUE(std::filesystem::exists(bag_dir)) << "a failed mark must leave the directory alone";
 
   std::error_code ec;
   std::filesystem::remove_all(bag_dir, ec);
@@ -1641,8 +1640,10 @@ TEST_F(SqliteFaultStorageTest, BulkDeleteRemovesTheBurstAndUnlinksTheBagOnce) {
   expect_unlinkable(root.unlink_paths);
   EXPECT_EQ(root.removed_rows, 1u);
   EXPECT_EQ(paths_of(root.unlink_paths), std::vector<std::string>{bag_path});
-  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
+  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 4096u);
   std::filesystem::remove_all(bag_path);
+  storage_->finish_rosbag_removal(bag_path, "");
+  EXPECT_EQ(storage_->get_total_rosbag_storage_bytes(), 0u);
 }
 
 // =============================================================================

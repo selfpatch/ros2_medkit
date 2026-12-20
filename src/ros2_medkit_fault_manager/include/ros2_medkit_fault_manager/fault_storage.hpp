@@ -190,10 +190,20 @@ struct RosbagFileInfo {
   std::string fault_code;
   std::string recording_id;  ///< Basename of file_path; shared by every row of a burst
   std::string file_path;
-  std::string format;        ///< "sqlite3" or "mcap"
-  double duration_sec{0.0};  ///< Total duration of recorded data
-  size_t size_bytes{0};      ///< File size in bytes
-  int64_t created_at_ns{0};  ///< Timestamp when bag was created
+  std::string format;              ///< "sqlite3" or "mcap"
+  double duration_sec{0.0};        ///< Total duration of recorded data
+  size_t size_bytes{0};            ///< File size in bytes
+  int64_t created_at_ns{0};        ///< Timestamp when bag was created
+  std::string removal_progress{};  ///< Empty until traversal is prepared; then the durable removal phase.
+  std::string
+      directory_identity{};         ///< Bound directory for a live or pending recording; empty for unbound legacy rows.
+  bool publication_verified{true};  ///< False until the writer confirms its path after the metadata commit.
+};
+
+/// One consistent storage snapshot. The byte limit covers both sets of rows.
+struct RosbagInventory {
+  std::vector<RosbagFileInfo> live;
+  std::vector<RosbagFileInfo> pending;
 };
 
 /// One link between a fault and a recording: the unit a rosbag row stores.
@@ -204,16 +214,29 @@ struct RosbagLink {
 
 /// Rosbag row changes applied together by FaultStorage::apply_rosbag_changes().
 struct RosbagChangeSet {
-  std::vector<RosbagFileInfo> insert;          ///< Upsert on (fault_code, file_path)
+  std::vector<RosbagFileInfo> insert;  ///< Upsert on (fault_code, file_path)
+  /// New recordings rejected by the cap. Persist one pending row per orphaned path before unlinking it.
+  /// A path with a surviving live link is neither marked pending nor unlinked.
+  std::vector<RosbagFileInfo> pending_insert;
   std::vector<RosbagLink> remove;              ///< Remove these links
   std::vector<std::string> remove_recordings;  ///< Remove every link of these recording ids
+  /// Identity already bound to each directory before its last live link becomes pending.
+  /// Backends save it in directory_identity in the same transaction as the pending transition.
+  /// removal_progress stays empty until the worker has published its traversal journal.
+  std::map<std::string, std::string> bound_removals;
+  /// Keep the last links pending until finish_rosbag_removal() confirms the directory is gone.
+  /// A link released while a sibling survives is always removed immediately.
+  bool defer_removal{false};
 };
 
 /// What apply_rosbag_changes() reports back.
 struct RosbagApplyResult {
-  /// Each path whose last link the call removed, once, in ascending order. A path another link
-  /// still references is not listed. The caller decides what to do with the directory.
+  /// Each path left with no live link, including a rejected new recording persisted as pending,
+  /// once, in ascending order. The caller decides what to do with the directory.
   std::vector<std::string> orphaned_paths;
+  /// Directory identities committed with a deferred removal. The retention
+  /// layer fills this from the same change set it submitted to storage.
+  std::map<std::string, std::string> bound_removals;
 };
 
 /// Thrown by FaultStorage::apply_rosbag_changes() when a commit was sent and the storage cannot tell
@@ -434,7 +457,8 @@ class FaultStorage {
   /// @return The retained near-miss entries in chronological order
   virtual std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const = 0;
 
-  /// Apply a set of rosbag row changes in one transaction. The only write of the rosbag rows;
+  /// Apply a set of rosbag row changes in one transaction. Pending links are hidden from all
+  /// ordinary reads, retain their quota charge and prevent reuse of the path until finalized.
   /// core::RosbagRetention makes every retention decision on top of it.
   ///
   /// - All or nothing: when anything throws, no row has changed. Except RosbagCommitInDoubt: the rows
@@ -443,10 +467,27 @@ class FaultStorage {
   /// - Never unlinks a file or a directory. orphaned_paths names the paths the caller may unlink.
   /// - Precondition: the set never inserts and removes the same link, directly or through
   ///   remove_recordings of an inserted row's recording id. A violation throws
-  ///   std::invalid_argument before any row changes. With it, applying a set twice leaves the
-  ///   same rows and the second call returns no orphaned paths.
+  ///   std::invalid_argument before any row changes. Without pending_insert, applying a set twice
+  ///   leaves the same rows and the second call returns no orphaned paths. A pending_insert for an
+  ///   already pending path is deliberately rejected to protect its saved removal identity.
   /// An empty recording id in remove_recordings matches nothing.
   virtual RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) = 0;
+
+  /// Promote all live links of a recording after the writer rechecks its bound
+  /// directory. A missing or differently bound path is never promoted.
+  virtual bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) = 0;
+
+  /// Unfinished directory removals, including every pending link of a shared recording.
+  virtual std::vector<RosbagFileInfo> get_pending_rosbag_removals() const = 0;
+  /// Read one pending path before a worker touches it.
+  virtual std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const = 0;
+
+  /// Save the directory identity before recursion, then the empty directory before rmdir.
+  virtual void set_rosbag_removal_progress(const std::string & path, const std::string & id) = 0;
+
+  /// Forget only pending links of the exact path and saved removal phase.
+  /// Idempotent after a lost commit response, without finalizing a newer bag at a reused path.
+  virtual void finish_rosbag_removal(const std::string & path, const std::string & expected_progress) = 0;
 
   /// The MOST RECENT recording of a fault, or nullopt.
   ///
@@ -473,7 +514,11 @@ class FaultStorage {
 
   /// Get all rosbag files ordered by creation time (oldest first)
   /// @return Vector of rosbag file info
-  virtual std::vector<RosbagFileInfo> get_all_rosbag_files() const = 0;
+  std::vector<RosbagFileInfo> get_all_rosbag_files() const {
+    return rosbag_inventory().live;
+  }
+
+  virtual RosbagInventory rosbag_inventory() const = 0;
 
   /// Get rosbags for all faults associated with an entity
   /// @param entity_fqn The entity's fully qualified name to filter by
@@ -491,6 +536,12 @@ class FaultStorage {
   /// Save @p store_id as the id of the rosbag store, replacing the one saved before.
   /// @throws a storage failure
   virtual void set_rosbag_store_id(const std::string & store_id) = 0;
+
+  /// A stable database owner for unstored-bag recovery journals. This is separate
+  /// from the storage-volume marker: a shared temp directory can hold journals
+  /// for several managers, while a volume marker may not exist yet.
+  /// Insert @p proposed only if no owner exists; return the persisted value.
+  virtual std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) = 0;
 
   /// Predicate for reclassify_healed_as_cleared: true keeps that fault code HEALED.
   using KeepHealedFn = std::function<bool(const std::string & fault_code)>;
@@ -556,15 +607,21 @@ class InMemoryFaultStorage : public FaultStorage {
   std::vector<NearMissRecord> get_near_misses(const std::string & fault_code) const override;
 
   RosbagApplyResult apply_rosbag_changes(const RosbagChangeSet & changes) override;
+  bool verify_rosbag_publication(const std::string & path, const std::string & directory_identity) override;
   std::optional<RosbagFileInfo> get_rosbag_file(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files(const std::string & fault_code) const override;
   std::vector<RosbagFileInfo> get_rosbag_files_by_recording(const std::string & recording_id) const override;
   size_t get_total_rosbag_storage_bytes() const override;
-  std::vector<RosbagFileInfo> get_all_rosbag_files() const override;
+  RosbagInventory rosbag_inventory() const override;
+  std::vector<RosbagFileInfo> get_pending_rosbag_removals() const override;
+  std::optional<RosbagFileInfo> get_pending_rosbag_removal(const std::string & path) const override;
+  void set_rosbag_removal_progress(const std::string & path, const std::string & id) override;
+  void finish_rosbag_removal(const std::string & path, const std::string & expected_progress) override;
   std::vector<RosbagFileInfo> list_rosbags_for_entity(const std::string & entity_fqn) const override;
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
+  std::string get_or_create_rosbag_journal_owner_id(const std::string & proposed) override;
   std::vector<std::string> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
 
  private:
@@ -600,6 +657,7 @@ class InMemoryFaultStorage : public FaultStorage {
     uint64_t seq{0};
   };
   std::vector<RosbagRow> rosbag_files_;
+  std::vector<RosbagFileInfo> pending_removals_;
   uint64_t rosbag_seq_{0};
   std::map<std::string, std::vector<NearMissRecord>> near_misses_;  ///< fault_code -> series (retained across clear)
   DebounceConfig config_;
@@ -607,6 +665,7 @@ class InMemoryFaultStorage : public FaultStorage {
   bool retain_snapshots_on_clear_{false};
   size_t max_near_misses_per_fault_{0};  ///< 0 = unlimited
   std::optional<std::string> rosbag_store_id_;
+  std::optional<std::string> rosbag_journal_owner_id_;
 };
 
 }  // namespace ros2_medkit_fault_manager

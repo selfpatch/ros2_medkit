@@ -43,8 +43,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 # pg_cut_proxy is importable only after the sys.path line above.
 from pg_cut_proxy import CommitCutProxy, CUT_COMMIT_REPLY  # noqa: E402, I100
 from rosbag_fm_harness import (  # noqa: E402
-    EVENT_TIMEOUT_SEC, poll, RetentionCase, STORAGE_CHECK, STORAGE_CHECK_SKIPPED, STORAGE_CODE,
-    STORE_MARKER_PREFIX, STORE_MARKER_STATE, store_markers,
+    EVENT_TIMEOUT_SEC, MESSAGE_SIZE, poll, RetentionCase, STORAGE_CHECK, STORAGE_CHECK_SKIPPED,
+    STORAGE_CODE, STORE_MARKER_PREFIX, STORE_MARKER_STATE, store_markers,
 )
 import yaml  # noqa: E402
 
@@ -553,13 +553,39 @@ class TestRetentionConfigPostgres(RetentionCase):
                     'ALTER TABLE rosbag_store ALTER COLUMN store_id DROP NOT NULL')
         self._admin(self.direct_url, 'INSERT INTO rosbag_store (id, store_id) VALUES (1, NULL)')
         self.proxy.refuse_connections()
-        with self.fm_run() as fm:
+        with self.fm_run(without_permission_override=True,
+                         **{'snapshots.rosbag.duration_after_sec': 3.0}) as fm:
             self.assertEqual(fm.count_lines(STORAGE_CHECK_SKIPPED), 1, fm.output()[-3000:])
             self.proxy.accept_connections()
             self.assertTrue(poll(lambda: self.client.get_fault('FIRST').success, interval=0.5),
                             fm.output()[-3000:])
             # Written onto the bare mount point before the check runs.
             fresh = self.record(fm, 'FRESH', 0.25)
+            known = set(os.listdir(self.storage))
+            mark = fm.mark()
+            self.client.publish_bytes(2, MESSAGE_SIZE)
+            self.assertTrue(self.client.report('PARTIAL').accepted)
+            self.assertIsNotNone(
+                fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
+                fm.output()[-3000:])
+            created = [name for name in os.listdir(self.storage)
+                       if name not in known and 'fault_PARTIAL_' in name]
+            self.assertEqual(len(created), 1, created)
+            partial = os.path.join(self.storage, created[0])
+            child = os.path.join(partial, 'held')
+            os.mkdir(child)
+            data = os.path.join(child, 'data')
+            with open(data, 'wb') as stream:
+                stream.write(b'keep')
+            os.chmod(data, 0)
+            os.chmod(child, 0)
+            self.addCleanup(lambda: (os.chmod(child, 0o755), os.chmod(data, 0o644))
+                            if os.path.isdir(child) else None)
+            self.assertIsNotNone(
+                fm.wait_line('cannot be measured and is staged for removal', since=mark),
+                fm.output()[-3000:])
+            self.assertIsNotNone(
+                fm.wait_line('awaits durable removal', since=mark), fm.output()[-3000:])
             self.assertEqual(fm.count_lines(STORAGE_CHECK), 0, fm.output()[-3000:])
             mark = fm.mark()
             self._admin(self.direct_url, 'DELETE FROM rosbag_store')
@@ -567,9 +593,10 @@ class TestRetentionConfigPostgres(RetentionCase):
             self.assertIsNotNone(check, fm.output()[-3000:])
             # Only the rows from before the start count: none of their directories exists.
             self.assertEqual(check.groups(), ('2', '2', '2', 'false'), check.string)
-            self.assertEqual(sorted(self.stored_rows()), sorted(rows + [('FRESH', fresh)]))
+            expected = sorted(rows + [('FRESH', fresh), ('PARTIAL', partial)])
+            self.assertEqual(sorted(self.stored_rows()), expected)
             self.wait_storage_fault('CONFIRMED')
-            self.assertEqual(sorted(self.stored_rows()), sorted(rows + [('FRESH', fresh)]))
+            self.assertEqual(sorted(self.stored_rows()), expected)
 
     def test_late_clear_of_the_storage_fault_drops_its_pending_report(self):
         """

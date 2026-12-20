@@ -101,6 +101,21 @@ class RosbagCapture {
 
   ~RosbagCapture();
 
+  /// Ask the owning node to retry a durable but unverified metadata row. A
+  /// supplied row also needs a floor pass if readback proves it was verified.
+  void set_publication_retry_hook(std::function<void(const std::optional<RosbagFileInfo> &)> hook) {
+    publication_retry_hook_ = std::move(hook);
+  }
+
+  /// Run publication recovery only after the current store has decided whether
+  /// its unverified row is kept. Returns false immediately while a store owns it.
+  bool with_publication_idle(const std::function<void()> & action);
+
+  /// Inject a failure between reserving a bag name and opening its writer.
+  void set_before_writer_open_hook_for_test(std::function<void(const std::string &)> hook) {
+    before_writer_open_hook_for_test_ = std::move(hook);
+  }
+
   // Non-copyable, non-movable
   RosbagCapture(const RosbagCapture &) = delete;
   RosbagCapture & operator=(const RosbagCapture &) = delete;
@@ -170,7 +185,8 @@ class RosbagCapture {
   /// and with one WARN when it stops below the floor because nothing is left to delete. That WARN is logged once;
   /// it is logged again only after a pass met the floor. Does nothing when the floor is off. False when a step
   /// failed in the storage or the free space could not be read.
-  bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns);
+  bool run_floor_pass(const std::string & new_recording_id, int64_t new_created_at_ns,
+                      const std::string & new_path = "");
 
   /// Get current configuration
   const RosbagConfig & config() const {
@@ -191,12 +207,13 @@ class RosbagCapture {
 
   /// Reserve a bag path under @p base_path that no recording owns. Starts at
   /// @p timestamp_ms and moves on by 1 ms while the name is taken or reserved, so the
-  /// id format is unchanged. The reservation is released with release_bag_path_claim()
-  /// once the writer has created the directory.
+  /// id format is unchanged. When @p storage is set, a live or pending metadata
+  /// row also reserves its path even if its directory went missing. The reservation
+  /// is released with release_bag_path_claim() once the writer has created the directory.
   /// @return The path, or std::nullopt when @p base_path is unusable or no name is free.
   /// Static + public so the collision handling is testable without a live recording.
   static std::optional<std::string> claim_bag_path(const std::string & base_path, const std::string & fault_code,
-                                                   int64_t timestamp_ms);
+                                                   int64_t timestamp_ms, FaultStorage * storage = nullptr);
 
   /// Drop the reservation claim_bag_path() made for @p bag_path.
   static void release_bag_path_claim(const std::string & bag_path);
@@ -317,6 +334,10 @@ class RosbagCapture {
   /// the buffer under buffer_mutex_ and releases it before the retention is asked.
   bool quota_admits_recording(const std::string & fault_code, const std::set<std::string> & entity_topics);
 
+  /// Refresh which pending removals are hidden by a different mounted volume before
+  /// each quota decision. A volume can disappear again after storage recovery.
+  void refresh_hidden_removals();
+
   /// The open-time floor check: false when the free space is already below the floor and no
   /// recording at the priority of @p fault_code can be deleted. A failed read lets it start.
   bool floor_admits_recording(const std::string & fault_code);
@@ -340,12 +361,14 @@ class RosbagCapture {
   /// fails otherwise, or without write and search permission for this process on the directory or
   /// its parent; other device on another file system than the nearest existing directory of the
   /// storage path.
+  /// At admission, a displaced parent cannot free space on the measured
+  /// filesystem. The later sweep can still stage its bound pending removal.
   /// @throws a storage failure
-  void list_unreclaimable(core::SpaceScope & scope) const;
+  void list_unreclaimable(core::SpaceScope & scope, bool for_admission = false) const;
 
   /// After a stored recording created at @p created_at_ns: post a floor pass for it to the retention
   /// worker. Each step reads its priority.
-  void post_floor_pass(const std::string & recording_id, int64_t created_at_ns);
+  void post_floor_pass(const std::string & recording_id, int64_t created_at_ns, const std::string & path);
 
   /// The floor in bytes from the policy snapshot the retention publishes now. 0 = off, also without
   /// valid rules.
@@ -357,14 +380,16 @@ class RosbagCapture {
   /// @return The bag path, or std::nullopt when the open failed (never throws).
   std::optional<std::string> open_bag_writer(const std::string & fault_code);
 
-  /// Drop active_writer_ and remove the partial bag at @p bag_path.
-  void discard_active_writer(const std::string & bag_path);
+  /// Drop active_writer_ and durably track any partial bag that survives cleanup.
+  void discard_active_writer(const std::string & bag_path, const std::string & fault_code);
+  void discard_partial_recording(const std::string & bag_path, const std::string & fault_code);
 
   /// Reserve a free bag path for a fault, see claim_bag_path()
   std::optional<std::string> generate_bag_path(const std::string & fault_code) const;
 
   /// Calculate total size of a bag directory
   size_t calculate_bag_size(const std::string & bag_path) const;
+  std::optional<size_t> measure_bag_size(const std::string & bag_path) const;
 
   /// Write manifest.json into a closed recording. Logs and carries on when it cannot.
   void write_manifest(const std::string & bag_path, int64_t created_at_ns);
@@ -374,6 +399,8 @@ class RosbagCapture {
     std::string bag_path;
     /// Empty when the primary fault was cleared during the post-roll.
     std::string fault_code;
+    /// Original code for a pending row when every fault detaches before store.
+    std::string origin_fault_code;
     std::set<std::string> attached_fault_codes;
     /// Per code of the recording, the delete generation it read at its latest confirmation.
     core::DeleteGenerations delete_generations;
@@ -421,7 +448,7 @@ class RosbagCapture {
   ///
   /// @return True when the rows are known to be durable.
   bool store_rows_or_discard_bag(std::vector<RosbagFileInfo> rows, const std::string & bag_path,
-                                 const core::DeleteGenerations & joined);
+                                 const core::DeleteGenerations & joined, const RosbagFileInfo & pending_fallback);
 
   /// Start the post-fault window: re-arm the timer, creating it the first time.
   ///
@@ -500,6 +527,8 @@ class RosbagCapture {
 
   rclcpp::Node * node_;
   FaultStorage * storage_;
+  std::function<void(const std::optional<RosbagFileInfo> &)> publication_retry_hook_;
+  std::function<void(const std::string &)> before_writer_open_hook_for_test_;
   RosbagConfig config_;
   SnapshotConfig snapshot_config_;
 
@@ -535,6 +564,7 @@ class RosbagCapture {
 
   /// Post-fault recording state
   std::string current_fault_code_;
+  std::string current_origin_fault_code_;
   std::string current_bag_path_;
   /// Faults confirmed while the post-roll was already running. They share the
   /// recording window (one root cause, one burst), so each gets a metadata row
@@ -560,9 +590,11 @@ class RosbagCapture {
   ///   core mutex -> retention worker queue lock (the hooks post the removals)
   ///   node rosbag mutex -> retention worker queue lock (a store on the capture pool posts its floor pass)
   ///   retention mutex -> storage lock, with no lock of this class held (a floor pass on the retention worker)
+  ///   publication_mutex_ -> retention mutex -> storage lock (a store or publication recovery)
+  ///   publication_mutex_ -> retention worker locks (a store's removal and journal handoff)
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
   /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
-  /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
+  /// other, and no path takes the core mutex or publication_mutex_ under the retention mutex.
   /// buffer_mutex_ is never held across another lock. The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no
@@ -657,9 +689,12 @@ class RosbagCapture {
 
   /// Store worker. Owned by the capture and joined in the destructor. The queue is
   /// FIFO, so the quota sweeps run in the order the recordings closed. It takes no
-  /// other lock of this class, so it adds nothing to the lock order above. The
-  /// retention's mutex is taken with no lock of this class held.
+  /// other lock of this class, so it adds nothing to the lock order above.
   std::mutex store_mutex_;
+  /// Held from before a store inserts its unverified row until it has decided
+  /// quota and publication. The node only try-locks this for recovery, so a
+  /// listing remains responsive while a quota eviction waits on storage.
+  std::mutex publication_mutex_;
   std::condition_variable store_cv_;
   std::deque<ClosedRecording> store_queue_;
   bool store_busy_{false};

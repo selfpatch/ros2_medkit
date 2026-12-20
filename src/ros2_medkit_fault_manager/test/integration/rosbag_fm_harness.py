@@ -21,7 +21,9 @@ thread. A test waits on output lines or on polled service state, each with a dea
 
 import contextlib
 import ctypes
+import json
 import os
+import pathlib
 import re
 import shutil
 import signal
@@ -579,11 +581,29 @@ def bag_dirs(storage_path):
     if not os.path.isdir(storage_path):
         return []
     return sorted(name for name in os.listdir(storage_path)
-                  if os.path.isdir(os.path.join(storage_path, name)))
+                  if not name.startswith('.ros2_medkit_removing_')
+                  and os.path.isdir(os.path.join(storage_path, name)))
+
+
+def isolated_children(path, child):
+    """Find a child's path in a recording isolated for a pending removal."""
+    original = pathlib.Path(path)
+    private = original.parent / f'.ros2_medkit_removing_{os.geteuid()}'
+    found = []
+    for marker in private.glob('bag_*.intent'):
+        if json.loads(marker.read_text()).get('name') == original.name:
+            candidate = marker.with_suffix('') / child
+            if candidate.exists():
+                found.append(candidate)
+    return sorted(found)
 
 
 def storage_bytes(storage_path):
-    return sum(dir_size(os.path.join(storage_path, name)) for name in bag_dirs(storage_path))
+    if not os.path.isdir(storage_path):
+        return 0
+    # Isolated pending bytes still occupy disk even though they are not public bags.
+    return sum(dir_size(os.path.join(storage_path, name)) for name in os.listdir(storage_path)
+               if os.path.isdir(os.path.join(storage_path, name)))
 
 
 def sqlite_rows(db_path):
@@ -601,7 +621,7 @@ def sqlite_store_ids(db_path):
     """Return the saved store ids of a SQLite database."""
     conn = sqlite3.connect(db_path, timeout=30)
     try:
-        return [row[0] for row in conn.execute('SELECT store_id FROM rosbag_store')]
+        return [row[0] for row in conn.execute('SELECT store_id FROM rosbag_store WHERE id = 1')]
     finally:
         conn.close()
 
@@ -808,9 +828,11 @@ class RetentionCase(unittest.TestCase):
         self.client.publish_bytes(int(post_mib * MIB) // MESSAGE_SIZE, MESSAGE_SIZE)
         outcome = fm.wait_line(
             rf"Bag file completed: (\S*fault_{code}_\d+)|Recording '(\S*fault_{code}_\d+)' "
-            rf'\(\d+ bytes\) dropped', since=mark)
+            rf"\(\d+ bytes\) dropped|Recording '(\S*fault_{code}_\d+)' "
+            rf'\(\d+ bytes\) does not fit', since=mark)
         self.assertIsNotNone(outcome, f'no outcome for {code}:\n' + fm.output()[-3000:])
-        return outcome.group(1) or outcome.group(2), outcome.group(1) is not None
+        return (outcome.group(1) or outcome.group(2) or outcome.group(3),
+                outcome.group(1) is not None)
 
     def assert_recording_present(self, code, path):
         self.assertTrue(os.path.isdir(path), f'{path} is gone')
@@ -880,9 +902,9 @@ class RetentionCase(unittest.TestCase):
             path = self.record(fm, 'HEALS', 0.25)
             mark = fm.mark()
             self.heal('HEALS')
-            self.assertEqual(self.row_paths('HEALS'), [])
             self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format('HEALS'), since=mark),
                                  fm.output()[-3000:])
+            self.assertEqual(self.row_paths('HEALS'), [])
             self.assertFalse(os.path.exists(path), f'{path} is still on disk')
             self.assertEqual(fm.count_lines(HEALED_REMOVAL, since=mark), 1, fm.output()[-3000:])
             self.assertEqual(bag_dirs(self.storage), [])
@@ -970,11 +992,12 @@ class RetentionCase(unittest.TestCase):
             return seen == [status]
         self.assertTrue(poll(reached), f'{STORAGE_CODE} is {seen}, never [{status!r}]')
 
-    def startup_check(self, fm):
+    def startup_check(self, fm, allow_retry=False):
         """Return the line of the startup storage check, logged before the node said it started."""
         check = fm.wait_line(STORAGE_CHECK, timeout=0)
         self.assertIsNotNone(check, 'no startup storage check:\n' + fm.output()[-3000:])
-        self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
+        if not allow_retry:
+            self.assertEqual(fm.count_lines(STORAGE_CHECK), 1, fm.output()[-3000:])
         return check
 
     def marker_state(self, fm):
@@ -1007,7 +1030,7 @@ class RetentionCase(unittest.TestCase):
         self.assertEqual(int(unavailable.group(3)), len(rows))
         self.assertEqual(fm.count_lines(r'\[ERROR\]'), 1, fm.output()[-3000:])
         self.wait_storage_fault('CONFIRMED')
-        check = self.startup_check(fm)
+        check = self.startup_check(fm, allow_retry=True)
         self.assertEqual(check.group(1), str(len(rows)), check.string)
         self.assertEqual(check.group(4), 'false', check.string)
 

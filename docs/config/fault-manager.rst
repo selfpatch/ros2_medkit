@@ -203,10 +203,15 @@ cleared while the server cannot be reached are not deleted then.
 
 A connection lost during the commit of a recording's metadata keeps the recording, because its row
 may be stored. If the row was not stored, the directory stays on disk, not listed and not counted
-against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was stored, the directories of the recordings its cap removed stay with no row too, until they are removed by hand. When the connection
-is lost while ``GetRosbag`` or ``ListRosbags`` removes the rows of a recording whose directory is
-gone, the node keeps running: ``GetRosbag`` answers that the file is missing, ``ListRosbags``
-answers without that recording, and the next request removes what is left.
+against ``snapshots.rosbag.max_total_storage_mb``, until it is removed by hand. If the row was
+stored but its directory cannot yet be verified, its identity-bound row stays charged and hidden
+from ``GetRosbag`` and ``ListRosbags`` while the manager retries verification or removal. Last links
+released by the cap also remain pending and charged with their saved directory identity; the
+manager retries those removals after the connection returns. Check the database and directories
+before removing anything by hand. When the connection is lost while ``GetRosbag`` or
+``ListRosbags`` removes the rows of a recording whose directory is gone, the node keeps running:
+``GetRosbag`` answers that the file is missing, ``ListRosbags`` answers without that recording, and
+the next request removes what is left.
 
 Report Queue
 ~~~~~~~~~~~~
@@ -929,7 +934,9 @@ and the fault manager retries the clear on a one-second timer until it succeeds.
 removes the rows of every recording whose directory is missing, as a start that finds the storage
 available does. This includes the recordings written while the disk was not mounted: the mount hides
 them, so they cannot be served and do not take space on the disk. Their directories stay on the
-filesystem under the mount point, named by no row. The protection of the recordings the start did
+filesystem under the mount point, named by no row. A recording already pending removal
+on that hidden filesystem keeps its retry state. It is excluded from the returned disk's quota
+only when the parent changed and the recording is missing there. The protection of the recordings the start did
 not find ends in the same step. When the rows cannot be read or removed, the protection stays, and
 the next ``GetRosbag`` or ``ListRosbags`` call or the one-second timer tries again. A start that finds the storage available clears
 the fault too. Clearing the fault by hand keeps the rows.
@@ -1164,12 +1171,12 @@ The periodic job runs on the retention worker every ``sweep_interval_sec``, only
 timer. The age sweep runs in it only while a ``max_age_sec`` key is above ``0``. The policy line at
 startup ends with ``sweep: off`` or ``sweep: every <n> s``, then ``floor: off`` or
 ``floor: <n> MB``. Each age pass reads the rosbag rows and the faults once,
-removes every expired link in one transaction, then removes the directories no row names any more
+releases expired links in one transaction, then removes directories with no live links
 and logs ``Recording removed: <recording_id> (max_age_sec.active)`` (``.healed``, ``.cleared``) for
 each. Each pass logs ``retention sweep: now=<ns> removed=<links>`` at DEBUG, ``now`` being the
 wall-clock time the pass decided with. A storage failure logs one WARN
 and the next pass tries again. A removal whose commit outcome is unknown logs one WARN and leaves
-the directories; a committed removal then leaves a directory with no row. A FAILED report that
+the directories in place. A committed removal can resume at restart. A FAILED report that
 arrives while a pass runs, between its read and its delete, can lose the old recording the report
 would have kept; the next confirmation records again. A recording stored after its fault's age
 expired is removed by the next pass. While the configuration is invalid there is no age deletion.
@@ -1202,7 +1209,10 @@ step), nothing is evicted in that store.
 A new recording that does not fit after every allowed eviction follows ``over_quota`` of its
 highest-priority fault (``keep`` when faults of equal priority disagree). ``keep`` stores it over the
 quota and logs a warning; ``keep`` also deletes the recordings it was allowed to evict. ``drop`` drops
-the new recording alone and deletes nothing. The log line of a drop names the path, the size, the
+the new recording alone if the quota cannot be met even in principle. If a planned eviction
+fails, the manager tries the next eligible recording and checks the actual total. If still over
+quota, it applies the same ``over_quota`` rule to the new recording. It cannot restore recordings
+already removed or partially removed. The log line of a drop names the path, the size, the
 quota and the reason.
 
 **The free-space floor.** With ``min_free_disk_mb`` above ``0`` the fault manager keeps that much
@@ -1253,8 +1263,8 @@ A pass runs at three moments, and one pass runs at a time, on the retention work
   lower priority can be deleted. The new recording goes only when
   nothing else of its priority or lower is left; then it is dropped and logged like a quota drop, with
   ``min_free_disk_mb`` as the reason. ``over_quota: keep`` does not keep a recording that leaves the
-  free space below the floor, unless the pass ends before it: after a removal that failed or after
-  which the free blocks did not go up, the new recording stays below the floor.
+  free space below the floor. If a successful removal did not raise the free blocks, the pass
+  ends and the new recording can stay below the floor until the next pass.
 - in the periodic job, after the age sweep, with no priority limit: other data that fills the disk
   can then delete any recording, the highest priority last.
 - once in the job of a change of ``min_free_disk_mb``, ``sweep_interval_sec`` or a max age while the
@@ -1271,14 +1281,32 @@ started: one INFO line names the floor, and the ring buffer stays for the next f
 estimate of the open-time check below is unchanged.
 
 A failed read of the free space logs one WARN, and that pass or check skips the floor. A storage
-failure during a pass logs one WARN and stops the pass with no directory removed; a removal whose
-commit outcome is unknown logs one WARN, leaves the directory and stops the pass. Each of these ends the
-pass with that one WARN. A removal that fails although the permission check passed (``EBUSY``, a
+failure before an unlink stops the pass and leaves that candidate's directory untouched. A removal whose
+commit outcome is unknown leaves that directory untouched and stops the pass. A failure to finalize
+the pending rows after a successful unlink stops the pass after it remeasures the freed space; earlier
+directories removed in the pass remain removed. A removal that fails although the permission check passed (``EBUSY``, a
 subdirectory without write permission inside the recording) logs ``Failed to remove recording
-'<path>' (min_free_disk_mb): <error>`` and ends the pass. The rows of that recording are already
-gone: its directory stays on disk with no row, unreachable and outside the quota, as on every removal
-path, and the floor still measures its space. A pass loses at most one recording this way; when
-every recording is blocked like that, each pass loses one more.
+'<path>' (min_free_disk_mb): <error>`` once per attempt. The pass measures again in case
+some files were removed. If it is still below the floor, it tries the next eligible recording.
+
+**Unfinished retention removals.** When the last fault releases a recording, retention marks
+its rows pending before removing the directory. This applies to the per-fault cap, quota,
+age, clear and heal rules and the free-space floor. A shared recording stays available until
+its last link is released. Pending recordings are hidden from listings, snapshots and downloads
+because some files may already be gone. The original size still counts once against
+``max_total_storage_mb`` until the directory is gone and the pending rows have been removed.
+Correct the error in the warning (for example, restore write permission on the subdirectory).
+The next store or periodic pass retries failed removals. Even with both idle, the worker retries
+after one minute. SQLite and PostgreSQL resume pending removals after restart once the storage
+check confirms availability. The manager saves the directory identity before removing its
+contents. If the path now names another directory, it warns and leaves the replacement alone.
+Restore the original directory and storage volume to resume a partial removal. If the directory
+was never accessible or the process stopped before it could save the identity, the manager
+cannot safely identify the directory on retry. It keeps the charge and warns until the operator verifies and
+removes the original directory and the matching pending rows from fault storage while the manager
+is stopped. Back up the database before that manual cleanup; deleting only the directory and
+restarting does not release the charge. If the final database update fails after removal, recovery never
+recursively deletes that path again. The in-memory backend loses all records on restart.
 
 A configuration that sets only ``min_free_disk_mb`` (or only ``sweep_interval_sec``) is a configured
 retention: quota eviction then follows the eviction order above, with every priority ``0``.
@@ -1444,8 +1472,10 @@ fault manager runs, for example through the gateway:
 
 - A failure in the job logs WARN lines: a failing age or floor pass logs its own WARN, as in the
   periodic job, and the change then logs one summary WARN. A floor pass fails on a storage failure
-  or a failed measurement; a directory it could not remove, and a measurement that did not rise, end
-  it without a failure. The summary WARN reads ``Rosbag retention change not applied:
+  or a failed measurement. A filesystem removal failure leaves that recording pending and the pass
+  remeasures free space before trying another candidate. A successful unlink with failed database
+  finalization is remeasured, then ends the pass with a failure. A measurement that did not rise ends
+  the pass without a failure. The summary WARN reads ``Rosbag retention change not applied:
   <caps, status actions, sweep, floor> failed: <error>``, the error of a failed storage read for the
   caps and the status actions. The PostgreSQL storage logs its reconnection attempts under its own
   logger, ``postgres_fault_storage``. The parameter keeps its new value. A job compares the rules with
