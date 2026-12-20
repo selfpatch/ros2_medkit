@@ -64,10 +64,15 @@ class CaptureGroups {
 
   /// The queued job of @p owner did not run. If it was the job of a group that has not started,
   /// the group goes: its capture is lost for every member, and a later confirmation opens a new one.
-  void withdraw(const std::string & code, const std::string & owner);
+  /// @return The other members of the group that went (empty when no group went).
+  std::set<std::string> withdraw(const std::string & code, const std::string & owner);
 
   /// The sampling job of @p code failed: the group goes, so no member waits for it.
   void drop(const std::string & code);
+
+  /// Whether the running capture of @p code still writes for @p owner. A member that confirmed
+  /// again since it joined has left: its record must not get the sample. Checked before each write.
+  bool still_member(const std::string & code, const std::string & owner) const;
 
   /// Whether @p code has an open group. For tests.
   bool has_group(const std::string & code) const;
@@ -77,6 +82,9 @@ class CaptureGroups {
     bool running{false};
     std::string primary;           ///< Owner whose job was queued for the group
     std::set<std::string> owners;  ///< Records the capture is written for
+    /// Members that confirmed again while the group ran. The running sample is older than their
+    /// current occurrence, so a later confirmation of theirs never joins this run either.
+    std::set<std::string> left;
   };
 
   mutable std::mutex mutex_;

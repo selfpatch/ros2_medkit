@@ -206,7 +206,8 @@ class SnapshotCapture {
   /// The queued capture job of @p id did not run (the queue refused or evicted it). When it was the
   /// job of a group that has not started, the group's capture is lost for every member and the group
   /// goes, so that a later confirmation starts a new one.
-  void withdraw(const FaultId & id);
+  /// @return The records that had joined the group that went.
+  std::vector<FaultId> withdraw(const FaultId & id);
 
   /// Get current configuration
   const SnapshotConfig & config() const {

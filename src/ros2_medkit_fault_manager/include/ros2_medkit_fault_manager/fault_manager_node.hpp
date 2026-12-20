@@ -447,6 +447,27 @@ class FaultManagerNode : public rclcpp::Node {
   /// Bounded pool that runs capture jobs off the service thread (issue #441).
   /// Declared after snapshot_capture_/rosbag_capture_ so it is destroyed first.
   std::unique_ptr<CaptureThreadPool> capture_pool_;
+  /// Queued jobs of records that joined a shared snapshot capture. Such a job only records the bag:
+  /// the shared capture writes the record's snapshots, so its job must not sample again.
+  struct BagOnlyJobs {
+    std::mutex mutex;
+    std::multiset<FaultId> ids;
+    void add(const FaultId & id) {
+      std::lock_guard<std::mutex> lock(mutex);
+      ids.insert(id);
+    }
+    /// Removes one entry of @p id. True when there was one.
+    bool take(const FaultId & id) {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto it = ids.find(id);
+      if (it == ids.end()) {
+        return false;
+      }
+      ids.erase(it);
+      return true;
+    }
+  };
+  std::shared_ptr<BagOnlyJobs> bag_only_jobs_ = std::make_shared<BagOnlyJobs>();
 
   std::unique_ptr<ros2::RosEventSink> event_sink_;
   std::unique_ptr<ros2::RosCaptureHooks> capture_hooks_;
