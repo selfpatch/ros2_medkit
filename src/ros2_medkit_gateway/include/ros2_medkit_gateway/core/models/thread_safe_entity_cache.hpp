@@ -81,6 +81,7 @@ struct AggregatedData {
   std::unordered_map<std::string, std::vector<std::string>> owners_by_topic;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
+  bool has_peer_members{false};   ///< true when the data includes peer-owned entities
 
   bool empty() const {
     return topics.empty();

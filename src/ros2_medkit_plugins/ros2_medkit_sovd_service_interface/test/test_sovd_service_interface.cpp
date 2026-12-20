@@ -79,6 +79,45 @@ class FakePluginContext : public RosPluginContext {
     return it->second;
   }
 
+  std::vector<SovdEntityType> entity_types_of(const std::string & id) const override {
+    if (id == "shared") {
+      return {SovdEntityType::APP, SovdEntityType::COMPONENT};
+    }
+    return RosPluginContext::entity_types_of(id);
+  }
+
+  tl::expected<std::vector<std::string>, ErrorInfo> get_entity_data(SovdEntityType type,
+                                                                    const std::string & entity_id) const override {
+    EXPECT_EQ(type, SovdEntityType::APP);
+    EXPECT_EQ(entity_id, "temp_sensor");
+    return topics;
+  }
+
+  tl::expected<std::vector<TopicSampleResult>, ErrorInfo>
+  sample_topics(const std::vector<std::string> & requested, std::chrono::milliseconds timeout) const override {
+    EXPECT_EQ(timeout, std::chrono::seconds(1));
+    sampled_topics = requested;
+    if (sampling_error) {
+      return tl::make_unexpected(*sampling_error);
+    }
+    std::vector<TopicSampleResult> result;
+    for (const auto & topic : requested) {
+      TopicSampleResult sample;
+      sample.topic_name = topic;
+      if (auto it = values.find(topic); it != values.end()) {
+        sample.data = it->second;
+        sample.has_data = true;
+      }
+      result.push_back(std::move(sample));
+    }
+    return result;
+  }
+
+  std::vector<std::string> topics{"/temperature", "/status"};
+  std::map<std::string, nlohmann::json> values{{"/temperature", {{"data", 42}}}, {"/status", {{"data", "ok"}}}};
+  mutable std::vector<std::string> sampled_topics;
+  std::optional<ErrorInfo> sampling_error;
+
   nlohmann::json list_entity_faults(const std::string & entity_id) const override {
     auto it = faults_.find(entity_id);
     if (it == faults_.end()) {
@@ -470,23 +509,106 @@ TEST_F(SovdServiceInterfaceTest, ListEntityFaultsNotFound) {
   EXPECT_FALSE(response->error_message.empty());
 }
 
-TEST_F(SovdServiceInterfaceTest, GetEntityDataNotImplemented) {
+TEST_F(SovdServiceInterfaceTest, GetEntityDataAllTopics) {
   auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
-
   auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
   request->entity_id = "temp_sensor";
-
   auto future = client->async_send_request(request);
-  auto result = rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5));
-  ASSERT_EQ(result, rclcpp::FutureReturnCode::SUCCESS);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
   auto response = future.get();
+  ASSERT_TRUE(response->success) << response->error_message;
+  EXPECT_EQ(nlohmann::json::parse(response->data_json), nlohmann::json(context_->values));
+  EXPECT_EQ(context_->sampled_topics, context_->topics);
+}
 
-  // GetEntityData is not yet implemented - returns explicit failure
-  ASSERT_FALSE(response->success);
-  EXPECT_FALSE(response->error_message.empty());
-  // data_json should still be valid JSON (empty object)
-  auto parsed = nlohmann::json::parse(response->data_json, nullptr, false);
-  EXPECT_FALSE(parsed.is_discarded());
+TEST_F(SovdServiceInterfaceTest, GetEntityDataFiltersAndDeduplicatesTopics) {
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "temp_sensor";
+  request->data_keys = {"/temperature", "/temperature"};
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  ASSERT_TRUE(response->success) << response->error_message;
+  auto data = nlohmann::json::parse(response->data_json);
+  EXPECT_EQ(data.size(), 1u);
+  EXPECT_EQ(data.at("/temperature").at("data"), 42);
+  EXPECT_EQ(context_->sampled_topics, std::vector<std::string>{"/temperature"});
+}
+
+TEST_F(SovdServiceInterfaceTest, GetEntityDataRejectsUnrelatedTopic) {
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "temp_sensor";
+  request->data_keys = {"/temperature", "/unrelated"};
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  EXPECT_FALSE(response->success);
+  EXPECT_NE(response->error_message.find("/unrelated"), std::string::npos);
+  EXPECT_TRUE(context_->sampled_topics.empty());
+  EXPECT_EQ(response->data_json, "{}");
+}
+
+TEST_F(SovdServiceInterfaceTest, GetEntityDataNoTopics) {
+  context_->topics.clear();
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "temp_sensor";
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  EXPECT_TRUE(response->success);
+  EXPECT_EQ(response->data_json, "{}");
+  EXPECT_TRUE(context_->sampled_topics.empty());
+}
+
+TEST_F(SovdServiceInterfaceTest, GetEntityDataPartialTimeout) {
+  context_->values.erase("/status");
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "temp_sensor";
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  EXPECT_FALSE(response->success);
+  EXPECT_NE(response->error_message.find("/status"), std::string::npos);
+  auto data = nlohmann::json::parse(response->data_json);
+  EXPECT_EQ(data.size(), 1u);
+  EXPECT_EQ(data.at("/temperature").at("data"), 42);
+}
+
+TEST_F(SovdServiceInterfaceTest, GetEntityDataProviderFailure) {
+  context_->sampling_error = ErrorInfo{ERR_SERVICE_UNAVAILABLE, "Provider shutting down", 503};
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "temp_sensor";
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  EXPECT_FALSE(response->success);
+  EXPECT_EQ(response->error_message, "Provider shutting down");
+  EXPECT_EQ(response->data_json, "{}");
+}
+
+TEST_F(SovdServiceInterfaceTest, GetEntityDataAmbiguousId) {
+  auto client = node_->create_client<ros2_medkit_msgs::srv::GetEntityData>("/test_medkit/get_entity_data");
+  auto request = std::make_shared<ros2_medkit_msgs::srv::GetEntityData::Request>();
+  request->entity_id = "shared";
+  auto future = client->async_send_request(request);
+  ASSERT_EQ(rclcpp::spin_until_future_complete(node_, future, std::chrono::seconds(5)),
+            rclcpp::FutureReturnCode::SUCCESS);
+  auto response = future.get();
+  EXPECT_FALSE(response->success);
+  EXPECT_NE(response->error_message.find("app"), std::string::npos);
+  EXPECT_NE(response->error_message.find("component"), std::string::npos);
+  EXPECT_TRUE(context_->sampled_topics.empty());
 }
 
 TEST_F(SovdServiceInterfaceTest, GetEntityDataEntityNotFound) {
