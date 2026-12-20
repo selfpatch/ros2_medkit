@@ -1383,6 +1383,7 @@ void OpcuaPlugin::on_alarm_change(const std::string & entity_id,
       // before it has processed this report, so the decision that follows earns
       // one more (see comms_lost_raise_since_decision_).
       comms_lost_raise_since_decision_.store(true);
+      comms_lost_raised_under_ = entity_id;
     }
     send_report_fault(entity_id, signal.fault_code, signal.severity, signal.message);
   } else {
@@ -1720,9 +1721,9 @@ void OpcuaPlugin::apply_comms_lost_answer(bool found, const std::vector<std::str
   // anything, so a correlation rule naming PLC_COMMS_LOST as a root cause must
   // not cascade-clear the symptoms the outage produced.
   log_info(std::string("OPC-UA connection established, clearing this bridge's ") + kCommsLostFaultCode);
-  // The poller reports it under the component id (OpcuaPoller::emit_comms_lost), and the probe asked
-  // for that record, so the clear names the same one.
-  send_clear_fault(node_map_.component_id(), kCommsLostFaultCode, ClearOrigin::LinkState);
+  // The probe asked for the record this process raised (comms_lost_raised_under_), which the
+  // first connect may have renamed away from, so the clear names that record too.
+  send_clear_fault(comms_lost_probe_source_, kCommsLostFaultCode, ClearOrigin::LinkState);
 }
 
 void OpcuaPlugin::drive_comms_lost_decision() {
@@ -1814,9 +1815,12 @@ void OpcuaPlugin::drive_comms_lost_decision() {
   std::weak_ptr<CommsLostProbeState> weak_state = comms_lost_probe_state_;
   auto request = std::make_shared<ros2_medkit_msgs::srv::GetFault::Request>();
   request->fault_code = kCommsLostFaultCode;
-  // The record the poller reports into (OpcuaPoller::emit_comms_lost), so a code configured
-  // per_source on two bridges reads this bridge's record, not an ambiguity refusal.
-  request->source_id = node_map_.component_id();
+  // The record this process raised the fault into, so a code configured per_source on two
+  // bridges reads this bridge's record, not an ambiguity refusal. The poller raises under the
+  // component id of that moment (OpcuaPoller::emit_comms_lost); a raise under the stand-in id
+  // is renamed away from on the first connect, so the current id would miss it.
+  comms_lost_probe_source_ = comms_lost_raised_under_.empty() ? node_map_.component_id() : comms_lost_raised_under_;
+  request->source_id = comms_lost_probe_source_;
   // rclcpp selects the response-callback overload of async_send_request only for
   // a callable whose parameter list is exactly (SharedFuture); a const reference
   // parameter matches no overload. The future is therefore taken by value.

@@ -1165,8 +1165,9 @@ the plugin raises one component-scoped `PLC_COMMS_LOST` fault (a shorter blip
 during a normal reconnect does not flap it).
 
 Every successful connect - the initial one and every later reconnect - puts a
-decision about the standing `PLC_COMMS_LOST` on the poll thread. The fault
-manager keys faults by fault code and persists them, which cuts both ways: a
+decision about the standing `PLC_COMMS_LOST` on the poll thread. By default the
+fault manager keeps one record of `PLC_COMMS_LOST` for all sources (owner `*`)
+and persists it, which cuts both ways: a
 fault raised before a gateway restart is still standing while the new process
 has no memory of it, so the decision cannot rest on this process's own memory;
 and a gateway that also loads another field-bus bridge shares the one
@@ -1183,10 +1184,21 @@ that never reached its PLC: it reported under the stand-in of the configured
 `endpoint_url`, or of the client default `opc.tcp://localhost:4840` when
 discovery had found nothing, and the next process derives the same id from the
 same configuration. A PLC that changed address between the two processes is not
-covered: that row is cleared by an operator. `ClearFault` carries no source and clears the whole
-row, so a fault whose sources include a foreign one is left standing and the
-decision is logged at INFO. A `PLC_COMMS_LOST` that two bridges raised is cleared
-by an operator; the fault manager has no per-source de-assert.
+covered: that row is cleared by an operator. On a shared record the clear ends
+the record for every source, so a fault whose sources include a foreign one is
+left standing and the decision is logged at INFO; a shared `PLC_COMMS_LOST` that
+two bridges raised is cleared by an operator.
+
+The probe (`GetFault`) and the clear (`ClearFault`) carry a `source_id`: the
+component id this process raised the fault under, or its current component id
+when it raised none. The raise can be under the `opcua-<host>` stand-in, and the
+first connect renames the component to its nameplate id, so the record is
+addressed by the id it was raised under. With `PLC_COMMS_LOST` configured
+`per_source: true` in the fault manager, each bridge has its own record, and the
+probe and the clear reach only this bridge's record; another bridge's outage is
+not touched. A record raised under a stand-in by an earlier process is still
+probed under the current id, so for a `per_source` code that record is left to
+an operator.
 
 The decision is driven from the poll thread and only while the session is up, so
 a clear is never sent against a link that is down; an answer that arrives after
