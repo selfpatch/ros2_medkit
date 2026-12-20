@@ -129,6 +129,7 @@ from harness import (  # noqa: E402, I100
     assert_fault_never_names,
     assert_process_exited,
     create_watchdog_test_launch,
+    poll_every_visible_node_tracked,
     poll_fault_describing,
     poll_faults,
     wait_until_faults_endpoint_live,
@@ -564,7 +565,7 @@ def _poll_tracked_count_below(port, detector_id, threshold, timeout=30.0, interv
 
     It is a graph-WIDE total, so `threshold` must count every App that will ever be admitted.
     An admission after the baseline refills the total and hides the release. Take the baseline
-    with `_poll_every_visible_node_tracked`.
+    with `poll_every_visible_node_tracked`.
 
     Returns ``True`` once the count drops, ``False`` on timeout (after printing the last value,
     which is gone once the launch tears down).
@@ -582,43 +583,6 @@ def _poll_tracked_count_below(port, detector_id, threshold, timeout=30.0, interv
     print(f'_poll_tracked_count_below({detector_id!r}, {threshold}) timed out after {timeout}s; '
           f'last status: {last_seen}')
     return False
-
-
-def _poll_every_visible_node_tracked(port, client_node, detector_id, timeout=30.0, interval=0.25):
-    """Return `detector_id`'s `tracked_count` once it tracks every visible node on the graph.
-
-    The expected set is the graph as `client_node` sees it, so a node that GET /apps does not
-    list yet still counts. Each node must be listed on GET /apps, and the count must equal the
-    number of nodes.
-
-    Returns the count, or ``None`` on timeout.
-    """
-    base = f'http://127.0.0.1:{port}{API_BASE_PATH}'
-    deadline = time.monotonic() + timeout
-    last_seen = 'nothing read yet'
-    while time.monotonic() < deadline:
-        # Hidden nodes, the gateway's helper nodes among them, are never Apps.
-        graph = {f"{namespace.rstrip('/')}/{name}"
-                 for name, namespace in client_node.get_node_names_and_namespaces()
-                 if not name.startswith('_')}
-        listed = set()
-        try:
-            response = requests.get(f'{base}/apps', timeout=5)
-            if response.status_code == 200:
-                listed = {item.get('x-medkit', {}).get('ros2', {}).get('node')
-                          for item in response.json().get('items', [])}
-        except requests.exceptions.RequestException:
-            pass
-        block = watchdog_detector_status(port, detector_id, timeout=5.0)
-        count = block.get('tracked_count') if block else None
-        last_seen = (f'graph {sorted(graph)}, unlisted {sorted(graph - listed)}, '
-                     f'tracked_count {count}')
-        if graph and graph <= listed and count == len(graph):
-            return count
-        time.sleep(interval)
-    print(f'_poll_every_visible_node_tracked({detector_id!r}) timed out after {timeout}s; '
-          f'last seen: {last_seen}')
-    return None
 
 
 def _set_bool_parameter(client_node, service_name, param_name, value, timeout=30.0):
@@ -1100,7 +1064,7 @@ class TestProvisionalOwnershipYieldsToARealLabel(unittest.TestCase):
 
         # The baseline must count every App node_death will ever admit, so it waits until
         # every visible node on the graph is tracked.
-        tracked_before = _poll_every_visible_node_tracked(
+        tracked_before = poll_every_visible_node_tracked(
             PORT, type(self)._client_node, DETECTOR_ID_NODE_DEATH, timeout=LABEL_TIMEOUT_SEC)
         self.assertIsNotNone(
             tracked_before,

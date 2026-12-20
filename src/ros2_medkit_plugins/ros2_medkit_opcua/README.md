@@ -838,12 +838,13 @@ ros2_medkit_gateway:
 | `auto_browse` | `false` | Boolean or object; recursively discover the SOVD tree from the live address space instead of (or in addition to) `node_map_path` - see above |
 | `auto_alarms` | `false` | Boolean or object; subscribe a server EventNotifier and auto-derive a fault per AlarmCondition with no per-alarm `event_alarms` mapping - the zero-config native A&C surface (see above) |
 | `poll_interval_ms` | `1000` | Polling interval in ms (clamped to [100, 60000]) |
+| `reconnect_interval_ms` | `5000` | Wait after the first failed connect while the server is down. Each further failure doubles it, up to 60 s, or up to the discovery `interval_s` while discovery re-scans, but never below this value (out of range [100, 60000] ms or not an integer is refused with a warning and the default is kept) |
 | `prefer_subscriptions` | `false` | Use OPC-UA subscriptions instead of polling |
 | `subscription_interval_ms` | `500` | Publishing interval for OPC-UA subscriptions when `prefer_subscriptions: true`. Between two polls the client is also iterated at this interval (at least 20 ms apart, at most once per poll), so changes arrive at this cadence and not once per `poll_interval_ms`. Before the plugin creates its data subscription, at start and after every reconnect, it reads every subscribed point once, so values are served as soon as the session is up. No subscription exists during the read, so no publish can carry a newer value. For `raise_after_*` the read counts as a data change |
 | `condition_replay_strategy` | `auto` | Active-condition replay on reconnect: `method`, `read`, `auto`, `off` (see below) |
 | `require_confirm_for_clear` | `true` | Require both Acknowledge AND Confirm before a native alarm auto-clears. Set `false` for Confirm-less servers (e.g. Siemens S7-1500) so alarms clear on Acknowledge alone (see below) |
 | `comms_lost_fault_enabled` | `true` | Raise a component-scoped `PLC_COMMS_LOST` fault when the connection stays down, and clear it on every successful connect (issue #496) |
-| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
+| `comms_lost_debounce_ms` | `5000` | Continuous down time before `PLC_COMMS_LOST` is raised, checked at each reconnect attempt, so a long `reconnect_interval_ms` delays the raise (debounces reconnect blips; clamped to [0, 3600000] ms, with a warning) |
 | `comms_lost_severity` | `ERROR` | SOVD severity bucket for the `PLC_COMMS_LOST` fault |
 | `fault_service_timeout_ms` | `5000` | How long a fault-store read may stay outstanding before the `PLC_COMMS_LOST` decision is owed again (out of range [100, 600000] ms is refused with a warning and the previous value is kept) |
 | `discovery.enabled` | `false` | Opt-in read-only PLC network discovery (auto endpoint). See below |
@@ -935,8 +936,9 @@ How it works:
    adopts the server it is **bound** to at whatever address it now answers on,
    logging the swap at INFO. The re-scan is consulted once per reconnect attempt, and those are
    spaced by an exponential backoff, so the backoff ceiling is capped at
-   `interval_s` while discovery is re-scanning, which is what makes the stated
-   cadence the real one: uncapped it would be `max(interval_s, backoff)`. This
+   `interval_s` while discovery is re-scanning (or at `reconnect_interval_ms`
+   if that is larger), which is what makes the stated cadence the real one:
+   uncapped it would be `max(interval_s, backoff)`. This
    covers the common race where the gateway and the PLC boot together: the
    startup scan finds nothing because the PLC is still coming up, and without a
    re-scan the plugin would retry the fallback endpoint until someone restarted
