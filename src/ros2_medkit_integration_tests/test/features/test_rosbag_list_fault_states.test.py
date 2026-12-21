@@ -47,10 +47,10 @@ from ros2_medkit_msgs.srv import ClearFault, ReportFault
 from ros2_medkit_test_utils.constants import ALLOWED_EXIT_CODES, FAULT_TIMEOUT, ROSBAG_TIMEOUT
 from ros2_medkit_test_utils.gateway_test_case import GatewayTestCase
 from ros2_medkit_test_utils.launch_helpers import (
+    create_gateway_node,
     fault_manager_params,
     start_fault_manager_process,
     stop_fault_manager_process,
-    create_gateway_node,
 )
 from ros2_medkit_test_utils.ros_graph import wait_until
 from ros2_medkit_test_utils.service_round_trip import answer_once_each
