@@ -1872,7 +1872,7 @@ TEST(ClearOrigin, OnlyADeviceReportedClearKeepsTheCorrelationCascade) {
 TEST(LinkStateClearPermitted, EverySourceMustBeOneThisProcessReportedUnder) {
   const std::string mine = "siemens_ag_cpu_1505sp_f";
   const std::string placeholder = "opcua-192_168_1_10";
-  const std::unordered_set<std::string> my_ids{mine, placeholder, NodeMap::kDefaultComponentId};
+  const std::unordered_set<std::string> my_ids{mine, placeholder};
 
   // The restart case, which is why the decision cannot rest on this process's
   // own memory: the fault persisted across a gateway restart and still names
@@ -1882,7 +1882,11 @@ TEST(LinkStateClearPermitted, EverySourceMustBeOneThisProcessReportedUnder) {
   // the plugin was serving then, and the same process is the one healing it.
   EXPECT_TRUE(OpcuaPlugin::link_state_clear_permitted(true, {placeholder}, my_ids));
   EXPECT_TRUE(OpcuaPlugin::link_state_clear_permitted(true, {placeholder, mine}, my_ids));
-  EXPECT_TRUE(OpcuaPlugin::link_state_clear_permitted(true, {NodeMap::kDefaultComponentId}, my_ids));
+  // A node map without a component_id serves, and reports under, the NodeMap default.
+  const std::unordered_set<std::string> default_map_ids{NodeMap::kDefaultComponentId};
+  EXPECT_TRUE(OpcuaPlugin::link_state_clear_permitted(true, {NodeMap::kDefaultComponentId}, default_map_ids));
+  // Any other bridge never reports under the default, so a fault carrying it is not its own.
+  EXPECT_FALSE(OpcuaPlugin::link_state_clear_permitted(true, {NodeMap::kDefaultComponentId}, my_ids));
 
   // ClearFault carries no source and clears the whole row, so a fault another
   // bridge also holds is not this link's to clear - whether it is the only

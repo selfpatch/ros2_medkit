@@ -1719,20 +1719,24 @@ bool OpcuaPlugin::link_state_clear_permitted(bool fault_found, const std::vector
 
 std::unordered_set<std::string> OpcuaPlugin::reporting_ids_of_this_process() const {
   std::unordered_set<std::string> ids(placeholder_ids_.begin(), placeholder_ids_.end());
-  // A node map that names no component_id reports under the NodeMap default, so
-  // a fault carrying it is this bridge's.
-  ids.insert(NodeMap::kDefaultComponentId);
+  // A node map that names no component_id reports under the NodeMap default, which
+  // component_id() then returns. A map that names one never reports under the default,
+  // so the default is not added on its own: two node-mapped bridges on one host would
+  // otherwise each count the other's default-id record as their own.
   const std::string current = node_map_.component_id();
   if (!current.empty()) {
     ids.insert(current);
   }
-  // A process that never reached its PLC reported under the stand-in of the
-  // endpoint it started on, or of the one it found and never opened a session
-  // on. This process derives both from the same configuration.
-  for (const std::string & endpoint : {start_endpoint_url_, client_ ? client_->endpoint_url() : std::string{}}) {
-    const std::string stand_in = derive_component_identity(OpcuaClient::DeviceInfo{}, endpoint).id;
-    if (!stand_in.empty()) {
-      ids.insert(stand_in);
+  // A bridge without a node map that never reached its PLC reported under the stand-in
+  // of the endpoint it started on, or of the one it found and never opened a session on.
+  // This process derives both from the same configuration. A bridge with a node map
+  // reports under its component_id only, so it takes no stand-ins.
+  if (node_map_path_.empty()) {
+    for (const std::string & endpoint : {start_endpoint_url_, client_ ? client_->endpoint_url() : std::string{}}) {
+      const std::string stand_in = derive_component_identity(OpcuaClient::DeviceInfo{}, endpoint).id;
+      if (!stand_in.empty()) {
+        ids.insert(stand_in);
+      }
     }
   }
   return ids;
