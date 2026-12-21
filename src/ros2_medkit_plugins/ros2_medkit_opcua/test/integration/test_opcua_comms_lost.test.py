@@ -373,7 +373,10 @@ def scenario_per_source_late_plc(run):
 
 
 def write_node_map(run, name, component_id=None):
-    """Write a node map with no nodes. Without component_id it reports under the NodeMap default."""
+    """Write a node map with no nodes.
+
+    Without component_id it reports under the NodeMap default.
+    """
     path = run.workdir / f'{name}_nodes.yaml'
     text = 'area_id: plc_area\n'
     if component_id is not None:
@@ -400,7 +403,8 @@ def node_mapped_restart(run, name, raised_by_node_map, component_id='plc_a'):
 
 def expect_left_standing(gateway, what):
     if not wait_log(gateway.log, HELD_BY_OTHERS, 60):
-        raise AssertionError(f'{what}: the gateway never left the fault standing:\n' + tail(gateway))
+        raise AssertionError(
+            f'{what}: the gateway never left the fault standing:\n' + tail(gateway))
     settle(3)
     expect_status(gateway, 'CONFIRMED', 1, what)
 
