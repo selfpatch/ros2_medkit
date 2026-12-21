@@ -33,6 +33,7 @@ number the counter would need.
 
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -44,6 +45,9 @@ import rclpy
 from rclpy.node import Node
 from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ListFaults, ReportFault
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from service_round_trip import answer_once_each  # noqa: E402, I100
 
 # Only 0 lets a single PASSED reach the healing threshold. 3 is the parameter
 # default and is exercised to show it leaves the fault confirmed.
@@ -116,6 +120,8 @@ class TestHealingOnASingleClear(unittest.TestCase):
             'report_fault service not available'
         assert cls.list_client.wait_for_service(timeout_sec=30.0), \
             'list_faults service not available'
+        # A first answer is lost if the server has not yet matched the client's reply reader.
+        answer_once_each(cls.node, (cls.report_client, cls.list_client), 30.0)
 
     @classmethod
     def tearDownClass(cls):
