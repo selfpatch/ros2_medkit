@@ -383,9 +383,43 @@ void AuthManager::add_route_permissions(const RoutePermissions & permissions) {
   }
 }
 
+void AuthManager::add_core_route_pattern(const std::string & method, const std::string & pattern) {
+  core_route_patterns_.push_back({method, std::regex(pattern)});
+}
+
+void AuthManager::add_plugin_route_pattern(const std::string & method, const std::string & pattern,
+                                           UserRole required_role) {
+  plugin_route_patterns_.push_back({{method, std::regex(pattern)}, required_role});
+}
+
 AuthorizationResult AuthManager::check_authorization(UserRole role, const std::string & method,
                                                      const std::string & path) const {
   AuthorizationResult result;
+
+  // cpp-httplib dispatches the first matching handler. Do not merge a plugin
+  // regex into the core glob allowlist: it could grant a shadowed core path or
+  // a second plugin route with a stronger requirement.
+  auto matches = [&](const RoutePattern & route) {
+    return route.method == method && std::regex_match(path, route.path);
+  };
+  for (const auto & plugin : plugin_route_patterns_) {
+    if (!matches(plugin.route)) {
+      continue;
+    }
+    if (std::any_of(core_route_patterns_.begin(), core_route_patterns_.end(), matches)) {
+      break;  // Core routes are mounted first; retain the core RBAC decision.
+    }
+    // UserRole is ordered from least to most privileged. Invalid enum values
+    // are denied rather than interpreted as a permission.
+    result.authorized = role >= UserRole::VIEWER && role <= UserRole::ADMIN &&
+                        plugin.required_role >= UserRole::VIEWER && plugin.required_role <= UserRole::ADMIN &&
+                        role >= plugin.required_role;
+    if (!result.authorized) {
+      result.error = "Insufficient permissions";
+      result.required_permission = method + ":" + path;
+    }
+    return result;
+  }
 
   auto it = permissions_.find(role);
   if (it == permissions_.end()) {

@@ -358,7 +358,7 @@ RESTServer::RESTServer(GatewayServices & services, std::shared_ptr<LifecycleStat
   if (services_.plugin_manager()) {
     auto * plugin_srv = http_server_->get_server();
     if (plugin_srv) {
-      services_.plugin_manager()->register_routes(*plugin_srv, API_BASE_PATH);
+      services_.plugin_manager()->register_routes(*plugin_srv, API_BASE_PATH, auth_manager_.get());
     }
   }
 }
@@ -710,6 +710,9 @@ void RESTServer::setup_routes() {
   // put on the wire. Registered straight onto the server rather than through
   // the RouteRegistry: it must not appear in the document it is used to
   // check, and it must not be recorded by the recorder it reads.
+  if (auth_manager_) {
+    auth_manager_->add_core_route_pattern("GET", api_path("/x-medkit-status-coverage"));
+  }
   srv->Get(api_path("/x-medkit-status-coverage"), [](const httplib::Request &, httplib::Response & res) {
     res.status = 200;
     res.set_content(http::detail::emitted_status_report().dump(), "application/json");
@@ -718,6 +721,10 @@ void RESTServer::setup_routes() {
 
 #ifdef ENABLE_SWAGGER_UI
   // Swagger UI - interactive API documentation browser
+  if (auth_manager_) {
+    auth_manager_->add_core_route_pattern("GET", api_path("/swagger-ui"));
+    auth_manager_->add_core_route_pattern("GET", api_path(R"(/swagger-ui/([^/]+))"));
+  }
   srv->Get(api_path("/swagger-ui"), [this](const httplib::Request & req, httplib::Response & res) {
     docs_handlers_->handle_swagger_ui(req, res);
   });
@@ -2792,7 +2799,7 @@ void RESTServer::setup_routes() {
 
   // Register all routes with cpp-httplib
   route_registry_->turn_off_resources(handler_ctx_->resource_switches());
-  route_registry_->register_all(*srv, API_BASE_PATH);
+  route_registry_->register_all(*srv, API_BASE_PATH, auth_manager_.get());
 
   // The RBAC table, derived from the registrations just made rather than
   // restated in a second file that has to be kept in step with them. Two
@@ -2801,9 +2808,9 @@ void RESTServer::setup_routes() {
   //   * the registry's derivation covers every route mounted above, each entry
   //     carrying the role its `requires_role(...)` declared, expanded to that
   //     role and every stronger one;
-  //   * `residual_route_permissions()` covers what the registry never sees -
-  //     the plugin routes `PluginManager::register_routes` mounts below, the
-  //     Swagger UI pages, and in test builds the status recorder.
+  //   * `residual_route_permissions()` covers the Swagger UI pages and the
+  //     test-build status recorder. Plugin routes register their exact regex
+  //     and minimum role when PluginManager mounts them after these routes.
   //
   // Done here, not in the AuthManager constructor: the manager is built before
   // the routes exist. Done before `start()`, which is the only thread-safety

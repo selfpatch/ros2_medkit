@@ -300,6 +300,13 @@ if(BUILD_TESTING)
   # gateway_core only, no rclcpp on the link line, so no ROS entity to isolate.
   medkit_test_needs_no_domain(gateway_core_smoke)
 
+  # Plugin route authorization is middleware-neutral and uses a real HTTP server.
+  add_executable(test_plugin_route_rbac test/test_plugin_route_rbac.cpp)
+  target_link_libraries(test_plugin_route_rbac PRIVATE gateway_core GTest::gtest GTest::gtest_main)
+  add_test(NAME plugin_route_rbac COMMAND $<TARGET_FILE:test_plugin_route_rbac>)
+  set_tests_properties(plugin_route_rbac PROPERTIES LABELS "unit")
+  medkit_test_needs_no_domain(plugin_route_rbac)
+
   # ─── DataAccessManager routing test (gateway_core only) ────────────────────
   # Mock-transport coverage proving the manager body compiles + links against
   # gateway_core alone, with no rclcpp on the link line.

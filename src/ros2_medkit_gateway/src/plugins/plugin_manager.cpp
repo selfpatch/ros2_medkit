@@ -21,6 +21,7 @@
 #include <regex>
 #include <unordered_set>
 
+#include "ros2_medkit_gateway/core/auth/auth_manager.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_http_types.hpp"
@@ -366,7 +367,8 @@ bool PluginManager::cache_routes_locked(LoadedPlugin & lp) {
   return false;
 }
 
-void PluginManager::register_routes(httplib::Server & server, const std::string & api_prefix) {
+void PluginManager::register_routes(httplib::Server & server, const std::string & api_prefix,
+                                    AuthManager * auth_manager) {
   std::unique_lock<std::shared_mutex> lock(plugins_mutex_);
   for (auto & lp : plugins_) {
     if (!lp.load_result.plugin || !cache_routes_locked(lp)) {
@@ -375,6 +377,14 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
     size_t mounted_routes = 0;
     for (auto & route : lp.routes) {
       std::string full_pattern = api_prefix + "/" + route.pattern;
+      // PluginRoute patterns are regexes. cpp-httplib interprets "/:" as a
+      // different path-parameter grammar; do not mount a route whose actual
+      // matcher would disagree with authentication.
+      if (full_pattern.find("/:") != std::string::npos) {
+        MEDKIT_LOG_WARN(logger(), "Plugin route '%s' uses unsupported path-parameter syntax - skipping",
+                        full_pattern.c_str());
+        continue;
+      }
       auto handler_fn = route.handler;  // capture by value for lambda
       auto plugin_name = lp.load_result.plugin->name();
       auto httplib_handler = [handler_fn, plugin_name, full_pattern](const httplib::Request & req,
@@ -408,6 +418,9 @@ void PluginManager::register_routes(httplib::Server & server, const std::string 
         MEDKIT_LOG_WARN(logger(), "Plugin '%s' registered route with unknown method '%s' - skipping",
                         lp.load_result.plugin->name().c_str(), route.method.c_str());
         continue;
+      }
+      if (auth_manager) {
+        auth_manager->add_plugin_route_pattern(route.method, full_pattern, route.required_role);
       }
       ++mounted_routes;
     }

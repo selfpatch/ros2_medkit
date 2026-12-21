@@ -44,6 +44,8 @@
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
 namespace ros2_medkit_gateway {
+
+class AuthManager;
 namespace openapi {
 
 using HandlerFn = std::function<void(const httplib::Request &, httplib::Response &)>;
@@ -814,7 +816,8 @@ class RouteRegistry {
   void turn_off_resources(const ResourceSwitches & switches);
 
   /// Register all routes with cpp-httplib server.
-  void register_all(httplib::Server & server, const std::string & api_prefix) const;
+  void register_all(httplib::Server & server, const std::string & api_prefix,
+                    AuthManager * auth_manager = nullptr) const;
 
   /// Generate OpenAPI paths object from all registered routes.
   nlohmann::json to_openapi_paths() const;
@@ -863,7 +866,8 @@ class RouteRegistry {
   ///
   /// Covers only what the registry holds. Routes mounted straight onto the
   /// HTTP server - plugin routes, Swagger UI, the test-build status recorder -
-  /// are not here; see `AuthConfig::residual_route_permissions()`.
+  /// are not here. See AuthManager's plugin pattern registration and
+  /// `AuthConfig::residual_route_permissions()`.
   RoutePermissions route_permissions(const std::string & api_prefix) const;
 
   /// Number of registered routes.

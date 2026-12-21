@@ -471,7 +471,7 @@ Custom REST Endpoints
 
 Any plugin can expose vendor-specific endpoints by overriding ``get_routes()``, which
 returns a ``vector<PluginRoute>``. Each route specifies an HTTP method, a URL pattern
-relative to the API prefix (no leading slash), and a handler. Use ``PluginRequest`` and
+relative to the API prefix (no leading slash), a handler, and an optional minimum RBAC role. Use ``PluginRequest`` and
 ``PluginResponse`` for path parameters and SOVD-compliant responses:
 
 .. code-block:: cpp
@@ -482,7 +482,7 @@ relative to the API prefix (no leading slash), and a handler. Use ``PluginReques
          {"GET", "x-myvendor/status",
           [this](const PluginRequest& /*req*/, PluginResponse& res) {
             res.send_json(get_status_json());
-          }},
+          }, UserRole::VIEWER},
 
          // Entity-scoped endpoint (matches a registered capability)
          {"GET", R"(apps/([^/]+)/x-medkit-traces)",
@@ -498,7 +498,17 @@ relative to the API prefix (no leading slash), and a handler. Use ``PluginReques
    }
 
 Use the ``x-`` prefix for vendor-specific endpoints per SOVD convention. Patterns are
-relative to the API prefix and must not include a leading slash.
+relative to the API prefix and must not include a leading slash. Use regular expressions
+for path captures, not cpp-httplib's ``/:parameter`` syntax.
+
+The fourth field of ``PluginRoute``, ``required_role``, defaults to ``UserRole::ADMIN``.
+A route declaring ``UserRole::OPERATOR`` accepts operators, configurators and admins
+when the gateway requires authentication; viewers receive 403 and missing or invalid
+tokens receive 401. Authentication policies such as ``require_auth_for: write``,
+``auth.public_routes`` and disabled authentication still apply exactly as for built-in
+routes. Roles protect the mounted HTTP endpoint, not other SOVD resources that a
+plugin may also expose through provider interfaces. The first mounted matching
+route wins, and a plugin cannot change permissions on a core route.
 
 For entity-scoped endpoints, register a matching capability via ``register_capability()``
 or ``register_entity_capability(type, id, name)`` in ``set_context()`` so the endpoint appears
@@ -564,10 +574,9 @@ What the plugin owns, and what the document contract requires of it:
 - A **unique** ``operationId``. It shares one namespace with every gateway
   operation, and a collision turns the contract test red.
 - A ``summary`` (on the path) and a ``description`` (on the operation).
-- The role in ``requires_role()`` must be the one ``AuthConfig``'s permission
-  table grants for that path. Note that ``*`` in that table matches a single
-  path segment, so a vendor collection under ``/functions/{id}/...`` is not
-  covered by the ``viewer`` entries for ``/functions/*``.
+- The role in ``requires_role()`` must match the runtime ``PluginRoute::required_role``
+  (default ``admin``). Descriptions do not grant any access; the gateway
+  authorizes the actual registered route regex.
 - Every error status the handler can answer, as an ``error_response(...)``
   reference to ``GenericError`` - the body ``PluginResponse::send_error`` writes.
 
@@ -1070,13 +1079,17 @@ Plugins export ``plugin_api_version()`` which must return the gateway's ``PLUGIN
 If the version does not match, the plugin is rejected with a clear error message suggesting
 a rebuild against matching gateway headers.
 
-The current API version is **8**. It is incremented when the ``PluginContext`` vtable changes
+The current API version is **9**. It is incremented when the ``PluginContext`` vtable changes
 or breaking changes are made to ``GatewayPlugin`` or provider interfaces. A change to the layout
 of a type that crosses the plugin boundary, such as the entity models in ``IntrospectionInput`` /
 ``NewEntities``, bumps the version too. A plugin built against the old layout would read those
 types wrongly, so it must be rebuilt even when its source compiles unchanged.
 
-What version 8 changes for a plugin author:
+Version 9 adds ``PluginRoute::required_role``. Existing three-field initializers
+still compile and retain the admin default. Rebuild all plugins against version
+9 because the route structure returned across the shared-library boundary has changed.
+
+What version 8 changed for a plugin author:
 
 - ``ResourceChange`` and ``NotifierFilter`` carry the entity type of a change
   (``SovdEntityType entity_type``), next to its ``entity_id``. An entity id is unique within its

@@ -105,10 +105,9 @@ struct AuthConfig {
   /// plugin routes (`PluginManager::register_routes`), the Swagger UI pages
   /// (`-DENABLE_SWAGGER_UI=ON` builds only) and, in test builds, the emitted
   /// status recorder. This is the whole residual list for them, and it is
-  /// deliberately short: ADMIN's four `**` entries, which is what has always
-  /// covered those paths and is why a plugin operation's published role reads
-  /// `admin`. Nothing weaker reaches them - a viewer token on a plugin route
-  /// is 403, before and after the derivation.
+  /// deliberately short: ADMIN's four `**` entries. Mounted plugin routes
+  /// have their own exact regex and minimum-role decisions in AuthManager,
+  /// so a plugin can grant a weaker role without widening these entries.
   static const RoutePermissions & residual_route_permissions();
 };
 

@@ -45,6 +45,8 @@ class Server;
 
 namespace ros2_medkit_gateway {
 
+class AuthManager;
+
 /**
  * @brief Orchestrates loading, lifecycle, and dispatch of gateway plugins
  *
@@ -112,7 +114,7 @@ class PluginManager : public LogProviderRegistry {
    * @param server httplib::Server instance
    * @param api_prefix API path prefix (e.g., "/api/v1")
    */
-  void register_routes(httplib::Server & server, const std::string & api_prefix);
+  void register_routes(httplib::Server & server, const std::string & api_prefix, AuthManager * auth_manager = nullptr);
 
   /// Register a custom transport provider
   void register_transport(std::unique_ptr<SubscriptionTransportProvider> provider);
