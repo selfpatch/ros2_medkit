@@ -4267,7 +4267,6 @@ TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeTh
 
   auto probe = std::make_shared<rclcpp::Node>("topo_probe", "/robot");
   auto probe_pub = probe->create_publisher<std_msgs::msg::String>("/robot/probe_out", 10);
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   // The node name and its publisher endpoint reach the graph cache separately;
   // wait until the by-node lookup the snapshot uses lists the topic, or the
   // confirm snapshot can show the node without it.
@@ -4279,10 +4278,7 @@ TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeTh
     auto pubs = node_->get_node_graph_interface()->get_publisher_names_and_types_by_node("topo_probe", "/robot");
     return pubs.count("/robot/probe_out") > 0;
   };
-  while (!probe_seen() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
-  ASSERT_TRUE(probe_seen());
+  ASSERT_TRUE(medkit_test::wait_until(probe_seen, std::chrono::seconds(5), std::chrono::milliseconds(20)));
 
   capture.on_fault_confirmed(FaultId{"TOPO", ros2_medkit_fault_manager::kSharedOwner});
   probe_pub.reset();
@@ -4436,6 +4432,79 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
   capture.stop();
 }
 
+// The caps bound the serialised report, not the raw bytes: a control byte is
+// written as \u00XX (6 bytes) and an invalid UTF-8 byte as U+FFFD (3 bytes).
+TEST_F(RosbagCaptureIntegrationTest, TheReportCapsBoundTheEscapedJsonAndNeverSplitACharacter) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_after_sec = 0.3;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  capture.record_fault_report("ESCAPED", true, 1, std::string(3000, '\x01'), std::string(3000, '\xff'));
+  capture.record_fault_report("WIDE", true, 1,
+                              std::string(RosbagCapture::kMaxReportDescriptionBytes - 1, 'x') + "\xc3\xa9", "/src");
+  capture.on_fault_confirmed(FaultId{"ESCAPED", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"ESCAPED", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
+
+  auto events = read_fault_events(
+      storage_->get_rosbag_file(FaultId{"ESCAPED", ros2_medkit_fault_manager::kSharedOwner})->file_path);
+  size_t checked = 0;
+  for (const auto & e : events) {
+    // dump() re-escapes the string as the bag holds it; minus the two quotes.
+    const auto description_bytes = e.body["description"].dump().size() - 2;
+    if (e.body["fault_code"] == "ESCAPED") {
+      const auto source_bytes = e.body["source_id"].dump().size() - 2;
+      EXPECT_LE(description_bytes, RosbagCapture::kMaxReportDescriptionBytes);
+      EXPECT_GT(description_bytes, RosbagCapture::kMaxReportDescriptionBytes - 6);
+      EXPECT_LE(source_bytes, RosbagCapture::kMaxReportSourceIdBytes);
+      EXPECT_GT(source_bytes, RosbagCapture::kMaxReportSourceIdBytes - 3);
+      ++checked;
+    } else if (e.body["fault_code"] == "WIDE") {
+      EXPECT_EQ(e.body["description"].get<std::string>(),
+                std::string(RosbagCapture::kMaxReportDescriptionBytes - 1, 'x'))
+          << "a two-byte character that does not fit is dropped whole";
+      ++checked;
+    }
+  }
+  EXPECT_EQ(checked, 2u);
+  capture.stop();
+}
+
+// A confirm whose bag cannot open must leave the reports in their rings: the
+// next recording that does open still carries them.
+TEST_F(RosbagCaptureIntegrationTest, ReportsSurviveABagThatCannotOpen) {
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.duration_sec = 30.0;
+  rosbag_config.duration_after_sec = 0.3;
+  const auto blocked = temp_dir_ / "blocked_reports_storage";
+  {
+    std::ofstream f(blocked);
+    f << "not a directory";
+  }
+  rosbag_config.storage_path = blocked.string();
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
+  capture.start();
+
+  capture.record_fault_report("HELD", true, 1, "before the failed open", "/src");
+  fill_buffer("/reports_open_fail_probe");
+  capture.on_fault_confirmed(FaultId{"OPEN_FAIL", ros2_medkit_fault_manager::kSharedOwner});
+  spin_for(std::chrono::milliseconds(600));
+  ASSERT_FALSE(storage_->get_rosbag_file(FaultId{"OPEN_FAIL", ros2_medkit_fault_manager::kSharedOwner}).has_value());
+
+  std::filesystem::remove(blocked);
+  std::filesystem::create_directories(blocked);
+  capture.on_fault_confirmed(FaultId{"RECOVERED", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"RECOVERED", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(8)));
+
+  size_t held = 0;
+  for (const auto & e : read_fault_events(
+           storage_->get_rosbag_file(FaultId{"RECOVERED", ros2_medkit_fault_manager::kSharedOwner})->file_path)) {
+    held += e.body["fault_code"] == "HELD" ? 1 : 0;
+  }
+  EXPECT_EQ(held, 1u) << "the failed open dropped the reports it had taken";
+  capture.stop();
+}
+
 // Codes whose reports aged out of the window free their places under the cap: a
 // new code is held even though kMaxReportCodes codes reported before the window.
 TEST_F(RosbagCaptureIntegrationTest, AgedOutCodesDoNotBlockNewCodesAtTheCap) {
@@ -4448,7 +4517,9 @@ TEST_F(RosbagCaptureIntegrationTest, AgedOutCodesDoNotBlockNewCodesAtTheCap) {
   for (size_t i = 0; i < RosbagCapture::kMaxReportCodes; ++i) {
     capture.record_fault_report("OLD_" + std::to_string(i), true, 1, "old", "/old");
   }
-  // Waits out the 0.2 s report window under test (aging reads the wall clock).
+  // Waits out the 0.2 s report window under test. The aging reads the wall clock
+  // and no state signals it, so the passing time is the condition itself.
+  // nosemgrep: medkit-test-sleep-cpp -- lets the configured 0.2 s window elapse, not a wait for a state
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   capture.record_fault_report("NEW", true, 1, "new", "/new");
   capture.on_fault_confirmed(FaultId{"NEW", ros2_medkit_fault_manager::kSharedOwner});

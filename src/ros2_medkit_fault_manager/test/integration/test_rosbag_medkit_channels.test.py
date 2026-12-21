@@ -48,6 +48,22 @@ PROBE_TOPIC = '/channels/telemetry'
 DRIVER_NODE = 'channels_test_driver'
 
 
+def wait_until(condition, timeout):
+    """
+    Poll ``condition`` until it is truthy or ``timeout`` seconds pass; return its last value.
+
+    ros2_medkit_test_utils.ros_graph.wait_until is not reachable here: it lives in
+    ros2_medkit_integration_tests, which test-depends on this package.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        value = condition()
+        if value or time.monotonic() >= deadline:
+            return value
+        # nosemgrep: medkit-test-sleep -- the interval of the poll above
+        time.sleep(0.1)
+
+
 def generate_test_description():
     """Launch the fault manager with rosbag capture on the test's own topic."""
     storage_path = tempfile.mkdtemp(prefix='rosbag_medkit_channels_')
@@ -90,10 +106,7 @@ class TestRosbagMedkitChannels(unittest.TestCase):
         cls.rosbag_client = cls.node.create_client(GetRosbag, '/fault_manager/get_rosbag')
         assert cls.report_client.wait_for_service(timeout_sec=15.0)
         assert cls.rosbag_client.wait_for_service(timeout_sec=15.0)
-        deadline = time.time() + 15.0
-        while not cls.node.get_subscriptions_info_by_topic(PROBE_TOPIC) and time.time() < deadline:
-            time.sleep(0.2)
-        assert cls.node.get_subscriptions_info_by_topic(PROBE_TOPIC), \
+        assert wait_until(lambda: cls.node.get_subscriptions_info_by_topic(PROBE_TOPIC), 15.0), \
             'fault_manager never subscribed to the probe topic'
 
     @classmethod
@@ -119,13 +132,11 @@ class TestRosbagMedkitChannels(unittest.TestCase):
     def _wait_for_rosbag(self, code, timeout=15.0):
         request = GetRosbag.Request()
         request.fault_code = code
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            response = self._call(self.rosbag_client, request)
-            if response.success:
-                return response
-            time.sleep(0.3)
-        self.fail(f'no recording for {code}')
+        response = wait_until(
+            lambda: (r := self._call(self.rosbag_client, request)).success and r, timeout)
+        if not response:
+            self.fail(f'no recording for {code}')
+        return response
 
     def _read_channels(self, bag_path):
         """Return ``{topic: [json, ...]}`` for the /medkit/ topics, in bag order."""
@@ -147,6 +158,7 @@ class TestRosbagMedkitChannels(unittest.TestCase):
         code = 'CHANNELS_OFFLINE'
         for i in range(10):
             self.probe_pub.publish(Float32(data=float(i)))
+            # nosemgrep: medkit-test-sleep -- paces the probe publisher, not a wait
             time.sleep(0.05)
         # Rejected by the core (unknown event type): it must not reach the bag either.
         bad = ReportFault.Request()

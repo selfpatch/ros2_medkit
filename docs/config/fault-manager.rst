@@ -900,10 +900,12 @@ every topic mode (the ``entity`` filter does not apply to them).
        included), ``stamp_ns``. Reports from the
        ``duration_sec`` before the confirmation are included (at most 64 per code and
        128 codes, held outside ``max_buffer_mb``, under 1.7 KiB each, about 14 MiB at worst), then every
-       report during the window.
+       report during the window. The limit is per code: a ``per_source`` code shares its
+       64 between its sources, and ``source_id`` tells their reports apart.
    * - ``/medkit/freeze_frame``
      - each confirmation
-     - The fault as stored at confirmation (``severity``, ``status``, occurrence times
+     - ``fault_code`` and ``owner`` (the reporting source for a ``per_source`` code,
+       ``*`` otherwise), the fault as stored at confirmation (``severity``, ``status``, occurrence times
        and count, ``reporting_sources``) and its freeze-frame snapshot. A part the store
        could not return is ``null``. One per fault the recording serves, attached faults
        included.
