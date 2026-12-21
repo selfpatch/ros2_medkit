@@ -49,6 +49,11 @@ Storage
        (``PGHOST``, ``PGPORT``, ``PGDATABASE``, ``PGUSER``, ``PGPASSWORD``) and ``~/.pgpass``.
        Keep the password out of this parameter: any process on the ROS graph can read parameters.
 
+A SQLite database written by an earlier release is migrated in place on the first open: every row
+becomes the shared record of its code (owner ``*``). The migration is one way. To keep a way back, stop
+the fault manager before the upgrade and copy ``faults.db`` together with ``faults.db-wal`` and
+``faults.db-shm``.
+
 Storage Errors
 ~~~~~~~~~~~~~~
 
@@ -1430,9 +1435,9 @@ fault code beats ``priority: 50`` on its severity.
 **Dotted fault codes.** A fault code with a ``.`` is configured through a pattern whose ``match``
 escapes the dot (``GNSS\.FIX_LOST``), not as a ``fault_codes`` key.
 
-**Keys the loader moves.** The ROS YAML loader mishandles some files: after an empty mapping or after
-a dotted key that holds a mapping inside another mapping it moves the keys that follow, so ``defaults`` becomes ``fault_codes.defaults`` or
-``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
+**Keys the loader moves.** The ROS YAML loader mishandles some files. It moves the keys that follow an
+empty mapping, and the keys that follow a dotted key that holds a mapping inside another mapping. So
+``defaults`` becomes ``fault_codes.defaults``, or ``enabled`` lands under ``retention``. The loaded parameters cannot show this. At startup the fault
 manager reads each parameters file that ROS applied to the process or to the node a second time with
 its own YAML reader, which names the parameters of every node section the way a correct loader does
 (nested node keys joined with ``/``, a key that holds ``ros__parameters`` and child node keys giving

@@ -60,8 +60,8 @@ above a severity floor to the FaultManager:
   match a log fault by its message: `*_COMM_*` matches
   `LOG_SERIAL_DRIVER_LOST_COMM_WITH_MOTOR_CONTROLLER_<HASH>`, so a hierarchical
   rule with `mute_symptoms` mutes it. `readable_codes: false` drops `<WORDS>` and
-  gives the code of earlier releases for a message of ASCII characters; with
-  `resolve_namespaced_nodes: false` also for a namespaced node. A message with a
+  gives the code of earlier releases for a message of ASCII characters. For a
+  namespaced node it also needs `resolve_namespaced_nodes: false`. A message with a
   non-ASCII character gets a new code either way.
 
 ### Namespaced nodes
