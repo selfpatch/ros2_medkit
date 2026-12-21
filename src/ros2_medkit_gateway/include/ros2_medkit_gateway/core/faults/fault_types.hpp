@@ -38,9 +38,13 @@ enum class FaultFailure : uint8_t {
   /// The fault manager answered and declined: no such fault, a code it will
   /// not accept, or a fault outside the requested scope. A client error.
   Declined,
-  /// No answer was obtained at all - the service was missing, uninitialised,
-  /// or timed out. The only genuinely server-side case.
+  /// No answer was obtained, and the fault manager is not there to give one:
+  /// the transport is uninitialised or the service is not on the graph.
   Unavailable,
+  /// No answer was obtained in time from a service that is on the graph. Also
+  /// server-side, but the fault manager is running: a caller must not act as
+  /// if there were no fault manager, as it may for `Unavailable`.
+  TimedOut,
 };
 
 /// Outcome of a fault-management operation that returns JSON. `data` carries

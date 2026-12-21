@@ -77,14 +77,25 @@ namespace ros2_medkit_gateway {
 ///       and Function gain original_id, and all four entity models gain
 ///       routed_to (layout change of IntrospectionInput / NewEntities). As for
 ///       every bump, a pre-compiled v7 `.so` is rejected.
+/// - v9: FaultProvider::clear_fault_record(entity_id, fault_code, owner), which
+///       the gateway now calls to clear one fault record. Its default
+///       implementation calls the unchanged two-argument clear_fault(), so
+///       plugin SOURCE written against v8 compiles unchanged against v9
+///       headers (source-compatible). The new virtual changes the
+///       FaultProvider vtable, so a pre-compiled v8 `.so` is rejected by the
+///       strict equality check and must be recompiled against v9 headers.
+///       GatewayPlugin also gains log_sink(), a copy of the log sink for work
+///       that can outlive the plugin, and set_logger() becomes protected so a
+///       plugin hosted without a PluginManager can wire its own. Both are
+///       non-virtual and change no layout.
 ///
-/// - v9: GatewayPlugin::PluginRoute gains required_role (layout change).
+/// - v10: GatewayPlugin::PluginRoute gains required_role (layout change).
 ///       Existing three-field route initializers default to ADMIN.
 ///
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type
 /// that crosses the plugin boundary changes layout.
-constexpr int PLUGIN_API_VERSION = 9;
+constexpr int PLUGIN_API_VERSION = 10;
 
 /// Log severity levels for plugin logging callback
 enum class PluginLogLevel { kInfo, kWarn, kError };

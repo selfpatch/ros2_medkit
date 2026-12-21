@@ -134,6 +134,7 @@ bool InMemoryFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind
   std::lock_guard<std::mutex> lock(mutex_);
 
   const bool is_failed = (kind == fd::ReportKind::kFailed);
+  const bool shared = id.owner == kSharedOwner;
 
   auto it = faults_.find(id);
   if (it == faults_.end()) {
@@ -181,7 +182,8 @@ bool InMemoryFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind
   auto & state = it->second;
   FaultState before = state;
   try {
-    return update_fault_state(state, before.status, is_failed, severity, description, source_id, timestamp_ns, config);
+    return update_fault_state(state, before.status, is_failed, severity, description, source_id, timestamp_ns, config,
+                              shared);
   } catch (...) {
     state = std::move(before);
     throw;
@@ -191,7 +193,7 @@ bool InMemoryFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind
 bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::string & status_before, bool is_failed,
                                               uint8_t severity, const std::string & description,
                                               const std::string & source_id, int64_t timestamp_ns,
-                                              const DebounceConfig & config) {
+                                              const DebounceConfig & config, bool shared) {
   // CLEARED faults can be reactivated by FAILED events
   if (state.status == fd::fault_status::kCleared) {
     if (!is_failed) {
@@ -214,8 +216,8 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
     if (!description.empty()) {
       state.description = description;
     }
-    // Check for immediate CRITICAL confirmation
-    if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+    // A per-source record confirms on its stored severity, a shared record on the report's own.
+    if (config.critical_immediate_confirm && (shared ? severity : state.severity) == fd::severity::kCritical) {
       state.status = fd::fault_status::kConfirmed;
     } else {
       update_status(state, config);
@@ -265,7 +267,7 @@ bool InMemoryFaultStorage::update_fault_state(FaultState & state, const std::str
     }
 
     // Same rule as on reactivation; it also overrides the HEALED latch.
-    if (config.critical_immediate_confirm && severity == fd::severity::kCritical) {
+    if (config.critical_immediate_confirm && (shared ? severity : state.severity) == fd::severity::kCritical) {
       state.debounce_counter = std::min(state.debounce_counter, -1);
       state.status = fd::fault_status::kConfirmed;
       note_confirmation(state, status_before, timestamp_ns);
@@ -343,6 +345,22 @@ std::optional<fd::FaultRecord> InMemoryFaultStorage::get_fault(const FaultId & i
   }
 
   return it->second.to_record();
+}
+
+std::vector<FaultId> InMemoryFaultStorage::get_ids_by_code(const std::string & fault_code) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  // FaultId orders by code first, so the records of one code are one contiguous range
+  // and this is a range scan. Owner order inside it is the map's, which is what makes
+  // an ambiguity message list the owners the same way every time.
+  std::vector<FaultId> result;
+  for (auto it = faults_.lower_bound(FaultId{fault_code, ""}); it != faults_.end(); ++it) {
+    if (it->first.fault_code != fault_code) {
+      break;
+    }
+    result.push_back(it->first);
+  }
+  return result;
 }
 
 bool InMemoryFaultStorage::clear_fault(const FaultId & id) {
@@ -783,8 +801,13 @@ std::vector<RosbagFileInfo> InMemoryFaultStorage::list_rosbags_for_entity(const 
     if (fault_it == faults_.end()) {
       continue;
     }
-    // Only a source equal to the entity: a node below it is another entity.
-    if (fault_it->second.reporting_sources.count(entity_fqn) > 0) {
+    // A source of the entity: equal to it or below it on path segments.
+    const auto & sources = fault_it->second.reporting_sources;
+    if (std::any_of(sources.begin(), sources.end(), [&entity_fqn](const std::string & source) {
+          return source == entity_fqn ||
+                 (source.size() > entity_fqn.size() && source.compare(0, entity_fqn.size(), entity_fqn) == 0 &&
+                  source[entity_fqn.size()] == '/');
+        })) {
       rows.push_back(&row);
     }
   }

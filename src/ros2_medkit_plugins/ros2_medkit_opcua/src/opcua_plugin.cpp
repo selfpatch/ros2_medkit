@@ -1092,6 +1092,11 @@ IntrospectionResult OpcuaPlugin::introspect(const IntrospectionInput & /*input*/
     comp.identity = device_identity_;
   }
 
+  {
+    std::lock_guard<std::mutex> lock(exposed_components_mutex_);
+    exposed_component_ids_[1] = std::move(exposed_component_ids_[0]);
+    exposed_component_ids_[0] = comp.id;
+  }
   result.new_entities.components.push_back(std::move(comp));
 
   // Register x-plc-status on the PLC runtime component only, so non-PLC
@@ -1323,6 +1328,22 @@ void OpcuaPlugin::handle_plc_status(const PluginRequest & req, PluginResponse & 
   }
 
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  // Everything below describes this plugin's own OPC UA session, so it is served
+  // for the components the plugin exposes: its node map's id and the ids its last
+  // two introspect() calls returned. A re-derived id keeps answering under the id
+  // /components still lists. Any other component gets the 404 the data route
+  // gives an entity with no mapped points.
+  bool own_component = component_id == node_map_.component_id();
+  if (!own_component) {
+    std::lock_guard<std::mutex> lock(exposed_components_mutex_);
+    own_component = std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), component_id) !=
+                    exposed_component_ids_.end();
+  }
+  if (!own_component) {
+    res.send_error(404, ERR_RESOURCE_NOT_FOUND, "No PLC status for component: " + component_id);
+    return;
+  }
+
   auto snap = poller_->snapshot();
 
   nlohmann::json j;
@@ -1383,6 +1404,7 @@ void OpcuaPlugin::on_alarm_change(const std::string & entity_id,
       // before it has processed this report, so the decision that follows earns
       // one more (see comms_lost_raise_since_decision_).
       comms_lost_raise_since_decision_.store(true);
+      comms_lost_raised_under_ = entity_id;
     }
     send_report_fault(entity_id, signal.fault_code, signal.severity, signal.message);
   } else {
@@ -1397,7 +1419,7 @@ void OpcuaPlugin::on_alarm_change(const std::string & entity_id,
     if (clear_origin_for_signal(signal.fault_code) == ClearOrigin::LinkState) {
       owe_comms_lost_decision();
     } else {
-      send_clear_fault(signal.fault_code, ClearOrigin::DeviceAlarm);
+      send_clear_fault(entity_id, signal.fault_code, ClearOrigin::DeviceAlarm);
     }
   }
 }
@@ -1576,12 +1598,12 @@ void OpcuaPlugin::on_event_alarm(const AlarmEventDelivery & delivery) {
       log_info("AlarmCondition HEALED (latched, awaiting ack/confirm): " + delivery.fault_code);
       break;
     case AlarmAction::ClearFault:
-      log_info("AlarmCondition CLEARED: " + delivery.fault_code);
+      log_info("AlarmCondition CLEARED: " + delivery.fault_code + " on " + delivery.entity_id);
       // The device itself reported the condition cleared (Part 9 lifecycle), so
       // this IS a resolution at the source and the correlation engine may act on
       // it. DeviceAlarm is also the default, spelled out here because this is
       // the one call site where the cascade is deliberately kept.
-      send_clear_fault(delivery.fault_code, ClearOrigin::DeviceAlarm);
+      send_clear_fault(delivery.entity_id, delivery.fault_code, ClearOrigin::DeviceAlarm);
       break;
     case AlarmAction::NoOp:
       break;
@@ -1628,29 +1650,60 @@ void OpcuaPlugin::send_report_fault(const std::string & entity_id, const std::st
 }
 
 ros2_medkit_msgs::srv::ClearFault::Request OpcuaPlugin::make_clear_fault_request(const std::string & fault_code,
+                                                                                 const std::string & source_id,
                                                                                  bool skip_correlation_auto_clear) {
   ros2_medkit_msgs::srv::ClearFault::Request request;
   request.fault_code = fault_code;
+  request.source_id = source_id;
   request.skip_correlation_auto_clear = skip_correlation_auto_clear;
   return request;
 }
 
-void OpcuaPlugin::send_clear_fault(const std::string & fault_code, ClearOrigin origin) {
+void OpcuaPlugin::send_clear_fault(const std::string & source_id, const std::string & fault_code, ClearOrigin origin) {
   if (!fault_clients_->clear) {
     log_warn("ClearFault service client not available");
     return;
   }
 
   auto request = std::make_shared<ros2_medkit_msgs::srv::ClearFault::Request>(
-      make_clear_fault_request(fault_code, clear_skips_correlation(origin)));
+      make_clear_fault_request(fault_code, source_id, clear_skips_correlation(origin)));
 
+  // The dispatch stays fire-and-forget for the caller, but a refusal (no such
+  // record for that owner) reaches the log. The reply callback can run while
+  // the plugin is destroyed, so it holds nothing of the plugin: it logs through
+  // a copy of the log sink and carries the source and the code by value.
+  auto warn = [sink = log_sink()](const std::string & msg) {
+    if (sink) {
+      sink(PluginLogLevel::kWarn, msg);
+    }
+  };
   using ClearFuture = rclcpp::Client<ros2_medkit_msgs::srv::ClearFault>::SharedFuture;
-  send_or_buffer({PendingFaultDispatch::Kind::Clear, fault_code, clear_is_link_state(origin), [this, request]() {
-                    fault_lanes_.submit(request->fault_code, [this, request](const std::function<void()> & done) {
-                      fault_clients_->clear->async_send_request(request, [done](ClearFuture) {  // NOLINT
-                        done();
-                      });
-                    });
+  // async_send_request only accepts a callback whose parameter is exactly
+  // SharedFuture, by value, so the future cannot be taken by reference.
+  // NOLINTNEXTLINE(performance-unnecessary-value-param)
+  auto on_reply = [warn = std::move(warn), source_id, fault_code](ClearFuture future) {
+    try {
+      const auto & response = future.get();
+      if (!response->success) {
+        warn("ClearFault refused for '" + fault_code + "' of source '" + source_id + "': " + response->message);
+      }
+    } catch (const std::exception & e) {
+      warn("ClearFault reply for '" + fault_code + "' of source '" + source_id + "' failed: " + e.what());
+    } catch (...) {
+      warn("ClearFault reply for '" + fault_code + "' of source '" + source_id + "' failed");
+    }
+  };
+
+  send_or_buffer({PendingFaultDispatch::Kind::Clear, fault_code, clear_is_link_state(origin),
+                  [this, request, on_reply = std::move(on_reply)]() {
+                    fault_lanes_.submit(
+                        request->fault_code, [this, request, on_reply](const std::function<void()> & done) {
+                          // on_reply catches every exception, so done() always runs.
+                          fault_clients_->clear->async_send_request(request, [on_reply, done](ClearFuture future) {
+                            on_reply(std::move(future));
+                            done();
+                          });
+                        });
                   }});
 }
 
@@ -1718,7 +1771,9 @@ void OpcuaPlugin::apply_comms_lost_answer(bool found, const std::vector<std::str
   // anything, so a correlation rule naming PLC_COMMS_LOST as a root cause must
   // not cascade-clear the symptoms the outage produced.
   log_info(std::string("OPC-UA connection established, clearing this bridge's ") + kCommsLostFaultCode);
-  send_clear_fault(kCommsLostFaultCode, ClearOrigin::LinkState);
+  // The probe asked for the record this process raised (comms_lost_raised_under_), which the
+  // first connect may have renamed away from, so the clear names that record too.
+  send_clear_fault(comms_lost_probe_source_, kCommsLostFaultCode, ClearOrigin::LinkState);
 }
 
 void OpcuaPlugin::drive_comms_lost_decision() {
@@ -1810,6 +1865,12 @@ void OpcuaPlugin::drive_comms_lost_decision() {
   std::weak_ptr<CommsLostProbeState> weak_state = comms_lost_probe_state_;
   auto request = std::make_shared<ros2_medkit_msgs::srv::GetFault::Request>();
   request->fault_code = kCommsLostFaultCode;
+  // The record this process raised the fault into, so a code configured per_source on two
+  // bridges reads this bridge's record, not an ambiguity refusal. The poller raises under the
+  // component id of that moment (OpcuaPoller::emit_comms_lost); a raise under the stand-in id
+  // is renamed away from on the first connect, so the current id would miss it.
+  comms_lost_probe_source_ = comms_lost_raised_under_.empty() ? node_map_.component_id() : comms_lost_raised_under_;
+  request->source_id = comms_lost_probe_source_;
   // rclcpp selects the response-callback overload of async_send_request only for
   // a callable whose parameter list is exactly (SharedFuture); a const reference
   // parameter matches no overload. The future is therefore taken by value.
@@ -3436,11 +3497,10 @@ tl::expected<dto::FaultListResult, FaultProviderErrorInfo> OpcuaPlugin::list_fau
       item["severity"] = f.value("severity", 0);
       item["description"] = f.value("description", "");
       item["status"] = f.value("status", "");
-      // Fault records carry reporting_sources, not source_id. On this
-      // entity-scoped list prefer the requested entity when it is among the
-      // sources - reporting_sources[0] is ordering-dependent and can name a
-      // different co-reporting entity; fall back to the first source only
-      // when the entity itself never reported.
+      // A record carries its first reporting source as source_id, for a
+      // per_source record its owner. Only a record read without source_id falls
+      // back to reporting_sources: the requested entity when it is listed
+      // there, else the first entry.
       std::string source_id = f.value("source_id", "");
       if (source_id.empty() && f.contains("reporting_sources") && f["reporting_sources"].is_array()) {
         for (const auto & src : f["reporting_sources"]) {
@@ -3477,8 +3537,16 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
     return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::Internal, "plugin not initialized", 503});
   }
 
-  // list_entity_faults returns a bare JSON array of fault objects scoped to
-  // this entity (see PluginContext contract).
+  // The entity match is the LIST, not a comparison here. list_entity_faults
+  // returns a bare JSON array already scoped to this entity (see PluginContext
+  // contract): the fault manager's records filtered by the entity's resolved
+  // source set, plus the peers' answers for this same entity. So an item of
+  // this code in that array is a record this entity owns, and another entity's
+  // record of the same code never reaches this loop.
+  //
+  // Comparing the item's source_id to entity_id instead would be wrong, not
+  // merely redundant: a COMPONENT owns the records its hosted apps reported,
+  // whose owner is the app id, and the comparison would 404 them.
   auto faults = ctx_->list_entity_faults(own_entity_type(entity_id), entity_id);
   if (faults.is_array()) {
     for (const auto & f : faults) {
@@ -3488,12 +3556,20 @@ tl::expected<dto::FaultDetailResult, FaultProviderErrorInfo> OpcuaPlugin::get_fa
     }
   }
 
-  return tl::make_unexpected(
-      FaultProviderErrorInfo{FaultProviderError::FaultNotFound, "Fault not found: " + fault_code, 404});
+  return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::FaultNotFound,
+                                                    "Fault not found: " + fault_code + " on entity " + entity_id, 404});
 }
 
 tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> OpcuaPlugin::clear_fault(const std::string & entity_id,
                                                                                      const std::string & fault_code) {
+  // The code-only form of the contract names no owner, so the addressed entity
+  // stands in, which is the source this plugin reports its own faults under.
+  return clear_fault_record(entity_id, fault_code, "");
+}
+
+tl::expected<dto::FaultClearResult, FaultProviderErrorInfo>
+OpcuaPlugin::clear_fault_record(const std::string & entity_id, const std::string & fault_code,
+                                const std::string & owner) {
   if (!ctx_ || !fault_clients_) {
     return tl::make_unexpected(FaultProviderErrorInfo{FaultProviderError::Internal, "plugin not initialized", 503});
   }
@@ -3504,7 +3580,13 @@ tl::expected<dto::FaultClearResult, FaultProviderErrorInfo> OpcuaPlugin::clear_f
   // apps in other entities, and a plugin-owned entity must not be the hole in
   // that rule: the request goes through this provider instead, so the same flag
   // has to be set here.
-  send_clear_fault(fault_code, ClearOrigin::ScopedOperator);
+  //
+  // The gateway resolved which record this route addresses, so its owner is
+  // what the clear names. The entity in the URL is not it: a component owns the
+  // records its hosted apps reported. Only when the gateway resolved nothing (a
+  // record it does not hold) does the addressed entity stand in, which is what
+  // this plugin's own polled clears use.
+  send_clear_fault(owner.empty() ? entity_id : owner, fault_code, ClearOrigin::ScopedOperator);
   return dto::FaultClearResult{
       nlohmann::json{{"status", "cleared"}, {"fault_code", fault_code}, {"entity_id", entity_id}}};
 }

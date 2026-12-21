@@ -193,17 +193,17 @@ Main Components
    - Future implementations can be added in Issue #8: Fault Persistence Options
 
 3. **InMemoryFaultStorage** - Thread-safe in-memory implementation of FaultStorage
-   - Uses ``std::map`` keyed by ``FaultId`` (``fault_code``, ``owner``) for O(log n) lookups. Every
-   code has one shared record, owner ``*``; the hooks, the capture cooldowns and the rosbag links
-   use the same key
+   - Uses ``std::map`` keyed by ``FaultId`` (``fault_code``, ``owner``) for O(log n) lookups, ordered by
+   code first. A shared record has owner ``*``; the hooks, the capture cooldowns and the rosbag links use
+   the same key
    - Protected by ``std::mutex`` for concurrent service request handling
-   - Aggregates reports from multiple sources into single fault entries
-   - Implements severity escalation (higher severity overwrites lower)
-   - Tracks occurrence counts and all reporting sources
+   - Keeps one record per ``FaultId``: one record shared by every source of a code, or one per source for a code configured ``per_source``
+   - Implements severity escalation per record (higher severity overwrites lower, across occurrences too)
+   - Tracks occurrence counts and all reporting sources per record
 
-4. **FaultState** - Internal representation of a fault entry
+4. **FaultState** - Internal representation of one fault record
    - Maps directly to ``ros2_medkit_msgs::msg::Fault`` via ``to_msg()``
-   - Uses ``std::set`` for reporting_sources to ensure uniqueness
+   - Carries its owner and uses ``std::set`` for reporting_sources to ensure uniqueness
    - Tracks first and last occurrence timestamps
    - Manages fault status lifecycle with debounce (PREFAILED -> CONFIRMED -> CLEARED)
 
@@ -276,11 +276,16 @@ Services
 
 Reports a new fault or updates an existing one.
 
-- **Input validation**: fault_code and source_id cannot be empty, event_type must be valid
+- **Input validation**: fault_code and source_id cannot be empty, source_id cannot be the reserved ``*``, event_type must be valid
 - **Event types**: FAILED (fault detected) or PASSED (fault condition cleared)
 - **Debounce**: FAILED events decrement counter, PASSED events increment counter
-- **Aggregation**: Same fault_code from different sources creates a single fault entry
-- **Severity escalation**: Fault severity is updated if a higher severity is reported
+- **Record identity**: ``FaultManagerCore::record_id_for`` decides it. A code configured ``per_source``
+  has one record per source_id, any other code one record shared by all its sources (owner ``*``,
+  which ``ReportFault`` refuses as a source_id). Each record is debounced, cleared and healed on its own
+- **Severity escalation**: A record's severity is updated if a higher one is reported for it
+- **Severity mismatch**: A FAILED report whose severity differs from the stored severity of its
+  per-source record is logged as a warning, once per code, source and reported severity until the
+  record is cleared or the node restarts
 - **Request queue**: Holds ``report_fault_queue_depth`` requests (default 100) until the executor
   reads them. The default service QoS holds 10. A reporter has one request in flight per fault code,
   so one reporter can fill the queue alone. Past the depth the middleware drops requests without an
@@ -412,22 +417,52 @@ audit append fails, passes the wrappers and ends the process. ``record_rosbag_de
 the append failure itself, and ``DeleteRosbag`` answers it as a refused delete. The capture pool,
 the rosbag store thread and the retention worker catch every exception in their own loops.
 
-Fault Aggregation
-~~~~~~~~~~~~~~~~~
+Fault Records
+~~~~~~~~~~~~~
 
-Multiple reports of the same ``fault_code`` (from same or different sources) are
-aggregated into a single fault entry. This provides:
+A fault record is identified by the pair ``(fault_code, owner)``. A code listed with
+``per_source: true`` in ``fault_thresholds.config_file`` has one record per reporting source,
+owned by the ``source_id`` of its reports. Every other code has one record shared by all its
+sources, owned by the reserved id ``*``. Reports are routed to a record by one function,
+``record_id_for``, and the storage backends receive the decided identity. This provides:
 
 - **Deduplication**: Prevents fault flooding from repeated reports
-- **Source tracking**: Identifies all sources reporting the same fault
-- **Occurrence counting**: Tracks how many times a fault was reported
+- **Source tracking**: A record lists every source that reported it
+- **Occurrence counting**: Tracks how many times a record was raised
+
+A per-source record keeps the per-reporter state apart: the debounce counter, the status, the
+severity, the occurrence count and the timestamps all belong to one reporter, so one reporter
+recovering cannot walk another reporter's fault back from confirmation, and one reporter's CRITICAL
+cannot escalate another's record. A shared record has one counter fed by every source.
+
+A request that names a ``source_id`` addresses the record it owns, else the record that source
+reports into. Stored records keep the identity they were written with when a code is switched
+between the two modes; the node logs a warning per code at startup.
 
 Severity Escalation
 ~~~~~~~~~~~~~~~~~~~
 
-When a fault is re-reported with a higher severity, the stored severity is updated.
-This ensures the fault reflects the worst-case condition. Severity levels are ordered:
+When a record is re-reported with a higher severity, the stored severity is updated. This
+ensures the record reflects the worst-case condition reported for it.
+Severity levels are ordered:
 ``INFO(0) < WARN(1) < ERROR(2) < CRITICAL(3)``.
+
+A record has one severity. The maximum is kept within an occurrence and across occurrences: a
+FAILED report on a CLEARED record starts a new occurrence (``first_occurred`` and
+``occurrence_count`` move) but does not lower the severity, and SQLite keeps it across restarts.
+Different severities from one source for one code mean a misconfigured reporter, and the maximum
+is the conservative choice.
+
+- **Reads, subscribers and the audit log** carry the stored severity of the record:
+  ``list_faults``, ``get_fault``, the ``FaultEvent`` payload, and through it the gateway's
+  ``/faults/stream`` frames and fault trigger payloads. An event therefore carries what a read of
+  the record returns right after the report. Every audit row records the stored severity at its
+  transition.
+- **Near-miss entries** carry the reported severity: the series is per-report history.
+- **Mismatch warning**: when a FAILED report carries another severity than the one stored for its
+  record, the node logs the code, both severities and the source. A set of
+  ``(fault_code, source_id, severity)`` keys limits it to one line per key for the process
+  lifetime, so the log volume does not follow the report rate.
 
 Status Lifecycle (Debounce Model)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -442,7 +477,11 @@ Faults follow an AUTOSAR DEM-style debounce lifecycle:
 
 FAILED events decrement the debounce counter (towards confirmation).
 PASSED events increment the debounce counter (towards healing).
-CRITICAL severity bypasses debounce and confirms immediately.
+CRITICAL severity bypasses debounce and confirms immediately. On a shared record the severity of
+the report decides. On a per-source record the check reads the stored severity after the report is
+applied, so any FAILED report on a record stored as CRITICAL confirms it, from CLEARED and from the
+HEALED latch alike, and no report leaves a per-source record CRITICAL in PREFAILED or PREPASSED.
+
 
 The counter is always clamped to ``[confirmation_threshold, healing_threshold]`` so a long run of
 one-sided events cannot push it out to the integer limits and delay the opposite transition.
@@ -473,7 +512,9 @@ Rosbag Black-Box Recording
 one post-fault window per fault manager. Everything below follows from that.
 
 Subscriptions feed a ``std::deque`` of serialised messages, pruned to ``duration_sec`` of
-history and to ``max_buffer_mb`` of RAM. Pruning is driven by message arrival, not by a
+history on the monotonic clock and to ``max_buffer_mb`` of RAM. Each message carries a
+monotonic receipt stamp for that age and a wall-clock one for the bag, so a wall-clock step
+neither empties the buffer nor keeps a message past the window. Pruning is driven by message arrival, not by a
 timer, and each arrival prunes the whole deque by age - so a single topic going quiet is
 pruned like anything else, while a system where *everything* goes quiet keeps its last
 window buffered rather than silently losing the final messages before it died.
@@ -630,11 +671,9 @@ pre-fault window.
 
 The span is measured on the **monotonic** clock, not the wall clock that timestamps
 messages: a wall clock that steps backwards mid-window turns an elapsed time negative,
-and the duration is then reported as zero. Message ages necessarily start out as wall-clock
-differences, so a flush converts the history it found into a monotonic origin once and
-measures forward from there. That conversion is capped at how long the capture has been
-running - no bag can hold more history than that - because a clock step between buffering a
-message and flushing it would otherwise land in the figure in full.
+and the duration is then reported as zero. A flush takes the origin from the monotonic
+receipt stamp of the oldest message it wrote, so a wall-clock step between buffering and
+flushing cannot move it.
 
 Measurement stops when the writer leaves ``message_callback``'s reach, inside the handover
 critical section. Closing the bag flushes it and writes ``metadata.yaml``, and the size
@@ -699,16 +738,16 @@ except the quota sweep and ``capture_priorities``:
   current severity, and ``max_bags_per_fault`` in ``kUnconfigured``. ``0`` means no cap. In
   ``kDegraded`` no cap is applied and a clear drops no row: a cap or a delete taken from the defaults
   could remove history that a rule keeps. With ``keep_first``
-  and a cap of 2 or more the first link of the code (the oldest stored link, in the backends' order
+  and a cap of 2 or more the first link of the record (the oldest stored link, in the backends' order
   ``created_at_ns`` then insertion, read before the change) is never a cap loser, so an incoming row
   that upserts it does not make another link first. ``keep_first`` with a cap below 2 is ignored, with
-  one warning per fault code and store. A fault that cannot be read is not capped in that store and
+  one warning per fault record and store. A fault that cannot be read is not capped in that store and
   keeps its row, with one warning per fault and store, also when the clear default read it first. A
   new row that loses the cap is not inserted, and its directory is removed like any other the cap
   frees. The quota runs after the hold: each eviction is one atomic apply, and a clear may land
   between two. A clear on the core mutex so waits for one store's hold, never for a sweep; on
   PostgreSQL each of its storage calls waits for at most the sweep's current call. With
-  PostgreSQL that hold is one fault read and one rosbag read per fault code of the recording, plus
+  PostgreSQL that hold is one fault read and one rosbag read per fault record of the recording, plus
   one apply. Without rules (``RetentionMode::kUnconfigured``) the quota evicts the oldest
   recordings first. With rules (``kConfigured``) the hold decides everything before it applies
   anything: it predicts the total after the insert and the cap (the sum per path of the largest
@@ -822,7 +861,7 @@ except the quota sweep and ``capture_priorities``:
 **Delete generation.** A recording closes on the executor and is stored later on the store worker,
 so a fault can heal or be cleared, and fail again, between the two. The status at the store then
 says nothing about the delete action in between. ``RosbagRetention`` keeps, under a lock of its own, a
-counter per fault code that each deleting clear, heal and startup reclassification advances. A code
+counter per fault record that each deleting clear, heal and startup reclassification advances. A code
 reads it when it joins a recording: ``RosbagCapture::on_fault_confirmed`` reads it before the
 attach and before the open, so the primary and every attached code carry the value they read. A
 code already in the recording that confirms again inside the window carries the value of that
@@ -830,8 +869,8 @@ confirmation: the detach can miss a delete action (a removal that throws, a heal
 post-roll is published), and the older value would drop the new episode's row. The
 values travel with the recording (``ClosedRecording::delete_generations``, and the inline store
 path), and ``store`` drops the row of a code whose counter moved since; a recording that keeps no
-row is discarded (``kAllFaultsCleared``). The map holds one entry per code that ever had a delete
-action and is looked up only by code. A code that joins after the delete action keeps its row,
+row is discarded (``kAllFaultsCleared``). The map holds one entry per record that ever had a delete
+action and is looked up only by record. A code that joins after the delete action keeps its row,
 unless the store finds its fault still HEALED or CLEARED with delete: the capture of a confirmation
 runs on the capture pool, so it can join after a heal that came later than the confirmation.
 
@@ -1054,7 +1093,7 @@ recording alone exceeds it.
    gets there) or the recording is protected, ``kFaultActive`` with those codes when a linked
    fault is neither CLEARED nor HEALED, else ``kDelete`` with the rows and the linked codes.
 2. ``FaultManagerCore::record_rosbag_deleted`` under the core mutex reads each linked fault and
-   appends one ``rosbag_deleted`` event per code with ``FaultAuditLog::append_all``, in one
+   appends one ``rosbag_deleted`` event per record with ``FaultAuditLog::append_all``, in one
    transaction. The event is written before the rows go: it records the decision. A failed fault
    read, or with ``audit_log.fail_closed`` a failed append, answers ``storage_unavailable`` and
    nothing is deleted. Without ``fail_closed`` a failed append is logged and counted as a dropped

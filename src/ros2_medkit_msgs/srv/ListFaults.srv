@@ -53,10 +53,10 @@ Fault[] faults           # Array of faults matching the filter criteria
 
 # Correlation-related response fields (populated when correlation is enabled)
 
-# Total count of muted faults (always returned when correlation is enabled)
+# Number of muted records (always returned when correlation is enabled)
 uint32 muted_count
 
-# Muted fault details (only populated when include_muted=true)
+# One entry per muted record (only populated when include_muted=true)
 MutedFaultInfo[] muted_faults
 
 # Total count of active clusters (always returned when correlation is enabled)

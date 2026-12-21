@@ -25,6 +25,9 @@ the opcua plugin, and reads the fault over HTTP. A real outage raises the fault.
   * foreign stand-in: a fault another endpoint's gateway raised stays.
   * late nameplate: a fault raised under the nameplate id stays while the device
     serves no nameplate, and is cleared when a later read names the device.
+  * per_source late PLC: with PLC_COMMS_LOST configured per_source, a fault raised
+    under the stand-in id before the PLC came up is cleared after the first
+    connect renamed the component to its nameplate id.
   * binding directory: a binding file whose directory cannot be looked up is
     reported, and the plugin stays connected. Once at start, and once on the
     poll thread when a rescan adopts a PLC that came up later.
@@ -187,11 +190,16 @@ class Run:
         self.server_logs.append(log)
         return proc, port
 
-    def start_fault_manager(self, name):
-        """Start fault_manager_node with memory storage."""
+    def start_fault_manager(self, name, per_source=()):
+        """Start fault_manager_node (memory storage); per_source codes: one record per source."""
         log = self.workdir / f'{name}_fault_manager.log'
+        args = ['-p', 'storage_type:=memory']
+        if per_source:
+            codes = self.workdir / f'{name}_fault_thresholds.yaml'
+            codes.write_text(''.join(f'{code}:\n  per_source: true\n' for code in per_source))
+            args += ['-p', f'fault_thresholds.config_file:={codes}']
         proc = self._start(['ros2', 'run', 'ros2_medkit_fault_manager', 'fault_manager_node',
-                            '--ros-args', '-p', 'storage_type:=memory'], log, env=self.env)
+                            '--ros-args', *args], log, env=self.env)
         # Logged at the end of the constructor, after the services exist.
         if not wait_log(log, 'FaultManager node started (', 30) or proc.returncode is not None:
             raise AssertionError(f'fault_manager_node did not start (rc={proc.returncode}):\n'
@@ -341,6 +349,21 @@ def scenario_late_nameplate(run):
                   'after the device named itself')
 
 
+def scenario_per_source_late_plc(run):
+    # No node map, so the outage is raised under the stand-in id, and the first connect
+    # renames the component to the nameplate id. With per_source the record is owned by
+    # the stand-in, so the connect decision must probe and clear that owner.
+    run.start_fault_manager('per_source', per_source=(COMMS_LOST,))
+    port = free_port()
+    gateway = run.start_gateway('per_source', endpoint=f'opc.tcp://127.0.0.1:{port}')
+    expect_status(gateway, 'CONFIRMED', 60, 'per_source: the outage was never reported')
+
+    run.start_server('per_source', port=port)
+    expect_status(gateway, 'CLEARED', 60,
+                  'a per_source fault raised under the stand-in id was not cleared '
+                  'after the PLC came up and named itself')
+
+
 def start_discovering_gateway(run, name):
     """Start a config-less gateway whose binding file sits under a symlink loop."""
     loop_a = run.workdir / 'loop_a'
@@ -428,6 +451,7 @@ SCENARIOS = [
     ('pinned stand-in', scenario_pinned_stand_in),
     ('foreign stand-in', scenario_foreign_stand_in),
     ('late nameplate', scenario_late_nameplate),
+    ('per_source late PLC', scenario_per_source_late_plc),
     ('binding directory at start', scenario_binding_directory_at_start),
     ('binding directory on reconnect', scenario_binding_directory_on_reconnect),
     ('reconnect interval setting', scenario_reconnect_interval_setting),

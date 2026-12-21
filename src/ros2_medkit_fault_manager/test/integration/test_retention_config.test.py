@@ -580,6 +580,23 @@ class TestRetentionConfig(RetentionCase):
                 self.assertTrue(self.client.report('ORDINARY_3').accepted)
                 self.wait_own_fault('CONFIRMED')
 
+    def test_shared_record_of_a_code_with_another_owner_reraises(self):
+        # A per_source record left from an earlier configuration and the shared record of the
+        # same code: the announced confirmation of the shared record raises the own fault again.
+        # test_report_commit_in_doubt_pg drives the candidate look-up of an unannounced one.
+        per_source = self.write_text('MIXED:\n  per_source: true\n')
+        with self.fm_run(**{'fault_thresholds.config_file': per_source}):
+            self.assertTrue(self.client.report('MIXED', source_id='/other').accepted)
+        invalid = self.write_params({'defaults': {'priority': -1}})
+        with self.fm_run(params_file=invalid) as fm:
+            self.wait_own_fault()
+            self.assertTrue(self.client.clear(OWN_CODE).success)
+            self.wait_own_fault('CLEARED')
+            mark = fm.mark()
+            self.assertTrue(self.client.report('MIXED').accepted)
+            self.wait_own_fault('CONFIRMED')
+            self.assertIsNotNone(fm.wait_line(CANCEL_LINE, since=mark), fm.output()[-3000:])
+
     def test_confirmation_before_clear_does_not_reraise(self):
         with self.fm_run(params_file=self.write_params({'defaults': {'priority': -1}})) as fm:
             self.wait_own_fault()

@@ -212,3 +212,77 @@ TEST(FaultManagerCoreConcurrency, ParallelReportsKeepCounts) {
   const auto counts = parallel.events.counts();
   EXPECT_EQ(counts.at({kClearedCode, fd::fault_event_type::kCleared}), expected_clears);
 }
+
+namespace {
+
+/// Accepts every capture, except the capture of kEvictingCode: the full queue then evicts the
+/// pending capture of kPrimaryCode, which kJoinedCode had joined.
+class EvictingHooks : public core::CaptureHooks {
+ public:
+  static constexpr const char * kPrimaryCode = "PRIMARY";
+  static constexpr const char * kJoinedCode = "JOINED";
+  static constexpr const char * kEvictingCode = "EVICTING";
+
+  core::CaptureResult capture_now(const ros2_medkit_fault_manager::FaultId & id, uint8_t /*severity*/) override {
+    ++calls[id.fault_code];
+    ids.emplace(id.fault_code, id);
+    if (id.fault_code != kEvictingCode) {
+      return {core::CaptureEnqueue::kAccepted, {}};
+    }
+    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode)};
+    result.evicted_joined.push_back(ids.at(kJoinedCode));
+    return result;
+  }
+  void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  }
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  }
+  std::map<std::string, int> calls;
+  /// The record each code was captured as, so the eviction names the core's own ids.
+  std::map<std::string, ros2_medkit_fault_manager::FaultId> ids;
+};
+
+void report(core::FaultManagerCore & core, const std::string & code, fd::ReportKind kind,
+            uint8_t severity = fd::severity::kError) {
+  fd::FaultReport r;
+  r.fault_code = code;
+  r.kind = kind;
+  r.severity = severity;
+  r.source_id = "/src";
+  EXPECT_TRUE(core.report(r).accepted);
+}
+
+}  // namespace
+
+// A record that joined a capture the full queue evicted lost that capture too: its cooldown goes
+// with the primary's, so its next confirmation inside the cooldown is captured, not skipped.
+TEST(FaultManagerCoreCapture, AnEvictedCaptureFreesTheCooldownOfTheRecordsThatJoinedIt) {
+  NullLogSink log;
+  CountingEventSink events;
+  EvictingHooks hooks;
+  FixedClock clock;
+  core::FaultManagerConfig config;
+  config.storage_type = "memory";
+  config.confirmation_threshold = -1;
+  config.healing_enabled = true;
+  config.healing_threshold = 1;
+  config.snapshots_recapture_cooldown_sec = 600.0;
+  core::FaultManagerCore core(config, core::build_core_parts(config, log), events, hooks, clock, log);
+
+  report(core, EvictingHooks::kPrimaryCode, fd::ReportKind::kFailed);
+  report(core, EvictingHooks::kJoinedCode, fd::ReportKind::kFailed);
+  report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kFailed);
+  ASSERT_EQ(hooks.calls[EvictingHooks::kJoinedCode], 1);
+
+  // The joined record heals (its recordings stay, so the heal keeps the cooldown) and fails again;
+  // CRITICAL takes it past the HEALED latch, so it confirms again.
+  report(core, EvictingHooks::kJoinedCode, fd::ReportKind::kPassed);
+  report(core, EvictingHooks::kJoinedCode, fd::ReportKind::kPassed);
+  report(core, EvictingHooks::kJoinedCode, fd::ReportKind::kFailed, fd::severity::kCritical);
+  EXPECT_EQ(hooks.calls[EvictingHooks::kJoinedCode], 2) << "the joined record's capture was skipped by the cooldown";
+  // The control: the evicting capture itself was accepted, so its record keeps its cooldown.
+  report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kPassed);
+  report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kPassed);
+  report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kFailed, fd::severity::kCritical);
+  EXPECT_EQ(hooks.calls[EvictingHooks::kEvictingCode], 1);
+}

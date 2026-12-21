@@ -22,6 +22,9 @@ Node names, namespaces, and parameters match ``demo_nodes.launch.py`` exactly.
 """
 
 import os
+import signal
+import subprocess
+import tempfile
 
 from ament_index_python.packages import get_package_prefix
 from launch import LaunchDescription
@@ -32,6 +35,7 @@ import launch_testing.actions
 from ros2_medkit_test_utils.constants import DEFAULT_PORT
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.ros_graph import probe_service, spinning_node
+import yaml
 
 # ---------------------------------------------------------------------------
 # Demo node registry
@@ -210,6 +214,64 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
 # Factory: fault manager node
 # ---------------------------------------------------------------------------
 
+def fault_manager_params(*, storage_type='memory', rosbag_enabled=True, rosbag_topics=None,
+                         snapshot_topics=None, extra_params=None):
+    """Return the parameters of create_fault_manager_node(), for any way of starting one."""
+    if rosbag_topics is None:
+        rosbag_topics = ['/perception/lidar/scan']
+    if snapshot_topics is None:
+        snapshot_topics = ['/perception/lidar/scan']
+
+    params = {
+        'storage_type': storage_type,
+        'snapshots.default_topics': snapshot_topics,
+        'snapshots.rosbag.enabled': rosbag_enabled,
+        'snapshots.rosbag.duration_sec': 0.1,
+        'snapshots.rosbag.duration_after_sec': 0.1,
+        'snapshots.rosbag.topics': 'explicit',
+        'snapshots.rosbag.include_topics': rosbag_topics,
+    }
+    if extra_params:
+        params.update(extra_params)
+    return params
+
+
+def start_fault_manager_process(params, *, name='fault_manager', coverage=True):
+    """Start a fault manager from a test, outside the launch description.
+
+    For a test that must create something first, for example the publisher of a topic the fault
+    manager resolves only at startup: the order is then the test's own, not a launch delay.
+    Stop it with stop_fault_manager_process().
+    """
+    exe = os.path.join(get_package_prefix('ros2_medkit_fault_manager'), 'lib',
+                       'ros2_medkit_fault_manager', 'fault_manager_node')
+    fd, params_file = tempfile.mkstemp(prefix='medkit_fault_manager_', suffix='.yaml')
+    with os.fdopen(fd, 'w') as handle:
+        yaml.safe_dump({name: {'ros__parameters': params}}, handle)
+    env = dict(os.environ)
+    if coverage:
+        env.update(get_coverage_env('ros2_medkit_fault_manager'))
+    proc = subprocess.Popen(
+        [exe, '--ros-args', '-r', f'__node:={name}', '--params-file', params_file], env=env)
+    proc.medkit_params_file = params_file
+    return proc
+
+
+def stop_fault_manager_process(proc, timeout=30.0):
+    """Stop a fault manager of start_fault_manager_process() and return its exit code."""
+    try:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        return proc.returncode
+    finally:
+        os.unlink(proc.medkit_params_file)
+
+
 def create_fault_manager_node(
     *,
     name='fault_manager',
@@ -258,22 +320,9 @@ def create_fault_manager_node(
         Ready-to-use fault manager node launch action.
 
     """
-    if rosbag_topics is None:
-        rosbag_topics = ['/perception/lidar/scan']
-    if snapshot_topics is None:
-        snapshot_topics = ['/perception/lidar/scan']
-
-    params = {
-        'storage_type': storage_type,
-        'snapshots.default_topics': snapshot_topics,
-        'snapshots.rosbag.enabled': rosbag_enabled,
-        'snapshots.rosbag.duration_sec': 0.1,
-        'snapshots.rosbag.duration_after_sec': 0.1,
-        'snapshots.rosbag.topics': 'explicit',
-        'snapshots.rosbag.include_topics': rosbag_topics,
-    }
-    if extra_params:
-        params.update(extra_params)
+    params = fault_manager_params(storage_type=storage_type, rosbag_enabled=rosbag_enabled,
+                                  rosbag_topics=rosbag_topics, snapshot_topics=snapshot_topics,
+                                  extra_params=extra_params)
 
     # Route this process's .gcda to the fault_manager build dir, not the
     # gateway default, so its coverage is not written to the wrong package.

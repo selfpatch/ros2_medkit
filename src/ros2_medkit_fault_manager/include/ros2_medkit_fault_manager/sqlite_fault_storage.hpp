@@ -56,6 +56,8 @@ class SqliteFaultStorage : public FaultStorage {
 
   std::optional<fd::FaultRecord> get_fault(const FaultId & id) const override;
 
+  std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
+
   bool clear_fault(const FaultId & id) override;
 
   size_t size() const override;

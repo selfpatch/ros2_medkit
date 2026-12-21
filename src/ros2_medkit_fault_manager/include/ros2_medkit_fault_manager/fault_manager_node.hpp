@@ -109,7 +109,7 @@ class FaultManagerNode : public rclcpp::Node {
   /// service handlers use. Throws when audit_log.fail_closed is set and the append
   /// fails; otherwise observe audit_dropped_writes()/audit_healthy().
   void audit_transition_for_test(const char * transition, const fd::FaultRecord & fault) {
-    audit_transition(transition, fault, "test", 0);
+    audit_transition(transition, fault, FaultId{fault.fault_code, kSharedOwner}, "test", 0);
   }
 
   /// Get the storage type being used
@@ -325,10 +325,10 @@ class FaultManagerNode : public rclcpp::Node {
   /// @param transition One of the kTransition* constants.
   /// @param fault The fault state at the time of the transition.
   /// @param id The record that moved.
-  /// @param source_id The reporting source that drove the transition.
+  /// @param source_id The report's source, or the kAuditSource* mechanism for an automatic transition.
   /// @param occurred_at_ns Wall-clock timestamp of the transition.
-  void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
-                        int64_t occurred_at_ns);
+  void audit_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
+                        const std::string & source_id, int64_t occurred_at_ns);
 
   core::FaultManagerConfig config_;  ///< Validated startup configuration
 
@@ -447,6 +447,27 @@ class FaultManagerNode : public rclcpp::Node {
   /// Bounded pool that runs capture jobs off the service thread (issue #441).
   /// Declared after snapshot_capture_/rosbag_capture_ so it is destroyed first.
   std::unique_ptr<CaptureThreadPool> capture_pool_;
+  /// Queued jobs of records that joined a shared snapshot capture. Such a job only records the bag:
+  /// the shared capture writes the record's snapshots, so its job must not sample again.
+  struct BagOnlyJobs {
+    std::mutex mutex;
+    std::multiset<FaultId> ids;
+    void add(const FaultId & id) {
+      std::lock_guard<std::mutex> lock(mutex);
+      ids.insert(id);
+    }
+    /// Removes one entry of @p id. True when there was one.
+    bool take(const FaultId & id) {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto it = ids.find(id);
+      if (it == ids.end()) {
+        return false;
+      }
+      ids.erase(it);
+      return true;
+    }
+  };
+  std::shared_ptr<BagOnlyJobs> bag_only_jobs_ = std::make_shared<BagOnlyJobs>();
 
   std::unique_ptr<ros2::RosEventSink> event_sink_;
   std::unique_ptr<ros2::RosCaptureHooks> capture_hooks_;

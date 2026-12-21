@@ -23,6 +23,8 @@
 
 #include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 
+#include <nlohmann/json.hpp>
+
 namespace ros2_medkit_gateway {
 
 class FaultManager;
@@ -60,16 +62,6 @@ enum class RecordingScope {
   kUnavailable,
 };
 
-/// Whether a recording attached to @p fault_codes downloads under an entity whose fault sources are
-/// @p scope. In scope when the scope holds the fault manager's FQN, or when an attached fault passes the
-/// list's rule (fault_reported_by_any()) or the fault route's rule (fault_in_source_scope()): every URL
-/// the list or a fault route shows downloads, and nothing else. Every rosbag route uses it.
-/// With @p in_scope_codes, every code is checked and each one that puts the recording in scope is appended
-/// there: every code when the scope holds the fault manager's FQN.
-RecordingScope recording_scope(FaultManager & fault_manager, const std::vector<std::string> & fault_codes,
-                               const std::set<std::string> & scope,
-                               std::vector<std::string> * in_scope_codes = nullptr);
-
 /// Key of the ids of the recordings a listing left out although their rows are stored.
 inline constexpr const char * kUnavailableRecordingIds = "unavailable_recording_ids";
 
@@ -83,7 +75,7 @@ FaultResult list_entity_rosbags(FaultManager & fault_manager, const std::vector<
 std::vector<std::string> unavailable_recordings(const FaultResult & listed);
 
 enum class RecordingLookupStatus {
-  /// The recording exists and recording_scope() puts it in the entity's scope.
+  /// The recording exists and attached_recording_scope() puts it in the entity's scope.
   kFound,
   /// The fault manager answered and holds no recording with this id.
   kNotFound,
@@ -101,13 +93,41 @@ struct RecordingLookup {
   std::vector<std::string> scope_fault_codes;
 };
 
+/// One fault record a recording is attached to.
+struct AttachedRecord {
+  std::string fault_code;
+  /// The record's owner. Empty when the answer names no owners.
+  std::string owner;
+};
+
+/// The records a GetRosbag answer says its recording is attached to: `fault_codes`,
+/// each with the owner `owners` gives beside it.
+std::vector<AttachedRecord> attached_records(const nlohmann::json & rosbag);
+
+/// True when a record of @p faults (a ListFaults `faults` array) in @p scope is one of
+/// @p records: same code and same owner (`stored_owner`). An attached record with no
+/// owner matches every record of its code. With @p in_scope_codes, every record is
+/// checked and the code of each one in scope is appended there once.
+bool attached_record_in_scope(const std::vector<AttachedRecord> & records, const nlohmann::json & faults,
+                              const std::set<std::string> & scope, std::vector<std::string> * in_scope_codes = nullptr);
+
+/// Whether the recording a GetRosbag answer @p rosbag describes is in the scope of an entity whose
+/// fault sources are @p scope: the scope holds the fault manager's FQN, or one of the records it is
+/// attached to (attached_records()) is in scope (attached_record_in_scope() against every record,
+/// every status, muted included). kUnavailable when the fault list cannot be read. With
+/// @p in_scope_codes, the codes of the attached records in scope are appended there (every
+/// attached code when the scope holds the fault manager's FQN).
+RecordingScope attached_recording_scope(FaultManager & fault_manager, const nlohmann::json & rosbag,
+                                        const std::set<std::string> & scope,
+                                        std::vector<std::string> * in_scope_codes = nullptr);
+
 /// Resolve @p recording_id for an entity whose fault sources are @p source_filters.
 ///
 /// The id names a recording only, never a fault code. kNotFound is returned only on
 /// positive evidence: the fault manager resolved the id to no recording, or it
 /// declined the id and a complete listing of the entity's recordings neither carries it
 /// nor names it as left out. Anything short of that is kUnavailable. With @p all_scope_codes, a found recording
-/// carries every attached code that puts it in scope (recording_scope() with in_scope_codes).
+/// carries every attached code that puts it in scope (attached_recording_scope() with in_scope_codes).
 RecordingLookup find_recording(FaultManager & fault_manager, const std::string & recording_id,
                                const std::vector<std::string> & source_filters, bool all_scope_codes = false);
 

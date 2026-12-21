@@ -15,7 +15,17 @@ Messages
 Fault.msg
 ~~~~~~~~~
 
-Core fault data model representing an aggregated fault condition.
+Core fault data model representing one fault record.
+
+A record is identified by the pair (``fault_code``, owner). A code listed with
+``per_source: true`` in ``fault_thresholds.yaml`` has one record per reporting source, owned by
+the ``source_id`` of the ``ReportFault`` call. Every other code has one record shared by all
+its sources, owned by the reserved id ``*``. Each record has its own status, debounce counter,
+``occurrence_count``, severity and timestamps, and is cleared on its own.
+
+``owner`` names the record a ``Fault`` describes. Passed back as ``source_id``, it addresses exactly
+that record, also when a stored shared record and a per-source record of one source carry the same
+``reporting_sources`` after the code changed from shared to ``per_source``.
 
 .. code-block:: text
 
@@ -49,8 +59,13 @@ Core fault data model representing an aggregated fault condition.
    # Current fault status (PREFAILED, PREPASSED, CONFIRMED, HEALED, CLEARED)
    string status
 
-   # List of source identifiers that have reported this fault
+   # Every source that reported this record: one for a per-source record, all of
+   # them for a shared one.
    string[] reporting_sources
+
+   # Owner of the record this Fault describes: the reporting source of a
+   # per-source record, "*" for a shared record.
+   string owner
 
 **Severity Constants:**
 
@@ -124,7 +139,7 @@ prefix (for example ``/robot1/fault_manager/events``).
    # could not be read, carries the commit time of the change.
    builtin_interfaces/Time timestamp
 
-   # Symptom codes auto-cleared with root cause (correlation feature)
+   # Symptom codes auto-cleared with a root cause that was cleared or healed (correlation feature)
    string[] auto_cleared_codes
 
 **Event Types:**
@@ -147,14 +162,16 @@ prefix (for example ``/robot1/fault_manager/events``).
 MutedFaultInfo.msg
 ~~~~~~~~~~~~~~~~~~
 
-Information about correlated (muted) symptom faults.
+One muted symptom record.
 
 .. code-block:: text
 
-   string fault_code       # The muted symptom's fault code
-   string root_cause_code  # Root cause that triggered muting
-   string rule_id          # Correlation rule ID that matched
-   uint32 delay_ms         # Time delay from root cause [ms]
+   string fault_code            # The muted record's fault code
+   string root_cause_code       # Root cause that mutes it now
+   string root_cause_source_id  # Owner of that root cause record
+   string rule_id               # Correlation rule ID that matched
+   uint32 delay_ms              # Time delay from root cause [ms]
+   string source_id             # Owner of the muted record
 
 ClusterInfo.msg
 ~~~~~~~~~~~~~~~
@@ -169,10 +186,12 @@ Auto-detected fault cluster information.
    string label                   # Cluster label (e.g., "Communication Storm")
    string representative_code     # Primary fault code for display
    string representative_severity # Severity of representative fault
-   string[] fault_codes           # All fault codes in cluster
-   uint32 count                   # Number of faults
+   string[] fault_codes           # Fault code of each member record
+   uint32 count                   # Number of member records
    builtin_interfaces/Time first_at  # First fault timestamp
    builtin_interfaces/Time last_at   # Last fault timestamp
+   string[] fault_owners          # Owner of each member record, same order
+   string representative_owner    # Owner of the representative record
 
 Services
 --------
@@ -190,7 +209,8 @@ Report a fault event to the FaultManager.
    uint8 event_type    # EVENT_FAILED (0) or EVENT_PASSED (1)
    uint8 severity      # Fault.SEVERITY_* constant (for FAILED events)
    string description  # Human-readable description
-   string source_id    # Fully qualified node name (e.g., "/powertrain/temp_sensor")
+   string source_id    # Fully qualified node name (e.g., "/powertrain/temp_sensor").
+                       # Owns the record of a per_source code. "*" is reserved and refused.
 
 **Response:**
 
@@ -216,7 +236,7 @@ Report a fault event to the FaultManager.
 ClearFault.srv
 ~~~~~~~~~~~~~~
 
-Clear/acknowledge a fault.
+Clear/acknowledge one fault record.
 
 **Request:**
 
@@ -224,34 +244,66 @@ Clear/acknowledge a fault.
 
    string fault_code                # Fault code to clear
    bool   skip_correlation_auto_clear  # Opt out of correlation cascade clear
+   string source_id                 # Owner of the record, or a source that reports into it
 
 **Response:**
 
 .. code-block:: text
 
-   bool success            # True if fault was found and cleared
+   bool success            # True if the record was found and cleared
    string message          # Status message or error description
    string[] auto_cleared_codes  # Symptoms auto-cleared with root cause
+
+``source_id`` names the owner of the record to clear (``*`` for a shared record). When no
+record has that owner, it names the record that source reports into. Leaving it empty is
+unscoped: the call applies to the one record of the ``fault_code`` that is not ``CLEARED``. With
+several active records, a code configured shared means its shared record; any other code fails
+with ``success=false`` and a ``message`` beginning ``ambiguous:`` that lists the owners. With no
+active record, a shared code means its shared record and a code with one record means that one.
+An ambiguous call clears nothing. ``GetFault``, ``GetSnapshots`` and ``GetRosbag`` carry
+the same field and resolve the same way. On ``GetRosbag`` it scopes the ``fault_code``
+lookup only, and the ``recording_id`` path ignores it.
+
+``GetRosbag`` answers with ``fault_codes`` and ``fault_owners``, parallel arrays with one entry per
+fault record the recording is attached to. A burst of several per-source records of one code
+lists the code once per owner. A shared record is one entry carrying the owner ``*``.
 
 When ``skip_correlation_auto_clear`` is ``false`` (default), clearing a
 root-cause fault also clears every symptom that the correlation engine
 attributes to it via ``auto_clear_with_root`` rules; the cleared
 symptom codes are returned in ``auto_cleared_codes``. When ``true``,
-only the requested ``fault_code`` is cleared and ``auto_cleared_codes``
-is empty. The gateway's per-entity ``DELETE
+only the requested record is cleared and ``auto_cleared_codes`` is
+empty. Either way the cleared root cause ends its relations: the symptoms it
+muted are unmuted, and it no longer mutes later reports. The gateway's per-entity ``DELETE
 /{entity-path}/faults/{fault_code}`` route sets this to ``true`` so
 that an operator with access to one entity cannot cascade-clear
-correlated symptoms reported by apps in other entities. The global
-``DELETE /api/v1/faults/{fault_code}`` route leaves it ``false`` so
-cluster-wide clearing still works.
+correlated symptoms reported by apps in other entities, and its
+per-entity ``DELETE /{entity-path}/faults`` does the same for every
+record it clears. The global ``DELETE /api/v1/faults`` route leaves it
+``false`` so cluster-wide clearing still works. There is no
+``DELETE /api/v1/faults/{fault_code}`` route: a bare fault code is not
+an address, because a ``per_source`` code names as many records as there
+are sources reporting it. A client that wants the cascade for one record calls
+``ClearFault`` directly with that record's ``fault_code`` and
+``source_id``.
 
 .. note::
 
-   Added in ``ros2_medkit_msgs`` post-0.4.0. Adding a request field
-   changes the service type hash, so out-of-tree callers that invoke
-   ``/fault_manager/clear_fault`` directly via ``ros2 service call`` or
-   a generated client must rebuild against the new ``ros2_medkit_msgs``
-   release to keep talking to ``fault_manager``.
+   ``skip_correlation_auto_clear`` was added in ``ros2_medkit_msgs`` post-0.4.0,
+   and ``source_id`` after it. ``source_id`` was also added to ``GetFault``,
+   ``GetSnapshots`` and ``GetRosbag`` (request), ``fault_owners`` to ``GetRosbag``
+   (response), ``owner`` to ``Fault``, ``source_id`` to ``MutedFaultInfo``, and
+   ``fault_owners`` and ``representative_owner`` to ``ClusterInfo``. Adding a
+   field changes the type hash. Ten interfaces change: ``Fault``, ``FaultEvent``,
+   ``ListFaults`` and ``ListFaultsForEntity`` (they contain ``Fault``),
+   ``MutedFaultInfo`` and ``ClusterInfo``, and ``ClearFault``, ``GetFault``,
+   ``GetSnapshots`` and ``GetRosbag``. ``ReportFault`` keeps its
+   hash, so reporters that were not rebuilt keep working. Every other client of
+   the fault manager must be rebuilt against this ``ros2_medkit_msgs``, including
+   out-of-tree callers that use ``ros2 service call`` or a generated client.
+   A peer that was not rebuilt gets no error: on Jazzy with Fast DDS it gets no
+   fault events and its ``ListFaults``, ``GetFault`` and ``ClearFault`` calls
+   never answer, and with Cyclone DDS ``ListFaults`` returns wrong entries.
 
 ListFaults.srv
 ~~~~~~~~~~~~~~

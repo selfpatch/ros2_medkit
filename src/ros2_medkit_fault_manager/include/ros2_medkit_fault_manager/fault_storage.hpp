@@ -94,12 +94,16 @@ bool is_near_miss(bool is_failed_event, const std::string & resulting_status);
 bool sanitize_debounce_config(DebounceConfig & config);
 
 /// Owner of a record that every reporting source of its fault code shares.
+///
+/// Reserved: ReportFault refuses it as a source_id, so a shared record can never be
+/// mistaken for the per-source record of a source that happens to be called `*`.
 inline constexpr const char * kSharedOwner = "*";
 
 /// Identity of one fault record: a fault code plus the owner of the record.
 ///
-/// FaultManagerCore::record_id_for decides the owner: every code has one record shared by every
-/// source (owner = kSharedOwner). Every piece of per-record state
+/// FaultManagerCore::record_id_for decides the owner. A code configured `per_source` gives
+/// each reporting source its own record (owner = the report's source_id), any other code has
+/// one record shared by every source (owner = kSharedOwner). Every piece of per-record state
 /// (status, debounce counter, occurrence count, timestamps, severity, freeze frame, snapshots,
 /// near misses, rosbag links) belongs to one record. A clear or a heal of one record never
 /// touches another record of the same code.
@@ -136,7 +140,7 @@ struct FaultState {
   std::string fault_code;
   /// Owner of this record. Half of the record identity.
   std::string owner;
-  /// Every source that reported FAILED for this record.
+  /// Every source that reported FAILED for this record. One source for a per-source record.
   std::set<std::string> reporting_sources;
   uint8_t severity{0};
   std::string description;
@@ -383,6 +387,16 @@ class FaultStorage {
   /// @throws std::exception when the read fails; a failed read never returns nullopt
   virtual std::optional<fd::FaultRecord> get_fault(const FaultId & id) const = 0;
 
+  /// The identity of every record carrying @p fault_code: one shared record, or one per
+  /// source for a per-source code, or both after the mode of the code changed.
+  ///
+  /// The candidates behind an unscoped service call; the core picks among them by status
+  /// and the configured mode of the code (FaultManagerCore::resolve_target).
+  /// Returns them ordered by owner, so an ambiguity message is stable.
+  /// @param fault_code The fault code to look up
+  /// @return Every record id carrying the code, empty when none does
+  virtual std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const = 0;
+
   /// Clear one fault record (manual acknowledgment). Drops that record's per-topic snapshots.
   /// The freeze-frame and the near-miss series are RETAINED, because they outlive a single fault
   /// cycle and cannot be reconstructed afterwards. Another record of the same code is
@@ -594,6 +608,8 @@ class InMemoryFaultStorage : public FaultStorage {
 
   std::optional<fd::FaultRecord> get_fault(const FaultId & id) const override;
 
+  std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
+
   bool clear_fault(const FaultId & id) override;
 
   size_t size() const override;
@@ -634,10 +650,11 @@ class InMemoryFaultStorage : public FaultStorage {
   void update_status(FaultState & state, const DebounceConfig & config);
 
   /// Apply one report to the stored @p state, whose status was @p status_before. Returns whether
-  /// it is a new occurrence. The caller restores @p state when this throws.
+  /// it is a new occurrence. @p shared: a shared record (it confirms a CRITICAL report on the report's own
+  /// severity, a per-source record on its stored one). The caller restores @p state when this throws.
   bool update_fault_state(FaultState & state, const std::string & status_before, bool is_failed, uint8_t severity,
                           const std::string & description, const std::string & source_id, int64_t timestamp_ns,
-                          const DebounceConfig & config);
+                          const DebounceConfig & config, bool shared);
 
   /// Append one entry to the near-miss series for @p state and evict the oldest entries beyond
   /// max_near_misses_per_fault_. Caller holds mutex_ and has already applied the report to @p state.

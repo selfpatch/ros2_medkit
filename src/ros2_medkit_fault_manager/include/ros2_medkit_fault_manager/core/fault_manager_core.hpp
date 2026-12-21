@@ -70,6 +70,8 @@ enum class CaptureEnqueue {
 struct CaptureResult {
   CaptureEnqueue result{CaptureEnqueue::kNone};
   FaultId evicted_id;  ///< Set only for kEvictedOldest.
+  /// kEvictedOldest only: records that had joined the evicted capture. They lost it as well.
+  std::vector<FaultId> evicted_joined;
 };
 
 /// Snapshot and rosbag capture the core triggers. Called with the core mutex held; must not call back into the core.
@@ -174,7 +176,9 @@ struct ListQuery {
 /// MutedFaultInfo.msg field for field.
 struct MutedFault {
   std::string fault_code;
+  std::string source_id;  ///< Owner of the muted record.
   std::string root_cause_code;
+  std::string root_cause_source_id;  ///< Owner of the root cause record.
   std::string rule_id;
   uint32_t delay_ms{0};
 };
@@ -186,8 +190,10 @@ struct ClusterSummary {
   std::string rule_name;
   std::string label;
   std::string representative_code;
+  std::string representative_owner;
   std::string representative_severity;
   std::vector<std::string> fault_codes;
+  std::vector<std::string> fault_owners;  ///< Parallel to fault_codes
   uint32_t count{0};
   int64_t first_at_ns{0};
   int64_t last_at_ns{0};
@@ -247,17 +253,24 @@ class FaultManagerCore {
   ~FaultManagerCore() = default;
 
   ReportOutcome report(const fd::FaultReport & report);
-  /// Clears the record of @p code that @p source_id reports into (see resolve_target).
+  /// Clears one record. An empty @p source_id addresses the record resolve_target picks for @p code
+  /// and is refused as ambiguous when it picks none. A set one addresses the record owned by that id, and
+  /// otherwise the record that source reports into (see resolve_target).
   ClearOutcome clear(const std::string & code, const std::string & source_id, bool skip_correlation_auto_clear);
   ListOutcome list(const ListQuery & query);
   FaultDetail get(const std::string & code, const std::string & source_id);
 
-  /// Resolves the record a single-record request addresses, under the core mutex: the one
-  /// record_id_for gives @p source_id. On failure returns nullopt and sets @p error.
+  /// Resolves the record a single-record request addresses, under the core mutex. Empty @p source_id
+  /// picks the one record of @p fault_code that is not CLEARED; with several active records (or none)
+  /// a code configured shared means its shared record, and otherwise the call is ambiguous (with none
+  /// active, a code with one record means that one). A set one names the
+  /// record it owns (`*` names the shared one); when no record has that owner, it names the record
+  /// record_id_for gives that source. On failure returns nullopt and sets @p error.
   std::optional<FaultId> resolve_target(const std::string & fault_code, const std::string & source_id,
                                         std::string & error);
-  /// The record a report from @p source_id for @p fault_code goes into: the one record shared by
-  /// every source (`*`). The only place that builds a record identity from a (code, source) pair.
+  /// The record a report from @p source_id for @p fault_code goes into: one record per source when
+  /// the code is configured per_source, else the one record shared by every source. The only place
+  /// that builds a record identity from a (code, source) pair.
   FaultId record_id_for(const std::string & fault_code, const std::string & source_id) const;
 
   /// Throws when the storage fails the read; FaultStorage::IgnorableConnectionException when it is unreachable.
@@ -265,8 +278,10 @@ class FaultManagerCore {
 
   /// Appends one audit event. No-op when the log is off, or when only confirmations are logged and
   /// this is not one. Throws AuditFailClosedError when audit_log.fail_closed is set and the append fails.
-  void record_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
-                         int64_t occurred_at_ns);
+  /// @param id The record that moved: its owner is written to the row unless the record is shared.
+  /// @param source_id The report's source, or the kAuditSource* mechanism for an automatic transition.
+  void record_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
+                         const std::string & source_id, int64_t occurred_at_ns);
 
   /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
   /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
@@ -345,6 +360,9 @@ class FaultManagerCore {
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p id with @p severity unless @p id is inside its recapture cooldown.
   void capture_on_confirm(const FaultId & id, uint8_t severity);
+  /// Warns once per (code, source, severity) when a FAILED report disagrees with the stored severity of a
+  /// per-source record.
+  void warn_severity_mismatch(const fd::FaultReport & report, uint8_t stored_severity);
 
   struct DebouncePolicyWitness {
     DebounceConfig config;
@@ -382,6 +400,8 @@ class FaultManagerCore {
     int64_t cleared_at_ns{0};
     /// Steady-clock time of the clear. The correlation cleanup keeps the windows open at it.
     std::chrono::steady_clock::time_point cleared_at_steady;
+    /// The record is a symptom cleared with its root cause: its audit row names that mechanism.
+    bool symptom{false};
   };
 
   /// A write that waits for a read to be announced: a report, or a clear of unknown outcome.
@@ -404,20 +424,23 @@ class FaultManagerCore {
   /// records. @p fault is the record as read before the clear; no event without it. A @p late clear's event and
   /// audit record carry @p cleared_at_ns, a direct one's the time now. A storage error stops the symptom loop;
   /// @p outcome then lists the symptoms cleared before it and carries success=false and the error. When set,
-  /// @p auto_cleared receives the symptom records it cleared.
+  /// @p auto_cleared receives the symptom records it cleared. @p audit_source is the source of the
+  /// record's own audit row: an operator clear, or the auto-clear of a symptom whose clear was in doubt.
   void announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
                       const std::vector<FaultId> & symptoms, int64_t cleared_at_ns, bool late, ClearOutcome & outcome,
-                      std::vector<FaultId> * auto_cleared);
+                      std::vector<FaultId> * auto_cleared, const char * audit_source);
   /// Whether @p fault is still as the commit of @p committed left it: no later write touched it.
   static bool still_as_committed(const CommittedReport & committed, const fd::FaultRecord & fault);
   /// Whether @p fault holds the time that only the commit of @p committed writes.
   static bool shows_commit(const CommittedReport & committed, const fd::FaultRecord & fault);
 
   DebounceConfig resolve_config(const std::string & source_id, const std::string & fault_code) const;
-  void warn_on_conflicting_debounce_policy(const std::string & fault_code, const std::string & source_id,
+  /// Warns once per code when two sources feeding the shared record of @p id resolve different debounce
+  /// policies. A per-source record has one source and never warns.
+  void warn_on_conflicting_debounce_policy(const FaultId & id, const std::string & source_id,
                                            const DebounceConfig & resolved);
-  void audit_transition(const char * transition, const fd::FaultRecord & fault, const std::string & source_id,
-                        int64_t occurred_at_ns);
+  void audit_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
+                        const std::string & source_id, int64_t occurred_at_ns);
   /// Whether the audit mode records @p transition: every kind, or with confirmed_only the confirmations and
   /// the rosbag deletes.
   bool audit_records(const std::string & transition) const;
@@ -441,6 +464,7 @@ class FaultManagerCore {
   bool audit_fail_closed_{false};
 
   std::mutex mutex_;
+  std::set<std::tuple<std::string, std::string, uint8_t>> severity_mismatch_logged_;
   std::unordered_map<std::string, DebouncePolicyWitness> debounce_policy_witness_;
   /// Next due time of each tick job, ns since the epoch.
   int64_t auto_confirm_due_ns_{0};

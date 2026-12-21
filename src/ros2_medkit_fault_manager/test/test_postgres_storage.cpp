@@ -226,6 +226,9 @@ TEST_F(PgFaultStorageTest, SameCodeDifferentSourcesAreSeparateRecords) {
   EXPECT_TRUE(second_new);
   EXPECT_EQ(storage_->size(), 2u);
 
+  auto by_code = storage_->get_ids_by_code("MOTOR_OVERHEAT");
+  ASSERT_EQ(by_code.size(), 2u);
+
   auto first = storage_->get_fault(FaultId{"MOTOR_OVERHEAT", "/powertrain/motor1"});
   auto second = storage_->get_fault(FaultId{"MOTOR_OVERHEAT", "/powertrain/motor2"});
   ASSERT_TRUE(first.has_value());
@@ -289,6 +292,7 @@ TEST_F(PgFaultStorageTest, RecordsAreDistinctPerOwnerIncludingUnscoped) {
                                unscoped.owner, clock.now().nanoseconds(), default_config());
 
   EXPECT_EQ(storage_->size(), 3u);
+  EXPECT_EQ(storage_->get_ids_by_code("DUP").size(), 3u);
   EXPECT_EQ(storage_->get_fault(a)->severity, Fault::SEVERITY_WARN);
   EXPECT_EQ(storage_->get_fault(b)->severity, Fault::SEVERITY_ERROR);
   EXPECT_EQ(storage_->get_fault(unscoped)->severity, Fault::SEVERITY_CRITICAL);
@@ -321,7 +325,7 @@ TEST_F(PgFaultStorageTest, DebounceCountersAreIndependentPerOwner) {
 
 // ListRosbags(entity_fqn) lists a recording when a reporting source of its record equals entity_fqn; a node
 // below it is another entity. PostgreSQL answers as SQLite and the in-memory store do.
-TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesExactlyAsTheOtherStores) {
+TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesOnPathSegmentsAsTheOtherStores) {
   ros2_medkit_fault_manager::SqliteFaultStorage sqlite((temp_root_ / "parity.db").string(), test_log_sink());
   InMemoryFaultStorage memory;
   const std::vector<std::pair<std::string, FaultStorage *>> stores{
@@ -361,7 +365,7 @@ TEST_F(PgFaultStorageTest, ListRosbagsMatchesSourcesExactlyAsTheOtherStores) {
   }
 
   const std::vector<std::pair<std::string, std::vector<std::string>>> expected{
-      {"owner-a", {}},
+      {"owner-a", {"rec_4000", "rec_2000", "rec_1000"}},
       {"owner-a/x", {"rec_1000"}},
       {"owner-a/z", {"rec_4000"}},
       {"owner-a2", {"rec_3000"}},
@@ -1294,6 +1298,7 @@ TEST_F(PgFaultStorageTest, ReportingSourcesJsonHandling) {
   }
 
   EXPECT_EQ(storage_->size(), owners.size());
+  EXPECT_EQ(storage_->get_ids_by_code("MULTI_SRC").size(), owners.size());
   for (const auto & owner : owners) {
     auto fault = storage_->get_fault(FaultId{"MULTI_SRC", owner});
     ASSERT_TRUE(fault.has_value()) << owner;
@@ -2310,6 +2315,12 @@ TEST_F(PgFaultStorageTest, ListRosbagsForEntityFiltersCorrectly) {
   // Get rosbags for unknown entity
   auto unknown_rosbags = storage_->list_rosbags_for_entity("/unknown/entity");
   EXPECT_TRUE(unknown_rosbags.empty());
+
+  // A node below the entity is the entity's; a name that only starts with it is not.
+  auto parent_rosbags = storage_->list_rosbags_for_entity("/powertrain");
+  ASSERT_EQ(parent_rosbags.size(), 1u);
+  EXPECT_EQ(parent_rosbags[0].fault_code, "ENTITY_FAULT_1");
+  EXPECT_TRUE(storage_->list_rosbags_for_entity("/powertrain/mot").empty());
 }
 
 TEST_F(PgFaultStorageTest, AFailingRowDeleteKeepsTheBagOnDisk) {
@@ -3219,13 +3230,19 @@ TEST_F(PgFaultStorageTest, SnapshotsDroppedByHealedReclassificationByDefault) {
 
 // --- Record identity: the same per-record contract as the SQLite backend ---
 
-TEST_F(PgFaultStorageTest, GetFaultReturnsExactlyTheOwnersRecord) {
+TEST_F(PgFaultStorageTest, GetIdsByCodeReturnsEveryOwnerAndGetFaultExactlyOne) {
   rclcpp::Clock clock;
   storage_->report_fault_event(FaultId{"SHARED", "/owner_b"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
                                "/owner_b", clock.now().nanoseconds(), default_config());
   storage_->report_fault_event(FaultId{"SHARED", "/owner_a"}, fd::ReportKind::kFailed, Fault::SEVERITY_ERROR, "a",
                                "/owner_a", clock.now().nanoseconds(), default_config());
 
+  const auto shared = storage_->get_ids_by_code("SHARED");
+  ASSERT_EQ(shared.size(), 2u);
+  EXPECT_EQ(shared[0].owner, "/owner_a") << "ordered by owner, like the other backends";
+  EXPECT_EQ(shared[1].owner, "/owner_b");
+
+  EXPECT_TRUE(storage_->get_ids_by_code("NEVER_REPORTED").empty());
   ASSERT_TRUE(storage_->get_fault(FaultId{"SHARED", "/owner_a"}).has_value());
   EXPECT_FALSE(storage_->get_fault(FaultId{"SHARED", "/nobody"}).has_value());
 }
@@ -3247,6 +3264,55 @@ TEST_F(PgFaultStorageTest, NearMissSeriesIsPerRecord) {
   EXPECT_EQ(pump.front().severity, Fault::SEVERITY_WARN);
   EXPECT_EQ(backup.front().source_id, "/hydraulics/backup_pump");
   EXPECT_EQ(backup.front().severity, Fault::SEVERITY_ERROR);
+}
+
+TEST_F(PgFaultStorageTest, ASharedRecordConfirmsCriticalOnTheReportsSeverity) {
+  rclcpp::Clock clock;
+  DebounceConfig config;
+  config.confirmation_threshold = -3;
+  ASSERT_TRUE(config.critical_immediate_confirm);
+  const FaultId shared{"CRIT_SHARED", ros2_medkit_fault_manager::kSharedOwner};
+  const FaultId per_source{"CRIT_PER", "/a"};
+
+  storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "", "/a",
+                               clock.now().nanoseconds(), config);
+  ASSERT_EQ(storage_->get_fault(shared)->status, Fault::STATUS_CONFIRMED);
+  ASSERT_TRUE(storage_->clear_fault(shared));
+  EXPECT_TRUE(storage_->report_fault_event(shared, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", "/b",
+                                           clock.now().nanoseconds(), config));
+  EXPECT_EQ(storage_->get_fault(shared)->severity, Fault::SEVERITY_CRITICAL);
+  EXPECT_EQ(storage_->get_fault(shared)->status, Fault::STATUS_PREFAILED) << "the report's severity decides";
+
+  storage_->report_fault_event(per_source, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "", "/a",
+                               clock.now().nanoseconds(), config);
+  ASSERT_TRUE(storage_->clear_fault(per_source));
+  storage_->report_fault_event(per_source, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", "/a",
+                               clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_->get_fault(per_source)->status, Fault::STATUS_CONFIRMED) << "the stored severity decides";
+}
+
+TEST_F(PgFaultStorageTest, ACriticalRecordConfirmsOnAnyFailedReportAndAnotherOwnersIsUntouched) {
+  rclcpp::Clock clock;
+  DebounceConfig config;
+  config.confirmation_threshold = -3;
+  ASSERT_TRUE(config.critical_immediate_confirm);
+  const FaultId a{"CRIT", "/a"};
+  const FaultId b{"CRIT", "/b"};
+
+  storage_->report_fault_event(FaultId{"CRIT", a.owner}, fd::ReportKind::kFailed, Fault::SEVERITY_CRITICAL, "", a.owner,
+                               clock.now().nanoseconds(), config);
+  ASSERT_TRUE(storage_->clear_fault(a));
+
+  EXPECT_TRUE(storage_->report_fault_event(FaultId{"CRIT", a.owner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "",
+                                           a.owner, clock.now().nanoseconds(), config))
+      << "a report on a CLEARED record is an occurrence";
+  EXPECT_EQ(storage_->get_fault(a)->severity, Fault::SEVERITY_CRITICAL) << "the record keeps its highest severity";
+  EXPECT_EQ(storage_->get_fault(a)->status, Fault::STATUS_CONFIRMED) << "the stored severity decides, not the report's";
+
+  storage_->report_fault_event(FaultId{"CRIT", b.owner}, fd::ReportKind::kFailed, Fault::SEVERITY_WARN, "", b.owner,
+                               clock.now().nanoseconds(), config);
+  EXPECT_EQ(storage_->get_fault(b)->severity, Fault::SEVERITY_WARN) << "severity is per record";
+  EXPECT_EQ(storage_->get_fault(b)->status, Fault::STATUS_PREFAILED) << "another owner's CRITICAL confirms nothing";
 }
 
 TEST_F(PgFaultStorageTest, HealingAndTimeBasedConfirmationActOnOneRecord) {

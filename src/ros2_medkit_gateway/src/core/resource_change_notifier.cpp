@@ -76,6 +76,13 @@ class ResourceChangeNotifier::NotifyGuard {
 void ResourceChangeNotifier::notify(const std::string & collection, SovdEntityType entity_type,
                                     const std::string & entity_id, const std::string & resource_path,
                                     const nlohmann::json & value, ChangeType change_type) {
+  notify_except(0, collection, entity_type, entity_id, resource_path, value, change_type);
+}
+
+void ResourceChangeNotifier::notify_except(NotifierSubscriptionId skipped, const std::string & collection,
+                                           SovdEntityType entity_type, const std::string & entity_id,
+                                           const std::string & resource_path, const nlohmann::json & value,
+                                           ChangeType change_type) {
   // Prevent destruction while we're inside this function. The counter is
   // incremented BEFORE checking the shutdown flag (both seq_cst) so that
   // shutdown() is guaranteed to see the increment and wait for us to finish.
@@ -91,7 +98,7 @@ void ResourceChangeNotifier::notify(const std::string & collection, SovdEntityTy
   change.resource_path = resource_path;
   change.value = value;
   change.change_type = change_type;
-  push(std::move(change));
+  push(std::move(change), skipped);
 }
 
 void ResourceChangeNotifier::notify_shared_id(const std::string & collection, std::vector<SovdEntityType> entity_types,
@@ -117,12 +124,12 @@ void ResourceChangeNotifier::notify_shared_id(const std::string & collection, st
   push(std::move(change));
 }
 
-void ResourceChangeNotifier::push(ResourceChange change) {
+void ResourceChangeNotifier::push(ResourceChange change, NotifierSubscriptionId skipped) {
   change.timestamp = std::chrono::system_clock::now();
 
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    queue_.push_back(std::move(change));
+    queue_.push_back(QueuedChange{std::move(change), skipped});
 
     // Enforce bounded queue: drop oldest entries when limit is exceeded.
     // Log only once per overflow batch to avoid log flooding.
@@ -200,7 +207,7 @@ void ResourceChangeNotifier::worker_loop() {
   worker_id_.store(std::this_thread::get_id());
   std::vector<std::pair<NotifierSubscriptionId, SovdEntityType>> targets;
   while (true) {
-    std::vector<ResourceChange> batch;
+    std::vector<QueuedChange> batch;
 
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
@@ -217,11 +224,15 @@ void ResourceChangeNotifier::worker_loop() {
       queue_.clear();
     }
 
-    for (const auto & change : batch) {
+    for (const auto & queued : batch) {
+      const auto & change = queued.change;
       targets.clear();
       {
         std::lock_guard<std::mutex> lock(sub_mutex_);
         for (const auto & [id, entry] : subscriptions_) {
+          if (id == queued.skipped) {
+            continue;
+          }
           if (auto type = delivered_type(entry->filter, change)) {
             targets.emplace_back(id, *type);
           }
@@ -274,6 +285,11 @@ void ResourceChangeNotifier::deliver(NotifierSubscriptionId id, const ResourceCh
 void ResourceChangeNotifier::set_max_queue_size(size_t max_size) {
   std::lock_guard<std::mutex> lock(queue_mutex_);
   max_queue_size_ = max_size;
+}
+
+size_t ResourceChangeNotifier::max_in_flight() const {
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  return 2 * max_queue_size_;
 }
 
 }  // namespace ros2_medkit_gateway

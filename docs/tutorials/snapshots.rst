@@ -129,11 +129,14 @@ Configure snapshot capture via fault manager parameters:
        appears after the fault manager starts is subscribed once it does.
    * - ``snapshots.recapture_cooldown_sec``
      - ``60.0``
-     - Minimum seconds between snapshot captures for the same fault code.
+     - Minimum seconds between snapshot captures for the same fault record.
        Prevents snapshot storms when a fault is reported repeatedly. Set to 0 to disable.
+       Per-source records of one code that confirm while the code's capture is queued or
+       running share it: it is sampled once and every record lists it under its own owner. A
+       record confirming after the capture was written gets a capture of its own.
    * - ``snapshots.max_per_fault``
      - ``10``
-     - Maximum number of snapshot rows stored per fault code. One confirmation
+     - Maximum number of snapshot rows stored per fault record. One confirmation
        writes one row per configured topic, and those rows are evicted together:
        past the limit the OLDEST capture set is dropped whole. A capture larger
        than the cap is kept anyway rather than torn, since half a freeze frame
@@ -318,15 +321,20 @@ them. The file belongs to one gateway. Do not share
 it between gateways: at start, each gateway drops the frames of faults its own
 fault manager does not hold.
 
-Each stored frame carries the fault manager's occurrence of the fault at
-capture: the fault's ``occurrence_count`` and ``first_occurred``. The fault
-manager changes both only when a cleared fault fails again. At startup the
+Frames belong to a fault record: the fault code and its owner, the reporting
+source of a ``per_source`` record or ``*`` for a shared one. A record's frame
+holds the values of each of its reporting sources. A ``per_source`` code
+reported by two entities has two records, and each keeps its own frame,
+occurrence, muting and stored rows. Everything below works per record. Each stored frame carries the fault manager's
+occurrence of its record at capture: the record's ``occurrence_count`` and
+``first_occurred``. The fault manager changes both only when a cleared record
+fails again. At startup the
 gateway asks the fault manager once for its faults of every status, muted ones
 included, and judges every reloaded frame by that one answer. Until then the
 fault detail serves no reloaded frame. When the fault manager does not answer,
 the gateway logs the first failure as a warning and asks again every 5 s. Live confirmations are
 captured in the meantime, and a live capture replaces the reloaded frame of its
-fault. So after a restart, a client that polls the fault detail first sees no
+record. So after a restart, a client that polls the fault detail first sees no
 ``freeze_frame`` for a reloaded fault, from about 10 s to as long as the fault
 manager is down, and then the frame with its original ``captured_at``, older
 than the restart.
@@ -334,9 +342,10 @@ than the restart.
 - The fault lists the stored occurrence: the frame is kept as it is, with no
   read. Clocks play no part, so a gateway clock that differs from the fault
   manager's changes nothing.
-- The fault lists another occurrence (it cleared and failed again while the
-  gateway was down): the frame is discarded, and the gateway logs a warning
-  with the fault code, the entity, both occurrence counts and the status. A
+- The record lists another occurrence (it cleared and failed again while the
+  gateway was down): its frame is discarded, and the gateway logs a warning
+  with the fault code, the entity, both occurrence counts and the status. The
+  other records of the code keep their frames. A
   confirmed fault then gets a startup frame from the catch-up below; any other
   fault has no frame, since a read now would not show the values at that
   occurrence's confirmation.
@@ -735,7 +744,7 @@ Rosbag Configuration Options
        removes a whole burst's bag at a time.
    * - ``snapshots.rosbag.max_bags_per_fault``
      - ``1``
-     - Recordings kept per fault code; ``0`` means unlimited. Past the cap the
+     - Recordings kept per fault record (``0`` means unlimited). Past the cap the
        fault's oldest recording is dropped, and a bag is deleted only once no
        fault still references it (a burst shares one recording). ``1`` is the
        historical behaviour - each re-confirmation replaces the previous bag;
