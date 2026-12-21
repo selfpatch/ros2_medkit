@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_cmake
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * Test runner: a test is stopped at its own deadline. ``ROS2MedkitTestDomain.cmake`` sets ``MEDKIT_TEST_DEADLINE`` from the test's ``TIMEOUT`` and raises the CTest ``TIMEOUT`` by 30 s. At the deadline the runner prints every process of the test with its stack (``py-spy`` for Python, else ``eu-stack`` or ``gdb``) and kills the whole tree. A process the test leaves running 5 s after its command exits is reported by pid and command line, then killed. The domain gate fails a wrapped test that has no deadline (`#923 <https://github.com/selfpatch/ros2_medkit/pull/923>`_)
 * New Python module ``medkit_test_harness``, installed on the Python path. ``ManagedProcess`` starts a child in its own session, reads its output on a thread so a full pipe never blocks it, waits for lines with a deadline, and stops the whole process group (SIGTERM, then SIGKILL) on exit. ``ament_cmake_python`` is a new ``buildtool_depend`` (`#934 <https://github.com/selfpatch/ros2_medkit/pull/934>`_)
@@ -14,6 +14,9 @@ Changelog for package ros2_medkit_cmake
 * clang-tidy runs on a deduplicated copy of ``compile_commands.json``: a new CTest fixture ``clang_tidy_prepare`` keeps the first command for each source file. The original database stays unchanged (`#944 <https://github.com/selfpatch/ros2_medkit/pull/944>`_)
 * New function ``medkit_link_std_filesystem(<target>)`` links ``stdc++fs`` for GCC older than 9.1 (Humble on RHEL 8). ``medkit_find_cpp_httplib()`` falls back to the vendored copy when the installed cmake config is older than 0.14 (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
 * ``medkit_target_dependencies()`` links MODULE plugins with ``-undefined dynamic_lookup`` on macOS (`#878 <https://github.com/selfpatch/ros2_medkit/pull/878>`_)
+* New header ``medkit_test/wait_until.hpp`` for C++ tests. ``medkit_test::wait_until(condition, timeout, interval = 10ms)`` calls the condition until it returns true or the timeout passes, and multiplies the timeout by ``MEDKIT_TEST_TIME_SCALE``. Every ``medkit_add_gtest`` and ``medkit_add_gmock`` target has it on its include path, and ``MEDKIT_TEST_INCLUDE_DIR`` names its directory for other targets (`#937 <https://github.com/selfpatch/ros2_medkit/pull/937>`_)
+* ``medkit_find_yaml_cpp()`` moves to the new module ``ROS2MedkitYamlCpp.cmake``, which ``ros2_medkit_serialization`` also installs. It keeps the namespaced target ``yaml-cpp::yaml-cpp``, wraps the older ``yaml-cpp`` target and falls back to the system library (`#994 <https://github.com/selfpatch/ros2_medkit/pull/994>`_)
+* ``medkit_test_harness`` has ``pidfd_open(pid)``, which makes the ``pidfd_open`` system call when the Python build has no ``os.pidfd_open``. The tests of the harness and of the test watchdog use it, so they also run with such a Python (`#978 <https://github.com/selfpatch/ros2_medkit/pull/978>`_)
 * Contributors: @bburda, @ahmedsleem109, @foreverbeing, @idesign0
 
 0.7.2 (2026-11-19)

@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_log_bridge
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * **Breaking:** a fault code carries the words of the message: ``<PREFIX>_<NODE>_<WORDS>_<HASH>``, for example ``LOG_ROBOT3_CONTROLLER_SERVER_FAILED_TO_MAKE_PROGRESS_e9897eb8`` (it was ``LOG_ROBOT3_CONTROLLER_SERVER_e9897eb8``). The hash is unchanged. Fault manager config keyed on an exact ``LOG_..._<HASH>`` code needs the new code, or set the new parameter ``readable_codes: false``: with ``resolve_namespaced_nodes: false`` too it gives the 0.7.x code of every message of ASCII characters (see the next two items). A fault already stored keeps its old code. A ``*`` pattern on both sides can now match the words, so check patterns such as ``*_COMM_*`` (`#915 <https://github.com/selfpatch/ros2_medkit/pull/915>`_)
 * **Breaking:** the bridge finds a node in the ROS graph (``resolve_namespaced_nodes``, default ``true``). A log line of a namespaced node gets the node's FQN as ``source_id``, for example ``/robot1/planner_server``. Before, it got the namespace (``/robot1``). The code moves from ``LOG_ROBOT1_<HASH>`` to ``LOG_ROBOT1_PLANNER_SERVER_<HASH>``. Same-named nodes in different namespaces get their own codes and the fault lands on the node's entity. Nodes in the root namespace keep their codes. Set ``resolve_namespaced_nodes: false`` for the old rule (`#884 <https://github.com/selfpatch/ros2_medkit/pull/884>`_)

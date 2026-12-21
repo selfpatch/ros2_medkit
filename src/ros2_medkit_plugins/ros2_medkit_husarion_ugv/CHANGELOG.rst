@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_husarion_ugv
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * Initial release of the package: a gateway plugin that shows a Husarion UGV (Panther, Lynx) as SOVD components with data and faults. It reads only the topics that the Husarion driver (``husarion_ugv_ros``) already publishes, so nothing changes on the robot. Load it with ``plugins: ["husarion"]`` and ``plugins.husarion.path``. It needs ``husarion_ugv_msgs`` (Humble, Jazzy). On Lyrical it builds nothing (`#853 <https://github.com/selfpatch/ros2_medkit/pull/853>`_)
 * Components: the platform (``<robot_id>``), each motor driver (``<robot_id>_front_driver`` and ``<robot_id>_rear_driver`` on a Panther, ``<robot_id>_default_driver`` on a Lynx), ``<robot_id>_battery`` and ``<robot_id>_computer``. The tree exists before the first message. Values are data items of the components. Each item that has a value carries the receive time of its message in ``x-medkit.received_at``. An item with no message yet answers 503 and never a default zero (`#853 <https://github.com/selfpatch/ros2_medkit/pull/853>`_)

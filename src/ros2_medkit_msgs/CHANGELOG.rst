@@ -2,12 +2,14 @@
 Changelog for package ros2_medkit_msgs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * **Breaking:** ``ListRosbags.srv`` is extended. The request gains ``bool all_recordings``: true returns every stored recording and ignores ``entity_fqn``. The response gains ``int64[] priorities``, ``bool[] deletable`` and ``string[] unavailable_recording_ids``; ``priorities`` and ``deletable`` are parallel to ``fault_codes``. Rebuild every package that uses the service against the new messages, and the fault manager and the gateway with them (`#857 <https://github.com/selfpatch/ros2_medkit/pull/857>`_, `#862 <https://github.com/selfpatch/ros2_medkit/pull/862>`_, `#865 <https://github.com/selfpatch/ros2_medkit/pull/865>`_)
 * New service ``DeleteRosbag.srv``: the request holds ``recording_id`` and ``scope_fault_codes``, the response ``success``, ``error_code`` (``not_found``, ``fault_active``, ``storage_unavailable``), ``error_message`` and ``active_fault_codes``. Packages that generate code for every service in ``ros2_medkit_msgs`` need a rebuild (`#865 <https://github.com/selfpatch/ros2_medkit/pull/865>`_)
 * ``FaultEvent.msg``: the fields are unchanged. The comment of ``timestamp`` now says it is the time of the change the event reports, the commit time when the event is published late after a storage read failed (`#924 <https://github.com/selfpatch/ros2_medkit/pull/924>`_)
-* Contributors: @bburda
+* **Breaking:** fault records. ``Fault.msg`` gains ``string owner``: the reporting source of a ``per_source`` record, ``*`` for a shared one, and ``FaultEvent`` carries it in its ``fault``. The requests of ``ClearFault``, ``GetFault``, ``GetSnapshots`` and ``GetRosbag`` gain ``string source_id``, and the response of ``GetRosbag`` gains ``string[] fault_owners``, in the order of ``fault_codes``. ``MutedFaultInfo.msg`` gains ``source_id`` and ``root_cause_source_id``, and ``ClusterInfo.msg`` gains ``fault_owners`` and ``representative_owner``. Ten interfaces change their type hash: ``Fault``, ``FaultEvent``, ``ListFaults``, ``ListFaultsForEntity``, ``MutedFaultInfo``, ``ClusterInfo``, ``ClearFault``, ``GetFault``, ``GetSnapshots`` and ``GetRosbag``. ``ReportFault`` keeps its hash, so a reporter that was not rebuilt keeps working, and it refuses the ``source_id`` ``*``. Any other peer that was not rebuilt gets no error: with Fast DDS it gets no fault events and its ``ListFaults``, ``GetFault`` and ``ClearFault`` calls never answer, and with Cyclone DDS ``ListFaults`` returns wrong entries. **Upgrade:** rebuild every node and client that uses these messages (`#1004 <https://github.com/selfpatch/ros2_medkit/pull/1004>`_, `#1005 <https://github.com/selfpatch/ros2_medkit/pull/1005>`_, `#1006 <https://github.com/selfpatch/ros2_medkit/pull/1006>`_)
+* ``ListRosbags.srv``: the comments say that ``entity_fqn`` also matches the sources below it on path segments, and that an empty ``entity_fqn`` is refused unless ``all_recordings`` is true (`#1006 <https://github.com/selfpatch/ros2_medkit/pull/1006>`_, `#1007 <https://github.com/selfpatch/ros2_medkit/pull/1007>`_)
+* Contributors: @ahmedsleem109, @bburda
 
 0.7.2 (2026-11-19)
 ------------------

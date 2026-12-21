@@ -2,10 +2,12 @@
 Changelog for package ros2_medkit_action_status_bridge
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * The bridge judges each status message by the goals that reached a terminal state since the last message. A goal that succeeds after an abort heals the action at once, where before the retained abort kept it failed until the server dropped it from its status array (15 minutes by default). The first message of an action is judged whole, so an abort from before the bridge started is still reported (`#885 <https://github.com/selfpatch/ros2_medkit/pull/885>`_)
 * A node on a status topic is the fault source only when every publisher of the topic belongs to that one node. With a second publisher on the topic, the report uses the action name and keeps it if one of them leaves (`#864 <https://github.com/selfpatch/ros2_medkit/pull/864>`_, `#901 <https://github.com/selfpatch/ros2_medkit/pull/901>`_)
+* The bridge no longer aborts with SIGABRT when it is stopped while it starts. Its registration with the graph listener now finishes before the context shuts the listener down, or is skipped (`#974 <https://github.com/selfpatch/ros2_medkit/pull/974>`_)
+* Test only: the test helpers add to the watch list and read it under its lock (`#946 <https://github.com/selfpatch/ros2_medkit/pull/946>`_, `#989 <https://github.com/selfpatch/ros2_medkit/pull/989>`_)
 * Contributors: @ahmedsleem109, @bburda
 
 0.7.2 (2026-11-19)

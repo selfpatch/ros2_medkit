@@ -2,12 +2,13 @@
 Changelog for package ros2_medkit_serialization
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * A fixed array of messages given too many elements throws and no longer writes past the array. Before, a write with three elements into ``Inner[2]`` ended the gateway with a segmentation fault. A failed ``from_json`` no longer leaks the message and a failed ``serialize`` no longer frees it twice. ``from_json`` and ``from_json_to_message`` throw ``JsonConversionError`` when dynmsg throws (`#889 <https://github.com/selfpatch/ros2_medkit/pull/889>`_)
 * **Breaking:** a value is read as the type of its field. A ``string`` holding ``"123"``, ``"true"`` or ``"null"`` stays a JSON string, an empty array is ``[]`` (it was ``null``, also in ``default_value``), a ``uint64`` is an exact integer and a whole ``float64`` reads ``1.0``. In the schema ``byte`` and ``char`` are integers (0 to 255), ``wchar`` is an integer (0 to 65535), integer types carry ``minimum`` and ``maximum``, ``string<=N`` carries ``maxLength`` and ``T[<=N]`` carries ``maxItems``. NaN and infinity stay the strings ``".nan"``, ``".inf"`` and ``"-.inf"``. A ``uint64`` above the int64 range is written back correctly. **Upgrade:** compare read values by the field type: a whole ``float64`` reads ``1.0``, a ``string`` of digits stays a string, an empty array is ``[]`` (`#890 <https://github.com/selfpatch/ros2_medkit/pull/890>`_)
 * **Breaking:** ``JsonSerializer::validate`` checks a write against its type before it is converted, and ``from_json``, ``from_json_to_message`` and ``serialize`` call it. Data that does not fit throws ``InvalidMessageError`` naming up to 20 fields: an unknown key, a wrong JSON type, an integer out of range, a string or array over its limit, a fixed array of the wrong length, ``null``. The gateway answers 400 ``invalid-parameter`` with ``parameters.fields``. Before, such a write was truncated, dropped a misspelt key or answered 500. A client that relied on that has to send data that fits. ``parameters: []`` of an execution is refused. A write to a sequence with a default replaces the default. Before, the written items were appended to it (`#891 <https://github.com/selfpatch/ros2_medkit/pull/891>`_)
-* Contributors: @ahmedsleem109, @bburda
+* The installed CMake config resolves yaml-cpp itself. A package that finds ``ros2_medkit_serialization`` gets a working yaml-cpp target also when the system yaml-cpp names its target ``yaml-cpp`` (Humble on Ubuntu 22.04). Before, the exported interface named ``yaml-cpp::yaml-cpp``, and the configure step of that package failed (`#994 <https://github.com/selfpatch/ros2_medkit/pull/994>`_)
+* Contributors: @ahmedsleem109, @bburda, @foreverbeing
 
 0.7.2 (2026-11-19)
 ------------------
