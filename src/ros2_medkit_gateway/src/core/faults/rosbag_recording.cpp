@@ -249,7 +249,7 @@ RecordingLookup find_recording(FaultManager & fault_manager, const std::string &
   RecordingLookup lookup;
 
   const auto rosbag = fault_manager.get_rosbag(recording_id);
-  if (!rosbag.success && rosbag.failure == FaultFailure::Unavailable) {
+  if (!rosbag.success && rosbag.failure != FaultFailure::Declined) {
     return lookup;
   }
 

@@ -497,7 +497,7 @@ tl::expected<nlohmann::json, ErrorInfo> resolve_scoped_rosbag(FaultManager & fau
   // A recording id first. The fault manager reads an id it holds no recording under as a
   // fault code, which the entity's own records resolve below.
   auto rosbag_result = fault_mgr.get_rosbag(bulk_data_id);
-  if (!rosbag_result.success && rosbag_result.failure == FaultFailure::Unavailable) {
+  if (!rosbag_result.success && rosbag_result.failure != FaultFailure::Declined) {
     return tl::unexpected(make_error(503, ERR_SERVICE_UNAVAILABLE, "Failed to get rosbag",
                                      json{{"details", rosbag_result.error_message}}));
   }
@@ -550,7 +550,7 @@ tl::expected<nlohmann::json, ErrorInfo> resolve_scoped_rosbag(FaultManager & fau
         make_error(404, ERR_RESOURCE_NOT_FOUND, "Bulk-data not found", json{{"bulk_data_id", bulk_data_id}}));
   }
   auto served = fault_mgr.get_rosbag(newest->second);
-  if (!served.success && served.failure == FaultFailure::Unavailable) {
+  if (!served.success && served.failure != FaultFailure::Declined) {
     return tl::unexpected(
         make_error(503, ERR_SERVICE_UNAVAILABLE, "Failed to get rosbag", json{{"details", served.error_message}}));
   }

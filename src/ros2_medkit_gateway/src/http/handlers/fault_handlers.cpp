@@ -86,6 +86,25 @@ tl::expected<std::string, ErrorInfo> read_fault_code(const http::TypedRequest & 
   return tl::make_unexpected(make_error(400, ERR_INVALID_REQUEST, "Invalid request"));
 }
 
+/// Whether a record with the fault manager's @p status passes @p filter, with the statuses
+/// `list_faults` maps each flag to. A status that is none of them passes only when
+/// @p unknown_passes: the filter cannot place it.
+bool status_passes(const FaultStatusFilter & filter, const std::string & status, bool unknown_passes) {
+  if (status == "PREFAILED") {
+    return filter.include_pending;
+  }
+  if (status == "CONFIRMED") {
+    return filter.include_confirmed;
+  }
+  if (status == "CLEARED") {
+    return filter.include_cleared;
+  }
+  if (status == "HEALED" || status == "PREPASSED") {
+    return filter.include_healed;
+  }
+  return unknown_passes;
+}
+
 /// Build a populated FaultStatusFilter from query params, surfacing an
 /// ErrorInfo when the `status` value is unknown.
 tl::expected<FaultStatusFilter, ErrorInfo> read_fault_status_filter(const std::optional<std::string> & status,
@@ -249,6 +268,7 @@ ErrorInfo FaultHandlers::classify_fault_failure(FaultFailure failure, const std:
     case FaultFailure::Declined:
       return make_error(404, ERR_RESOURCE_NOT_FOUND, "Fault not found", params);
     case FaultFailure::Unavailable:
+    case FaultFailure::TimedOut:
       break;
   }
   return make_error(503, ERR_SERVICE_UNAVAILABLE, unavailable_summary, params);
@@ -300,28 +320,35 @@ FaultHandlers::record_lock_refusal(const http::TypedRequest & req, const json & 
   return std::nullopt;
 }
 
-json FaultHandlers::held_records_for_plugin_clear() {
+tl::expected<json, ErrorInfo> FaultHandlers::held_records_for_plugin_clear(const EntityInfo & entity_info) {
   auto * fault_mgr = ctx_.services().fault_manager();
   if (fault_mgr == nullptr) {
-    return json::array();
+    return tl::expected<json, ErrorInfo>{tl::in_place, json::array()};
   }
   auto held = fault_mgr->list_faults("", /*include_prefailed=*/true, /*include_confirmed=*/true,
                                      /*include_cleared=*/true, /*include_healed=*/true,
                                      /*include_muted=*/true, /*include_clusters=*/false);
-  if (!held.success) {
-    // No fault manager process (or no answer in time): there is no store the route can read, so
-    // the code is the plugin's own, as on the base of this route.
-    MEDKIT_LOG_WARN(HandlerContext::logger(),
-                    "Plugin fault clear: the fault manager did not answer (%s); clearing as the plugin's own",
-                    held.error_message.c_str());
-    return json::array();
+  if (!held.success && held.failure == FaultFailure::TimedOut) {
+    // The fault manager runs but did not answer: it may hold the code, with records locked through
+    // another entity, so the clear cannot go ahead as the plugin's own.
+    return tl::make_unexpected(
+        make_error(503, ERR_SERVICE_UNAVAILABLE, "Fault manager did not answer in time",
+                   json{{"details", held.error_message}, {entity_info.id_field, entity_info.id}}));
   }
-  return held.data.value("faults", json::array());
+  if (!held.success) {
+    // No fault manager on the graph: there is no store the route can read, so the code is the
+    // plugin's own, as on the base of this route.
+    MEDKIT_LOG_WARN(HandlerContext::logger(), "Plugin fault clear: no fault manager (%s); clearing as the plugin's own",
+                    held.error_message.c_str());
+    return tl::expected<json, ErrorInfo>{tl::in_place, json::array()};
+  }
+  return tl::expected<json, ErrorInfo>{tl::in_place, held.data.value("faults", json::array())};
 }
 
 tl::expected<std::vector<std::string>, ErrorInfo>
 FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityInfo & entity_info,
-                                   const std::string & fault_code, const json & held_faults, bool skip_locked) {
+                                   const std::string & fault_code, const json & held_faults, bool skip_locked,
+                                   const FaultStatusFilter * status_filter) {
   std::vector<std::string> owners;
   const bool store_holds_code = std::any_of(held_faults.begin(), held_faults.end(), [&](const json & fault) {
     return fault.is_object() && fault.value("fault_code", std::string{}) == fault_code;
@@ -338,6 +365,10 @@ FaultHandlers::plugin_clear_owners(const http::TypedRequest & req, const EntityI
   for (const auto & fault : held_faults) {
     if (!fault.is_object() || fault.value("fault_code", std::string{}) != fault_code ||
         !faults::fault_in_source_scope(fault, source_fqns)) {
+      continue;
+    }
+    if (status_filter != nullptr &&
+        !status_passes(*status_filter, fault.value("status", std::string{}), /*unknown_passes=*/false)) {
       continue;
     }
     if (auto refusal = record_lock_refusal(req, fault, source_to_entities)) {
@@ -1121,8 +1152,11 @@ FaultHandlers::clear_fault(const http::TypedRequest & req) {
       if (fault_prov != nullptr) {
         // Cross-entity clear guard: the plugin clear names its own entity, but the
         // record it reaches is addressed by code. See plugin_clear_owners().
-        auto owners_result =
-            plugin_clear_owners(req, entity_info, fault_code, held_records_for_plugin_clear(), /*skip_locked=*/false);
+        auto held = held_records_for_plugin_clear(entity_info);
+        if (!held) {
+          return tl::make_unexpected(std::move(held.error()));
+        }
+        auto owners_result = plugin_clear_owners(req, entity_info, fault_code, *held, /*skip_locked=*/false);
         if (!owners_result) {
           return tl::make_unexpected(std::move(owners_result.error()));
         }
@@ -1272,32 +1306,49 @@ http::Result<http::NoContent> FaultHandlers::clear_all_faults(const http::TypedR
             // reaches no record the per-code DELETE would refuse: a record the fault manager
             // holds goes with its stored owner, and one locked through another entity is
             // skipped. The provider's own items (a code the fault manager does not hold) go
-            // with the owner each item names.
-            const json held = held_records_for_plugin_clear();
+            // with the owner each item names. `?status=` picks the records and the items as
+            // the fault manager path picks records; an item whose status the filter cannot
+            // place is cleared unless the request names a status other than `all`.
+            auto held = held_records_for_plugin_clear(entity_info);
+            if (!held) {
+              return tl::make_unexpected(std::move(held.error()));
+            }
+            const bool unknown_passes = !q.status || *q.status == "all";
             std::map<std::string, std::set<std::string>> owners_of_code;
             for (const auto & fault : list_result->content["items"]) {
               auto code = fault.value("code", "");
               if (code.empty() || owners_of_code.count(code) > 0) {
                 continue;
               }
-              auto owners = plugin_clear_owners(req, entity_info, code, held, /*skip_locked=*/true);
+              auto owners = plugin_clear_owners(req, entity_info, code, *held, /*skip_locked=*/true, &filter);
               if (!owners) {
                 return tl::make_unexpected(std::move(owners.error()));
               }
               owners_of_code[code].insert(owners->begin(), owners->end());
             }
+            std::set<std::string> own_codes_picked;
             for (const auto & fault : list_result->content["items"]) {
               auto code = fault.value("code", "");
               auto entry = owners_of_code.find(code);
-              if (entry == owners_of_code.end() || entry->second.count("") == 0) {
+              if (entry == owners_of_code.end() || entry->second.count("") == 0 ||
+                  !status_passes(filter, fault.value("status", std::string{}), unknown_passes)) {
                 continue;
               }
               // The provider's own code: each listed item names its own record.
+              own_codes_picked.insert(code);
               auto owner = fault.value("source_id", std::string{});
               if (owner.empty()) {
                 owner = faults::record_owner(fault);
               }
               entry->second.insert(owner);
+            }
+            // A provider's own code none of whose items passes the filter is not cleared.
+            for (auto it = owners_of_code.begin(); it != owners_of_code.end();) {
+              if (it->second.count("") > 0 && own_codes_picked.count(it->first) == 0) {
+                it = owners_of_code.erase(it);
+              } else {
+                ++it;
+              }
             }
             std::vector<std::string> failed_codes;
             for (auto & [code, owners] : owners_of_code) {
