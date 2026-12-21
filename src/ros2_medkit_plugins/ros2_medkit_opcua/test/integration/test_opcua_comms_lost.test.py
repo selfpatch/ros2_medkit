@@ -373,7 +373,8 @@ def scenario_per_source_late_plc(run):
 
 
 def write_node_map(run, name, component_id=None):
-    """Write a node map with no nodes.
+    """
+    Write a node map with no nodes.
 
     Without component_id it reports under the NodeMap default.
     """
