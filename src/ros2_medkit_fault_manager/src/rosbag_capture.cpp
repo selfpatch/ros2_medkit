@@ -657,8 +657,8 @@ bool RosbagCapture::is_current_recording_primary(const FaultId & id) const {
 
 bool RosbagCapture::is_in_current_recording(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
-  return recording_post_fault_.load() && (id == current_fault_id_ || attached_fault_ids_.count(id) > 0 ||
-                                          unattached_fault_ids_.count(id) > 0);
+  return recording_post_fault_.load() &&
+         (id == current_fault_id_ || attached_fault_ids_.count(id) > 0 || unattached_fault_ids_.count(id) > 0);
 }
 
 bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
@@ -766,7 +766,7 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   std::optional<BufferedMessage> freeze_frame;
   std::optional<BufferedMessage> topology;
   if (!is_in_current_recording(id)) {
-    freeze_frame = make_freeze_frame_message(fault_code);
+    freeze_frame = make_freeze_frame_message(id);
     topology = make_topology_message(fault_code, "confirm");
   }
   auto write_freeze_frame = [this, &freeze_frame, &topology]() {
@@ -791,7 +791,7 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // The fault was in the running recording when checked above, but that window
   // closed before the attach: this confirm opens a bag of its own, which needs both.
   if (!freeze_frame) {
-    freeze_frame = make_freeze_frame_message(fault_code);
+    freeze_frame = make_freeze_frame_message(id);
     topology = make_topology_message(fault_code, "confirm");
   }
 
@@ -1308,17 +1308,16 @@ void RosbagCapture::record_fault_report(const std::string & fault_code, bool fai
   }
 }
 
-BufferedMessage RosbagCapture::make_freeze_frame_message(const std::string & fault_code) const {
+BufferedMessage RosbagCapture::make_freeze_frame_message(const FaultId & id) const {
+  const std::string & fault_code = id.fault_code;
   const int64_t timestamp_ns = get_wall_clock_ns();
-  nlohmann::json body = {{"fault_code", fault_code},
-                         {"stamp_ns", timestamp_ns},
-                         {"fault", nullptr},
-                         {"freeze_frame", nullptr},
-                         {"freeze_frame_captured_at_ns", nullptr}};
+  nlohmann::json body = {{"fault_code", fault_code}, {"owner", id.owner},
+                         {"stamp_ns", timestamp_ns}, {"fault", nullptr},
+                         {"freeze_frame", nullptr},  {"freeze_frame_captured_at_ns", nullptr}};
   // Each part on its own: a store that fails one read still leaves the other, and
   // the record itself (code + confirm time) is worth writing either way.
   try {
-    if (auto fault = storage_->get_fault(fault_code)) {
+    if (auto fault = storage_->get_fault(id)) {
       body["fault"] = {{"severity", fault->severity},
                        {"description", fault->description},
                        {"status", fault->status},
@@ -1333,7 +1332,7 @@ BufferedMessage RosbagCapture::make_freeze_frame_message(const std::string & fau
                 e.what());
   }
   try {
-    if (auto frame = storage_->get_freeze_frame(fault_code)) {
+    if (auto frame = storage_->get_freeze_frame(id)) {
       body["freeze_frame"] = nlohmann::json::parse(frame->data);
       body["freeze_frame_captured_at_ns"] = frame->captured_at_ns;
     }

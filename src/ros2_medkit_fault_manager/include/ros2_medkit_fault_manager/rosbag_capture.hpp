@@ -585,10 +585,10 @@ class RosbagCapture {
   /// Move every held report out, oldest first across all codes. Under reports_mutex_.
   std::deque<BufferedMessage> take_reports();
 
-  /// Build the kFreezeFrameTopic message for @p fault_code from the fault store,
+  /// Build the kFreezeFrameTopic message for @p id from the fault store,
   /// stamped now. Reads the store, so call it before taking any lock. A store
   /// failure leaves the failing part null rather than dropping the message.
-  BufferedMessage make_freeze_frame_message(const std::string & fault_code) const;
+  BufferedMessage make_freeze_frame_message(const FaultId & id) const;
 
   /// Whether the running post-fault recording already serves @p id, as its
   /// own fault or an attached one. Takes post_fault_timer_mutex_.

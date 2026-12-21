@@ -1548,7 +1548,8 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
         timeout, std::chrono::milliseconds(2));
   }
 
-  /// Every std_msgs/String payload in the bag of @p row, in bag order.
+  /// Every std_msgs/String payload of a captured topic in the bag of @p row, in bag order.
+  /// The capture's own /medkit/* records are left out.
   static std::vector<std::string> bag_strings(const ros2_medkit_fault_manager::RosbagFileInfo & row) {
     rosbag2_storage::StorageOptions options;
     options.uri = row.file_path;
@@ -1559,6 +1560,9 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
     std::vector<std::string> payloads;
     while (reader.has_next()) {
       const auto bag_msg = reader.read_next();
+      if (bag_msg->topic_name.rfind("/medkit/", 0) == 0) {
+        continue;
+      }
       const rclcpp::SerializedMessage serialized(*bag_msg->serialized_data);
       std_msgs::msg::String msg;
       serialization.deserialize_message(&serialized, &msg);
@@ -3968,11 +3972,12 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsBeforeTheConfirmAreInTheBagInTimeOrd
   capture.record_fault_report("OTHER", true, 1, "other", "/other");
   capture.record_fault_report("LOOSE", true, 2, "contact lost", "/io_board");
 
-  capture.on_fault_prefailed("LOOSE");
-  capture.on_fault_confirmed("LOOSE");
-  ASSERT_TRUE(wait_for_row("LOOSE", std::chrono::seconds(5)));
+  capture.on_fault_prefailed(FaultId{"LOOSE", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"LOOSE", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"LOOSE", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(storage_->get_rosbag_file("LOOSE")->file_path);
+  auto events = read_fault_events(
+      storage_->get_rosbag_file(FaultId{"LOOSE", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(events.size(), 4u);
   EXPECT_EQ(events[0].type, "std_msgs/msg/String");
   const std::vector<std::pair<std::string, std::string>> expected = {
@@ -3999,10 +4004,11 @@ TEST_F(RosbagCaptureIntegrationTest, AFlappingCodeKeepsItsLastReportsWithoutPush
   for (int i = 0; i < flaps; ++i) {
     capture.record_fault_report("FLAP", i % 2 == 0, 1, std::to_string(i), "/flap");
   }
-  capture.on_fault_confirmed("FLAP");
-  ASSERT_TRUE(wait_for_row("FLAP", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"FLAP", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"FLAP", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(storage_->get_rosbag_file("FLAP")->file_path);
+  auto events =
+      read_fault_events(storage_->get_rosbag_file(FaultId{"FLAP", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   size_t flap_count = 0;
   size_t quiet_count = 0;
   std::string first_flap;
@@ -4028,11 +4034,12 @@ TEST_F(RosbagCaptureIntegrationTest, AReportInsideThePostFaultWindowGoesToTheOpe
   capture.start();
 
   capture.record_fault_report("WINDOW", true, 1, "before", "/src");
-  capture.on_fault_confirmed("WINDOW");
+  capture.on_fault_confirmed(FaultId{"WINDOW", ros2_medkit_fault_manager::kSharedOwner});
   capture.record_fault_report("WINDOW", false, 1, "after", "/src");
-  ASSERT_TRUE(wait_for_row("WINDOW", std::chrono::seconds(5)));
+  ASSERT_TRUE(wait_for_row(FaultId{"WINDOW", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(storage_->get_rosbag_file("WINDOW")->file_path);
+  auto events = read_fault_events(
+      storage_->get_rosbag_file(FaultId{"WINDOW", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(events.size(), 2u);
   EXPECT_EQ(events[0].body["description"], "before");
   EXPECT_EQ(events[1].body["description"], "after");
@@ -4049,10 +4056,11 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsOlderThanThePreFaultWindowAreLeftOut
   capture.record_fault_report("AGED", true, 1, "old", "/src");
   spin_for(std::chrono::milliseconds(500));
   capture.record_fault_report("FRESH", true, 1, "new", "/src");
-  capture.on_fault_confirmed("FRESH");
-  ASSERT_TRUE(wait_for_row("FRESH", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"FRESH", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"FRESH", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(storage_->get_rosbag_file("FRESH")->file_path);
+  auto events = read_fault_events(
+      storage_->get_rosbag_file(FaultId{"FRESH", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(events.size(), 1u);
   EXPECT_EQ(events[0].body["description"], "new");
   capture.stop();
@@ -4070,11 +4078,11 @@ TEST_F(RosbagCaptureIntegrationTest, ReportsAreMergedWithTheBufferedTopicsInTime
   publish_for(pub, std::chrono::milliseconds(1200));
   capture.record_fault_report("MERGED", true, 1, "between", "/src");
   publish_for(pub, std::chrono::milliseconds(300));
-  capture.on_fault_confirmed("MERGED");
-  ASSERT_TRUE(wait_for_row("MERGED", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"MERGED", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"MERGED", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
   rosbag2_cpp::Reader reader;
-  reader.open(storage_->get_rosbag_file("MERGED")->file_path);
+  reader.open(storage_->get_rosbag_file(FaultId{"MERGED", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   std::vector<std::string> order;
   int64_t last_ns = 0;
   while (reader.has_next()) {
@@ -4136,9 +4144,9 @@ TEST_F(RosbagCaptureIntegrationTest, TheConfirmWritesTheFaultAndItsFreezeFrameIn
   rosbag_config.duration_after_sec = 0.3;
   rclcpp::Clock clock;
   const int64_t reported_ns = clock.now().nanoseconds();
-  storage_->report_fault_event("FROZEN", fd::ReportKind::kFailed, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR,
-                               "motor overtemp", "/motor_driver", reported_ns,
-                               ros2_medkit_fault_manager::DebounceConfig{});
+  storage_->report_fault_event(FaultId{"FROZEN", ros2_medkit_fault_manager::kSharedOwner}, fd::ReportKind::kFailed,
+                               ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR, "motor overtemp", "/motor_driver",
+                               reported_ns, ros2_medkit_fault_manager::DebounceConfig{});
   ros2_medkit_fault_manager::FreezeFrameData frame;
   frame.fault_code = "FROZEN";
   frame.data = R"({"/motor/temp":{"data":91.5}})";
@@ -4147,10 +4155,11 @@ TEST_F(RosbagCaptureIntegrationTest, TheConfirmWritesTheFaultAndItsFreezeFrameIn
 
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
-  capture.on_fault_confirmed("FROZEN");
-  ASSERT_TRUE(wait_for_row("FROZEN", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"FROZEN", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"FROZEN", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto frames = read_freeze_frames(storage_->get_rosbag_file("FROZEN")->file_path);
+  auto frames = read_freeze_frames(
+      storage_->get_rosbag_file(FaultId{"FROZEN", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(frames.size(), 1u);
   const auto & f = frames[0];
   EXPECT_EQ(f["fault_code"], "FROZEN");
@@ -4173,10 +4182,11 @@ TEST_F(RosbagCaptureIntegrationTest, AFaultWithoutStoredStateStillGetsItsRecordO
   capture.start();
   auto pub = node_->create_publisher<std_msgs::msg::String>("/freeze_probe", 10);
   publish_for(pub, std::chrono::milliseconds(1200));
-  capture.on_fault_confirmed("BARE");
-  ASSERT_TRUE(wait_for_row("BARE", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"BARE", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"BARE", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto frames = read_freeze_frames(storage_->get_rosbag_file("BARE")->file_path);
+  auto frames = read_freeze_frames(
+      storage_->get_rosbag_file(FaultId{"BARE", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_EQ(frames[0]["fault_code"], "BARE");
   EXPECT_TRUE(frames[0]["fault"].is_null());
@@ -4191,13 +4201,14 @@ TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultGetsItsOwnRecordAndARepeatAd
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
 
-  capture.on_fault_confirmed("FIRST");
-  capture.on_fault_confirmed("SECOND");
-  capture.on_fault_confirmed("FIRST");
-  capture.on_fault_confirmed("SECOND");
-  ASSERT_TRUE(wait_for_row("SECOND", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"FIRST", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"SECOND", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"FIRST", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"SECOND", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"SECOND", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto frames = read_freeze_frames(storage_->get_rosbag_file("FIRST")->file_path);
+  auto frames = read_freeze_frames(
+      storage_->get_rosbag_file(FaultId{"FIRST", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(frames.size(), 2u);
   EXPECT_EQ(frames[0]["fault_code"], "FIRST");
   EXPECT_EQ(frames[1]["fault_code"], "SECOND");
@@ -4218,10 +4229,11 @@ TEST_F(RosbagCaptureIntegrationTest, AFailingFaultReadStillWritesTheRecord) {
   rosbag_config.duration_after_sec = 0.3;
   RosbagCapture capture(node_.get(), failing_storage, rosbag_config, create_snapshot_config());
   capture.start();
-  capture.on_fault_confirmed("UNREAD");
-  ASSERT_TRUE(wait_for_row("UNREAD", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"UNREAD", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"UNREAD", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto frames = read_freeze_frames(storage_->get_rosbag_file("UNREAD")->file_path);
+  auto frames = read_freeze_frames(
+      storage_->get_rosbag_file(FaultId{"UNREAD", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   ASSERT_EQ(frames.size(), 1u);
   EXPECT_TRUE(frames[0]["fault"].is_null());
   EXPECT_EQ(frames[0]["freeze_frame"]["/t"], 1);
@@ -4272,12 +4284,14 @@ TEST_F(RosbagCaptureIntegrationTest, TheTopologyShowsTheGraphAtConfirmAndANodeTh
   }
   ASSERT_TRUE(probe_seen());
 
-  capture.on_fault_confirmed("TOPO");
+  capture.on_fault_confirmed(FaultId{"TOPO", ros2_medkit_fault_manager::kSharedOwner});
   probe_pub.reset();
   probe.reset();
-  ASSERT_TRUE(wait_for_row("TOPO", std::chrono::seconds(10)));
+  ASSERT_TRUE(wait_for_row(FaultId{"TOPO", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(10)));
 
-  auto snaps = read_json_channel(storage_->get_rosbag_file("TOPO")->file_path, RosbagCapture::kTopologyTopic);
+  auto snaps =
+      read_json_channel(storage_->get_rosbag_file(FaultId{"TOPO", ros2_medkit_fault_manager::kSharedOwner})->file_path,
+                        RosbagCapture::kTopologyTopic);
   ASSERT_EQ(snaps.size(), 2u);
   EXPECT_EQ(snaps[0]["phase"], "confirm");
   EXPECT_EQ(snaps[1]["phase"], "window_end");
@@ -4304,10 +4318,12 @@ TEST_F(RosbagCaptureIntegrationTest, TheImmediatePathWritesOnlyTheConfirmTopolog
   capture.start();
   auto pub = node_->create_publisher<std_msgs::msg::String>("/topo_now", 10);
   publish_for(pub, std::chrono::milliseconds(1200));
-  capture.on_fault_confirmed("NOW");
-  ASSERT_TRUE(wait_for_row("NOW", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"NOW", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"NOW", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto snaps = read_json_channel(storage_->get_rosbag_file("NOW")->file_path, RosbagCapture::kTopologyTopic);
+  auto snaps =
+      read_json_channel(storage_->get_rosbag_file(FaultId{"NOW", ros2_medkit_fault_manager::kSharedOwner})->file_path,
+                        RosbagCapture::kTopologyTopic);
   ASSERT_EQ(snaps.size(), 1u);
   EXPECT_EQ(snaps[0]["phase"], "confirm");
   EXPECT_TRUE(topology_has_node(snaps[0], node_->get_fully_qualified_name()));
@@ -4320,13 +4336,15 @@ TEST_F(RosbagCaptureIntegrationTest, AnAttachedFaultAddsAConfirmTopologyAndTheWi
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
 
-  capture.on_fault_confirmed("OWNER");
-  capture.on_fault_confirmed("JOINER");
-  capture.on_fault_confirmed("OWNER");
-  capture.on_fault_confirmed("JOINER");
-  ASSERT_TRUE(wait_for_row("JOINER", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"OWNER", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"JOINER", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"OWNER", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"JOINER", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"JOINER", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto snaps = read_json_channel(storage_->get_rosbag_file("OWNER")->file_path, RosbagCapture::kTopologyTopic);
+  auto snaps =
+      read_json_channel(storage_->get_rosbag_file(FaultId{"OWNER", ros2_medkit_fault_manager::kSharedOwner})->file_path,
+                        RosbagCapture::kTopologyTopic);
   ASSERT_EQ(snaps.size(), 3u);
   EXPECT_EQ(snaps[0]["fault_code"], "OWNER");
   EXPECT_EQ(snaps[0]["phase"], "confirm");
@@ -4351,10 +4369,10 @@ TEST_F(RosbagCaptureIntegrationTest, EveryBagStartsWithOneConfigRecord) {
   capture.start();
   auto pub = node_->create_publisher<std_msgs::msg::String>("/config_probe", 10);
   publish_for(pub, std::chrono::milliseconds(300));
-  capture.on_fault_confirmed("CONF");
-  capture.on_fault_confirmed("CONF_ATTACHED");
-  ASSERT_TRUE(wait_for_row("CONF_ATTACHED", std::chrono::seconds(5)));
-  const auto bag_path = storage_->get_rosbag_file("CONF")->file_path;
+  capture.on_fault_confirmed(FaultId{"CONF", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"CONF_ATTACHED", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"CONF_ATTACHED", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
+  const auto bag_path = storage_->get_rosbag_file(FaultId{"CONF", ros2_medkit_fault_manager::kSharedOwner})->file_path;
 
   auto configs = read_json_channel(bag_path, RosbagCapture::kConfigTopic);
   ASSERT_EQ(configs.size(), 1u) << "one per bag, not one per attached fault";
@@ -4376,9 +4394,11 @@ TEST_F(RosbagCaptureIntegrationTest, APostFaultOnlyBagAlsoGetsItsConfigRecord) {
   rosbag_config.duration_after_sec = 0.3;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
-  capture.on_fault_confirmed("EMPTY_CONF");
-  ASSERT_TRUE(wait_for_row("EMPTY_CONF", std::chrono::seconds(5)));
-  auto configs = read_json_channel(storage_->get_rosbag_file("EMPTY_CONF")->file_path, RosbagCapture::kConfigTopic);
+  capture.on_fault_confirmed(FaultId{"EMPTY_CONF", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"EMPTY_CONF", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
+  auto configs = read_json_channel(
+      storage_->get_rosbag_file(FaultId{"EMPTY_CONF", ros2_medkit_fault_manager::kSharedOwner})->file_path,
+      RosbagCapture::kConfigTopic);
   ASSERT_EQ(configs.size(), 1u);
   EXPECT_EQ(configs[0]["fault_code"], "EMPTY_CONF");
   capture.stop();
@@ -4400,10 +4420,11 @@ TEST_F(RosbagCaptureIntegrationTest, TheReportRingsHoldAtMostMaxCodesAndCutLongD
   for (size_t i = 0; i < codes; ++i) {
     capture.record_fault_report("CODE_" + std::to_string(i), true, 1, long_description, long_source);
   }
-  capture.on_fault_confirmed("CODE_0");
-  ASSERT_TRUE(wait_for_row("CODE_0", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto events = read_fault_events(storage_->get_rosbag_file("CODE_0")->file_path);
+  auto events = read_fault_events(
+      storage_->get_rosbag_file(FaultId{"CODE_0", ros2_medkit_fault_manager::kSharedOwner})->file_path);
   std::set<std::string> seen;
   for (const auto & e : events) {
     seen.insert(e.body["fault_code"].get<std::string>());
@@ -4430,11 +4451,12 @@ TEST_F(RosbagCaptureIntegrationTest, AgedOutCodesDoNotBlockNewCodesAtTheCap) {
   // Waits out the 0.2 s report window under test (aging reads the wall clock).
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   capture.record_fault_report("NEW", true, 1, "new", "/new");
-  capture.on_fault_confirmed("NEW");
-  ASSERT_TRUE(wait_for_row("NEW", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"NEW", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"NEW", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
   std::set<std::string> seen;
-  for (const auto & e : read_fault_events(storage_->get_rosbag_file("NEW")->file_path)) {
+  for (const auto & e : read_fault_events(
+           storage_->get_rosbag_file(FaultId{"NEW", ros2_medkit_fault_manager::kSharedOwner})->file_path)) {
     seen.insert(e.body["fault_code"].get<std::string>());
   }
   EXPECT_EQ(seen.count("NEW"), 1u) << "aged-out codes kept the new code out of the report window";
@@ -4448,16 +4470,16 @@ TEST_F(RosbagCaptureIntegrationTest, AFaultPastTheAttachCapGetsItsRecordsOnceNot
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
 
-  capture.on_fault_confirmed("OWNER_CAP");
+  capture.on_fault_confirmed(FaultId{"OWNER_CAP", ros2_medkit_fault_manager::kSharedOwner});
   for (size_t i = 0; i < RosbagCapture::kMaxAttachedFaults; ++i) {
-    capture.on_fault_confirmed("ATT_" + std::to_string(i));
+    capture.on_fault_confirmed(FaultId{"ATT_" + std::to_string(i), ros2_medkit_fault_manager::kSharedOwner});
   }
-  capture.on_fault_confirmed("OVER");
-  capture.on_fault_confirmed("OVER");
-  capture.on_fault_confirmed("OVER");
-  ASSERT_TRUE(wait_for_row("OWNER_CAP", std::chrono::seconds(10)));
+  capture.on_fault_confirmed(FaultId{"OVER", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"OVER", ros2_medkit_fault_manager::kSharedOwner});
+  capture.on_fault_confirmed(FaultId{"OVER", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"OWNER_CAP", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(10)));
 
-  const auto bag = storage_->get_rosbag_file("OWNER_CAP")->file_path;
+  const auto bag = storage_->get_rosbag_file(FaultId{"OWNER_CAP", ros2_medkit_fault_manager::kSharedOwner})->file_path;
   size_t frames = 0;
   for (const auto & f : read_freeze_frames(bag)) {
     frames += f["fault_code"] == "OVER" ? 1 : 0;
@@ -4479,10 +4501,12 @@ TEST_F(RosbagCaptureIntegrationTest, TheConfigRecordNamesCredentialsButNeverWrit
   rosbag_config.duration_after_sec = 0.3;
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config());
   capture.start();
-  capture.on_fault_confirmed("SECRET");
-  ASSERT_TRUE(wait_for_row("SECRET", std::chrono::seconds(5)));
+  capture.on_fault_confirmed(FaultId{"SECRET", ros2_medkit_fault_manager::kSharedOwner});
+  ASSERT_TRUE(wait_for_row(FaultId{"SECRET", ros2_medkit_fault_manager::kSharedOwner}, std::chrono::seconds(5)));
 
-  auto configs = read_json_channel(storage_->get_rosbag_file("SECRET")->file_path, RosbagCapture::kConfigTopic);
+  auto configs = read_json_channel(
+      storage_->get_rosbag_file(FaultId{"SECRET", ros2_medkit_fault_manager::kSharedOwner})->file_path,
+      RosbagCapture::kConfigTopic);
   ASSERT_EQ(configs.size(), 1u);
   EXPECT_EQ(configs[0]["parameters"]["database_url"], "***");
   EXPECT_EQ(configs[0]["parameters"]["probe.api_token"], "***");
