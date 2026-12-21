@@ -4,8 +4,8 @@ Changelog for package ros2_medkit_fault_detection
 
 0.8.0 (2026-12-21)
 ------------------
-* ``EnumMapRule`` takes ``ok_values``, more values that mean "no fault" next to ``ok_value``. A state register with several healthy values no longer raises the catch-all ``unknown_fault`` for each of them. ``ok_values`` sits between ``ok_value`` and ``unknown_fault``: an aggregate initializer that sets ``unknown_fault`` by position no longer compiles. Name the members instead (`#783 <https://github.com/selfpatch/ros2_medkit/pull/783>`_)
-* ``FaultRecord`` gains ``confirmed_at_ns``, the last transition into CONFIRMED, 0 when never or when the record is built from a ``Fault`` message (`#924 <https://github.com/selfpatch/ros2_medkit/pull/924>`_)
+* **Breaking (C++ API):** ``EnumMapRule`` takes ``ok_values``, more values that mean "no fault" next to ``ok_value``. A state register with several healthy values no longer raises the catch-all ``unknown_fault`` for each of them. ``ok_values`` sits between ``ok_value`` and ``unknown_fault``, so an aggregate initializer that sets ``unknown_fault`` by position no longer compiles. **Upgrade:** name the members (`#783 <https://github.com/selfpatch/ros2_medkit/pull/783>`_)
+* ``FaultRecord`` gets ``confirmed_at_ns``, the time of the last transition into CONFIRMED. It is 0 when the record was never confirmed, or when the record is built from a ``Fault`` message (`#924 <https://github.com/selfpatch/ros2_medkit/pull/924>`_)
 * ``FaultRecord`` gains ``owner``, the owner of the record. It is empty when the record did not come from the fault manager storage (`#992 <https://github.com/selfpatch/ros2_medkit/pull/992>`_)
 * Test only: ``test_fault_detection`` builds without a null-dereference warning in Release (`#978 <https://github.com/selfpatch/ros2_medkit/pull/978>`_)
 * Contributors: @mfaferek93, @bburda, @ahmedsleem109

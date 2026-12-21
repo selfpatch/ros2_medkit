@@ -9,7 +9,7 @@ Changelog for package ros2_medkit_graph_watchdog
 * Test only: the e2e tests wait for detector ticks and have no fixed sleeps (`#956 <https://github.com/selfpatch/ros2_medkit/pull/956>`_), and the package registers a clang-tidy test (`#944 <https://github.com/selfpatch/ros2_medkit/pull/944>`_)
 * Test only: the e2e tests start their nodes with the gateway, take the tracked-node baseline once every visible node is tracked, and wait for the ticks of the detector before they change a node (`#966 <https://github.com/selfpatch/ros2_medkit/pull/966>`_, `#989 <https://github.com/selfpatch/ros2_medkit/pull/989>`_, `#991 <https://github.com/selfpatch/ros2_medkit/pull/991>`_, `#996 <https://github.com/selfpatch/ros2_medkit/pull/996>`_, `#1007 <https://github.com/selfpatch/ros2_medkit/pull/1007>`_)
 * Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_), and the package documentation builds without rosdoc2 warnings (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
-* Contributors: @bburda, @ahmedsleem109, @foreverbeing, @mfaferek93
+* Contributors: @bburda, @ahmedsleem109, @foreverbeing
 
 0.7.2 (2026-11-19)
 ------------------

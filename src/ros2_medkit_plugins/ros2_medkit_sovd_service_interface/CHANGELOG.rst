@@ -7,7 +7,7 @@ Changelog for package ros2_medkit_sovd_service_interface
 * **Breaking:** Built for plugin API version 9. The three entity services (``list_entity_faults``, ``get_entity_data``, ``get_capabilities``) take an ``entity_id`` with no entity type. An id held by more than one entity (an app and a component that share it, for example) is now refused: ``success`` is false and ``error_message`` names the types that hold it. An id held by one entity is answered for that entity. To reach each of them, use the REST API, which names the type in its routes (`#830 <https://github.com/selfpatch/ros2_medkit/pull/830>`_, `#1007 <https://github.com/selfpatch/ros2_medkit/pull/1007>`_)
 * The plugin module links on macOS (`#878 <https://github.com/selfpatch/ros2_medkit/pull/878>`_)
 * Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
-* ``list_entity_faults`` answers one ``Fault`` per record in the scope of the entity, with the ``owner`` of the record (`#1007 <https://github.com/selfpatch/ros2_medkit/pull/1007>`_)
+* ``list_entity_faults`` answers one ``Fault`` per record in the scope of the entity, with the ``owner`` of the record. ``Fault`` has the new field ``owner``, so ``ListFaultsForEntity`` has a new type hash. Rebuild every client of the service against the new ``ros2_medkit_msgs`` (`#1004 <https://github.com/selfpatch/ros2_medkit/pull/1004>`_, `#1007 <https://github.com/selfpatch/ros2_medkit/pull/1007>`_)
 * Contributors: @ahmedsleem109, @bburda, @idesign0
 
 0.7.2 (2026-11-19)
