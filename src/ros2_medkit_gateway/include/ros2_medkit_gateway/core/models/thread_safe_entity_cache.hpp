@@ -56,6 +56,82 @@ struct TopicData {
   std::string direction;  ///< "publish" | "subscribe" | "both"
 };
 
+/// Changes observed in an existing grouping read between discovery refreshes.
+/// Only paths already in the declaration can be affected. A live answer never
+/// creates a new route or changes the owner of an existing one.
+struct PeerCollectionChanges {
+  using Paths = std::unordered_map<MemberRef, std::unordered_set<std::string>, MemberRefHash>;
+  Paths withdrawn;
+  Paths qualified;
+  /// Complete live answers can also release a discovery-time qualification.
+  Paths unqualified;
+  /// New or changed topic copies reached by an existing member route.
+  /// Indexed by member then by ROS topic, with the observed direction.
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> additional_topics;
+  /// A peer can gain another contributor before the next refresh. Store
+  /// the individuals from the same observation as the combined direction.
+  struct BareTopic {
+    std::string direction;
+    std::vector<std::string> members;
+    bool combined{false};
+    /// The area itself serves a topic with no App inventory on this gateway.
+    std::string area_peer{};
+
+    bool includes(const std::string & member) const {
+      return std::find(members.begin(), members.end(), member) != members.end();
+    }
+
+    bool operator==(const BareTopic & other) const {
+      return direction == other.direction && members == other.members && combined == other.combined &&
+             area_peer == other.area_peer;
+    }
+  };
+  std::unordered_map<std::string, BareTopic> bare_topics;
+
+  bool listed_in_bare_topic(const std::string & topic, const std::string & member) const {
+    const auto it = bare_topics.find(topic);
+    return it != bare_topics.end() && it->second.includes(member);
+  }
+
+  /// IDs by member and ROS path for operations absent at discovery.
+  /// These identify a start route without inventing operation details.
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> additional_operations;
+  /// New providers that can make a declared id ambiguous, indexed by
+  /// short name, then by qualified id. Keep the ROS path for suggestions.
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> shared_operations;
+  /// Invalidate cached documents only for a change to the link. Presence
+  /// itself is recorded above independently of the local installation.
+  bool restores_operation_link{false};
+  /// A partial list provides positive evidence only, never withdrawals.
+  bool positive_only{false};
+  /// Filled only on a combined read, even when the last complete reply
+  /// matched discovery and therefore needed no changes.
+  std::unordered_set<std::string> confirmed_peers;
+  uint64_t request{0};
+  uint64_t declaration{0};
+  bool carried{false};
+
+  /// Assign the order before peer I/O. A late response cannot undo a
+  /// later request that has already published its observation.
+  static PeerCollectionChanges begin();
+
+  bool empty() const {
+    return withdrawn.empty() && qualified.empty() && unqualified.empty() && additional_topics.empty() &&
+           bare_topics.empty() && shared_operations.empty() && !restores_operation_link;
+  }
+
+  bool excludes(const MemberRef & owner, const std::string & path) const {
+    const auto it = withdrawn.find(owner);
+    return it != withdrawn.end() && it->second.count(path) != 0u;
+  }
+};
+
+enum class PeerCollection { Data, Operations };
+
+/// One complete observation per responding gateway. An omitted or partial
+/// peer cannot undo a different request's observation of that peer.
+using PeerObservations = std::unordered_map<std::string, PeerCollectionChanges>;
+
 /**
  * @brief Aggregated data (topics) result from entity hierarchy
  */
@@ -79,8 +155,52 @@ struct AggregatedData {
   ///
   /// The ids are App ids: topics are collected from Apps only.
   std::unordered_map<std::string, std::vector<std::string>> owners_by_topic;
+  /// An area can also expose ROS topics from a component without an App.
+  /// Such a component's own data route may belong to a plugin instead.
+  std::unordered_map<std::string, std::vector<std::string>> area_component_topics;
+  std::unordered_map<std::string, std::string> area_component_peers;
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
+
+  /// Preserve the individual direction for a member-qualified document
+  /// even when the bare topic combines several publishers and readers.
+  std::unordered_map<std::string, std::unordered_map<std::string, std::string>> member_directions;
+  std::unordered_map<std::string, std::string> peer_sources;
+  /// Source advertised by a peer for Apps it forwards. Scoped to peer_sources.
+  std::unordered_map<std::string, std::string> forwarded_sources;
+  std::unordered_map<std::string, std::string> local_directions;
+  PeerCollectionChanges peer_changes;
+  bool peer_filtered_data{false};
+  /// Area contributors that can list direct topics absent from discovery.
+  std::unordered_set<std::string> possible_component_peers;
+
+  bool hidden_by_owner() const {
+    return peer_filtered_data && topics.empty() && peer_changes.additional_topics.empty() &&
+           peer_changes.bare_topics.empty();
+  }
+
+  /// A subscriber on a different graph cannot make a local publisher writable.
+  const std::string & bare_direction(const TopicData & topic) const {
+    if (const auto live = peer_changes.bare_topics.find(topic.name); live != peer_changes.bare_topics.end()) {
+      return live->second.direction;
+    }
+    const auto it = local_directions.find(topic.name);
+    return it == local_directions.end() ? topic.direction : it->second;
+  }
+
+  void record_local_direction(const std::string & topic, const char * direction) {
+    auto [role, added] = local_directions.emplace(topic, direction);
+    if (!added && role->second != direction) {
+      role->second = "both";
+    }
+  }
+
+  void record_member_direction(const std::string & member, const std::string & topic, const char * direction) {
+    auto [role, added] = member_directions[member].emplace(topic, direction);
+    if (!added && role->second != direction) {
+      role->second = "both";
+    }
+  }
 
   bool empty() const {
     return topics.empty();
@@ -114,6 +234,8 @@ struct AggregatedOperations {
     /// the path is listed once, and each member's copy is its own operation,
     /// so its short name is ambiguous too.
     std::unordered_map<std::string, std::vector<MemberRef>> more_owners_by_path;
+    /// Additional graphs can declare the same path with a different interface.
+    std::unordered_map<std::string, std::unordered_map<MemberRef, std::string, MemberRefHash>> types_by_path;
   };
 
   std::vector<ServiceInfo> services;
@@ -130,6 +252,42 @@ struct AggregatedOperations {
   std::string aggregation_level;  ///< "app" | "component" | "area" | "function"
   bool is_aggregated{false};      ///< true if collected from sub-entities
 
+  /// The serving app can require a path because it filtered another declaration.
+  std::unordered_map<MemberRef, std::unordered_set<std::string>, MemberRefHash> peer_operation_paths;
+  /// A leaf component can be declared by several peers but routed to only one.
+  std::unordered_map<std::string, std::string> area_component_peers;
+  /// Dispatch against the owner that supplied the operation snapshot.
+  std::unordered_map<std::string, std::string> app_peers;
+  std::optional<std::string> expected_peer(const MemberRef & member) const {
+    if (member.type != SovdEntityType::APP && member.type != SovdEntityType::COMPONENT) {
+      return std::nullopt;
+    }
+    const auto & routes = member.type == SovdEntityType::APP ? app_peers : area_component_peers;
+    const auto route = routes.find(member.id);
+    return route == routes.end() ? std::string{} : route->second;
+  }
+  PeerCollectionChanges peer_changes;
+  bool peer_filtered_operations{false};
+  /// Area contributors that can list direct operations absent from discovery.
+  std::unordered_set<std::string> possible_component_peers;
+
+  bool hidden_by_owner() const {
+    return peer_filtered_operations && empty() && peer_changes.additional_operations.empty();
+  }
+
+  bool peer_requires_path(const MemberRef & member, const std::string & path) const {
+    if (const auto live = peer_changes.unqualified.find(member);
+        live != peer_changes.unqualified.end() && live->second.count(path)) {
+      return false;
+    }
+    if (const auto live = peer_changes.qualified.find(member);
+        live != peer_changes.qualified.end() && live->second.count(path)) {
+      return true;
+    }
+    const auto it = peer_operation_paths.find(member);
+    return it != peer_operation_paths.end() && it->second.count(path) != 0u;
+  }
+
   /// Record `member` as an owner of the `kind` operation at `full_path`.
   void add_owner(OperationKind kind, const std::string & full_path, const MemberRef & member) {
     auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
@@ -145,6 +303,27 @@ struct AggregatedOperations {
     if (std::find(more.begin(), more.end(), member) == more.end()) {
       more.push_back(member);
     }
+  }
+
+  void add_typed_owner(OperationKind kind, const std::string & path, const MemberRef & member,
+                       const std::string & type) {
+    add_owner(kind, path, member);
+    auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    if (owners.owner_by_path.at(path) != member) {
+      owners.types_by_path[path].emplace(member, type);
+    }
+  }
+
+  /// Use the selected graph's declaration from this same cache snapshot.
+  template <class Operation>
+  Operation for_owner(OperationKind kind, const Operation & op, const MemberRef & member) const {
+    const auto & owners = kind == OperationKind::SERVICE ? service_owners : action_owners;
+    if (auto types = owners.types_by_path.find(op.full_path); types != owners.types_by_path.end()) {
+      if (auto type = types->second.find(member); type != types->second.end() && type->second != op.type) {
+        return Operation{op.name, op.full_path, type->second, std::nullopt};
+      }
+    }
+    return op;
   }
 
   /// Every member that owns the `kind` operation at `full_path`, the first
@@ -324,6 +503,16 @@ class ThreadSafeEntityCache {
   std::optional<Component> get_component(const std::string & id) const;
   std::optional<App> get_app(const std::string & id) const;
   std::optional<Function> get_function(const std::string & id) const;
+
+  /// Read routing facts without copying a member's inventory for each item.
+  struct MemberStatus {
+    std::string source;
+    bool available{true};
+    bool forwarded_by_peer{false};
+    bool in_peer_group{true};
+  };
+  MemberStatus get_member_status(const MemberRef & member, const MemberRef & group = {},
+                                 PeerCollection collection = PeerCollection::Data) const;
 
   /// Atomic snapshot of an App together with its parent Component and Area.
   ///
@@ -618,11 +807,35 @@ class ThreadSafeEntityCache {
    */
   uint64_t generation() const;
 
+  /// Tie the request to the declarations and routes used before peer I/O.
+  PeerCollectionChanges begin_peer_collection(const std::shared_ptr<const PeerIdIndex> & merge) const;
+
+  /// Read the last complete changes for peers that did not fully answer.
+  PeerCollectionChanges retained_peer_changes(const std::shared_ptr<const PeerIdIndex> & merge, const MemberRef & group,
+                                              PeerCollection collection,
+                                              const std::unordered_set<std::string> & answered,
+                                              uint64_t declaration = 0) const;
+
+  /// Apply only while the same declarations select the contributing peers.
+  void observe_peer_collection(const std::shared_ptr<const PeerIdIndex> & merge, const MemberRef & group,
+                               PeerCollection collection, PeerObservations observations) const;
+
  private:
   mutable std::shared_mutex mutex_;
 
   // Generation counter - advances only when a mutation changes the cache.
-  std::atomic<uint64_t> generation_{0};
+  mutable std::atomic<uint64_t> generation_{0};
+  uint64_t declaration_{1};
+  using PeerChanges = std::unordered_map<MemberRef, PeerObservations, MemberRefHash>;
+  mutable PeerChanges data_changes_;
+  mutable PeerChanges operation_changes_;
+  bool same_area_component_owner(const std::shared_ptr<const PeerIdIndex> & previous, const MemberRef & group,
+                                 const std::string & peer, const std::string & member,
+                                 PeerCollection collection = PeerCollection::Data) const;
+  AggregatedData area_declaration_locked(const std::string & area_id) const;
+  bool reconcile_area_routes(const std::shared_ptr<const PeerIdIndex> & previous, const MemberRef & group,
+                             const std::string & peer, const PeerCollectionChanges & observed,
+                             PeerCollectionChanges & retained) const;
 
   // Primary storage: stable-slot object pools (slots never shift on free).
   SlotStore<Area> areas_;
@@ -705,10 +918,12 @@ class ThreadSafeEntityCache {
 
   // Aggregation helpers (called under shared lock); slot ids guarded with is_live.
   // A path is listed once per kind: a service and an action may share it.
+  /// Select only the hosting peer's apps before resolving duplicate item IDs.
+  std::vector<uint32_t> routed_apps(const Component & component) const;
   void collect_operations_from_apps(const std::vector<uint32_t> & app_slots,
                                     std::unordered_set<std::string> & seen_service_paths,
-                                    std::unordered_set<std::string> & seen_action_paths,
-                                    AggregatedOperations & result) const;
+                                    std::unordered_set<std::string> & seen_action_paths, AggregatedOperations & result,
+                                    bool use_peer_ids = false) const;
   void collect_operations_from_component(uint32_t comp_slot, std::unordered_set<std::string> & seen_service_paths,
                                          std::unordered_set<std::string> & seen_action_paths,
                                          AggregatedOperations & result) const;

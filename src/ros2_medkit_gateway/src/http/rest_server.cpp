@@ -537,6 +537,11 @@ void RESTServer::setup_pre_routing_handler() {
       return handled(req, res);
     }
 
+    // Let peers use exact root operation paths without a version probe
+    // or retrying a non-idempotent start against an older gateway.
+    if (req.method == "GET" && req.path == api_path("/health")) {
+      res.set_header("X-Medkit-Root-Operation-Paths", "1");
+    }
     return httplib::Server::HandlerResponse::Unhandled;
   });
 }
@@ -2252,6 +2257,7 @@ void RESTServer::setup_routes() {
                                [this](http::TypedRequest req) -> http::Result<dto::AreaDetail> {
                                  return discovery_handlers_->get_area(req);
                                })
+          .query<dto::ResourceAvailabilityQuery>()
           .tag("Discovery")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get ") + et.singular + " details")
@@ -2263,6 +2269,7 @@ void RESTServer::setup_routes() {
                                     [this](http::TypedRequest req) -> http::Result<dto::ComponentDetail> {
                                       return discovery_handlers_->get_component(req);
                                     })
+          .query<dto::ResourceAvailabilityQuery>()
           .tag("Discovery")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get ") + et.singular + " details")
@@ -2274,6 +2281,7 @@ void RESTServer::setup_routes() {
                               [this](http::TypedRequest req) -> http::Result<dto::AppDetail> {
                                 return discovery_handlers_->get_app(req);
                               })
+          .query<dto::ResourceAvailabilityQuery>()
           .tag("Discovery")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get ") + et.singular + " details")
@@ -2285,6 +2293,7 @@ void RESTServer::setup_routes() {
                                    [this](http::TypedRequest req) -> http::Result<dto::FunctionDetail> {
                                      return discovery_handlers_->get_function(req);
                                    })
+          .query<dto::ResourceAvailabilityQuery>()
           .tag("Discovery")
           .requires_role(UserRole::VIEWER)
           .summary(std::string("Get ") + et.singular + " details")

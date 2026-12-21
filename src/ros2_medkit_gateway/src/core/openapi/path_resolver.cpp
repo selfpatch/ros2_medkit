@@ -58,15 +58,32 @@ const std::unordered_set<std::string> & reserved_segments() {
   return segments;
 }
 
-/// Split a path string on '/' into non-empty segments.
+/// Split a path into non-empty segments, retaining the leading slash of
+/// a root operation ID. It distinguishes /reset from the short name reset.
 std::vector<std::string> split_path(const std::string & path) {
   std::vector<std::string> segments;
   std::istringstream stream(path);
   std::string segment;
+  bool in_hierarchy = true;
   while (std::getline(stream, segment, '/')) {
-    if (!segment.empty()) {
-      segments.push_back(std::move(segment));
+    if (segment.empty()) {
+      continue;
     }
+    // At a collection boundary the entire ROS path is one operation ID.
+    // Its slashes count neither as entity levels nor as empty segments.
+    if (in_hierarchy && segments.size() % 2 == 0 && segment == "operations") {
+      segments.push_back(std::move(segment));
+      std::string id;
+      if (std::getline(stream, id, '\0') && id.find_first_not_of('/') != std::string::npos) {
+        id.erase(id.find_last_not_of('/') + 1);
+        segments.push_back(std::move(id));
+      }
+      break;
+    }
+    if (segments.size() % 2 == 0 && entity_type_keywords().count(segment) == 0) {
+      in_hierarchy = false;
+    }
+    segments.push_back(std::move(segment));
   }
   return segments;
 }

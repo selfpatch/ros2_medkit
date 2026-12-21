@@ -80,6 +80,20 @@ TEST_F(TypeCacheTest, GetMessageTypeInfoFromFullType) {
   EXPECT_STREQ(type_info->message_name_, "String");
 }
 
+TEST_F(TypeCacheTest, AvailabilityProbeCachesOnlyResolvedInterfaces) {
+  auto & cache = TypeCache::instance();
+  using Status = TypeCache::TypeStatus;
+  EXPECT_EQ(cache.probe_message_type("invalid"), Status::TypeUnavailable);
+  EXPECT_EQ(cache.probe_message_type("missing_package_614/msg/Absent"), Status::LibraryLoadFailed);
+  EXPECT_EQ(cache.probe_message_type("std_msgs/msg/Absent"), Status::TypeUnavailable);
+  EXPECT_EQ(cache.size(), 0U);
+
+  EXPECT_EQ(cache.probe_message_type("std_msgs/msg/String"), Status::Available);
+  EXPECT_TRUE(cache.is_cached("std_msgs", "String"));
+  EXPECT_NE(cache.get_message_type_info("std_msgs/msg/String"), nullptr);
+  EXPECT_EQ(cache.size(), 1U);
+}
+
 TEST_F(TypeCacheTest, CachingWorks) {
   auto & cache = TypeCache::instance();
   EXPECT_EQ(cache.size(), 0U);

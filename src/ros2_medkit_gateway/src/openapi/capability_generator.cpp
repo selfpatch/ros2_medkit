@@ -31,13 +31,16 @@
 #include "ros2_medkit_gateway/core/http/member_qualified_id.hpp"
 #include "ros2_medkit_gateway/core/http/operation_item_id.hpp"
 #include "ros2_medkit_gateway/core/logging.hpp"
+#include "ros2_medkit_gateway/core/models/aggregation_service.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/openapi/document_checks.hpp"
 #include "ros2_medkit_gateway/core/plugins/core_plugin_context.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
+#include "ros2_medkit_gateway/core/types/type_schema_provider.hpp"
 #include "ros2_medkit_gateway/core/version.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
+#include "ros2_medkit_gateway/http/handlers/handler_support.hpp"
 #include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 
 namespace ros2_medkit_gateway {
@@ -133,8 +136,8 @@ void for_each_operation(nlohmann::json & document, Visitor && visit) {
 
 /// Set by generate_serialized for the document being built on this thread.
 thread_local const std::string * tl_peer_auth_header = nullptr;
-/// Whether building it asked a peer, so its answer must not be cached.
-thread_local bool tl_asked_a_peer = false;
+/// Peer answers and failed local type lookups can change independently of the graph.
+thread_local handlers::RequestTypes tl_types;
 
 }  // namespace
 
@@ -154,19 +157,15 @@ CapabilityGenerator::CapabilityGenerator(handlers::HandlerContext & ctx, PluginM
 std::optional<std::string> CapabilityGenerator::generate_serialized(const std::string & base_path,
                                                                     const std::string & auth_header) const {
   const auto [cache_key, generation] = get_cache_key(base_path);
-  auto cached = lookup_cache(cache_key);
-  if (cached.has_value()) {
-    return cached;
-  }
-
   // Read by entity_capabilities, on this thread, while this document is built.
   struct PeerQueryScope {
     explicit PeerQueryScope(const std::string & auth) {
       tl_peer_auth_header = &auth;
-      tl_asked_a_peer = false;
+      tl_types = {};
     }
     ~PeerQueryScope() {
       tl_peer_auth_header = nullptr;
+      tl_types = {};
     }
     PeerQueryScope(const PeerQueryScope &) = delete;
     PeerQueryScope & operator=(const PeerQueryScope &) = delete;
@@ -174,12 +173,15 @@ std::optional<std::string> CapabilityGenerator::generate_serialized(const std::s
     PeerQueryScope & operator=(PeerQueryScope &&) = delete;
   } scope(auth_header);
 
+  if (auto cached = lookup_cache(cache_key)) {
+    return cached;
+  }
+
   auto result = generate_impl(base_path);
   if (!result.has_value()) {
     return std::nullopt;
   }
-  if (tl_asked_a_peer) {
-    // Built from a peer's answer, which the cache generation does not track.
+  if (tl_types.skip_cache) {
     return result->dump(2);
   }
 
@@ -306,13 +308,14 @@ std::optional<nlohmann::json> CapabilityGenerator::build_document(const std::str
       if (resolved.category == PathCategory::kSpecificEntity) {
         return generate_specific_entity(resolved, *cache);
       }
-      if (!lists_collection(resolved, *cache)) {
+      dto::ResourceDescriptions peer_items;
+      if (!lists_collection(resolved, *cache, peer_items)) {
         return std::nullopt;
       }
       if (resolved.category == PathCategory::kResourceCollection) {
-        return generate_resource_collection(resolved, *cache);
+        return generate_resource_collection(resolved, *cache, peer_items);
       }
-      return generate_specific_resource(resolved, *cache);
+      return generate_specific_resource(resolved, *cache, peer_items);
     }
 
     case PathCategory::kUnresolved: {
@@ -667,7 +670,7 @@ nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath 
   const auto [prefix, bindings] = entity_template(resolved, true);
   const nlohmann::json served = served_paths();
   const auto type = entity_type_from_keyword(resolved.entity_type);
-  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
+  const auto capabilities = entity_capabilities(type, resolved, cache);
   const auto governed = capability_collections(type);
   return build_subtree_document(
       resolved.entity_id,
@@ -679,14 +682,15 @@ nlohmann::json CapabilityGenerator::generate_specific_entity(const ResolvedPath 
 // -----------------------------------------------------------------------------
 
 nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedPath & resolved,
-                                                                 const ThreadSafeEntityCache & cache) const {
+                                                                 const ThreadSafeEntityCache & cache,
+                                                                 const dto::ResourceDescriptions & peer_items) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   prefix += "/" + resolved.resource_collection;
 
   const nlohmann::json served = served_paths();
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path, cache);
+  add_cache_derived_items(paths, resolved, entity_path, cache, peer_items);
 
   return build_subtree_document(resolved.entity_id + "/" + resolved.resource_collection, paths);
 }
@@ -695,8 +699,9 @@ nlohmann::json CapabilityGenerator::generate_resource_collection(const ResolvedP
 // Specific resource spec (e.g., /apps/my_app/data/temperature)
 // -----------------------------------------------------------------------------
 
-nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved,
-                                                               const ThreadSafeEntityCache & cache) const {
+std::optional<nlohmann::json>
+CapabilityGenerator::generate_specific_resource(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache,
+                                                const dto::ResourceDescriptions & peer_items) const {
   auto [prefix, bindings] = entity_template(resolved, true);
   const std::string entity_path = concrete_path(prefix, bindings);
   const std::string collection_prefix = prefix + "/" + resolved.resource_collection;
@@ -717,7 +722,9 @@ nlohmann::json CapabilityGenerator::generate_specific_resource(const ResolvedPat
   }
 
   auto paths = project(served, prefix, bindings);
-  add_cache_derived_items(paths, resolved, entity_path, cache);
+  if (!add_cache_derived_items(paths, resolved, entity_path, cache, peer_items)) {
+    return std::nullopt;
+  }
 
   return build_subtree_document(resolved.resource_id, paths);
 }
@@ -828,9 +835,9 @@ bool CapabilityGenerator::adopt_projected_framework(nlohmann::json & item, const
   return true;
 }
 
-void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
-                                                  const std::string & entity_path,
-                                                  const ThreadSafeEntityCache & cache) const {
+bool CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const ResolvedPath & resolved,
+                                                  const std::string & entity_path, const ThreadSafeEntityCache & cache,
+                                                  const dto::ResourceDescriptions & peer_items) const {
   const std::string collection_path = entity_path + "/" + resolved.resource_collection;
   const PathBuilder path_builder(schema_builder_);
   const bool one_item = !resolved.resource_id.empty();
@@ -858,7 +865,7 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   const std::string sibling_key = one_item ? collection_path + "/" + resolved.resource_id
                                            : collection_path + "/{" + item_parameter.value_or("") + "}";
   if (!one_item && !item_parameter.has_value()) {
-    return;  // No templated item route to inherit from; nothing here can be honest.
+    return true;  // No templated item route to inherit from; nothing here can be honest.
   }
 
   // A resource id reaches here with its leading `/` already stripped by
@@ -889,46 +896,147 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   // which is a truthful account of what the gateway will do with the request.
   // Only a resource the cache *does* know gains anything, and what it gains is
   // the ROS type.
+  const auto type = entity_type_from_keyword(resolved.entity_type);
+  const auto & schemas = *ctx_.services().type_schemas();
+  const auto entity = ctx_.get_entity_info(resolved.entity_id, type, cache);
+  const bool local_ros = !entity.is_remote && !entity.is_plugin;
   if (resolved.resource_collection == "data") {
-    auto data = cache.get_entity_data(entity_type_from_keyword(resolved.entity_type), resolved.entity_id);
+    if (peer_items.topics) {
+      for (const auto & item : *peer_items.topics) {
+        const auto key = one_item ? sibling_key : collection_path + "/" + *item.topic;
+        // Keep the owner's generic DataWriteRequest. A local package with
+        // the same name need not match the interface installed on the peer.
+        emit(key, path_builder.build_data_item(entity_path, TopicData{*item.topic, {}, item.direction.value_or("")}));
+      }
+      return true;
+    }
+    auto data = cache.get_entity_data(type, resolved.entity_id);
+    if (local_ros && data.hidden_by_owner()) {
+      return false;
+    }
+    const auto requested = http::parse_member_qualified_id(resolved.resource_id, data.is_aggregated);
+    if (local_ros) {
+      for (const auto & [name, route] : data.peer_changes.bare_topics) {
+        if (route.area_peer.empty() || (one_item && (requested.has_member || !names_match(name, requested.item_id)))) {
+          continue;
+        }
+        emit(one_item ? sibling_key : collection_path + "/" + name,
+             path_builder.build_data_item(entity_path, TopicData{name, {}, route.direction}));
+        if (one_item) {
+          return true;
+        }
+      }
+      for (const auto & [member, topics] : data.peer_changes.additional_topics) {
+        for (const auto & [name, direction] : topics) {
+          if (one_item && !requested.has_member && names_match(name, requested.item_id)) {
+            const auto owners = handlers::topic_owners(data, name);
+            if (!owners.local && owners.multiple_peers) {
+              return false;
+            }
+          }
+          // A role override on a declared topic changes the methods of
+          // the existing route below, not the set of listed paths.
+          const auto declared = data.member_directions.find(member);
+          if (!one_item && (data.peer_changes.listed_in_bare_topic(name, member) ||
+                            (declared != data.member_directions.end() && declared->second.count(name)))) {
+            continue;
+          }
+          if (one_item &&
+              (!requested.has_member || requested.member_id != member || !names_match(name, requested.item_id))) {
+            continue;
+          }
+          emit(one_item ? sibling_key : collection_path + "/" + http::make_member_qualified_id(member, name),
+               path_builder.build_data_item(entity_path, TopicData{name, {}, direction}));
+          if (one_item) {
+            return true;
+          }
+        }
+      }
+    }
     for (const auto & topic : data.topics) {
+      if (one_item && !names_match(topic.name, requested.item_id)) {
+        continue;
+      }
+      if (local_ros) {
+        const auto owners = handlers::topic_owners(data, topic.name);
+        if ((!owners.local && owners.peers.empty()) ||
+            (one_item && requested.has_member &&
+             data.peer_changes.excludes({SovdEntityType::APP, requested.member_id}, topic.name))) {
+          if (one_item) {
+            return false;
+          }
+          continue;
+        }
+        const auto emit_peer = [&](const std::string & peer) {
+          const auto direction = handlers::member_topic_direction(data, peer, topic.name);
+          if (!direction.empty() || data.peer_changes.bare_topics.count(topic.name)) {
+            emit(one_item ? sibling_key : collection_path + "/" + http::make_member_qualified_id(peer, topic.name),
+                 path_builder.build_data_item(entity_path, TopicData{topic.name, {}, direction}));
+          }
+        };
+        // A qualified peer document is independent of the local copy, even
+        // when the local installation is broken and a probe would throw.
+        if (one_item && requested.has_member &&
+            std::find(owners.peers.begin(), owners.peers.end(), requested.member_id) != owners.peers.end()) {
+          emit_peer(requested.member_id);
+          continue;
+        }
+        if (!one_item && (owners.local || owners.multiple_peers)) {
+          for (const auto & peer : owners.peers) {
+            emit_peer(peer);
+          }
+        }
+        if ((!owners.local && owners.multiple_peers) ||
+            (owners.local && !tl_types.available(schemas, cache.get_topic_type(topic.name)))) {
+          tl_types.skip_cache = true;
+          if (one_item) {
+            return false;
+          }
+          continue;
+        }
+        if (one_item && requested.has_member) {
+          const auto direction = handlers::member_topic_direction(data, requested.member_id, topic.name);
+          if (!direction.empty()) {
+            emit(sibling_key, path_builder.build_data_item(entity_path, TopicData{topic.name, topic.type, direction}));
+          }
+          continue;
+        }
+      }
       if (one_item && !names_match(topic.name, resolved.resource_id)) {
         continue;
       }
       emit(one_item ? sibling_key : collection_path + "/" + topic.name,
-           path_builder.build_data_item(entity_path, topic));
+           path_builder.build_data_item(entity_path, TopicData{topic.name, topic.type, data.bare_direction(topic)}));
     }
-    return;
+    return true;
   }
 
   if (resolved.resource_collection != "operations") {
-    return;
+    return true;
+  }
+
+  // For a routed entity the owner has already resolved and filtered the IDs.
+  // Keep the locally projected routes, permissions and response envelopes.
+  if (peer_items.operations) {
+    for (const auto & op : *peer_items.operations) {
+      const auto key = one_item ? sibling_key : collection_path + "/" + op.id;
+      if (op.asynchronous) {
+        emit(key, path_builder.build_operation_item(entity_path, ActionInfo{op.name, {}, op.type, std::nullopt}));
+      } else {
+        emit(key, path_builder.build_operation_item(entity_path, ServiceInfo{op.name, {}, op.type, std::nullopt}));
+      }
+    }
+    return true;
   }
 
   // Operations aggregate upward: an app owns its services directly, while a
   // component, area or function collects the ones its apps expose. Looked up by
   // the route's type: an App sharing the id of the documented entity is
   // another entity.
-  AggregatedOperations ops;
-  switch (entity_type_from_keyword(resolved.entity_type)) {
-    case SovdEntityType::APP:
-      ops = cache.get_app_operations(resolved.entity_id);
-      break;
-    case SovdEntityType::COMPONENT:
-      ops = cache.get_component_operations(resolved.entity_id);
-      break;
-    case SovdEntityType::AREA:
-      ops = cache.get_area_operations(resolved.entity_id);
-      break;
-    case SovdEntityType::FUNCTION:
-      ops = cache.get_function_operations(resolved.entity_id);
-      break;
-    case SovdEntityType::SERVER:
-    case SovdEntityType::UNKNOWN:
-    default:
-      break;
+  auto ops = AggregationService(&cache).get_operations(type, resolved.entity_id);
+  if (local_ros && ops.hidden_by_owner()) {
+    return false;
   }
-
   // The id documented for an item has to be the id the collection emits, or the
   // document describes a request the gateway then refuses. `operation_item_ids`
   // is the one place that rule lives, so this producer and the collection
@@ -944,26 +1052,46 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
 
   // Consumed in the order `operation_item_ids` filled it: services, then
   // actions, each once per owner, matching the two loops below.
+  bool unavailable = false;
+  std::size_t matched = 0;
+  if (one_item) {
+    http::visit_new_providers(ops, requested, [&](const auto &, const auto &) {
+      ++matched;
+    });
+  }
   const auto emit_operation = [&](const auto & op, OperationKind kind) {
     const std::size_t copies = std::max<std::size_t>(1u, ops.owners_of(kind, op.full_path).size());
     for (std::size_t copy = 0; copy < copies; ++copy) {
       const std::string & item_id = item_ids.ids[next_index];
       const MemberRef & owner = item_ids.owners[next_index];
       ++next_index;
-      if (one_item &&
-          !(names_match(op.name, requested.item_id) && (!requested.has_member || owner.id == requested.member_id))) {
+      if (one_item && !(http::operation_item_id_names(op.name, op.full_path, requested.item_id) &&
+                        (!requested.has_member || owner.id == requested.member_id))) {
         continue;
       }
       // An id that names two operations answers 400, and the second write would
       // silently replace the first, so no concrete item is published for it.
-      if (item_ids.ambiguous(item_id)) {
+      if (item_ids.ambiguous(item_id) || ops.peer_changes.excludes(owner, op.full_path) ||
+          (one_item && ++matched > 1)) {
+        unavailable = true;
+        continue;
+      }
+      if (one_item && requested.item_id == op.name && ops.peer_requires_path(owner, op.full_path)) {
+        unavailable = true;
+        continue;
+      }
+      const auto owned = ops.for_owner(kind, op, owner);
+      if (local_ros && !handlers::member_is_peer_contributed(cache, owner) &&
+          !tl_types.available(schemas, owned.type, TypeUse::Operation)) {
+        unavailable = true;
+        tl_types.skip_cache = true;
         continue;
       }
       std::string key = one_item ? sibling_key : collection_path;
       if (!one_item) {
         key.append("/").append(item_id);
       }
-      emit(key, path_builder.build_operation_item(entity_path, op));
+      emit(key, path_builder.build_operation_item(entity_path, owned));
     }
   };
   for (const auto & svc : ops.services) {
@@ -972,6 +1100,7 @@ void CapabilityGenerator::add_cache_derived_items(nlohmann::json & paths, const 
   for (const auto & action : ops.actions) {
     emit_operation(action, OperationKind::ACTION);
   }
+  return !one_item || !unavailable;
 }
 
 // -----------------------------------------------------------------------------
@@ -1078,29 +1207,39 @@ nlohmann::json CapabilityGenerator::generate_plugin_docs(const std::string & pat
 // Entity hierarchy validation
 // -----------------------------------------------------------------------------
 
-bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache) const {
+bool CapabilityGenerator::lists_collection(const ResolvedPath & resolved, const ThreadSafeEntityCache & cache,
+                                           dto::ResourceDescriptions & peer_items) const {
   const auto type = entity_type_from_keyword(resolved.entity_type);
   const auto governed = capability_collections(type);
   if (std::find(governed.begin(), governed.end(), resolved.resource_collection) == governed.end()) {
     return true;
   }
-  const auto capabilities = entity_capabilities(type, resolved.entity_id, cache);
+  const auto capabilities = entity_capabilities(
+      type, resolved, cache,
+      (resolved.resource_collection == "operations" || resolved.resource_collection == "data") ? &peer_items : nullptr);
   return handlers::has_capability(capabilities, resolved.resource_collection);
 }
 
-std::vector<dto::EntityCapability> CapabilityGenerator::entity_capabilities(SovdEntityType type, const std::string & id,
-                                                                            const ThreadSafeEntityCache & cache) const {
-  auto capabilities = handlers::served_capabilities(type, id, ctx_, cache);
+std::vector<dto::EntityCapability>
+CapabilityGenerator::entity_capabilities(SovdEntityType type, const ResolvedPath & resolved,
+                                         const ThreadSafeEntityCache & cache,
+                                         dto::ResourceDescriptions * peer_items) const {
+  const auto & id = resolved.entity_id;
   const auto entity = ctx_.get_entity_info(id, type, cache);
+  const auto on_peer =
+      entity.is_remote
+          ? ctx_.peer_capability_names(entity, tl_peer_auth_header != nullptr ? *tl_peer_auth_header : std::string{},
+                                       peer_items, resolved.resource_id, resolved.resource_collection)
+          : std::nullopt;
+  auto capabilities = handlers::served_capabilities(type, id, ctx_, cache, &tl_types, resolved.resource_collection,
+                                                    !resolved.resource_id.empty(), on_peer ? &*on_peer : nullptr);
   if (!entity.is_remote) {
     return capabilities;
   }
-  tl_asked_a_peer = true;
+  tl_types.skip_cache = true;
   // A request for one of its resources is forwarded to the peer, so a resource
   // is served only when both gateways serve it. When the peer does not answer,
   // this gateway's own list is kept.
-  const auto on_peer =
-      ctx_.peer_capability_names(entity, tl_peer_auth_header != nullptr ? *tl_peer_auth_header : std::string{});
   if (on_peer.has_value()) {
     capabilities.erase(std::remove_if(capabilities.begin(), capabilities.end(),
                                       [&on_peer](const dto::EntityCapability & cap) {
@@ -1304,16 +1443,34 @@ std::pair<std::string, uint64_t> CapabilityGenerator::get_cache_key(const std::s
 
 std::optional<std::string> CapabilityGenerator::lookup_cache(const std::string & key) const {
   std::shared_lock lock(cache_mutex_);
-  auto it = spec_cache_.find(key);
-  if (it != spec_cache_.end()) {
-    return it->second;
+  const auto it = spec_cache_.find(key);
+  if (it == spec_cache_.end()) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  if (it->second.required.empty()) {
+    return it->second.text;
+  }
+  // Release the cache lock before consulting the package index or plugins.
+  auto entry = it->second;
+  lock.unlock();
+  const auto * schemas = ctx_.services().type_schemas();
+  for (auto type = entry.required.begin(); type != entry.required.end(); ++type) {
+    if (!schemas || !schemas->type_available(type->first, type->second)) {
+      // Reuse the successful prefix during regeneration without allocating
+      // a second dependency set on a cache hit. Retry the missing type.
+      tl_types.required.insert(entry.required.begin(), type);
+      return std::nullopt;
+    }
+  }
+  return std::move(entry.text);
 }
 
 void CapabilityGenerator::store_cache(const std::string & key, uint64_t generation,
                                       const std::string & document) const {
-  const size_t entry_bytes = key.size() + document.size();
+  size_t entry_bytes = key.size() + document.size();
+  for (const auto & type : tl_types.required) {
+    entry_bytes += sizeof(type) + type.first.size();
+  }
   // A document that cannot fit the budget by itself is served but not cached;
   // storing it would put the cache over its bound for as long as it is held.
   if (entry_bytes > bounds_.max_bytes) {
@@ -1335,16 +1492,13 @@ void CapabilityGenerator::store_cache(const std::string & key, uint64_t generati
   // next generation change.
   auto it = spec_cache_.find(key);
   if (it != spec_cache_.end()) {
-    cache_bytes_ -= it->first.size() + it->second.size();
-    it->second = document;
-    cache_bytes_ += entry_bytes;
-    return;
+    cache_bytes_ -= it->second.bytes;
+    spec_cache_.erase(it);
   }
-
   if (spec_cache_.size() >= bounds_.max_entries || cache_bytes_ + entry_bytes > bounds_.max_bytes) {
     clear_cache_locked();  // Simple eviction: clear all when full
   }
-  spec_cache_.emplace(key, document);
+  spec_cache_.emplace(key, CachedDocument{document, {tl_types.required.begin(), tl_types.required.end()}, entry_bytes});
   cache_bytes_ += entry_bytes;
 }
 

@@ -110,6 +110,8 @@ struct OperationItemIds {
   std::vector<MemberRef> owners;
   /// How many operations each id names.
   std::map<std::string, std::size_t> counts;
+  /// Declared providers before filtering, including members missing from a live fan-out.
+  std::map<std::string, std::size_t> short_name_counts;
 
   /// True when `id` names more than one operation, so nothing can be served
   /// under it.
@@ -127,20 +129,24 @@ inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
     }
     return owners;
   };
-  std::map<std::string, std::size_t> short_name_counts;
+  OperationItemIds result;
   for (const auto & svc : ops.services) {
-    short_name_counts[svc.name] += owners_or_none(OperationKind::SERVICE, svc.full_path).size();
+    result.short_name_counts[svc.name] += owners_or_none(OperationKind::SERVICE, svc.full_path).size();
   }
   for (const auto & act : ops.actions) {
-    short_name_counts[act.name] += owners_or_none(OperationKind::ACTION, act.full_path).size();
+    result.short_name_counts[act.name] += owners_or_none(OperationKind::ACTION, act.full_path).size();
+  }
+  for (const auto & [name, providers] : ops.peer_changes.shared_operations) {
+    result.short_name_counts[name] += providers.size();
   }
   const auto addressed_by_path = operation_paths_addressed_by_path(ops);
 
-  OperationItemIds result;
   const auto add = [&](OperationKind kind, const std::string & name, const std::string & full_path) {
     for (const auto & member : owners_or_none(kind, full_path)) {
-      std::string id = operation_item_half(name, full_path, addressed_by_path);
-      if (short_name_counts[name] >= 2u && !member.id.empty()) {
+      const bool by_path = ops.peer_requires_path(member, full_path);
+      std::string id = by_path ? path_item_id(full_path) : operation_item_half(name, full_path, addressed_by_path);
+      // A standalone component records itself as owner, but accepts no member prefix.
+      if (ops.is_aggregated && !member.id.empty() && (result.short_name_counts.at(name) >= 2u || by_path)) {
         id = make_member_qualified_id(member.id, id);
       }
       result.ids.push_back(std::move(id));
@@ -161,12 +167,31 @@ inline OperationItemIds operation_item_ids(const AggregatedOperations & ops) {
 
 /// True when `item_id` addresses this operation.
 ///
-/// Two forms, both exact: the short name, and the ROS path without its leading
-/// slash. A short name never contains a slash, so neither form can be read as
-/// the other.
+/// Two forms, both exact: the short name and the path item ID. The latter
+/// always contains a slash, including for a service in the root namespace.
 inline bool operation_item_id_names(const std::string & name, const std::string & full_path,
                                     const std::string & item_id) {
   return item_id == name || item_id == path_item_id(full_path);
+}
+
+/// A provider that appeared after discovery can collide with a declared
+/// short name or path. It cannot change a different member's qualified id.
+template <class Visitor>
+void visit_new_providers(const AggregatedOperations & ops, const MemberQualifiedId & requested, Visitor visit) {
+  if (requested.has_member || ops.peer_changes.shared_operations.empty()) {
+    return;
+  }
+  const auto & id = requested.item_id;
+  const auto slash = id.rfind('/');
+  const auto name = slash == std::string::npos ? id : id.substr(slash + 1);
+  const auto providers = ops.peer_changes.shared_operations.find(name);
+  if (providers != ops.peer_changes.shared_operations.end()) {
+    for (const auto & [qualified, path] : providers->second) {
+      if (operation_item_id_names(name, path, id)) {
+        visit(qualified, path);
+      }
+    }
+  }
 }
 
 }  // namespace http

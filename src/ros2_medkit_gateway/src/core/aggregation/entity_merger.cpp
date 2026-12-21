@@ -527,6 +527,8 @@ std::vector<Component> EntityMerger::merge_components(const std::vector<Componen
       // one routed to a peer this refresh found silent is marked unreachable
       // (AggregationManager, stamp_routes).
       merged.available = remote_comp.available;
+      merged.peer_serves_data = remote_comp.peer_serves_data;
+      merged.peer_serves_operations = remote_comp.peer_serves_operations;
       continue;
     }
 

@@ -90,15 +90,16 @@ inline std::string make_member_qualified_id(const std::string & member_id, const
  * member half cannot tell those apart - it is the same member - while the path
  * can, because a ROS graph holds each path once.
  *
- * The leading slash is dropped so the id reads as the sequence of segments the
- * router carries, which is the form `/data` already uses for a topic. A short
- * name never contains a slash, so a path item half can never be read as one.
+ * Drop the leading slash on a nested path. Keep it on a root path so that
+ * `/reset` still names exactly one operation when `reset` is ambiguous.
  *
  * Splitting a member-qualified id still happens at the first colon: a ROS path
  * carries no colon, so the member half stays the part before it.
  */
 inline std::string path_item_id(const std::string & full_path) {
-  return (!full_path.empty() && full_path.front() == '/') ? full_path.substr(1) : full_path;
+  return (!full_path.empty() && full_path.front() == '/' && full_path.find('/', 1) != std::string::npos)
+             ? full_path.substr(1)
+             : full_path;
 }
 
 /**

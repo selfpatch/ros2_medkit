@@ -34,6 +34,7 @@
 #include "ros2_medkit_gateway/dto/entities.hpp"
 #include "ros2_medkit_gateway/dto/json_writer.hpp"
 #include "ros2_medkit_gateway/gateway_node.hpp"
+#include "ros2_medkit_gateway/http/handlers/served_capabilities.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 #include "typed_test_fixture.hpp"
 
@@ -536,6 +537,238 @@ TEST_F(DiscoveryHandlersFixtureTest, GetComponentReturnsRelationshipsAndCapabili
   EXPECT_EQ(body["hosts"], "/api/v1/components/main_ecu/hosts");
   EXPECT_EQ(body["depends-on"], "/api/v1/components/main_ecu/depends-on");
   EXPECT_EQ(body["_links"]["area"], "/api/v1/areas/vehicle");
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, PeerDirectionsBelongToTheAggregatedSnapshot) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  App local;
+  local.id = "local";
+  App peer;
+  peer.id = "sensor";
+  peer.source = "peer:owner";
+  peer.topics.publishes = {"/p0"};
+  for (int i = 0; i < 1000; ++i) {
+    local.topics.publishes.push_back("/p" + std::to_string(i));
+  }
+  peer.topics.subscribes = local.topics.publishes;
+  Function function;
+  function.id = "monitor";
+  function.hosts = {local.id, peer.id};
+  cache.update_all({}, {}, {local, peer}, {function});
+  const auto data = cache.get_entity_data(SovdEntityType::FUNCTION, function.id);
+  cache.update_all({}, {}, {}, {});
+  ASSERT_EQ(data.member_directions.size(), 2u);
+  ASSERT_EQ(data.member_directions.at(peer.id).size(), 1000u);
+  ASSERT_EQ(data.member_directions.at(local.id).size(), 1000u);
+  for (const auto & topic : local.topics.publishes) {
+    const auto owners = handlers::topic_owners(data, topic);
+    EXPECT_TRUE(owners.local);
+    EXPECT_EQ(owners.peers, std::vector<std::string>{peer.id});
+    EXPECT_EQ(handlers::member_topic_direction(data, peer.id, topic), topic == "/p0" ? "both" : "subscribe");
+  }
+  EXPECT_TRUE(handlers::member_topic_direction(data, peer.id, "/missing").empty());
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, SharedNextHopDoesNotMergeForwardedTopicsIntoThePeersGraph) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  App publisher;
+  publisher.id = "sensor";
+  publisher.source = "peer:middle";
+  publisher.topics.publishes = {"/alarm"};
+  App subscriber;
+  subscriber.id = "monitor";
+  subscriber.source = publisher.source;
+  subscriber.declared_source = "peer:leaf";
+  subscriber.topics.subscribes = {"/alarm", "/unique"};
+  Function group;
+  group.id = "status";
+  group.hosts = {publisher.id, subscriber.id};
+  cache.update_all({}, {}, {publisher, subscriber}, {group});
+  const auto data = cache.get_function_data(group.id);
+  const auto shared = handlers::topic_owners(data, "/alarm");
+  EXPECT_FALSE(shared.local);
+  EXPECT_TRUE(shared.multiple_peers);
+  EXPECT_EQ(shared.peers.size(), 2u);
+  EXPECT_EQ(handlers::member_topic_direction(data, publisher.id, "/alarm"), "publish");
+  EXPECT_EQ(handlers::member_topic_direction(data, subscriber.id, "/alarm"), "subscribe");
+  EXPECT_FALSE(handlers::topic_owners(data, "/unique").multiple_peers);
+
+  publisher.declared_source = subscriber.declared_source;
+  cache.update_all({}, {}, {publisher, subscriber}, {group});
+  EXPECT_FALSE(handlers::topic_owners(cache.get_function_data(group.id), "/alarm").multiple_peers);
+  subscriber.declared_source = "peer:another_leaf";
+  cache.update_all({}, {}, {publisher, subscriber}, {group});
+  EXPECT_TRUE(handlers::topic_owners(cache.get_function_data(group.id), "/alarm").multiple_peers);
+  subscriber.declared_source = "manifest";
+  publisher.declared_source = "runtime";
+  cache.update_all({}, {}, {publisher, subscriber}, {group});
+  EXPECT_FALSE(handlers::topic_owners(cache.get_function_data(group.id), "/alarm").multiple_peers);
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, NewPeerTopicsDoNotFallThroughToTheLocalGraph) {
+  using namespace ros2_medkit_gateway;
+  AggregatedData data;
+  data.peer_sources["sensor"] = "peer:first";
+  data.area_component_peers["ecu"] = "second";
+  data.peer_changes.additional_topics["sensor"]["/alarm"] = "publish";
+  const auto single = handlers::topic_owners(data, "/alarm");
+  EXPECT_FALSE(single.local);
+  EXPECT_FALSE(single.multiple_peers);
+  EXPECT_EQ(single.peers, std::vector<std::string>{"sensor"});
+  data.peer_changes.additional_topics["ecu"]["/alarm"] = "subscribe";
+  const auto shared = handlers::topic_owners(data, "/alarm");
+  EXPECT_FALSE(shared.local);
+  EXPECT_TRUE(shared.multiple_peers);
+  EXPECT_EQ(shared.peers.size(), 2u);
+  EXPECT_TRUE(handlers::topic_owners(data, "/unknown").local);
+  data.owners_by_topic["/alarm"] = {"sensor"};
+  data.peer_changes.additional_topics.erase("sensor");
+  const auto staggered = handlers::topic_owners(data, "/alarm");
+  EXPECT_FALSE(staggered.local);
+  EXPECT_TRUE(staggered.multiple_peers);
+  EXPECT_EQ(staggered.peers, (std::vector<std::string>{"sensor", "ecu"}));
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, WithdrawingOnlyReaderRemovesWriteMethodFromSharedTopic) {
+  using namespace ros2_medkit_gateway;
+  AggregatedData data;
+  const TopicData topic{"/alarm", "std_msgs/msg/Bool", "both"};
+  data.record_member_direction("sensor", topic.name, "publish");
+  data.record_member_direction("monitor", topic.name, "subscribe");
+  data.record_member_direction("backup", topic.name, "publish");
+  EXPECT_EQ(handlers::remaining_topic_direction(data, {"sensor", "monitor"}, topic.name), "both");
+  EXPECT_EQ(handlers::remaining_topic_direction(data, {"sensor", "backup"}, topic.name), "publish");
+  EXPECT_EQ(handlers::remaining_topic_direction(data, {"monitor"}, topic.name), "subscribe");
+  data.peer_changes.additional_topics["backup"][topic.name] = "subscribe";
+  EXPECT_EQ(handlers::remaining_topic_direction(data, {"sensor", "backup"}, topic.name), "both");
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, JoinedPeerCannotGiveTheOriginalPublisherAWriteMethod) {
+  using namespace ros2_medkit_gateway;
+  AggregatedData data;
+  const TopicData topic{"/alarm", "std_msgs/msg/Bool", "publish"};
+  data.peer_sources["sensor"] = "peer:owner";
+  data.member_directions["sensor"][topic.name] = topic.direction;
+  data.owners_by_topic[topic.name] = {"sensor"};
+  data.peer_changes.bare_topics[topic.name] = {"both", {"sensor", "monitor"}, true};
+
+  const auto owners = handlers::topic_owners(data, topic.name);
+  EXPECT_FALSE(owners.local);
+  EXPECT_EQ(owners.peers, (std::vector<std::string>{"sensor", "monitor"}));
+  EXPECT_EQ(data.bare_direction(topic), "both");
+  EXPECT_EQ(handlers::member_topic_direction(data, "sensor", topic.name), "publish");
+  EXPECT_TRUE(handlers::member_topic_direction(data, "monitor", topic.name).empty());
+  // A peer can change one member's role while the merged role stays "both".
+  data.member_directions["sensor"][topic.name] = "subscribe";
+  data.peer_changes.additional_topics["sensor"][topic.name] = "publish";
+  data.member_directions["monitor"][topic.name] = "subscribe";
+  EXPECT_EQ(handlers::member_topic_direction(data, "sensor", topic.name), "publish");
+  EXPECT_EQ(handlers::member_topic_direction(data, "monitor", topic.name), "subscribe");
+  EXPECT_EQ(data.bare_direction(topic), "both");
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, OnlyRoutedComponentsInheritPeerCollectionLinks) {
+  using ros2_medkit_gateway::SovdEntityType;
+  using ros2_medkit_gateway::handlers::has_capability;
+  using ros2_medkit_gateway::handlers::served_capabilities;
+  ThreadSafeEntityCache cache;
+  ros2_medkit_gateway::Component comp;
+  comp.id = "shared";
+  comp.contributors = {"local", "peer:owner"};
+  comp.routed_to = "owner";
+  comp.topics.publishes = {"/reading"};
+  comp.services = {ros2_medkit_gateway::ServiceInfo{"reset", "/reset", "absent_pkg/srv/Reset", std::nullopt}};
+  const auto capabilities = [&]() {
+    cache.update_all({}, {comp}, {}, {});
+    cache.update_topic_types({{"/reading", "absent_pkg/msg/Reading"}});
+    return served_capabilities(SovdEntityType::COMPONENT, comp.id, *ctx_, cache);
+  };
+
+  // An older peer may supply no capability list at all. The aggregator's
+  // inability to load its own types says nothing about the owner's types.
+  auto caps = capabilities();
+  EXPECT_TRUE(has_capability(caps, "data"));
+  EXPECT_TRUE(has_capability(caps, "operations"));
+
+  comp.topics.publishes.clear();
+  comp.peer_serves_data = false;
+  comp.peer_serves_operations = true;
+  caps = capabilities();
+  EXPECT_FALSE(has_capability(caps, "data"));
+  EXPECT_TRUE(has_capability(caps, "operations"));
+
+  // OpenAPI has a more recent response from the serving gateway.
+  const std::vector<std::string> live{"data"};
+  caps = served_capabilities(SovdEntityType::COMPONENT, comp.id, *ctx_, cache, nullptr, {}, false, &live);
+  EXPECT_TRUE(has_capability(caps, "data"));
+  EXPECT_FALSE(has_capability(caps, "operations"));
+
+  // Hierarchical parents are served here, regardless of the peer's links.
+  comp.routed_to.clear();
+  caps = capabilities();
+  EXPECT_TRUE(has_capability(caps, "data"));
+  EXPECT_FALSE(has_capability(caps, "operations"));
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, LocallyServedPeerParentHonorsTheLastCompleteWithdrawal) {
+  using namespace ros2_medkit_gateway;
+  ThreadSafeEntityCache cache;
+  Component parent;
+  parent.id = "parent";
+  parent.source = "peer:owner";
+  Component child;
+  child.id = "child";
+  child.parent_component_id = parent.id;
+  App app;
+  app.source = parent.source;
+  app.id = "sensor";
+  app.component_id = parent.id;
+  app.topics.publishes = {"/alarm"};
+  app.services = {{"reset", "/reset", "peer_only/srv/Reset", std::nullopt}};
+  const auto merge = std::make_shared<PeerIdIndex>();
+  cache.update_all({}, {parent, child}, {app}, {}, {}, merge);
+  const MemberRef target{SovdEntityType::COMPONENT, parent.id};
+  const MemberRef owner{SovdEntityType::APP, app.id};
+  const auto check = [&](bool expected) {
+    auto caps = handlers::served_capabilities(target.type, target.id, *ctx_, cache);
+    EXPECT_EQ(handlers::has_capability(caps, "data"), expected);
+    EXPECT_EQ(handlers::has_capability(caps, "operations"), expected);
+  };
+  check(true);
+  auto topics = PeerCollectionChanges::begin();
+  topics.withdrawn[owner].insert("/alarm");
+  auto operations = PeerCollectionChanges::begin();
+  operations.withdrawn[owner].insert("/reset");
+  cache.observe_peer_collection(merge, target, PeerCollection::Data, {{"owner", topics}});
+  cache.observe_peer_collection(merge, target, PeerCollection::Operations, {{"owner", operations}});
+  check(false);
+  for (auto collection : {PeerCollection::Data, PeerCollection::Operations}) {
+    cache.observe_peer_collection(merge, target, collection, {});
+  }
+  check(false);
+  for (auto collection : {PeerCollection::Data, PeerCollection::Operations}) {
+    cache.observe_peer_collection(merge, target, collection, {{"owner", PeerCollectionChanges::begin()}});
+  }
+  check(true);
+
+  // A refresh can remove the filtered paths from discovery entirely.
+  parent.contributors = {parent.source};
+  parent.peer_serves_data = false;
+  parent.peer_serves_operations = false;
+  cache.update_all({}, {parent, child}, {}, {}, {}, std::make_shared<PeerIdIndex>());
+  check(false);
+  cache.update_all({}, {parent, child}, {app}, {}, {}, std::make_shared<PeerIdIndex>());
+  check(true);
+  parent.contributors.push_back("local");
+  cache.update_all({}, {parent, child}, {}, {}, {}, std::make_shared<PeerIdIndex>());
+  check(true);
+  parent.contributors = {parent.source};
+  parent.peer_serves_data.reset();
+  parent.peer_serves_operations.reset();
+  cache.update_all({}, {parent, child}, {}, {}, {}, std::make_shared<PeerIdIndex>());
+  check(true);
 }
 
 // @verifies REQ_INTEROP_005
@@ -1138,6 +1371,133 @@ TEST_F(DiscoveryHandlersFixtureTest, RetainedAreaIsListedAndDescribedAsUnavailab
   auto live = body_json(
       handlers_->get_area(make_typed_request(live_req, "/api/v1/areas/live_zone", R"(/api/v1/areas/([^/]+))")));
   EXPECT_FALSE(live["x-medkit"].contains("available")) << live.dump();
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, PublicEntityDetailRespectsOperationsReadPolicy) {
+  const std::string path = "/api/v1/apps/planner";
+  auto config = ros2_medkit_gateway::AuthConfigBuilder()
+                    .with_enabled(true)
+                    .with_jwt_secret(std::string(48, 'x'))
+                    .with_require_auth_for(ros2_medkit_gateway::AuthRequirement::ALL)
+                    .with_public_routes({"GET " + path})
+                    .build();
+  ros2_medkit_gateway::AuthManager manager(config);
+  ASSERT_FALSE(manager.requires_authentication("GET", path));
+  ASSERT_TRUE(manager.requires_authentication("GET", path + "/operations"));
+  HandlerContext ctx(*suite_node_, cors_, config, tls_, &manager);
+  DiscoveryHandlers handlers(ctx);
+  httplib::Request req;
+  req.headers.emplace("X-Medkit-No-Fan-Out", "1");
+  req.params.emplace("x-medkit-operation-docs", "true");
+  req.params.emplace("x-medkit-operation-id", "reset");
+  auto body = body_json(handlers.get_app(make_typed_request(req, path, R"(/api/v1/apps/([^/]+))")));
+  const auto & ext = body.at("x-medkit");
+  EXPECT_FALSE(ext.contains("operation_descriptions"));
+  EXPECT_FALSE(ext.contains("operation_id_unavailable"));
+  req.params.clear();
+  req.params.emplace("x-medkit-data-docs", "true");
+  req.params.emplace("x-medkit-data-id", "reading");
+  auto detail = body_json(handlers.get_app(make_typed_request(req, path, R"(/api/v1/apps/([^/]+))")));
+  EXPECT_FALSE(detail.at("x-medkit").contains("data_descriptions"));
+  EXPECT_FALSE(detail.at("x-medkit").contains("data_id_unavailable"));
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, PeerDataDocumentsDistinguishHiddenTopicsFromUnknownIds) {
+  ros2_medkit_gateway::App app;
+  app.id = "controller";
+  app.topics.publishes = {"/unavailable", "/working"};
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_apps({app});
+  cache.update_topic_types({{"/unavailable", "absent_pkg/msg/Reading"}, {"/working", "std_msgs/msg/Bool"}});
+  for (const std::string id : {"unavailable", "unknown", "working", ""}) {
+    httplib::Request req;
+    req.headers.emplace("X-Medkit-No-Fan-Out", "1");
+    req.params.emplace("x-medkit-data-docs", "true");
+    if (!id.empty()) {
+      req.params.emplace("x-medkit-data-id", id);
+    }
+    const auto body =
+        body_json(handlers_->get_app(make_typed_request(req, "/api/v1/apps/controller", R"(/api/v1/apps/([^/]+))")));
+    const auto & ext = body.at("x-medkit");
+    EXPECT_FALSE(ext.contains("operation_descriptions"));
+    if (!id.empty()) {
+      EXPECT_EQ(ext.at("data_id_unavailable"), id == "unavailable");
+    }
+    const auto & topics = ext.at("data_descriptions");
+    if (id.empty() || id == "working") {
+      ASSERT_EQ(topics.size(), 1u);
+      EXPECT_EQ(topics.front().at("topic"), "/working");
+      EXPECT_EQ(topics.front().at("direction"), "publish");
+    } else {
+      EXPECT_TRUE(topics.empty());
+    }
+  }
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, PeerDataDocumentsUseTheNamedMembersDirection) {
+  using namespace ros2_medkit_gateway;
+  Component component;
+  component.id = "ecu";
+  App sensor;
+  sensor.id = "sensor";
+  sensor.component_id = component.id;
+  sensor.topics.publishes = {"/reading"};
+  App monitor;
+  monitor.id = "monitor";
+  monitor.component_id = component.id;
+  monitor.topics.subscribes = {"/reading"};
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_all({}, {component}, {sensor, monitor}, {});
+  cache.update_topic_types({{"/reading", "std_msgs/msg/Bool"}});
+  const auto describe = [&](const std::string & id) {
+    httplib::Request req;
+    req.headers.emplace("X-Medkit-No-Fan-Out", "1");
+    req.params.emplace("x-medkit-data-docs", "true");
+    req.params.emplace("x-medkit-data-id", id);
+    const auto body = body_json(
+        handlers_->get_component(make_typed_request(req, "/api/v1/components/ecu", R"(/api/v1/components/([^/]+))")));
+    const auto & ext = body.at("x-medkit");
+    EXPECT_EQ(ext.at("data_id_unavailable"), false);
+    return ext.at("data_descriptions");
+  };
+  EXPECT_EQ(describe("sensor:/reading").at(0).at("direction"), "publish");
+  EXPECT_EQ(describe("monitor:/reading").at(0).at("direction"), "subscribe");
+  EXPECT_EQ(describe("reading").at(0).at("direction"), "both");
+  EXPECT_TRUE(describe("unknown:/reading").empty());
+}
+
+TEST_F(DiscoveryHandlersFixtureTest, AreaAndFunctionReportHiddenOperationsOnlyForPeerDocs) {
+  ros2_medkit_gateway::Area area;
+  area.id = "zone";
+  ros2_medkit_gateway::Component component;
+  component.id = "ecu";
+  component.area = area.id;
+  ros2_medkit_gateway::App app;
+  app.id = "controller";
+  app.component_id = component.id;
+  app.services = {{"reset", "/legacy/reset", "absent_pkg/srv/Reset", std::nullopt},
+                  {"ping", "/ping", "std_srvs/srv/Trigger", std::nullopt}};
+  ros2_medkit_gateway::Function function;
+  function.id = "check";
+  function.hosts = {app.id};
+  auto & cache = const_cast<ThreadSafeEntityCache &>(suite_node_->get_thread_safe_cache());
+  cache.update_all({area}, {component}, {app}, {function});
+
+  for (const std::string id : {"reset", "unknown", "ping"}) {
+    httplib::Request req;
+    req.headers.emplace("X-Medkit-No-Fan-Out", "1");
+    req.params.emplace("x-medkit-operation-docs", "true");
+    req.params.emplace("x-medkit-operation-id", id);
+    auto zone =
+        body_json(handlers_->get_area(make_typed_request(req, "/api/v1/areas/zone", R"(/api/v1/areas/([^/]+))")));
+    auto check = body_json(
+        handlers_->get_function(make_typed_request(req, "/api/v1/functions/check", R"(/api/v1/functions/([^/]+))")));
+    for (const auto & body : {zone, check}) {
+      const auto & ext = body.at("x-medkit");
+      EXPECT_EQ(ext.at("operation_id_unavailable"), id == "reset");
+      EXPECT_EQ(ext.at("operation_descriptions").size(), id == "ping" ? 1u : 0u);
+    }
+  }
 }
 
 // The same for a Function only a silent peer contributes.

@@ -25,6 +25,10 @@
 
 namespace ros2_medkit_gateway::ros2 {
 
+/// Check the package index used by rclcpp and the introspection handles
+/// used by the serializer before starting any ROS work.
+bool has_type_support(const std::string & type_name, TypeUse use);
+
 /// TypeSchemaProvider backed by rosidl type support. Owns the one
 /// TypeIntrospection and JsonSerializer of the gateway.
 class Ros2TypeSchemaProvider : public TypeSchemaProvider {
@@ -36,6 +40,10 @@ class Ros2TypeSchemaProvider : public TypeSchemaProvider {
   Ros2TypeSchemaProvider & operator=(const Ros2TypeSchemaProvider &) = delete;
   Ros2TypeSchemaProvider(Ros2TypeSchemaProvider &&) = delete;
   Ros2TypeSchemaProvider & operator=(Ros2TypeSchemaProvider &&) = delete;
+
+  bool type_available(const std::string & type_name, TypeUse use = TypeUse::Message) const override {
+    return has_type_support(type_name, use);
+  }
 
   std::optional<nlohmann::json> message_schema(const std::string & type_name) override;
   std::optional<nlohmann::json> type_info(const std::string & type_name) override;

@@ -1070,13 +1070,19 @@ Plugins export ``plugin_api_version()`` which must return the gateway's ``PLUGIN
 If the version does not match, the plugin is rejected with a clear error message suggesting
 a rebuild against matching gateway headers.
 
-The current API version is **8**. It is incremented when the ``PluginContext`` vtable changes
+The current API version is **9**. It is incremented when the ``PluginContext`` vtable changes
 or breaking changes are made to ``GatewayPlugin`` or provider interfaces. A change to the layout
 of a type that crosses the plugin boundary, such as the entity models in ``IntrospectionInput`` /
 ``NewEntities``, bumps the version too. A plugin built against the old layout would read those
 types wrongly, so it must be rebuilt even when its source compiles unchanged.
 
-What version 8 changes for a plugin author:
+Version 9 changes the layout of ``App`` and ``Component`` to retain the serving
+gateway's operation IDs and collection availability. Rebuild all external
+plugins against the version 9 headers before starting the updated gateway.
+The loader rejects version 8 binaries. Plugins returning ``PLUGIN_API_VERSION``
+pick up the new version when rebuilt.
+
+Changes introduced in version 8:
 
 - ``ResourceChange`` and ``NotifierFilter`` carry the entity type of a change
   (``SovdEntityType entity_type``), next to its ``entity_id``. An entity id is unique within its

@@ -14,16 +14,23 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
 
+#include <medkit_test/wait_until.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/string.hpp>
 
+#include "ros2_medkit_gateway/core/exceptions.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/data/ros2_topic_data_provider.hpp"
+#include "ros2_medkit_gateway/ros2/ros2_type_schema_provider.hpp"
+#include "ros2_medkit_gateway/ros2/transports/ros2_topic_transport.hpp"
 #include "ros2_medkit_gateway/ros2_common/ros2_subscription_executor.hpp"
 #include "ros2_medkit_serialization/json_serializer.hpp"
 
@@ -92,6 +99,30 @@ class Ros2TopicDataProviderTest : public ::testing::Test {
   std::shared_ptr<ros2_medkit_serialization::JsonSerializer> serializer_;
   std::unique_ptr<Ros2TopicDataProvider> provider_;
 };
+
+TEST_F(Ros2TopicDataProviderTest, GraphFailureIsNotAnAbsentTopic) {
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("isolated_graph", rclcpp::NodeOptions().context(context));
+  auto executor = std::make_shared<Ros2SubscriptionExecutor>(node);
+  Ros2TopicDataProvider provider(executor, serializer_);
+  auto absent = provider.sample("/missing_graph_topic", 10ms);
+  ASSERT_TRUE(absent.has_value());
+  EXPECT_FALSE(absent->has_data);
+  TopicDataProvider & graph = provider;
+  const auto missing = graph.lookup_topic_info("/missing_graph_topic");
+  ASSERT_TRUE(missing.has_value());
+  EXPECT_FALSE(missing->has_value());
+
+  context->shutdown("test graph lookup failure");
+  auto failed = provider.sample("/missing_graph_topic", 10ms);
+  ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ(failed.error().http_status, 503);
+  EXPECT_FALSE(provider.get_topic_info("/missing_graph_topic").has_value());
+  const auto lookup = graph.lookup_topic_info("/missing_graph_topic");
+  ASSERT_FALSE(lookup.has_value());
+  EXPECT_EQ(lookup.error().http_status, 503);
+}
 
 TEST_F(Ros2TopicDataProviderTest, RejectsNullExecutor) {
   EXPECT_THROW(Ros2TopicDataProvider(nullptr, serializer_), std::invalid_argument);
@@ -237,6 +268,360 @@ TEST_F(Ros2TopicDataProviderTest, SampleHitReturnsDataAfterPublish) {
   EXPECT_GE(s.pool_size, 1u);
   EXPECT_GE(s.pool_misses, 1u);
   EXPECT_GE(s.pool_hits, 1u);
+}
+
+TEST_F(Ros2TopicDataProviderTest, ExternalSubscriberOutranksRetainedWritePublisher) {
+  const std::string topic = "/after_write";
+  Ros2TopicDataProvider::Config cfg;
+  cfg.gateway_name = publisher_node_->get_name();
+  cfg.gateway_namespace = publisher_node_->get_namespace();
+  Ros2SubscriptionExecutor::Config config;
+  config.subscription_node_name_suffix = "_after_write";
+  auto exec = std::make_shared<Ros2SubscriptionExecutor>(node_, config);
+  Ros2TopicDataProvider provider(exec, serializer_, cfg);
+  auto retained = publisher_node_->create_publisher<std_msgs::msg::Int32>(topic, 1);
+  // Fast DDS needs a separate participant for a different type on this topic.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("external_reader", rclcpp::NodeOptions().context(context));
+  auto sub =
+      external->create_subscription<std_msgs::msg::String>(topic, 1, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->publisher_count == 0 && info->subscriber_count == 1 && info->type == "std_msgs/msg/String";
+      },
+      5s));
+  auto idle = provider.sample(topic, 50ms);
+  ASSERT_TRUE(idle.has_value());
+  EXPECT_FALSE(idle->has_data);
+  EXPECT_EQ(idle->message_type, "std_msgs/msg/String");
+  EXPECT_EQ(idle->publisher_count, 0u);
+  EXPECT_TRUE(idle->publishers.empty());
+  EXPECT_FALSE(provider.has_publishers(topic));
+  const auto items = provider.discover_all();
+  const auto found = std::find_if(items.begin(), items.end(), [&](const auto & item) {
+    return item.name == topic;
+  });
+  ASSERT_NE(found, items.end());
+  EXPECT_EQ(found->publisher_count, 0u);
+  EXPECT_EQ(found->subscriber_count, 1u);
+}
+
+TEST_F(Ros2TopicDataProviderTest, BestEffortReplacementAfterRetainedWritePublisherDeliversData) {
+  using namespace ros2_medkit_gateway;
+  const std::string topic = "/after_write_live";
+  ros2::Ros2TypeSchemaProvider schemas;
+  auto writes = std::make_shared<ros2::Ros2TopicTransport>(publisher_node_.get(), 0.5, schemas);
+  Ros2TopicDataProvider::Config cfg;
+  cfg.gateway_name = publisher_node_->get_name();
+  cfg.gateway_namespace = publisher_node_->get_namespace();
+  cfg.write_transport = writes;
+  cfg.max_pool_size = 1;
+  Ros2SubscriptionExecutor::Config config;
+  config.subscription_node_name_suffix = "_after_write_live";
+  auto exec = std::make_shared<Ros2SubscriptionExecutor>(node_, config);
+  Ros2TopicDataProvider provider(exec, serializer_, cfg);
+  writes->set_data_provider(&provider);
+  writes->publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->type == "std_msgs/msg/Int32";
+      },
+      5s));
+  // The replacement lives on a separate DDS participant. The cached
+  // reliable writer must neither keep the old type nor dictate the QoS.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("external_writer", rclcpp::NodeOptions().context(context));
+  auto pub = external->create_publisher<std_msgs::msg::String>(topic, rclcpp::SensorDataQoS());
+  std_msgs::msg::String message;
+  message.data = "live";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->type == "std_msgs/msg/String";
+      },
+      5s));
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        pub->publish(message);
+        const auto result = provider.sample(topic, 50ms);
+        // Wait for DDS matching, but never let a later read mask a
+        // subscription creation failure on the first attempt.
+        EXPECT_TRUE(result.has_value());
+        return result && result->has_data && result->data && result->data->at("data") == message.data;
+      },
+      5s));
+  EXPECT_THROW(writes->publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s), InvalidMessageDataException);
+  const std::string side = "/evict_after_write";
+  auto other = external->create_publisher<std_msgs::msg::String>(side, 1);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider.has_publishers(side);
+      },
+      5s));
+  const auto evictions = provider.stats().evictions_total;
+  ASSERT_TRUE(provider.sample(side, 50ms).has_value());
+  ASSERT_GT(provider.stats().evictions_total, evictions);
+  EXPECT_THROW(writes->publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s), InvalidMessageDataException);
+  writes->set_data_provider(nullptr);
+}
+
+TEST_F(Ros2TopicDataProviderTest, ReplacementWriteRetiresIncompatibleReadSubscription) {
+  using namespace ros2_medkit_gateway;
+  const std::string topic = "/write_after_read";
+  ros2::Ros2TypeSchemaProvider schemas;
+  auto writes = std::make_shared<ros2::Ros2TopicTransport>(publisher_node_.get(), 0.5, schemas);
+  Ros2TopicDataProvider::Config cfg;
+  cfg.gateway_name = publisher_node_->get_name();
+  cfg.gateway_namespace = publisher_node_->get_namespace();
+  cfg.write_transport = writes;
+  Ros2SubscriptionExecutor::Config config;
+  config.graph_poll_tick = 60s;
+  config.subscription_node_name_suffix = "_write_after_read";
+  auto exec = std::make_shared<Ros2SubscriptionExecutor>(node_, config);
+  Ros2TopicDataProvider provider(exec, serializer_, cfg);
+  writes->set_data_provider(&provider);
+  writes->publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider.has_publishers(topic);
+      },
+      5s));
+  auto before = provider.sample(topic, 50ms);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_EQ(before->message_type, "std_msgs/msg/Int32");
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("new_target", rclcpp::NodeOptions().context(context));
+  auto sub =
+      external->create_subscription<std_msgs::msg::String>(topic, 1, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->type == "std_msgs/msg/String";
+      },
+      5s));
+  EXPECT_THROW(writes->publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s), InvalidMessageDataException);
+  ASSERT_NO_THROW(writes->publish(topic, "std_msgs/msg/String", {{"data", "new"}}, 1s));
+  std_msgs::msg::String delivered;
+  rclcpp::MessageInfo info;
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        return sub->take(delivered, info);
+      },
+      5s));
+  EXPECT_EQ(delivered.data, "new");
+  writes->set_data_provider(nullptr);
+}
+
+TEST_F(Ros2TopicDataProviderTest, FirstWriteReachesAnExternalSubscriberAfterSampling) {
+  using namespace ros2_medkit_gateway;
+  const std::string topic = "/write_after_sampling";
+  ros2::Ros2TypeSchemaProvider schemas;
+  ros2::Ros2TopicTransport writes(publisher_node_.get(), 0.5, schemas);
+  Ros2TopicDataProvider::Config cfg;
+  cfg.max_pool_size = 1;
+  Ros2TopicDataProvider provider(sub_exec_, serializer_, cfg);
+  writes.set_data_provider(&provider);
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("warm_reader", rclcpp::NodeOptions().context(context));
+  auto publisher = external->create_publisher<std_msgs::msg::String>(topic, 1);
+  auto reader =
+      external->create_subscription<std_msgs::msg::String>(topic, 1, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider.has_publishers(topic);
+      },
+      5s));
+  ASSERT_TRUE(provider.sample(topic, 50ms).has_value());
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        // Discovery is asymmetric. A match on the external publisher
+        // does not mean the gateway can already see its target reader.
+        const auto subscribers = provider.get_topic_subscribers(topic);
+        return publisher->get_subscription_count() == 2 &&
+               std::any_of(subscribers.begin(), subscribers.end(), [](const auto & endpoint) {
+                 return endpoint.node_name == "warm_reader";
+               });
+      },
+      5s));
+  const std::string side = "/evict_while_matching";
+  auto other = external->create_publisher<std_msgs::msg::String>(side, 1);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider.has_publishers(side);
+      },
+      5s));
+  auto first = std::async(std::launch::async, [&] {
+    return writes.publish(topic, "std_msgs/msg/String", {{"data", "first"}}, 1s);
+  });
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return reader->get_publisher_count() == 2;
+      },
+      5s));
+  const auto evictions = provider.stats().evictions_total;
+  ASSERT_TRUE(provider.sample(side, 50ms).has_value());
+  ASSERT_GT(provider.stats().evictions_total, evictions);
+  ASSERT_NO_THROW(first.get());
+  std_msgs::msg::String delivered;
+  rclcpp::MessageInfo info;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return reader->take(delivered, info);
+      },
+      5s));
+  EXPECT_EQ(delivered.data, "first");
+  writes.set_data_provider(nullptr);
+}
+
+TEST_F(Ros2TopicDataProviderTest, VolatileReplacementDoesNotRequireCompatibleReaders) {
+  using namespace ros2_medkit_gateway;
+  const std::string topic = "/incompatible_retry";
+  ros2::Ros2TypeSchemaProvider schemas;
+  ros2::Ros2TopicTransport writes(publisher_node_.get(), 0.5, schemas);
+  Ros2TopicDataProvider::Config cfg;
+  cfg.gateway_name = publisher_node_->get_name();
+  cfg.gateway_namespace = publisher_node_->get_namespace();
+  Ros2TopicDataProvider provider(sub_exec_, serializer_, cfg);
+  writes.set_data_provider(&provider);
+  writes.publish(topic, "std_msgs/msg/Int32", {{"data", 73}}, 1s);
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("incompatible_reader", rclcpp::NodeOptions().context(context));
+  auto sub = external->create_subscription<std_msgs::msg::String>(topic, rclcpp::QoS(1).transient_local(),
+                                                                  [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->type == "std_msgs/msg/String";
+      },
+      5s));
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    EXPECT_NO_THROW(writes.publish(topic, "std_msgs/msg/String", {{"data", "unmatched"}}, 1s));
+  }
+  std_msgs::msg::String unmatched;
+  rclcpp::MessageInfo unmatched_info;
+  EXPECT_FALSE(sub->take(unmatched, unmatched_info));
+  auto compatible =
+      external->create_subscription<std_msgs::msg::String>(topic, 10, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return publisher_node_->count_subscribers(topic) == 2;
+      },
+      5s));
+  EXPECT_NO_THROW(writes.publish(topic, "std_msgs/msg/String", {{"data", "new"}}, 1s));
+  std_msgs::msg::String delivered;
+  rclcpp::MessageInfo info;
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return compatible->take(delivered, info);
+      },
+      5s));
+  EXPECT_EQ(delivered.data, "new");
+  writes.set_data_provider(nullptr);
+}
+
+TEST_F(Ros2TopicDataProviderTest, ConcurrentReadsNeverReuseSamplesOfThePreviousType) {
+  // Hold back periodic graph eviction to exercise the read path itself.
+  Ros2SubscriptionExecutor::Config config;
+  config.graph_poll_tick = 60s;
+  config.subscription_node_name_suffix = "_transition";
+  auto exec = std::make_shared<Ros2SubscriptionExecutor>(node_, config);
+  Ros2TopicDataProvider provider(exec, serializer_);
+  const std::string topic = "/pool_type_change";
+  // Fast DDS rejects two types on a single participant. The replacement
+  // publisher lives in a separate context from the cached subscription.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto replacement = std::make_shared<rclcpp::Node>("replacement", rclcpp::NodeOptions().context(context));
+  auto first = publisher_node_->create_publisher<std_msgs::msg::String>(topic, 1);
+  std_msgs::msg::String old;
+  old.data = "stale";
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        first->publish(old);
+        auto sample = provider.sample(topic, 50ms);
+        return sample && sample->has_data && sample->data && sample->data->at("data") == "stale";
+      },
+      5s));
+  // The replacement participant must first discover the running graph.
+  // Seeing a type on the gateway alone does not establish two-way discovery.
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return replacement->count_publishers(topic) == 1 && replacement->count_subscribers(topic) == 1;
+      },
+      5s));
+  first.reset();
+  auto second = replacement->create_publisher<std_msgs::msg::Int32>(topic, 1);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->publisher_count == 1 && info->type == "std_msgs/msg/Int32";
+      },
+      5s));
+
+  auto read = [&] {
+    return provider.sample(topic, 100ms);
+  };
+  // Hold the worker between eviction and destruction of the old DDS slot.
+  // Start another reader in that window. Both must use one new subscription.
+  const auto misses = provider.stats().pool_misses;
+  std::promise<void> release_worker;
+  ASSERT_TRUE(exec->post([gate = release_worker.get_future().share()] {
+    gate.wait_for(3s);
+  }));
+  auto changing = std::async(std::launch::async, read);
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider.stats().pool_size == 0;
+      },
+      1s));
+  std::promise<void> started;
+  auto start = started.get_future();
+  auto concurrent = std::async(std::launch::async, [&] {
+    started.set_value();
+    return read();
+  });
+  start.wait();
+  release_worker.set_value();
+  auto result = changing.get();
+  auto other = concurrent.get();
+  EXPECT_EQ(provider.stats().pool_misses, misses + 1);
+  for (const auto * sample : {&result, &other}) {
+    ASSERT_TRUE(sample->has_value());
+    EXPECT_EQ((*sample)->message_type, "std_msgs/msg/Int32");
+    EXPECT_FALSE((*sample)->has_data);
+  }
+  std_msgs::msg::Int32 current;
+  current.data = 73;
+  EXPECT_TRUE(medkit_test::wait_until(
+      [&] {
+        second->publish(current);
+        auto sample = read();
+        return sample && sample->has_data && sample->data && sample->data->at("data") == 73;
+      },
+      5s));
+  // Reverse the transition: the old subscription now sorts before the
+  // new publisher in the graph's list of types for the same topic.
+  second.reset();
+  auto third =
+      replacement->create_subscription<std_msgs::msg::String>(topic, 1, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        const auto info = provider.get_topic_info(topic);
+        return info && info->publisher_count == 0 && info->type == "std_msgs/msg/String";
+      },
+      5s));
+  auto idle = read();
+  ASSERT_TRUE(idle.has_value());
+  EXPECT_FALSE(idle->has_data);
+  EXPECT_EQ(idle->message_type, "std_msgs/msg/String");
+  EXPECT_EQ(provider.stats().pool_size, 0u);
 }
 
 TEST_F(Ros2TopicDataProviderTest, PoolCapEvictsLruWhenFull) {
@@ -743,4 +1128,26 @@ TEST_F(Ros2TopicDataProviderTest, ColdWaitCapExceededReturns503) {
   EXPECT_EQ(r2.error().params["cold_wait_cap"], 1u);
 
   holder.join();
+}
+
+TEST_F(Ros2TopicDataProviderTest, GraphInspectionPreservesEndpointsOfEveryType) {
+  const std::string topic = "/overlapping_endpoints";
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto external = std::make_shared<rclcpp::Node>("second_type", rclcpp::NodeOptions().context(context));
+  auto number = publisher_node_->create_publisher<std_msgs::msg::Int32>(topic, 1);
+  auto text = external->create_publisher<std_msgs::msg::String>(topic, 1);
+  auto numbers =
+      publisher_node_->create_subscription<std_msgs::msg::Int32>(topic, 1, [](std_msgs::msg::Int32::ConstSharedPtr) {});
+  auto strings =
+      external->create_subscription<std_msgs::msg::String>(topic, 1, [](std_msgs::msg::String::ConstSharedPtr) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return provider_->get_topic_publishers(topic).size() == 2 &&
+               provider_->get_topic_subscribers(topic).size() == 2;
+      },
+      5s));
+  const auto connection = provider_->get_topic_connection(topic);
+  EXPECT_EQ(connection.publishers.size(), 2u);
+  EXPECT_EQ(connection.subscribers.size(), 2u);
 }

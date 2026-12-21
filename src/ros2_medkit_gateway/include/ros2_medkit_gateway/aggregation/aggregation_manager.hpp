@@ -233,6 +233,9 @@ class AggregationManager {
     /// the same entry there, so a client cannot tell a busy subsystem from a
     /// dead one - which is the whole of what a partial answer is asked.
     std::vector<dto::PeerFailure> peer_failures;
+    /// Peers that returned a complete items array, including an empty one.
+    /// A peer without the requested grouping has no authority over its list.
+    std::unordered_set<std::string> complete_collections;
   };
 
   /**

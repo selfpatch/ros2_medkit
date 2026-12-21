@@ -33,6 +33,24 @@ namespace dto {
 // Shared entity-detail members
 // =============================================================================
 
+/// A peer can request current topic or operation descriptions along with entity capabilities.
+struct ResourceAvailabilityQuery {
+  std::optional<bool> data_docs;
+  std::optional<std::string> data_id;
+  std::optional<bool> operation_docs;
+  std::optional<std::string> operation_id;
+};
+
+template <>
+inline constexpr auto dto_fields<ResourceAvailabilityQuery> = std::make_tuple(
+    field("x-medkit-data-docs", &ResourceAvailabilityQuery::data_docs,
+          "With X-Medkit-No-Fan-Out, include the visible topics for OpenAPI."),
+    field("x-medkit-data-id", &ResourceAvailabilityQuery::data_id, "Restrict the descriptions to one requested topic."),
+    field("x-medkit-operation-docs", &ResourceAvailabilityQuery::operation_docs,
+          "With X-Medkit-No-Fan-Out, include the visible operations for OpenAPI."),
+    field("x-medkit-operation-id", &ResourceAvailabilityQuery::operation_id,
+          "Restrict the descriptions to one requested operation."));
+
 /// Prose published for every ``_links`` member. The object stays untyped
 /// because its value type is a union: every relation `LinksBuilder` writes is a
 /// path string, but `depends-on` is written straight into the built object as an

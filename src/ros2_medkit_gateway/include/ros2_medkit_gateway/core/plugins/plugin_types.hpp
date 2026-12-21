@@ -77,11 +77,14 @@ namespace ros2_medkit_gateway {
 ///       and Function gain original_id, and all four entity models gain
 ///       routed_to (layout change of IntrospectionInput / NewEntities). As for
 ///       every bump, a pre-compiled v7 `.so` is rejected.
+/// - v9: App retains peer operation path qualifications and Component retains
+///       the serving peer's collection availability. Both cross the plugin
+///       boundary in IntrospectionInput / NewEntities. Rebuild v8 plugins.
 ///
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type
 /// that crosses the plugin boundary changes layout.
-constexpr int PLUGIN_API_VERSION = 8;
+constexpr int PLUGIN_API_VERSION = 9;
 
 /// Log severity levels for plugin logging callback
 enum class PluginLogLevel { kInfo, kWarn, kError };
