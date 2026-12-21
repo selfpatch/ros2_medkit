@@ -28,6 +28,11 @@ the opcua plugin, and reads the fault over HTTP. A real outage raises the fault.
   * per_source late PLC: with PLC_COMMS_LOST configured per_source, a fault raised
     under the stand-in id before the PLC came up is cleared after the first
     connect renamed the component to its nameplate id.
+  * node map: after a restart, a gateway whose node map names a component_id
+    clears the fault raised under that id, and leaves standing a fault an
+    earlier bridge on the host (or this one before it got a node map) raised
+    under the NodeMap default id or under the endpoint stand-in. A node map
+    without a component_id clears the fault raised under the NodeMap default.
   * binding directory: a binding file whose directory cannot be looked up is
     reported, and the plugin stays connected. Once at start, and once on the
     poll thread when a rescan adopts a PLC that came up later.
@@ -206,7 +211,8 @@ class Run:
                                  + log.read_text(errors='replace'))
         return proc
 
-    def start_gateway(self, name, endpoint=None, poll_ms=200, extra_env=None, reconnect_ms=None):
+    def start_gateway(self, name, endpoint=None, poll_ms=200, extra_env=None, reconnect_ms=None,
+                      node_map=None):
         """Start gateway_node with the opcua plugin and wait for HTTP."""
         port = free_port()
         params = self.workdir / f'{name}_gateway.yaml'
@@ -225,6 +231,8 @@ class Run:
             lines.append(f'    plugins.opcua.endpoint_url: "{endpoint}"')
         if reconnect_ms is not None:
             lines.append(f'    plugins.opcua.reconnect_interval_ms: {reconnect_ms}')
+        if node_map is not None:
+            lines.append(f'    plugins.opcua.node_map_path: "{node_map}"')
         params.write_text('\n'.join(lines) + '\n')
         env = dict(self.env)
         env.update(extra_env or {})
@@ -278,9 +286,9 @@ def expect_status(gateway, wanted, deadline, what):
                              'Gateway log tail:\n' + tail(gateway))
 
 
-def raise_while_down(run, name, endpoint):
+def raise_while_down(run, name, endpoint, node_map=None):
     """Run a gateway against an endpoint nobody serves until it raises PLC_COMMS_LOST."""
-    gateway = run.start_gateway(name, endpoint=endpoint)
+    gateway = run.start_gateway(name, endpoint=endpoint, node_map=node_map)
     expect_status(gateway, 'CONFIRMED', 60, f'{name}: the outage was never reported')
     run.stop(gateway.proc)
 
@@ -362,6 +370,65 @@ def scenario_per_source_late_plc(run):
     expect_status(gateway, 'CLEARED', 60,
                   'a per_source fault raised under the stand-in id was not cleared '
                   'after the PLC came up and named itself')
+
+
+def write_node_map(run, name, component_id=None):
+    """Write a node map with no nodes. Without component_id it reports under the NodeMap default."""
+    path = run.workdir / f'{name}_nodes.yaml'
+    text = 'area_id: plc_area\n'
+    if component_id is not None:
+        text += f'component_id: {component_id}\n'
+    path.write_text(text + 'nodes: []\n')
+    return path
+
+
+def node_mapped_restart(run, name, raised_by_node_map, component_id='plc_a'):
+    """
+    Raise PLC_COMMS_LOST with a first gateway, then start the PLC and a node-mapped second gateway.
+
+    The second gateway's node map names component_id (None: the NodeMap default). Both run
+    on one host against one endpoint, one after the other. Return the second gateway.
+    """
+    run.start_fault_manager(name)
+    port = free_port()
+    endpoint = f'opc.tcp://127.0.0.1:{port}'
+    raise_while_down(run, f'{name}_before', endpoint, node_map=raised_by_node_map)
+    run.start_server(name, port=port)
+    return run.start_gateway(f'{name}_after', endpoint=endpoint,
+                             node_map=write_node_map(run, f'{name}_after', component_id))
+
+
+def expect_left_standing(gateway, what):
+    if not wait_log(gateway.log, HELD_BY_OTHERS, 60):
+        raise AssertionError(f'{what}: the gateway never left the fault standing:\n' + tail(gateway))
+    settle(3)
+    expect_status(gateway, 'CONFIRMED', 1, what)
+
+
+def scenario_node_map_own_id(run):
+    gateway = node_mapped_restart(run, 'own_id', write_node_map(run, 'own_id_before', 'plc_a'))
+    expect_status(gateway, 'CLEARED', 60,
+                  'a fault raised under the node map component_id was not cleared after a restart')
+
+
+def scenario_node_map_default_own_id(run):
+    gateway = node_mapped_restart(run, 'default_own', write_node_map(run, 'default_own_before'),
+                                  component_id=None)
+    expect_status(gateway, 'CLEARED', 60,
+                  'a node map without component_id did not clear the fault raised under the '
+                  'NodeMap default after a restart')
+
+
+def scenario_node_map_default_id(run):
+    gateway = node_mapped_restart(run, 'default_id', write_node_map(run, 'default_id_before'))
+    expect_left_standing(gateway, 'a bridge whose node map names plc_a cleared the fault a '
+                                  'bridge raised under the NodeMap default id')
+
+
+def scenario_node_map_stand_in(run):
+    gateway = node_mapped_restart(run, 'stand_in', None)
+    expect_left_standing(gateway, 'a bridge whose node map names plc_a cleared the fault a '
+                                  'config-less bridge raised under the endpoint stand-in')
 
 
 def start_discovering_gateway(run, name):
@@ -455,6 +522,10 @@ SCENARIOS = [
     ('binding directory at start', scenario_binding_directory_at_start),
     ('binding directory on reconnect', scenario_binding_directory_on_reconnect),
     ('reconnect interval setting', scenario_reconnect_interval_setting),
+    ('node map own id', scenario_node_map_own_id),
+    ('node map default own id', scenario_node_map_default_own_id),
+    ('node map default id', scenario_node_map_default_id),
+    ('node map stand-in', scenario_node_map_stand_in),
 ]
 
 
