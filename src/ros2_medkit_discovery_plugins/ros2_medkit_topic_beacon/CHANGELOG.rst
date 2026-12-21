@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_topic_beacon
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-15)
+0.8.0 (2026-12-21)
 ------------------
 * The age of a hint is computed against the gateway node's clock. Before, it used the system clock. With ``use_sim_time`` on the gateway, a publisher that stamps its hints in simulation time no longer has every hint expire on arrival. If only the publisher is on simulation time, its hints still expire on arrival (`#869 <https://github.com/selfpatch/ros2_medkit/pull/869>`_)
 * Build only: the clang-format check lists the package's sources relative to the package (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_), and the package documentation builds without rosdoc2 warnings (`#893 <https://github.com/selfpatch/ros2_medkit/pull/893>`_)
