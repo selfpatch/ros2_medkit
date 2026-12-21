@@ -3090,18 +3090,21 @@ list nor read, change or delete the area's. Through the hierarchy a trigger
 catches the changes of the apps under its entity. A software update's status
 names no entity of a type - only its update id - and is matched by that id.
 
-A fault is a change of the entity its first reporting source names. A source
-that is the node a manifest app is bound to names that app. Any other source,
-the FQN of a runtime node included, is a bare id (its last path segment), and
-the fault is a change of each entity that holds that id: a component and an
-app both named ``x`` both see a fault reported under ``x`` or under
-``/ns/x``, and an entity that does not hold the id sees none of it. Each
-trigger fires once for the fault, also when it matches it both directly and
-through the hierarchy, as the component ``x`` does when the app ``x`` is one of
-its apps. A fault under a bare id no entity holds, such as the id of an entity
-discovery has not listed yet, names no entity type and is matched by its id
-alone: a trigger on that id restored before discovery fires, whatever the type
-of its entity.
+Fault triggers and the global fault stream use the first reporting source.
+A node path names the App bound to that path. For example, when discovery
+lists both ``/a/camera`` and ``/b/camera``, a report from ``/b/camera`` reaches
+the trigger on ``/apps/b_camera/faults``. A source below a node or external
+entity, such as ``/b/camera/diagnostic_updater`` or ``plc/channel``, uses the
+longest matching binding at a path boundary. A child of an external
+Component does not reach an unrelated ROS App that shares its id.
+An unknown path fires no trigger, even when its last segment matches
+an entity id.
+
+A bare id names a change of every entity holding it. If both an App and a
+Component have id ``x``, a report under ``x`` reaches both triggers. Each
+fires once, even when the Component also hosts the App. A bare id no entity
+holds yet still matches by id alone so that a persistent trigger restored
+before discovery can fire.
 
 **Observable resource collections:**
 
@@ -4697,11 +4700,19 @@ Other extensions beyond SOVD:
 - ``DELETE /faults`` - Clear all faults globally
 - ``GET /faults/stream`` - SSE real-time fault notifications. Each event payload carries an
   optional ``x-medkit`` SOVD payload-extension object with ``entity_type`` and ``entity_id``
-  fields when the gateway can resolve the fault's first reporting source back to an entity,
-  so consumers can hit ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}`` directly
-  without enumerating entities - that address serves the fault's newest recording. To reach an
-  older one, list ``/bulk-data/rosbags`` and use the descriptor ``id``. Resolution is snapshotted at event arrival; the entire
-  ``x-medkit`` object is omitted when no entity can be resolved. Each gateway run starts
+  fields for the first reporting source, resolved when the event arrives. A node path
+  identifies its bound App. A bare id identifies the external Component or App reporting
+  under it. A child path uses the most specific matching source. If both an external App
+  and an external Component report under that id, or no reporter matches, the local
+  event omits ``x-medkit``.
+
+  The entity is a hint for trying ``/{entity_type}/{entity_id}/bulk-data/rosbags/{fault_code}``
+  for the newest recording. The usual recording scope applies. For example, when a child
+  of the named App and an unrelated node report the same fault, the download can return
+  404 on that App. For older recordings listed under an entity, use the descriptor
+  ``id`` from its ``/bulk-data/rosbags`` collection.
+
+  Each gateway run starts
   numbering events at a random id, so a run does not know an id from an earlier one. When
   the stream cannot resume from ``Last-Event-ID`` (the id was not issued by this run, or the
   events after it were evicted), the first frame is a ``stream_reset`` event with an empty

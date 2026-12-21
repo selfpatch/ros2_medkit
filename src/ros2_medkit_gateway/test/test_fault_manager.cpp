@@ -20,11 +20,13 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include "ros2_medkit_gateway/core/faults/fault_event_source.hpp"
 #include "ros2_medkit_gateway/core/managers/fault_manager.hpp"
 #include "ros2_medkit_gateway/core/managers/trigger_manager.hpp"
 #include "ros2_medkit_gateway/core/resource_change_notifier.hpp"
@@ -43,6 +45,8 @@ using ros2_medkit_gateway::FaultFailure;
 using ros2_medkit_gateway::FaultManager;
 using ros2_medkit_gateway::ResourceChange;
 using ros2_medkit_gateway::ResourceChangeNotifier;
+using ros2_medkit_gateway::SovdEntityType;
+using ros2_medkit_gateway::ThreadSafeEntityCache;
 using ros2_medkit_gateway::TriggerFaultSubscriber;
 using ros2_medkit_msgs::srv::GetFault;
 using ros2_medkit_msgs::srv::GetRosbag;
@@ -441,7 +445,8 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberUsesConfiguredFaultManagerNamespa
   executor_->add_node(node_);
 
   ResourceChangeNotifier notifier;
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  ThreadSafeEntityCache cache;
+  TriggerFaultSubscriber subscriber(node_.get(), notifier, cache);
   auto publisher =
       node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/robot3/fault_manager/events", rclcpp::QoS(10));
 
@@ -459,7 +464,12 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsNamespacedFaultEvents) {
   executor_->add_node(node_);
 
   ResourceChangeNotifier notifier;
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
+  ThreadSafeEntityCache cache;
+  ros2_medkit_gateway::App camera;
+  camera.id = "camera_node";
+  camera.bound_fqn = "/pipeline/camera_node";
+  cache.update_apps({camera});
+  TriggerFaultSubscriber subscriber(node_.get(), notifier, cache);
   auto publisher =
       node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/robot4/fault_manager/events", rclcpp::QoS(10));
 
@@ -486,6 +496,7 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsNamespacedFaultEvents) {
   auto change = change_future.get();
   EXPECT_EQ(change.collection, "faults");
   EXPECT_EQ(change.entity_id, "camera_node");
+  EXPECT_EQ(change.entity_type, SovdEntityType::APP);
   EXPECT_EQ(change.resource_path, "/FAULT_1");
   EXPECT_EQ(change.change_type, ros2_medkit_gateway::ChangeType::CREATED);
   EXPECT_EQ(change.value["fault_code"], "FAULT_1");
@@ -495,21 +506,19 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberForwardsNamespacedFaultEvents) {
   notifier.unsubscribe(subscription_id);
 }
 
-TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverCalledAndEntityIdUsed) {
-  // Resolver is called with the raw FQN and the returned entity_id is used in the notification.
+TEST_F(FaultManagerTest, TriggerFaultSubscriberUsesLinkedManifestApp) {
   node_ = std::make_shared<rclcpp::Node>("test_trigger_resolver_called",
                                          rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
   executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
   executor_->add_node(node_);
 
   ResourceChangeNotifier notifier;
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
-
-  std::string received_fqn;
-  subscriber.set_node_to_entity_resolver([&received_fqn](const std::string & fqn) -> std::string {
-    received_fqn = fqn;
-    return "manifest_entity_id";
-  });
+  ThreadSafeEntityCache cache;
+  ros2_medkit_gateway::App app;
+  app.id = "manifest_entity_id";
+  app.bound_fqn = "/pipeline/some_node";
+  cache.update_all({}, {}, {app}, {}, {{"pipeline/some_node", app.id}});
+  TriggerFaultSubscriber subscriber(node_.get(), notifier, cache);
 
   auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
 
@@ -535,94 +544,63 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverCalledAndEntityIdUsed) {
 
   auto change = change_future.get();
   EXPECT_EQ(change.entity_id, "manifest_entity_id");
-  EXPECT_EQ(received_fqn, "/pipeline/some_node");
+  EXPECT_EQ(change.entity_type, SovdEntityType::APP);
 
   stop_spinning();
   notifier.unsubscribe(subscription_id);
 }
 
-TEST_F(FaultManagerTest, TriggerFaultSubscriberResolverEmptyFallsBackToLastSegment) {
-  // When resolver returns empty string, last-segment extraction is used.
-  node_ = std::make_shared<rclcpp::Node>("test_trigger_resolver_empty_fallback",
-                                         rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
-  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
-  executor_->add_node(node_);
+TEST(TriggerHostFaultFeed, OnlyTheFirstReporterCanIdentifyTheApp) {
+  // Drive the host synchronously so even an unwanted notification is observable.
+  struct ManualSource final : ros2_medkit_gateway::FaultEventSource {
+    Callback deliver;
+    ros2_medkit_gateway::FaultEventSubscription subscribe(Callback callback) override {
+      deliver = std::move(callback);
+      return ros2_medkit_gateway::FaultEventSubscription([this] {
+        deliver = nullptr;
+      });
+    }
+  } source;
 
+  ThreadSafeEntityCache cache;
+  ros2_medkit_gateway::App camera;
+  camera.id = "camera";
+  camera.bound_fqn = "/b/camera";
+  cache.update_apps({camera});
+
+  std::vector<ResourceChange> changes;
   ResourceChangeNotifier notifier;
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
-
-  // Resolver always returns empty -> fallback to last segment
-  subscriber.set_node_to_entity_resolver([](const std::string & /*fqn*/) -> std::string {
-    return "";
+  notifier.subscribe({"faults", "", ""}, [&changes](const ResourceChange & change) {
+    changes.push_back(change);
   });
+  ros2_medkit_gateway::ConditionRegistry conditions;
+  ros2_medkit_gateway::register_builtin_conditions(conditions);
+  ros2_medkit_gateway::TriggerHostWiring wiring;
+  wiring.cache = &cache;
+  wiring.fault_events = &source;
+  auto host = ros2_medkit_gateway::make_trigger_host({}, notifier, conditions, wiring);
+  ASSERT_NE(host.fault_feed, nullptr);
+  ASSERT_TRUE(source.deliver);
 
-  auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
+  ros2_medkit::fault_detection::FaultEventRecord event;
+  event.event_type = ros2_medkit::fault_detection::fault_event_type::kConfirmed;
+  event.fault.fault_code = "NO_SOURCE";
+  source.deliver(event);
+  event.fault.fault_code = "UNKNOWN";
+  event.fault.reporting_sources = {"/a/camera"};
+  source.deliver(event);
+  event.fault.fault_code = "UNKNOWN_FIRST";
+  event.fault.reporting_sources = {"/a/camera", "/b/camera"};
+  source.deliver(event);
+  event.fault.fault_code = "KNOWN";
+  event.fault.reporting_sources = {"/b/camera", "/c/camera"};
+  source.deliver(event);
 
-  std::promise<ResourceChange> change_promise;
-  auto change_future = change_promise.get_future();
-  auto subscription_id = notifier.subscribe({"faults", "fallback_node", "/FALLBACK_FAULT"},
-                                            [&change_promise](const ResourceChange & change) {
-                                              change_promise.set_value(change);
-                                            });
-
-  ASSERT_TRUE(wait_for_subscription_count("/fault_manager/events", 1u));
-  start_spinning();
-
-  ros2_medkit_msgs::msg::FaultEvent event;
-  event.event_type = "fault_confirmed";
-  event.fault.fault_code = "FALLBACK_FAULT";
-  event.fault.reporting_sources.push_back("/pipeline/fallback_node");
-  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
-  publisher->publish(event);
-
-  auto status = change_future.wait_for(2s);
-  ASSERT_EQ(status, std::future_status::ready);
-
-  auto change = change_future.get();
-  EXPECT_EQ(change.entity_id, "fallback_node");
-
-  stop_spinning();
-  notifier.unsubscribe(subscription_id);
-}
-
-TEST_F(FaultManagerTest, TriggerFaultSubscriberNoResolverUsesLastSegment) {
-  // When no resolver is set, last-segment extraction works as before.
-  node_ = std::make_shared<rclcpp::Node>("test_trigger_no_resolver",
-                                         rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
-  executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
-  executor_->add_node(node_);
-
-  ResourceChangeNotifier notifier;
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
-  // No resolver set
-
-  auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
-
-  std::promise<ResourceChange> change_promise;
-  auto change_future = change_promise.get_future();
-  auto subscription_id = notifier.subscribe({"faults", "camera_proc", "/NO_RESOLVER_FAULT"},
-                                            [&change_promise](const ResourceChange & change) {
-                                              change_promise.set_value(change);
-                                            });
-
-  ASSERT_TRUE(wait_for_subscription_count("/fault_manager/events", 1u));
-  start_spinning();
-
-  ros2_medkit_msgs::msg::FaultEvent event;
-  event.event_type = "fault_confirmed";
-  event.fault.fault_code = "NO_RESOLVER_FAULT";
-  event.fault.reporting_sources.push_back("/sensors/camera_proc");
-  event.fault.severity = ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR;
-  publisher->publish(event);
-
-  auto status = change_future.wait_for(2s);
-  ASSERT_EQ(status, std::future_status::ready);
-
-  auto change = change_future.get();
-  EXPECT_EQ(change.entity_id, "camera_proc");
-
-  stop_spinning();
-  notifier.unsubscribe(subscription_id);
+  notifier.shutdown();  // Drain all queued changes before inspecting them.
+  ASSERT_EQ(changes.size(), 1u);
+  EXPECT_EQ(changes.front().resource_path, "/KNOWN");
+  EXPECT_EQ(changes.front().entity_id, camera.id);
+  EXPECT_EQ(changes.front().entity_type, SovdEntityType::APP);
 }
 
 // A trigger can name an id no entity holds: a persistent trigger restored
@@ -656,13 +634,8 @@ TEST_F(FaultManagerTest, TriggerFaultSubscriberFaultUnderUnheldIdFiresTriggersOf
   auto component_trigger = create_fault_trigger("components");
   ASSERT_TRUE(component_trigger.has_value()) << component_trigger.error().message;
 
-  TriggerFaultSubscriber subscriber(node_.get(), notifier);
-  subscriber.set_node_to_entity_resolver([](const std::string & /*fqn*/) -> std::string {
-    return "";
-  });
-  subscriber.set_entity_types_resolver([](const std::string & /*entity_id*/) {
-    return std::vector<ros2_medkit_gateway::SovdEntityType>{};
-  });
+  ThreadSafeEntityCache cache;
+  TriggerFaultSubscriber subscriber(node_.get(), notifier, cache);
 
   auto publisher = node_->create_publisher<ros2_medkit_msgs::msg::FaultEvent>("/fault_manager/events", rclcpp::QoS(10));
   ASSERT_TRUE(wait_for_subscription_count("/fault_manager/events", 1u));

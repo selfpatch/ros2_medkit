@@ -1324,28 +1324,17 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
     }
 
     // Subscribe to fault events and forward to notifier
-    trigger_fault_subscriber_ = std::make_unique<TriggerFaultSubscriber>(this, *resource_change_notifier_);
+    trigger_fault_subscriber_ =
+        std::make_unique<TriggerFaultSubscriber>(this, *resource_change_notifier_, thread_safe_cache_);
 
     trigger_topic_subscriber_->set_retry_callback([this]() {
       trigger_host_.manager->retry_unresolved_triggers();
     });
 
-    // Wire node-to-entity resolver for trigger notifications (#305).
-    // The resolver looks up node FQNs in the ThreadSafeEntityCache's node_to_app
-    // mapping (populated from linking result). Captures 'this' - the lambda is
-    // called from ROS subscription callbacks on the same node's executor.
-    auto node_resolver = [this](const std::string & ros_fqn) -> std::string {
-      return resolve_trigger_entity(thread_safe_cache_, ros_fqn);
-    };
-
-    if (trigger_fault_subscriber_) {
-      trigger_fault_subscriber_->set_node_to_entity_resolver(node_resolver);
-      trigger_fault_subscriber_->set_entity_types_resolver([this](const std::string & entity_id) {
-        return thread_safe_cache_.entity_types_of(entity_id);
-      });
-    }
     if (log_mgr_) {
-      log_mgr_->set_node_to_entity_resolver(node_resolver);
+      log_mgr_->set_node_to_entity_resolver([this](const std::string & ros_fqn) {
+        return resolve_trigger_entity(thread_safe_cache_, ros_fqn);
+      });
     }
 
     RCLCPP_INFO(get_logger(), "Trigger subsystem: enabled (max=%d, storage=%s)", trigger_host_.max_triggers,

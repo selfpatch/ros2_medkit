@@ -49,7 +49,7 @@ namespace handlers {
  * Events streamed:
  * - fault_confirmed: When a fault transitions to CONFIRMED status
  * - fault_cleared: When a fault ends (acknowledged clear, or auto-heal)
- * - fault_updated: When fault data changes (occurrence_count, sources)
+ * - fault_updated: When fault data changes (last_occurred, severity, sources)
  *
  * Features:
  * - Multi-client support (multiple browsers can connect simultaneously)
@@ -334,13 +334,7 @@ class SSEFaultHandler {
   /// `id_unknown` or `events_evicted`.
   static std::string format_reset_frame(uint64_t resume_id, const std::string & reason);
 
-  /// Resolve the owning entity for a fault, snapshotting the cache. Manifest
-  /// / hybrid mode uses the cache's node-to-app index; runtime mode falls
-  /// back to the FQN's last segment, and for collision-disambiguated runtime
-  /// apps also to ``<ns_prefix>_<name>`` per
-  /// ros2_runtime_introspection.cpp's renaming rule. Only emits a value when
-  /// an App with the resolved id actually exists in the cache - returns
-  /// ``std::nullopt`` otherwise so the consumer falls back to discovery.
+  /// Snapshot the first reporting source's entity, if unambiguous.
   std::optional<EntityContext> resolve_entity_context(const ros2_medkit::fault_detection::FaultRecord & fault) const;
 
   HandlerContext & ctx_;

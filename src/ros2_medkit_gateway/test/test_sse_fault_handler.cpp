@@ -47,6 +47,7 @@ using json = nlohmann::json;
 using namespace std::chrono_literals;
 using ros2_medkit_gateway::App;
 using ros2_medkit_gateway::AuthConfig;
+using ros2_medkit_gateway::Component;
 using ros2_medkit_gateway::CorsConfig;
 using ros2_medkit_gateway::GatewayNode;
 using ros2_medkit_gateway::SSEClientTracker;
@@ -954,9 +955,7 @@ TEST_F(SSEFaultHandlerTest, StreamOmitsXMedkitWhenNoMatchingApp) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamEmitsXMedkitForRuntimeApp) {
-  // Runtime_only fallback: synthetic App with id matching the reporting
-  // source's last segment exists in the cache, so the ``x-medkit`` payload
-  // extension points consumers straight at
+  // The runtime App's bound FQN points consumers straight at
   // /apps/temp_sensor/bulk-data/rosbags/<fault_code>.
   App app;
   app.id = "temp_sensor";
@@ -1016,12 +1015,7 @@ TEST_F(SSEFaultHandlerTest, StreamEmitsXMedkitForManifestApp) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamPrefersManifestMatchOverRuntimeFallback) {
-  // Manifest match must win over the runtime heuristic when both could apply
-  // to the same FQN. Seed both: (1) a manifest node_to_app entry mapping
-  // "/bridge/diagnostic_bridge" -> "manifest-bridge", and (2) a runtime-style
-  // App whose id matches the FQN's last segment ("diagnostic_bridge"). The
-  // resolver tries manifest first - if anyone ever flips the ordering, the
-  // x-medkit emits the runtime id and this test catches it.
+  // Both Apps claim the same FQN. The explicit link breaks the tie.
   App manifest_app;
   manifest_app.id = "manifest-bridge";
   manifest_app.name = "diagnostic_bridge";
@@ -1090,11 +1084,8 @@ TEST_F(SSEFaultHandlerTest, StreamSnapshotsEntityContextAtEnqueue) {
 }
 
 TEST_F(SSEFaultHandlerTest, StreamResolvesManifestFqnWithoutLeadingSlash) {
-  // gateway_node's node_resolver tries both FQN forms; the linking layer may
-  // store keys without the leading '/' (e.g. when the manifest declares
-  // namespace-only FQNs). The handler must try the slash-stripped form so
-  // /bridge/diagnostic_bridge resolves against a node_to_app key of
-  // "bridge/diagnostic_bridge".
+  // The manifest link can be stored without the leading slash even
+  // when the effective binding and reporter both include it.
   App app;
   app.id = "diagnostic-bridge";
   app.name = "diagnostic_bridge";
@@ -1102,7 +1093,10 @@ TEST_F(SSEFaultHandlerTest, StreamResolvesManifestFqnWithoutLeadingSlash) {
   app.bound_fqn = "/bridge/diagnostic_bridge";
   std::unordered_map<std::string, std::string> node_to_app{{"bridge/diagnostic_bridge", "diagnostic-bridge"}};
   auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
-  cache.update_all({}, {}, {app}, {}, node_to_app);
+  App runtime = app;
+  runtime.id = "diagnostic_bridge";
+  runtime.source = "heuristic";
+  cache.update_all({}, {}, {app, runtime}, {}, node_to_app);
 
   auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "SLASH_STRIP", 60);
   event.fault.reporting_sources = {"/bridge/diagnostic_bridge"};
@@ -1121,10 +1115,69 @@ TEST_F(SSEFaultHandlerTest, StreamResolvesManifestFqnWithoutLeadingSlash) {
   release_stream(res);
 }
 
+TEST_F(SSEFaultHandlerTest, BareIdNamesTheExternalComponentEvenWhenAnUnrelatedNodeSharesItsId) {
+  Component plc;
+  plc.id = "controller";
+  plc.external = true;
+  App app;
+  app.id = plc.id;
+  app.bound_fqn = "/other/controller";
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_all({}, {plc}, {app}, {});
+
+  auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "COMMS_LOST", 70);
+  event.fault.reporting_sources = {plc.id};
+  enqueue_event(event);
+
+  httplib::Response res;
+  handler_->handle_stream(make_stream_request("127.0.0.1"), res);
+  const auto payload = parse_sse_payload(read_stream_once(res, 1));
+  release_stream(res);
+  EXPECT_EQ(payload.at("x-medkit"), (json{{"entity_type", "components"}, {"entity_id", plc.id}}));
+}
+
+TEST_F(SSEFaultHandlerTest, AmbiguousBareSourceDoesNotPickAnArbitraryReporter) {
+  Component plc;
+  plc.id = "controller";
+  plc.external = true;
+  App app;
+  app.id = plc.id;
+  app.external = true;
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_all({}, {plc}, {app}, {});
+
+  auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "AMBIGUOUS", 70);
+  event.fault.reporting_sources = {plc.id};
+  enqueue_event(event);
+
+  httplib::Response res;
+  handler_->handle_stream(make_stream_request("127.0.0.1"), res);
+  const auto payload = parse_sse_payload(read_stream_once(res, 1));
+  release_stream(res);
+  EXPECT_FALSE(payload.contains("x-medkit")) << payload.dump();
+}
+
+TEST_F(SSEFaultHandlerTest, UnknownFirstSourceDoesNotBorrowTheLeafNameOrAnotherReporter) {
+  App app;
+  app.id = "camera";
+  app.bound_fqn = "/b/camera";
+  auto & cache = const_cast<ThreadSafeEntityCache &>(node_->get_thread_safe_cache());
+  cache.update_apps({app});
+
+  auto event = make_fault_event(FaultEvent::EVENT_CONFIRMED, "UNKNOWN_FIRST", 70);
+  event.fault.reporting_sources = {"/a/camera", "/b/camera"};
+  enqueue_event(event);
+
+  httplib::Response res;
+  handler_->handle_stream(make_stream_request("127.0.0.1"), res);
+  const auto payload = parse_sse_payload(read_stream_once(res, 1));
+  release_stream(res);
+  EXPECT_FALSE(payload.contains("x-medkit")) << payload.dump();
+  EXPECT_EQ(payload.at("fault").at("reporting_sources"), event.fault.reporting_sources);
+}
+
 TEST_F(SSEFaultHandlerTest, StreamResolvesRuntimeCollisionRenamedApp) {
-  // Runtime discovery renames collision-prone nodes to <ns_prefix>_<name>
-  // (see ros2_runtime_introspection.cpp). The fallback must also try this
-  // form so faults from those apps still get a usable x-medkit context.
+  // Runtime discovery can rename the App without changing its FQN.
   App app;
   app.id = "bridge_diagnostic_bridge";
   app.name = "diagnostic_bridge";

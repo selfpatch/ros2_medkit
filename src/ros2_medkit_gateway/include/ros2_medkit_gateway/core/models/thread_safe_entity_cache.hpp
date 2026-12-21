@@ -376,6 +376,18 @@ class ThreadSafeEntityCache {
   /// Area, Function. Read under one shared_lock, so from one cache generation.
   std::vector<SovdEntityType> entity_types_of(const std::string & id) const;
 
+  /// Resolve one reporting source against a single discovery generation.
+  /// The longest matching source at a path boundary wins. A node identifies
+  /// its App. A bare id is a change for every holder
+  /// (even before discovery for a restored trigger), but only an external
+  /// App or Component reports under that id. UNKNOWN means no unique hint.
+  struct FaultSource {
+    std::string id;
+    std::vector<SovdEntityType> types;
+    SovdEntityType reporter{SovdEntityType::UNKNOWN};
+  };
+  FaultSource resolve_fault_source(const std::string & source) const;
+
   // --- Topic type lookup (O(1)) ---
   /**
    * @brief Get cached message type for a topic
@@ -619,6 +631,8 @@ class ThreadSafeEntityCache {
   uint64_t generation() const;
 
  private:
+  std::vector<SovdEntityType> entity_types_of_locked(const std::string & id) const;
+
   mutable std::shared_mutex mutex_;
 
   // Generation counter - advances only when a mutation changes the cache.
@@ -643,6 +657,8 @@ class ThreadSafeEntityCache {
   FlatHashMap<std::string, uint32_t> function_index_;
 
   // Relationship indexes (parent ID -> child slot ids)
+  // Effective node paths, including runtime and manifest-only Apps without a linking result.
+  FlatHashMap<std::string, std::vector<uint32_t>> fault_source_to_apps_;
   FlatHashMap<std::string, std::vector<uint32_t>> component_to_apps_;
   FlatHashMap<std::string, std::vector<uint32_t>> component_to_subcomponents_;
   FlatHashMap<std::string, std::vector<uint32_t>> area_to_components_;
