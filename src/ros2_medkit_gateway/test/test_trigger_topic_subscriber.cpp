@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -351,20 +352,44 @@ TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedOncePerTopicPerFiveSec
   EXPECT_EQ(capture.counts(), expected);
 }
 
+// Shuts a context down when it goes out of scope.
+class ContextShutdown {
+ public:
+  explicit ContextShutdown(rclcpp::Context::SharedPtr context) : context_(std::move(context)) {
+  }
+  ~ContextShutdown() {
+    context_->shutdown("test done");
+  }
+  ContextShutdown(const ContextShutdown &) = delete;
+  ContextShutdown & operator=(const ContextShutdown &) = delete;
+  ContextShutdown(ContextShutdown &&) = delete;
+  ContextShutdown & operator=(ContextShutdown &&) = delete;
+
+ private:
+  rclcpp::Context::SharedPtr context_;
+};
+
 // The throttle runs on the steady clock: under use_sim_time with no /clock the
 // node clock stays at 0, and a node-clock throttle would never log.
 TEST_F(TriggerTopicSubscriberTest, CreateFailuresAreLoggedUnderSimTimeWithoutClock) {
+  // The helper node of Ros2SubscriptionExecutor copies use_sim_time, so it runs a
+  // clock thread that ~NodeTimeSource joins. Some rclcpp releases lose a cancel()
+  // sent before that thread enters spin(). A shut-down context ends spin() in every
+  // release, so the context goes down before the nodes, as in the gateway on a signal.
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
   rclcpp::NodeOptions options;
+  options.context(context);
   options.parameter_overrides({rclcpp::Parameter("use_sim_time", true)});
   // No clock thread: the test needs a sim clock at 0, not a /clock spinner.
-  // That thread is started and joined by ~NodeTimeSource; a node destroyed
-  // right after creation can hang in that join (lyrical CI, 60 s timeout).
   options.use_clock_thread(false);
   auto sim_node = std::make_shared<rclcpp::Node>("trigger_sub_test_sim_time", options);
   ASSERT_EQ(sim_node->get_clock()->now().nanoseconds(), 0);
   Ros2SubscriptionExecutor sim_exec(sim_node);
   TriggerTopicSubscriber sim_subscriber(sim_node.get());
   sim_subscriber.set_subscription_executor(&sim_exec);
+  // Declared after the executor and the subscriber, so it runs before their destructors.
+  ContextShutdown context_down_first(context);
 
   CreateFailureLogCapture capture;
   EXPECT_THROW(sim_subscriber.subscribe("/no_such_type_sim", kBadType, "sim", [](const nlohmann::json &) {}),
