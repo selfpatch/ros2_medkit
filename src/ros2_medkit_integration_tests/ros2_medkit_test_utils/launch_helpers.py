@@ -31,11 +31,11 @@ from launch import LaunchDescription
 from launch.actions import TimerAction
 import launch_ros.actions
 import launch_testing.actions
-import yaml
 
 from ros2_medkit_test_utils.constants import DEFAULT_PORT
 from ros2_medkit_test_utils.coverage import get_coverage_env
 from ros2_medkit_test_utils.ros_graph import probe_service, spinning_node
+import yaml
 
 # ---------------------------------------------------------------------------
 # Demo node registry
