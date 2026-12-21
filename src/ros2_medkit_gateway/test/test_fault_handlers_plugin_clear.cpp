@@ -201,6 +201,9 @@ class RoutedRequest {
   bool matched() const {
     return matched_;
   }
+  void add_query(const std::string & key, const std::string & value) {
+    raw_.params.emplace(key, value);
+  }
   const httplib::Request & raw() const {
     return raw_;
   }
@@ -1193,6 +1196,94 @@ TEST_F(PluginClearOwnerTest, AClearedRecordDoesNotOpenAnotherOwnersRecording) {
       << "a cleared record keeps serving its own recording";
   EXPECT_EQ(download_status(app_bag_path(kOtherApp, "rec_tank"), kAppBagPattern), 404);
   EXPECT_EQ(download_status(app_bag_path(kOtherApp, "rec_pump"), kAppBagPattern), 200);
+}
+
+// A fault manager that is on the graph but does not answer the read in time may hold the code,
+// with records locked through another entity. The clear must not go ahead as the plugin's own.
+// @verifies REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, PluginClearAnswers503WhenTheFaultManagerReadTimesOut) {
+  auto * plugin = seed_topology();
+  store_record(kCode, kHostedApp);
+  ASSERT_TRUE(wait_for_store());
+  // Swap ListFaults for one that takes requests and never answers. The old server goes first,
+  // so no answer can come from it; the graph must see the new one before the clear.
+  list_srv_.reset();
+  auto probe = store_->create_client<ListFaults>("/" + ns_ + "/fault_manager/list_faults");
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return !probe->service_is_ready();
+      },
+      5s, 20ms))
+      << "ListFaults is still discoverable";
+  list_srv_ = store_->create_service<ListFaults>("/" + ns_ + "/fault_manager/list_faults",
+                                                 [](const std::shared_ptr<rmw_request_id_t> & /*header*/,
+                                                    const std::shared_ptr<ListFaults::Request> & /*req*/) {});
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return probe->service_is_ready();
+      },
+      5s, 20ms))
+      << "the silent ListFaults never became discoverable";
+
+  RoutedRequest req(component_fault_path(), kComponentFaultPattern);
+  ASSERT_TRUE(req.matched());
+  ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+
+  auto result = handlers_->clear_fault(typed);
+
+  ASSERT_FALSE(result.has_value()) << "a timed-out read must not clear as the plugin's own";
+  EXPECT_EQ(result.error().http_status, 503);
+  EXPECT_TRUE(plugin->clears.empty());
+}
+
+// `?status=` on the bulk clear of a plugin entity picks the fault manager's records by status,
+// as the fault manager path does: a pending record stays when only confirmed ones are asked for.
+// @verifies REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, BulkClearWithAStatusClearsOnlyTheHeldRecordsOfThatStatus) {
+  auto * plugin = seed_topology();
+  store_record(kCode, kHostedApp);
+  store_record(kCode, kOtherApp);
+  set_status(kCode, kOtherApp, ros2_medkit_msgs::msg::Fault::STATUS_PREFAILED);
+  plugin->listed_items_ = json::array({json{{"code", kCode}, {"source_id", kHostedApp}}});
+  ASSERT_TRUE(wait_for_store());
+
+  RoutedRequest req(std::string("/api/v1/components/") + kComponent + "/faults",
+                    R"(/api/v1/components/([^/]+)/faults)");
+  ASSERT_TRUE(req.matched());
+  req.add_query("status", "confirmed");
+  ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+
+  auto result = handlers_->clear_all_faults(typed);
+
+  ASSERT_TRUE(result.has_value()) << result.error().message;
+  ASSERT_EQ(plugin->clears.size(), 1u);
+  EXPECT_EQ(plugin->clears[0].owner, kHostedApp) << "the pending record of the other app must stay";
+}
+
+// The same filter on the provider's own items (codes the fault manager does not hold): an item
+// is cleared only when its status passes, and one whose status the filter cannot place stays
+// when the request names a status.
+// @verifies REQ_INTEROP_015
+TEST_F(PluginClearOwnerTest, BulkClearWithAStatusClearsOnlyTheProvidersItemsOfThatStatus) {
+  auto * plugin = seed_topology();
+  plugin->listed_items_ = json::array({
+      json{{"code", "OWN_PENDING"}, {"source_id", kHostedApp}, {"status", "PREFAILED"}},
+      json{{"code", "OWN_CONFIRMED"}, {"source_id", kHostedApp}, {"status", "CONFIRMED"}},
+      json{{"code", "OWN_UNKNOWN"}, {"source_id", kHostedApp}},
+  });
+  ASSERT_TRUE(wait_for_store());
+
+  RoutedRequest req(std::string("/api/v1/components/") + kComponent + "/faults",
+                    R"(/api/v1/components/([^/]+)/faults)");
+  ASSERT_TRUE(req.matched());
+  req.add_query("status", "confirmed");
+  ros2_medkit_gateway::http::TypedRequest typed(req.raw());
+
+  auto result = handlers_->clear_all_faults(typed);
+
+  ASSERT_TRUE(result.has_value()) << result.error().message;
+  ASSERT_EQ(plugin->clears.size(), 1u);
+  EXPECT_EQ(plugin->clears[0].fault_code, "OWN_CONFIRMED");
 }
 
 int main(int argc, char ** argv) {

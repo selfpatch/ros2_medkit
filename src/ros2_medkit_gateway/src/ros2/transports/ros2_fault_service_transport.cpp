@@ -48,16 +48,19 @@ typename Service::Response::SharedPtr invoke_fault_service(
     typename rclcpp::Client<Service>::SharedPtr client,                   // NOLINT(performance-unnecessary-value-param)
     typename Service::Request::SharedPtr request,                         // NOLINT(performance-unnecessary-value-param)
     std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor,  // NOLINT(performance-unnecessary-value-param)
-    std::mutex & executor_mutex, std::chrono::duration<double> timeout, const char * op_name, std::string & error_out) {
+    std::mutex & executor_mutex, std::chrono::duration<double> timeout, const char * op_name, std::string & error_out,
+    FaultFailure & failure_out) {
   const auto clamped = std::chrono::duration<double>(std::max(timeout.count(), 0.0));
 
   if (!client || !executor) {
     error_out = std::string(op_name) + " transport not initialised";
+    failure_out = FaultFailure::Unavailable;
     return nullptr;
   }
 
   if (!client->wait_for_service(clamped)) {
     error_out = std::string(op_name) + " service not available";
+    failure_out = FaultFailure::Unavailable;
     return nullptr;
   }
 
@@ -68,6 +71,7 @@ typename Service::Response::SharedPtr invoke_fault_service(
     // this, repeated timeouts leak entries until the client is destroyed.
     client->remove_pending_request(future.request_id);
     error_out = std::string(op_name) + " service call timed out";
+    failure_out = FaultFailure::TimedOut;
     return nullptr;
   }
   return future.get();
@@ -187,10 +191,9 @@ FaultResult Ros2FaultServiceTransport::report_fault(const std::string & fault_co
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::ReportFault>(
       report_fault_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "ReportFault", result.error_message);
+      "ReportFault", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -231,10 +234,9 @@ FaultResult Ros2FaultServiceTransport::list_faults(const std::string & source_id
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::ListFaults>(
       list_faults_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "ListFaults", result.error_message);
+      "ListFaults", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -320,10 +322,9 @@ FaultWithEnvJsonResult Ros2FaultServiceTransport::get_fault_with_env(const std::
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::GetFault>(
       get_fault_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "GetFault", result.error_message);
+      "GetFault", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -366,10 +367,9 @@ FaultResult Ros2FaultServiceTransport::clear_fault(const std::string & fault_cod
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::ClearFault>(
       clear_fault_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "ClearFault", result.error_message);
+      "ClearFault", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -397,10 +397,9 @@ FaultResult Ros2FaultServiceTransport::get_snapshots(const std::string & fault_c
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::GetSnapshots>(
       get_snapshots_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "GetSnapshots", result.error_message);
+      "GetSnapshots", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -438,10 +437,9 @@ FaultResult Ros2FaultServiceTransport::get_rosbag(const std::string & id, const 
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::GetRosbag>(
       get_rosbag_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "GetRosbag", result.error_message);
+      "GetRosbag", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -468,10 +466,9 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::ListRosbags>(
       list_rosbags_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "ListRosbags", result.error_message);
+      "ListRosbags", result.error_message, result.failure);
   if (!response) {
     result.success = false;
-    result.failure = FaultFailure::Unavailable;
     return result;
   }
 
@@ -521,6 +518,8 @@ FaultResult Ros2FaultServiceTransport::list_rosbags(const std::string & entity_f
 RosbagDeleteResult Ros2FaultServiceTransport::delete_rosbag(const std::string & recording_id,
                                                             const std::vector<std::string> & scope_fault_codes) {
   RosbagDeleteResult result;
+  // A delete result carries no failure kind: no answer keeps the default status.
+  FaultFailure unused_failure = FaultFailure::Declined;
 
   auto request = std::make_shared<ros2_medkit_msgs::srv::DeleteRosbag::Request>();
   request->recording_id = recording_id;
@@ -528,7 +527,7 @@ RosbagDeleteResult Ros2FaultServiceTransport::delete_rosbag(const std::string & 
 
   auto response = invoke_fault_service<ros2_medkit_msgs::srv::DeleteRosbag>(
       delete_rosbag_client_, request, executor_, executor_mutex_, std::chrono::duration<double>(service_timeout_sec_),
-      "DeleteRosbag", result.error_message);
+      "DeleteRosbag", result.error_message, unused_failure);
   if (!response) {
     return result;
   }

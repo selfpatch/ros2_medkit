@@ -26,6 +26,7 @@
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_types.hpp"
 #include "ros2_medkit_gateway/core/faults/freeze_frame_source.hpp"
+#include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 #include "ros2_medkit_gateway/http/response_types.hpp"
@@ -234,16 +235,19 @@ class FaultHandlers {
   /// per-code DELETE resolves them. When the fault manager holds the code, each record of it in
   /// the entity's scope with its stored owner (`*` for a shared record); a record locked through
   /// another entity refuses the clear (409), or with @p skip_locked is left out. When the fault
-  /// manager does not hold the code, or its service does not answer, the code is the plugin's own:
+  /// manager does not hold the code, or there is no fault manager, the code is the plugin's own:
   /// one empty owner for the provider to resolve. An empty result means the fault manager holds
-  /// the code but no record of it is in scope.
+  /// the code but no record of it is in scope. With @p status_filter, a record whose status the
+  /// filter does not take is left out.
   tl::expected<std::vector<std::string>, ErrorInfo>
   plugin_clear_owners(const http::TypedRequest & req, const EntityInfo & entity_info, const std::string & fault_code,
-                      const nlohmann::json & held_faults, bool skip_locked);
+                      const nlohmann::json & held_faults, bool skip_locked,
+                      const FaultStatusFilter * status_filter = nullptr);
 
-  /// Every record the fault manager holds, for plugin_clear_owners(). A fault manager whose
-  /// service does not answer holds nothing the route can see: an empty array.
-  nlohmann::json held_records_for_plugin_clear();
+  /// Every record the fault manager holds, for plugin_clear_owners(). With no fault manager on
+  /// the graph there is nothing the route can see: an empty array. A fault manager that is on the
+  /// graph but does not answer in time is a 503: it may hold records the clear must respect.
+  tl::expected<nlohmann::json, ErrorInfo> held_records_for_plugin_clear(const EntityInfo & entity_info);
 
  private:
   /**

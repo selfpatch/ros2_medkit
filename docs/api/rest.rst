@@ -1950,9 +1950,11 @@ Query and manage faults.
      clear at least one; ``parameters.failed_codes`` names the code
    - **503:** Fault manager unavailable. On an entity whose faults a plugin
      serves, the gateway first reads the fault manager to learn which records
-     the code names. When the fault manager does not answer, the code is taken
-     as the plugin's own and the plugin gets the clear with an empty owner, as
-     on a gateway with no fault manager; the answer is then the plugin's.
+     the code names. When that read times out, the answer is ``503`` and
+     nothing is cleared: the fault manager runs and may hold records locked
+     through another entity. Only when there is no fault manager on the graph
+     is the code taken as the plugin's own: the plugin gets the clear with an
+     empty owner, and the answer is the plugin's.
 
 .. note::
 
@@ -1977,11 +1979,17 @@ Query and manage faults.
    ``DELETE``. A record that another entity holding it has locked for another
    client is skipped, as the global ``DELETE /api/v1/faults`` skips it.
 
+   On an entity whose faults a plugin serves, the filter applies to the
+   fault manager's records and to the plugin's listed items alike, by their
+   ``status``. A plugin item whose status is none of the fault manager's is
+   cleared only without ``?status=`` or with ``?status=all``.
+
    - **204:** Faults cleared (or none to clear)
    - **400:** Invalid status parameter
    - **500:** The fault manager refused to clear at least one record;
      ``parameters.failed_codes`` names their codes
-   - **503:** Fault manager unavailable
+   - **503:** Fault manager unavailable. On a plugin entity, also when the
+     fault manager is on the graph but its read of the held records timed out
 
 ``DELETE /api/v1/faults``
    Clear all faults across the system *(ros2_medkit extension, not SOVD)*.
