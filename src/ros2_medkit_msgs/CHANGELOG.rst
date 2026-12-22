@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_msgs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * **Breaking:** ``ListRosbags.srv`` is extended. The request gains ``bool all_recordings``: true returns every stored recording and ignores ``entity_fqn``. The response gains ``int64[] priorities``, ``bool[] deletable`` and ``string[] unavailable_recording_ids``; ``priorities`` and ``deletable`` are parallel to ``fault_codes``. Rebuild every package that uses the service against the new messages, and the fault manager and the gateway with them (`#857 <https://github.com/selfpatch/ros2_medkit/pull/857>`_, `#862 <https://github.com/selfpatch/ros2_medkit/pull/862>`_, `#865 <https://github.com/selfpatch/ros2_medkit/pull/865>`_)
 * New service ``DeleteRosbag.srv``: the request holds ``recording_id`` and ``scope_fault_codes``, the response ``success``, ``error_code`` (``not_found``, ``fault_active``, ``storage_unavailable``), ``error_message`` and ``active_fault_codes``. Packages that generate code for every service in ``ros2_medkit_msgs`` need a rebuild (`#865 <https://github.com/selfpatch/ros2_medkit/pull/865>`_)

@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_lerobot
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * Initial release of the package: the gateway plugin ``lerobot`` puts each LeRobot that lerobot-medkit watches in the entity tree. lerobot-medkit describes its setup as JSON (``version`` 1) on ``/lerobot_medkit/setup``. The plugin creates the external component ``<robot id>-lerobot`` and the external apps ``<component>-policy`` and ``<component>-medkit`` under it, for example ``so101-lerobot``. A fault reported with one of these ids as ``source_id`` is listed on that entity and rolls up to the component. It works in ``runtime_only`` discovery with no manifest (`#838 <https://github.com/selfpatch/ros2_medkit/pull/838>`_)
 * An app is online while the node that described it is in the ROS 2 graph. When the process ends, the component and its apps stay, offline. A description with the same component id replaces the earlier one. A description that breaks a rule or a bound is ignored completely. An id names one entity only (`#838 <https://github.com/selfpatch/ros2_medkit/pull/838>`_)

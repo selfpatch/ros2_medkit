@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_graph_provider
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * Built for plugin API version 9. A subscription on ``x-medkit-graph`` is served for Functions only: one that names another entity type with the same id as a Function is refused with an error. Before, it got that Function's graph. The lock check for the graph is made against the Function (`#830 <https://github.com/selfpatch/ros2_medkit/pull/830>`_)
 * The plugin module links on macOS (`#878 <https://github.com/selfpatch/ros2_medkit/pull/878>`_)

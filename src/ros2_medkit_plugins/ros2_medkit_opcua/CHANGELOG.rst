@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_opcua
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * **Breaking:** a ``plugins.opcua.auto_browse`` object without ``enabled`` turns the address-space walk on only when it sets ``root_nodes``, ``max_depth``, ``max_nodes``, ``namespace_allow`` or ``namespace_deny``. In 0.7.x any such object turned it on, so ``auto_browse: {infer_writable: false}`` beside a curated node map started a walk. To keep the walk, set ``enabled: true`` (`#783 <https://github.com/selfpatch/ros2_medkit/pull/783>`_)
 * A node map entry can name its node by ``browse_path`` or by ``node_id``, with a new top-level ``namespaces:`` map of aliases to namespace URIs. A step is ``<alias>:<BrowseName>``, ``<index>:<BrowseName>`` or ``*`` for any child, so a map written against a companion specification fits every server that implements it. Paths are resolved after each connect, so a server that renumbers its namespaces is followed to the new NodeIds. An entry whose path the live session does not have is not read, and a write to it answers 503 (`#783 <https://github.com/selfpatch/ros2_medkit/pull/783>`_)

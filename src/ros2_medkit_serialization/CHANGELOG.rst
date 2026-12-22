@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_serialization
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * A fixed array of messages given too many elements throws and no longer writes past the array. Before, a write with three elements into ``Inner[2]`` ended the gateway with a segmentation fault. A failed ``from_json`` no longer leaks the message and a failed ``serialize`` no longer frees it twice. ``from_json`` and ``from_json_to_message`` throw ``JsonConversionError`` when dynmsg throws (`#889 <https://github.com/selfpatch/ros2_medkit/pull/889>`_)
 * **Breaking:** a value is read as the type of its field. A ``string`` holding ``"123"``, ``"true"`` or ``"null"`` stays a JSON string, an empty array is ``[]`` (it was ``null``, also in ``default_value``), a ``uint64`` is an exact integer and a whole ``float64`` reads ``1.0``. In the schema ``byte`` and ``char`` are integers (0 to 255), ``wchar`` is an integer (0 to 65535), integer types carry ``minimum`` and ``maximum``, ``string<=N`` carries ``maxLength`` and ``T[<=N]`` carries ``maxItems``. NaN and infinity stay the strings ``".nan"``, ``".inf"`` and ``"-.inf"``. A ``uint64`` above the int64 range is written back correctly. **Upgrade:** compare read values by the field type: a whole ``float64`` reads ``1.0``, a ``string`` of digits stays a string, an empty array is ``[]`` (`#890 <https://github.com/selfpatch/ros2_medkit/pull/890>`_)
