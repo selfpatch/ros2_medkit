@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_fault_detection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * **Breaking (C++ API):** ``EnumMapRule`` takes ``ok_values``, more values that mean "no fault" next to ``ok_value``. A state register with several healthy values no longer raises the catch-all ``unknown_fault`` for each of them. ``ok_values`` sits between ``ok_value`` and ``unknown_fault``, so an aggregate initializer that sets ``unknown_fault`` by position no longer compiles. **Upgrade:** name the members (`#783 <https://github.com/selfpatch/ros2_medkit/pull/783>`_)
 * ``FaultRecord`` gets ``confirmed_at_ns``, the time of the last transition into CONFIRMED. It is 0 when the record was never confirmed, or when the record is built from a ``Fault`` message (`#924 <https://github.com/selfpatch/ros2_medkit/pull/924>`_)

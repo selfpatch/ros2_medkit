@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_linux_introspection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * A node is matched to its process only in the gateway's ROS domain. The domain of a process is ``ROS_DOMAIN_ID`` in ``/proc/<pid>/environ``. Before, two nodes with the same name in different domains could make the procfs, container and systemd routes serve the other domain's process, and answer 503 once that process exited. A process whose environment cannot be read is matched by name only when no process of the domain has that name, and the plugin logs one warning per such PID (`#819 <https://github.com/selfpatch/ros2_medkit/pull/819>`_)
 * **Breaking:** New plugin key ``require_same_ros_domain`` for the ``procfs``, ``systemd`` and ``container`` plugins, default ``true``. Set it to ``false`` for a node that sets its domain in code (``rclcpp::InitOptions::set_domain_id``), because its environment names another domain (`#819 <https://github.com/selfpatch/ros2_medkit/pull/819>`_)

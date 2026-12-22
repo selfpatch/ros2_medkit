@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_cmake
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * Test runner: a test is stopped at its own deadline. ``ROS2MedkitTestDomain.cmake`` sets ``MEDKIT_TEST_DEADLINE`` from the test's ``TIMEOUT`` and raises the CTest ``TIMEOUT`` by 30 s. At the deadline the runner prints every process of the test with its stack (``py-spy`` for Python, else ``eu-stack`` or ``gdb``) and kills the whole tree. A process the test leaves running 5 s after its command exits is reported by pid and command line, then killed. The domain gate fails a wrapped test that has no deadline (`#923 <https://github.com/selfpatch/ros2_medkit/pull/923>`_)
 * New Python module ``medkit_test_harness``, installed on the Python path. ``ManagedProcess`` starts a child in its own session, reads its output on a thread so a full pipe never blocks it, waits for lines with a deadline, and stops the whole process group (SIGTERM, then SIGKILL) on exit. ``ament_cmake_python`` is a new ``buildtool_depend`` (`#934 <https://github.com/selfpatch/ros2_medkit/pull/934>`_)

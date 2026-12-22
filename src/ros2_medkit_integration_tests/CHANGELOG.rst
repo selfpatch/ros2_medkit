@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_integration_tests
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * **Breaking:** ``create_test_launch()`` starts the demo nodes and the fault manager together with the gateway. The default of ``demo_delay`` is ``None``, it was ``2.0``. A test waits for what it needs: ``GatewayTestCase`` waits for health, and for discovery when the test sets ``MIN_EXPECTED_APPS``, ``REQUIRED_AREAS``, ``REQUIRED_APPS`` or ``REQUIRED_FUNCTIONS``. A test that checks a late start passes ``demo_delay`` (for example ``demo_delay=15.0``) (`#953 <https://github.com/selfpatch/ros2_medkit/pull/953>`_)
 * ``wait_for_gateway(base_url, *, timeout=..., **request_kwargs)`` in ``ros2_medkit_test_utils.gateway_test_case`` waits until ``GET /health`` answers. A 401 or 403 counts as up, so a gateway with ``require_auth_for: all`` can be waited for. ``GatewayTestCase`` uses it (`#953 <https://github.com/selfpatch/ros2_medkit/pull/953>`_)

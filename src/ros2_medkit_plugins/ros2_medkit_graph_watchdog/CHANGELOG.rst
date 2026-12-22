@@ -2,7 +2,7 @@
 Changelog for package ros2_medkit_graph_watchdog
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-0.8.0 (2026-12-21)
+0.8.0 (2026-12-22)
 ------------------
 * ``GET /x-medkit-watchdog`` reports ``tick``, the tick of the last successful gate update. It starts at 0 on each gateway start and only grows. ``schema_version`` is ``"1.1.0"`` (a new field only). A client can wait for N detector cycles and needs no fixed wait (`#956 <https://github.com/selfpatch/ros2_medkit/pull/956>`_)
 * In hybrid discovery the ``param_drift`` detector's parameter client node ``_graph_watchdog_param_client`` is no longer listed as an unmanifested node in the linking report (`#832 <https://github.com/selfpatch/ros2_medkit/pull/832>`_)
