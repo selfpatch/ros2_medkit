@@ -688,7 +688,8 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   void apply_comms_lost_answer(bool found, const std::vector<std::string> & reporting_sources);
 
   // The ids a fault reported by THIS process can carry: the component id being
-  // served, every placeholder this process assigned, and the NodeMap default.
+  // served (the NodeMap default when the map names none), every placeholder this
+  // process assigned, and - without a node map only - the endpoint stand-ins.
   // Poll thread only (see drive_comms_lost_decision).
   std::unordered_set<std::string> reporting_ids_of_this_process() const;
 

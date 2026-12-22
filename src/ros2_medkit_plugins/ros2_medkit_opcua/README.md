@@ -1186,10 +1186,16 @@ other bridge's link.
 
 So the plugin asks the fault manager who reported the standing fault, and clears
 it only when **every** reporting source is an id this process could have
-reported under: the component id it serves, the last few `opcua-<host>` stand-ins
-it assigned in this process, the stand-ins of the endpoint it started on and of
-the one it is connected to, and the node-map default a YAML without a
-`component_id` reports under. The endpoint stand-ins cover a previous process
+reported under: the component id it serves (the node-map default when the YAML
+names no `component_id`), the last few `opcua-<host>` stand-ins it assigned in
+this process, and, without a node map only, the stand-ins of the endpoint it
+started on and of the one it is connected to. A bridge whose node map names a
+`component_id` reports under that id only, so a fault another bridge on the host
+raised under the node-map default or an endpoint stand-in is left standing.
+This includes the bridge's own earlier record: after a bridge moves from
+config-less (or a map without `component_id`) to a map that names one, the
+`PLC_COMMS_LOST` it raised before is cleared by an operator.
+The endpoint stand-ins cover a previous process
 that never reached its PLC: it reported under the stand-in of the configured
 `endpoint_url`, or of the client default `opc.tcp://localhost:4840` when
 discovery had found nothing, and the next process derives the same id from the
