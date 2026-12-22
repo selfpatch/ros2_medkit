@@ -498,7 +498,9 @@ class TestDataRead(GatewayTestCase):
         self.assertEqual(self.get_json(f'{app}/data?groups=unknown')['items'], [])
         self.assertEqual(self.get_json(f'{app}/data-groups?category=storedData')['items'], [])
         self.assertIn('engine', [
-            group['id'] for group in self.get_json(f'{app}/data-groups?category=currentData')['items']
+            group['id'] for group in self.get_json(
+                f'{app}/data-groups?category=currentData'
+            )['items']
         ])
         response = requests.get(f'{self.BASE_URL}/apps/does_not_exist/data-groups', timeout=10)
         self.assertEqual(response.status_code, 404, response.text)

@@ -96,8 +96,8 @@ GroupDefinitions data_group_definitions(const ThreadSafeEntityCache & cache, Sov
 
 bool has_any(const json & values, const std::vector<std::string> & requested) {
   return values.is_array() && std::any_of(requested.begin(), requested.end(), [&](const auto & value) {
-    return std::find(values.begin(), values.end(), json(value)) != values.end();
-  });
+           return std::find(values.begin(), values.end(), json(value)) != values.end();
+         });
 }
 
 void assign_groups(json & item, const GroupDefinitions & definitions) {
@@ -122,8 +122,8 @@ void assign_groups(json & item, const GroupDefinitions & definitions) {
   auto topic = id;
   if (item.contains("x-medkit") && item["x-medkit"].is_object()) {
     const auto & extension = item["x-medkit"];
-    if (extension.contains("ros2") && extension["ros2"].is_object() &&
-        extension["ros2"].contains("topic") && extension["ros2"]["topic"].is_string()) {
+    if (extension.contains("ros2") && extension["ros2"].is_object() && extension["ros2"].contains("topic") &&
+        extension["ros2"]["topic"].is_string()) {
       topic = extension["ros2"]["topic"].get<std::string>();
     }
   }
@@ -148,22 +148,25 @@ void apply_data_groups(json & response, const GroupDefinitions & definitions, co
     auto categories = req.query_values("categories");
     auto tags = req.query_values("tags");
     if (!groups.empty() || !categories.empty() || !tags.empty()) {
-      items.erase(std::remove_if(items.begin(), items.end(), [&](const auto & item) {
-        if (!item.is_object()) {
-          return true;
-        }
-        if (!groups.empty()) {
-          if (!item.contains("groups") || !has_any(item["groups"], groups)) {
-            return true;
-          }
-        } else if (!categories.empty() &&
-                   (!item.contains("category") || !item["category"].is_string() ||
-                    std::find(categories.begin(), categories.end(),
-                              item["category"].template get<std::string>()) == categories.end())) {
-          return true;
-        }
-        return !tags.empty() && (!item.contains("tags") || !has_any(item["tags"], tags));
-      }), items.end());
+      items.erase(
+          std::remove_if(items.begin(), items.end(),
+                         [&](const auto & item) {
+                           if (!item.is_object()) {
+                             return true;
+                           }
+                           if (!groups.empty()) {
+                             if (!item.contains("groups") || !has_any(item["groups"], groups)) {
+                               return true;
+                             }
+                           } else if (!categories.empty() &&
+                                      (!item.contains("category") || !item["category"].is_string() ||
+                                       std::find(categories.begin(), categories.end(),
+                                                 item["category"].template get<std::string>()) == categories.end())) {
+                             return true;
+                           }
+                           return !tags.empty() && (!item.contains("tags") || !has_any(item["tags"], tags));
+                         }),
+          items.end());
     }
   }
   if (response.contains("x-medkit") && response["x-medkit"].is_object() &&

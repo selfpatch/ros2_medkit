@@ -1078,9 +1078,9 @@ void RESTServer::setup_routes() {
 
     // Data-groups use the same discovered data inventory as the data list.
     reg.get<dto::DataGroupList>(entity_path + "/data-groups",
-                            [this](http::TypedRequest req) -> http::Result<dto::DataGroupList> {
-                              return data_handlers_->data_groups(req);
-                            })
+                                [this](http::TypedRequest req) -> http::Result<dto::DataGroupList> {
+                                  return data_handlers_->data_groups(req);
+                                })
         .tag("Data")
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List data groups for ") + et.singular)
@@ -1104,12 +1104,21 @@ void RESTServer::setup_routes() {
         .summary(std::string("List data items for ") + et.singular)
         .description(std::string("Lists all data items (ROS 2 topics) available on this ") + et.singular + ".")
         .add_query_parameters(nlohmann::json::array({
-            {{"name", "groups"}, {"in", "query"}, {"description", "Match any listed data group (overrides categories)"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
-            {{"name", "categories"}, {"in", "query"}, {"description", "Match any listed category"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
-            {{"name", "tags"}, {"in", "query"}, {"description", "Also match any listed data-item tag"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
+            {{"name", "groups"},
+             {"in", "query"},
+             {"description", "Match any listed data group (overrides categories)"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+             {"explode", true}},
+            {{"name", "categories"},
+             {"in", "query"},
+             {"description", "Match any listed category"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+             {"explode", true}},
+            {{"name", "tags"},
+             {"in", "query"},
+             {"description", "Also match any listed data-item tag"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
+             {"explode", true}},
         }))
         // DataHandlers::list_data -> fan_out_collection<DataItem>.
         .fan_out_aware()

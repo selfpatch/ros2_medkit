@@ -114,8 +114,8 @@ inline constexpr std::string_view dto_name<XMedkitDataItem> = "XMedkitDataItem";
 struct DataItem {
   std::string id;
   std::string name;
-  std::string category;                     // always "currentData"
-  std::optional<XMedkitDataItem> x_medkit;  // wire key: "x-medkit"
+  std::string category;                            // always "currentData"
+  std::optional<XMedkitDataItem> x_medkit;         // wire key: "x-medkit"
   std::optional<std::vector<std::string>> groups;  // groups containing this data item
   std::optional<std::vector<std::string>> tags;
 };

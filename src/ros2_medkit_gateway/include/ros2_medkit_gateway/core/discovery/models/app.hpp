@@ -173,11 +173,11 @@ struct App {
 inline bool operator==(const App & a, const App & b) {
   return a.id == b.id && a.name == b.name && a.translation_id == b.translation_id && a.description == b.description &&
          a.tags == b.tags && a.component_id == b.component_id && a.depends_on == b.depends_on &&
-         a.data_groups == b.data_groups &&
-         a.ros_binding == b.ros_binding && a.bound_fqn == b.bound_fqn && a.is_online == b.is_online &&
-         a.external == b.external && a.topics == b.topics && a.services == b.services && a.actions == b.actions &&
-         a.source == b.source && a.original_id == b.original_id && a.routed_to == b.routed_to &&
-         a.contributors == b.contributors && a.declared_source == b.declared_source && a.available == b.available;
+         a.data_groups == b.data_groups && a.ros_binding == b.ros_binding && a.bound_fqn == b.bound_fqn &&
+         a.is_online == b.is_online && a.external == b.external && a.topics == b.topics && a.services == b.services &&
+         a.actions == b.actions && a.source == b.source && a.original_id == b.original_id &&
+         a.routed_to == b.routed_to && a.contributors == b.contributors && a.declared_source == b.declared_source &&
+         a.available == b.available;
 }
 inline bool operator!=(const App & a, const App & b) {
   return !(a == b);

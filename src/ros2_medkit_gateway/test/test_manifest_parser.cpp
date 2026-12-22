@@ -312,7 +312,8 @@ apps:
     data_groups:
       - {id: environment, data_ids: []}
       - {id: environment, data_ids: []}
-)"), std::exception);
+)"),
+               std::exception);
 }
 
 TEST_F(ManifestParserTest, ParseAppExternal) {

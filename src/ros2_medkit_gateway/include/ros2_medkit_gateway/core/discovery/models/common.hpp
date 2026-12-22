@@ -31,8 +31,7 @@ struct DataGroupDefinition {
   std::vector<std::string> data_ids;
 
   bool operator==(const DataGroupDefinition & other) const {
-    return id == other.id && name == other.name && translation_id == other.translation_id &&
-           data_ids == other.data_ids;
+    return id == other.id && name == other.name && translation_id == other.translation_id && data_ids == other.data_ids;
   }
 };
 
