@@ -76,14 +76,23 @@ async def build(server, args):
     ns = {uri: await server.register_namespace(uri) for uri in order}
     di, rob, cell, line = ns[DI], ns[ROBOTICS], ns[CELL], ns[LINE]
 
+    # asyncua 3 takes a fixed NodeId only through the *_with_id methods; 2.x (the
+    # last release for Python 3.10, so Humble) has no such methods and takes it
+    # in add_object/add_variable.
     async def add_object(parent, namespace, identifier, name_ns, name):
-        return await parent.add_object(ua.NodeId(identifier, namespace),
-                                       ua.QualifiedName(name, name_ns))
+        nodeid = ua.NodeId(identifier, namespace)
+        bname = ua.QualifiedName(name, name_ns)
+        if hasattr(parent, 'add_object_with_id'):
+            return await parent.add_object_with_id(nodeid, bname)
+        return await parent.add_object(nodeid, bname)
 
     async def add_variable(parent, namespace, identifier, name, value, variant_type):
-        node = await parent.add_variable(ua.NodeId(identifier, namespace),
-                                         ua.QualifiedName(name, namespace), value, variant_type)
-        return node
+        nodeid = ua.NodeId(identifier, namespace)
+        bname = ua.QualifiedName(name, namespace)
+        if hasattr(parent, 'add_variable_with_id'):
+            return await parent.add_variable_with_id(
+                nodeid, bname, ua.Variant(value, variant_type))
+        return await parent.add_variable(nodeid, bname, value, variant_type)
 
     variables = {}
     device_set = await add_object(server.nodes.objects, di, 5001, di, 'DeviceSet')
@@ -121,7 +130,8 @@ async def run_command(variables, line):
     if parts[0] == 'set' and len(parts) == 3:
         variant_type = await node.read_data_type_as_variant_type()
         value = parts[2] == '1' if variant_type == ua.VariantType.Boolean else float(parts[2])
-        await node.write_value(ua.Variant(value, variant_type))
+        # asyncua 3 refuses a ready-made Variant here; both 2.x and 3 take the type.
+        await node.write_value(value, variant_type)
         return f'OK {parts[1]}={parts[2]}'
     return f'ERR {line}'
 
