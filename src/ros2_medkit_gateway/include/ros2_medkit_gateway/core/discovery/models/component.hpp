@@ -76,6 +76,7 @@ struct Component {
   /// Mirrors App::external so a device Component owns its fault_manager faults
   /// without a synthetic child App (#516).
   std::optional<bool> external;
+  std::optional<std::vector<DataGroupDefinition>> data_groups;  ///< Manifest groups; absent enables fallback
 
   /**
    * @brief Convert to JSON representation
@@ -212,6 +213,7 @@ inline bool operator==(const Component & a, const Component & b) {
   return a.id == b.id && a.name == b.name && a.namespace_path == b.namespace_path && a.fqn == b.fqn &&
          a.type == b.type && a.area == b.area && a.source == b.source && a.translation_id == b.translation_id &&
          a.description == b.description && a.variant == b.variant && a.tags == b.tags &&
+         a.data_groups == b.data_groups &&
          a.parent_component_id == b.parent_component_id && a.depends_on == b.depends_on &&
          a.original_id == b.original_id && a.routed_to == b.routed_to && a.contributors == b.contributors &&
          a.services == b.services && a.actions == b.actions && a.topics == b.topics &&

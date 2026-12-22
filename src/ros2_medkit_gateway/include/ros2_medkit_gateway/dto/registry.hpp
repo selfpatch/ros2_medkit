@@ -71,7 +71,7 @@ using AllDtos = std::tuple<
     // schema for it would be a type every generated client carries and none
     // can ever receive.
     XMedkitDataItem, DataItem, Collection<DataItem, DataListXMedkit>, DataListXMedkit, DataWriteRequest, DataListResult,
-    DataValue,
+    DataValue, DataGroupReference, DataGroupList,
     // Lock domain DTOs
     Lock, Collection<Lock>, AcquireLockRequest, ExtendLockRequest,
     // Trigger domain DTOs

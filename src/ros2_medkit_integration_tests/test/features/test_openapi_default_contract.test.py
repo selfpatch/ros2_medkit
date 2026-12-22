@@ -39,7 +39,7 @@ from ros2_medkit_test_utils.launch_helpers import create_test_launch
 
 HTTP_METHODS = {'get', 'post', 'put', 'delete', 'patch', 'head', 'options'}
 ENTITY_TYPES = ('areas', 'components', 'apps', 'functions')
-STUB_COLLECTIONS = ('data-categories', 'data-groups')
+STUB_COLLECTIONS = ('data-categories',)
 DISABLED_RESOURCES = {'scripts', 'updates', 'fault-triggers'}
 TRANSITIONS = ('start', 'shutdown', 'restart', 'force-shutdown', 'force-restart')
 

@@ -91,7 +91,7 @@ void populate_test_routes(RouteRegistry & reg) {
     seed_get_no_summary(reg, entity_path + "/data", "Data");
     seed_get_no_summary(reg, entity_path + "/data/{data_id}", "Data");
     seed_get_501(reg, entity_path + "/data-categories", "Data");
-    seed_get_501(reg, entity_path + "/data-groups", "Data");
+    seed_get_no_summary(reg, entity_path + "/data-groups", "Data");
     seed_get_no_summary(reg, entity_path + "/operations", "Operations");
     seed_get_no_summary(reg, entity_path + "/operations/{operation_id}", "Operations");
     seed_get_no_summary(reg, entity_path + "/configurations", "Configuration");
@@ -481,7 +481,7 @@ TEST_F(CapabilityGeneratorTest, EntityDocumentOffersAPerEntityPluginCollectionOn
   EXPECT_TRUE(own->at("paths").contains(vendor_path)) << "registered for this component too";
 }
 
-// data-categories and data-groups are registered with `.only_status(501, ...)`,
+// data-categories is registered with `.only_status(501, ...)`,
 // so the sub-document must not offer a success a client can never observe. It
 // used to fall through to a generic listing that declared a 200.
 //
@@ -496,7 +496,7 @@ TEST_F(CapabilityGeneratorTest, NotImplementedCollectionsDeclareNoSuccess) {
   auto result = generator_->generate(entity_path);
   ASSERT_TRUE(result.has_value());
 
-  for (const auto * col : {"/data-categories", "/data-groups"}) {
+  for (const auto * col : {"/data-categories"}) {
     const auto & responses = result->at("paths").at(entity_path + col).at("get").at("responses");
     EXPECT_TRUE(responses.contains("501")) << col;
     for (auto it = responses.begin(); it != responses.end(); ++it) {

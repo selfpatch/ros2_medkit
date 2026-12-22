@@ -116,15 +116,44 @@ struct DataItem {
   std::string name;
   std::string category;                     // always "currentData"
   std::optional<XMedkitDataItem> x_medkit;  // wire key: "x-medkit"
+  std::optional<std::vector<std::string>> groups;  // groups containing this data item
+  std::optional<std::vector<std::string>> tags;
 };
 
 template <>
 inline constexpr auto dto_fields<DataItem> =
     std::make_tuple(field("id", &DataItem::id), field("name", &DataItem::name), field("category", &DataItem::category),
+                    field("groups", &DataItem::groups), field("tags", &DataItem::tags),
                     field("x-medkit", &DataItem::x_medkit));
 
 template <>
 inline constexpr std::string_view dto_name<DataItem> = "DataItem";
+
+struct DataGroupReference {
+  std::string id;
+  std::string name;
+  std::optional<std::string> translation_id;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupReference> =
+    std::make_tuple(field("id", &DataGroupReference::id), field("name", &DataGroupReference::name),
+                    field("translation_id", &DataGroupReference::translation_id));
+
+template <>
+inline constexpr std::string_view dto_name<DataGroupReference> = "DataGroupReference";
+
+struct DataGroupList {
+  std::vector<DataGroupReference> items;
+  std::optional<nlohmann::json> x_medkit;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupList> =
+    std::make_tuple(field("items", &DataGroupList::items), field("x-medkit", &DataGroupList::x_medkit));
+
+template <>
+inline constexpr std::string_view dto_name<DataGroupList> = "DataGroupList";
 
 // =============================================================================
 // DataListXMedkit - x-medkit vendor extension on the data collection list

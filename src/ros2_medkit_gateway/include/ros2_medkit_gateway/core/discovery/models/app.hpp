@@ -148,6 +148,7 @@ struct App {
   /// entity is being retained from its last known declaration. A retained
   /// entity stays addressable and reports why it cannot be reached.
   bool available{true};
+  std::optional<std::vector<DataGroupDefinition>> data_groups;  ///< Manifest groups; absent enables fallback
 
   // === Serialization methods ===
 
@@ -172,6 +173,7 @@ struct App {
 inline bool operator==(const App & a, const App & b) {
   return a.id == b.id && a.name == b.name && a.translation_id == b.translation_id && a.description == b.description &&
          a.tags == b.tags && a.component_id == b.component_id && a.depends_on == b.depends_on &&
+         a.data_groups == b.data_groups &&
          a.ros_binding == b.ros_binding && a.bound_fqn == b.bound_fqn && a.is_online == b.is_online &&
          a.external == b.external && a.topics == b.topics && a.services == b.services && a.actions == b.actions &&
          a.source == b.source && a.original_id == b.original_id && a.routed_to == b.routed_to &&

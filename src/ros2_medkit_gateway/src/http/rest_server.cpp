@@ -1031,8 +1031,8 @@ void RESTServer::setup_routes() {
     // free-form JSON (UDS sends a bare hex-encoded string, OPC-UA writes
     // vendor-specific objects) so a single framework-level body schema would
     // break plugin compatibility. The OpenAPI request-body schema is attached
-    // manually below. The 501 stubs (data-categories / data-groups) ride on
-    // the same typed-error renderer; their success type is a dummy DTO.
+    // manually below. The 501 data-categories stub rides on
+    // the same typed-error renderer; its success type is a dummy DTO.
     //
     // Data item (specific topic) - MUST be before data collection to avoid (.+) capture
     reg.get<dto::DataValue>(entity_path + "/data/{data_id}",
@@ -1076,16 +1076,17 @@ void RESTServer::setup_routes() {
         .only_status(501, "Data categories are not implemented for ROS 2")
         .operation_id(std::string("list") + capitalize(et.singular) + "DataCategories");
 
-    // Data-groups. Unconditionally 501 (see data-categories above).
-    reg.get<dto::DataValue>(entity_path + "/data-groups",
-                            [this](http::TypedRequest req) -> http::Result<dto::DataValue> {
+    // Data-groups use the same discovered data inventory as the data list.
+    reg.get<dto::DataGroupList>(entity_path + "/data-groups",
+                            [this](http::TypedRequest req) -> http::Result<dto::DataGroupList> {
                               return data_handlers_->data_groups(req);
                             })
         .tag("Data")
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List data groups for ") + et.singular)
         .description(std::string("Lists available data groups for this ") + et.singular + ".")
-        .only_status(501, "Data groups are not implemented for ROS 2")
+        .query_param("category", "Only groups containing data in this category")
+        .fan_out_aware()
         .operation_id(std::string("list") + capitalize(et.singular) + "DataGroups");
 
     // Data collection (all topics). Returns the opaque `DataListResult` envelope
@@ -1102,6 +1103,14 @@ void RESTServer::setup_routes() {
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List data items for ") + et.singular)
         .description(std::string("Lists all data items (ROS 2 topics) available on this ") + et.singular + ".")
+        .add_query_parameters(nlohmann::json::array({
+            {{"name", "groups"}, {"in", "query"}, {"description", "Match any listed data group (overrides categories)"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
+            {{"name", "categories"}, {"in", "query"}, {"description", "Match any listed category"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
+            {{"name", "tags"}, {"in", "query"}, {"description", "Also match any listed data-item tag"},
+             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}}, {"explode", true}},
+        }))
         // DataHandlers::list_data -> fan_out_collection<DataItem>.
         .fan_out_aware()
         .operation_id(std::string("list") + capitalize(et.singular) + "Data");

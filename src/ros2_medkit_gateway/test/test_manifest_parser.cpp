@@ -278,6 +278,43 @@ apps:
   EXPECT_EQ(app.ros_binding->namespace_pattern, "/nav2");
 }
 
+TEST_F(ManifestParserTest, ParseDataGroups) {
+  const auto manifest = parser_.parse_string(R"(
+manifest_version: "1.0"
+components:
+  - id: ecu
+    data_groups: []
+apps:
+  - id: sensor
+    data_groups:
+      - id: environment
+        name: Environment
+        translation_id: environment_label
+        data_ids: [/robot/temperature, /robot/pressure]
+  - id: other
+)");
+  ASSERT_TRUE(manifest.components.at(0).data_groups);
+  EXPECT_TRUE(manifest.components.at(0).data_groups->empty());
+  ASSERT_TRUE(manifest.apps.at(0).data_groups);
+  const auto & group = manifest.apps.at(0).data_groups->at(0);
+  EXPECT_EQ(group.id, "environment");
+  EXPECT_EQ(group.name, "Environment");
+  EXPECT_EQ(group.translation_id, "environment_label");
+  EXPECT_EQ(group.data_ids, (std::vector<std::string>{"/robot/temperature", "/robot/pressure"}));
+  EXPECT_FALSE(manifest.apps.at(1).data_groups);
+}
+
+TEST_F(ManifestParserTest, RejectDuplicateDataGroupIds) {
+  EXPECT_THROW(parser_.parse_string(R"(
+manifest_version: "1.0"
+apps:
+  - id: sensor
+    data_groups:
+      - {id: environment, data_ids: []}
+      - {id: environment, data_ids: []}
+)"), std::exception);
+}
+
 TEST_F(ManifestParserTest, ParseAppExternal) {
   const std::string yaml = R"(
 manifest_version: "1.0"

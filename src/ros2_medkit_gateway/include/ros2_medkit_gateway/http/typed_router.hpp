@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/dto/query.hpp"
@@ -112,6 +113,16 @@ class TypedRequest {
     }
     // NOLINTNEXTLINE(readability-redundant-string-cstr)
     return req_.get_param_value(name_str.c_str());
+  }
+
+  /// Return all occurrences of a repeatable query parameter, in wire order.
+  std::vector<std::string> query_values(const std::string & name) const {
+    std::vector<std::string> values;
+    const auto range = req_.params.equal_range(name);
+    for (auto it = range.first; it != range.second; ++it) {
+      values.push_back(it->second);
+    }
+    return values;
   }
 
   /// Parses the request's query string into a typed query DTO `T`, using the

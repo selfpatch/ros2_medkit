@@ -101,13 +101,14 @@ class DataHandlers {
   http::Result<dto::DataValue> data_categories(const http::TypedRequest & req);
 
   /**
-   * @brief List data groups (not implemented for ROS 2).
+   * @brief List logical data groups.
    *
-   * GET /{entities}/{id}/data-groups - returns 501 Not Implemented.
+   * GET /{entities}/{id}/data-groups.
    */
-  http::Result<dto::DataValue> data_groups(const http::TypedRequest & req);
+  http::Result<dto::DataGroupList> data_groups(const http::TypedRequest & req);
 
  private:
+  http::Result<dto::DataListResult> list_data_impl(const http::TypedRequest & req, bool listing_groups);
   HandlerContext & ctx_;
 };
 
