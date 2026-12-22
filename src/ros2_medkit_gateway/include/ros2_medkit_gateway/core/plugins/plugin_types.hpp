@@ -89,10 +89,13 @@ namespace ros2_medkit_gateway {
 ///       plugin hosted without a PluginManager can wire its own. Both are
 ///       non-virtual and change no layout.
 ///
+/// - v10: GatewayPlugin::PluginRoute gains required_role (layout change).
+///       Existing three-field route initializers default to ADMIN.
+///
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type
 /// that crosses the plugin boundary changes layout.
-constexpr int PLUGIN_API_VERSION = 9;
+constexpr int PLUGIN_API_VERSION = 10;
 
 /// Log severity levels for plugin logging callback
 enum class PluginLogLevel { kInfo, kWarn, kError };

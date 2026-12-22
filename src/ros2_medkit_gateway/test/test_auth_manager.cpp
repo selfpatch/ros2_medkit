@@ -105,6 +105,71 @@ class AuthManagerTest : public ::testing::Test {
   std::unique_ptr<AuthManager> auth_manager_;
 };
 
+TEST_F(AuthManagerTest, PluginRouteUsesExactRegexAndMinimumRole) {
+  auth_manager_->add_plugin_route_pattern("GET", R"(/api/v1/x-vendor/([0-9]+))", UserRole::VIEWER);
+  auth_manager_->add_plugin_route_pattern("POST", R"(/api/v1/x-vendor/([0-9]+))", UserRole::OPERATOR);
+  auth_manager_->add_plugin_route_pattern("GET", "/api/v1/x-private", UserRole::ADMIN);
+
+  for (auto role : {UserRole::VIEWER, UserRole::OPERATOR, UserRole::CONFIGURATOR, UserRole::ADMIN}) {
+    EXPECT_TRUE(auth_manager_->check_authorization(role, "GET", "/api/v1/x-vendor/42").authorized);
+    EXPECT_EQ(auth_manager_->check_authorization(role, "POST", "/api/v1/x-vendor/42").authorized,
+              role != UserRole::VIEWER);
+    EXPECT_EQ(auth_manager_->check_authorization(role, "GET", "/api/v1/x-private").authorized, role == UserRole::ADMIN);
+  }
+  EXPECT_FALSE(auth_manager_->check_authorization(UserRole::VIEWER, "GET", "/api/v1/x-vendor/abc").authorized);
+  EXPECT_FALSE(auth_manager_->check_authorization(UserRole::VIEWER, "GET", "/api/v1/x-vendor/42/").authorized);
+  EXPECT_FALSE(auth_manager_->check_authorization(UserRole::VIEWER, "PUT", "/api/v1/x-vendor/42").authorized);
+}
+
+TEST_F(AuthManagerTest, PluginRolesCannotWidenOrNarrowEarlierRoutes) {
+  auth_manager_->add_core_route_pattern("PUT", R"(/api/v1/components/([^/]+)/configurations/([^/]+))");
+  auth_manager_->add_core_route_pattern("GET", "/api/v1/components");
+  auth_manager_->add_plugin_route_pattern("PUT", R"(/api/v1/components/(.+))", UserRole::VIEWER);
+  auth_manager_->add_plugin_route_pattern("GET", "/api/v1/components", UserRole::ADMIN);
+
+  EXPECT_FALSE(
+      auth_manager_->check_authorization(UserRole::VIEWER, "PUT", "/api/v1/components/engine/configurations/threshold")
+          .authorized);
+  EXPECT_FALSE(
+      auth_manager_
+          ->check_authorization(UserRole::OPERATOR, "PUT", "/api/v1/components/engine/configurations/threshold")
+          .authorized);
+  EXPECT_TRUE(
+      auth_manager_
+          ->check_authorization(UserRole::CONFIGURATOR, "PUT", "/api/v1/components/engine/configurations/threshold")
+          .authorized);
+  EXPECT_TRUE(auth_manager_->check_authorization(UserRole::VIEWER, "GET", "/api/v1/components").authorized);
+  EXPECT_TRUE(auth_manager_->check_authorization(UserRole::VIEWER, "PUT", "/api/v1/components/x-vendor").authorized);
+}
+
+TEST_F(AuthManagerTest, PluginRouteUsesFirstMatchInsteadOfUnionOfPermissions) {
+  auth_manager_->add_plugin_route_pattern("GET", "/api/v1/x-vendor/private", UserRole::ADMIN);
+  auth_manager_->add_plugin_route_pattern("GET", R"(/api/v1/x-vendor/([^/]+))", UserRole::VIEWER);
+  EXPECT_FALSE(auth_manager_->check_authorization(UserRole::VIEWER, "GET", "/api/v1/x-vendor/private").authorized);
+  EXPECT_TRUE(auth_manager_->check_authorization(UserRole::VIEWER, "GET", "/api/v1/x-vendor/public").authorized);
+  EXPECT_TRUE(auth_manager_->check_authorization(UserRole::ADMIN, "GET", "/api/v1/x-vendor/private").authorized);
+}
+
+TEST_F(AuthManagerTest, PluginRoleIsEnforcedOnlyWhenAuthenticationIsRequired) {
+  auto config = config_;
+  config.require_auth_for = AuthRequirement::ALL;
+  AuthManager manager(config);
+  manager.add_plugin_route_pattern("GET", "/api/v1/x-vendor", UserRole::OPERATOR);
+  AuthMiddleware middleware(config, &manager);
+  auto viewer = manager.authenticate("viewer_user", "viewer_password");
+  auto op = manager.authenticate("operator_user", "operator_password");
+  ASSERT_TRUE(viewer.has_value());
+  ASSERT_TRUE(op.has_value());
+  EXPECT_EQ(middleware.process({"GET", "/api/v1/x-vendor", std::nullopt}).status_code, 401);
+  EXPECT_EQ(middleware.process({"GET", "/api/v1/x-vendor", "Bearer invalid"}).status_code, 401);
+  EXPECT_EQ(middleware.process({"GET", "/api/v1/x-vendor", "Bearer " + viewer->access_token}).status_code, 403);
+  EXPECT_TRUE(middleware.process({"GET", "/api/v1/x-vendor", "Bearer " + op->access_token}).allowed);
+
+  AuthMiddleware write_only(config_, auth_manager_.get());
+  auth_manager_->add_plugin_route_pattern("GET", "/api/v1/x-vendor", UserRole::ADMIN);
+  EXPECT_TRUE(write_only.process({"GET", "/api/v1/x-vendor", std::nullopt}).allowed);
+}
+
 // Test configuration builder
 TEST(AuthConfigBuilderTest, BuildValidConfig) {
   AuthConfig config = AuthConfigBuilder()
