@@ -8,7 +8,7 @@ Gateway plugin exposing medkit entity data via ROS 2 services. Enables ROS 2 nod
 |---------|------|-------------|
 | `/medkit/list_entities` | `ros2_medkit_msgs/srv/ListEntities` | List all discovered entities (apps, components, areas) |
 | `/medkit/list_entity_faults` | `ros2_medkit_msgs/srv/ListFaultsForEntity` | Get faults for a specific entity |
-| `/medkit/get_entity_data` | `ros2_medkit_msgs/srv/GetEntityData` | Get entity topic data (not yet implemented) |
+| `/medkit/get_entity_data` | `ros2_medkit_msgs/srv/GetEntityData` | Get entity topic data |
 | `/medkit/get_capabilities` | `ros2_medkit_msgs/srv/GetCapabilities` | Get SOVD capabilities for an entity |
 
 Service prefix is configurable via `plugins.sovd_service_interface.service_prefix` parameter (default: `/medkit`).
@@ -25,6 +25,15 @@ runtime, plugin or peer entities mix with the manifest's, for example an undecla
 component. Runtime discovery alone shares one too: a node named like the first segment of its namespace
 (`/powertrain/powertrain`) gives an app and a function of one id. The REST API names the entity type in its routes (`/apps/{id}/faults`, `/components/{id}/faults`), so a
 client reaches each of those entities there.
+
+`get_entity_data` returns JSON keyed by full topic name, with the sampled message as each value.
+An empty `data_keys` requests all associated topics; an explicit list must contain only topics
+associated with the entity. Duplicate keys are sampled once. Sampling uses the gateway's topic
+provider with a one-second timeout per batch of samples. If a sample is unavailable, the response
+contains any available samples, `success=false`, and an error naming the missing topics.
+An entity with no topics returns an empty JSON object and succeeds. The service samples the local
+topic transport; entities with peer-owned members are refused rather than sampling potentially unrelated
+local topics. Remote gateway forwarding and plugin-defined data items are not supported.
 
 ## Usage
 

@@ -624,7 +624,10 @@ class MinimalServices : public gw::GatewayServices {
     return fault_events_;
   }
   gw::TopicDataProvider * topic_data_provider() override {
-    return nullptr;
+    return topic_provider_;
+  }
+  void set_topic_provider(gw::TopicDataProvider * provider) {
+    topic_provider_ = provider;
   }
   gw::TriggerManager * trigger_manager() override {
     return triggers_;
@@ -685,6 +688,7 @@ class MinimalServices : public gw::GatewayServices {
   std::unique_ptr<gw::PluginManager> plugins_;
   gw::FreezeFrameSource * freeze_frames_{nullptr};
   gw::FaultEventSource * fault_events_{nullptr};
+  gw::TopicDataProvider * topic_provider_{nullptr};
   gw::LockManager * locks_{nullptr};
   gw::ScriptManager * scripts_{nullptr};
   gw::TriggerManager * triggers_{nullptr};
@@ -1349,7 +1353,12 @@ bool check_triggers() {
 bool check_plugin_context_and_fault_triggers() {
   bool ok = true;
   MinimalServices services;
-  services.mutable_cache().update_apps({online_app("plugin_app", "Plugin app")});
+  auto app = online_app("plugin_app", "Plugin app");
+  app.topics.publishes = {"/speed", "/temperature"};
+  auto peer = online_app("peer_data", "Peer data");
+  peer.source = "peer:remote";
+  peer.topics.publishes = {"/speed"};
+  services.mutable_cache().update_apps({app, peer});
   gw::LockManager locks(services.entity_cache(), gw::LockConfig{});
   services.set_lock_manager(&locks);
   auto & plugins = services.make_plugin_manager();
@@ -1373,6 +1382,26 @@ bool check_plugin_context_and_fault_triggers() {
   };
   auto context = gw::make_core_plugin_context(services, wiring);
   ok &= check(context->node() == nullptr, "the core plugin context has no ROS node");
+  auto topics = context->get_entity_data(gw::SovdEntityType::APP, "plugin_app");
+  ok &= check(topics && *topics == std::vector<std::string>{"/speed", "/temperature"},
+              "plugin context resolves topics through the entity cache");
+  auto missing = context->get_entity_data(gw::SovdEntityType::APP, "missing");
+  ok &= check(!missing && missing.error().http_status == 404, "plugin context rejects unknown entities");
+  auto remote = context->get_entity_data(gw::SovdEntityType::APP, "peer_data");
+  ok &= check(!remote, "plugin context does not sample peer-owned topics locally");
+  auto unavailable = context->sample_topics({"/speed"});
+  ok &=
+      check(!unavailable && unavailable.error().http_status == 503, "plugin context handles a missing topic provider");
+  CountingTopicProvider provider;
+  services.set_topic_provider(&provider);
+  auto samples = context->sample_topics({"/speed", "/temperature"});
+  ok &= check(samples && samples->size() == 2 && (*samples)[0].topic_name == "/speed" &&
+                  (*samples)[1].topic_name == "/temperature" && (*samples)[0].has_data,
+              "plugin context delegates batch sampling to the host topic provider");
+  auto single = context->sample_topic("/speed");
+  ok &= check(single && single->has_data && single->topic_name == "/speed", "plugin context samples a single topic");
+  services.set_topic_provider(nullptr);
+  services.mutable_cache().update_apps({online_app("plugin_app", "Plugin app")});
   plugins.set_context(*context);
 
   ControlledFaultEvents upstream;

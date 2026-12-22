@@ -1364,6 +1364,7 @@ AggregatedData ThreadSafeEntityCache::get_area_data(const std::string & area_id)
 
   AggregatedData result;
   result.aggregation_level = "area";
+  result.has_peer_members = !areas_[*area_slot].routed_to.empty();
   result.is_aggregated = true;
   result.source_ids.push_back(area_id);
   result.source_types.push_back(SovdEntityType::AREA);
@@ -1427,6 +1428,7 @@ AggregatedData ThreadSafeEntityCache::get_function_data(const std::string & func
 
   AggregatedData result;
   result.aggregation_level = "function";
+  result.has_peer_members = !functions_[*func_slot].routed_to.empty();
   result.is_aggregated = true;
   result.source_ids.push_back(function_id);
   result.source_types.push_back(SovdEntityType::FUNCTION);
@@ -1453,6 +1455,7 @@ void ThreadSafeEntityCache::collect_topics_from_app(uint32_t app_slot, std::unor
   }
 
   const auto & app = apps_[app_slot];
+  result.has_peer_members |= app.source.rfind("peer:", 0) == 0;
   result.source_ids.push_back(app.id);
   result.source_types.push_back(SovdEntityType::APP);
 
@@ -1517,6 +1520,7 @@ void ThreadSafeEntityCache::collect_topics_from_component(uint32_t comp_slot,
   }
 
   const auto & comp = components_[comp_slot];
+  result.has_peer_members |= comp.source.rfind("peer:", 0) == 0;
   result.source_ids.push_back(comp.id);
   result.source_types.push_back(SovdEntityType::COMPONENT);
 
