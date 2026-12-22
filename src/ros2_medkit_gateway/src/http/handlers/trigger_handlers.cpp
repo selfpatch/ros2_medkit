@@ -26,6 +26,7 @@
 #include <variant>
 #include <vector>
 
+#include "decode_resource_path.hpp"
 #include "ros2_medkit_gateway/core/data_point_suggest.hpp"
 #include "ros2_medkit_gateway/core/faults/freeze_frame_source.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
@@ -693,7 +694,7 @@ tl::expected<TriggerParsedResourceUri, std::string> TriggerHandlers::parse_resou
     parsed.entity_id = match[2].str();
     parsed.collection = match[3].str();
     // Percent-decoded as the GET path is, before the '..' check.
-    parsed.resource_path = match[4].matched ? httplib::detail::decode_url(match[4].str(), false) : "";
+    parsed.resource_path = match[4].matched ? decode_resource_path(match[4].str()) : "";
 
     // Security: reject '..' as a path segment (not as substring of e.g. '/..foo')
     if (!parsed.resource_path.empty()) {

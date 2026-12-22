@@ -521,7 +521,7 @@ TEST_F(ScriptHandlersErrorMappingTest, UploadReturns201WithLocation) {
   req.set_header("Content-Type", "multipart/form-data; boundary=----WebKitFormBoundary");
 
   http::MultipartBody body;
-  httplib::MultipartFormData file_part;
+  http::MultipartPart file_part;
   file_part.name = "file";
   file_part.filename = "diag.py";
   file_part.content = "#!/usr/bin/env python3\nprint('hello')";
@@ -561,7 +561,7 @@ TEST_F(ScriptHandlersErrorMappingTest, UploadRejectsWrongContentType) {
   auto req = make_list_request("components", "ecu");
   // No Content-Type header set - should be rejected
   http::MultipartBody body;
-  httplib::MultipartFormData file_part;
+  http::MultipartPart file_part;
   file_part.name = "file";
   file_part.filename = "diag.py";
   file_part.content = "#!/usr/bin/env python3\nprint('hello')";

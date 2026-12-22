@@ -23,6 +23,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "decode_resource_path.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
 #include "ros2_medkit_gateway/core/models/entity_types.hpp"
@@ -495,7 +496,7 @@ CyclicSubscriptionHandlers::parse_resource_uri(const std::string & resource) {
     parsed.entity_id = match[2].str();
     parsed.collection = match[3].str();
     // Decoded as the GET path is, so a subscription reads the item GET reads. Before the '..' check.
-    parsed.resource_path = match[4].matched ? httplib::detail::decode_url(match[4].str(), false) : "";
+    parsed.resource_path = match[4].matched ? decode_resource_path(match[4].str()) : "";
 
     // Security: reject '..' as a path segment (not as substring of e.g. '/..foo')
     if (!parsed.resource_path.empty()) {
@@ -521,7 +522,7 @@ CyclicSubscriptionHandlers::parse_resource_uri(const std::string & resource) {
     parsed.entity_type = "";  // server-level, no entity
     parsed.entity_id = "";
     parsed.collection = "updates";
-    parsed.resource_path = httplib::detail::decode_url(match[1].str(), false);  // update package ID
+    parsed.resource_path = decode_resource_path(match[1].str());  // update package ID
     return parsed;
   }
 

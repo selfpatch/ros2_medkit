@@ -1721,6 +1721,35 @@ RouteEntry & RouteRegistry::del(
 
 namespace detail {
 
+template <class Request, class = void>
+inline constexpr bool has_multipart_form_v = false;
+
+template <class Request>
+inline constexpr bool has_multipart_form_v<Request, std::void_t<decltype(std::declval<const Request &>().form)>> = true;
+
+template <class Request>
+http::MultipartBody read_multipart_body(const Request & req) {
+  http::MultipartBody body;
+  if constexpr (has_multipart_form_v<Request>) {
+    body.parts.reserve(req.form.files.size() + req.form.fields.size());
+    // cpp-httplib 0.23+ preserves repeated names within each map, but splits
+    // files and text fields. Prefer a file when the same name is in both maps.
+    for (const auto & [name, file] : req.form.files) {
+      body.parts.push_back({name, file.content, file.filename, file.content_type});
+    }
+    for (const auto & [name, field] : req.form.fields) {
+      auto type = field.headers.find("Content-Type");
+      body.parts.push_back({name, field.content, {}, type == field.headers.end() ? std::string{} : type->second});
+    }
+  } else {
+    body.parts.reserve(req.files.size());
+    for (const auto & [name, part] : req.files) {
+      body.parts.push_back({name, part.content, part.filename, part.content_type});
+    }
+  }
+  return body;
+}
+
 /// Add one alternate's response slot to the entry by `(status, $ref)`.
 template <class TAlt>
 inline void add_alternate_response(RouteEntry & entry) {
@@ -1803,23 +1832,8 @@ RouteEntry & RouteRegistry::multipart_upload(
     if (gate_blocked(res, gate, renderer)) {
       return;
     }
-    http::MultipartBody body;
-    // body.parts default-constructs empty; the loop below populates it from req.files.
-    // cpp-httplib exposes parsed multipart entries via `req.files`; surface
-    // them through MultipartBody.parts as MultipartFormData entries.
-    // FIXME(#409): `req.files` / httplib::MultipartFormData are unavailable in
-    // cpp-httplib >= 0.20; migrate to the req.form API so the system package can
-    // be used on Lyrical/Resolute instead of the vendored 0.14.3 header.
-    for (const auto & [name, file] : req.files) {
-      httplib::MultipartFormData mp;
-      mp.name = name;
-      mp.filename = file.filename;
-      mp.content = file.content;
-      mp.content_type = file.content_type;
-      body.parts.push_back(std::move(mp));
-    }
     http::TypedRequest typed_req(req);
-    auto outcome = handler(typed_req, std::move(body));
+    auto outcome = handler(typed_req, detail::read_multipart_body(req));
     if (outcome.has_value()) {
       const auto & att = outcome.value().second;
       // Default status comes from the return type (Created<T> -> 201,
