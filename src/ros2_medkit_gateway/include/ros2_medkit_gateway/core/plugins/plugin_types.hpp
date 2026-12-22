@@ -92,7 +92,8 @@ namespace ros2_medkit_gateway {
 /// The version is bumped when the PluginContext vtable changes, when a
 /// GatewayPlugin or provider interface changes incompatibly, and when a type
 /// that crosses the plugin boundary changes layout.
-constexpr int PLUGIN_API_VERSION = 9;
+// v10: App and Component carry optional manifest data-group definitions.
+constexpr int PLUGIN_API_VERSION = 10;
 
 /// Log severity levels for plugin logging callback
 enum class PluginLogLevel { kInfo, kWarn, kError };

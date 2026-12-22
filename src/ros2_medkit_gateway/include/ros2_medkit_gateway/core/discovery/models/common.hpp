@@ -24,6 +24,17 @@ namespace ros2_medkit_gateway {
 
 using json = nlohmann::json;
 
+struct DataGroupDefinition {
+  std::string id;
+  std::string name;
+  std::string translation_id;
+  std::vector<std::string> data_ids;
+
+  bool operator==(const DataGroupDefinition & other) const {
+    return id == other.id && name == other.name && translation_id == other.translation_id && data_ids == other.data_ids;
+  }
+};
+
 /// Order aggregation `contributors` for stable presentation: "local" first
 /// (when present), then "peer:<name>" entries alphabetically. Used by every
 /// entity to_json() so list and detail responses agree on ordering regardless

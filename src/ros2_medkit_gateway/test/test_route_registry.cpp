@@ -26,6 +26,7 @@
 #include "../src/openapi/route_registry.hpp"
 #include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
+#include "ros2_medkit_gateway/dto/data.hpp"
 #include "ros2_medkit_gateway/dto/faults.hpp"
 #include "ros2_medkit_gateway/http/typed_router.hpp"
 
@@ -213,6 +214,24 @@ TEST_F(RouteRegistryTest, TypedQueryDeclaresParametersFromDto) {
   ASSERT_NE(include_muted, nullptr);
   EXPECT_EQ((*include_muted)["schema"]["type"], "boolean");  // bool member, kOptional presence
   EXPECT_FALSE((*include_muted)["required"].get<bool>());
+}
+
+TEST_F(RouteRegistryTest, DataListQueryAdvertisesRepeatedStringParameters) {
+  seed_get(registry_, "/apps/{app_id}/data").tag("Data").query<ros2_medkit_gateway::dto::DataListQuery>();
+  auto paths = registry_.to_openapi_paths();
+  const auto & params = paths["/apps/{app_id}/data"]["get"]["parameters"];
+  std::vector<std::string> names;
+  for (const auto & param : params) {
+    if (param["in"] == "query") {
+      names.push_back(param["name"].get<std::string>());
+      EXPECT_EQ(param["schema"]["type"], "array");
+      EXPECT_EQ(param["schema"]["items"]["type"], "string");
+      EXPECT_EQ(param["style"], "form");
+      EXPECT_TRUE(param["explode"].get<bool>());
+      EXPECT_FALSE(param["required"].get<bool>());
+    }
+  }
+  EXPECT_EQ(names, (std::vector<std::string>{"groups", "categories", "tags"}));
 }
 
 // @verifies REQ_INTEROP_002

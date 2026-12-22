@@ -4759,7 +4759,7 @@ because a 404 there says nothing: ``PUT /{type}/{id}/status/restart`` has no GET
 to answer. Its fixture discovers no areas, so the Areas column below is covered
 by the ``EntityCapabilities`` unit tests instead, which assert the per-type
 lists directly. ``501`` is a served answer, not a missing one: see
-``data-categories`` and ``data-groups`` below.
+``data-categories`` below.
 
 Collections named by the SOVD standard that the gateway does **not** serve
 per entity - ``data-lists``, ``modes`` and ``communication-logs`` - are absent
@@ -4789,10 +4789,10 @@ only (``/api/v1/updates``), never mounted under an entity.
      - 501
      - apps, components
    * - data-groups
-     - 501
-     - 501
-     - 501
-     - 501
+     - yes
+     - yes
+     - yes
+     - yes
      - apps, components
    * - operations
      - aggregated
@@ -5264,3 +5264,22 @@ See Also
 - :doc:`/config/discovery-options` for merge pipeline configuration
 - :doc:`/tutorials/authentication` - Configure authentication
 - :doc:`/config/server` - Server configuration options
+
+
+Data groups
+-----------
+
+GET an entity's ``/data-groups`` collection to list group references (id and
+name, with an optional translation_id). The optional ``category`` query
+parameter restricts the result to groups with a currently listed data item
+in that category. Data listings expose memberships as a ``groups`` array.
+Repeat ``groups`` to match any requested group. A groups filter overrides
+``categories``; a ``tags`` filter additionally restricts matching items to those
+with a matching data-item tag.
+
+Manifest-defined Apps and Components can declare groups explicitly. IDs in
+``data_ids`` are the actual data item IDs returned by the data collection.
+Without a declaration, data supplied by ROS topics is grouped by the
+immediate parent namespace segment; root topics do not receive an inferred
+group. Provider-supplied group metadata takes precedence over inference.
+An explicit empty manifest group list disables inference.

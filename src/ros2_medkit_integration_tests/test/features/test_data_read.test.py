@@ -485,24 +485,25 @@ class TestDataRead(GatewayTestCase):
         self.assertIn('error_code', data)
 
     def test_list_data_groups(self):
-        """GET /apps/{id}/data-groups returns 501 Not Implemented.
-
-        TODO: Data groups are not yet implemented in the gateway.
-        """
-        app_id = 'temp_sensor'
-
-        response = requests.get(
-            f'{self.BASE_URL}/apps/{app_id}/data-groups',
-            timeout=10
-        )
-
-        self.assertEqual(
-            response.status_code, 501,
-            f'Expected 501 Not Implemented, got {response.status_code}'
-        )
-
-        data = response.json()
-        self.assertIn('error_code', data)
+        """List namespace groups and filter the same data inventory."""
+        app = '/apps/temp_sensor'
+        groups = self.get_json(f'{app}/data-groups')['items']
+        self.assertIn('engine', [group['id'] for group in groups])
+        data = self.get_json(f'{app}/data?groups=engine')['items']
+        self.assertIn('/powertrain/engine/temperature', [item['id'] for item in data])
+        self.assertTrue(all('engine' in item['groups'] for item in data))
+        repeated = self.get_json(f'{app}/data?groups=unknown&groups=engine&categories=storedData')
+        self.assertEqual([item['id'] for item in repeated['items']],
+                         [item['id'] for item in data])
+        self.assertEqual(self.get_json(f'{app}/data?groups=unknown')['items'], [])
+        self.assertEqual(self.get_json(f'{app}/data-groups?category=storedData')['items'], [])
+        self.assertIn('engine', [
+            group['id'] for group in self.get_json(
+                f'{app}/data-groups?category=currentData'
+            )['items']
+        ])
+        response = requests.get(f'{self.BASE_URL}/apps/does_not_exist/data-groups', timeout=10)
+        self.assertEqual(response.status_code, 404, response.text)
 
     # ------------------------------------------------------------------
     # Function data endpoints
