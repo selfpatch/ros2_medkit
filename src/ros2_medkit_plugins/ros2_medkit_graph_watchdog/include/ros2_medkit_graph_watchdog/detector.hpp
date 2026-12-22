@@ -32,9 +32,6 @@
 namespace ros2_medkit_gateway {
 struct IntrospectionInput;
 // Only named in the test-only transport factory signature below, so a declaration is enough.
-// Including the gateway header here would pull it into every consumer of this one, and the test
-// targets that do not add GATEWAY_SRC_INCLUDE_DIR would then resolve it from install/ while the
-// plugin resolves it from the source tree - the split this package's own CMakeLists warns about.
 class ParameterTransport;
 }  // namespace ros2_medkit_gateway
 

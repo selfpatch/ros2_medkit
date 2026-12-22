@@ -13,10 +13,6 @@
   <depend>ros2_medkit_gateway</depend>
   <depend>ros2_medkit_msgs</depend>
   <depend>rclcpp</depend>
-  <!-- The reused gateway parameter transport (PARAMETER_TRANSPORT_SOURCES) includes
-       rcl_interfaces message headers directly; it built only through rclcpp's transitive
-       exports. -->
-  <depend>rcl_interfaces</depend>
   <depend>nlohmann-json-dev</depend>
   <depend>lifecycle_msgs</depend>
   <depend>tf2_msgs</depend>
@@ -27,6 +23,7 @@
   <test_depend>ament_cmake_clang_format</test_depend>
   <test_depend>ament_cmake_clang_tidy</test_depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>rcl_interfaces</test_depend>
   <test_depend>rosgraph_msgs</test_depend>
   <test_depend>std_msgs</test_depend>
   <test_depend>sensor_msgs</test_depend>

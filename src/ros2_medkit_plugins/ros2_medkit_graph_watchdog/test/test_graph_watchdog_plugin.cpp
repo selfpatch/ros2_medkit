@@ -219,9 +219,8 @@ struct TestResponseSink {
 }  // namespace
 
 // Minimal stand-in bodies for PluginRequest/PluginResponse: the real implementations
-// live in ros2_medkit_gateway's gateway_core, which this test binary does not link (see
-// the GATEWAY_SRC_DIR comment in CMakeLists.txt - only headers are exported by the
-// installed package). The x-medkit-watchdog route handler under test only calls
+// live in gateway_core. This binary links only the gateway's plugin support library.
+// The x-medkit-watchdog route handler under test only calls
 // res.send_json()/res.send_error(), so a tiny in-memory sink is enough - no real HTTP
 // server needed (contrast with graph_provider's route test, which spins up httplib for
 // an end-to-end check; not needed here since the handler ignores the request entirely).

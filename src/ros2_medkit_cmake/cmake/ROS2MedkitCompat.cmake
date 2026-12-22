@@ -64,7 +64,8 @@ macro(medkit_find_cpp_httplib)
   if(PkgConfig_FOUND)
     pkg_check_modules(cpp_httplib IMPORTED_TARGET cpp-httplib>=0.14)
     if(cpp_httplib_FOUND AND cpp_httplib_VERSION VERSION_GREATER_EQUAL "0.20")
-      message(STATUS "[MedkitCompat] cpp-httplib: system package ${cpp_httplib_VERSION} removes the multipart Request::has_file API; falling back to vendored 0.14")
+      message(STATUS "[MedkitCompat] cpp-httplib: system package ${cpp_httplib_VERSION} removes the multipart "
+        "Request::has_file API; falling back to vendored 0.14")
       # `unset` in a macro does not clear caller-scope variables set by
       # pkg_check_modules, so explicitly mask FOUND to redirect through the
       # find_package / VENDORED_DIR fallback chain below.
@@ -222,9 +223,8 @@ macro(medkit_target_dependencies target)
           elseif(TARGET ${_mtd_arg}::${_mtd_arg})
             list(APPEND _mtd_dep_targets ${_mtd_arg}::${_mtd_arg})
           elseif(DEFINED ${_mtd_arg}_INCLUDE_DIRS OR DEFINED ${_mtd_arg}_LIBRARIES)
-            # Header-only or legacy ament package (e.g. ros2_medkit_gateway exports
-            # only include dirs via ament_export_include_directories, no CMake targets).
-            # Create an IMPORTED INTERFACE target on the fly.
+            # Create an IMPORTED INTERFACE target for header-only or legacy
+            # ament packages that export variables without CMake targets.
             set(_mtd_iface_target "${_mtd_arg}::${_mtd_arg}")
             if(NOT TARGET ${_mtd_iface_target})
               add_library(${_mtd_iface_target} IMPORTED INTERFACE)

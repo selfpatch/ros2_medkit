@@ -1820,10 +1820,11 @@ curl --cacert ./certs/ca.pem \
 
 ### Build Layers
 
-The package compiles into two layered static libraries with a strict dependency direction:
+The gateway uses two static libraries and a shared library for plugins.
 
 - **`gateway_core`** - the ROS-free layer, defined in `cmake/gateway_core.cmake`. Sources: `src/core/`, the HTTP server and REST server, `src/http/handlers/`, `src/openapi/`, the plugin manager and loader, aggregation, and the script manager. Headers live under `include/ros2_medkit_gateway/core/` and the neighbouring `http/`, `plugins/` and `aggregation/` directories. Links only header-only and C-level externals (cpp-httplib, nlohmann/json, yaml-cpp, tl::expected, jwt-cpp, OpenSSL, SQLite, dl). Carries no rclcpp / rcl_interfaces / message-package dependency.
-- **`gateway_ros2`** - the ROS adapters. Compiles the remaining sources under `src/` and links `gateway_core` publicly via `medkit_target_dependencies`. Hosts `GatewayNode` (the `rclcpp::Node` entry point), the ROS transports and providers, runtime discovery, the native topic sampler, and the plugin context of the node (a `CorePluginContext` whose `node()` is the gateway node).
+- **`ros2_medkit_gateway::plugin_support`** - the installed shared library for the ROS lifecycle reader, helper nodes and parameter transport. Plugins such as the graph watchdog use it through `medkit_target_dependencies` with `ros2_medkit_gateway`.
+- **`gateway_ros2`** - the ROS adapter layer. Compiles the remaining sources under `src/` and links `gateway_core` and `gateway_plugin_support`. Hosts `GatewayNode` (the `rclcpp::Node` entry point), the ROS transports and providers, runtime discovery, the native topic sampler, and the plugin context of the node (a `CorePluginContext` whose `node()` is the gateway node).
 
 The core compiles and is tested without ROS and without DDS setup. `cmake/gateway_core.cmake` is plain CMake. The ament build includes it by path, and so does `scripts/check_cores_without_ros`, which links `gateway_core`:
 
