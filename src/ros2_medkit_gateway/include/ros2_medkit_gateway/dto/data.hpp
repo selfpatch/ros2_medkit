@@ -129,6 +129,27 @@ inline constexpr auto dto_fields<DataItem> =
 template <>
 inline constexpr std::string_view dto_name<DataItem> = "DataItem";
 
+// Query descriptors are shared by the handlers and the OpenAPI routes.
+struct DataListQuery {
+  std::vector<std::string> groups;
+  std::vector<std::string> categories;
+  std::vector<std::string> tags;
+};
+
+template <>
+inline constexpr auto dto_fields<DataListQuery> =
+    std::make_tuple(field("groups", &DataListQuery::groups, Presence::kOptional, "Any group (overrides categories)"),
+                    field("categories", &DataListQuery::categories, Presence::kOptional, "Match any listed category"),
+                    field("tags", &DataListQuery::tags, Presence::kOptional, "Also match any listed data-item tag"));
+
+struct DataGroupListQuery {
+  std::optional<std::string> category;
+};
+
+template <>
+inline constexpr auto dto_fields<DataGroupListQuery> =
+    std::make_tuple(field("category", &DataGroupListQuery::category, "Only groups containing data in this category"));
+
 struct DataGroupReference {
   std::string id;
   std::string name;

@@ -1085,7 +1085,7 @@ void RESTServer::setup_routes() {
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List data groups for ") + et.singular)
         .description(std::string("Lists available data groups for this ") + et.singular + ".")
-        .query_param("category", "Only groups containing data in this category")
+        .query<dto::DataGroupListQuery>()
         .fan_out_aware()
         .operation_id(std::string("list") + capitalize(et.singular) + "DataGroups");
 
@@ -1103,23 +1103,7 @@ void RESTServer::setup_routes() {
         .requires_role(UserRole::VIEWER)
         .summary(std::string("List data items for ") + et.singular)
         .description(std::string("Lists all data items (ROS 2 topics) available on this ") + et.singular + ".")
-        .add_query_parameters(nlohmann::json::array({
-            {{"name", "groups"},
-             {"in", "query"},
-             {"description", "Match any listed data group (overrides categories)"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-             {"explode", true}},
-            {{"name", "categories"},
-             {"in", "query"},
-             {"description", "Match any listed category"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-             {"explode", true}},
-            {{"name", "tags"},
-             {"in", "query"},
-             {"description", "Also match any listed data-item tag"},
-             {"schema", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-             {"explode", true}},
-        }))
+        .query<dto::DataListQuery>()
         // DataHandlers::list_data -> fan_out_collection<DataItem>.
         .fan_out_aware()
         .operation_id(std::string("list") + capitalize(et.singular) + "Data");

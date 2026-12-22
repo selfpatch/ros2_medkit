@@ -19,7 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <type_traits>
 
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/dto/query.hpp"
@@ -115,16 +115,6 @@ class TypedRequest {
     return req_.get_param_value(name_str.c_str());
   }
 
-  /// Return all occurrences of a repeatable query parameter, in wire order.
-  std::vector<std::string> query_values(const std::string & name) const {
-    std::vector<std::string> values;
-    const auto range = req_.params.equal_range(name);
-    for (auto it = range.first; it != range.second; ++it) {
-      values.push_back(it->second);
-    }
-    return values;
-  }
-
   /// Parses the request's query string into a typed query DTO `T`, using the
   /// same `dto_fields<T>` descriptor that declares the parameters in the OpenAPI
   /// spec (via `dto::QueryParamWriter<T>`). Absent parameters leave their member
@@ -135,7 +125,13 @@ class TypedRequest {
   T query() const {
     T out{};
     dto::for_each_field<T>([&](const auto & f) {
-      if (auto raw = query_param(f.key)) {
+      using MemberT = std::decay_t<decltype(out.*(f.ptr))>;
+      if constexpr (dto::is_query_list_v<MemberT>) {
+        const auto range = req_.params.equal_range(std::string(f.key));
+        for (auto it = range.first; it != range.second; ++it) {
+          (out.*(f.ptr)).push_back(it->second);
+        }
+      } else if (auto raw = query_param(f.key)) {
         dto::assign_query_field(out.*(f.ptr), *raw);
       }
     });

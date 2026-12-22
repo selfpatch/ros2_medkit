@@ -144,9 +144,10 @@ void apply_data_groups(json & response, const GroupDefinitions & definitions, co
     assign_groups(item, definitions);
   }
   if (!listing_groups) {
-    auto groups = req.query_values("groups");
-    auto categories = req.query_values("categories");
-    auto tags = req.query_values("tags");
+    const auto query = req.query<dto::DataListQuery>();
+    const auto & groups = query.groups;
+    const auto & categories = query.categories;
+    const auto & tags = query.tags;
     if (!groups.empty() || !categories.empty() || !tags.empty()) {
       items.erase(
           std::remove_if(items.begin(), items.end(),
@@ -1009,7 +1010,7 @@ http::Result<dto::DataGroupList> DataHandlers::data_groups(const http::TypedRequ
     return tl::make_unexpected(data.error());
   }
 
-  const auto category = req.query_param("category");
+  const auto category = req.query<dto::DataGroupListQuery>().category;
   std::map<std::string, dto::DataGroupReference> groups;
   if (definitions) {
     for (const auto & definition : *definitions) {
