@@ -43,6 +43,7 @@
 #include "ros2_medkit_fault_manager/ros2/fault_msg_conversions.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
 #include "ros2_medkit_fault_manager/time_utils.hpp"
+#include "ros2_medkit_fault_manager/yaml_utils.hpp"
 #include "ros2_medkit_msgs/msg/cluster_info.hpp"
 #include "ros2_medkit_msgs/msg/environment_data.hpp"
 #include "ros2_medkit_msgs/msg/extended_data_records.hpp"
@@ -1998,9 +1999,7 @@ void FaultManagerNode::load_snapshot_config_from_yaml(const std::string & config
       for (const auto & item : yaml_config["fault_specific"]) {
         std::string fault_code = item.first.as<std::string>();
         std::vector<std::string> topics;
-        for (const auto & topic : item.second) {
-          topics.push_back(topic.as<std::string>());
-        }
+        yaml_utils::append_strings(item.second, topics, yaml_utils::StringItems::kConvertAll);
         config.fault_specific[fault_code] = topics;
         RCLCPP_DEBUG(get_logger(), "Loaded fault_specific[%s] with %zu topics", fault_code.c_str(), topics.size());
       }
@@ -2011,9 +2010,7 @@ void FaultManagerNode::load_snapshot_config_from_yaml(const std::string & config
       for (const auto & item : yaml_config["patterns"]) {
         std::string pattern = item.first.as<std::string>();
         std::vector<std::string> topics;
-        for (const auto & topic : item.second) {
-          topics.push_back(topic.as<std::string>());
-        }
+        yaml_utils::append_strings(item.second, topics, yaml_utils::StringItems::kConvertAll);
         config.patterns[pattern] = topics;
         RCLCPP_DEBUG(get_logger(), "Loaded pattern[%s] with %zu topics", pattern.c_str(), topics.size());
       }
@@ -2021,9 +2018,8 @@ void FaultManagerNode::load_snapshot_config_from_yaml(const std::string & config
 
     // Optionally override default_topics from YAML (if specified and not already set via parameter)
     if (yaml_config["default_topics"] && config.default_topics.empty()) {
-      for (const auto & topic : yaml_config["default_topics"]) {
-        config.default_topics.push_back(topic.as<std::string>());
-      }
+      yaml_utils::append_strings(yaml_config["default_topics"], config.default_topics,
+                                 yaml_utils::StringItems::kConvertAll);
       RCLCPP_DEBUG(get_logger(), "Loaded %zu default_topics from config file", config.default_topics.size());
     }
 

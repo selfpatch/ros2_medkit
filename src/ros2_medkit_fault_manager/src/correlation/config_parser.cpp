@@ -20,53 +20,23 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "ros2_medkit_fault_manager/yaml_utils.hpp"
+
 namespace ros2_medkit_fault_manager {
 namespace correlation {
 
 namespace {
 
-/// Helper to get optional string from YAML node
-std::string get_string(const YAML::Node & node, const std::string & key, const std::string & default_value = "") {
-  if (node[key] && node[key].IsScalar()) {
-    return node[key].as<std::string>();
-  }
-  return default_value;
-}
-
-/// Helper to get optional bool from YAML node
-bool get_bool(const YAML::Node & node, const std::string & key, bool default_value = false) {
-  if (node[key] && node[key].IsScalar()) {
-    return node[key].as<bool>();
-  }
-  return default_value;
-}
-
-/// Helper to get optional uint32 from YAML node
-uint32_t get_uint32(const YAML::Node & node, const std::string & key, uint32_t default_value = 0) {
-  if (node[key] && node[key].IsScalar()) {
-    return node[key].as<uint32_t>();
-  }
-  return default_value;
-}
-
-/// Helper to get string array from YAML node
-std::vector<std::string> get_string_array(const YAML::Node & node, const std::string & key) {
-  std::vector<std::string> result;
-  if (node[key] && node[key].IsSequence()) {
-    for (const auto & item : node[key]) {
-      if (item.IsScalar()) {
-        result.push_back(item.as<std::string>());
-      }
-    }
-  }
-  return result;
-}
+using yaml_utils::get_scalar;
 
 /// Parse a single pattern from YAML
 FaultPattern parse_pattern(const std::string & id, const YAML::Node & node) {
   FaultPattern pattern;
   pattern.id = id;
-  pattern.codes = get_string_array(node, "codes");
+  const auto codes = node["codes"];
+  if (codes && codes.IsSequence()) {
+    yaml_utils::append_strings(codes, pattern.codes, yaml_utils::StringItems::kScalarsOnly);
+  }
   return pattern;
 }
 
@@ -98,11 +68,7 @@ void parse_symptom_refs(const YAML::Node & symptoms_node, CorrelationRule & rule
       }
       // Format: - codes: [CODE1, CODE2]
       else if (symptom["codes"] && symptom["codes"].IsSequence()) {
-        for (const auto & code : symptom["codes"]) {
-          if (code.IsScalar()) {
-            rule.inline_symptom_codes.push_back(code.as<std::string>());
-          }
-        }
+        yaml_utils::append_strings(symptom["codes"], rule.inline_symptom_codes, yaml_utils::StringItems::kScalarsOnly);
       }
     }
   }
@@ -125,35 +91,36 @@ void parse_match_refs(const YAML::Node & match_node, CorrelationRule & rule) {
 CorrelationRule parse_rule(const YAML::Node & node, uint32_t default_window_ms) {
   CorrelationRule rule;
 
-  rule.id = get_string(node, "id");
-  rule.name = get_string(node, "name", rule.id);
+  rule.id = get_scalar<std::string>(node, "id");
+  rule.name = get_scalar(node, "name", rule.id);
 
   // Parse mode
-  std::string mode_str = get_string(node, "mode", "hierarchical");
+  std::string mode_str = get_scalar<std::string>(node, "mode", "hierarchical");
   rule.mode = string_to_mode(mode_str);
 
   // Common fields
-  rule.window_ms = get_uint32(node, "window_ms", default_window_ms);
+  rule.window_ms = get_scalar(node, "window_ms", default_window_ms);
 
   if (rule.mode == CorrelationMode::HIERARCHICAL) {
     // Parse root cause
-    if (node["root_cause"] && node["root_cause"]["codes"]) {
-      rule.root_cause_codes = get_string_array(node["root_cause"], "codes");
+    const auto root_cause = node["root_cause"];
+    if (root_cause && root_cause["codes"] && root_cause["codes"].IsSequence()) {
+      yaml_utils::append_strings(root_cause["codes"], rule.root_cause_codes, yaml_utils::StringItems::kScalarsOnly);
     }
 
     // Parse symptoms
     parse_symptom_refs(node["symptoms"], rule);
 
-    rule.mute_symptoms = get_bool(node, "mute_symptoms", true);
-    rule.auto_clear_with_root = get_bool(node, "auto_clear_with_root", true);
+    rule.mute_symptoms = get_scalar(node, "mute_symptoms", true);
+    rule.auto_clear_with_root = get_scalar(node, "auto_clear_with_root", true);
   } else {
     // AUTO_CLUSTER mode
     parse_match_refs(node["match"], rule);
 
-    rule.min_count = get_uint32(node, "min_count", 3);
-    rule.show_as_single = get_bool(node, "show_as_single", true);
+    rule.min_count = get_scalar<uint32_t>(node, "min_count", 3);
+    rule.show_as_single = get_scalar(node, "show_as_single", true);
 
-    std::string rep_str = get_string(node, "representative", "highest_severity");
+    std::string rep_str = get_scalar<std::string>(node, "representative", "highest_severity");
     rule.representative = string_to_representative(rep_str);
   }
 
@@ -199,12 +166,12 @@ CorrelationConfig parse_config_string(const std::string & yaml_content) {
     return config;
   }
 
-  config.enabled = get_bool(corr_node, "enabled", false);
+  config.enabled = get_scalar(corr_node, "enabled", false);
   if (!config.enabled) {
     return config;
   }
 
-  config.default_window_ms = get_uint32(corr_node, "default_window_ms", 500);
+  config.default_window_ms = get_scalar<uint32_t>(corr_node, "default_window_ms", 500);
 
   // Parse patterns
   config.patterns = parse_patterns(corr_node["patterns"]);

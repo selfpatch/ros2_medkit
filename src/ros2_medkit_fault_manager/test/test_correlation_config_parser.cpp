@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <yaml-cpp/yaml.h>
 
 #include "ros2_medkit_fault_manager/correlation/config_parser.hpp"
 #include "ros2_medkit_fault_manager/correlation/types.hpp"
@@ -297,6 +298,39 @@ correlation:
   EXPECT_EQ(500u, rule.window_ms);                      // default from config.default_window_ms
   EXPECT_TRUE(rule.mute_symptoms);                      // default
   EXPECT_TRUE(rule.auto_clear_with_root);               // default
+}
+
+TEST_F(ConfigParserTest, ParseNonScalarValues) {
+  const std::string yaml = R"(
+correlation:
+  enabled: true
+  patterns:
+    motor:
+      codes: [MOTOR_OVERHEAT, null, [IGNORED], MOTOR_STALL]
+  rules:
+    - id: motor_rule
+      name: [ignored]
+      window_ms: {ignored: true}
+      mute_symptoms: [false]
+      root_cause:
+        codes: [MOTOR_OVERHEAT, {ignored: true}]
+      symptoms:
+        - codes: [null, FAN_FAILURE]
+        - codes: [FAN_SLOW]
+)";
+  const auto config = parse_config_string(yaml);
+  EXPECT_EQ((std::vector<std::string>{"MOTOR_OVERHEAT", "MOTOR_STALL"}), config.patterns.at("motor").codes);
+  ASSERT_EQ(1u, config.rules.size());
+  const auto & rule = config.rules.front();
+  EXPECT_EQ("motor_rule", rule.name);
+  EXPECT_EQ(500u, rule.window_ms);
+  EXPECT_TRUE(rule.mute_symptoms);
+  EXPECT_EQ((std::vector<std::string>{"MOTOR_OVERHEAT"}), rule.root_cause_codes);
+  EXPECT_EQ((std::vector<std::string>{"FAN_FAILURE", "FAN_SLOW"}), rule.inline_symptom_codes);
+}
+
+TEST_F(ConfigParserTest, RejectInvalidNumericScalar) {
+  EXPECT_THROW(parse_config_string("correlation: {enabled: true, default_window_ms: invalid}"), YAML::BadConversion);
 }
 
 // ============================================================================
