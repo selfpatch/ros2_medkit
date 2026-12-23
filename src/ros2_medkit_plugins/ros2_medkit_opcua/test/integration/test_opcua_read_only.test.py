@@ -251,7 +251,26 @@ def auto_browse_map_text():
     )
 
 
-def run_node_map_leg(workdir, env, plugin, server_port, manifest, read_only):
+def check_plc_health(base, connected):
+    """Check standard status and data after the vendor route observes a link change."""
+    expected_status = 'ready' if connected else 'notReady'
+    for path in (f'components/{COMPONENT}', f'apps/{ENTITY}'):
+        status, body = http(f'{base}/{path}/status')
+        check(status == 200 and body == {'status': expected_status},
+              f'{path}/status reports {expected_status} without transitions (got {status}: {body!r})')
+
+    status, listing = http(f'{base}/components/{COMPONENT}/data')
+    items = {item['id']: item for item in listing.get('items', [])} if isinstance(listing, dict) else {}
+    check(status == 200 and items.get('connected', {}).get('value') is connected,
+          f'component data reports connected={connected} (got {status}: {listing!r})')
+    check(bool(items) and all(item.get('writable') is False for item in items.values()),
+          'component health items are read-only')
+    status, value = http(f'{base}/components/{COMPONENT}/data/connected')
+    check(status == 200 and isinstance(value, dict) and value.get('value') is connected,
+          f'individual connected data reports {connected} (got {status}: {value!r})')
+
+
+def run_node_map_leg(workdir, env, plugin, server_bin, server, server_port, manifest, read_only):
     """Run the hand-written node map leg: what the tree advertises, and what a write does."""
     print('--- node map leg (writable: true / false / absent) ---')
     node_map = workdir / 'nodes.yaml'
@@ -348,6 +367,47 @@ def run_node_map_leg(workdir, env, plugin, server_port, manifest, read_only):
               and plc_status.get('write_capable') is (not read_only),
               f'x-plc-status reports write_capable={not read_only} '
               f'(got {(plc_status or {}).get("write_capable")!r})')
+
+        # 10. The standard endpoints must work in both build variants. Use the
+        # existing vendor route as the readiness barrier, then query /status
+        # immediately rather than allowing it an additional discovery refresh.
+        component = f'{base}/components/{COMPONENT}'
+        status = wait_json(f'{component}/x-plc-status',
+                           lambda j: isinstance(j, dict) and j.get('connected') is True)
+        if not check(isinstance(status, dict) and status.get('connected') is True,
+                     'the PLC connected for the status test'):
+            return
+        check_plc_health(base, True)
+        code, body = http(f'{component}/data/write_capable')
+        check(code == 200 and isinstance(body, dict) and body.get('value') is (not read_only),
+              f'component health reports write_capable={not read_only}')
+        code, body = http(f'{component}/data/connected', 'PUT', {'value': False})
+        if read_only:
+            refusal_is_the_build(code, body, 'PUT component health')
+        else:
+            check(code == 400, f'component health write refused (got {code}: {body!r})')
+        code, _body = http(f'{component}/data/nonexistent')
+        check(code == 404, f'unknown component health resource is 404 (got {code})')
+
+        alarm_fixture.stop(server[0])
+        server[0] = None
+        status = wait_json(f'{component}/x-plc-status',
+                           lambda j: isinstance(j, dict) and j.get('connected') is False,
+                           deadline=60, period=0.25)
+        if check(isinstance(status, dict) and status.get('connected') is False,
+                 'vendor status observes the disconnected PLC'):
+            check_plc_health(base, False)
+
+        server[0], _ = alarm_fixture.start_fixture(
+            server_bin, workdir / 'alarm_server_status_restarted.log', port=server_port, deadline=25)
+        if not check(server[0] is not None, 'fixture restarted for PLC status test'):
+            return
+        status = wait_json(f'{component}/x-plc-status',
+                           lambda j: isinstance(j, dict) and j.get('connected') is True,
+                           deadline=120, period=0.25)
+        if check(isinstance(status, dict) and status.get('connected') is True,
+                 'vendor status observes the reconnected PLC'):
+            check_plc_health(base, True)
     finally:
         alarm_fixture.stop(gw)
 
@@ -545,7 +605,9 @@ def main():
                   file=sys.stderr)
             return 1
 
-        run_node_map_leg(workdir, env, plugin, server_port, manifest, read_only)
+        run_node_map_leg(workdir, env, plugin, server_bin, server, server_port, manifest, read_only)
+        if server[0] is None:
+            return 1
         run_alarm_leg(workdir, env, plugin, server, server_port, manifest, read_only)
         for infer_writable, rebrowse in (('absent', True), ('true', False), ('false', False)):
             run_auto_browse_leg(workdir, env, plugin, server_bin, server, server_port,
@@ -565,6 +627,8 @@ def main():
         if first_server is not None and not passed:
             # A failed restart printed its own output.
             names = ['alarm_server.log']
+            if (workdir / 'alarm_server_status_restarted.log').exists():
+                names.append('alarm_server_status_restarted.log')
             if server[0] is not None and server[0] is not first_server:
                 names.append('alarm_server_restarted.log')
             for name in names:

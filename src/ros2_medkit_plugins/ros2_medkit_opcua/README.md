@@ -16,7 +16,7 @@ Follows the same plugin pattern as `ros2_medkit_graph_provider`: implements `Gat
   stack (see [Read-only and write-capable builds](#read-only-and-write-capable-builds))
 - In a write-capable build, allows writing setpoints via `x-plc-operations` with
   type-aware coercion and range validation
-- Reports the connection state, poll metrics and the build's write surface via `x-plc-status`
+- Reports the connection state via standard `/status` and link-health metrics via component `/data`
 - Maps threshold-based PLC alarms to SOVD faults on the owning entity
 - Optionally publishes numeric PLC values to ROS 2 `std_msgs/Float32` topics
 
@@ -192,7 +192,7 @@ A write-capable build restores everything above; nothing else differs.
 | GET | `/apps/{id}/x-plc-data` | All OPC-UA values for entity (with units, types, timestamps) |
 | GET | `/apps/{id}/x-plc-data/{name}` | Single data point value |
 | POST | `/apps/{id}/x-plc-operations/set_{name}` | Write value to PLC (`{"value": 75.0}`) - write-capable build only; not registered otherwise |
-| GET | `/components/{id}/x-plc-status` | Connection state, poll stats, active alarms, and `write_capable` - the write surface of the plugin object itself. Served for the plugin's own component only. Any other component answers 404 `resource-not-found` |
+| GET | `/components/{id}/x-plc-status` | **Deprecated:** connection state, poll stats, active alarms, and `write_capable`. The response remains compatible; use standard `/status` and `/data` instead. Served only for the plugin's own component. |
 
 ### Standard SOVD (provided by gateway)
 
@@ -202,6 +202,10 @@ A write-capable build restores everything above; nothing else differs.
 | GET | `/api/v1/components` | Lists `openplc_runtime` component |
 | GET | `/api/v1/apps` | Lists PLC applications (tank_process, fill_pump, etc.) |
 | GET | `/api/v1/apps/{id}/faults` | Active PLC alarms mapped to SOVD faults |
+| GET | `/api/v1/components/{id}/status` | Readiness of the PLC connection |
+| GET | `/api/v1/apps/{id}/status` | Readiness of the owning PLC connection |
+| GET | `/api/v1/components/{id}/data` | Read-only OPC UA connection health and diagnostics |
+| GET | `/api/v1/components/{id}/data/{name}` | One read-only health value |
 
 ### Example Responses
 
@@ -251,7 +255,36 @@ POST /api/v1/apps/fill_pump/x-plc-operations/set_pump_speed
 {"status": "ok", "operation": "set_pump_speed", "node_id": "ns=2;i=4", "value_written": 80}
 ```
 
-**PLC connection status:**
+**PLC connection status and health:**
+
+```text
+GET /api/v1/components/openplc_runtime/status
+
+{"status": "ready"}
+```
+
+The PLC Component and its Apps return `ready` while connected and `notReady`
+when the client detects a lost connection, without waiting for the gateway's
+discovery refresh. The plugin does not support PLC lifecycle transitions.
+
+`GET /api/v1/components/openplc_runtime/data` lists the values from the legacy
+status response below as individual read-only data items (except
+`component_id`, which identifies the owning component). For example:
+
+```text
+GET /api/v1/components/openplc_runtime/data/connected
+
+{"id": "connected", "name": "connected", "category": "currentData",
+ "value": true, "data_type": "bool", "writable": false, "timestamp": 1770000000}
+```
+
+These items remain readable during an outage. The read timestamp dates the
+health observation, while the separate `last_update` item dates the poller's
+last data update. Health values are read-only even in a write-capable build.
+
+**Legacy PLC status (deprecated):** The following route and its response remain
+available for existing clients.
+
 ```text
 GET /api/v1/components/openplc_runtime/x-plc-status
 
@@ -294,8 +327,9 @@ build, `true` only in one built with `-DMEDKIT_OPCUA_READ_ONLY=OFF`. An absent
 `x-plc-operations` capability alone does not say this, because a write-capable
 build whose node map marks nothing writable shows the same absence.
 
-The status describes the plugin's own OPC UA session, so it is served only under
-the component the plugin introspects (`openplc_runtime` above). When the plugin
+The vendor status and health data describe the plugin's own OPC UA session, so
+they are served only under the component the plugin introspects
+(`openplc_runtime` above). When the plugin
 re-derives its component id from the device, the id `/components` still lists
 keeps answering until the next discovery refresh lists the new one. Any other
 component in the gateway, for example one another plugin introspects, answers

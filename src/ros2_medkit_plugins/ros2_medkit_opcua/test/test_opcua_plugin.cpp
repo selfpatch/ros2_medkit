@@ -414,14 +414,92 @@ TEST_F(OpcuaPluginTest, HasDataTrueForDataBearingEntity) {
   EXPECT_TRUE(plugin_.has_data("tank"));
 }
 
-TEST_F(OpcuaPluginTest, HasDataFalseForComponentEntity) {
-  // "test_runtime" is the PLC runtime Component id, not a data-bearing App -
-  // it owns no NodeMap entries.
-  EXPECT_FALSE(plugin_.has_data("test_runtime"));
+TEST_F(OpcuaPluginTest, HasDataTrueForComponentHealth) {
+  // The PLC Component has no NodeMap entries, but it serves health data.
+  EXPECT_TRUE(plugin_.has_data("test_runtime"));
+  EXPECT_FALSE(plugin_.has_data("test_plc"));
 }
 
 TEST_F(OpcuaPluginTest, HasDataFalseForUnknownEntity) {
   EXPECT_FALSE(plugin_.has_data("nonexistent"));
+}
+
+TEST_F(OpcuaPluginTest, ReadComponentHealthWhenDisconnected) {
+  auto list = plugin_.list_data("test_runtime");
+  ASSERT_TRUE(list.has_value());
+  const auto & items = list->content["items"];
+  ASSERT_TRUE(items.is_array());
+  const std::vector<std::string> expected_ids{
+      "connected", "endpoint_url", "server_description", "mode", "write_capable", "poll_count",
+      "error_count", "last_error", "node_count", "unresolved_browse_paths", "entity_count", "last_update",
+      "active_alarms"};
+  EXPECT_EQ(items.size(), expected_ids.size());
+  for (const auto & id : expected_ids) {
+    auto it = std::find_if(items.begin(), items.end(), [&id](const nlohmann::json & item) {
+      return item.value("id", "") == id;
+    });
+    ASSERT_NE(it, items.end()) << id;
+    EXPECT_EQ((*it)["writable"], false) << id;
+    EXPECT_EQ((*it)["category"], "currentData") << id;
+    auto read = plugin_.read_data("test_runtime", id);
+    ASSERT_TRUE(read.has_value()) << id;
+    EXPECT_EQ(read->content["id"], id);
+    EXPECT_EQ(read->content["writable"], false);
+    EXPECT_TRUE(read->content.contains("value"));
+    EXPECT_TRUE(read->content.contains("timestamp"));
+  }
+
+  auto connected = plugin_.read_data("test_runtime", "connected");
+  ASSERT_TRUE(connected.has_value());
+  EXPECT_EQ(connected->content["value"], false);
+  auto mapped_count = plugin_.read_data("test_runtime", "node_count");
+  ASSERT_TRUE(mapped_count.has_value());
+  EXPECT_EQ(mapped_count->content["value"], 2);
+  EXPECT_FALSE(plugin_.read_data("tank", "connected").has_value());
+
+  auto unknown = plugin_.read_data("test_runtime", "nonexistent");
+  ASSERT_FALSE(unknown.has_value());
+  EXPECT_EQ(unknown.error().code, DataProviderError::ResourceNotFound);
+  EXPECT_EQ(unknown.error().http_status, 404);
+}
+
+TEST_F(OpcuaPluginTest, ComponentHealthCannotBeWritten) {
+  auto result = plugin_.write_data("test_runtime", "connected", nlohmann::json{{"value", true}});
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code, DataProviderError::ReadOnly);
+#if MEDKIT_OPCUA_READ_ONLY
+  EXPECT_EQ(result.error().http_status, 501);
+#else
+  EXPECT_EQ(result.error().http_status, 400);
+#endif
+}
+
+// -- LifecycleProvider tests --
+
+TEST_F(OpcuaPluginTest, LifecycleStatusDoesNotAdvertiseTransitions) {
+  for (const auto * id : {"test_runtime", "tank"}) {
+    auto result = plugin_.get_status(id);
+    ASSERT_TRUE(result.has_value()) << id;
+    EXPECT_EQ(result->status, "notReady");
+    EXPECT_FALSE(result->start.has_value());
+    EXPECT_FALSE(result->restart.has_value());
+    EXPECT_FALSE(result->force_restart.has_value());
+    EXPECT_FALSE(result->shutdown.has_value());
+    EXPECT_FALSE(result->force_shutdown.has_value());
+    auto transition = plugin_.request_transition(id, "restart");
+    ASSERT_FALSE(transition.has_value());
+    EXPECT_EQ(transition.error().code, LifecycleProviderError::Unsupported);
+    EXPECT_EQ(transition.error().http_status, 501);
+  }
+}
+
+TEST_F(OpcuaPluginTest, LifecycleStatusRejectsUnownedEntityAndArea) {
+  for (const auto * id : {"nonexistent", "test_plc"}) {
+    auto result = plugin_.get_status(id);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code, LifecycleProviderError::EntityNotFound);
+    EXPECT_EQ(result.error().http_status, 404);
+  }
 }
 
 // -- OperationProvider tests --
@@ -740,6 +818,14 @@ TEST_F(OpcuaPluginTest, StatusRouteServesOnlyThePluginsOwnComponent) {
   EXPECT_EQ(own.body.value("component_id", ""), "test_runtime");
   ASSERT_TRUE(own.body.contains("connected")) << "the plugin's own component must report link state";
   EXPECT_FALSE(own.body["connected"].get<bool>()) << "the fixture endpoint never connects";
+
+  auto health = plugin_.list_data("test_runtime");
+  ASSERT_TRUE(health.has_value());
+  const auto & items = health->content["items"];
+  EXPECT_EQ(own.body.size(), items.size() + 1);
+  for (const auto & item : items) {
+    EXPECT_TRUE(own.body.contains(item["id"].get<std::string>()));
+  }
 
   const StubResponse other = get_component_status(plugin_, "other_device");
   EXPECT_EQ(other.status, 404) << "a component the plugin does not own was answered with " << other.body.dump();
