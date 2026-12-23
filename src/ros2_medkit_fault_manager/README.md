@@ -468,9 +468,16 @@ link the caller could see does not let it delete the recording. The other answer
 - `fault_active`: a linked fault is neither CLEARED nor HEALED: PREFAILED, PREPASSED, CONFIRMED or any
   other stored status. `active_fault_codes` names them; nothing is deleted.
 - `storage_unavailable`: the store could not be read, a linked fault is not stored, the recording is on
-  a storage path the startup check found unavailable, the audit append failed with
-  `audit_log.fail_closed`, or the removal failed. With a PostgreSQL commit of unknown outcome the rows
-  may be gone; the directory stays, as on every other removal path.
+  a storage path the startup check found unavailable, a report or clear of a linked fault waits in the
+  write queue or has a PostgreSQL commit of unknown outcome (its status is not final yet; try again
+  later), the audit append failed with `audit_log.fail_closed`, or the removal failed. With a
+  PostgreSQL commit of unknown outcome the rows may be gone; the directory stays, as on every other
+  removal path.
+
+The decision, the audit record and the row removal run under one hold of the core mutex, so no
+report, clear or timer pass changes a linked fault in between; fault writes wait for the delete, each
+of its storage calls one attempt (on PostgreSQL at most 200 ms per lock and 2 s per statement; the
+audit append at most the audit log's 5 s busy timeout).
 
 Over HTTP a recording on an unavailable storage path answers 503: `~/list_rosbags` names it in
 `unavailable_recording_ids` and `~/get_rosbag` declines it, so the gateway does not call
