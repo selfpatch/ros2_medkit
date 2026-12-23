@@ -230,9 +230,9 @@ class EvictingHooks : public core::CaptureHooks {
     ++calls[id.fault_code];
     ids.emplace(id.fault_code, id);
     if (id.fault_code != kEvictingCode) {
-      return {core::CaptureEnqueue::kAccepted, {}};
+      return {core::CaptureEnqueue::kAccepted, {}, {}};
     }
-    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode)};
+    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode), {}};
     result.evicted_joined.push_back(ids.at(kJoinedCode));
     return result;
   }
