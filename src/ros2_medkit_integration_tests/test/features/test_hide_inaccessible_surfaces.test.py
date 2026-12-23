@@ -535,11 +535,15 @@ class TestWalk(unittest.TestCase):
 
 
 def declared(body):
-    """Drop the gateway nodes, which each gateway names after itself, from a list response."""
+    """Drop the gateway nodes, named after themselves, and put the items in ID order.
+
+    Each gateway discovers the nodes on its own, so the order can differ.
+    """
     if 'items' not in body:
         return body
     body = dict(body)
-    body['items'] = [i for i in body['items'] if not i['id'].startswith('hs_')]
+    body['items'] = sorted((i for i in body['items'] if not i['id'].startswith('hs_')),
+                           key=lambda i: i['id'])
     return body
 
 

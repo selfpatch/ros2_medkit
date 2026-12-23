@@ -175,7 +175,9 @@ LISTS = {
 }
 
 # The resources of a role_probe app and of the lidar, as admin lists them.
-ROS_PARAMS = {'use_sim_time', 'start_type_description_service'} | {
+# rclcpp on Humble has no type description service.
+ROS_PARAMS = {'use_sim_time'} | (
+    set() if os.environ.get('ROS_DISTRO') == 'humble' else {'start_type_description_service'}) | {
     f'qos_overrides./parameter_events.publisher.{q}'
     for q in ('depth', 'durability', 'history', 'reliability')}
 ROS_TOPICS = {'parameter_events', 'rosout'}
