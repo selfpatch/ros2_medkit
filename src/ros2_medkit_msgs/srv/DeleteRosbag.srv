@@ -35,8 +35,9 @@ bool success
 
 # Set when success is false: "not_found" (no recording with this id, or none of
 # scope_fault_codes is linked to it), "fault_active" (nothing is deleted) or
-# "storage_unavailable" (the store or the audit log could not answer, or the outcome of
-# the removal is unknown; the directory stays). Empty on success.
+# "storage_unavailable" (the store or the audit log could not answer, a write of a linked
+# fault is not decided yet, or the outcome of the removal is unknown; the directory
+# stays). Empty on success.
 string error_code
 
 # Human-readable reason when success is false.

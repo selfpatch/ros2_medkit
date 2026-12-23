@@ -38,6 +38,7 @@
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
 #include "ros2_medkit_fault_manager/core/log_sink.hpp"
+#include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 
 namespace ros2_medkit_fault_manager::core {
@@ -162,6 +163,24 @@ struct ReportOutcome {
 struct ReceivedReport {
   fd::FaultReport report;
   int64_t received_ns{0};
+};
+
+/// The answer of FaultManagerCore::delete_rosbag.
+struct RosbagDeleteResult {
+  enum class Result {
+    kDeleted,             ///< The decided rows still stored were removed
+    kNotFound,            ///< No row has the id, none of the scope codes is linked, or no decided row is left
+    kFaultActive,         ///< A linked fault is neither CLEARED nor HEALED
+    kStorageUnavailable,  ///< Not decided, not recorded or not removed; no row changed, or its outcome is unknown
+  } result{Result::kNotFound};
+  /// With kStorageUnavailable: why.
+  std::string message;
+  /// With kDeleted and kFaultActive: the linked codes, each once.
+  std::vector<std::string> fault_codes;
+  /// With kFaultActive: the linked codes neither CLEARED nor HEALED.
+  std::vector<std::string> active_fault_codes;
+  /// With kDeleted: the directories no row names any more.
+  std::vector<FreedRecording> unlink_paths;
 };
 
 struct ClearOutcome {
@@ -305,13 +324,15 @@ class FaultManagerCore {
   void record_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
                          const std::string & source_id, int64_t occurred_at_ns);
 
-  /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
-  /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
-  /// Recorded in every audit mode; no-op when the log is off.
-  /// @throws a storage failure of a fault read, or a missing fault; nothing is appended then
-  /// @throws the append failure when audit_log.fail_closed is set; nothing is appended then
-  void record_rosbag_deleted(const std::string & recording_id, const std::vector<FaultId> & records,
-                             int64_t occurred_at_ns);
+  /// Delete recording @p recording_id for a client, all under the core mutex, so no report, clear or tick
+  /// changes the status of a linked fault between the decision, its audit record and the row delete. Refused
+  /// with kStorageUnavailable while a linked record has a write of unknown commit outcome in the core or
+  /// @p has_job holds for it: a report into it or a clear of its code the writer took and has not answered. The
+  /// caller removes the directories. Lock order: core -> retention -> storage, and core -> writer through
+  /// @p has_job. With SingleAttemptWrites open, each storage call is one attempt.
+  RosbagDeleteResult delete_rosbag(RosbagRetention & retention, const std::string & recording_id,
+                                   const std::vector<std::string> & scope_fault_codes, int64_t occurred_at_ns,
+                                   const std::function<bool(const FaultId &)> & has_job);
 
   /// Runs the periodic jobs that are due at @p wall_now_ns (ns since the epoch): time-based
   /// auto-confirmation every kAutoConfirmPeriodSec and correlation cleanup every
@@ -334,6 +355,7 @@ class FaultManagerCore {
   /// changes a fault status while it runs. When it returns true it deleted the recordings of @p id:
   /// the recapture cooldown of @p id ends, as after a deleting heal. @p action must not call back
   /// into the core. Lock order: core -> retention -> storage.
+  /// @throws StorageUnavailableError while @p id has a write of unknown commit outcome; @p action does not run
   void run_status_action(const FaultId & id, const std::function<bool()> & action);
 
   /// Number of times each tick job has run. For tests and observability.
@@ -447,6 +469,14 @@ class FaultManagerCore {
   /// Whether the queue holds a write of any record of @p code: a clear waits for its decision before it picks its
   /// record, because which record it picks depends on the status of every record of the code.
   bool queued_write_of_code_locked(const std::string & code) const;
+
+  /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
+  /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
+  /// Recorded in every audit mode; no-op when the log is off. Caller holds the core mutex.
+  /// @throws a storage failure of a fault read, or a missing fault; nothing is appended then
+  /// @throws the append failure when audit_log.fail_closed is set; nothing is appended then
+  void record_rosbag_deleted_locked(const std::string & recording_id, const std::vector<FaultId> & records,
+                                    int64_t occurred_at_ns);
   /// Clears the correlated @p symptoms of the record @p root that ended, each read in its own clear's transaction
   /// and audited with @p audit_source. A symptom with an undecided write in the queue stops the loop, as a storage
   /// error does. A storage error stops the loop and is returned; the symptoms cleared before it are in

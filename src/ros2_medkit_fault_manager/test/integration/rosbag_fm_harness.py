@@ -440,6 +440,13 @@ class FaultManagerClient:
         request.scope_fault_codes = list(scope_fault_codes)
         return self._call(DeleteRosbag, 'delete_rosbag', request)
 
+    def delete_rosbag_async(self, recording_id, scope_fault_codes):
+        """Send one DeleteRosbag and return its future."""
+        request = DeleteRosbag.Request()
+        request.recording_id = recording_id
+        request.scope_fault_codes = list(scope_fault_codes)
+        return self._client(DeleteRosbag, 'delete_rosbag').call_async(request)
+
     def _wait_for_subscription_count(self, reached, what):
         deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
         while not reached(self.publisher.get_subscription_count()):

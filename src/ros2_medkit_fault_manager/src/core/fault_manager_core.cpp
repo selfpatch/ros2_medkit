@@ -352,9 +352,72 @@ void FaultManagerCore::record_transition(const char * transition, const fd::Faul
   audit_transition(transition, fault, id, source_id, occurred_at_ns);
 }
 
-void FaultManagerCore::record_rosbag_deleted(const std::string & recording_id, const std::vector<FaultId> & records,
-                                             int64_t occurred_at_ns) {
+RosbagDeleteResult FaultManagerCore::delete_rosbag(RosbagRetention & retention, const std::string & recording_id,
+                                                   const std::vector<std::string> & scope_fault_codes,
+                                                   int64_t occurred_at_ns,
+                                                   const std::function<bool(const FaultId &)> & has_job) {
   std::lock_guard<std::mutex> lock(mutex_);
+  RosbagDeleteResult result;
+  const auto refuse = [&result](std::string message) {
+    result.result = RosbagDeleteResult::Result::kStorageUnavailable;
+    result.message = std::move(message);
+  };
+  const auto decision = retention.decide_delete(recording_id, scope_fault_codes);
+  switch (decision.result) {
+    case DeleteDecision::Result::kDelete:
+      break;
+    case DeleteDecision::Result::kNotFound:
+      return result;
+    case DeleteDecision::Result::kFaultActive:
+      result.result = RosbagDeleteResult::Result::kFaultActive;
+      result.fault_codes = decision.fault_codes;
+      result.active_fault_codes = decision.active_fault_codes;
+      return result;
+    case DeleteDecision::Result::kStorageUnavailable:
+      refuse("Recording " + recording_id +
+             " cannot be deleted now: its rows or faults could not be read, or its storage path is unavailable");
+      return result;
+  }
+  // A write the server may still apply, or one the writer has not answered, can change the status just read.
+  const auto undecided =
+      std::find_if(decision.fault_ids.begin(), decision.fault_ids.end(), [this, &has_job](const FaultId & id) {
+        return queued_write_of_locked(id) || has_job(id);
+      });
+  if (undecided != decision.fault_ids.end()) {
+    refuse("Recording " + recording_id + " cannot be deleted now: a write of its linked fault '" +
+           undecided->fault_code + "' (owner " + undecided->owner + ") is not decided yet");
+    return result;
+  }
+
+  // Written before the rows go: the event records the decision.
+  try {
+    record_rosbag_deleted_locked(recording_id, decision.fault_ids, occurred_at_ns);
+  } catch (const std::exception & e) {
+    refuse("The audit log could not record the delete of " + recording_id + ": " + e.what());
+    return result;
+  }
+
+  auto outcome = retention.delete_recording(decision.rows);
+  switch (outcome.result) {
+    case DeleteOutcome::Result::kDeleted:
+      result.result = RosbagDeleteResult::Result::kDeleted;
+      result.fault_codes = decision.fault_codes;
+      result.unlink_paths = std::move(outcome.unlink_paths);
+      break;
+    case DeleteOutcome::Result::kNotFound:
+      break;
+    case DeleteOutcome::Result::kStorageUnavailable:
+      refuse("The rows of recording " + recording_id + " could not be removed");
+      break;
+    case DeleteOutcome::Result::kInDoubt:
+      refuse("Recording " + recording_id + " kept: the commit outcome is unknown for the removal of its rows");
+      break;
+  }
+  return result;
+}
+
+void FaultManagerCore::record_rosbag_deleted_locked(const std::string & recording_id,
+                                                    const std::vector<FaultId> & records, int64_t occurred_at_ns) {
   if (!audit_ || !audit_records(kTransitionRosbagDeleted)) {
     return;
   }
@@ -393,6 +456,11 @@ void FaultManagerCore::record_rosbag_deleted(const std::string & recording_id, c
 
 void FaultManagerCore::run_status_action(const FaultId & id, const std::function<bool()> & action) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // The server may still apply that write: the status read under the mutex is not final.
+  if (queued_write_of_locked(id)) {
+    throw StorageUnavailableError("status action of '" + id.fault_code + "' (owner " + id.owner +
+                                  ") waits: an earlier write of the record has an unknown commit outcome");
+  }
   if (action()) {
     last_capture_times_.erase(id);
   }
