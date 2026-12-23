@@ -209,6 +209,7 @@ class Watchdog:
         self._original_popen = original
 
         class _TrackedPopen(original):
+
             def __init__(self, *args, **kwargs):
                 if threading.current_thread() is not threading.main_thread():
                     super().__init__(*args, **kwargs)
