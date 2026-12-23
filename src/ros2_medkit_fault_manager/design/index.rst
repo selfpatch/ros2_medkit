@@ -367,21 +367,25 @@ Report Writer
   the batch unanswered; the reporters send those reports to the next fault manager, where they
   count once more. A clear or a tick ends a batch and runs alone. Each report keeps its
   arrival time as its event time, also when it is retried.
-- **Merge**: The node passes the request's writer GUID as the client key. A report merges into
-  the client's newest report of the same code when it is identical to it in all five fields
-  (``fault_code``, ``event_type``, ``severity``, ``description``, ``source_id``), that report is
-  not yet handed to rcl, and no clear of the code arrived after it (``cleared_after``). The newest
-  report can be waiting, in flight, or written with its answer not yet handed to rcl. Its answer
-  replaces the earlier one, so a job holds one answer and only the client's newest request is
-  answered. Any other report is a new event, applied in arrival order: a resend that crosses a
-  clear of its code, or follows a different report of the same client and code, counts again.
-  Reports of different clients never merge. ``cleared_after`` is set also for a clear that is not
+- **Merge**: The node passes the request's writer GUID as the client key. ``submit_report`` sets
+  the job's record with ``FaultManagerCore::record_id_for``, which reads only the configuration. A
+  report merges into the client's newest report of the same record when it is identical to it in
+  all five fields (``fault_code``, ``event_type``, ``severity``, ``description``, ``source_id``),
+  that report is not yet handed to rcl, and no clear of the code arrived after it
+  (``cleared_after``). The newest report can be waiting, in flight, or written with its answer not
+  yet handed to rcl. Its answer replaces the earlier one, so a job holds one answer and only the
+  client's newest request is answered. Any other report is a new event, applied in arrival order: a
+  resend that crosses a clear of its code, or follows a different report of the same client and
+  record, counts again. Reports of different clients never merge. ``cleared_after`` stays per
+  code: a clear names its record only when it runs, so at its arrival it marks the waiting reports
+  of every record of its code. ``cleared_after`` is set also for a clear that is not
   applied: during a storage stall, a clear that fails at its deadline still makes the client's
   later resends count as a new event, so the fault can confirm early. No report is lost.
 - **No-op PASSED**: The node answers a ``PASSED`` without the writer, after its read of the
-  storage, when ``has_job()`` finds no job of its code, the core queues no write of unknown commit
-  outcome (``has_queued_writes()``), and the storage holds the code as unknown or
-  ``CLEARED``. Such a report does not enter the queue and writes nothing; its read runs on the
+  storage, when ``has_job()`` finds no job of its record, the core queues no write of unknown
+  commit outcome (``has_queued_writes()``), and the storage holds the record as unknown or
+  ``CLEARED``. ``has_job()`` matches a report job by its record and a clear job by its code.
+  Such a report does not enter the queue and writes nothing; its read runs on the
   executor and waits at most for the commit in progress. A read that fails sends it to the writer.
 - **Unavailable storage**: ``StorageUnavailableError`` (SQLite busy, locked, full, I/O, cannot
   open; PostgreSQL connection lost before ``COMMIT``) leaves the batch unanswered and retries it
@@ -478,9 +482,9 @@ answers and ``has_queued_writes`` (an atomic flag the core sets under its mutex)
 timer stops itself once the flag is false. The first read that fails while the queue waits is
 logged as a warning, each retry at debug level, and one info line when the queue is empty again.
 
-A queued report is stored when the read shows its commit: ``last_occurred_ns`` (FAILED) or
+A queued report is stored when the read of its record (``get_fault(id)``) shows its commit: ``last_occurred_ns`` (FAILED) or
 ``last_passed_ns`` (PASSED) equal to the report's time, which no other write stores. When it does
-not, a later report of the same code in the same batch may hold that field, so the queue asks
+not, a later report of the same record in the same batch may hold that field, so the queue asks
 ``FaultStorage::commit_status`` for the batch's transaction. A stored report whose fault is still
 as the report left it is announced as if read at once: no clear since, its own time as above, and
 the other times as before the report, except a ``confirmed_at_ns`` the report set itself. A stored
@@ -488,13 +492,16 @@ report whose fault changed since gets the audit records the read still proves, t
 new fault and a confirmation whose ``confirmed_at_ns`` is the report's time, and nothing is
 announced. A report that ``commit_status`` says was not committed is written again, once, through
 ``apply_report_batch`` on the writer thread, with its own fields, debounce config and arrival
-time. It is then announced late from that write's own reads, and gets no second answer. When that
+time, into the same record. It is then announced late from that write's own reads, and gets no second answer. When that
 write is in doubt too, the report stays first in the queue with the new transaction id. A report
 whose outcome stays unknown, or that has no transaction id, writes and announces nothing, and one
-WARN is logged. While a write of a code waits in the queue, ``report_batch`` throws
-``StorageUnavailableError`` for a batch with that code, ``clear`` answers it as unavailable, and the
-symptom loop of a clear stops at it: the writer retries them, and each retry decides the queue
-first. So the writes of one code apply in arrival order. An announced queued report keeps its
+WARN is logged. While a write of a record waits in the queue (``queued_write_of_locked``),
+``report_batch`` throws ``StorageUnavailableError`` for a batch with a report of that record, and the
+symptom loop of a clear or a heal stops at a symptom record with such a write. ``clear`` answers as
+unavailable while any record of its code has a queued write (``queued_write_of_code_locked``),
+before it resolves its record: a clear without a ``source_id`` picks its record from the status of
+every record of the code. The writer retries them, and each retry decides the queue first. So the
+writes of one record apply in arrival order. An announced queued report keeps its
 commit times. Its event carries the report's time. ``process_fault`` gets the steady-clock time, and drops only the root causes whose
 window ended before it; the correlation cleanup keeps every window that was still open at the
 oldest queued write. So the mute decision is the one a read at the commit would have made. The
@@ -1254,10 +1261,10 @@ which runs three steps under one hold of the core mutex:
 The audit cannot run inside a hold of the retention mutex: the lock order is core mutex, retention
 mutex, storage. No linked fault changes status between steps 1 and 3, because every status change
 takes the core mutex: reports, clears and ticks on the writer thread, and status actions through
-``run_status_action``, which refuses (``StorageUnavailableError``) while the code has a write of
+``run_status_action``, which refuses (``StorageUnavailableError``) while the record has a write of
 unknown commit outcome. The retention worker may remove rows meanwhile, which step 3 handles. Fault
-writes wait for the hold: one rows read and one fault read per linked code, the audit append (the
-audit log's 5000 ms busy timeout, plus one fault read per code), and one row transaction, each one
+writes wait for the hold: one rows read and one fault read per linked record, the audit append (the
+audit log's 5000 ms busy timeout, plus one fault read per record), and one row transaction, each one
 attempt (PostgreSQL: 200 ms per lock and 2 s per statement). The callback does not wait for the
 directory: the removal runs on the worker after the answer. ``ListRosbags`` fills ``deletable`` per row from ``recording_list_facts``.
 

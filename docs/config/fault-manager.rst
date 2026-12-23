@@ -91,8 +91,10 @@ outcome is unknown, described below for ``ReportFault`` and ``ClearFault``, and 
   ``ReportFault of '<code>' still runs on the server; it is asked about again`` and asks at the
   next pass, when the server answers for good. A report whose outcome the server cannot tell is
   lost: the node logs ``ReportFault of '<code>' may be lost`` as a warning. Until a queued write is decided,
-  the later reports and clears of its code wait, as in an outage, so the events of one code are
-  applied in arrival order; a ``PASSED`` goes through the writer while any write is queued. The
+  the later reports of its record and the later clears of its code wait, as in an outage, so the
+  events of one record are applied in arrival order. A clear waits for every record of its code,
+  because a ``ClearFault`` without a ``source_id`` picks its record from the status of all of them.
+  A ``PASSED`` goes through the writer while any write is queued. The
   first failed read is logged as a warning, each retry at debug level, and the node logs
   ``The write queue is empty again`` once every queued write is decided. A restart in between
   loses them.
@@ -161,20 +163,22 @@ a later read.
   disk (``synchronous=FULL``), so an answered report survives a crash of the node.
 - The reports that arrive while a write runs are written together, in one transaction, as soon as
   it ends.
-- A request is a resend, and merges into the client's newest request of the same fault code, when
-  it is identical to that request in all five fields (``fault_code``, ``event_type``,
-  ``severity``, ``description``, ``source_id``), that request's answer is not sent yet, and no
-  ``ClearFault`` of the code arrived after it. The earlier request can be waiting, being written,
-  or written with its answer not yet sent. Only the newest request of the client is answered.
-  Requests of different clients never merge. Any other request is a new event: a resend that
-  crosses a ``ClearFault`` of its code, or follows a different report of the same client and code,
-  counts again. A ``ClearFault`` that is not applied ends the merge too: during a storage stall, a
-  clear that fails at its deadline still makes the client's later resends of that code count as a
-  new event, so the fault can confirm early. A ``ClearFault`` whose PostgreSQL commit has an
+- A request is a resend, and merges into the client's newest request of the same fault record
+  (the code, and the source for a ``per_source`` code), when it is identical to that request in all
+  five fields (``fault_code``, ``event_type``, ``severity``, ``description``, ``source_id``), that
+  request's answer is not sent yet, and no ``ClearFault`` of the code arrived after it. The earlier
+  request can be waiting, being written, or written with its answer not yet sent. Only the newest
+  request of the client is answered. Requests of different clients never merge, and a report of
+  another record between a request and its resend does not end the merge. Any other request is a
+  new event: a resend that crosses a ``ClearFault`` of its code, of any record of it, or follows a
+  different report of the same client and record, counts again. A ``ClearFault`` that is not
+  applied ends the merge too: during a storage stall, a clear that fails at its deadline still
+  makes the client's later resends of that code count as a new event, so the fault can confirm
+  early. A ``ClearFault`` whose PostgreSQL commit has an
   unknown outcome ends it the same way. No report is lost.
-- A ``PASSED`` for a code that the storage does not hold or holds as ``CLEARED`` writes nothing.
-  When no request of that code waits in the writer, and no PostgreSQL write of unknown commit
-  outcome waits to be decided, it does not enter the queue: it answers
+- A ``PASSED`` for a record that the storage does not hold or holds as ``CLEARED`` writes nothing.
+  When no request of that record and no clear of its code waits in the writer, and no PostgreSQL
+  write of unknown commit outcome waits to be decided, it does not enter the queue: it answers
   ``accepted=true`` after its read of the storage, also while other reports wait for the storage.
   That read waits at most for the commit in progress.
 - A report's event time (``first_occurred``, ``last_occurred``) is the time it arrived, also when
@@ -204,7 +208,9 @@ a later read.
 - At most ``report_fault_queue_depth`` distinct reports wait. A report past that gets no answer
   and a WARN (``ReportFault queue full``, at most one per second); its reporter sends it again.
 - ``ClearFault`` runs behind the reports that arrived before it, so it never overtakes a report of
-  the same fault code. When the storage stays unavailable for ``clear_timeout_sec`` after the
+  the same fault code. It clears one record: without a ``source_id``, a code with several active
+  records answers ``success=false`` with ``ambiguous`` at once, and a code with no record answers
+  ``not found`` at once. When the storage stays unavailable for ``clear_timeout_sec`` after the
   request, or the time is up before its turn comes, it answers ``success=false`` with the reason
   and is never applied later. It answers at most one storage attempt after ``clear_timeout_sec``:
   the attempt that runs then. On SQLite an attempt does not wait for the write lock. On PostgreSQL
@@ -229,6 +235,12 @@ a later read.
 Known limits:
 
 - An answer lost in flight counts once more: the reporter sends a report that is already stored.
+- A resend of one record that crosses a ``ClearFault`` of another record of its code counts once
+  more: the clear's record is known only when it runs, so it ends the merges of every record of
+  its code.
+- A resend that crosses a clear or a heal of its record's correlation root still merges: the
+  cascade reaches the record only when it runs, after the resend arrived. The resend writes
+  nothing, so the record stays ``CLEARED`` until its next report.
 - A resend that arrives on shutdown after the last answers were sent gets no answer and counts
   once more at the next fault manager.
 - A time-based confirmation, or the startup change of ``HEALED`` faults to ``CLEARED``, whose
@@ -408,8 +420,8 @@ reachable.
 - The OPC UA plugin reports once per alarm transition, so a dropped report is lost.
 
 A FaultReporter request that waits longer than ``ack_timeout_sec`` is sent again. The copy merges
-into the reporter's newest request of that code and counts once, while that request's answer is not
-sent and no ``ClearFault`` of the code arrived after it; see
+into the reporter's newest request of that record and counts once, while that request's answer is
+not sent and no ``ClearFault`` of the code arrived after it; see
 `Reports While the Storage Cannot Write`_.
 
 Debounce Settings

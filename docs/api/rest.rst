@@ -2547,9 +2547,9 @@ client holds on the entity's ``bulk-data`` refuses it with ``409``
 - **503 Service Unavailable**: the fault manager, its store or its audit log
   could not answer, or the outcome of removing the rows is unknown (a
   PostgreSQL connection lost at the commit). The directory then stays. The
-  same answer, with nothing deleted, while a report or clear of a linked fault
-  waits to be written or its PostgreSQL commit outcome is unknown: its status
-  is not final yet, so try again later. The
+  same answer, with nothing deleted, while a report of a linked fault, or a
+  clear of its fault code, waits to be written or its PostgreSQL commit outcome
+  is unknown: its status is not final yet, so try again later. The
   same answer, with nothing deleted, for a recording the fault manager holds
   but whose directory it cannot look up now (a permission or I/O error), or
   does not find while its storage path is unavailable (see
