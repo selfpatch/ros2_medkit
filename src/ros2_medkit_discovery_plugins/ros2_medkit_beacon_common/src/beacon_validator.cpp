@@ -21,9 +21,16 @@ namespace ros2_medkit_beacon {
 
 namespace {
 
+// Cuts `str` to at most `max_length` bytes. A cut that would split a character
+// backs off to its start: a byte 10xxxxxx continues one, and text ending inside
+// a character is not UTF-8, which the JSON writer refuses.
 void truncate_if_needed(std::string & str, size_t max_length) {
   if (str.size() > max_length) {
-    str.resize(max_length);
+    size_t cut = max_length;
+    while (cut > 0 && (static_cast<unsigned char>(str[cut]) & 0xC0u) == 0x80u) {
+      --cut;
+    }
+    str.resize(cut);
   }
 }
 
@@ -91,9 +98,7 @@ ValidationResult validate_beacon_hint(BeaconHint & hint, const ValidationLimits 
     if (!is_valid_metadata_key(it->first, limits.max_metadata_key_length)) {
       it = md.erase(it);
     } else {
-      if (it->second.size() > limits.max_metadata_value_length) {
-        it->second.resize(limits.max_metadata_value_length);
-      }
+      truncate_if_needed(it->second, limits.max_metadata_value_length);
       ++it;
     }
   }

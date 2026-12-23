@@ -39,6 +39,7 @@ struct ValidationLimits {
 /// Validates and sanitizes a beacon hint in-place.
 /// Returns valid=false if entity_id fails validation (hint must be rejected).
 /// For other fields, invalid entries are removed/truncated (hint remains valid).
+/// Text over a limit is cut between two UTF-8 characters, never inside one.
 ValidationResult validate_beacon_hint(BeaconHint & hint, const ValidationLimits & limits);
 
 }  // namespace ros2_medkit_beacon
