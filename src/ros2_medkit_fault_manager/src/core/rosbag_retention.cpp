@@ -1084,16 +1084,24 @@ uint64_t RosbagRetention::generation_of(const FaultId & id) const {
   return known != delete_generations_.end() ? known->second : 0;
 }
 
-RemovalOutcome RosbagRetention::on_fault_cleared(const FaultId & id) {
-  return on_status_change(StatusChange::kCleared, id);
+RemovalOutcome RosbagRetention::on_fault_cleared(const FaultId & id, uint8_t severity) {
+  return on_known_change(StatusChange::kCleared, id, severity);
 }
 
-RemovalOutcome RosbagRetention::on_fault_healed(const FaultId & id) {
-  return on_status_change(StatusChange::kHealed, id);
+RemovalOutcome RosbagRetention::on_fault_healed(const FaultId & id, uint8_t severity) {
+  return on_known_change(StatusChange::kHealed, id, severity);
 }
 
 RemovalOutcome RosbagRetention::on_startup_reclassified(const FaultId & id) {
   return on_status_change(StatusChange::kReclassified, id);
+}
+
+RemovalOutcome RosbagRetention::on_known_change(StatusChange change, const FaultId & id, uint8_t severity) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!deletes_under(*std::atomic_load(&state_), change, id.fault_code, severity)) {
+    return {};
+  }
+  return delete_recordings_of(change, id);
 }
 
 RemovalOutcome RosbagRetention::on_status_change(StatusChange change, const FaultId & id) {

@@ -909,17 +909,18 @@ except the quota sweep and ``capture_priorities``:
 - ``decide_delete(recording_id, scope_fault_codes)`` and ``delete_recording(rows)``: the two halves
   of ``DeleteRosbag``, see below.
 - ``on_fault_cleared``, ``on_fault_healed`` and ``on_startup_reclassified``: one status change of a
-  fault, in one hold of the mutex, and the only decision of it. Each decides with the private
-  ``clear_deletes`` (the ``on_cleared`` of the fault's rule in ``kConfigured`` when the rule sets it,
-  else ``auto_cleanup`` and a ``max_bags`` of 1), ``heal_deletes`` (the ``on_healed`` of the rule in
-  ``kConfigured``, never otherwise), or an explicit ``on_cleared: delete`` for the startup
-  reclassification, where the clear default does not apply. ``clear_deletes`` and ``heal_deletes``
-  also serve the store's ``row_still_wanted``. A deleting change sets ``RemovalOutcome::deletes``,
-  advances the code's delete generation and removes every row of the code, with
-  ``RemovalReason::kCleared`` or ``kHealed``. Only with valid rules (``kConfigured``) the decision
-  reads the fault; a fault that cannot be read then: nothing is removed, one WARN, an empty outcome.
-  Without rules (``kUnconfigured``) the clear default is decided without a read, and the heal and the
-  startup reclassification keep. With invalid rules (``kDegraded``) the clear keeps as well. ``RosbagCapture`` calls the first two from the
+  fault, in one hold of the mutex, and the only decision of it. The clear and the heal decide with
+  ``deletes_under`` at the severity the write read in its own transaction, which the core passes
+  through the hook: the ``on_cleared`` of the rule in ``kConfigured`` when the rule sets it, else
+  ``auto_cleanup`` and a ``max_bags`` of 1; the ``on_healed`` of the rule in ``kConfigured``, never
+  otherwise. They make no storage call before the removal. The startup reclassification reads the
+  fault and deletes only on an explicit ``on_cleared: delete``, where the clear default does not
+  apply; a fault it cannot read loses nothing, with one WARN. The private ``clear_deletes`` and
+  ``heal_deletes`` serve the store's ``row_still_wanted`` and ``apply_status_action_if_current``. A
+  deleting change sets ``RemovalOutcome::deletes``, advances the code's delete generation and removes
+  every row of the code, with ``RemovalReason::kCleared`` or ``kHealed``. Without rules
+  (``kUnconfigured``) the clear default applies, and the heal and the startup reclassification
+  keep. With invalid rules (``kDegraded``) the clear keeps as well. ``RosbagCapture`` calls the first two from the
   clear and heal hooks; the node calls the third for each code ``reclassify_stale_healed`` returns,
   and posts the directories to the retention worker.
 - ``delete_generation``: the code's delete generation, read by ``RosbagCapture`` when a code joins a
@@ -997,14 +998,14 @@ runs on the capture pool, so it can join after a heal that came later than the c
 ``RosbagCapture::on_fault_cleared`` and ``on_fault_healed`` run in the core's hooks, under the core
 mutex. Each calls the retention's operation once; it is the only decision of the change. Only when
 the outcome says ``deletes`` it takes ``post_fault_timer_mutex_`` to detach the code from an
-in-flight recording, releases it, and posts the directories to the retention worker. With valid
-rules, a fault the retention cannot read is not detached and loses nothing. ``!enabled`` returns
+in-flight recording, releases it, and posts the directories to the retention worker. ``!enabled`` returns
 early; ``auto_cleanup`` is only the clear default. ``on_fault_healed`` returns ``deletes`` through
 ``CaptureHooks::on_healed``, also when the removal throws; the core then erases the code's recapture
-cooldown, as ``clear_locked`` does, so the next episode of the fault is captured. A heal whose read
-after the commit fails reaches ``on_healed`` from ``announce_queued_writes_locked``, only while
-``still_as_committed`` holds for its PASSED: at the next report or clear, at a tick, or from the
-one-second announce timer while the queue is not empty.
+cooldown, as ``clear_locked`` does, so the next episode of the fault is captured. A heal whose
+PostgreSQL commit outcome is unknown reaches ``on_healed`` from ``announce_queued_writes_locked``
+once the storage says it was stored, with the severity of that read, only while
+``still_as_committed`` holds for its PASSED. A removal that fails, also on a connection lost right
+after the commit, is not retried.
 
 ``core::RetentionPolicy`` (``core/retention_policy.*``, no ROS types) parses the
 ``snapshots.rosbag.retention.*`` parameters, flattened by the node into a map of keys relative to the
@@ -1208,7 +1209,7 @@ retention mutex, the recording ids no removal decision of ``RosbagRetention`` re
 (``decide_quota`` and ``evict``), the cap (``cap_changes`` neither counts nor removes them, and takes ``keep_first``'s first recording from
 the rows it counts; ``decide_quota`` and ``space_candidates`` take it for the eviction order from
 ``first_paths``, which skips them too), the status
-actions (``on_status_change``: heal, clear, startup reclassification; the delete generation still
+actions (heal, clear, startup reclassification; the delete generation still
 advances) and ``forget_recording``. ``decide_delete`` refuses a protected recording with
 ``kStorageUnavailable``: its directory is on a disk that is not mounted and would stay with no row.
 A decision skips their rows and, while a set is held, logs
