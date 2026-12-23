@@ -351,6 +351,16 @@ This means:
   new scripts or delete existing ones.
 - A **configurator** (or **admin**) has full control over the script library.
 
+The table shows the built-in roles. Scripts are closed to role lists (see
+:ref:`role-lists`), so no ``auth.roles.*`` entry can grant them. A role whose
+list for a method is narrowed uses scripts with that method only where a weaker
+role whose level has the route is allowed it by its own list for that method, a
+list at its default included. A role with any narrowed list also needs a
+``GET`` grant of the address to run, upload or delete a script, from its own
+``GET`` list or from that of a weaker role whose level reads the address. A
+role whose lists are all at their default (``["/**"]``) keeps the permissions
+above.
+
 File Size Limits
 ~~~~~~~~~~~~~~~~
 

@@ -74,6 +74,9 @@ UNREACHABLE = {
     # declaration says "Never appears on the wire" and the framework enforces
     # it (route_registry.cpp, the ERR_X_INTERNAL_FORWARDED early return).
     'x-medkit-internal-forwarded',
+    # write_typed_error renders it as the OAuth2 body `insufficient_scope` (403)
+    # or `invalid_token` (401); the marker itself is never written to the wire.
+    'x-internal-rbac-refusal',
 }
 
 

@@ -31,6 +31,7 @@
 
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/resource_switches.hpp"
 #include "ros2_medkit_gateway/dto/contract.hpp"
@@ -865,6 +866,11 @@ class RouteRegistry {
   /// HTTP server - plugin routes, Swagger UI, the test-build status recorder -
   /// are not here; see `AuthConfig::residual_route_permissions()`.
   RoutePermissions route_permissions(const std::string & api_prefix) const;
+
+  /// Every registered route as the role policy sees it, in registration order,
+  /// `hidden()` routes included. A route that declared no role is reported as
+  /// ADMIN-only, which is what its missing table entry makes it.
+  std::vector<auth::RouteShape> route_shapes() const;
 
   /// Number of registered routes.
   size_t size() const {

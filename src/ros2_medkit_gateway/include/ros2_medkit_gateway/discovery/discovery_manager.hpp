@@ -429,6 +429,10 @@ class DiscoveryManager : public ServiceActionResolver, public EntityDiscovery {
     return config_.mode;
   }
 
+  std::string hybrid_fallback_cause() const override {
+    return hybrid_fallback_cause_;
+  }
+
   /**
    * @brief Get a human-readable name for the active discovery configuration.
    * @return One of "runtime", "manifest", "hybrid".
@@ -487,6 +491,7 @@ class DiscoveryManager : public ServiceActionResolver, public EntityDiscovery {
 
   rclcpp::Node * node_;
   DiscoveryConfig config_;
+  std::string hybrid_fallback_cause_;
 
   // Host info provider (created when default_component_enabled is true)
   std::unique_ptr<HostInfoProvider> host_info_provider_;

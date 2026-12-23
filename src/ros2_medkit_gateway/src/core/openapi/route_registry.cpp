@@ -538,6 +538,15 @@ void RouteRegistry::write_typed_error(httplib::Response & res, const ErrorInfo &
   if (err.code == ERR_X_INTERNAL_FORWARDED) {
     return;
   }
+  if (err.code == ERR_X_INTERNAL_RBAC_REFUSAL) {
+    ErrorInfo oauth = err;
+    oauth.code = err.http_status == 401 ? "invalid_token" : "insufficient_scope";
+    http::detail::write_oauth2_error(http::detail::FrameworkOrPluginAccess{}, res, oauth);
+    if (err.http_status == 401) {
+      res.set_header("WWW-Authenticate", "Bearer realm=\"ros2_medkit_gateway\", error=\"invalid_token\"");
+    }
+    return;
+  }
   ErrorRenderer renderer = renderer_ptr ? *renderer_ptr : ErrorRenderer::kSovdGenericError;
   if (renderer == ErrorRenderer::kOAuth2Error) {
     http::detail::write_oauth2_error(http::detail::FrameworkOrPluginAccess{}, res, err);
@@ -1597,20 +1606,9 @@ namespace {
 /// the caller rather than guessed at, because a pattern that silently drops a
 /// metacharacter would grant a path nobody wrote down.
 ///
-/// The optional trailing slash the `/?` anchor accepts is deliberately NOT
-/// mirrored into a second pattern, and the reason is behaviour rather than
-/// cost: `GET /api/v1/health/` was 403 for a viewer before this derivation and
-/// still is, so mirroring the slash would be a widening nobody asked for.
-///
-/// It would also double a set that this change already grew. The old table
-/// held seven entries for ADMIN - the four `**` wildcards plus three
-/// `POST:/api/v1/auth/*` literals that `POST:/api/v1/**` already covered, and
-/// that the middleware exempts by prefix before the table is consulted at all -
-/// and a literal list for everyone else; the derived one carries an entry per
-/// route per granted role, and `check_authorization` scans a role's whole set,
-/// compiling a `std::regex` per pattern, on any request the exact-match lookup
-/// misses. Doubling it again would be paid on every such request. Neither
-/// reason on its own would settle it; together they do.
+/// The optional trailing slash the `/?` anchor accepts is not mirrored into a
+/// second pattern: `AuthManager::check_authorization` drops one trailing slash
+/// from the request path before it consults the table.
 ///
 /// The one exception is the root route, whose regex IS the anchor: it gets both
 /// forms, because `/api/v1` without the slash is otherwise unreachable - it was
@@ -1715,6 +1713,27 @@ RoutePermissions RouteRegistry::route_permissions(const std::string & api_prefix
     }
   }
   return permissions;
+}
+
+std::vector<auth::RouteShape> RouteRegistry::route_shapes() const {
+  std::vector<auth::RouteShape> shapes;
+  shapes.reserve(routes_.size());
+  for (const auto & route : routes_) {
+    auth::RouteShape shape;
+    shape.method = route.method_;
+    std::transform(shape.method.begin(), shape.method.end(), shape.method.begin(), [](unsigned char c) {
+      return std::toupper(c);
+    });
+    shape.openapi_path = route.path_;
+    shape.regex_path = route.regex_path_;
+    if (route.role_declared_) {
+      shape.min_role = route.required_role_;
+    } else {
+      shape.min_role = UserRole::ADMIN;
+    }
+    shapes.push_back(std::move(shape));
+  }
+  return shapes;
 }
 
 std::vector<std::string> RouteRegistry::to_endpoint_list(const std::string & api_prefix) const {

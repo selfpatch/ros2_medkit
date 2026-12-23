@@ -27,8 +27,15 @@
 #include "ros2_medkit_gateway/core/auth/auth_config.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_models.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
 
 namespace ros2_medkit_gateway {
+
+class ThreadSafeEntityCache;
+
+namespace auth {
+class RolePolicy;
+}  // namespace auth
 
 /**
  * @brief Manages authentication and authorization for the gateway
@@ -120,7 +127,14 @@ class AuthManager {
    * @param path Request path (e.g., /api/v1/components/engine/data)
    * @return AuthorizationResult indicating if authorized
    */
-  AuthorizationResult check_authorization(UserRole role, const std::string & method, const std::string & path) const;
+  AuthorizationResult check_authorization(UserRole role, const std::string & method, const std::string & path,
+                                          const void * request_id = nullptr) const;
+
+  /// The role's view of the tree that the decision of request `request_id` read, or null.
+  /// It lives until `release_request_view`, so the handler of that request filters with the
+  /// state the decision used.
+  auth::VisibilityPtr request_view(const void * request_id) const;
+  void release_request_view(const void * request_id) const;
 
   /**
    * @brief Merge permission entries into the table check_authorization reads.
@@ -141,6 +155,18 @@ class AuthManager {
    * @param permissions Entries to add, keyed by role
    */
   void add_route_permissions(const RoutePermissions & permissions);
+
+  /**
+   * @brief Install the per-role lists `check_authorization` asks after the built-in table.
+   *
+   * Called once before the server starts listening. The policy only narrows:
+   * a request the built-in table refuses is refused whatever the lists say.
+   * @param tree Entity tree the policy reads, or null. Not owned.
+   */
+  void set_role_policy(std::shared_ptr<const auth::RolePolicy> policy, const ThreadSafeEntityCache * tree);
+
+  /// The installed policy, or null until `set_role_policy` runs.
+  const auth::RolePolicy * role_policy() const;
 
   /**
    * @brief Check if authentication is required for a request
@@ -317,6 +343,16 @@ class AuthManager {
   // add_route_permissions() before the server starts listening. Empty until
   // then, and an empty set authorizes nothing - see add_route_permissions().
   RoutePermissions permissions_;
+
+  std::shared_ptr<const auth::RolePolicy> role_policy_;
+  const ThreadSafeEntityCache * role_tree_{nullptr};
+
+  // The role lists, asked once the built-in table has allowed the request.
+  AuthorizationResult apply_role_policy(UserRole role, const std::string & method, const std::string & path,
+                                        const void * request_id) const;
+
+  mutable std::mutex request_views_mutex_;
+  mutable std::unordered_map<const void *, auth::VisibilityPtr> request_views_;
 
   // Auth requirement policy (created from config)
   std::unique_ptr<IAuthRequirementPolicy> auth_policy_;

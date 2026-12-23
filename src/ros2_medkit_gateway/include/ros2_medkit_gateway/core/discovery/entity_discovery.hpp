@@ -54,6 +54,10 @@ class EntityDiscovery {
   /// Defaults when no manifest is loaded.
   virtual discovery::ManifestConfig get_manifest_config() const = 0;
   virtual DiscoveryRefreshStatus get_refresh_status() const = 0;
+  /// Why hybrid discovery fell back to runtime_only, or empty when it did not.
+  virtual std::string hybrid_fallback_cause() const {
+    return {};
+  }
 };
 
 }  // namespace ros2_medkit_gateway

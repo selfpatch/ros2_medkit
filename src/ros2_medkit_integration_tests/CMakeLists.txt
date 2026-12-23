@@ -121,6 +121,10 @@ add_executable(demo_dynamic_param_node demo_nodes/dynamic_param_node.cpp)
 target_include_directories(demo_dynamic_param_node PRIVATE ${_demo_include_dir})
 medkit_target_dependencies(demo_dynamic_param_node rclcpp)
 
+add_executable(demo_role_probe_node demo_nodes/role_probe_node.cpp)
+target_include_directories(demo_role_probe_node PRIVATE ${_demo_include_dir})
+medkit_target_dependencies(demo_role_probe_node rclcpp rcl_interfaces std_msgs std_srvs)
+
 set(_demo_targets
   demo_engine_temp_sensor
   demo_engine_temp_monitor
@@ -141,6 +145,7 @@ set(_demo_targets
   unreadable_lifecycle
   demo_unresponsive_param_node
   demo_dynamic_param_node
+  demo_role_probe_node
 )
 # demo_node_main.hpp uses std::filesystem, which needs libstdc++fs before GCC 9.1.
 foreach(_target ${_demo_targets})
@@ -170,6 +175,13 @@ if(BUILD_TESTING)
   target_link_options(topics_test_plugin PRIVATE "$<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup,-Wl$<COMMA>--unresolved-symbols=ignore-all>")
   set_target_properties(topics_test_plugin PROPERTIES OUTPUT_NAME "topics_test_plugin")
   install(TARGETS topics_test_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
+
+  # Data lists that do and do not carry an ID field, for the role list tests.
+  add_library(list_test_plugin MODULE test_plugins/list_test_plugin.cpp)
+  medkit_target_dependencies(list_test_plugin ros2_medkit_gateway rclcpp)
+  target_link_options(list_test_plugin PRIVATE "$<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-undefined$<COMMA>dynamic_lookup,-Wl$<COMMA>--unresolved-symbols=ignore-all>")
+  set_target_properties(list_test_plugin PROPERTIES OUTPUT_NAME "list_test_plugin")
+  install(TARGETS list_test_plugin LIBRARY DESTINATION lib/${PROJECT_NAME})
 
   find_package(launch_testing_ament_cmake REQUIRED)
 
@@ -321,7 +333,10 @@ if(BUILD_TESTING)
     test_execution_follow_up_after_server_gone
     test_peer_member_operation_ids
     test_forwarded_goal_after_member_left
-    test_discovered_peer_slots)
+    test_discovered_peer_slots
+    test_role_lists_churn
+    test_role_lists_aggregation
+    test_hide_inaccessible_whole_view)
   set(_TWO_GATEWAY_DOMAINS 2)
 
   # Tests whose gateways browse or announce over mDNS bind UDP 5353. Their wrappers
@@ -490,10 +505,19 @@ if(BUILD_TESTING)
     if(test_name IN_LIST _MDNS_PORT_TESTS)
       list(APPEND _test_env "MEDKIT_TEST_MDNS_EXCLUSIVE=1")
     endif()
+    set(_test_labels "integration;feature")
+    if(test_name MATCHES "^test_(role_lists|hide_inaccessible)_")
+      # Selects the role list tests: ctest -L role_lists.
+      list(APPEND _test_labels "role_lists")
+    endif()
+    if(test_name MATCHES "^test_hide_inaccessible_(scale|deep_tree)$")
+      # A role/admin time ratio, which holds only in an optimized build without instrumentation.
+      list(APPEND _test_labels "timing_budget")
+    endif()
     medkit_add_launch_test(${test_name} ${test_file}
       TIMEOUT ${_test_timeout}
       DOMAINS ${_test_domains}
-      LABELS "integration;feature"
+      LABELS "${_test_labels}"
       ENV ${_test_env}
     )
     # medkit_add_launch_test registers nothing in a system package build.

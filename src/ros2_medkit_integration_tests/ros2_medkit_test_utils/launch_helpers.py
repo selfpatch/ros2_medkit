@@ -83,6 +83,9 @@ DEMO_NODE_REGISTRY = {
     'unresponsive_param': ('demo_unresponsive_param_node', 'unresponsive_param', ''),
     # Array parameters declared with dynamic_typing.
     'dynamic_params': ('demo_dynamic_param_node', 'dynamic_params', ''),
+    # Topics with awkward names and a configurable number of parameters, for
+    # role-list tests (see role_probe_node.cpp).
+    'role_probe': ('demo_role_probe_node', 'role_probe', '/probe'),
 }
 
 # Convenience groupings for callers that want subsets of demo nodes.
@@ -116,7 +119,8 @@ def refresh_logger_name(name='ros2_medkit_gateway', namespace=None):
 def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
                         extra_params=None, parameter_files=(), coverage=True, extra_env=None,
                         respawn=False, respawn_delay=1.0, namespace=None,
-                        remappings=None, ros_arguments=None, refresh_log=False):
+                        remappings=None, ros_arguments=None, refresh_log=False,
+                        params_file=None):
     """Create a ``gateway_node`` launch action with standard config.
 
     Parameters
@@ -162,6 +166,9 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
         Enable the gateway's ``<node>.refresh`` DEBUG logger, which prints
         ``refresh pass <n> done`` after each refresh pass.
         entity_cache.wait_refresh_passes waits for these lines.
+    params_file : str or None
+        YAML params file loaded before the inline parameters, so a test can start
+        from a shipped profile and still set its own port.
 
     Returns
     -------
@@ -193,7 +200,7 @@ def create_gateway_node(*, port=DEFAULT_PORT, name='ros2_medkit_gateway',
         executable='gateway_node',
         name=name,
         output='screen',
-        parameters=[params, *parameter_files],
+        parameters=[*([params_file] if params_file else []), params, *parameter_files],
         additional_env=env,
         respawn=respawn,
         respawn_delay=respawn_delay,

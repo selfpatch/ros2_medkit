@@ -70,6 +70,14 @@ ros2_medkit_gateway:
       # commas (roles: viewer/operator/configurator/admin). With the secret set
       # it replaces this list. Entries written here sit in the file in clear text.
       clients: [""]            # REQUIRED
+      # Optional per-role lists narrowing the built-in roles, valid because
+      # require_auth_for is "all". Example: a viewer that reads only the global
+      # fault list.
+      #   roles:
+      #     viewer:
+      #       GET: ["/faults"]
+      # hide_inaccessible: true also hides from a role what it may not read.
+      # See docs/tutorials/authentication.rst for the entry forms.
 
     # Rate limiting - ON to bound abuse / runaway clients.
     rate_limiting:

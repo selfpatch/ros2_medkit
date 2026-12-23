@@ -73,12 +73,16 @@ void DocsHandlers::set_server_port(int64_t server_port) {
   generator_->set_server_port(server_port);
 }
 
-http::Result<std::string> DocsHandlers::handle_docs_root(http::TypedRequest /*req*/) {
+http::Result<std::string> DocsHandlers::handle_docs_root(http::TypedRequest req) {
   if (!docs_enabled_) {
     return tl::unexpected(make_docs_error(501, ERR_NOT_IMPLEMENTED, "Capability description is disabled"));
   }
+  auto view = ctx_.view(req);
+  if (!view) {
+    return tl::unexpected(view.error());
+  }
 
-  auto spec = generator_->generate_serialized("/");
+  auto spec = generator_->generate_serialized("/", *view);
   if (!spec) {
     return tl::unexpected(make_docs_error(500, ERR_INTERNAL_ERROR, "Failed to generate capability description"));
   }
@@ -90,9 +94,20 @@ void DocsHandlers::handle_docs_any_path(const httplib::Request & req, httplib::R
     DocsHandlers::write_error(res, 501, ERR_NOT_IMPLEMENTED, "Capability description is disabled");
     return;
   }
+  // The same request object the decision stored its view under.
+  auto view = ctx_.view(http::TypedRequest(req));
+  if (!view) {
+    ErrorInfo refusal = view.error();
+    refusal.code = refusal.http_status == 401 ? "invalid_token" : "insufficient_scope";
+    http::detail::write_oauth2_error(http::detail::FrameworkOrPluginAccess{}, res, refusal);
+    if (refusal.http_status == 401) {
+      res.set_header("WWW-Authenticate", "Bearer realm=\"ros2_medkit_gateway\", error=\"invalid_token\"");
+    }
+    return;
+  }
 
   auto base_path = req.matches[1].str();
-  auto spec = generator_->generate_serialized(base_path, req.get_header_value("Authorization"));
+  auto spec = generator_->generate_serialized(base_path, *view, req.get_header_value("Authorization"));
   if (!spec) {
     DocsHandlers::write_error(res, 404, ERR_RESOURCE_NOT_FOUND,
                               "No capability description available for the requested path");

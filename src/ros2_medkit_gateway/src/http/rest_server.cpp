@@ -27,6 +27,8 @@
 
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
+#include "ros2_medkit_gateway/core/auth/role_policy.hpp"
+#include "ros2_medkit_gateway/core/discovery/entity_discovery.hpp"
 #include "ros2_medkit_gateway/core/fault_trigger_engine.hpp"
 #include "ros2_medkit_gateway/core/http/error_codes.hpp"
 #include "ros2_medkit_gateway/core/http/http_utils.hpp"
@@ -413,10 +415,14 @@ void RESTServer::setup_pre_routing_handler() {
     return httplib::Server::HandlerResponse::Handled;
   };
 
-  if (auth_middleware_ || request_audit_) {
+  if (auth_manager_ || auth_middleware_ || request_audit_) {
     // cpp-httplib calls this for early errors as well as routed responses, after status
     // and ranges are resolved and before streaming a body or writing response headers.
     srv->set_post_routing_handler([this](const httplib::Request & req, httplib::Response & res) {
+      // The view a role-list decision read is dropped when the response is written.
+      if (auth_manager_) {
+        auth_manager_->release_request_view(&req);
+      }
       auto & active = http::detail::request_context;
       auto context = std::exchange(active, {});
       if (!request_audit_) {
@@ -2819,6 +2825,32 @@ void RESTServer::setup_routes() {
   if (auth_manager_) {
     auth_manager_->add_route_permissions(route_registry_->route_permissions(API_BASE_PATH));
     auth_manager_->add_route_permissions(AuthConfig::residual_route_permissions());
+  }
+
+  // The per-role lists, compiled against the routes just registered. Built
+  // whether or not authentication is on, so a list written for a gateway that
+  // is not enforcing is refused instead of being ignored.
+  try {
+    auth::RolePolicy::Environment policy_env;
+    policy_env.auth_enabled = auth_config_.enabled;
+    policy_env.require_auth_for = auth_config_.require_auth_for;
+    policy_env.public_routes = auth_config_.public_routes;
+    policy_env.api_prefix = API_BASE_PATH;
+    if (const auto * discovery = services_.discovery()) {
+      policy_env.runtime_only_discovery = discovery->get_mode() == DiscoveryMode::RUNTIME_ONLY;
+      policy_env.hybrid_fallback_cause = discovery->hybrid_fallback_cause();
+    }
+    auto policy =
+        std::make_shared<const auth::RolePolicy>(auth_config_.role_lists, route_registry_->route_shapes(), policy_env);
+    for (const auto & warning : policy->warnings()) {
+      MEDKIT_LOG_WARN(log::Logger("rest_server"), "%s", warning.c_str());
+    }
+    if (auth_manager_) {
+      auth_manager_->set_role_policy(std::move(policy), &services_.entity_cache());
+    }
+  } catch (const auth::PolicyConfigError & e) {
+    MEDKIT_LOG_FATAL(log::Logger("rest_server"), "%s", e.what());
+    throw;
   }
 
   report_route_metadata_issues();

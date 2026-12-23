@@ -15,7 +15,9 @@
 #include "ros2_medkit_gateway/http/handlers/handler_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -24,6 +26,7 @@
 #include "ros2_medkit_gateway/aggregation/aggregation_manager.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_ids.hpp"
 #include "ros2_medkit_gateway/core/aggregation/peer_json.hpp"
+#include "ros2_medkit_gateway/core/auth/auth_middleware.hpp"
 #include "ros2_medkit_gateway/core/entity_validation.hpp"
 #include "ros2_medkit_gateway/core/faults/fault_scope.hpp"
 #include "ros2_medkit_gateway/core/gateway_services.hpp"
@@ -37,6 +40,7 @@
 #include "ros2_medkit_gateway/core/models/thread_safe_entity_cache.hpp"
 #include "ros2_medkit_gateway/core/plugins/plugin_manager.hpp"
 #include "ros2_medkit_gateway/http/detail/forward_response_scope.hpp"
+#include "ros2_medkit_gateway/http/handlers/list_filter.hpp"
 
 using json = nlohmann::json;
 
@@ -894,7 +898,351 @@ void serve_forwarded_answer(const httplib::Request & req, const std::string & pe
   translate_forwarded_location(res, peer, peer_url, peer_ids);
 }
 
+constexpr std::array<const char *, 4> kForwardedCollections = {"data", "operations", "configurations", "faults"};
+
+bool is_forwarded_collection(const std::string & family) {
+  return std::any_of(kForwardedCollections.begin(), kForwardedCollections.end(), [&](const char * name) {
+    return family == name;
+  });
+}
+
+/// The entity types a relation list names, by the family of the list.
+std::vector<const char *> relation_targets(const std::string & entity_type, const std::string & family) {
+  if (family == "subareas" || family == "belongs-to") {
+    return {"areas"};
+  }
+  if (family == "components" || family == "contains" || family == "subcomponents" || family == "is-located-on") {
+    return {"components"};
+  }
+  if (family == "hosts") {
+    return entity_type == "functions" ? std::vector<const char *>{"apps", "components"}
+                                      : std::vector<const char *>{"apps"};
+  }
+  if (family == "depends-on") {
+    return {entity_type == "apps" ? "apps" : "components"};
+  }
+  return {};
+}
+
+std::string item_key(const json & item, const char * id_key) {
+  if (item.is_string()) {
+    return item.get<std::string>();
+  }
+  if (item.is_object()) {
+    return item.value(id_key, std::string());
+  }
+  return std::string();
+}
+
+/// Cuts a list-level array of names down to the ones in `shown`.
+void keep_in_array(json & body, const char * key, const std::unordered_set<std::string> & shown) {
+  if (!body.contains(key) || !body[key].is_array()) {
+    return;
+  }
+  json kept = json::array();
+  for (const auto & name : body[key]) {
+    if (name.is_string() && shown.count(name.get<std::string>()) != 0) {
+      kept.push_back(name);
+    }
+  }
+  if (kept.empty()) {
+    body.erase(key);
+  } else {
+    body[key] = std::move(kept);
+  }
+}
+
+/// Filters the list of a collection a peer answered, by the view of this gateway. False when the
+/// list has an element without a usable ID and the caller does not hold the whole collection.
+bool filter_forwarded_collection(const auth::RoleView & view, const std::string & type, const std::string & id,
+                                 const std::string & family, json & body) {
+  const auth::RolePolicy::Collection collection = view.collection(type, id, family);
+  if (collection.holds_all()) {
+    return true;
+  }
+  const char * id_key = family == "faults" ? "fault_code" : "id";
+  if (!body.is_object() || !body.contains("items") || !body["items"].is_array()) {
+    return false;
+  }
+  json kept = json::array();
+  std::unordered_set<std::string> shown_ids;
+  for (const auto & item : body["items"]) {
+    const std::string key = item_key(item, id_key);
+    if (key.empty()) {
+      return false;
+    }
+    if (collection.reads(key)) {
+      kept.push_back(item);
+      shown_ids.insert(key);
+    }
+  }
+  body["items"] = std::move(kept);
+
+  json * xm = body.contains("x-medkit") && body["x-medkit"].is_object() ? &body["x-medkit"] : nullptr;
+  if (xm == nullptr) {
+    return true;
+  }
+  const int64_t count = static_cast<int64_t>(body["items"].size());
+  for (const char * key : {"count", "total_count"}) {
+    if (xm->contains(key)) {
+      (*xm)[key] = count;
+    }
+  }
+
+  // Members and nodes named by what is left.
+  std::unordered_set<std::string> members;
+  std::unordered_set<std::string> nodes;
+  std::set<std::pair<std::string, std::string>> shown_parameters;
+  const auto add_sources = [&members](const json & sources) {
+    if (sources.is_array()) {
+      for (const auto & source : sources) {
+        if (source.is_string()) {
+          members.insert(source.get<std::string>());
+        }
+      }
+    }
+  };
+  for (const auto & item : body["items"]) {
+    if (!item.is_object()) {
+      continue;
+    }
+    // A fault carries its reporting sources at the top level, other items under `x-medkit`.
+    if (item.contains("reporting_sources")) {
+      add_sources(item["reporting_sources"]);
+    }
+    if (!item.contains("x-medkit") || !item["x-medkit"].is_object()) {
+      continue;
+    }
+    const auto & item_xm = item["x-medkit"];
+    if (item_xm.contains("source") && item_xm["source"].is_string()) {
+      members.insert(item_xm["source"].get<std::string>());
+    }
+    if (item_xm.contains("member_ids")) {
+      add_sources(item_xm["member_ids"]);
+    }
+    if (item_xm.contains("reporting_sources")) {
+      add_sources(item_xm["reporting_sources"]);
+    }
+  }
+  if (xm->contains("parameters") && (*xm)["parameters"].is_array()) {
+    json kept_parameters = json::array();
+    for (const auto & parameter : (*xm)["parameters"]) {
+      const std::string name = parameter.is_object() ? parameter.value("name", std::string()) : std::string();
+      std::string source;
+      std::string node;
+      if (parameter.is_object() && parameter.contains("x-medkit") && parameter["x-medkit"].is_object()) {
+        source = parameter["x-medkit"].value("source", std::string());
+        node = parameter["x-medkit"].value("node", std::string());
+      }
+      std::string aggregated = name;
+      if (!source.empty()) {
+        aggregated = source;
+        aggregated.append(":").append(name);
+      }
+      if (name.empty() || shown_ids.count(name) != 0 || shown_ids.count(aggregated) != 0) {
+        kept_parameters.push_back(parameter);
+        nodes.insert(node);
+        if (!source.empty()) {
+          members.insert(source);
+        }
+      }
+    }
+    (*xm)["parameters"] = std::move(kept_parameters);
+  }
+  const bool had_sources = xm->contains("aggregation_sources") && (*xm)["aggregation_sources"].is_array();
+  for (const char * key : {"source_ids", "aggregation_sources"}) {
+    keep_in_array(*xm, key, members);
+  }
+  if (had_sources) {
+    const int64_t sources = xm->contains("aggregation_sources")
+                                ? static_cast<int64_t>((*xm)["aggregation_sources"].size())
+                                : static_cast<int64_t>(0);
+    for (const char * key : {"app_count", "host_count"}) {
+      if (xm->contains(key)) {
+        (*xm)[key] = sources;
+      }
+    }
+    // Components of an area cannot be told apart from the sources here.
+    xm->erase("component_count");
+  }
+  keep_in_array(*xm, "queried_nodes", nodes);
+  // A node that did not answer owns no item that can be told apart here.
+  xm->erase("unavailable_nodes");
+  xm->erase("failed_nodes");
+  if (xm->contains("peer_dropped_items") && (*xm)["peer_dropped_items"].is_array()) {
+    json kept_dropped = json::array();
+    for (const auto & dropped : (*xm)["peer_dropped_items"]) {
+      const std::string source = dropped.is_object() ? dropped.value("source_id", std::string()) : std::string();
+      if (source.empty() || collection.reads(source)) {
+        kept_dropped.push_back(dropped);
+      }
+    }
+    (*xm)["peer_dropped_items"] = std::move(kept_dropped);
+  }
+  // Only what this gateway recomputes stays: the rest of the metadata may name a hidden item.
+  static const std::set<std::string> kRecomputed = {"count",      "total_count",         "parameters",
+                                                    "source_ids", "aggregation_sources", "queried_nodes",
+                                                    "app_count",  "host_count",          "peer_dropped_items"};
+  for (auto it = xm->begin(); it != xm->end();) {
+    it = kRecomputed.count(it.key()) != 0 ? std::next(it) : xm->erase(it);
+  }
+  return true;
+}
+
+/// Filters what a peer answered for a remote entity by the view of this gateway: the entity's
+/// capabilities, a relation list and a resource list. False when the answer cannot be filtered.
+bool filter_forwarded_response(const auth::RolePolicy & policy, const auth::RoleView & view,
+                               const httplib::Request & req, const std::string & type, const std::string & id,
+                               httplib::Response & res) {
+  if (req.method != "GET") {
+    return true;
+  }
+  const auth::Address address = policy.classify("GET", req.path);
+  if (address.kind != auth::AddressKind::kEntity || address.docs) {
+    return true;
+  }
+  const bool relation = !relation_targets(address.entity_type, address.family).empty();
+  const bool collection =
+      address.resource_id.empty() && !address.family.empty() && is_forwarded_collection(address.family);
+  if (!address.family.empty() && !relation && !collection) {
+    return true;
+  }
+  json body = json::parse(res.body, nullptr, false);
+  if (res.status != 200) {
+    // An answer of a collection the caller does not hold whole keeps its status and the code of a
+    // JSON error, and says nothing else: its text may name hidden members and nodes.
+    if (collection && !view.collection(type, id, address.family).holds_all()) {
+      json scrubbed = json::object();
+      if (body.is_object() && body.contains("error_code")) {
+        scrubbed["error_code"] = body["error_code"];
+      }
+      scrubbed["message"] = "The request failed";
+      for (const char * header : {"content-type", "etag", "last-modified"}) {
+        res.headers.erase(header);
+      }
+      res.set_content(scrubbed.dump(), "application/json");
+    }
+    return true;
+  }
+  if (body.is_discarded() || !body.is_object()) {
+    // What cannot be read cannot be filtered.
+    return false;
+  }
+
+  if (address.family.empty()) {
+    const auto keep = [&](json & capabilities) {
+      if (!capabilities.is_array()) {
+        return;
+      }
+      json kept = json::array();
+      for (const auto & capability : capabilities) {
+        const std::string name = capability.is_object() ? capability.value("name", std::string()) : std::string();
+        if (!name.empty() && view.sees_family(type, id, name)) {
+          kept.push_back(capability);
+        }
+      }
+      capabilities = std::move(kept);
+    };
+    if (body.contains("capabilities")) {
+      keep(body["capabilities"]);
+    }
+    if (body.contains("x-medkit") && body["x-medkit"].is_object() && body["x-medkit"].contains("capabilities")) {
+      keep(body["x-medkit"]["capabilities"]);
+    }
+    // A function names its hosts: only those the role sees stay.
+    if (address.entity_type == "functions" && body.contains("x-medkit") && body["x-medkit"].is_object() &&
+        body["x-medkit"].contains("hosts")) {
+      json & hosts = body["x-medkit"]["hosts"];
+      json kept = json::array();
+      if (hosts.is_array()) {
+        for (const auto & host : hosts) {
+          const std::string local = host.is_string() ? host.get<std::string>() : std::string();
+          if (!local.empty() && (view.sees_entity("apps", local) || view.sees_entity("components", local))) {
+            kept.push_back(local);
+          }
+        }
+      }
+      if (kept.empty()) {
+        body["x-medkit"].erase("hosts");
+      } else {
+        hosts = std::move(kept);
+      }
+    }
+  } else if (relation) {
+    if (!body.contains("items") || !body["items"].is_array()) {
+      return true;
+    }
+    const auto targets = relation_targets(address.entity_type, address.family);
+    json kept = json::array();
+    for (const auto & item : body["items"]) {
+      const std::string key = item_key(item, "id");
+      const bool shown = !key.empty() && std::any_of(targets.begin(), targets.end(), [&](const char * target) {
+        return view.sees_entity(target, key);
+      });
+      if (shown) {
+        kept.push_back(item);
+      }
+    }
+    body["items"] = std::move(kept);
+    if (body.contains("x-medkit") && body["x-medkit"].is_object()) {
+      for (const char * count : {"count", "total_count"}) {
+        if (body["x-medkit"].contains(count)) {
+          body["x-medkit"][count] = static_cast<int64_t>(body["items"].size());
+        }
+      }
+    }
+  } else if (!filter_forwarded_collection(view, type, id, address.family, body)) {
+    return false;
+  }
+  res.body = body.dump();
+  return true;
+}
+
 }  // namespace
+
+tl::expected<std::optional<HandlerContext::Caller>, ErrorInfo>
+HandlerContext::caller(const http::TypedRequest & req) const {
+  if (auth_manager_ == nullptr || !auth_config_.enabled) {
+    return std::nullopt;
+  }
+  const auth::RolePolicy * policy = auth_manager_->role_policy();
+  if (policy == nullptr || policy->is_default()) {
+    return std::nullopt;
+  }
+  const auto header = req.header("Authorization");
+  const auto token = header ? AuthMiddleware::extract_bearer_token(*header) : std::nullopt;
+  if (!token) {
+    return tl::make_unexpected(rbac_refusal(401, "Missing or malformed Authorization header"));
+  }
+  const auto validation = auth_manager_->validate_token(*token);
+  if (!validation.valid || !validation.claims) {
+    return tl::make_unexpected(rbac_refusal(401, validation.error));
+  }
+  return Caller{validation.claims->role, policy->narrowed(validation.claims->role)};
+}
+
+tl::expected<auth::RoleView, ErrorInfo> HandlerContext::view(const http::TypedRequest & req) const {
+  if (auth_manager_ == nullptr || !auth_config_.enabled) {
+    return auth::RoleView();
+  }
+  const auth::RolePolicy * policy = auth_manager_->role_policy();
+  if (policy == nullptr || !policy->hide_inaccessible()) {
+    return auth::RoleView();
+  }
+  const auto who = caller(req);
+  if (!who) {
+    return tl::make_unexpected(who.error());
+  }
+  if (!who->has_value()) {
+    return auth::RoleView();
+  }
+  // The decision of this request may already have read the tree; filter with that state.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const void * request_id = &req.raw_for_framework();
+#pragma GCC diagnostic pop
+  return auth::RoleView(*policy, (*who)->role, &services_.entity_cache(), auth_manager_->request_view(request_id));
+}
 
 http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(const http::TypedRequest & req,
                                                                             const std::string & entity_id,
@@ -1013,6 +1361,10 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
                          "last known declaration"}};
       return tl::unexpected(ErrorVariant{std::move(err)});
     }
+    auto role_view = view(req);
+    if (!role_view) {
+      return tl::unexpected(ErrorVariant{role_view.error()});
+    }
     if (tl_forward_response != nullptr) {
       const std::string peer_path = configuration_on_peer(path_on_peer(raw_req.path, entity_info), entity_info, cache);
       // A subscription or trigger the peer holds on a resource that is off here
@@ -1052,6 +1404,19 @@ http::ValidatorResult<EntityInfo> HandlerContext::validate_entity_for_route(cons
       }
       serve_forwarded_answer(raw_req, peer_path, entity_info.peer_name, entity_info.peer_url, *tl_forward_response,
                              entity_info.peer_ids, resource_switches_);
+      if (role_view->filtering() && auth_manager_ != nullptr && auth_manager_->role_policy() != nullptr) {
+        const std::string type = entity_collection_name(entity_info.type);
+        if (!filter_forwarded_response(*auth_manager_->role_policy(), *role_view, raw_req, type, entity_info.id,
+                                       *tl_forward_response)) {
+          // Nothing the peer sent reaches the caller.
+          tl_forward_response->body.clear();
+          tl_forward_response->status = 200;
+          for (const char * header : {"content-type", "etag", "cache-control", "last-modified", "location"}) {
+            tl_forward_response->headers.erase(header);
+          }
+          return tl::unexpected(ErrorVariant{rbac_refusal(403, "The list of this collection cannot be filtered")});
+        }
+      }
     }
     return tl::unexpected(ErrorVariant{http::Forwarded{}});
   }

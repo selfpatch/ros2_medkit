@@ -205,6 +205,11 @@ constexpr const char * ERR_PLUGIN_ERROR = "x-medkit-plugin-error";
 /// so accidental rendering still produces a recognizable shape.
 constexpr const char * ERR_X_INTERNAL_FORWARDED = "x-medkit-internal-forwarded";
 
+/// Framework-internal marker for an RBAC refusal raised by a handler.
+/// `write_typed_error` renders it as the auth middleware's OAuth2 body: 403
+/// `insufficient_scope`, or 401 `invalid_token` when `http_status` is 401.
+constexpr const char * ERR_X_INTERNAL_RBAC_REFUSAL = "x-internal-rbac-refusal";
+
 /**
  * @brief Check if an error code is a vendor-specific code
  * @param error_code Error code to check

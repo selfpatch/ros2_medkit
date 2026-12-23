@@ -837,6 +837,13 @@ The ``scripts.scripts_dir`` parameter must be set for the scripts subsystem to
 initialize, even when using a plugin backend. The plugin replaces how scripts are
 stored and executed, but the subsystem must be enabled first.
 
+.. note::
+
+   Role lists (:ref:`role-lists`) decide whether a request reaches a plugin
+   entity before the provider is called. For a narrowed role the gateway does
+   not check the data item against a list of its own for a plugin entity: the
+   provider receives the entity id and decides what that entity serves.
+
 Per-Entity Provider Example (DataProvider)
 -------------------------------------------
 
@@ -905,8 +912,31 @@ standard resource collections.
    All provider methods may be called concurrently from multiple HTTP handler
    threads. Implementations that access shared state must provide their own
    synchronization (e.g., ``std::mutex``). Plugin responses are passed through
-   verbatim to the API consumer - match the SOVD response format for consistency
-   with native entities.
+   verbatim to the API consumer, except a list and the error of a list, which
+   ``auth.hide_inaccessible`` cuts for a role that holds the collection only in
+   part (see `ID field of a list`_) - match the SOVD response format for
+   consistency with native entities.
+
+ID field of a list
+~~~~~~~~~~~~~~~~~~
+
+With ``auth.hide_inaccessible`` the gateway cuts a list a provider returns down to the
+resources the caller's role may ``GET``. It reads the ID of each element from the ID field
+of the collection: ``id`` for ``data`` and ``operations``, ``fault_code`` for ``faults``. An
+element that is a plain string is its own ID. Give every element of a list this field.
+
+A list whose ``items`` is not an array, or that has an element without a usable ID,
+cannot be filtered. The gateway serves it only to a role that holds the whole collection
+(admin, a role whose ``GET`` list is the default, or a role with an entry for the whole
+collection) and answers ``403`` ``insufficient_scope`` to any other role.
+
+For a role that holds the collection only in part, the ``x-medkit`` of the list keeps
+only the counts (``count``, ``total_count``), which follow the filtered list, and
+``peer_dropped_items`` without the items the role may not read (an entry without a
+``source_id`` names no item and stays). An error the provider
+returns keeps its status and ``error_code`` and carries a fixed message and no
+parameters. The other top-level keys of the body are passed through as the provider
+wrote them.
 
 Multiple Plugins
 ----------------

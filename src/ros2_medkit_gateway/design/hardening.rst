@@ -85,6 +85,21 @@ segment; an operation id with ``/`` is held only by the per-client limit.
 for example a liveness probe, write ``public_routes: ["GET /api/v1/health"]``; a caller
 without a token then gets the reduced health body.
 
+**Role lists narrow a role further, and need ``require_auth_for: "all"``.**
+``auth.roles.<role>.<METHOD>`` takes access away from ``viewer``, ``operator``
+or ``configurator``; the built-in table stays the ceiling and ``admin`` is never
+subject to the lists. With a narrowed list, or with ``auth.hide_inaccessible``,
+``auth.public_routes`` may name only ``/``, ``/health`` and ``/version-info``, each
+with or without the one trailing ``/`` the router accepts, not their ``/docs``
+addresses. See :doc:`role_lists`.
+With ``auth.hide_inaccessible`` the gateway also shows a role only what it may
+read: entity, relation and resource lists, member fields and ``/docs`` documents
+leave out what is refused to it, so a narrowed role cannot enumerate the rest of
+the tree through them. References stay as they are: ``depends_on`` and
+``is_located_on`` of an entity, a fault's ``reporting_sources`` and the
+``member_ids`` of a list item can name entities outside the role's view, and a
+role granted the global ``/faults`` reads every fault there with its sources.
+
 Credential and certificate provisioning
 ----------------------------------------
 

@@ -382,6 +382,15 @@ Areas
 ``GET /api/v1/areas/{area_id}``
    Get area capabilities and metadata.
 
+   With ``auth.hide_inaccessible`` the entity lists, the relation lists
+   (``subareas``, ``components``, ``contains``, ``subcomponents``, ``hosts``,
+   ``depends-on``, ``is-located-on``, ``belongs-to``) and the ``capabilities``
+   array of every entity type hold only what the caller's role may ``GET``. The
+   resource lists (``data``, ``operations``, ``configurations``, ``faults``) of every
+   entity type, their ``x-medkit`` member fields and what a peer answers for a remote
+   entity are filtered the same way. A collection in which no entry grants a resource
+   is ``403`` ``insufficient_scope``. See :ref:`role-view`.
+
 ``GET /api/v1/areas/{area_id}/contains``
    List components contained in this area.
 
@@ -871,6 +880,17 @@ What this means for a request:
   so only a stale one arrives, and it leaves with ``parameters.operation_ids``.
   An unambiguous bare id reads and lists exactly as before.
 
+Role lists (:ref:`role-lists`) judge an item id on the address it is requested
+under, split where the route splits it: ``/configurations`` at the first colon
+after a member other than the entity itself, ``/data`` and ``/operations`` at the
+first colon on an Area, a Function or a Component that hosts an App. On such an
+entity an entry without a member half is compared with the item half and covers
+``<member_id>:<item_id>`` for every member of the entity:
+``.../configurations/gain`` covers ``app_one:gain``. An entry with a member half
+is compared with the whole id and covers that member's id only, not the bare id,
+and a ``*`` in the member half covers the id in every member it matches
+(``*:gain``). An id that is not split is one name.
+
 Listing the Executions of an Operation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1070,6 +1090,15 @@ Read and publish data from ROS 2 topics. Item ids follow
 ``GET /api/v1/components/{id}/data/{topic_path}``
    Read specific topic data. Topic path is URL-encoded (``/`` → ``%2F``).
 
+   - **403:** ``insufficient_scope`` for a role whose role list
+     (:ref:`role-lists`) does not name this topic. An entry for a topic is
+     matched against the whole topic path, so ``/apps/x/data/battery`` does not
+     open ``battery/cell/voltage``, and one decision holds for every spelling of
+     the same topic (leading ``/``, ``%2F``, trailing ``/``). Without
+     ``auth.hide_inaccessible`` the collection ``/apps/x/data`` needs an entry
+     of its own. With it, the entry on the topic also opens the collection,
+     which then lists only the topics the role may read (:ref:`role-view`).
+
    **Example:**
 
    .. code-block:: bash
@@ -1088,6 +1117,11 @@ Read and publish data from ROS 2 topics. Item ids follow
      (``invalid-parameter``, fields listed in ``parameters.fields``); nothing
      is published
    - **401:** Unauthorized (when auth enabled)
+   - **403:** ``insufficient_scope`` for a role whose role list does not name
+     this topic, as for ``GET``.
+   - **404:** A role with a narrowed role list (:ref:`role-lists`) may only
+     address topics in the entity's own data list; any other topic answers
+     ``x-medkit-ros2-topic-unavailable``. The same holds for ``GET``.
 
    **Example:**
 
@@ -1945,7 +1979,8 @@ Query and manage faults.
      or declined by the fault manager
    - **409:** The entity, or another entity holding one of the code's records,
      is locked by another client. ``parameters.entity_id`` names the locked
-     entity, and no record is cleared
+     entity, and no record is cleared. With ``auth.hide_inaccessible`` on, a
+     locked entity the role does not see is not named (:ref:`role-view`)
    - **500:** The code covers several records and the fault manager refused to
      clear at least one; ``parameters.failed_codes`` names the code
    - **503:** Fault manager unavailable. On an entity whose faults a plugin
@@ -5242,6 +5277,14 @@ chains reach, not the full DTO set the root spec ships.
   plugin describes a path the registry already holds, the registry's description
   is the one published. A plugin that does not export the symbol serves routes
   that appear nowhere in any spec.
+- With ``auth.hide_inaccessible`` on, every role but ``admin`` gets a document
+  cut to what it may use, its lists at their defaults or not: a scoped spec keeps exactly the
+  operations the role may call on that entity and the paths that carry one, and the root spec keeps the
+  operations the role can call on at least one address (plugin routes are
+  ``admin``-only and left out). ``<path>/docs`` is readable whenever ``GET <path>``
+  is. The ``security`` requirements and the ``components`` section are not
+  changed. The cache key then carries the caller's role, so roles never share a
+  document. See :ref:`role-view`.
 
 **Configuration:**
 
