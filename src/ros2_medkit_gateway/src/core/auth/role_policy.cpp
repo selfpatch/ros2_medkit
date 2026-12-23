@@ -18,6 +18,7 @@
 #include <array>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "ros2_medkit_gateway/core/auth/auth_requirement_policy.hpp"
@@ -879,6 +880,12 @@ struct RolePolicy::Collection::State {
   std::string family;
   bool all{false};
   Context ctx;
+
+  // The resource entries of the role on this collection, picked on the first element asked about.
+  bool picked{false};
+  std::unordered_set<std::string_view> literals;  // resources without a `*`
+  std::vector<std::string_view> patterns;
+  Address asked;  // `base` with the resource under test
 };
 
 RolePolicy::Collection RolePolicy::collection_of(UserRole role, std::string_view type, std::string_view id,
@@ -918,7 +925,7 @@ bool RolePolicy::Collection::reads(std::string_view resource_id) const {
   if (holds_all()) {
     return true;
   }
-  const State & s = *state_;
+  State & s = *state_;
   // An operation id with an `executions` segment is routed as the executions of a shorter id: decide
   // such an element by classifying its own address.
   const bool routed_apart = s.family == "operations" && [&] {
@@ -934,11 +941,60 @@ bool RolePolicy::Collection::reads(std::string_view resource_id) const {
   if (!s.templated || routed_apart) {
     return s.policy->may_read(s.role, s.policy->address_of(s.type, s.id, s.family, resource_id), s.ctx.tree);
   }
-  Address address = s.base;
+  if (!s.policy->admits(s.role, s.base)) {
+    return false;
+  }
+  if (!s.picked) {
+    s.policy->pick_resources(*state_);
+  }
   const std::string raw(resource_id);
-  address.resource_id = s.family == "data" ? normalize_data_resource(raw) : normalize_resource(raw);
-  return !address.resource_id.empty() && s.policy->admits(s.role, address) &&
-         s.policy->allowed_by_lists(s.role, "GET", address, s.ctx);
+  s.asked.resource_id = s.family == "data" ? normalize_data_resource(raw) : normalize_resource(raw);
+  if (s.asked.resource_id.empty()) {
+    return false;
+  }
+  // The rule of `covers_entity_resource`, with the exact resources looked up.
+  const std::string_view whole(s.asked.resource_id);
+  const size_t colon = member_split(s.asked, s.ctx);
+  const auto item = colon == std::string::npos ? std::string_view() : whole.substr(colon + 1);
+  if (s.literals.count(whole) != 0) {
+    return true;
+  }
+  bool item_named = !item.empty() && item.find(':') == std::string_view::npos && s.literals.count(item) != 0;
+  for (const std::string_view pattern : s.patterns) {
+    if (colon == std::string::npos || pattern.find(':') != std::string_view::npos) {
+      if (wildcard_match(pattern, whole)) {
+        return true;
+      }
+    } else {
+      item_named = item_named || wildcard_match(pattern, item);
+    }
+  }
+  return item_named && is_member(s.asked, whole.substr(0, colon), s.ctx);
+}
+
+// Reached only when the role does not hold the whole collection, so no admitted level has a
+// default list or an entry without a resource that covers it.
+void RolePolicy::pick_resources(Collection::State & state) const {
+  state.picked = true;
+  state.asked = state.base;
+  for (int level = static_cast<int>(state.role); level >= static_cast<int>(UserRole::VIEWER); --level) {
+    const auto current = static_cast<UserRole>(level);
+    if (!admits(current, state.base)) {
+      break;
+    }
+    for (const Entry & entry : list_of(current, "GET").entries) {
+      if (entry.kind != EntryKind::kEntityFamily || !entry.has_resource || entry.family != state.base.family ||
+          !(entry.type == "**" ||
+            (type_matches(entry.type, state.base.entity_type) && wildcard_match(entry.id, state.base.entity_id)))) {
+        continue;
+      }
+      if (entry.resource.find('*') == std::string::npos) {
+        state.literals.insert(entry.resource);
+      } else {
+        state.patterns.push_back(entry.resource);
+      }
+    }
+  }
 }
 
 bool RolePolicy::Collection::names_member(std::string_view member) const {
@@ -988,6 +1044,23 @@ bool RolePolicy::member_named(UserRole role, const Address & base, std::string_v
 }
 
 VisibilityPtr RolePolicy::snapshot(UserRole role, const ThreadSafeEntityCache & tree) const {
+  const uint64_t generation = tree.generation();
+  {
+    std::lock_guard<std::mutex> lock(snapshots_mutex_);
+    const auto found = snapshots_.find(role);
+    if (found != snapshots_.end() && found->second.first == &tree && found->second.second->generation() == generation) {
+      return found->second.second;
+    }
+  }
+  auto built = build_snapshot(role, tree);
+  if (built->generation().has_value()) {
+    std::lock_guard<std::mutex> lock(snapshots_mutex_);
+    snapshots_[role] = {&tree, built};
+  }
+  return built;
+}
+
+VisibilityPtr RolePolicy::build_snapshot(UserRole role, const ThreadSafeEntityCache & tree) const {
   auto result = std::make_shared<EntitySet>();
   const uint64_t generation = tree.generation();
   result->generation_ = generation;
@@ -1035,20 +1108,27 @@ VisibilityPtr RolePolicy::snapshot(UserRole role, const ThreadSafeEntityCache & 
 
   // A node is covered when a whole-entity entry names it or a parent is covered, and seen
   // directly when covered or when a family entry names it for a type that has that family.
+  std::map<std::string, std::vector<const Entry *>> by_type;  // the entries that can name an entity of the type
+  for (const char * type : kEntityTypes) {
+    for (const Entry * entry : entries) {
+      const bool family = entry->kind == EntryKind::kEntityFamily &&
+                          (entry->family == "docs" || get_families_.count({type, entry->family}) != 0);
+      if ((family && entry->type == "**") ||
+          ((family || entry->kind == EntryKind::kEntityWhole) && type_matches(entry->type, type))) {
+        by_type[type].push_back(entry);
+      }
+    }
+  }
   std::vector<char> direct(nodes.size(), 0);
   std::vector<size_t> pending;
   for (size_t i = 0; i < nodes.size(); ++i) {
-    const std::string type = type_name_of(nodes[i].type);
-    for (const Entry * entry : entries) {
-      if (entry->kind == EntryKind::kEntityFamily) {
-        const bool has_route = entry->family == "docs" || get_families_.count({type, entry->family}) != 0;
-        if (has_route &&
-            (entry->type == "**" || (type_matches(entry->type, type) && wildcard_match(entry->id, nodes[i].id)))) {
-          direct[i] = 1;
+    for (const Entry * entry : by_type[std::string(type_name_of(nodes[i].type))]) {
+      if (entry->kind == EntryKind::kEntityWhole) {
+        if (wildcard_match(entry->id, nodes[i].id)) {
+          pending.push_back(i);
         }
-      } else if (entry->kind == EntryKind::kEntityWhole && type_matches(entry->type, type) &&
-                 wildcard_match(entry->id, nodes[i].id)) {
-        pending.push_back(i);
+      } else if (entry->type == "**" || wildcard_match(entry->id, nodes[i].id)) {
+        direct[i] = 1;
       }
     }
   }

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
@@ -146,7 +147,8 @@ class RolePolicy {
                               const ThreadSafeEntityCache * tree, VisibilityPtr * shared = nullptr) const;
 
   /// Entities with a `GET` entry of the role (own or inherited) on them in any form, below
-  /// a whole-entity entry, or above such an entity. One cache state.
+  /// a whole-entity entry, or above such an entity. One cache state. Kept per role until the
+  /// generation of `tree` moves; `tree` must outlive the policy.
   VisibilityPtr snapshot(UserRole role, const ThreadSafeEntityCache & tree) const;
 
   /// The `GET` address of one entity, family or resource.
@@ -254,6 +256,8 @@ class RolePolicy {
   bool opened_on_the_way(UserRole role, const Shape & shape) const;
   bool member_named(UserRole role, const Address & base, std::string_view member, const Context & ctx,
                     bool explicit_only = false) const;
+  void pick_resources(Collection::State & state) const;
+  VisibilityPtr build_snapshot(UserRole role, const ThreadSafeEntityCache & tree) const;
   void assign_read_levels();
   bool on_the_way(UserRole role, const Address & address, const ThreadSafeEntityCache * tree,
                   VisibilityPtr * shared) const;
@@ -271,6 +275,8 @@ class RolePolicy {
   std::vector<std::string> warnings_;
   bool has_docs_subtree_{false};
   bool any_narrowed_{false};
+  mutable std::mutex snapshots_mutex_;
+  mutable std::map<UserRole, std::pair<const ThreadSafeEntityCache *, VisibilityPtr>> snapshots_;
 };
 
 }  // namespace auth

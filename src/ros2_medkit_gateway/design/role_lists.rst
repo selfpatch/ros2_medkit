@@ -184,6 +184,8 @@ route of that family (read from the route shapes), a whole-entity entry for the
 entity and, propagated down the tree once, everything below it. Every ancestor of
 a directly seen entity is then marked once. The cost is one pass over the entries
 per entity plus one pass over the tree edges; no entry is compiled per request.
+The policy keeps the last snapshot of each role and serves it until the generation of the
+entity cache moves.
 
 The decision of a request and the filter of its handler share one snapshot:
 ``AuthManager`` keeps the snapshot the decision read under the request's identity
@@ -205,10 +207,10 @@ Resource lists
 ~~~~~~~~~~~~~~
 
 ``RoleView::collection`` returns a ``RolePolicy::Collection`` for one collection
-of one entity. It classifies the collection's resource route once, keeps the entity
-lineage of the decision, and answers ``reads(resource_id)`` for each element with
-the entries only, so a list of n elements costs n passes over the entries and no
-regex work. ``holds_all`` says that no element is hidden, and ``names_member`` says
+of one entity. It classifies the collection's resource route once and picks the entries
+that name a resource of that collection once (``pick_resources``). ``reads(resource_id)``
+looks an element up among the exact resources and matches it against the entries with a
+``*`` only, so an exact entry adds no cost per element. ``holds_all`` says that no element is hidden, and ``names_member`` says
 whether a grant can name a resource owned by a member of an aggregated address
 (an entry with a ``member:`` half names that member, an entry without one names every
 member, whole-entity and family entries name every member). An entry without a member
