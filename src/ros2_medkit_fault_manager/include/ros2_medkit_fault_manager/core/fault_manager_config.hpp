@@ -33,6 +33,10 @@ inline constexpr int64_t kMaxCaptureQueueDepth = 65536;
 /// Upper bound of `report_fault_queue_depth`. A queue entry is one ReportFault request.
 inline constexpr int64_t kMaxReportFaultQueueDepth = 65536;
 
+/// Range of `clear_timeout_sec`.
+inline constexpr double kMinClearTimeoutSec = 0.1;
+inline constexpr double kMaxClearTimeoutSec = 60.0;
+
 /// One line `FaultManagerConfig::validate()` wants logged.
 struct ConfigNotice {
   LogLevel level;
@@ -56,9 +60,15 @@ struct FaultManagerConfig {
   int64_t healing_threshold{3};
   double auto_confirm_after_sec{0.0};
 
-  /// Requests ~/report_fault holds until the executor reads them. A reporter has one request in
-  /// flight per fault code. Past the depth the middleware drops requests without an answer.
+  /// Requests ~/report_fault holds until the executor reads them, and the most distinct reports
+  /// that wait for a write. A reporter has one request in flight per fault code. A report past the
+  /// depth gets no answer, so its reporter sends it again.
   int64_t report_fault_queue_depth{100};
+
+  /// How long a ClearFault waits for a storage that is unavailable. Then it answers success=false
+  /// and is never applied. [kMinClearTimeoutSec, kMaxClearTimeoutSec]. Below the gateway's 5 s
+  /// fault_manager.service_timeout_sec, so the gateway gets the answer.
+  double clear_timeout_sec{3.0};
 
   double snapshots_recapture_cooldown_sec{60.0};
   int64_t snapshots_capture_pool_size{2};

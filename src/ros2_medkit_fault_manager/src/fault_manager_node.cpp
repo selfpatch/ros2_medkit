@@ -39,6 +39,7 @@
 #include "rcl_yaml_param_parser/parser.h"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
 #include "ros2_medkit_fault_manager/core/params_file_scan.hpp"
+#include "ros2_medkit_fault_manager/core/report_writer.hpp"
 #include "ros2_medkit_fault_manager/core/rosbag_served_size.hpp"
 #include "ros2_medkit_fault_manager/ros2/fault_msg_conversions.hpp"
 #include "ros2_medkit_fault_manager/sqlite_fault_storage.hpp"
@@ -148,6 +149,9 @@ core::ParamValue to_param_value(const rclcpp::ParameterValue & value) {
   }
   return std::string{};
 }
+
+/// How long the shutdown waits for the executor to send the answers of the last write.
+constexpr std::chrono::milliseconds kShutdownAnswerWait{2000};
 
 /// Validate a recording id (the bag directory basename, `fault_<CODE>_<millis>`).
 ///
@@ -459,19 +463,32 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
   using ros2_medkit_msgs::srv::ListFaultsForEntity;
   using ros2_medkit_msgs::srv::ListRosbags;
   using ros2_medkit_msgs::srv::ReportFault;
-  report_fault_srv_ =
-      create_service<ReportFault>("~/report_fault",
-                                  guarded_service<ReportFault>(
-                                      get_logger(), "ReportFault",
-                                      [this](const std::shared_ptr<ReportFault::Request> & request,
-                                             const std::shared_ptr<ReportFault::Response> & response) {
-                                        handle_report_fault(request, response);
-                                      },
-                                      [](ReportFault::Response & response, const std::string & /*message*/) {
-                                        response.accepted = false;
-                                      }),
-                                  report_fault_qos(static_cast<size_t>(config_.report_fault_queue_depth)));
+  // Answers of ReportFault and ClearFault are sent on the executor thread only: rcl_send_response must
+  // not run concurrently with rcl_take_request. The writer resets this canceled timer to wake it.
+  answer_timer_ = create_wall_timer(std::chrono::nanoseconds(0), [this]() {
+    send_answers();
+  });
+  answer_timer_->cancel();
+
+  // Every fault-state write runs on the writer thread. It stops before the core in the destructor.
+  core::ReportWriterConfig writer_config;
+  writer_config.max_waiting_reports = static_cast<size_t>(config_.report_fault_queue_depth);
+  writer_config.clear_timeout_sec = config_.clear_timeout_sec;
+  writer_config.logger_name = config_.logger_name;
+  writer_config.wake = [this]() {
+    answer_timer_->reset();
+  };
+  writer_ = std::make_unique<core::ReportWriter>(*core_, writer_config, log_sink_);
+
+  // ReportFault answers after the commit: a deferred response.
+  report_fault_srv_ = create_service<ReportFault>(
+      "~/report_fault",
+      [this](const std::shared_ptr<rmw_request_id_t> & header, const std::shared_ptr<ReportFault::Request> & request) {
+        on_report_fault(header, request);
+      },
+      report_fault_qos(static_cast<size_t>(config_.report_fault_queue_depth)));
   RCLCPP_INFO(get_logger(), "Report queue depth: %" PRId64, config_.report_fault_queue_depth);
+  RCLCPP_INFO(get_logger(), "Clear timeout: %.1f s", config_.clear_timeout_sec);
 
   // ListFaults has no failure field: a refused request answers an empty list.
   list_faults_srv_ = create_service<ListFaults>(
@@ -492,17 +509,12 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
                                                   },
                                                   fail_with_error_message<GetFault::Response>));
 
+  // ClearFault answers after the clear ran on the writer: a deferred response.
   clear_fault_srv_ =
-      create_service<ClearFault>("~/clear_fault", guarded_service<ClearFault>(
-                                                      get_logger(), "ClearFault",
-                                                      [this](const std::shared_ptr<ClearFault::Request> & request,
-                                                             const std::shared_ptr<ClearFault::Response> & response) {
-                                                        handle_clear_fault(request, response);
-                                                      },
-                                                      [](ClearFault::Response & response, const std::string & message) {
-                                                        response.success = false;
-                                                        response.message = message;
-                                                      }));
+      create_service<ClearFault>("~/clear_fault", [this](const std::shared_ptr<rmw_request_id_t> & header,
+                                                         const std::shared_ptr<ClearFault::Request> & request) {
+        on_clear_fault(header, request);
+      });
 
   get_snapshots_srv_ = create_service<GetSnapshots>(
       "~/get_snapshots", guarded_service<GetSnapshots>(
@@ -616,9 +628,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
         });
   }
 
-  // Created cancelled: it runs only while queued writes wait to be announced. It runs no tick job.
+  // Created cancelled: it runs only while writes of unknown commit outcome wait in the core's queue. It queues a
+  // tick: the writer thread decides the queue, and a tick runs no job before it is due.
   announce_timer_ = create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "announce_writes", [this]() {
-                                        if (!core_->announce_queued_writes()) {
+                                        writer_->submit_tick(get_wall_clock_ns());
+                                        if (!core_->has_queued_writes()) {
                                           announce_timer_->cancel();
                                         }
                                       }));
@@ -651,20 +665,20 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
     RCLCPP_DEBUG(get_logger(), "Retention config fault timer armed");
   }
 
-  // Both jobs run inside the core; the timers only deliver the wall clock. A tick the storage
-  // refuses is logged, and the timer keeps running.
+  // Both jobs run inside the core, on the writer thread; the timers only deliver the wall clock. A
+  // tick the storage refuses is logged, and the timer keeps running.
   if (core_->correlation()) {
     const auto cleanup_interval_ms = static_cast<int64_t>(config_.correlation_cleanup_interval_sec * 1000);
     correlation_cleanup_timer_ = create_wall_timer(std::chrono::milliseconds(cleanup_interval_ms),
                                                    guarded_timer(get_logger(), "correlation_cleanup", [this]() {
-                                                     core_->tick(get_wall_clock_ns());
+                                                     writer_->submit_tick(get_wall_clock_ns());
                                                    }));
   }
 
   if (auto_confirm_after_sec_ > 0.0) {
     auto_confirm_timer_ =
         create_wall_timer(std::chrono::seconds(1), guarded_timer(get_logger(), "auto_confirm", [this]() {
-                            core_->tick(get_wall_clock_ns());
+                            writer_->submit_tick(get_wall_clock_ns());
                           }));
     RCLCPP_INFO(get_logger(),
                 "FaultManager node started (storage=%s, confirmation_threshold=%d, "
@@ -694,10 +708,22 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
       guarded_parameters(get_logger(), [this](const std::vector<rclcpp::Parameter> & parameters) {
         return on_retention_params_set(parameters);
       }));
+
+  // Last: the callback holds this, and a constructor that throws runs no destructor to remove it.
+  // Runs on the signal thread while the executor still spins, so the answers of the last write go out.
+  pre_shutdown_ = get_node_base_interface()->get_context()->add_pre_shutdown_callback([this]() {
+    on_pre_shutdown();
+  });
 }
 
 FaultManagerNode::~FaultManagerNode() {
-  // Join capture workers FIRST so no worker is mid-capture when rosbag tears
+  get_node_base_interface()->get_context()->remove_pre_shutdown_callback(pre_shutdown_);
+  // The writer calls the core, the capture hooks and the answer timer: it stops before all of them.
+  if (writer_) {
+    writer_->stop();
+  }
+
+  // Join capture workers next so no worker is mid-capture when rosbag tears
   // down. RosbagCapture::stop() is not a barrier against an in-flight
   // on_fault_confirmed() (it clears subscriptions/buffers without serializing
   // against the capture path). See issue #441.
@@ -799,22 +825,53 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   return {};
 }
 
-void FaultManagerNode::handle_report_fault(
-    const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request,
-    const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Response> & response) {
+void FaultManagerNode::on_report_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                                       const std::shared_ptr<ros2_medkit_msgs::srv::ReportFault::Request> & request) {
+  using ros2_medkit_msgs::srv::ReportFault;
   fd::FaultReport report;
   report.fault_code = request->fault_code;
   report.kind = static_cast<fd::ReportKind>(request->event_type);
   report.severity = request->severity;
   report.description = request->description;
   report.source_id = request->source_id;
-  response->accepted = core_->report(report).accepted;
-  arm_announce_timer();
-}
 
-void FaultManagerNode::arm_announce_timer() {
-  if (announce_timer_->is_canceled() && core_->has_queued_writes()) {
-    announce_timer_->reset();
+  ReportFault::Response refused;
+  refused.accepted = false;
+  try {
+    if (!core_->validate(report).empty()) {
+      report_fault_srv_->send_response(*header, refused);
+      return;
+    }
+    if (report.kind == fd::ReportKind::kPassed && passed_changes_nothing(report)) {
+      ReportFault::Response accepted;
+      accepted.accepted = true;
+      report_fault_srv_->send_response(*header, accepted);
+      return;
+    }
+    const std::string client(reinterpret_cast<const char *>(header->writer_guid), sizeof(header->writer_guid));
+    using Submit = core::ReportWriter::Submit;
+    const Submit submitted =
+        writer_->submit_report(report, client, wall_clock_.now_ns(), [this, header](bool accepted) {
+          ReportFault::Response response;
+          response.accepted = accepted;
+          report_fault_srv_->send_response(*header, response);
+        });
+    if (submitted == Submit::kFull) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                           "ReportFault queue full: %zu reports wait for the fault storage "
+                           "(report_fault_queue_depth). '%s' gets no answer; its reporter sends it again",
+                           writer_->waiting_reports(), report.fault_code.c_str());
+    } else if (submitted == Submit::kStopping) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                           "ReportFault '%s' gets no answer: the fault manager is shutting down; its reporter "
+                           "sends it again",
+                           report.fault_code.c_str());
+    }
+  } catch (const core::AuditFailClosedError &) {
+    throw;
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "ReportFault failed: %s", e.what());
+    report_fault_srv_->send_response(*header, refused);
   }
 }
 
@@ -865,22 +922,81 @@ void FaultManagerNode::handle_list_faults(
   }
 }
 
-void FaultManagerNode::handle_clear_fault(
-    const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request,
-    const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Response> & response) {
-  auto outcome = core_->clear(request->fault_code, request->source_id, request->skip_correlation_auto_clear);
-  // A confirmation before a successful clear of the own fault, or of a root cause that auto-clears it, must not bring
-  // it back. A clear announced late does the same through CaptureHooks::on_cleared_late.
-  if (outcome.success && clear_covers(kRetentionConfigFaultCode, request->fault_code, outcome.auto_cleared_codes)) {
-    retention_config_fault_cleared(std::chrono::steady_clock::now());
+void FaultManagerNode::on_clear_fault(const std::shared_ptr<rmw_request_id_t> & header,
+                                      const std::shared_ptr<ros2_medkit_msgs::srv::ClearFault::Request> & request) {
+  using ros2_medkit_msgs::srv::ClearFault;
+  try {
+    writer_->submit_clear(request->fault_code, request->source_id, request->skip_correlation_auto_clear,
+                          [this, header, request](const core::ClearOutcome & outcome) {
+                            // A confirmation before a successful clear of the own fault, or of a root cause
+                            // that auto-clears it, must not bring it back. A clear announced late does the same
+                            // through CaptureHooks::on_cleared_late.
+                            if (outcome.success && clear_covers(kRetentionConfigFaultCode, request->fault_code,
+                                                                outcome.auto_cleared_codes)) {
+                              retention_config_fault_cleared(std::chrono::steady_clock::now());
+                            }
+                            if (outcome.success && clear_covers(kStorageUnavailableFaultCode, request->fault_code,
+                                                                outcome.auto_cleared_codes)) {
+                              storage_fault_cleared();
+                            }
+                            ClearFault::Response response;
+                            response.success = outcome.success;
+                            response.message = outcome.message;
+                            response.auto_cleared_codes = outcome.auto_cleared_codes;
+                            clear_fault_srv_->send_response(*header, response);
+                          });
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "ClearFault failed: %s", e.what());
+    ClearFault::Response response;
+    response.success = false;
+    response.message = storage_unavailable(e);
+    clear_fault_srv_->send_response(*header, response);
   }
-  if (outcome.success && clear_covers(kStorageUnavailableFaultCode, request->fault_code, outcome.auto_cleared_codes)) {
-    storage_fault_cleared();
+}
+
+bool FaultManagerNode::passed_changes_nothing(const fd::FaultReport & report) {
+  const auto id = core_->record_id_for(report.fault_code, report.source_id);
+  if (writer_->has_job(id)) {
+    return false;
   }
-  response->success = outcome.success;
-  response->message = std::move(outcome.message);
-  response->auto_cleared_codes = std::move(outcome.auto_cleared_codes);
+  try {
+    const auto fault = storage_->get_fault(id);
+    return !fault || fault->status == fd::fault_status::kCleared;
+  } catch (const std::exception & e) {
+    RCLCPP_DEBUG(get_logger(), "PASSED %s goes to the writer, its read failed: %s", report.fault_code.c_str(),
+                 e.what());
+    return false;
+  }
+}
+
+void FaultManagerNode::send_answers() {
+  // Canceled first: an answer posted while this runs resets the timer again.
+  answer_timer_->cancel();
+  auto answers = writer_->take_answers();
+  for (auto & send : answers) {
+    try {
+      send();
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "Could not send a ReportFault or ClearFault answer: %s", e.what());
+    }
+  }
+  writer_->answers_sent(answers.size());
   arm_announce_timer();
+}
+
+void FaultManagerNode::arm_announce_timer() {
+  if (announce_timer_->is_canceled() && core_->has_queued_writes()) {
+    announce_timer_->reset();
+  }
+}
+
+void FaultManagerNode::on_pre_shutdown() {
+  writer_->stop();
+  answer_timer_->reset();
+  if (!writer_->wait_answers_sent(kShutdownAnswerWait)) {
+    RCLCPP_WARN(get_logger(), "Shutdown: answers of the last fault storage write were not sent within %lld ms",
+                static_cast<long long>(kShutdownAnswerWait.count()));
+  }
 }
 
 void FaultManagerNode::handle_get_fault(const std::shared_ptr<ros2_medkit_msgs::srv::GetFault::Request> & request,
@@ -940,6 +1056,7 @@ core::FaultManagerConfig FaultManagerNode::declare_config() {
   read_only.read_only = true;
   c.report_fault_queue_depth =
       declare_parameter<int64_t>("report_fault_queue_depth", c.report_fault_queue_depth, read_only);
+  c.clear_timeout_sec = declare_parameter<double>("clear_timeout_sec", c.clear_timeout_sec, read_only);
   c.snapshots_recapture_cooldown_sec =
       declare_parameter<double>("snapshots.recapture_cooldown_sec", c.snapshots_recapture_cooldown_sec);
   c.snapshots_capture_pool_size =
@@ -1493,8 +1610,10 @@ bool FaultManagerNode::storage_fault_step() {
 }
 
 bool FaultManagerNode::retention_pass() {
-  // A queued clear of the own fault drops what this pass would act on, so the queue is decided first.
-  if (core_->announce_queued_writes()) {
+  // A queued clear of the own fault drops what this pass would act on, so the queue is decided first,
+  // on the writer thread.
+  if (core_->has_queued_writes()) {
+    writer_->submit_tick(get_wall_clock_ns());
     RCLCPP_DEBUG(get_logger(), "Retention config fault pass: writes still queued, retrying");
     return true;
   }
@@ -1864,6 +1983,8 @@ std::optional<size_t> FaultManagerNode::forget_missing_and_release() {
     }
   }
   try {
+    // One write attempt: the executor does not wait for a lock held elsewhere; the next pass retries.
+    SingleAttemptWrites one_attempt;
     auto removal = rosbag_retention_->forget_and_release(missing);
     retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
   } catch (const std::exception & e) {
@@ -2282,6 +2403,8 @@ void FaultManagerNode::handle_get_rosbag(const std::shared_ptr<ros2_medkit_msgs:
     // Clean up the stale record BY RECORDING. Deleting by fault code would take the
     // fault's other, healthy recordings with it because one of them vanished.
     try {
+      // One write attempt: the read does not wait for a lock held elsewhere.
+      SingleAttemptWrites one_attempt;
       auto removal = rosbag_retention_->forget_recording(rosbag_info->recording_id);
       retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
     } catch (const FaultStorage::IgnorableConnectionException & e) {
@@ -2395,6 +2518,8 @@ void FaultManagerNode::handle_list_rosbags(
       // by fault code would instead take that fault's healthy recordings with it.
       if (!removal_refused && reaped.insert(info.recording_id).second) {
         try {
+          // One write attempt: the read does not wait for a lock held elsewhere.
+          SingleAttemptWrites one_attempt;
           auto removal = rosbag_retention_->forget_recording(info.recording_id);
           retention_worker_->post_removals("forget", std::move(removal.unlink_paths));
         } catch (const RosbagCommitInDoubt & e) {

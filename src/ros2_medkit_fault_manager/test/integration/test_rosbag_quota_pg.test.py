@@ -503,7 +503,7 @@ class TestRosbagQuotaPostgres(RetentionCase):
             self.assertEqual(list(zip(answer.fault_codes, answer.file_paths)),
                              [('HEALTHY_A', healthy)])
             self.assertIsNotNone(
-                fm.wait_line(REFUSED_REMOVAL + '.*failed to connect to PostgreSQL', since=mark),
+                fm.wait_line(REFUSED_REMOVAL + '.*lost the connection', since=mark),
                 fm.output()[-3000:])
             self.assertIsNotNone(fm.wait_line(LISTED, since=mark), fm.output()[-3000:])
             self.assertEqual(fm.count_lines(REFUSED_REMOVAL, since=mark), 1, fm.output()[-3000:])
