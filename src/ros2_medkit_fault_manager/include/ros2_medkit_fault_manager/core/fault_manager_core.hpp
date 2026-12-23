@@ -435,16 +435,21 @@ class FaultManagerCore {
   /// commit left it; nothing is announced when it is null. The event and the audit records carry the commit time.
   void announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after);
   /// Decides the queued writes, oldest first: a report from a new read of its fault, else from
-  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). Stops at the first read that fails.
+  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). A report that was not committed is
+  /// written again, once. Stops at the first read or write that fails.
   /// Runs only inside report_batch, clear and tick, so on the writer thread of the node.
   void announce_queued_writes_locked();
-  /// Decides one queued report from @p fault, its record as read now. @p committed_known: commit_status() said
-  /// committed.
-  void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault,
-                     bool committed_known);
+  /// Announces one queued report that is stored, from @p fault, its record as read now.
+  void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault);
+  /// Whether the queue holds a write of the record @p id: a later write of the record waits for its decision.
+  bool queued_write_of_locked(const FaultId & id) const;
+  /// Whether the queue holds a write of any record of @p code: a clear waits for its decision before it picks its
+  /// record, because which record it picks depends on the status of every record of the code.
+  bool queued_write_of_code_locked(const std::string & code) const;
   /// Clears the correlated @p symptoms of the record @p root that ended, each read in its own clear's transaction
-  /// and audited with @p audit_source. A storage error stops the loop and is returned; the symptoms cleared before
-  /// it are in @p cleared_codes (and @p cleared_ids when set). An empty return means every symptom was cleared.
+  /// and audited with @p audit_source. A symptom with an undecided write in the queue stops the loop, as a storage
+  /// error does. A storage error stops the loop and is returned; the symptoms cleared before it are in
+  /// @p cleared_codes (and @p cleared_ids when set). An empty return means every symptom was cleared.
   std::string clear_symptoms(const FaultId & root, const std::vector<FaultId> & symptoms, const char * audit_source,
                              std::vector<std::string> & cleared_codes, std::vector<FaultId> * cleared_ids);
   /// Clears the correlated @p symptoms of the cleared record @p id, then publishes the event and the audit

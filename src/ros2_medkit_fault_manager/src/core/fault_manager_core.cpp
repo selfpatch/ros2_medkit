@@ -179,7 +179,36 @@ ClearOutcome FaultManagerCore::clear(const std::string & code, const std::string
   std::lock_guard<std::mutex> lock(mutex_);
   const QueueFlag flag(queued_writes_, writes_queued_);
   announce_queued_writes_locked();
+  // Per code, writes apply in arrival order. Checked before the record is resolved: an unscoped clear picks its
+  // record from the status of every record of the code.
+  if (queued_write_of_code_locked(code)) {
+    const std::string reason =
+        "ClearFault of '" + code + "' waits: an earlier write of the code has an unknown commit outcome";
+    logf(log_, LogLevel::kDebug, config_.logger_name, "%s", reason.c_str());
+    ClearOutcome outcome;
+    outcome.message = storage_unavailable(StorageUnavailableError(reason));
+    outcome.storage_unavailable = true;
+    return outcome;
+  }
   return clear_locked(code, source_id, skip_correlation_auto_clear);
+}
+
+bool FaultManagerCore::queued_write_of_locked(const FaultId & id) const {
+  return std::any_of(queued_writes_.begin(), queued_writes_.end(), [&id](const QueuedWrite & write) {
+    if (const auto * report = std::get_if<CommittedReport>(&write)) {
+      return report->id == id;
+    }
+    return std::get<InDoubtClear>(write).id == id;
+  });
+}
+
+bool FaultManagerCore::queued_write_of_code_locked(const std::string & code) const {
+  return std::any_of(queued_writes_.begin(), queued_writes_.end(), [&code](const QueuedWrite & write) {
+    if (const auto * report = std::get_if<CommittedReport>(&write)) {
+      return report->id.fault_code == code;
+    }
+    return std::get<InDoubtClear>(write).id.fault_code == code;
+  });
 }
 
 ListOutcome FaultManagerCore::list(const ListQuery & query) {
@@ -559,6 +588,18 @@ std::vector<ReportOutcome> FaultManagerCore::report_batch(const std::vector<Rece
   const QueueFlag flag(queued_writes_, writes_queued_);
   // Older than this batch: decided before it is written.
   announce_queued_writes_locked();
+  // Per record, writes apply in arrival order: the batch waits while an earlier write of one of its records is
+  // undecided.
+  for (const auto & item : received) {
+    const FaultId id = record_id_for(item.report.fault_code, item.report.source_id);
+    if (queued_write_of_locked(id)) {
+      const std::string reason = "ReportFault of '" + id.fault_code +
+                                 "' waits: an earlier write of its record (owner " + id.owner +
+                                 ") has an unknown commit outcome";
+      logf(log_, LogLevel::kDebug, config_.logger_name, "%s", reason.c_str());
+      throw StorageUnavailableError(reason);
+    }
+  }
 
   // Resolve the debounce config per report: global, then the entity override matching source_id,
   // then the fault code's own override.
@@ -822,10 +863,66 @@ void FaultManagerCore::announce_queued_writes_locked() {
                queued->report.fault_code.c_str(), e.what());
         }
       }
+      if (!(fault && shows_commit(*queued, *fault)) && status != FaultStorage::CommitStatus::kCommitted) {
+        if (status != FaultStorage::CommitStatus::kNotCommitted) {
+          logf(log_, LogLevel::kWarn, logger,
+               "ReportFault of '%s' may be lost: the storage cannot tell whether it was committed",
+               queued->report.fault_code.c_str());
+          queued_writes_.pop_front();
+          continue;
+        }
+        // Never applied: written again once, at its arrival time, then announced as its first commit would have been.
+        logf(log_, LogLevel::kInfo, logger, "ReportFault of '%s' was not committed, writing it again",
+             queued->report.fault_code.c_str());
+        BatchReport entry;
+        entry.id = queued->id;
+        entry.kind = queued->report.kind;
+        entry.severity = queued->report.severity;
+        entry.description = queued->report.description;
+        entry.source_id = queued->report.source_id;
+        entry.timestamp_ns = queued->committed_at_ns;
+        entry.config = queued->config;
+        std::vector<BatchReportResult> results;
+        try {
+          results = storage_->apply_report_batch({entry});
+        } catch (const FaultStorage::ReportBatchInDoubtException & e) {
+          // In doubt again: it stays first in the queue, decided by its new transaction.
+          if (!e.results().empty()) {
+            queued->before = e.results().front().before;
+            queued->is_new = e.results().front().is_new;
+          }
+          queued->transaction_id = e.transaction_id();
+          logf(log_, LogLevel::kWarn, logger,
+               "ReportFault of '%s' may be stored, the commit outcome is unknown; a later read decides: %s",
+               queued->report.fault_code.c_str(), e.what());
+          queue_waiting_ = true;
+          return;
+        } catch (const StorageUnavailableError & e) {
+          read_failed(e);
+          return;
+        } catch (const std::exception & e) {
+          logf(log_, LogLevel::kError, logger, "ReportFault of '%s' was not committed and is refused now: %s",
+               queued->report.fault_code.c_str(), e.what());
+          queued_writes_.pop_front();
+          continue;
+        }
+        CommittedReport written = std::move(*queued);
+        queued_writes_.pop_front();
+        if (results.empty()) {
+          continue;
+        }
+        written.before = results.front().before;
+        written.is_new = results.front().is_new;
+        const std::optional<fd::FaultRecord> after = results.front().after;
+        announce(written.report.fault_code, [&]() {
+          announce_report(written, after ? &*after : nullptr);
+        });
+        continue;
+      }
       const CommittedReport committed = std::move(*queued);
       queued_writes_.pop_front();
       announce(committed.report.fault_code, [&]() {
-        decide_report(committed, fault, status == FaultStorage::CommitStatus::kCommitted);
+        decide_report(committed, fault);
       });
       continue;
     }
@@ -879,14 +976,7 @@ void FaultManagerCore::announce_queued_writes_locked() {
   }
 }
 
-void FaultManagerCore::decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault,
-                                     bool committed_known) {
-  if (!committed_known && !(fault && shows_commit(committed, *fault))) {
-    logf(log_, LogLevel::kInfo, config_.logger_name,
-         "ReportFault of '%s' is not announced: the read does not show its commit",
-         committed.report.fault_code.c_str());
-    return;
-  }
+void FaultManagerCore::decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault) {
   if (!fault) {
     return;
   }
@@ -1036,6 +1126,12 @@ std::string FaultManagerCore::clear_symptoms(const FaultId & root, const std::ve
   std::string symptom_error;
   for (const auto & symptom_id : symptoms) {
     const std::string & symptom_code = symptom_id.fault_code;
+    if (queued_write_of_locked(symptom_id)) {
+      // Per record, writes apply in arrival order.
+      symptom_error =
+          "Fault storage unavailable: an earlier write of symptom '" + symptom_code + "' has an unknown commit outcome";
+      break;
+    }
     last_capture_times_.erase(symptom_id);
     std::optional<fd::FaultRecord> symptom;
     try {
