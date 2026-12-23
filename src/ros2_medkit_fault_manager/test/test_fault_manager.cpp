@@ -40,6 +40,7 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "rcutils/logging.h"
 #include "ros2_medkit_fault_manager/fault_audit_log.hpp"
 #include "ros2_medkit_fault_manager/fault_manager_node.hpp"
@@ -4144,18 +4145,6 @@ std::string stored_status(const std::string & path, const std::string & code) {
   return status;
 }
 
-/// Poll @p predicate without spinning any executor; the sleep is the polling interval.
-bool wait_until(const std::function<bool()> & predicate, std::chrono::seconds timeout) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (predicate()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return predicate();
-}
-
 }  // namespace
 
 // A real process cannot hold its executor between two writer commits, so the race the clear time decides is forced
@@ -4202,16 +4191,13 @@ TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheEx
   rclcpp::executors::SingleThreadedExecutor client_executor;
   client_executor.add_node(client_node);
   const auto spin_until = [&](const std::function<bool()> & predicate, std::chrono::seconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-      fm_executor.spin_some();
-      client_executor.spin_some();
-      if (predicate()) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return predicate();
+    return medkit_test::wait_until(
+        [&] {
+          fm_executor.spin_some();
+          client_executor.spin_some();
+          return predicate();
+        },
+        timeout);
   };
   ASSERT_TRUE(clear_client->wait_for_service(std::chrono::seconds(10)));
   ASSERT_TRUE(report_client->wait_for_service(std::chrono::seconds(10)));
@@ -4262,7 +4248,7 @@ TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheEx
   ASSERT_EQ(own_status_under_lock, Fault::STATUS_CONFIRMED) << "the clear committed before the report was queued";
 
   // From here the executor stays still until both commits and the confirmation's hook are done.
-  ASSERT_TRUE(wait_until(
+  ASSERT_TRUE(medkit_test::wait_until(
       [&] {
         return stored_status(db_path, kOwnCode) == Fault::STATUS_CLEARED &&
                stored_status(db_path, kConfirmedCode) == Fault::STATUS_CONFIRMED;
@@ -4270,7 +4256,7 @@ TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheEx
       std::chrono::seconds(30)))
       << "the writer did not commit the clear and the confirmation";
   // The capture pool runs the confirmation's capture only after its hook posted to the inbox.
-  ASSERT_TRUE(wait_until(
+  ASSERT_TRUE(medkit_test::wait_until(
       [&] {
         return logs.contains(std::string("No topics configured for fault '") + kConfirmedCode + "'");
       },
