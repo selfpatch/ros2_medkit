@@ -864,7 +864,7 @@ The core reaches the outside through four interfaces. The ROS adapter implements
 | Interface | Role |
 | --- | --- |
 | `core::EventSink` | `publish()` receives every fault event the core emits. |
-| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()`, `on_cleared()` and `on_healed()` notify the capture side; `on_healed()` returns whether the heal deletes the fault's recordings, and then the core ends the fault's recapture cooldown. |
+| `core::CaptureHooks` | `capture_now()` queues the snapshot and rosbag capture of a fault code. The core has already applied the recapture cooldown. `on_prefailed()`, `on_cleared()` and `on_healed()` notify the capture side, the last two with the severity the write read in its own transaction; `on_healed()` returns whether the heal deletes the fault's recordings, and then the core ends the fault's recapture cooldown. |
 | `core::WallClock` | `now_ns()` returns nanoseconds since the Unix epoch. |
 | `core::LogSink` | `log()` receives the log lines. |
 

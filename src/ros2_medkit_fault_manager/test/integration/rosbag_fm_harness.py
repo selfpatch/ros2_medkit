@@ -388,13 +388,21 @@ class FaultManagerClient:
         return self._client(ReportFault, 'report_fault').call_async(request)
 
     def report_passed(self, code):
+        return self._call(ReportFault, 'report_fault', self._passed_request(code))
+
+    def report_passed_async(self, code):
+        """Send one PASSED report for `code` and return its future."""
+        return self._client(ReportFault, 'report_fault').call_async(self._passed_request(code))
+
+    @staticmethod
+    def _passed_request(code):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_PASSED
         request.severity = 2
         request.description = 'pin'
         request.source_id = SOURCE_ID
-        return self._call(ReportFault, 'report_fault', request)
+        return request
 
     def clear(self, code):
         request = ClearFault.Request()

@@ -94,7 +94,9 @@ class CaptureHooks {
     (void)severity;
   }
   virtual void on_prefailed(const FaultId & id) = 0;
-  virtual void on_cleared(const FaultId & id) = 0;
+  /// A clear of the record @p id committed. @p severity is the one its own transaction read, 0 when it read no
+  /// fault.
+  virtual void on_cleared(const FaultId & id, uint8_t severity) = 0;
   /// A record that just moved to CONFIRMED, muted or not and inside the recapture cooldown or not. Not gated by
   /// either. @p committed_at is the steady-clock time of the commit that confirmed it, also when it is announced
   /// later.
@@ -102,10 +104,12 @@ class CaptureHooks {
     (void)id;
     (void)committed_at;
   }
-  /// An existing record that just moved to HEALED from any other status, PREFAILED included.
+  /// An existing record that just moved to HEALED from any other status, PREFAILED included. @p severity is the
+  /// one the report's own transaction read.
   /// @return true when the heal deletes the record's recordings; the core then lifts its recapture cooldown
-  virtual bool on_healed(const FaultId & id) {
+  virtual bool on_healed(const FaultId & id, uint8_t severity) {
     (void)id;
+    (void)severity;
     return false;
   }
   /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The

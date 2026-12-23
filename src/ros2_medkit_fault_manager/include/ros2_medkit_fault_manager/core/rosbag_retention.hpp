@@ -315,25 +315,24 @@ class RosbagRetention {
   /// @return The paths to unlink, in eviction order
   std::vector<std::string> evict_over_quota(size_t max_bytes, const std::string & keep_recording_id = {});
 
-  /// The clear of @p fault_code, the only decision of it. It deletes on the on_cleared of the
-  /// fault's rule in kConfigured, else on auto_cleanup and a max_bags of 1 (the fault's own rule in
-  /// kConfigured, else max_bags_per_fault). Then it sets `deletes`, advances the code's delete
-  /// generation and removes every row of the code (RemovalReason::kCleared). Only with valid rules
-  /// (kConfigured) the decision reads the fault; a fault that cannot be read then: nothing is
-  /// removed, one WARN, the outcome is empty. Without valid rules the clear default is decided
-  /// without a read.
+  /// The clear of the record @p id, the only decision of it. It deletes on the on_cleared of the rule
+  /// of its code at @p severity in kConfigured, else on auto_cleanup and a max_bags of 1 (that
+  /// rule's in kConfigured, else max_bags_per_fault). Then it sets `deletes`, advances the record's
+  /// delete generation and removes every row of the record (RemovalReason::kCleared). @p severity is
+  /// the one the clear's own transaction read: the decision makes no storage call.
   /// @throws the storage failure of the removal, with the generation already advanced; no row
   ///         changed then, except with RosbagCommitInDoubt: the rows may be gone
-  RemovalOutcome on_fault_cleared(const FaultId & id);
+  RemovalOutcome on_fault_cleared(const FaultId & id, uint8_t severity);
 
-  /// The heal of @p fault_code: as on_fault_cleared(), deciding on the on_healed of the fault's rule
-  /// in kConfigured, with RemovalReason::kHealed. Without valid rules it keeps, without a read.
+  /// The heal of the record @p id: as on_fault_cleared(), deciding on the on_healed of the rule in
+  /// kConfigured, with RemovalReason::kHealed. Without valid rules it keeps.
   /// @throws as on_fault_cleared()
-  RemovalOutcome on_fault_healed(const FaultId & id);
+  RemovalOutcome on_fault_healed(const FaultId & id, uint8_t severity);
 
   /// A fault the startup turned from HEALED into CLEARED: as on_fault_cleared(), but only an
-  /// on_cleared: delete its rule sets in kConfigured deletes. The clear default does not apply;
-  /// without valid rules it keeps, without a read.
+  /// on_cleared: delete its rule sets in kConfigured deletes, and the decision reads the fault for
+  /// its severity. A fault that cannot be read: nothing is removed, one WARN, the outcome is empty.
+  /// The clear default does not apply; without valid rules it keeps, without a read.
   /// @throws as on_fault_cleared()
   RemovalOutcome on_startup_reclassified(const FaultId & id);
 
@@ -485,11 +484,11 @@ class RosbagRetention {
   /// One DEBUG line with the protected rows @p decision skipped, only while a set is held. Expects mutex_ held.
   void log_protected(const char * decision, size_t skipped) const;
 
-  /// Whether a clear of @p fault_code deletes its recordings (on_fault_cleared). Expects mutex_ held.
+  /// Whether a clear of @p fault_code deletes its recordings, with the stored fault's severity. Expects mutex_ held.
   /// @throws a failure of the fault read
   bool clear_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
-  /// Whether a heal of @p fault_code deletes its recordings (on_fault_healed). Expects mutex_ held.
+  /// Whether a heal of @p fault_code deletes its recordings, with the stored fault's severity. Expects mutex_ held.
   /// @throws a failure of the fault read
   bool heal_deletes(const RetentionPolicyState & state, const FaultId & id, FactsCache & cache);
 
@@ -497,7 +496,10 @@ class RosbagRetention {
   /// @throws a failure of the fault read
   bool change_deletes(const RetentionPolicyState & state, StatusChange change, const FaultId & id, FactsCache & cache);
 
-  /// on_fault_cleared(), on_fault_healed() and on_startup_reclassified().
+  /// on_fault_cleared() and on_fault_healed(): decided with deletes_under() at @p severity.
+  RemovalOutcome on_known_change(StatusChange change, const FaultId & id, uint8_t severity);
+
+  /// on_startup_reclassified(): decided after a read of the fault.
   RemovalOutcome on_status_change(StatusChange change, const FaultId & id);
 
   /// Advance the delete generation of @p fault_code and remove every row of it. Expects mutex_ held.
