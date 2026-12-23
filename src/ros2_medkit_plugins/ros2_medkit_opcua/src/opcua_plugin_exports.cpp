@@ -40,3 +40,7 @@ extern "C" GATEWAY_PLUGIN_EXPORT OperationProvider * get_operation_provider(Gate
 extern "C" GATEWAY_PLUGIN_EXPORT FaultProvider * get_fault_provider(GatewayPlugin * plugin) {
   return static_cast<ros2_medkit_gateway::OpcuaPlugin *>(plugin);
 }
+
+extern "C" GATEWAY_PLUGIN_EXPORT LifecycleProvider * get_lifecycle_provider(GatewayPlugin * plugin) {
+  return static_cast<ros2_medkit_gateway::OpcuaPlugin *>(plugin);
+}

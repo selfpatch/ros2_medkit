@@ -134,7 +134,7 @@ class OpcuaPlugin : public ros2_medkit_gateway::GatewayPlugin,
   tl::expected<dto::LifecycleStatusResponse, LifecycleProviderErrorInfo>
   get_status(const std::string & entity_id) override;
   tl::expected<std::monostate, LifecycleProviderErrorInfo> request_transition(const std::string & entity_id,
-                                                                             std::string_view transition) override;
+                                                                              std::string_view transition) override;
 
   // -- OperationProvider interface --
   tl::expected<dto::Collection<dto::OperationItem>, OperationProviderErrorInfo>

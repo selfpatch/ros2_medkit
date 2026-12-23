@@ -114,7 +114,7 @@ READ_MARKERS = (
 # A regex, not a prefix match on "UA_": open62541's internal entry points are
 # spelled with leading underscores (__UA_Client_writeAttribute,
 # __UA_Client_Service), so a startswith check waves through exactly the symbol
-# that started this - a version script exporting it alongside the six entry
+# that started this - a version script exporting it alongside the seven entry
 # points passed a prefix check while handing dlsym a working write primitive.
 # Leading underscores are optional in the match for that reason.
 EXPORT_DENY = re.compile(r'^_*UA_|^opcua::')
@@ -140,6 +140,7 @@ REQUIRED_EXPORTS = (
     'get_data_provider',
     'get_operation_provider',
     'get_fault_provider',
+    'get_lifecycle_provider',
 )
 
 # An optimized plugin object still carries a few thousand symbols. Anything near
@@ -227,7 +228,7 @@ def check_object(plugin, expect, report):
 
 
 # A test of the export rule: a module that exports __UA_Client_writeAttribute
-# next to the six entry points, which is what a version script or an -fvisibility
+# next to the seven entry points, which is what a version script or an -fvisibility
 # slip on the vendored library produces. The leading underscores are the point -
 # a rule that matched the prefix "UA_" would let this spelling through and hand
 # dlsym a working write primitive. The object is otherwise a plausible plugin
@@ -243,6 +244,7 @@ EXPORT void *get_introspection_provider(void *p) { return p; }
 EXPORT void *get_data_provider(void *p) { return p; }
 EXPORT void *get_operation_provider(void *p) { return p; }
 EXPORT void *get_fault_provider(void *p) { return p; }
+EXPORT void *get_lifecycle_provider(void *p) { return p; }
 """
 
 

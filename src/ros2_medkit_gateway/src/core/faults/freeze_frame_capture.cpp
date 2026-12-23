@@ -477,6 +477,15 @@ std::optional<FreezeFrameCapture::Frame> FreezeFrameCapture::frame_from_content(
                                                                                 const std::string & fault_code,
                                                                                 const nlohmann::json & content,
                                                                                 const std::string & source) {
+  // Providers can expose diagnostic-only collections that must not stand in
+  // for process values. An explicit false preserves hosted-entity fallback.
+  const auto metadata = content.find("x-medkit");
+  if (metadata != content.end() && metadata->is_object()) {
+    const auto capture = metadata->find("freeze_frame_capture");
+    if (capture != metadata->end() && capture->is_boolean() && !capture->get<bool>()) {
+      return std::nullopt;
+    }
+  }
   if (!content_has_live_data(content)) {
     log_fallback_failure_once(fault_code, "entity '" + entity_id + "' returned no data items");
     return std::nullopt;

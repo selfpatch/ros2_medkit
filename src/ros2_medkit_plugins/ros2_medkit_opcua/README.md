@@ -281,6 +281,9 @@ GET /api/v1/components/openplc_runtime/data/connected
 These items remain readable during an outage. The read timestamp dates the
 health observation, while the separate `last_update` item dates the poller's
 last data update. Health values are read-only even in a write-capable build.
+The health collection declares `x-medkit.freeze_frame_capture: false` so
+loss-of-comms freeze-frames still retain the hosted Apps' process values
+rather than substituting link diagnostics.
 
 **Legacy PLC status (deprecated):** The following route and its response remain
 available for existing clients.

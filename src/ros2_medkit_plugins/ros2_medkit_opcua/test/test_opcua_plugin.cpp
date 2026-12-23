@@ -427,12 +427,13 @@ TEST_F(OpcuaPluginTest, HasDataFalseForUnknownEntity) {
 TEST_F(OpcuaPluginTest, ReadComponentHealthWhenDisconnected) {
   auto list = plugin_.list_data("test_runtime");
   ASSERT_TRUE(list.has_value());
+  EXPECT_EQ(list->content["x-medkit"]["freeze_frame_capture"], false);
   const auto & items = list->content["items"];
   ASSERT_TRUE(items.is_array());
   const std::vector<std::string> expected_ids{
-      "connected", "endpoint_url", "server_description", "mode", "write_capable", "poll_count",
-      "error_count", "last_error", "node_count", "unresolved_browse_paths", "entity_count", "last_update",
-      "active_alarms"};
+      "connected",    "endpoint_url", "server_description", "mode",       "write_capable",
+      "poll_count",   "error_count",  "last_error",         "node_count", "unresolved_browse_paths",
+      "entity_count", "last_update",  "active_alarms"};
   EXPECT_EQ(items.size(), expected_ids.size());
   for (const auto & id : expected_ids) {
     auto it = std::find_if(items.begin(), items.end(), [&id](const nlohmann::json & item) {

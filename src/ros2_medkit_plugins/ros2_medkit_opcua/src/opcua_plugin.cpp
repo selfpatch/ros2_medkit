@@ -1342,8 +1342,8 @@ bool OpcuaPlugin::is_plc_component_locked(const std::string & entity_id) const {
     return true;
   }
   std::lock_guard<std::mutex> lock(exposed_components_mutex_);
-  return !entity_id.empty() &&
-         std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), entity_id) != exposed_component_ids_.end();
+  return !entity_id.empty() && std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), entity_id) !=
+                                   exposed_component_ids_.end();
 }
 
 bool OpcuaPlugin::is_plc_entity_locked(const std::string & entity_id) const {
@@ -3085,8 +3085,8 @@ OpcuaPlugin::get_status(const std::string & entity_id) {
   }
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
   if (!is_plc_entity_locked(entity_id)) {
-    return tl::make_unexpected(
-        LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound, "No PLC status for entity: " + entity_id, 404});
+    return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound,
+                                                          "No PLC status for entity: " + entity_id, 404});
   }
   dto::LifecycleStatusResponse response;
   // This is the client's live, atomic connection state, not a discovery cache
@@ -3099,12 +3099,12 @@ tl::expected<std::monostate, LifecycleProviderErrorInfo>
 OpcuaPlugin::request_transition(const std::string & entity_id, std::string_view /*transition*/) {
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
   if (!is_plc_entity_locked(entity_id)) {
-    return tl::make_unexpected(
-        LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound, "No PLC status for entity: " + entity_id, 404});
+    return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound,
+                                                          "No PLC status for entity: " + entity_id, 404});
   }
   // Reporting readiness does not confer control over the PLC lifecycle.
-  return tl::make_unexpected(
-      LifecycleProviderErrorInfo{LifecycleProviderError::Unsupported, "OPC-UA lifecycle transitions are not supported", 501});
+  return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::Unsupported,
+                                                        "OPC-UA lifecycle transitions are not supported", 501});
 }
 
 // -- DataProvider interface --
@@ -3126,7 +3126,10 @@ tl::expected<dto::DataListResult, DataProviderErrorInfo> OpcuaPlugin::list_data(
     }
     // Unlike cached PLC point values, these health readings remain valid while
     // disconnected. Do not mark them as stale PLC data via x-medkit.connected.
-    return dto::DataListResult{nlohmann::json{{"items", std::move(items)}}};
+    // Health describes the link, not the PLC process. Do not let it replace
+    // the hosted Apps' cached process data in loss-of-comms freeze-frames.
+    return dto::DataListResult{
+        nlohmann::json{{"items", std::move(items)}, {"x-medkit", {{"freeze_frame_capture", false}}}}};
   }
   auto entries = node_map_.entries_for_entity(entity_id);
   if (entries.empty()) {
@@ -3181,8 +3184,8 @@ tl::expected<dto::DataValue, DataProviderErrorInfo> OpcuaPlugin::read_data(const
   if (is_plc_component_locked(entity_id)) {
     const auto status = build_plc_status_locked(entity_id);
     if (!is_health_resource(resource_name, status)) {
-      return tl::make_unexpected(DataProviderErrorInfo{
-          DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
+      return tl::make_unexpected(
+          DataProviderErrorInfo{DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
     }
     auto item = health_data_item(resource_name, status.at(resource_name));
     item["timestamp"] = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -3247,8 +3250,8 @@ tl::expected<dto::DataWriteResult, DataProviderErrorInfo> OpcuaPlugin::write_dat
   if (is_plc_component_locked(entity_id)) {
     const auto status = build_plc_status_locked(entity_id);
     if (!is_health_resource(resource_name, status)) {
-      return tl::make_unexpected(DataProviderErrorInfo{
-          DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
+      return tl::make_unexpected(
+          DataProviderErrorInfo{DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
     }
     return tl::make_unexpected(
         DataProviderErrorInfo{DataProviderError::ReadOnly, "Health data is read-only: " + resource_name, 400});

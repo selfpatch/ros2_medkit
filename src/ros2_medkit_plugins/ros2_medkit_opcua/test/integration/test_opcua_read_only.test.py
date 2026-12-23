@@ -257,10 +257,12 @@ def check_plc_health(base, connected):
     for path in (f'components/{COMPONENT}', f'apps/{ENTITY}'):
         status, body = http(f'{base}/{path}/status')
         check(status == 200 and body == {'status': expected_status},
-              f'{path}/status reports {expected_status} without transitions (got {status}: {body!r})')
+              f'{path}/status reports {expected_status} without transitions '
+              f'(got {status}: {body!r})')
 
     status, listing = http(f'{base}/components/{COMPONENT}/data')
-    items = {item['id']: item for item in listing.get('items', [])} if isinstance(listing, dict) else {}
+    items = ({item['id']: item for item in listing.get('items', [])}
+             if isinstance(listing, dict) else {})
     check(status == 200 and items.get('connected', {}).get('value') is connected,
           f'component data reports connected={connected} (got {status}: {listing!r})')
     check(bool(items) and all(item.get('writable') is False for item in items.values()),
@@ -399,7 +401,8 @@ def run_node_map_leg(workdir, env, plugin, server_bin, server, server_port, mani
             check_plc_health(base, False)
 
         server[0], _ = alarm_fixture.start_fixture(
-            server_bin, workdir / 'alarm_server_status_restarted.log', port=server_port, deadline=25)
+            server_bin, workdir / 'alarm_server_status_restarted.log',
+            port=server_port, deadline=25)
         if not check(server[0] is not None, 'fixture restarted for PLC status test'):
             return
         status = wait_json(f'{component}/x-plc-status',
@@ -605,7 +608,8 @@ def main():
                   file=sys.stderr)
             return 1
 
-        run_node_map_leg(workdir, env, plugin, server_bin, server, server_port, manifest, read_only)
+        run_node_map_leg(workdir, env, plugin, server_bin, server, server_port,
+                         manifest, read_only)
         if server[0] is None:
             return 1
         run_alarm_leg(workdir, env, plugin, server, server_port, manifest, read_only)
