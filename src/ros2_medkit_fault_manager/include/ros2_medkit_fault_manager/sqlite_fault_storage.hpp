@@ -27,7 +27,8 @@
 namespace ros2_medkit_fault_manager {
 
 /// SQLite-based fault storage implementation with persistence
-/// Thread-safe implementation using mutex protection
+/// Thread-safe implementation using mutex protection. A write never waits for another process's
+/// write lock while it holds the mutex, so reads answer while writes are refused.
 class SqliteFaultStorage : public FaultStorage {
  public:
   /// Create SQLite fault storage
@@ -51,6 +52,9 @@ class SqliteFaultStorage : public FaultStorage {
   bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity, const std::string & description,
                           const std::string & source_id, int64_t timestamp_ns, const DebounceConfig & config) override;
 
+  /// One BEGIN IMMEDIATE ... COMMIT, tried once.
+  std::vector<BatchReportResult> apply_report_batch(const std::vector<BatchReport> & batch) override;
+
   std::vector<FaultEntry> list_fault_entries(bool filter_by_severity, uint8_t severity,
                                              const std::vector<std::string> & statuses) const override;
 
@@ -58,13 +62,14 @@ class SqliteFaultStorage : public FaultStorage {
 
   std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
 
-  bool clear_fault(const FaultId & id) override;
+  bool clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before = nullptr) override;
 
   size_t size() const override;
 
   bool contains(const FaultId & id) const override;
 
-  std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) override;
+  std::vector<FaultId>
+  check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults = nullptr) override;
 
   void set_max_snapshots_per_fault(size_t max_count) override;
   void set_retain_snapshots_on_clear(bool retain) override;
@@ -91,7 +96,9 @@ class SqliteFaultStorage : public FaultStorage {
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
-  std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
+  std::vector<FaultId>
+  reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {},
+                               std::vector<fd::FaultRecord> * reclassified_faults = nullptr) override;
 
   /// Get the database path
   const std::string & db_path() const {
@@ -162,6 +169,17 @@ class SqliteFaultStorage : public FaultStorage {
 
   /// Run a plain SQL statement or throw with the SQLite error. Caller holds mutex_.
   void exec_or_throw(const char * sql);
+
+  /// BEGIN IMMEDIATE without a busy wait while @p lock holds mutex_. On a busy database it waits
+  /// with mutex_ released and tries again, for at most the busy timeout. With @p single_attempt or a
+  /// SingleAttemptWrites scope on this thread it throws StorageUnavailableError at once.
+  void begin_write(std::unique_lock<std::mutex> & lock, bool single_attempt = false);
+
+  /// COMMIT of a transaction opened by begin_write(); marks it for CommittedWrites. Caller holds mutex_.
+  void commit_write();
+
+  /// get_fault body. Caller holds mutex_.
+  std::optional<fd::FaultRecord> get_fault_locked(const FaultId & id) const;
 
   /// Serialize vector of strings to JSON array string, the form of faults.reporting_sources.
   static std::string serialize_json_array(const std::vector<std::string> & vec);

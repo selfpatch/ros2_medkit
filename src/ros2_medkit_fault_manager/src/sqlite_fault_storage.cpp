@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,12 +34,41 @@ namespace ros2_medkit_fault_manager {
 
 namespace {
 
+constexpr int kBusyTimeoutMs = 5000;
+constexpr auto kWriteRetryFirst = std::chrono::milliseconds(1);
+constexpr auto kWriteRetryMax = std::chrono::milliseconds(100);
+
+/// Result codes after which a later attempt may succeed: a lock, a full disk, an I/O error, a file
+/// that cannot be opened now.
+bool is_unavailable(int rc) {
+  switch (rc & 0xff) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_FULL:
+    case SQLITE_IOERR:
+    case SQLITE_CANTOPEN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Throws @p context with the error @p db reports now: StorageUnavailableError when a later attempt
+/// may succeed, std::runtime_error otherwise. Call it right after the failed call.
+[[noreturn]] void throw_sqlite_error(sqlite3 * db, const std::string & context) {
+  std::string message = context + ": " + sqlite3_errmsg(db);
+  if (is_unavailable(sqlite3_extended_errcode(db))) {
+    throw StorageUnavailableError(message);
+  }
+  throw std::runtime_error(message);
+}
+
 /// RAII wrapper for SQLite statements
 class SqliteStatement {
  public:
   SqliteStatement(sqlite3 * db, const char * sql) : db_(db) {
     if (sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
-      throw std::runtime_error(std::string("Failed to prepare statement: ") + sqlite3_errmsg(db));
+      throw_sqlite_error(db, "Failed to prepare statement");
     }
   }
 
@@ -67,19 +98,19 @@ class SqliteStatement {
     }
     const auto length = static_cast<int>(size);
     if (sqlite3_bind_text(stmt_, index, value.c_str(), length, SQLITE_TRANSIENT) != SQLITE_OK) {
-      throw std::runtime_error(std::string("Failed to bind text: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(db_, "Failed to bind text");
     }
   }
 
   void bind_int(int index, int value) {
     if (sqlite3_bind_int(stmt_, index, value) != SQLITE_OK) {
-      throw std::runtime_error(std::string("Failed to bind int: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(db_, "Failed to bind int");
     }
   }
 
   void bind_int64(int index, int64_t value) {
     if (sqlite3_bind_int64(stmt_, index, value) != SQLITE_OK) {
-      throw std::runtime_error(std::string("Failed to bind int64: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(db_, "Failed to bind int64");
     }
   }
 
@@ -97,7 +128,7 @@ class SqliteStatement {
     if (rc == SQLITE_DONE) {
       return false;
     }
-    throw std::runtime_error(std::string("Failed to read from the fault database: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(db_, "Failed to read from the fault database");
   }
 
   void reset() {
@@ -254,8 +285,18 @@ SqliteFaultStorage::SqliteFaultStorage(const std::string & db_path, core::LogSin
     throw std::runtime_error("Failed to enable WAL mode: " + error);
   }
 
-  // Set busy timeout to handle concurrent access
-  sqlite3_busy_timeout(db_, 5000);
+  // A report answered as stored must survive a power cut: sync the WAL on every commit, whatever
+  // the build's default.
+  if (sqlite3_exec(db_, "PRAGMA synchronous=FULL;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+    std::string error = err_msg ? err_msg : "Unknown error";
+    sqlite3_free(err_msg);
+    sqlite3_close(db_);
+    db_ = nullptr;
+    throw std::runtime_error("Failed to set synchronous=FULL: " + error);
+  }
+
+  // Reads and the schema setup wait this long for a busy database. Writes use begin_write().
+  sqlite3_busy_timeout(db_, kBusyTimeoutMs);
 
   // The schema setup and every migration are one transaction: a failed step leaves the database as
   // it was.
@@ -817,7 +858,7 @@ void SqliteFaultStorage::migrate_rosbag_files_add_recording_id() {
     // empty recording_id while COMMIT still reported success, and a removal by
     // recording id matches no row with an empty id.
     if (update.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("Failed to backfill recording_id: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(db_, "Failed to backfill recording_id");
     }
   }
 }
@@ -880,7 +921,7 @@ std::string SqliteFaultStorage::serialize_json_array(const std::vector<std::stri
 bool SqliteFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity,
                                             const std::string & description, const std::string & source_id,
                                             int64_t timestamp_ns, const DebounceConfig & config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // A PASSED report writes nothing for a fault that is not stored or is CLEARED: such a heal
   // heartbeat takes no write lock.
@@ -894,17 +935,66 @@ bool SqliteFaultStorage::report_fault_event(const FaultId & id, fd::ReportKind k
   }
 
   // The read of the fault and the writes it decides share one transaction. IMMEDIATE takes the write
-  // lock up front, so a busy database is waited for up to the busy timeout.
-  exec_or_throw("BEGIN IMMEDIATE");
+  // lock up front.
+  begin_write(lock);
   try {
     const bool is_new_occurrence =
         report_fault_event_locked(id, kind, severity, description, source_id, timestamp_ns, config);
-    exec_or_throw("COMMIT");
+    commit_write();
     return is_new_occurrence;
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
   }
+}
+
+std::vector<BatchReportResult> SqliteFaultStorage::apply_report_batch(const std::vector<BatchReport> & batch) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  std::vector<BatchReportResult> results;
+  results.reserve(batch.size());
+
+  // A batch of PASSED reports for records that are not stored or are CLEARED writes nothing and takes
+  // no write lock.
+  const bool writes_nothing = std::all_of(batch.begin(), batch.end(), [this](const BatchReport & report) {
+    if (report.kind == fd::ReportKind::kFailed) {
+      return false;
+    }
+    const auto before = get_fault_locked(report.id);
+    return !before || before->status == fd::fault_status::kCleared;
+  });
+  if (writes_nothing) {
+    for (const auto & report : batch) {
+      BatchReportResult result;
+      result.before = get_fault_locked(report.id);
+      result.after = result.before;
+      results.push_back(std::move(result));
+    }
+    return results;
+  }
+
+  begin_write(lock, true);
+  try {
+    for (const auto & report : batch) {
+      BatchReportResult result;
+      result.before = get_fault_locked(report.id);
+      // A PASSED report writes nothing for a record that is not stored or is CLEARED.
+      const bool writes = report.kind == fd::ReportKind::kFailed ||
+                          (result.before && result.before->status != fd::fault_status::kCleared);
+      if (writes) {
+        result.is_new = report_fault_event_locked(report.id, report.kind, report.severity, report.description,
+                                                  report.source_id, report.timestamp_ns, report.config);
+        result.after = get_fault_locked(report.id);
+      } else {
+        result.after = result.before;
+      }
+      results.push_back(std::move(result));
+    }
+    commit_write();
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
+  }
+  return results;
 }
 
 bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::ReportKind kind, uint8_t severity,
@@ -1029,7 +1119,7 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
       }
 
       if (update_stmt.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to update fault: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to update fault");
       }
 
       if (is_near_miss(true, new_status)) {
@@ -1054,7 +1144,7 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
       update_stmt.bind_text(5, id.owner);
 
       if (update_stmt.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to update fault: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to update fault");
       }
     }
 
@@ -1099,7 +1189,7 @@ bool SqliteFaultStorage::report_fault_event_locked(const FaultId & id, fd::Repor
   insert_stmt.bind_text(13, id.owner);
 
   if (insert_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to insert fault: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(db_, "Failed to insert fault");
   }
 
   if (is_near_miss(true, initial_status)) {
@@ -1166,7 +1256,10 @@ std::vector<FaultEntry> SqliteFaultStorage::list_fault_entries(bool filter_by_se
 
 std::optional<fd::FaultRecord> SqliteFaultStorage::get_fault(const FaultId & id) const {
   std::lock_guard<std::mutex> lock(mutex_);
+  return get_fault_locked(id);
+}
 
+std::optional<fd::FaultRecord> SqliteFaultStorage::get_fault_locked(const FaultId & id) const {
   SqliteStatement stmt(
       db_, (std::string("SELECT ") + kFaultColumns + " FROM faults WHERE fault_code = ? AND owner = ?").c_str());
   stmt.bind_text(1, id.fault_code);
@@ -1194,8 +1287,8 @@ std::vector<FaultId> SqliteFaultStorage::get_ids_by_code(const std::string & fau
   return result;
 }
 
-bool SqliteFaultStorage::clear_fault(const FaultId & id) {
-  std::lock_guard<std::mutex> lock(mutex_);
+bool SqliteFaultStorage::clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before) {
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // The near_misses rows of this record are deliberately left alone. Clearing acknowledges one
   // fault cycle; the record of how often the code approached confirmation spans cycles and
@@ -1207,14 +1300,17 @@ bool SqliteFaultStorage::clear_fault(const FaultId & id) {
   // them leaves a record holding bags whose matching values are gone. Scoped to the
   // owner, so another owner's readings for the same code stay where they are.
   // One transaction: a refused status update keeps the snapshots.
-  exec_or_throw("BEGIN IMMEDIATE");
+  begin_write(lock);
   try {
+    if (before) {
+      *before = get_fault_locked(id);
+    }
     if (!retain_snapshots_on_clear_) {
       SqliteStatement delete_snapshots(db_, "DELETE FROM snapshots WHERE fault_code = ? AND owner = ?");
       delete_snapshots.bind_text(1, id.fault_code);
       delete_snapshots.bind_text(2, id.owner);
       if (delete_snapshots.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to delete snapshots: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to delete snapshots");
       }
     }
 
@@ -1224,10 +1320,10 @@ bool SqliteFaultStorage::clear_fault(const FaultId & id) {
     stmt.bind_text(3, id.owner);
 
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("Failed to clear fault: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(db_, "Failed to clear fault");
     }
     const bool cleared = sqlite3_changes(db_) > 0;
-    exec_or_throw("COMMIT");
+    commit_write();
     return cleared;
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -1235,15 +1331,17 @@ bool SqliteFaultStorage::clear_fault(const FaultId & id) {
   }
 }
 
-std::vector<FaultId> SqliteFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed) {
-  std::lock_guard<std::mutex> lock(mutex_);
+std::vector<FaultId>
+SqliteFaultStorage::reclassify_healed_as_cleared(const KeepHealedFn & keep_healed,
+                                                 std::vector<fd::FaultRecord> * reclassified_faults) {
+  std::unique_lock<std::mutex> lock(mutex_);
 
   // One transaction with the read that picks the records, so the returned list matches the rows
   // reclassified and a failure part way flips none. Codes the caller keeps HEALED are left out.
   // Identities, not codes: one code can hold a HEALED record for one owner and an untouched
   // CONFIRMED one for another.
   std::vector<FaultId> reclassified;
-  exec_or_throw("BEGIN IMMEDIATE");
+  begin_write(lock);
   try {
     {
       SqliteStatement select_stmt(db_, "SELECT fault_code, owner FROM faults WHERE status = ?");
@@ -1252,6 +1350,14 @@ std::vector<FaultId> SqliteFaultStorage::reclassify_healed_as_cleared(const Keep
         FaultId id{select_stmt.column_text(0), select_stmt.column_text(1)};
         if (!(keep_healed && keep_healed(id.fault_code))) {
           reclassified.push_back(std::move(id));
+        }
+      }
+    }
+    if (reclassified_faults) {
+      reclassified_faults->clear();
+      for (const auto & id : reclassified) {
+        if (auto fault = get_fault_locked(id)) {
+          reclassified_faults->push_back(std::move(*fault));
         }
       }
     }
@@ -1265,7 +1371,7 @@ std::vector<FaultId> SqliteFaultStorage::reclassify_healed_as_cleared(const Keep
         del.bind_text(1, id.fault_code);
         del.bind_text(2, id.owner);
         if (del.step() != SQLITE_DONE) {
-          throw std::runtime_error(std::string("Failed to delete snapshots: ") + sqlite3_errmsg(db_));
+          throw_sqlite_error(db_, "Failed to delete snapshots");
         }
       }
 
@@ -1275,10 +1381,10 @@ std::vector<FaultId> SqliteFaultStorage::reclassify_healed_as_cleared(const Keep
       stmt.bind_text(3, id.owner);
       stmt.bind_text(4, fd::fault_status::kHealed);
       if (stmt.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to reclassify HEALED faults: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to reclassify HEALED faults");
       }
     }
-    exec_or_throw("COMMIT");
+    commit_write();
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
@@ -1308,8 +1414,9 @@ bool SqliteFaultStorage::contains(const FaultId & id) const {
   return stmt.step_row();
 }
 
-std::vector<FaultId> SqliteFaultStorage::check_time_based_confirmation(int64_t now_ns) {
-  std::lock_guard<std::mutex> lock(mutex_);
+std::vector<FaultId>
+SqliteFaultStorage::check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults) {
+  std::unique_lock<std::mutex> lock(mutex_);
 
   std::vector<FaultId> confirmed;
   if (config_.auto_confirm_after_sec <= 0.0) {
@@ -1332,8 +1439,8 @@ std::vector<FaultId> SqliteFaultStorage::check_time_based_confirmation(int64_t n
 
   // Collect the records that will flip first so the caller can audit each one. The SELECT predicate
   // mirrors the UPDATE, and both run in one transaction, so the returned list matches the rows
-  // confirmed. IMMEDIATE takes the write lock up front, so a busy database is waited for.
-  exec_or_throw("BEGIN IMMEDIATE");
+  // confirmed. IMMEDIATE takes the write lock up front.
+  begin_write(lock);
   try {
     {
       SqliteStatement select_stmt(
@@ -1355,10 +1462,18 @@ std::vector<FaultId> SqliteFaultStorage::check_time_based_confirmation(int64_t n
       update_stmt.bind_int64(4, cutoff_ns);
 
       if (update_stmt.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to confirm faults: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to confirm faults");
       }
     }
-    exec_or_throw("COMMIT");
+    if (confirmed_faults) {
+      confirmed_faults->clear();
+      for (const auto & id : confirmed) {
+        if (auto fault = get_fault_locked(id)) {
+          confirmed_faults->push_back(std::move(*fault));
+        }
+      }
+    }
+    commit_write();
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
@@ -1389,13 +1504,13 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
   if (snapshots.empty()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   const FaultId id{snapshots.front().fault_code, snapshots.front().owner};
 
   // One transaction for the whole capture: a capture is all-or-nothing, and the
   // old row-at-a-time path could leave a confirmation's values half stored.
-  exec_or_throw("BEGIN IMMEDIATE");
+  begin_write(lock);
   try {
     {
       SqliteStatement stmt(
@@ -1412,7 +1527,7 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
         stmt.bind_int64(6, snapshot.captured_at_ns);
         stmt.bind_int64(7, snapshot.capture_id);
         if (stmt.step() != SQLITE_DONE) {
-          throw std::runtime_error(std::string("Failed to store snapshot: ") + sqlite3_errmsg(db_));
+          throw_sqlite_error(db_, "Failed to store snapshot");
         }
       }
     }
@@ -1452,7 +1567,7 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
         trim.bind_text(2, id.owner);
         trim.bind_int64(3, newest_capture);
         if (trim.step() != SQLITE_DONE) {
-          throw std::runtime_error(std::string("Failed to trim snapshots: ") + sqlite3_errmsg(db_));
+          throw_sqlite_error(db_, "Failed to trim snapshots");
         }
         if (sqlite3_changes(db_) == 0) {
           break;  // only the newest capture is left and it is over on its own
@@ -1460,7 +1575,7 @@ void SqliteFaultStorage::store_snapshots(const std::vector<SnapshotData> & snaps
       }
     }
 
-    exec_or_throw("COMMIT");
+    commit_write();
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
@@ -1520,21 +1635,28 @@ int64_t SqliteFaultStorage::get_max_capture_id() const {
 }
 
 void SqliteFaultStorage::store_freeze_frame(const FreezeFrameData & frame) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
-  // Keyed by (fault_code, owner) through idx_freeze_frames_code_owner: a re-confirm of
-  // the same record replaces its frame, and another owner's frame for the same code is
-  // a different row.
-  SqliteStatement stmt(db_,
-                       "INSERT OR REPLACE INTO freeze_frames (fault_code, owner, data, captured_at_ns) "
-                       "VALUES (?, ?, ?, ?)");
-  stmt.bind_text(1, frame.fault_code);
-  stmt.bind_text(2, frame.owner);
-  stmt.bind_text(3, frame.data);
-  stmt.bind_int64(4, frame.captured_at_ns);
+  begin_write(lock);
+  try {
+    // Keyed by (fault_code, owner) through idx_freeze_frames_code_owner: a re-confirm of
+    // the same record replaces its frame, and another owner's frame for the same code is
+    // a different row.
+    SqliteStatement stmt(db_,
+                         "INSERT OR REPLACE INTO freeze_frames (fault_code, owner, data, captured_at_ns) "
+                         "VALUES (?, ?, ?, ?)");
+    stmt.bind_text(1, frame.fault_code);
+    stmt.bind_text(2, frame.owner);
+    stmt.bind_text(3, frame.data);
+    stmt.bind_int64(4, frame.captured_at_ns);
 
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to store freeze frame: ") + sqlite3_errmsg(db_));
+    if (stmt.step() != SQLITE_DONE) {
+      throw_sqlite_error(db_, "Failed to store freeze frame");
+    }
+    commit_write();
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
 }
 
@@ -1580,7 +1702,7 @@ size_t SqliteFaultStorage::set_max_near_misses_per_fault(size_t max_count) {
   trim_stmt.bind_int64(1, static_cast<int64_t>(max_count));
 
   if (trim_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to apply near-miss bound: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(db_, "Failed to apply near-miss bound");
   }
 
   // Returned rather than logged: the storage layer has no logger, and a bound applied by mistake
@@ -1606,7 +1728,7 @@ void SqliteFaultStorage::record_near_miss_locked(const FaultId & id, int64_t occ
   insert_stmt.bind_text(8, resulting_status);
 
   if (insert_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to store near miss: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(db_, "Failed to store near miss");
   }
 
   if (max_near_misses_per_fault_ == 0 ||
@@ -1631,7 +1753,7 @@ void SqliteFaultStorage::record_near_miss_locked(const FaultId & id, int64_t occ
   trim_stmt.bind_int64(3, static_cast<int64_t>(max_near_misses_per_fault_));
 
   if (trim_stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to trim near-miss series: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(db_, "Failed to trim near-miss series");
   }
 }
 
@@ -1665,19 +1787,60 @@ std::vector<NearMissRecord> SqliteFaultStorage::get_near_misses(const FaultId & 
 
 void SqliteFaultStorage::exec_or_throw(const char * sql) {
   char * err_msg = nullptr;
-  if (sqlite3_exec(db_, sql, nullptr, nullptr, &err_msg) != SQLITE_OK) {
+  const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err_msg);
+  if (rc != SQLITE_OK) {
     std::string msg = err_msg ? err_msg : "unknown error";
     sqlite3_free(err_msg);
-    throw std::runtime_error(std::string("Failed to run '") + sql + "': " + msg);
+    std::string message = std::string("Failed to run '") + sql + "': " + msg;
+    if (is_unavailable(rc)) {
+      throw StorageUnavailableError(message);
+    }
+    throw std::runtime_error(message);
+  }
+}
+
+void SqliteFaultStorage::commit_write() {
+  exec_or_throw("COMMIT");
+  CommittedWrites::mark();
+}
+
+void SqliteFaultStorage::begin_write(std::unique_lock<std::mutex> & lock, bool single_attempt) {
+  single_attempt = single_attempt || SingleAttemptWrites::active();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kBusyTimeoutMs);
+  auto backoff = kWriteRetryFirst;
+  for (;;) {
+    // No busy wait while mutex_ is held: the reads need it.
+    sqlite3_busy_timeout(db_, 0);
+    char * err_msg = nullptr;
+    const int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, &err_msg);
+    std::string error = err_msg ? err_msg : sqlite3_errstr(rc);
+    sqlite3_free(err_msg);
+    sqlite3_busy_timeout(db_, kBusyTimeoutMs);
+    if (rc == SQLITE_OK) {
+      return;
+    }
+    std::string message = "Failed to run 'BEGIN IMMEDIATE': " + error;
+    const int primary = rc & 0xff;
+    const bool busy = primary == SQLITE_BUSY || primary == SQLITE_LOCKED;
+    if (!busy || single_attempt || std::chrono::steady_clock::now() >= deadline) {
+      if (is_unavailable(rc)) {
+        throw StorageUnavailableError(message);
+      }
+      throw std::runtime_error(message);
+    }
+    lock.unlock();
+    std::this_thread::sleep_for(backoff);
+    lock.lock();
+    backoff = std::min(backoff * 2, kWriteRetryMax);
   }
 }
 
 RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet & changes) {
   check_rosbag_change_set(changes);
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
 
   RosbagApplyResult result;
-  exec_or_throw("BEGIN IMMEDIATE");
+  begin_write(lock);
   try {
     std::set<std::string> candidates;
     for (const auto & link : changes.remove) {
@@ -1686,7 +1849,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       del.bind_text(2, link.owner);
       del.bind_text(3, link.file_path);
       if (del.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to remove rosbag link: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to remove rosbag link");
       }
       if (sqlite3_changes(db_) > 0) {
         candidates.insert(link.file_path);
@@ -1706,7 +1869,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       SqliteStatement del(db_, "DELETE FROM rosbag_files WHERE recording_id = ?");
       del.bind_text(1, recording_id);
       if (del.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to remove rosbag recording: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to remove rosbag recording");
       }
     }
     for (const auto & in : changes.insert) {
@@ -1726,12 +1889,12 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
       stmt.bind_text(4, in.file_path);
       stmt.bind_text(5, in.format);
       if (sqlite3_bind_double(stmt.get(), 6, in.duration_sec) != SQLITE_OK) {
-        throw std::runtime_error(std::string("Failed to bind duration_sec: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to bind duration_sec");
       }
       stmt.bind_int64(7, static_cast<int64_t>(in.size_bytes));
       stmt.bind_int64(8, in.created_at_ns);
       if (stmt.step() != SQLITE_DONE) {
-        throw std::runtime_error(std::string("Failed to store rosbag file: ") + sqlite3_errmsg(db_));
+        throw_sqlite_error(db_, "Failed to store rosbag file");
       }
     }
     // A failed check throws: the change set rolls back and no path is reported orphaned.
@@ -1740,7 +1903,7 @@ RosbagApplyResult SqliteFaultStorage::apply_rosbag_changes(const RosbagChangeSet
         result.orphaned_paths.push_back(path);
       }
     }
-    exec_or_throw("COMMIT");
+    commit_write();
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
     throw;
@@ -1917,13 +2080,20 @@ std::optional<std::string> SqliteFaultStorage::get_rosbag_store_id() const {
 }
 
 void SqliteFaultStorage::set_rosbag_store_id(const std::string & store_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  SqliteStatement stmt(db_,
-                       "INSERT INTO rosbag_store (id, store_id) VALUES (1, ?) "
-                       "ON CONFLICT(id) DO UPDATE SET store_id = excluded.store_id");
-  stmt.bind_text(1, store_id);
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("Failed to save the rosbag store id: ") + sqlite3_errmsg(db_));
+  std::unique_lock<std::mutex> lock(mutex_);
+  begin_write(lock);
+  try {
+    SqliteStatement stmt(db_,
+                         "INSERT INTO rosbag_store (id, store_id) VALUES (1, ?) "
+                         "ON CONFLICT(id) DO UPDATE SET store_id = excluded.store_id");
+    stmt.bind_text(1, store_id);
+    if (stmt.step() != SQLITE_DONE) {
+      throw_sqlite_error(db_, "Failed to save the rosbag store id");
+    }
+    commit_write();
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    throw;
   }
 }
 
