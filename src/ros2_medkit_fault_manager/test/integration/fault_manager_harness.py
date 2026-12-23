@@ -25,6 +25,7 @@ import threading
 import time
 
 from ament_index_python.packages import get_package_prefix
+from medkit_test_harness import wait_until
 import rclpy
 from rclpy.qos import qos_profile_services_default, QoSProfile
 from ros2_medkit_msgs.msg import Fault
@@ -291,18 +292,19 @@ def slow_commit(path, code):
 def wait_write_locked(path, timeout_sec):
     """Poll until another connection holds the write lock of `path`; False at the deadline."""
     conn = sqlite3.connect(path, isolation_level=None, timeout=0.0)
-    deadline = time.monotonic() + timeout_sec
-    try:
-        while time.monotonic() < deadline:
-            try:
-                conn.execute('BEGIN IMMEDIATE')
-                conn.execute('ROLLBACK')
-            except sqlite3.OperationalError as e:
-                if 'locked' in str(e):
-                    return True
-                raise
-            time.sleep(0.005)
+
+    def locked():
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('ROLLBACK')
+        except sqlite3.OperationalError as e:
+            if 'locked' in str(e):
+                return True
+            raise
         return False
+
+    try:
+        return wait_until(locked, timeout_sec)
     finally:
         conn.close()
 
