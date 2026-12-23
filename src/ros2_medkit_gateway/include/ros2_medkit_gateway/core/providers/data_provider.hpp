@@ -71,6 +71,9 @@ class DataProvider {
   /// varying across backends - ROS topic metadata, OPC-UA node attributes,
   /// UDS DID descriptors, ...). The OpenAPI schema is opaque
   /// (`x-medkit-opaque:true`).
+  /// A diagnostic-only collection may explicitly set
+  /// `x-medkit.freeze_frame_capture` to false to exclude it from automatic
+  /// freeze-frames and allow capture from hosted entities instead.
   ///
   /// @param entity_id SOVD entity ID (e.g., "openbsw_demo_ecu")
   virtual tl::expected<dto::DataListResult, DataProviderErrorInfo> list_data(const std::string & entity_id) = 0;

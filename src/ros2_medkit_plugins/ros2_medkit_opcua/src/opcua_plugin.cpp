@@ -1328,22 +1328,35 @@ void OpcuaPlugin::handle_plc_status(const PluginRequest & req, PluginResponse & 
   }
 
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
-  // Everything below describes this plugin's own OPC UA session, so it is served
-  // for the components the plugin exposes: its node map's id and the ids its last
-  // two introspect() calls returned. A re-derived id keeps answering under the id
-  // /components still lists. Any other component gets the 404 the data route
-  // gives an entity with no mapped points.
-  bool own_component = component_id == node_map_.component_id();
-  if (!own_component) {
-    std::lock_guard<std::mutex> lock(exposed_components_mutex_);
-    own_component = std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), component_id) !=
-                    exposed_component_ids_.end();
-  }
-  if (!own_component) {
+  if (!is_plc_component_locked(component_id)) {
     res.send_error(404, ERR_RESOURCE_NOT_FOUND, "No PLC status for component: " + component_id);
     return;
   }
+  res.send_json(build_plc_status_locked(component_id));
+}
 
+bool OpcuaPlugin::is_plc_component_locked(const std::string & entity_id) const {
+  // Keep serving the current component and the ids the last two introspection
+  // passes exposed, until discovery has published a re-derived component id.
+  if (entity_id == node_map_.component_id()) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(exposed_components_mutex_);
+  return !entity_id.empty() && std::find(exposed_component_ids_.begin(), exposed_component_ids_.end(), entity_id) !=
+                                   exposed_component_ids_.end();
+}
+
+bool OpcuaPlugin::is_plc_entity_locked(const std::string & entity_id) const {
+  if (is_plc_component_locked(entity_id)) {
+    return true;
+  }
+  const auto & defs = node_map_.entity_defs();
+  return std::any_of(defs.begin(), defs.end(), [&entity_id](const PlcEntityDef & def) {
+    return def.id == entity_id;
+  });
+}
+
+nlohmann::json OpcuaPlugin::build_plc_status_locked(const std::string & component_id) const {
   auto snap = poller_->snapshot();
 
   nlohmann::json j;
@@ -1386,7 +1399,7 @@ void OpcuaPlugin::handle_plc_status(const PluginRequest & req, PluginResponse & 
   }
   j["active_alarms"] = alarms;
 
-  res.send_json(j);
+  return j;
 }
 
 // -- Fault bridge --
@@ -3040,15 +3053,84 @@ nlohmann::json OpcuaPlugin::build_data_response(const std::string & entity_id) c
   return response;
 }
 
+namespace {
+
+bool is_health_resource(const std::string & name, const nlohmann::json & status) {
+  // component_id identifies the collection; it is not a health measurement.
+  return name != "component_id" && status.contains(name);
+}
+
+nlohmann::json health_data_item(const std::string & name, const nlohmann::json & value) {
+  const char * data_type = "string";
+  if (value.is_boolean()) {
+    data_type = "bool";
+  } else if (value.is_number_integer()) {
+    data_type = "int";
+  } else if (value.is_array()) {
+    data_type = "array";
+  }
+  return nlohmann::json{{"id", name},     {"name", name},           {"category", "currentData"},
+                        {"value", value}, {"data_type", data_type}, {"writable", false}};
+}
+
+}  // namespace
+
+// -- LifecycleProvider interface --
+
+tl::expected<dto::LifecycleStatusResponse, LifecycleProviderErrorInfo>
+OpcuaPlugin::get_status(const std::string & entity_id) {
+  if (!ctx_ || !client_ || shutdown_requested_.load()) {
+    return tl::make_unexpected(
+        LifecycleProviderErrorInfo{LifecycleProviderError::Internal, "OPC-UA plugin not initialized", 503});
+  }
+  std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (!is_plc_entity_locked(entity_id)) {
+    return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound,
+                                                          "No PLC status for entity: " + entity_id, 404});
+  }
+  dto::LifecycleStatusResponse response;
+  // This is the client's live, atomic connection state, not a discovery cache
+  // or a synchronous request to a potentially unavailable PLC.
+  response.status = client_->is_connected() ? "ready" : "notReady";
+  return response;
+}
+
+tl::expected<std::monostate, LifecycleProviderErrorInfo>
+OpcuaPlugin::request_transition(const std::string & entity_id, std::string_view /*transition*/) {
+  std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (!is_plc_entity_locked(entity_id)) {
+    return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::EntityNotFound,
+                                                          "No PLC status for entity: " + entity_id, 404});
+  }
+  // Reporting readiness does not confer control over the PLC lifecycle.
+  return tl::make_unexpected(LifecycleProviderErrorInfo{LifecycleProviderError::Unsupported,
+                                                        "OPC-UA lifecycle transitions are not supported", 501});
+}
+
 // -- DataProvider interface --
 
 tl::expected<dto::DataListResult, DataProviderErrorInfo> OpcuaPlugin::list_data(const std::string & entity_id) {
-  if (!ctx_ || !poller_) {
+  if (!ctx_ || !poller_ || shutdown_requested_.load()) {
     return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::Internal, "plugin not initialized", 503});
   }
 
   // Held while the returned pointers into node_map_ are dereferenced below.
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (is_plc_component_locked(entity_id)) {
+    const auto status = build_plc_status_locked(entity_id);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto & [name, value] : status.items()) {
+      if (is_health_resource(name, status)) {
+        items.push_back(health_data_item(name, value));
+      }
+    }
+    // Unlike cached PLC point values, these health readings remain valid while
+    // disconnected. Do not mark them as stale PLC data via x-medkit.connected.
+    // Health describes the link, not the PLC process. Do not let it replace
+    // the hosted Apps' cached process data in loss-of-comms freeze-frames.
+    return dto::DataListResult{
+        nlohmann::json{{"items", std::move(items)}, {"x-medkit", {{"freeze_frame_capture", false}}}}};
+  }
   auto entries = node_map_.entries_for_entity(entity_id);
   if (entries.empty()) {
     return tl::make_unexpected(
@@ -3093,12 +3175,22 @@ tl::expected<dto::DataListResult, DataProviderErrorInfo> OpcuaPlugin::list_data(
 
 tl::expected<dto::DataValue, DataProviderErrorInfo> OpcuaPlugin::read_data(const std::string & entity_id,
                                                                            const std::string & resource_name) {
-  if (!ctx_ || !poller_) {
+  if (!ctx_ || !poller_ || shutdown_requested_.load()) {
     return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::Internal, "plugin not initialized", 503});
   }
 
   // Held while ``entry`` (a pointer into node_map_) is dereferenced below.
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (is_plc_component_locked(entity_id)) {
+    const auto status = build_plc_status_locked(entity_id);
+    if (!is_health_resource(resource_name, status)) {
+      return tl::make_unexpected(
+          DataProviderErrorInfo{DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
+    }
+    auto item = health_data_item(resource_name, status.at(resource_name));
+    item["timestamp"] = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    return dto::DataValue{std::move(item)};
+  }
   auto * entry = node_map_.find_by_data_name(entity_id, resource_name);
   if (!entry) {
     return tl::make_unexpected(DataProviderErrorInfo{
@@ -3148,13 +3240,22 @@ tl::expected<dto::DataWriteResult, DataProviderErrorInfo> OpcuaPlugin::write_dat
   return tl::make_unexpected(
       DataProviderErrorInfo{DataProviderError::ReadOnly, kReadOnlyBuildRefusal, kReadOnlyBuildStatus});
 #else
-  if (!ctx_ || !poller_) {
+  if (!ctx_ || !poller_ || shutdown_requested_.load()) {
     return tl::make_unexpected(DataProviderErrorInfo{DataProviderError::Internal, "plugin not initialized", 503});
   }
 
   // Held for as long as ``entry`` (a pointer into node_map_) is dereferenced,
   // including across the OPC-UA write below.
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
+  if (is_plc_component_locked(entity_id)) {
+    const auto status = build_plc_status_locked(entity_id);
+    if (!is_health_resource(resource_name, status)) {
+      return tl::make_unexpected(
+          DataProviderErrorInfo{DataProviderError::ResourceNotFound, "Health data not found: " + resource_name, 404});
+    }
+    return tl::make_unexpected(
+        DataProviderErrorInfo{DataProviderError::ReadOnly, "Health data is read-only: " + resource_name, 400});
+  }
   auto * entry = node_map_.find_by_data_name(entity_id, resource_name);
   if (!entry) {
     return tl::make_unexpected(DataProviderErrorInfo{
@@ -3206,11 +3307,10 @@ tl::expected<dto::DataWriteResult, DataProviderErrorInfo> OpcuaPlugin::write_dat
 }
 
 bool OpcuaPlugin::has_data(const std::string & entity_id) const {
-  // Same check list_data uses to 404 - keeps advertised capabilities honest
-  // for entities with no NodeMap entries (the Component, the auto_alarms
-  // fallback App).
+  // The Component exposes health even when there are no mapped points.
+  // Other entities need NodeMap entries (the alarms-only App has none).
   std::shared_lock<std::shared_mutex> node_map_lock(node_map_mutex_);
-  return !node_map_.entries_for_entity(entity_id).empty();
+  return is_plc_component_locked(entity_id) || !node_map_.entries_for_entity(entity_id).empty();
 }
 
 // -- OperationProvider interface --
