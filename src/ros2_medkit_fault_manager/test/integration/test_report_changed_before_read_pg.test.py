@@ -32,6 +32,12 @@ write waits. Then the proxy cuts the read of the queued report in that write's n
 alone, so the write could go through first. It must still wait: the report is announced, or
 written again when the server did not commit it, before the later write is applied.
 
+A per_source code has a record of source A, CLEARED, and one of source B, CONFIRMED. A report
+of A has an unknown outcome because the server never sees its COMMIT. A ClearFault of the code
+without a source must wait for it: before the report is written again, A is CLEARED and the
+clear would pick B. After it, both records are active and the clear is refused as ambiguous. A
+report of B does not wait for the queued report of A.
+
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
 """
@@ -69,7 +75,11 @@ CODE = 'CHANGED_BEFORE_READ'
 REPLY_LOST_CODE = 'CLEAR_AFTER_STORED'
 COMMIT_LOST_CLEAR_CODE = 'CLEAR_AFTER_NOT_STORED'
 COMMIT_LOST_REPORT_CODE = 'REPORT_AFTER_NOT_STORED'
+# per_source: each source has its own record of this code.
+PER_SOURCE_CODE = 'PER_SOURCE_AFTER_NOT_STORED'
 SOURCE = '/changed_before_read_test'
+SOURCE_A = '/changed_before_read_a'
+SOURCE_B = '/changed_before_read_b'
 DESCRIPTION = 'changed before read test'
 OTHER_DESCRIPTION = 'written by another session'
 EVENT_TOPIC = '/fault_manager/events'
@@ -113,6 +123,9 @@ def generate_test_description():
     _case['temp_dir'] = tempfile.mkdtemp(prefix='report_changed_before_read_pg_')
     _case['database'] = 'report_changed_before_read_' + uuid.uuid4().hex[:12]
     _admin('CREATE DATABASE ' + _case['database'])
+    thresholds = os.path.join(_case['temp_dir'], 'thresholds.yaml')
+    with open(thresholds, 'w') as handle:
+        handle.write(f'{PER_SOURCE_CODE}:\n  per_source: true\n')
     parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
     proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
     proxy.accept_connections()
@@ -134,6 +147,7 @@ def generate_test_description():
             'auto_confirm_after_sec': 0.0,
             'audit_log.enabled': True,
             'audit_log.database_path': os.path.join(_case['temp_dir'], 'fault_audit.db'),
+            'fault_thresholds.config_file': thresholds,
         }],
         # The waiting writes are logged at debug level.
         ros_arguments=['--log-level', 'fault_manager:=debug'],
@@ -195,13 +209,13 @@ class TestReportChangedBeforeReadPostgres(unittest.TestCase):
         return None
 
     @staticmethod
-    def _failed_report(code=CODE, description=DESCRIPTION):
+    def _failed_report(code=CODE, description=DESCRIPTION, source=SOURCE):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
         request.severity = Fault.SEVERITY_ERROR
         request.description = description
-        request.source_id = SOURCE
+        request.source_id = source
         return request
 
     def _connect(self):
@@ -251,6 +265,18 @@ class TestReportChangedBeforeReadPostgres(unittest.TestCase):
             with conn.cursor() as cur:
                 cur.execute('SELECT status, description FROM faults WHERE fault_code = %s',
                             (code,))
+                return cur.fetchone()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _direct_record(code, owner):
+        """Return (status, description) of the record of `code` and `owner`, past the proxy."""
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT status, description FROM faults '
+                            'WHERE fault_code = %s AND owner = %s', (code, owner))
                 return cur.fetchone()
         finally:
             conn.close()
@@ -402,6 +428,86 @@ class TestReportChangedBeforeReadPostgres(unittest.TestCase):
         self.assertEqual(self._direct(code), (Fault.STATUS_CONFIRMED, LATER_DESCRIPTION),
                          'the report that came first was applied after the later one')
         self.assertEqual(self._audited_confirmations(code), [(SOURCE, 'CONFIRMED')])
+
+    def _cut_report_of(self, code, source):
+        """Send a FAILED of `code` from `source` whose COMMIT the server never sees."""
+        proxy = _case['proxy']
+        proxy.arm((FAILED_UPDATE, code.encode()), CUT_BEFORE_COMMIT)
+        response = self._answered(self._failed_report(code, source=source))
+        self.assertIsNotNone(response, 'the cut report got no answer')
+        self.assertFalse(response.accepted,
+                         'a report whose commit outcome is unknown was answered accepted=true')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never cut the commit')
+
+    def _after_the_cut(self, proc_output, process, queued, send_later):
+        """
+        Send a later write while the server is cut off, then let the server answer again.
+
+        Once the writer took the write (`queued` is logged), the proxy cuts the read of the queued
+        report in the next attempt alone. Return the later write's future once it is answered and
+        the queued report is decided.
+        """
+        seen = self._count(proc_output, process, queued)
+        emptied = self._count(proc_output, process, QUEUE_EMPTY)
+        later = send_later()
+        self._poll(lambda: self._count(proc_output, process, queued) > seen,
+                   'the writer to take the later write')
+        proxy = _case['proxy']
+        proxy.arm(TRANSACTION_START, CUT_AT_STATEMENT, at=FAULT_READ, unless=CLEAR_TRANSACTION,
+                  keep_accepting=True)
+        proxy.accept_connections()
+        rclpy.spin_until_future_complete(self.node, later, timeout_sec=WAIT_SEC)
+        self.assertTrue(later.done(), 'the later write got no answer')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never cut the read of the queued report')
+        self._poll(lambda: self._count(proc_output, process, QUEUE_EMPTY) > emptied,
+                   'the queued report to be decided')
+        return later
+
+    def test_5_unscoped_clear_waits_for_a_report_of_another_record(self, proc_output,
+                                                                   fault_manager_node):
+        code = PER_SOURCE_CODE
+        process = fault_manager_node
+        response = self._answered(self._failed_report(code, source=SOURCE_A))
+        self.assertTrue(response is not None and response.accepted, 'the report of A failed')
+        scoped = self.clear_client.call_async(
+            ClearFault.Request(fault_code=code, source_id=SOURCE_A))
+        rclpy.spin_until_future_complete(self.node, scoped, timeout_sec=WAIT_SEC)
+        self.assertTrue(scoped.done() and scoped.result().success, 'the clear of A failed')
+        for _ in range(2):
+            response = self._answered(self._failed_report(code, source=SOURCE_B))
+            self.assertTrue(response is not None and response.accepted, 'a report of B failed')
+        self.assertEqual(self._direct_record(code, SOURCE_A)[0], Fault.STATUS_CLEARED)
+        self.assertEqual(self._direct_record(code, SOURCE_B)[0], Fault.STATUS_CONFIRMED)
+
+        self._cut_report_of(code, SOURCE_A)
+        self.assertEqual(self._direct_record(code, SOURCE_A)[0], Fault.STATUS_CLEARED,
+                         'the server committed a report whose COMMIT it never saw')
+        clear_waits = self._count(proc_output, process, self._clear_waits(code))
+        clear = self._after_the_cut(proc_output, process, f'ClearFault of {code} queued',
+                                    self._clear(code))
+        self.assertFalse(clear.result().success,
+                         'the clear picked one record while a report of another one was in doubt')
+        self.assertIn('ambiguous', clear.result().message)
+        self.assertEqual(self._direct_record(code, SOURCE_B)[0], Fault.STATUS_CONFIRMED)
+        self.assertEqual(self._direct_record(code, SOURCE_A)[0], Fault.STATUS_PREFAILED,
+                         'the report the server did not commit was not written again once')
+        self.assertGreater(self._count(proc_output, process, self._clear_waits(code)), clear_waits,
+                           'the clear did not wait for the queued report')
+
+        # A is PREFAILED: the cut report confirms it when it is written again.
+        self._cut_report_of(code, SOURCE_A)
+        report_waits = self._count(proc_output, process, f"ReportFault of '{code}' waits")
+        later = self._after_the_cut(
+            proc_output, process, f'Report {code} queued',
+            lambda: self.report_client.call_async(
+                self._failed_report(code, LATER_DESCRIPTION, source=SOURCE_B)))
+        self.assertTrue(later.result().accepted, 'the report of B was refused')
+        self.assertEqual(self._count(proc_output, process, f"ReportFault of '{code}' waits"),
+                         report_waits, 'the report of B waited for the queued report of A')
+        self.assertEqual(self._direct_record(code, SOURCE_B),
+                         (Fault.STATUS_CONFIRMED, LATER_DESCRIPTION))
+        self.assertEqual(self._direct_record(code, SOURCE_A)[0], Fault.STATUS_CONFIRMED,
+                         'the report the server did not commit was not written again once')
 
 
 @launch_testing.post_shutdown_test()

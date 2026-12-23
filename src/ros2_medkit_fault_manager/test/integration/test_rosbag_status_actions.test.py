@@ -263,6 +263,34 @@ class TestRosbagStatusActions(RetentionCase):
             self.assertFalse(os.path.exists(warn), f'{warn} is still on disk')
             self.assertTrue(os.path.isdir(error), f'{error} is gone')
 
+    def test_levels_per_source(self):
+        """severity.WARN.on_healed: delete per record: the WARN record loses its rows."""
+        code = 'LVL_PS'
+        warn_source = '/lvl_warn'
+        error_source = '/lvl_error'
+        with self.fm_run(**HEALING, **{'fault_thresholds.config_file': self.per_source(code)},
+                         **rules({'severity.WARN.on_healed': 'delete'})) as fm:
+            self.assert_rules_valid(fm)
+            warn = self.record(fm, code, 0.25, severities={code: SEVERITY_WARN},
+                               source_id=warn_source)
+            error = self.record(fm, code, 0.25, source_id=error_source)
+            self.assertNotEqual(warn, error)
+            self.assertEqual(sorted(self.record_rows(code)),
+                             sorted([(warn_source, warn), (error_source, error)]))
+            mark = fm.mark()
+            self.heal(code, error_source)
+            self.assertIsNotNone(fm.wait_line(HEAL_KEEPS.format(code), since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(sorted(self.record_rows(code)),
+                             sorted([(warn_source, warn), (error_source, error)]))
+            mark = fm.mark()
+            self.heal(code, warn_source)
+            self.assertIsNotNone(fm.wait_line(HEAL_CLEANUP.format(code), since=mark),
+                                 fm.output()[-3000:])
+            self.assertEqual(self.record_rows(code), [(error_source, error)])
+            self.assertFalse(os.path.exists(warn), f'{warn} is still on disk')
+            self.assertTrue(os.path.isdir(error), f'{error} is gone')
+
     def test_shared_recording_stored(self):
         """A heal with delete removes only its own link to a stored burst recording."""
         with self.fm_run(**HEALING, **{
@@ -554,6 +582,22 @@ class TestRosbagStatusActions(RetentionCase):
                     self.assertEqual(self.row_paths('DEGRADED'), [path])
                     self.assertTrue(os.path.isdir(path), f'{path} is gone')
 
+    def per_source(self, *codes):
+        """Write a fault thresholds file that makes each of `codes` per_source; return its path."""
+        path = os.path.join(os.path.dirname(self.db), 'thresholds.yaml')
+        with open(path, 'w') as handle:
+            yaml.safe_dump({code: {'per_source': True} for code in codes}, handle)
+        return path
+
+    def record_rows(self, code):
+        """Return (owner, file_path) of every stored rosbag row of `code`."""
+        conn = sqlite3.connect(self.db, timeout=30)
+        try:
+            return conn.execute('SELECT owner, file_path FROM rosbag_files WHERE fault_code = ? '
+                                'ORDER BY id', (code,)).fetchall()
+        finally:
+            conn.close()
+
     def answered(self, future):
         rclpy.spin_until_future_complete(self.client.node, future, timeout_sec=EVENT_TIMEOUT_SEC)
         self.assertTrue(future.done(), 'a request got no answer')
@@ -622,6 +666,77 @@ class TestRosbagStatusActions(RetentionCase):
             finally:
                 conn.close()
             self.assertEqual(audited, [('CLEARED',)])
+
+    def test_delete_waits_only_for_reports_of_its_linked_record(self):
+        """
+        A per_source code: the delete waits for a report of its linked record, not of another.
+
+        The recording is linked to the record of source A, CLEARED. As in the test above, a
+        report of the code queues in the writer while the delete waits for the core mutex. A
+        report of source B does not hold the delete back: it deletes, with one audit record of
+        the record of A. A report of A holds it back, whichever runs first after the release.
+        """
+        code = 'LINKED_PS'
+        linked = '/linked_a'
+        for reporter, deletes in (('/linked_b', True), (linked, False)):
+            with self.subTest(reporter=reporter):
+                self.new_scratch()
+                audit_db = os.path.join(os.path.dirname(self.db), 'audit.db')
+                params = {'snapshots.rosbag.auto_cleanup': False, 'audit_log.enabled': True,
+                          'audit_log.database_path': audit_db,
+                          'fault_thresholds.config_file': self.per_source(code)}
+                with self.fm_run(**params) as fm:
+                    path = self.record(fm, code, 0.25, source_id=linked)
+                    recording_id = os.path.basename(path)
+                    self.assertTrue(self.client.clear(code, linked).success)
+                    self.assertTrue(self.client.report('OTHER').accepted)
+                    self.assertEqual(self.record_rows(code), [(linked, path)])
+                    lock = sqlite3.connect(audit_db, isolation_level=None, timeout=30.0)
+                    lock.execute('BEGIN EXCLUSIVE')
+                    try:
+                        clear = self.client.clear_async('OTHER')
+                        # Committed in the fault database: the writer waits in the audit append.
+                        self.assertTrue(poll(lambda: self.fault_status('OTHER') == 'CLEARED'),
+                                        fm.output()[-3000:])
+                        mark = fm.mark()
+                        report = self.client.report_async(code, SEVERITY_CRITICAL, reporter)
+                        self.assertIsNotNone(
+                            fm.wait_line(rf'Report {code} queued behind \d+ job\(s\)',
+                                         since=mark), fm.output()[-3000:])
+                        delete = self.client.delete_rosbag_async(recording_id, [code])
+                        self.assertIsNotNone(
+                            fm.wait_line(f"DeleteRosbag of '{recording_id}' requested",
+                                         since=mark), fm.output()[-3000:])
+                    finally:
+                        lock.execute('ROLLBACK')
+                        lock.close()
+                    answer = self.answered(delete)
+                    self.assertTrue(self.answered(clear).success)
+                    self.assertTrue(self.answered(report).accepted)
+                    conn = sqlite3.connect(audit_db, timeout=30)
+                    try:
+                        # The writer waited in the audit append until the release.
+                        self.assertEqual(conn.execute(
+                            'SELECT status FROM audit_log WHERE fault_code = ? AND status = ?',
+                            ('OTHER', 'CLEARED')).fetchall(), [('CLEARED',)])
+                        deleted = conn.execute(
+                            'SELECT owner, status FROM audit_log WHERE fault_code = ? '
+                            "AND transition = 'rosbag_deleted'", (code,)).fetchall()
+                    finally:
+                        conn.close()
+                    if deletes:
+                        self.assertTrue(answer.success, answer.error_message)
+                        self.assertEqual(deleted, [(linked, 'CLEARED')])
+                        self.assertNotIn((linked, path), self.record_rows(code))
+                    else:
+                        self.assertFalse(answer.success,
+                                         'the delete ran while a report of its record waited')
+                        # fault_active when the writer took the core mutex first.
+                        self.assertIn(answer.error_code, ('storage_unavailable', 'fault_active'),
+                                      answer.error_message)
+                        self.assertEqual(deleted, [])
+                        self.assertIn((linked, path), self.record_rows(code))
+                        self.assertTrue(os.path.isdir(path), f'{path} is gone')
 
     def test_delete_needs_cleared_or_healed(self):
         """A linked fault stored with a status other than CLEARED or HEALED blocks DeleteRosbag."""
