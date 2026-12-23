@@ -377,36 +377,37 @@ class FaultManagerClient:
         request.source_id = source_id
         return self._call(ReportFault, 'report_fault', request)
 
-    def report_async(self, code, severity=SEVERITY_ERROR):
+    def report_async(self, code, severity=SEVERITY_ERROR, source_id=SOURCE_ID):
         """Send one FAILED report for `code` and return its future."""
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_FAILED
         request.severity = severity
         request.description = 'pin'
-        request.source_id = SOURCE_ID
+        request.source_id = source_id
         return self._client(ReportFault, 'report_fault').call_async(request)
 
-    def report_passed(self, code):
-        return self._call(ReportFault, 'report_fault', self._passed_request(code))
+    def report_passed(self, code, source_id=SOURCE_ID):
+        return self._call(ReportFault, 'report_fault', self._passed_request(code, source_id))
 
     def report_passed_async(self, code):
         """Send one PASSED report for `code` and return its future."""
         return self._client(ReportFault, 'report_fault').call_async(self._passed_request(code))
 
     @staticmethod
-    def _passed_request(code):
+    def _passed_request(code, source_id=SOURCE_ID):
         request = ReportFault.Request()
         request.fault_code = code
         request.event_type = ReportFault.Request.EVENT_PASSED
         request.severity = 2
         request.description = 'pin'
-        request.source_id = SOURCE_ID
+        request.source_id = source_id
         return request
 
-    def clear(self, code):
+    def clear(self, code, source_id=''):
         request = ClearFault.Request()
         request.fault_code = code
+        request.source_id = source_id
         return self._call(ClearFault, 'clear_fault', request)
 
     def clear_async(self, code):
@@ -421,9 +422,10 @@ class FaultManagerClient:
         request.include_muted = include_muted
         return self._call(ListFaults, 'list_faults', request).faults
 
-    def get_fault(self, code):
+    def get_fault(self, code, source_id=''):
         request = GetFault.Request()
         request.fault_code = code
+        request.source_id = source_id
         return self._call(GetFault, 'get_fault', request)
 
     def call_node_service(self, srv_type, name, request):
@@ -760,19 +762,20 @@ class RetentionCase(unittest.TestCase):
                         f'{path} holds {actual} bytes, expected {payload}'
                         f' plus at most {SIZE_SLACK}')
 
-    def record(self, fm, code, mib, burst=(), severities=None, reports=1):
+    def record(self, fm, code, mib, burst=(), severities=None, reports=1, source_id=SOURCE_ID):
         """
         Publish `mib` MiB, confirm `code` and `burst`, and return the bag path.
 
         The `burst` faults confirm inside the post-fault window of `code`. `severities` maps a
-        fault code to its severity; the others report ERROR. `code` is reported `reports` times.
+        fault code to its severity; the others report ERROR. `code` is reported `reports` times,
+        from `source_id`.
         """
         severities = severities or {}
         mark = fm.mark()
         self.client.publish_bytes(int(mib * MIB) // MESSAGE_SIZE, MESSAGE_SIZE)
         for _ in range(reports):
-            self.assertTrue(
-                self.client.report(code, severities.get(code, SEVERITY_ERROR)).accepted)
+            self.assertTrue(self.client.report(code, severities.get(code, SEVERITY_ERROR),
+                                               source_id=source_id).accepted)
         if burst:
             self.assertIsNotNone(
                 fm.wait_line(r'Recording [\d.]+s more after fault confirmation', since=mark),
@@ -882,11 +885,12 @@ class RetentionCase(unittest.TestCase):
             self.assert_kept('KEEP_FIRST', [paths[0]] + paths[4:], paths)
             self.assertTrue(self.client.get_rosbag('KEEP_FIRST').success)
 
-    def heal(self, code):
-        """Report `code` PASSED and poll until it reads HEALED."""
-        self.assertTrue(self.client.report_passed(code).accepted)
-        self.assertTrue(poll(lambda: self.client.get_fault(code).fault.status == 'HEALED'),
-                        f'{code} never read HEALED')
+    def heal(self, code, source_id=SOURCE_ID):
+        """Report `code` PASSED from `source_id` and poll until its record reads HEALED."""
+        self.assertTrue(self.client.report_passed(code, source_id).accepted)
+        self.assertTrue(
+            poll(lambda: self.client.get_fault(code, source_id).fault.status == 'HEALED'),
+            f'{code} never read HEALED')
 
     def check_heal_deletes(self):
         """on_healed: delete removes the rows and the directory of a fault that heals."""

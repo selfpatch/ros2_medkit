@@ -33,6 +33,10 @@ later read audits the confirmation and announces nothing. Only the retention pas
 confirmation: it reads the candidate by its owner, and an unscoped read of the code would be
 ambiguous.
 
+In the fourth case a per_source code has a record of source A and one of source B. A report of A
+is cut before the server sees its COMMIT. It is written again once, into the record of A: B does
+not change and no shared record of the code appears.
+
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
 """
@@ -80,6 +84,8 @@ SNAPSHOT_TOPIC = '/commit_in_doubt_test/reading'
 CANDIDATE_CODE = 'COMMIT_IN_DOUBT_PER_SOURCE'
 CANDIDATE_SOURCE = '/commit_in_doubt_a'
 OTHER_SOURCE = '/commit_in_doubt_b'
+# per_source, confirmed by the third FAILED of a record.
+REWRITE_CODE = 'COMMIT_LOST_PER_SOURCE'
 OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
 PUBLISH_PERIOD_SEC = 0.05
 WAIT_SEC = 60.0
@@ -129,7 +135,8 @@ def generate_test_description():
     _admin('CREATE DATABASE ' + _case['database'])
     thresholds = os.path.join(_case['temp_dir'], 'thresholds.yaml')
     with open(thresholds, 'w') as handle:
-        handle.write(f'{CANDIDATE_CODE}:\n  per_source: true\n')
+        handle.write(f'{CANDIDATE_CODE}:\n  per_source: true\n'
+                     f'{REWRITE_CODE}:\n  per_source: true\n  confirmation_threshold: -3\n')
     parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
     proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
     proxy.accept_connections()
@@ -270,6 +277,16 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
                             (code, owner))
                 row = cur.fetchone()
                 return row[0] if row else None
+        finally:
+            conn.close()
+
+    def _last_occurred(self, code, owner):
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT last_occurred_ns FROM faults '
+                            'WHERE fault_code = %s AND owner = %s', (code, owner))
+                return cur.fetchone()[0]
         finally:
             conn.close()
 
@@ -438,6 +455,37 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         self.assertEqual(len(self._confirmed_events(HELD_CODE)), 1)
         proc_output.assertWaitFor(expected_output=_written_again(HELD_CODE),
                                   process=fault_manager_node, timeout=WAIT_SEC)
+
+    def test_4_commit_the_server_never_saw_is_written_into_its_own_record(
+            self, proc_output, fault_manager_node):
+        code = REWRITE_CODE
+        for source in (CANDIDATE_SOURCE, OTHER_SOURCE):
+            self._accepted_once(self._failed_report(code, source=source))
+            self.assertEqual(self._direct_status(code, source), 'PREFAILED')
+        before = self._last_occurred(code, CANDIDATE_SOURCE)
+        response = self._cut_report(code, CUT_BEFORE_COMMIT, source=CANDIDATE_SOURCE)
+        self.assertFalse(response.accepted)
+        self.assertEqual(self._last_occurred(code, CANDIDATE_SOURCE), before,
+                         'the server committed a report whose COMMIT it never saw')
+
+        self._accepted_once(self._failed_report(SIGN_CODE, Fault.SEVERITY_CRITICAL))
+        proc_output.assertWaitFor(expected_output=_written_again(code),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
+        # Written again with its own time, into some record of the code.
+        self._poll(lambda: (self._last_occurred(code, CANDIDATE_SOURCE) != before
+                            or self._direct_status(code) is not None),
+                   f'the report of {code} to be written again')
+        # Two FAILED of A are stored: still PREFAILED.
+        self.assertEqual(self._direct_status(code, CANDIDATE_SOURCE), 'PREFAILED',
+                         'the report the server did not commit was not stored exactly once')
+        self.assertEqual(self._direct_status(code, OTHER_SOURCE), 'PREFAILED')
+        self.assertIsNone(self._direct_status(code), 'the report was written into a shared record')
+
+        # The third FAILED of A confirms it.
+        self._accepted_once(self._failed_report(code, source=CANDIDATE_SOURCE))
+        self.assertEqual(self._direct_status(code, CANDIDATE_SOURCE), 'CONFIRMED')
+        self.assertEqual(self._direct_status(code, OTHER_SOURCE), 'PREFAILED')
+        self.assertIsNone(self._direct_status(code))
 
 
 @launch_testing.post_shutdown_test()

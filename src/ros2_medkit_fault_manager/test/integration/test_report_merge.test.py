@@ -17,12 +17,15 @@
 A resend merges into the same client's newest request; a report keeps its arrival time.
 
 While the test holds the write lock, a request merges only into the same client's newest
-request of its code, when it is identical to it and no ClearFault of the code came after
+request of its record, when it is identical to it and no ClearFault of the code came after
 it. With confirmation_threshold -3, a resend counted as a new event confirms the fault.
-Requests of two clients never merge, a FAILED after the client's PASSED is a new event, and
-so is a resend after a ClearFault, also when the report before the clear still waits in the
-queue. A PASSED of another client behind a waiting FAILED of its code is written after it. A
-report that waits for the lock keeps the time it arrived as its event time.
+Requests of two clients never merge, and neither do the requests of one client for two
+records of a per_source code. A FAILED after the client's PASSED is a new event, and so is a
+resend after a ClearFault, also when the report before the clear still waits in the queue or
+the clear is of another record of the code. A ClearFault without a source of a code with two
+active records is refused at once. A PASSED of another client behind a waiting FAILED of its
+code is written after it. A report that waits for the lock keeps the time it arrived as its
+event time.
 """
 
 import os
@@ -55,6 +58,13 @@ REPORT_AGAIN_CODE = 'MERGE_REPORT_AGAIN'
 TWO_CLIENTS_CODE = 'MERGE_TWO_CLIENTS'
 # Confirms on one FAILED and heals on one PASSED.
 PASSED_BEHIND_CODE = 'MERGE_PASSED_BEHIND_FAILED'
+# per_source: each source has its own record of these codes.
+INTERLEAVED_CODE = 'MERGE_SOURCES_INTERLEAVED'
+CLEAR_OTHER_CODE = 'MERGE_CLEAR_OF_OTHER_RECORD'
+SOURCE_A = '/merge_record_a'
+SOURCE_B = '/merge_record_b'
+# Requests of one record, sent while the lock is held.
+SENDS_PER_RECORD = 3
 # Longer than any lock in this test: a clear waits for the release instead of failing.
 CLEAR_TIMEOUT_SEC = 30.0
 SENDS_PER_SOURCE = 5
@@ -93,7 +103,11 @@ def generate_test_description():
                 f'{PASSED_BEHIND_CODE}:\n'
                 '  confirmation_threshold: -1\n'
                 '  healing_enabled: true\n'
-                '  healing_threshold: 0\n')
+                '  healing_threshold: 0\n'
+                f'{INTERLEAVED_CODE}:\n'
+                '  per_source: true\n'
+                f'{CLEAR_OTHER_CODE}:\n'
+                '  per_source: true\n')
     fault_manager_node = launch_ros.actions.Node(
         package='ros2_medkit_fault_manager',
         executable='fault_manager_node',
@@ -148,9 +162,10 @@ class TestReportMerge(unittest.TestCase):
         cls.node.destroy_node()
         rclpy.shutdown()
 
-    def _fault(self, code):
+    def _fault(self, code, source_id=''):
         request = GetFault.Request()
         request.fault_code = code
+        request.source_id = source_id
         response = call(self.node, self.get_client, request)
         self.assertIsNotNone(response, f'GetFault {code} got no answer')
         self.assertTrue(response.success, f'{code}: {response.error_message}')
@@ -202,6 +217,102 @@ class TestReportMerge(unittest.TestCase):
         self.assertEqual(sorted(fault.reporting_sources), ['/merge_source_a', '/merge_source_b'])
         self.assertEqual(fault.occurrence_count, 1,
                          'the fault is not in its first occurrence')
+
+    def _spin_until(self, predicate):
+        deadline = time.monotonic() + DEADLINE_SEC
+        while time.monotonic() < deadline and not predicate():
+            rclpy.spin_once(self.node, timeout_sec=0.05)
+        return predicate()
+
+    def test_resends_of_one_client_for_two_records_merge_per_record(
+            self, proc_output, fault_manager_node):
+        code = INTERLEAVED_CODE
+        marker = 'MERGE_SOURCES_MARKER'
+
+        def count(pattern):
+            return count_lines(proc_output, fault_manager_node, pattern)
+
+        before = count(STORAGE_UNAVAILABLE)
+        latest = {}
+        lock = WriteLock(_db_path())
+        try:
+            for send in range(SENDS_PER_RECORD):
+                for source in (SOURCE_A, SOURCE_B):
+                    latest[source] = self.report_client.call_async(
+                        failed_request(code, source_id=source))
+                    if not send and source == SOURCE_A:
+                        # The first report holds the writer in its retry; the rest wait behind.
+                        self.assertTrue(
+                            self._spin_until(lambda: count(STORAGE_UNAVAILABLE) > before),
+                            'the fault manager never logged that the storage refuses writes')
+            # One client's requests reach the writer in order: the marker comes after all of them.
+            queued = count(_queued(marker))
+            latest[marker] = self.report_client.call_async(failed_request(marker))
+            self.assertTrue(self._spin_until(lambda: count(_queued(marker)) > queued),
+                            'the marker never reached the writer')
+        finally:
+            lock.release()
+        self.assertTrue(self._spin_until(lambda: all(f.done() for f in latest.values())),
+                        'a latest request got no answer after the release')
+        for name, future in latest.items():
+            self.assertTrue(future.result().accepted, f'the latest request of {name} was refused')
+        for source in (SOURCE_A, SOURCE_B):
+            self.assertEqual(self._fault(code, source).status, Fault.STATUS_PREFAILED,
+                             f'the resends of {source} counted as new events')
+
+    def test_resend_across_a_clear_of_another_record_counts_again(
+            self, proc_output, fault_manager_node):
+        code = CLEAR_OTHER_CODE
+
+        def count(pattern):
+            return count_lines(proc_output, fault_manager_node, pattern)
+
+        # Each request is answered before the next one is sent: none of them merges.
+        for _ in range(-CONFIRMATION_THRESHOLD):
+            response = call(self.node, self.report_client,
+                            failed_request(code, source_id=SOURCE_A))
+            self.assertTrue(response is not None and response.accepted, 'a report of A failed')
+        response = call(self.node, self.report_client, failed_request(code, source_id=SOURCE_B))
+        self.assertTrue(response is not None and response.accepted, 'the report of B failed')
+        self.assertEqual(self._fault(code, SOURCE_A).status, Fault.STATUS_CONFIRMED)
+        self.assertEqual(self._fault(code, SOURCE_B).status, Fault.STATUS_PREFAILED)
+
+        unscoped = call(self.node, self.clear_client, ClearFault.Request(fault_code=code))
+        self.assertIsNotNone(unscoped, 'the clear without a source got no answer')
+        self.assertFalse(unscoped.success, 'a clear without a source picked one of two records')
+        self.assertIn('ambiguous', unscoped.message)
+        self.assertEqual(self._fault(code, SOURCE_A).status, Fault.STATUS_CONFIRMED)
+        self.assertEqual(self._fault(code, SOURCE_B).status, Fault.STATUS_PREFAILED)
+
+        reporter = Reporter(self.node, self.report_client, resend_after_sec=DEADLINE_SEC)
+        before = count(STORAGE_UNAVAILABLE)
+        lock = WriteLock(_db_path())
+        try:
+            reporter.send(failed_request(code, source_id=SOURCE_B))
+            self._wait_outage(reporter, proc_output, fault_manager_node, before)
+            clears = count(_clear_queued(code))
+            clear_future = self.clear_client.call_async(
+                ClearFault.Request(fault_code=code, source_id=SOURCE_A))
+            self.assertTrue(
+                reporter.spin_until(lambda: count(_clear_queued(code)) > clears, DEADLINE_SEC),
+                'the clear never reached the writer')
+            queued = count(_queued(code))
+            reporter.send(failed_request(code, source_id=SOURCE_B))
+            self.assertTrue(
+                reporter.spin_until(lambda: count(_queued(code)) > queued, DEADLINE_SEC),
+                'the resend after the clear merged into the report before it')
+        finally:
+            lock.release()
+        self.assertTrue(
+            reporter.spin_until(
+                lambda: reporter.latest_answer(code) is not None and clear_future.done(),
+                DEADLINE_SEC),
+            'the latest request or the clear got no answer after the release')
+        self.assertIs(reporter.latest_answer(code), True, 'the latest request was refused')
+        self.assertTrue(clear_future.result().success, clear_future.result().message)
+        self.assertEqual(self._fault(code, SOURCE_A).status, Fault.STATUS_CLEARED)
+        self.assertEqual(self._fault(code, SOURCE_B).status, Fault.STATUS_CONFIRMED,
+                         'the resend across the clear of A merged into the report before it')
 
     def test_identical_reports_of_two_clients_count_twice(self, proc_output, fault_manager_node):
         code = TWO_CLIENTS_CODE
