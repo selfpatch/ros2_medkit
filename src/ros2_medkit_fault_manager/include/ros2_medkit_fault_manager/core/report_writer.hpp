@@ -21,6 +21,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <variant>
@@ -106,8 +107,9 @@ class ReportWriter {
   /// The caller has run @p count answers it took.
   void answers_sent(size_t count);
 
-  /// True when a report into the record @p id is queued, being written, or answered with its answer not
-  /// yet taken, or when a clear of its code is queued: a clear names its record only when it runs.
+  /// True from the arrival of a report into the record @p id until its answer is taken (queued, being written or
+  /// waiting for a retry, answered), and from the arrival of a clear of its code until it is answered: a clear
+  /// names its record only when it runs.
   bool has_job(const FaultId & id) const;
 
   /// Finishes the write in progress, then ends the thread. Its answers stay for take_answers(). A batch
@@ -193,6 +195,8 @@ class ReportWriter {
   /// Written reports whose answers wait for take_answers().
   std::vector<ReportJob> answered_reports_;
   std::vector<std::function<void()>> answered_clears_;
+  /// The code of the clear being written, also while it waits for a retry.
+  std::optional<std::string> writing_clear_;
   /// Answers taken and not yet sent.
   size_t answers_out_{0};
   size_t waiting_reports_{0};

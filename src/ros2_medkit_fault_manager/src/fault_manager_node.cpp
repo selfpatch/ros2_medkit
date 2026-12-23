@@ -2711,52 +2711,35 @@ void FaultManagerNode::handle_delete_rosbag(
     return;
   }
 
-  const auto decision = rosbag_retention_->decide_delete(recording_id, request->scope_fault_codes);
-  switch (decision.result) {
-    case core::DeleteDecision::Result::kDelete:
+  RCLCPP_DEBUG(get_logger(), "DeleteRosbag of '%s' requested", recording_id.c_str());
+  core::RosbagDeleteResult result;
+  {
+    // One attempt per storage call: the core mutex is held for the whole delete and fault writes wait on it.
+    SingleAttemptWrites one_attempt;
+    result = core_->delete_rosbag(*rosbag_retention_, recording_id, request->scope_fault_codes, wall_clock_.now_ns(),
+                                  [this](const FaultId & id) {
+                                    return writer_->has_job(id);
+                                  });
+  }
+  switch (result.result) {
+    case core::RosbagDeleteResult::Result::kDeleted:
       break;
-    case core::DeleteDecision::Result::kNotFound:
+    case core::RosbagDeleteResult::Result::kNotFound:
       refuse("not_found", "No recording: " + recording_id);
       return;
-    case core::DeleteDecision::Result::kFaultActive:
+    case core::RosbagDeleteResult::Result::kFaultActive:
       refuse("fault_active", "A fault linked to recording " + recording_id + " is active");
-      response->active_fault_codes = decision.active_fault_codes;
+      response->active_fault_codes = result.active_fault_codes;
       return;
-    case core::DeleteDecision::Result::kStorageUnavailable:
-      refuse("storage_unavailable", "Recording " + recording_id +
-                                        " cannot be deleted now: its rows or faults could not be read, or its "
-                                        "storage path is unavailable");
-      return;
-  }
-
-  // Written before the rows go: the event records the decision.
-  try {
-    core_->record_rosbag_deleted(recording_id, decision.fault_ids, wall_clock_.now_ns());
-  } catch (const std::exception & e) {
-    refuse("storage_unavailable", "The audit log could not record the delete of " + recording_id + ": " + e.what());
-    return;
-  }
-
-  auto outcome = rosbag_retention_->delete_recording(decision.rows);
-  switch (outcome.result) {
-    case core::DeleteOutcome::Result::kDeleted:
-      break;
-    case core::DeleteOutcome::Result::kNotFound:
-      refuse("not_found", "No recording: " + recording_id);
-      return;
-    case core::DeleteOutcome::Result::kStorageUnavailable:
-      refuse("storage_unavailable", "The rows of recording " + recording_id + " could not be removed");
-      return;
-    case core::DeleteOutcome::Result::kInDoubt:
-      refuse("storage_unavailable",
-             "Recording " + recording_id + " kept: the commit outcome is unknown for the removal of its rows");
+    case core::RosbagDeleteResult::Result::kStorageUnavailable:
+      refuse("storage_unavailable", result.message);
       return;
   }
   // The callback does not wait for the removal: this is the node's only executor.
-  retention_worker_->post_removals("delete", std::move(outcome.unlink_paths));
+  retention_worker_->post_removals("delete", std::move(result.unlink_paths));
   response->success = true;
   RCLCPP_INFO(get_logger(), "Recording '%s' deleted on request, %zu linked fault(s)", recording_id.c_str(),
-              decision.fault_codes.size());
+              result.fault_codes.size());
 }
 
 void FaultManagerNode::handle_list_faults_for_entity(

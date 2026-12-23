@@ -162,7 +162,7 @@ bool ReportWriter::has_job(const FaultId & id) const {
       return true;
     }
   }
-  return std::any_of(in_flight_.begin(), in_flight_.end(), of_record) ||
+  return writing_clear_ == id.fault_code || std::any_of(in_flight_.begin(), in_flight_.end(), of_record) ||
          std::any_of(answered_reports_.begin(), answered_reports_.end(), of_record);
 }
 
@@ -255,7 +255,9 @@ void ReportWriter::run() {
     } else if (auto * clear = std::get_if<ClearJob>(&pending_.front())) {
       ClearJob job = std::move(*clear);
       pending_.pop_front();
+      writing_clear_ = job.code;
       write_clear(job, lock);
+      writing_clear_.reset();
     } else {
       const int64_t wall_now_ns = std::get<TickJob>(pending_.front()).wall_now_ns;
       pending_.pop_front();

@@ -533,7 +533,7 @@ callback is wrapped with ``guarded_parameters``, which logs the exception and re
 ``successful=false`` and the reason. So a storage error never leaves an executor callback or the
 writer thread, and the process keeps serving. ``AuditFailClosedError``, thrown when
 ``audit_log.fail_closed`` is set and an audit append fails, passes the wrappers and the writer and
-ends the process. ``record_rosbag_deleted`` rethrows the append failure itself, and ``DeleteRosbag``
+ends the process. ``record_rosbag_deleted_locked`` rethrows the append failure itself, and ``DeleteRosbag``
 answers it as a refused delete. The capture pool, the rosbag store thread and the retention worker
 catch every exception in their own loops.
 
@@ -1225,31 +1225,40 @@ oldest-first store stays over it with such bytes, its WARN names them instead of
 recording alone exceeds it.
 
 **A client delete.** ``FaultManagerNode::handle_delete_rosbag`` (``~/delete_rosbag``,
-``DeleteRosbag.srv``) runs three steps on the executor:
+``DeleteRosbag.srv``) opens ``SingleAttemptWrites`` and calls ``FaultManagerCore::delete_rosbag``,
+which runs three steps under one hold of the core mutex:
 
 1. ``decide_delete`` under the retention mutex reads the recording's rows and each linked fault once:
    ``kNotFound`` when no row has the id or none of ``scope_fault_codes`` is still linked (a clear or
    a sweep may have removed the only link the gateway's scope rests on), ``kStorageUnavailable`` when
    a read fails, a linked fault is not stored (no path deletes a fault record, so only a failed read
    gets there) or the recording is protected, ``kFaultActive`` with those codes when a linked
-   fault is neither CLEARED nor HEALED, else ``kDelete`` with the rows and the linked codes.
-2. ``FaultManagerCore::record_rosbag_deleted`` under the core mutex reads each linked fault and
+   fault is neither CLEARED nor HEALED, else ``kDelete`` with the rows and the linked codes. A
+   ``kDelete`` is refused with ``storage_unavailable`` while a linked record has a write of unknown commit
+   outcome in the core (``queued_write_of_locked``: the server may still apply it) or the writer holds
+   a report into it or a clear of its code (``ReportWriter::has_job``, passed in as a predicate; lock order
+   core, then writer, which the writer never takes the other way: it releases its mutex before each core call).
+2. ``FaultManagerCore::record_rosbag_deleted_locked`` reads each linked fault and
    appends one ``rosbag_deleted`` event per record with ``FaultAuditLog::append_all``, in one
    transaction. The event is written before the rows go: it records the decision. A failed fault
    read, or with ``audit_log.fail_closed`` a failed append, answers ``storage_unavailable`` and
    nothing is deleted. Without ``fail_closed`` a failed append is logged and counted as a dropped
    write, and the delete goes on.
 3. ``delete_recording`` under the retention mutex removes, in one change set, the decided rows still
-   stored (``kNotFound`` when none is left), and the node posts the freed directory to the retention
+   stored (``kNotFound`` when none is left). After the core call the node posts the freed directory to the retention
    worker with ``RemovalReason::kClientDelete``, logged ``Recording removed: <recording_id>
    (DELETE)``. ``RosbagCommitInDoubt`` answers ``storage_unavailable`` and posts nothing, so the
    directory stays, as on every other removal path.
 
 The audit cannot run inside a hold of the retention mutex: the lock order is core mutex, retention
 mutex, storage. No linked fault changes status between steps 1 and 3, because every status change
-runs on the same single-threaded executor. The retention worker may remove rows meanwhile, which
-step 3 handles. The callback does not wait for the directory: the removal runs on the worker after
-the answer. ``ListRosbags`` fills ``deletable`` per row from ``recording_list_facts``.
+takes the core mutex: reports, clears and ticks on the writer thread, and status actions through
+``run_status_action``, which refuses (``StorageUnavailableError``) while the code has a write of
+unknown commit outcome. The retention worker may remove rows meanwhile, which step 3 handles. Fault
+writes wait for the hold: one rows read and one fault read per linked code, the audit append (the
+audit log's 5000 ms busy timeout, plus one fault read per code), and one row transaction, each one
+attempt (PostgreSQL: 200 ms per lock and 2 s per statement). The callback does not wait for the
+directory: the removal runs on the worker after the answer. ``ListRosbags`` fills ``deletable`` per row from ``recording_list_facts``.
 
 The node publishes the mode and the policy once, with ``RosbagRetention::set_policy``, after it builds
 the retention and before capture starts. Each decision loads that snapshot once with ``std::atomic_load``

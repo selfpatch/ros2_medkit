@@ -352,6 +352,10 @@ endif()
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py
       TIMEOUT 300 LABELS "integration")
 
+    # DeleteRosbag refuses a recording while a report of its linked fault waits on a row the test holds.
+    medkit_add_launch_test(test_rosbag_delete_pg test/integration/test_rosbag_delete_pg.test.py
+      TIMEOUT 300 LABELS "integration")
+
     # A full capture queue decides its drop without reading the queued faults, at any queue depth.
     medkit_add_launch_test(test_capture_queue_priority_pg test/integration/test_capture_queue_priority_pg.test.py
       TIMEOUT 300 LABELS "integration")
