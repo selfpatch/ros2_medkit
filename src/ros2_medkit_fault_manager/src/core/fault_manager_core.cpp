@@ -876,7 +876,7 @@ void FaultManagerCore::announce_report(const CommittedReport & committed, const 
       capture_on_confirm(id, fault_after->severity);
     }
     // A heal that deletes the recordings lifts the cooldown as a clear does, or the next episode records nothing.
-    if (just_healed && hooks_.on_healed(id)) {
+    if (just_healed && hooks_.on_healed(id, fault_after->severity)) {
       last_capture_times_.erase(id);
     }
 
@@ -1259,7 +1259,7 @@ std::string FaultManagerCore::clear_symptoms(const FaultId & root, const std::ve
     logf(log_, LogLevel::kDebug, logger, "Auto-cleared symptom: %s (root cause: %s)", symptom_code.c_str(),
          root.fault_code.c_str());
     // Also cleanup rosbag for auto-cleared records
-    hooks_.on_cleared(symptom_id);
+    hooks_.on_cleared(symptom_id, symptom ? symptom->severity : uint8_t{0});
     cleared_codes.push_back(symptom_code);
     if (cleared_ids) {
       cleared_ids->push_back(symptom_id);
@@ -1301,7 +1301,7 @@ void FaultManagerCore::announce_clear(const FaultId & id, const std::optional<fd
        id.owner.c_str(), auto_cleared_codes.size());
 
   // Cleanup rosbag for the cleared record (auto_cleanup handled inside RosbagCapture)
-  hooks_.on_cleared(id);
+  hooks_.on_cleared(id, fault ? fault->severity : uint8_t{0});
 
   // The clear changes only the status of the record.
   if (fault) {

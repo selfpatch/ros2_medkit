@@ -153,14 +153,16 @@ class RosbagCapture {
   /// its rows; the directories no other fault names are removed on the retention worker. Only when
   /// it deleted, a fault cleared during its burst's post-roll is dropped from the in-flight
   /// recording state and never gets a row. Runs under the core mutex.
-  /// @param fault_code The fault code that was cleared
-  void on_fault_cleared(const FaultId & id);
+  /// @param id The record that was cleared
+  /// @param severity The severity the clear's own transaction read, 0 when it read no fault
+  void on_fault_cleared(const FaultId & id, uint8_t severity);
 
   /// Called when a fault heals - as on_fault_cleared(), with
   /// core::RosbagRetention::on_fault_healed().
-  /// @param fault_code The fault code that healed
+  /// @param id The record that healed
+  /// @param severity The severity the report's own transaction read
   /// @return true when the heal deletes the fault's recordings, also when the removal failed
-  bool on_fault_healed(const FaultId & id);
+  bool on_fault_healed(const FaultId & id, uint8_t severity);
 
   /// One pass of the free-space floor (min_free_disk_mb). Runs only on the retention worker thread,
   /// so one pass runs at a time. While the measured free space is below the floor, it takes one

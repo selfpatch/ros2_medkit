@@ -816,7 +816,7 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   }
 }
 
-void RosbagCapture::on_fault_cleared(const FaultId & id) {
+void RosbagCapture::on_fault_cleared(const FaultId & id, uint8_t severity) {
   const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     return;
@@ -827,7 +827,7 @@ void RosbagCapture::on_fault_cleared(const FaultId & id) {
   // go on the retention worker: one line per removed recording, then one line for the fault once all
   // of them are gone.
   try {
-    auto removal = retention_->on_fault_cleared(id);
+    auto removal = retention_->on_fault_cleared(id, severity);
     if (!removal.deletes) {
       RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' cleared; keeping its recordings", fault_code.c_str());
       return;
@@ -860,7 +860,7 @@ void RosbagCapture::on_fault_cleared(const FaultId & id) {
   }
 }
 
-bool RosbagCapture::on_fault_healed(const FaultId & id) {
+bool RosbagCapture::on_fault_healed(const FaultId & id, uint8_t severity) {
   const std::string & fault_code = id.fault_code;
   if (!config_.enabled) {
     return false;
@@ -869,7 +869,7 @@ bool RosbagCapture::on_fault_healed(const FaultId & id) {
   // Called from the report service under the core mutex: no throw, and the directories go on the worker.
   // The retention makes the only decision of this heal.
   try {
-    auto removal = retention_->on_fault_healed(id);
+    auto removal = retention_->on_fault_healed(id, severity);
     if (!removal.deletes) {
       RCLCPP_DEBUG(node_->get_logger(), "Fault '%s' healed; keeping its recordings", fault_code.c_str());
       return false;
@@ -899,7 +899,7 @@ bool RosbagCapture::on_fault_healed(const FaultId & id) {
   } catch (const std::exception & e) {
     RCLCPP_WARN(node_->get_logger(), "Heal cleanup of the recordings of fault '%s' failed: %s", fault_code.c_str(),
                 e.what());
-    // The retention catches a failed decision itself, so a throw comes after the decision to delete.
+    // The decision makes no storage call, so a throw comes after the decision to delete.
     return true;
   }
 }

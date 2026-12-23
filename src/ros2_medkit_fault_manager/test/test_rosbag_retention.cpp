@@ -373,7 +373,7 @@ TEST_F(RosbagRetentionStore, ClearBlocksWhileTheStoreChecks) {
   // The read returned "not cleared". The clear marks the fault first, as the core does.
   ASSERT_TRUE(storage.clear_fault(FaultId{"CLEAR_RACE", kSharedOwner}));
   cleared = std::async(std::launch::async, [&retention]() {
-    return retention.on_fault_cleared(FaultId{"CLEAR_RACE", kSharedOwner});
+    return retention.on_fault_cleared(FaultId{"CLEAR_RACE", kSharedOwner}, kSeverityError);
   });
   // Bounded negative wait: a clear blocked on the retention mutex gives no sign of it, so the
   // test can only see that it has not returned within the window.
@@ -521,7 +521,7 @@ TEST_F(RosbagRetentionStore, AutoCleanupCountsRemovedRows) {
   seed_rosbag_rows(storage, {shared});
   RosbagRetention retention(storage, limits(1), test_log_sink(), kLogger);
 
-  const auto removal = retention.on_fault_cleared(FaultId{"CLEARED", kSharedOwner});
+  const auto removal = retention.on_fault_cleared(FaultId{"CLEARED", kSharedOwner}, 0);
   EXPECT_EQ(removal.removed_rows, 2u);
   expect_unlinkable(removal.unlink_paths);
   EXPECT_EQ(paths_of(removal.unlink_paths), std::vector<std::string>{own.file_path})
@@ -529,7 +529,7 @@ TEST_F(RosbagRetentionStore, AutoCleanupCountsRemovedRows) {
   EXPECT_TRUE(storage.get_rosbag_files(FaultId{"CLEARED", kSharedOwner}).empty());
   EXPECT_EQ(storage.get_rosbag_files(FaultId{"SIBLING", kSharedOwner}).size(), 1u);
 
-  const auto none = retention.on_fault_cleared(FaultId{"NEVER_RECORDED", kSharedOwner});
+  const auto none = retention.on_fault_cleared(FaultId{"NEVER_RECORDED", kSharedOwner}, 0);
   EXPECT_EQ(none.removed_rows, 0u);
   EXPECT_TRUE(none.unlink_paths.empty());
 }
@@ -833,7 +833,7 @@ TEST_F(RosbagRetentionStore, FloorStepEndsWhenItsOwnRecordingIsGone) {
   ASSERT_TRUE(parsed.errors.empty());
   retention.set_policy(RetentionMode::kConfigured, std::make_shared<const RetentionPolicy>(std::move(*parsed.policy)));
   // The clear removes the rows on its own thread; the directory goes later, behind the pass.
-  ASSERT_TRUE(retention.on_fault_cleared(FaultId{"OWN_CODE", kSharedOwner}).deletes);
+  ASSERT_TRUE(retention.on_fault_cleared(FaultId{"OWN_CODE", kSharedOwner}, kSeverityError).deletes);
   sink.lines.clear();
 
   SpaceScope scope;

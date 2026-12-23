@@ -35,9 +35,9 @@ class RosCaptureHooks : public core::CaptureHooks {
   using ConfirmedFn = std::function<void(const FaultId &, std::chrono::steady_clock::time_point)>;
   using ClearCommittedFn =
       std::function<void(const FaultId &, const std::vector<FaultId> &, std::chrono::steady_clock::time_point)>;
-  using HealFn = std::function<bool(const FaultId &)>;
+  using HealFn = std::function<bool(const FaultId &, uint8_t)>;
 
-  RosCaptureHooks(CaptureFn capture_now, RecordFn on_prefailed, RecordFn on_cleared, ConfirmedFn on_confirmed,
+  RosCaptureHooks(CaptureFn capture_now, RecordFn on_prefailed, SeverityFn on_cleared, ConfirmedFn on_confirmed,
                   RecordFn on_confirm_candidate, ClearCommittedFn on_clear_committed, HealFn on_healed,
                   SeverityFn on_severity_changed)
     : capture_now_(std::move(capture_now))
@@ -59,8 +59,8 @@ class RosCaptureHooks : public core::CaptureHooks {
   void on_prefailed(const FaultId & id) override {
     on_prefailed_(id);
   }
-  void on_cleared(const FaultId & id) override {
-    on_cleared_(id);
+  void on_cleared(const FaultId & id, uint8_t severity) override {
+    on_cleared_(id, severity);
   }
   void on_confirmed(const FaultId & id, std::chrono::steady_clock::time_point committed_at) override {
     on_confirmed_(id, committed_at);
@@ -72,14 +72,14 @@ class RosCaptureHooks : public core::CaptureHooks {
                           std::chrono::steady_clock::time_point cleared_at) override {
     on_clear_committed_(id, auto_cleared, cleared_at);
   }
-  bool on_healed(const FaultId & id) override {
-    return on_healed_(id);
+  bool on_healed(const FaultId & id, uint8_t severity) override {
+    return on_healed_(id, severity);
   }
 
  private:
   CaptureFn capture_now_;
   RecordFn on_prefailed_;
-  RecordFn on_cleared_;
+  SeverityFn on_cleared_;
   ConfirmedFn on_confirmed_;
   RecordFn on_confirm_candidate_;
   ClearCommittedFn on_clear_committed_;

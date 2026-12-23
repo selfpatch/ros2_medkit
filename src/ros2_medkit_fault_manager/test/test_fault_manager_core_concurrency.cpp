@@ -72,7 +72,7 @@ class NoCaptureHooks : public core::CaptureHooks {
   }
   void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/, uint8_t /*severity*/) override {
   }
 };
 
@@ -235,7 +235,7 @@ class EvictingHooks : public core::CaptureHooks {
   }
   void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/, uint8_t /*severity*/) override {
   }
   std::map<std::string, int> calls;
   /// The record each code was captured as, so the eviction names the core's own ids.

@@ -376,9 +376,9 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
           rosbag_capture_->on_fault_prefailed(id);
         }
       },
-      [this](const FaultId & id) {
+      [this](const FaultId & id, uint8_t severity) {
         if (rosbag_capture_) {
-          rosbag_capture_->on_fault_cleared(id);
+          rosbag_capture_->on_fault_cleared(id, severity);
         }
       },
       // The three own-fault hooks run on the writer thread under the core mutex: they only post to the inbox.
@@ -404,8 +404,8 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
           post_to_inbox(std::move(entry));
         }
       },
-      [this](const FaultId & id) {
-        return rosbag_capture_ && rosbag_capture_->on_fault_healed(id);
+      [this](const FaultId & id, uint8_t severity) {
+        return rosbag_capture_ && rosbag_capture_->on_fault_healed(id, severity);
       },
       [this](const FaultId & id, uint8_t severity) {
         if (capture_pool_) {

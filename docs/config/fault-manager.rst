@@ -1367,12 +1367,12 @@ removes the recordings of earlier episodes of the code. Such a heal ends the fau
 ``snapshots.recapture_cooldown_sec`` as a clear does, so a fault that confirms again inside the cooldown
 is recorded again. Without ``on_healed`` the recordings and the cooldown stay.
 
-Both actions run at the status change, resolved with the fault's severity at that moment. When the
-read after a heal fails, ``on_healed`` runs at a later read in the same run, only if the fault still
-reads as the heal left it: at the next report or clear, at the next tick of the time-based
-confirmation or correlation cleanup timer, or from the timer that reads again once a second while
-such writes wait. A recording shared by a burst loses only the link of the fault that healed or was
-cleared; the directory is removed with the last link. Each removed recording is logged as
+Both actions run at the status change, resolved with the fault's severity at that moment, as the
+write read it in its own transaction: the decision makes no further storage call. A report or clear
+whose transaction loses the storage before it commits, its read included, commits nothing and waits
+to be written again with the other refused writes; the action runs at its commit. A recording
+shared by a burst loses only the link of the fault that healed or was cleared; the directory is
+removed with the last link. Each removed recording is logged as
 ``Recording removed: <id> (fault healed)`` or ``(fault cleared)``, after its directory is gone.
 
 **A recording made before a delete action never survives it.** Each fault code joins a recording when
@@ -1383,8 +1383,10 @@ is closed but not stored yet when its fault heals or is cleared with delete is n
 fault, also when the fault fails again before the store. A fault that joins after the delete action
 keeps its row, unless it is still HEALED or CLEARED with delete when the recording is stored: a
 confirmation whose capture runs only after the fault healed or was cleared with delete stores no row.
-If the removal itself fails (logged as a warning, ``Heal cleanup ... failed`` or ``Auto-cleanup ... failed``), the stored
-recordings stay until a space limit, the age limit or a later status change removes them.
+If the removal itself fails, also when the storage connection is lost right after the write
+committed (logged as a warning, ``Heal cleanup ... failed`` or ``Auto-cleanup ... failed``), the
+stored recordings stay until a space limit, the age limit or a later heal or deleting clear of the
+fault removes them. Nothing retries the removal.
 
 **Startup reclassification.** A fault that is HEALED at startup while healing is now disabled for its
 code becomes CLEARED. Its recordings are deleted only when its rule says ``on_cleared: delete``

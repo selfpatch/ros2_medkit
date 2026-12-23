@@ -348,7 +348,8 @@ endif()
     medkit_add_launch_test(test_rosbag_commit_in_doubt_pg test/integration/test_rosbag_commit_in_doubt_pg.test.py
       TIMEOUT 300 LABELS "integration")
 
-    # A heal whose read after the commit loses the connection deletes its recordings at the next report.
+    # A heal whose read in its transaction loses the connection deletes when it is written again; a connection lost
+    # right after the heal commits keeps the recordings until the next heal.
     medkit_add_launch_test(test_heal_reread_lost_pg test/integration/test_heal_reread_lost_pg.test.py
       TIMEOUT 300 LABELS "integration")
 
