@@ -4157,9 +4157,12 @@ TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheEx
   std::filesystem::create_directories(dir);
   const std::string db_path = (dir / "faults.db").string();
   const std::string ns = "/clear_time_test";
+  const std::string fm_logger = "clear_time_test.fault_manager";
 
   // Declared first: it outlives the node, whose threads log until it is destroyed.
   LogLines logs;
+  // Set before the node exists: its threads read the logger levels without a lock.
+  ASSERT_EQ(rcutils_logging_set_logger_level(fm_logger.c_str(), RCUTILS_LOG_SEVERITY_DEBUG), RCUTILS_RET_OK);
   rclcpp::NodeOptions fm_options;
   fm_options.parameter_overrides({
       rclcpp::Parameter("storage_type", "sqlite"),
@@ -4178,8 +4181,7 @@ TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheEx
   });
   fm_options.arguments({"--ros-args", "-r", "__ns:=" + ns});
   auto fault_manager = std::make_shared<FaultManagerNode>(fm_options);
-  ASSERT_EQ(rcutils_logging_set_logger_level(fault_manager->get_logger().get_name(), RCUTILS_LOG_SEVERITY_DEBUG),
-            RCUTILS_RET_OK);
+  ASSERT_EQ(std::string(fault_manager->get_logger().get_name()), fm_logger);
 
   rclcpp::NodeOptions client_options;
   client_options.arguments({"--ros-args", "-r", "__ns:=" + ns});
