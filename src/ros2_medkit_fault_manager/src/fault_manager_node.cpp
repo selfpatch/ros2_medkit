@@ -756,7 +756,7 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   // snapshots need no worker; only a recording still does.
   const bool joined = snapshot_capture_ && snapshot_capture_->admit(id) == SnapshotCapture::Admission::kJoined;
   if (joined && !rosbag_capture_) {
-    return {core::CaptureEnqueue::kAccepted, {}};
+    return {core::CaptureEnqueue::kAccepted, {}, {}};
   }
   if (joined) {
     bag_only_jobs_->add(id);
@@ -769,7 +769,7 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
   const char * policy = capture_queue_full_policy_ == QueueFullPolicy::kRejectNewest ? "reject_newest" : "drop_oldest";
   switch (outcome.result) {
     case EnqueueResult::kAccepted:
-      return {core::CaptureEnqueue::kAccepted, {}};
+      return {core::CaptureEnqueue::kAccepted, {}, {}};
     case EnqueueResult::kEvictedOldest: {
       std::vector<FaultId> evicted_joined;
       if (outcome.evicted_id) {
@@ -800,13 +800,13 @@ core::CaptureResult FaultManagerNode::enqueue_capture(const FaultId & id, uint8_
                   "(pool=%d, queue=%d, total_dropped=%llu)",
                   policy, fault_code.c_str(), static_cast<long long>(outcome.dropped_priority), capture_pool_size_,
                   capture_queue_depth_, static_cast<unsigned long long>(capture_pool_->dropped_captures()));
-      return {core::CaptureEnqueue::kDroppedNewest, {}};
+      return {core::CaptureEnqueue::kDroppedNewest, {}, {}};
     case EnqueueResult::kRejectedShuttingDown:
       if (snapshot_capture_) {
         snapshot_capture_->withdraw(id);
       }
       RCLCPP_DEBUG(get_logger(), "Capture pool shutting down; skipped capture for '%s'", id.fault_code.c_str());
-      return {core::CaptureEnqueue::kShuttingDown, {}};
+      return {core::CaptureEnqueue::kShuttingDown, {}, {}};
   }
   return {};
 }
