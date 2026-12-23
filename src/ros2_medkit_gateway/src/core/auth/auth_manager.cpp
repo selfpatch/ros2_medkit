@@ -26,9 +26,9 @@
 #include <iomanip>
 #include <limits>
 #include <random>
-#include <regex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -817,54 +817,37 @@ bool AuthManager::matches_path(const std::string & pattern, const std::string & 
     return true;
   }
 
-  // Convert pattern to regex
-  std::string regex_pattern;
-  regex_pattern.reserve(pattern.size() * 2);
-
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    char c = pattern[i];
-    if (c == '*') {
-      // Check for ** (multi-segment wildcard)
-      if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
-        regex_pattern += ".*";  // Match anything including slashes
-        ++i;                    // Skip the second *
-      } else {
-        regex_pattern += "[^/]+";  // Match any non-slash characters (single segment)
+  const size_t first = pattern.find('*');
+  if (first == std::string::npos || path.compare(0, first, pattern, 0, first) != 0) {
+    return false;
+  }
+  // reached[i]: the pattern read so far matches the first i characters of `rest`. One pass per
+  // pattern character, so no path makes the match backtrack.
+  const std::string_view rest = std::string_view(path).substr(first);
+  std::string reached(rest.size() + 1, '\0');
+  reached[0] = '\1';
+  for (size_t p = first; p < pattern.size(); ++p) {
+    if (pattern[p] != '*') {
+      for (size_t i = rest.size(); i > 0; --i) {
+        reached[i] = reached[i - 1] != '\0' && rest[i - 1] == pattern[p] ? '\1' : '\0';
+      }
+      reached[0] = '\0';
+    } else if (p + 1 < pattern.size() && pattern[p + 1] == '*') {
+      ++p;
+      for (size_t i = 1; i <= rest.size(); ++i) {
+        const bool line_end = rest[i - 1] == '\n' || rest[i - 1] == '\r';
+        reached[i] = reached[i] != '\0' || (reached[i - 1] != '\0' && !line_end) ? '\1' : '\0';
       }
     } else {
-      switch (c) {
-        case '.':
-        case '[':
-        case ']':
-        case '(':
-        case ')':
-        case '{':
-        case '}':
-        case '\\':
-        case '^':
-        case '$':
-        case '|':
-        case '?':
-        case '+':
-          regex_pattern += '\\';
-          regex_pattern += c;
-          break;
-        default:
-          regex_pattern += c;
+      bool inside = false;  // at least one character of the segment is taken
+      for (size_t i = 0; i <= rest.size(); ++i) {
+        const bool before = i > 0 && rest[i - 1] != '/' && inside;
+        inside = before || reached[i] != '\0';
+        reached[i] = before ? '\1' : '\0';
       }
     }
   }
-
-  // Anchor the pattern
-  regex_pattern = "^" + regex_pattern + "$";
-
-  try {
-    std::regex compiled(regex_pattern);
-    return std::regex_match(path, compiled);
-  } catch (const std::regex_error &) {
-    // If regex compilation fails, treat as non-match
-    return false;
-  }
+  return reached[rest.size()] != '\0';
 }
 
 tl::expected<int64_t, int64_t> AuthManager::store_refresh_token(const std::string & token_id,
