@@ -376,5 +376,37 @@ TEST_F(BulkDataStoreTest, StoreLargeFile) {
   EXPECT_EQ(read_back, payload);
 }
 
+// An upload named like one of the store's own files must not be overwritten or hidden by them.
+// @verifies REQ_INTEROP_074
+TEST_F(BulkDataStoreTest, StoreReservedFilenamesKeepsPayload) {
+  BulkDataStore store(test_dir_.string(), 0, {"calibration"});
+
+  for (const std::string name : {"descriptor.json", ".data.tmp", "Descriptor.JSON", "some/dir/descriptor.json"}) {
+    SCOPED_TRACE(name);
+    const std::string expected_name = std::filesystem::path(name).filename().string();
+    const std::string payload = "payload of " + name;
+
+    auto result = store.store("app1", "calibration", name, "application/json", payload, "kept");
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_EQ(result->name, expected_name);
+
+    auto path = store.get_file_path("app1", "calibration", result->id);
+    ASSERT_TRUE(path.has_value());
+    std::ifstream f(*path, std::ios::binary);
+    std::ostringstream read_back;
+    read_back << f.rdbuf();
+    EXPECT_EQ(read_back.str(), payload);
+
+    auto item = store.get_item("app1", "calibration", result->id);
+    ASSERT_TRUE(item.has_value());
+    EXPECT_EQ(item->name, expected_name);
+    EXPECT_EQ(item->size, payload.size());
+    EXPECT_EQ(item->description, "kept");
+
+    EXPECT_TRUE(store.remove("app1", "calibration", result->id).has_value());
+    EXPECT_FALSE(store.get_file_path("app1", "calibration", result->id).has_value());
+  }
+}
+
 }  // namespace
 }  // namespace ros2_medkit_gateway

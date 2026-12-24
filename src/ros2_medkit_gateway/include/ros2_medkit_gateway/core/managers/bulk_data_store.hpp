@@ -36,6 +36,9 @@ namespace ros2_medkit_gateway {
  *     descriptor.json    — metadata sidecar
  *     {original_filename} — payload
  *
+ * A payload named like one of the store's own files (`descriptor.json`, `.data.tmp`, in any case)
+ * is stored with a `_` prefix. The descriptor keeps the original filename.
+ *
  * Thread-safe: uses mutex for rename + descriptor write operations.
  * Large payload writes happen outside the lock.
  *
