@@ -15,7 +15,6 @@
 #include "ros2_medkit_gateway/core/managers/bulk_data_store.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cinttypes>
 #include <fstream>
@@ -30,24 +29,10 @@ namespace ros2_medkit_gateway {
 
 namespace {
 
-// Files the store itself writes into an item directory, next to the payload.
+// Files in an item directory. The client's filename is kept only in the descriptor, never used as a path.
 constexpr const char * kDescriptorFilename = "descriptor.json";
+constexpr const char * kPayloadFilename = "payload";
 constexpr const char * kTempFilename = ".data.tmp";
-
-// On-disk name of a payload. An upload named like one of the store's own files gets a prefix: it would
-// otherwise be overwritten by the descriptor, or skipped as a leftover temp file on download. The
-// descriptor keeps the original name, and downloads use that one. The comparison ignores case because
-// the storage directory can be on a case-insensitive filesystem.
-std::string payload_filename(const std::string & name) {
-  std::string lower = name;
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  if (lower == kDescriptorFilename || lower == kTempFilename) {
-    return "_" + name;
-  }
-  return name;
-}
 
 }  // namespace
 
@@ -270,7 +255,7 @@ BulkDataStore::store(const std::string & entity_id, const std::string & category
   // Step 2: Rename + write descriptor (under lock)
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto final_path = dir / payload_filename(safe_filename);
+    auto final_path = dir / kPayloadFilename;
     std::filesystem::rename(tmp_path, final_path, ec);
     if (ec) {
       // Fallback: try copy + remove (cross-device rename)
@@ -373,7 +358,7 @@ std::optional<std::string> BulkDataStore::get_file_path(const std::string & enti
     return std::nullopt;
   }
 
-  // Find the payload file (not one of the store's own files)
+  // Items stored by older versions have the original filename on disk, so take any file that is not the store's own
   for (const auto & entry : std::filesystem::directory_iterator(dir)) {
     if (entry.is_regular_file()) {
       auto fname = entry.path().filename().string();
