@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -184,7 +185,8 @@ class SSEFaultHandlerTest : public ::testing::Test {
 
     publisher_node_ = std::make_shared<rclcpp::Node>("test_sse_fault_handler_publisher_" + std::to_string(test_id));
     fault_events_topic_ = ros2_medkit_gateway::build_fault_manager_events_topic(node_.get());
-    publisher_ = publisher_node_->create_publisher<FaultEvent>(fault_events_topic_, rclcpp::QoS(100).reliable());
+    publisher_ = publisher_node_->create_publisher<FaultEvent>(fault_events_topic_,
+                                                               rclcpp::QoS(100).reliable().transient_local());
 
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
     executor_->add_node(node_);
@@ -1667,4 +1669,103 @@ TEST_F(SSEFaultHandlerTest, TwoHandlersShareOneSource) {
   EXPECT_TRUE(spin_until([&] {
     return handler_->events_received() > after_reset;
   })) << "first handler stopped receiving once the second was destroyed";
+}
+
+TEST_F(SSEFaultHandlerTest, TransientLocalReplaysEventsPublishedBeforeGatewayStarts) {
+  const int late_id = test_counter_++;
+  const std::string late_ns = "late_join_sse_" + std::to_string(late_id);
+  const std::string topic = "/" + late_ns + "/fault_manager/events";
+
+  auto pub_node = std::make_shared<rclcpp::Node>("test_sse_late_join_pub_" + std::to_string(late_id));
+  auto pub = pub_node->create_publisher<FaultEvent>(topic, rclcpp::QoS(100).reliable().transient_local());
+
+  // Publish before the gateway node or its SSE handler exists.
+  pub->publish(make_fault_event(FaultEvent::EVENT_CONFIRMED, "DOWNTIME_EVENT", 42));
+
+  auto options = rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(false).parameter_overrides({
+      {"server.port", 0},
+      {"fault_manager.namespace", late_ns},
+  });
+  auto late_node = std::make_shared<GatewayNode>(options);
+  late_node->stop_discovery_refresh_for_testing();
+
+  CorsConfig cors_config;
+  AuthConfig auth_config;
+  TlsConfig tls_config;
+  auto late_ctx = std::make_unique<HandlerContext>(*late_node, cors_config, auth_config, tls_config, nullptr);
+  auto late_tracker = std::make_shared<SSEClientTracker>(4);
+  auto late_handler = std::make_unique<SSEFaultHandler>(*late_ctx, late_tracker);
+
+  rclcpp::executors::SingleThreadedExecutor local_exec;
+  local_exec.add_node(pub_node);
+  local_exec.add_node(late_node);
+
+  const bool received = medkit_test::wait_until(
+      [&]() {
+        local_exec.spin_some();
+        return late_handler->events_received() >= 1u;
+      },
+      std::chrono::milliseconds(5000));
+  ASSERT_TRUE(received) << "gateway SSE handler did not receive transient_local event published before start";
+
+  std::string output;
+  {
+    auto req = make_stream_request("127.0.0.1");
+    httplib::Response res;
+    late_handler->handle_stream(req, res);
+    output = read_stream_once(res, 1);
+    release_stream(res);
+  }
+
+  EXPECT_NE(output.find("DOWNTIME_EVENT"), std::string::npos) << output;
+
+  local_exec.cancel();
+  late_handler.reset();
+  late_ctx.reset();
+  late_node.reset();
+  pub.reset();
+  pub_node.reset();
+}
+
+TEST_F(SSEFaultHandlerTest, TransientLocalDeliversEarlyEventFromReplacedPublisher) {
+  enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_REPLACE", 10));
+  ASSERT_EQ(handler_->events_received(), 1u);
+
+  // Replace the publisher node on the same topic while the gateway handler stays alive.
+  executor_->remove_node(publisher_node_);
+  publisher_.reset();
+  publisher_node_.reset();
+
+  auto restarted_pub_node = std::make_shared<rclcpp::Node>("test_sse_restarted_pub_" + std::to_string(test_counter_++));
+  auto restarted_pub = restarted_pub_node->create_publisher<FaultEvent>(fault_events_topic_,
+                                                                        rclcpp::QoS(100).reliable().transient_local());
+
+  // Publish before adding the new node to the executor or spinning, so delivery
+  // depends on transient_local replay once the subscription matches.
+  restarted_pub->publish(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER_REPLACE", 11));
+
+  executor_->add_node(restarted_pub_node);
+  const bool received = medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        return handler_->events_received() >= 2u;
+      },
+      std::chrono::milliseconds(5000));
+  ASSERT_TRUE(received) << "live SSE handler did not receive early event from replaced publisher";
+
+  std::string output;
+  {
+    auto req = make_stream_request("127.0.0.1");
+    httplib::Response res;
+    handler_->handle_stream(req, res);
+    output = read_stream_once(res, 2);
+    release_stream(res);
+  }
+
+  EXPECT_NE(output.find("BEFORE_REPLACE"), std::string::npos) << output;
+  EXPECT_NE(output.find("AFTER_REPLACE"), std::string::npos) << output;
+
+  executor_->remove_node(restarted_pub_node);
+  restarted_pub.reset();
+  restarted_pub_node.reset();
 }

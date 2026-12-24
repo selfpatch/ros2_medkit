@@ -21,8 +21,8 @@
 
 namespace ros2_medkit_gateway {
 
-Ros2FaultEventSource::Ros2FaultEventSource(rclcpp::Node & node, std::string topic)
-  : node_(node), topic_(std::move(topic)) {
+Ros2FaultEventSource::Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos)
+  : node_(node), topic_(std::move(topic)), qos_(std::move(qos)) {
 }
 
 Ros2FaultEventSource::~Ros2FaultEventSource() {
@@ -43,7 +43,7 @@ FaultEventSubscription Ros2FaultEventSource::subscribe(Callback callback) {
     std::lock_guard<std::mutex> lock(subscribers_mutex_);
     if (!subscription_) {
       subscription_ = node_.create_subscription<ros2_medkit_msgs::msg::FaultEvent>(
-          topic_, rclcpp::QoS(100).reliable(), [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg) {
+          topic_, qos_, [this](const ros2_medkit_msgs::msg::FaultEvent::ConstSharedPtr & msg) {
             on_message(*msg);
           });
     }

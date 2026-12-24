@@ -1603,7 +1603,8 @@ GatewayNode::GatewayNode(const rclcpp::NodeOptions & options)
   rest_config.server_host = server_host_;
   rest_config.server_port = server_port_;
   rest_config.bind_wait_sec = get_parameter("server.bind_wait_sec").as_int();
-  fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, build_fault_manager_events_topic(this));
+  fault_event_source_ = std::make_unique<Ros2FaultEventSource>(*this, build_fault_manager_events_topic(this),
+                                                               rclcpp::QoS(100).reliable().transient_local());
   rest_config.logger_name = get_logger().get_name();
 
   rest_server_ =

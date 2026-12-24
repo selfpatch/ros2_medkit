@@ -31,7 +31,11 @@ class Ros2FaultEventSource final : public FaultEventSource {
  public:
   /// @param node Node the subscription lives on; must outlive this object.
   /// @param topic Fully qualified events topic.
-  Ros2FaultEventSource(rclcpp::Node & node, std::string topic);
+  /// @param qos Subscription QoS. Defaults to reliable and volatile so callers
+  ///   such as trigger feeds do not replay events published before startup; the
+  ///   fault SSE stream passes transient_local to recover events across gateway
+  ///   and fault manager restarts.
+  Ros2FaultEventSource(rclcpp::Node & node, std::string topic, rclcpp::QoS qos = rclcpp::QoS(100).reliable());
   ~Ros2FaultEventSource() override;
   Ros2FaultEventSource(const Ros2FaultEventSource &) = delete;
   Ros2FaultEventSource & operator=(const Ros2FaultEventSource &) = delete;
@@ -52,6 +56,7 @@ class Ros2FaultEventSource final : public FaultEventSource {
 
   rclcpp::Node & node_;
   std::string topic_;
+  rclcpp::QoS qos_;
   /// Guards subscribers_ and subscription_. Never held while a callback runs.
   std::mutex subscribers_mutex_;
   std::vector<std::shared_ptr<Subscriber>> subscribers_;

@@ -538,7 +538,7 @@ TEST_F(EntityFreezeFrameCaptureTest, DestructionAbortsBlockedLister) {
 
 /// @verifies REQ_INTEROP_088
 TEST_F(EntityFreezeFrameCaptureTest, ListerRunsOnlyAfterEventsPublisherMatched) {
-  // ~/events is reliable but volatile on both ends: a confirm published after
+  // SlotFaultEvents subscribes volatile to ~/events: a confirm published after
   // the standing snapshot but before the reader matches would be missed by
   // both paths. The catch-up must therefore wait for a matched publisher
   // before calling the lister.
