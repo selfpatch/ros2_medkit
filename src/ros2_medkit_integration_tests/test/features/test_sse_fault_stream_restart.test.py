@@ -13,16 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A fault stream client resuming across a real gateway restart.
+"""A fault stream client resuming across gateway and fault manager restarts.
 
 The gateway process is killed and started again while the fault manager
-keeps running. A fault confirmed during the downtime never reaches the
-restarted gateway's buffer, so a client that reconnects with the
-Last-Event-ID it had must be told its view is stale: the first frame is
-``stream_reset`` (``id_unknown``), the events since the restart follow, and
-GET /faults has the fault the stream never carried. Before the fix ids
-restarted at 1, so the old id was taken as a valid cursor and the client
-was silently left behind.
+keeps running. ``~/events`` is ``transient_local``, so faults confirmed during
+the downtime reach the restarted gateway's buffer. A client that reconnects
+with the Last-Event-ID it had still receives ``stream_reset`` (``id_unknown``)
+because event ids start at a random point per gateway run, followed by the
+buffered downtime and post-restart events, and GET /faults has the full state.
+A live gateway also receives the first event published by a restarted fault
+manager without losing it to volatile DDS discovery matching.
 """
 
 import ctypes
@@ -54,13 +54,18 @@ from ros2_medkit_test_utils.ros_graph import wait_until
 
 
 PORT = get_test_port(0)
+PORT_FM = get_test_port(1)
 BASE_URL = f'http://localhost:{PORT}{API_BASE_PATH}'
+FM_RESTART_NS = 'fm_restart_test'
+FM_RESTART_BASE_URL = f'http://localhost:{PORT_FM}{API_BASE_PATH}'
 # Unscaled budget for wait_until, which applies the sanitizer time scale itself.
 WAIT_SEC = 30.0
 BEFORE_CODE = 'SSE_RESTART_BEFORE'
 DOWNTIME_CODE = 'SSE_RESTART_DURING_DOWNTIME'
 AFTER_CODE = 'SSE_RESTART_AFTER'
 QUIET_DOWNTIME_CODE = 'SSE_RESTART_QUIET_DOWNTIME'
+BEFORE_FM_RESTART_CODE = 'SSE_FM_RESTART_BEFORE'
+AFTER_FM_RESTART_CODE = 'SSE_FM_RESTART_AFTER'
 SOURCE_ID = '/sse_restart/reporter'
 # prctl option: the kernel sends the child this signal when the test process dies.
 PR_SET_PDEATHSIG = 1
@@ -82,19 +87,22 @@ def _die_with_parent():
 
 
 class _Gateway:
-    """A gateway_node process on PORT, killed outright to model a crash."""
+    """A gateway_node process, killed outright to model a crash."""
 
-    def __init__(self):
+    def __init__(self, port=PORT, fault_manager_namespace=None):
+        self.base_url = f'http://localhost:{port}{API_BASE_PATH}'
         env = os.environ.copy()
         env.update(get_coverage_env())
         binary = os.path.join(get_package_prefix('ros2_medkit_gateway'), 'lib',
                               'ros2_medkit_gateway', 'gateway_node')
         env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
+        args = [binary, '--ros-args', '-p', f'server.port:={port}',
+                '-p', 'refresh_interval_ms:=1000']
+        if fault_manager_namespace:
+            args.extend(['-p', f'fault_manager.namespace:={fault_manager_namespace}'])
         self.log = tempfile.TemporaryFile(mode='w+')
         self.proc = subprocess.Popen(
-            [binary, '--ros-args', '-p', f'server.port:={PORT}',
-             '-p', 'refresh_interval_ms:=1000'],
-            stdout=self.log, stderr=subprocess.STDOUT, env=env,
+            args, stdout=self.log, stderr=subprocess.STDOUT, env=env,
             preexec_fn=_die_with_parent)
 
     def output(self):
@@ -108,7 +116,7 @@ class _Gateway:
             if self.proc.poll() is not None:
                 return 'exited'
             try:
-                if requests.get(f'{BASE_URL}/health', timeout=2).status_code == 200:
+                if requests.get(f'{self.base_url}/health', timeout=2).status_code == 200:
                     return 'healthy'
             except requests.RequestException:
                 pass
@@ -121,12 +129,48 @@ class _Gateway:
         self.proc.wait(timeout=30)
 
 
+class _FaultManager:
+    """An isolated fault_manager_node subprocess, killed outright to model a restart."""
+
+    def __init__(self, namespace):
+        env = os.environ.copy()
+        env.update(get_coverage_env('ros2_medkit_fault_manager'))
+        env['RCUTILS_LOGGING_BUFFERED_STREAM'] = '0'
+        binary = os.path.join(get_package_prefix('ros2_medkit_fault_manager'), 'lib',
+                              'ros2_medkit_fault_manager', 'fault_manager_node')
+        args = [
+            binary, '--ros-args',
+            '-r', f'__ns:=/{namespace}',
+            '-r', '__node:=fault_manager',
+            '-p', 'storage_type:=memory',
+            '-p', 'snapshots.rosbag.enabled:=false',
+            '-p', 'confirmation_threshold:=-1',
+        ]
+        self.log = tempfile.TemporaryFile(mode='w+')
+        self.proc = subprocess.Popen(
+            args, stdout=self.log, stderr=subprocess.STDOUT, env=env,
+            preexec_fn=_die_with_parent)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.kill()
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=30)
+
+
 class _Stream:
     """An open /faults/stream connection whose frames are collected on a thread."""
 
-    def __init__(self, last_event_id=None):
+    def __init__(self, last_event_id=None, base_url=BASE_URL):
         headers = {'Last-Event-ID': last_event_id} if last_event_id else {}
-        self.response = requests.get(f'{BASE_URL}/faults/stream', headers=headers,
+        self.response = requests.get(f'{base_url}/faults/stream', headers=headers,
                                      stream=True, timeout=(5, 60))
         self.frames = []
         self._stop = threading.Event()
@@ -180,14 +224,15 @@ class TestSseFaultStreamRestart(unittest.TestCase):
         cls.reporter.destroy_node()
         rclpy.shutdown()
 
-    def _report(self, fault_code):
+    def _report(self, fault_code, client=None):
+        target = client if client is not None else self.report_client
         req = ReportFault.Request()
         req.fault_code = fault_code
         req.event_type = ReportFault.Request.EVENT_FAILED
         req.severity = Fault.SEVERITY_ERROR
         req.description = 'SSE restart test fault'
         req.source_id = SOURCE_ID
-        future = self.report_client.call_async(req)
+        future = target.call_async(req)
         rclpy.spin_until_future_complete(self.reporter, future, timeout_sec=5.0)
         self.assertTrue(future.done(), 'report_fault call timed out')
         self.assertTrue(future.result().accepted)
@@ -195,9 +240,9 @@ class TestSseFaultStreamRestart(unittest.TestCase):
     def _report_until_streamed(self, stream, fault_code):
         """Report until the fault's frame arrives; return that frame.
 
-        The events topic is volatile, so a report sent before a fresh
-        gateway's subscription has matched is lost; a repeat FAILED on a
-        confirmed fault still publishes an event.
+        Retries bound startup races between service discovery, DDS matching,
+        and the HTTP stream; a repeat FAILED on a confirmed fault still
+        publishes an event.
         """
         deadline = time.monotonic() + FAULT_TIMEOUT
         while time.monotonic() < deadline:
@@ -236,7 +281,10 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
             resumed = _Stream(last_event_id=old_id)
             try:
-                wait_until(lambda: resumed.find(AFTER_CODE), timeout=WAIT_SEC)
+                wait_until(
+                    lambda: resumed.find(DOWNTIME_CODE) is not None
+                    and resumed.find(AFTER_CODE) is not None,
+                    timeout=WAIT_SEC)
                 frames = list(resumed.frames)
             finally:
                 resumed.close()
@@ -245,9 +293,10 @@ class TestSseFaultStreamRestart(unittest.TestCase):
             self.assertEqual(frames[0].get('event'), 'stream_reset', frames)
             reset = json.loads(frames[0]['data'])
             self.assertEqual(reset['reason'], 'id_unknown', reset)
+            self.assertIsNotNone(resumed.find(DOWNTIME_CODE), frames)
             self.assertIsNotNone(resumed.find(AFTER_CODE), frames)
 
-            # What the reset tells the client to do recovers the downtime fault.
+            # What the reset tells the client to do also has the downtime fault.
             faults = requests.get(f'{BASE_URL}/faults', timeout=10).json()['items']
             self.assertIn(DOWNTIME_CODE, [f['fault_code'] for f in faults])
 
@@ -262,8 +311,8 @@ class TestSseFaultStreamRestart(unittest.TestCase):
 
         It connects without Last-Event-ID and gets only the id-only block, the
         gateway restarts and a fault confirms while it is down. Reconnecting
-        with the block's id gets the reset; without the block it would have
-        reconnected with no header and replayed an empty buffer, unwarned.
+        with the block's id gets the reset followed by the replayed downtime
+        event; without the block it would have reconnected with no header.
         """
         first = _Gateway()
         try:
@@ -291,7 +340,9 @@ class TestSseFaultStreamRestart(unittest.TestCase):
                             'restarted gateway never healthy')
             resumed = _Stream(last_event_id=cursor)
             try:
-                wait_until(lambda: resumed.frames, timeout=WAIT_SEC)
+                wait_until(
+                    lambda: resumed.find(QUIET_DOWNTIME_CODE) is not None,
+                    timeout=WAIT_SEC)
                 frames = list(resumed.frames)
             finally:
                 resumed.close()
@@ -299,10 +350,68 @@ class TestSseFaultStreamRestart(unittest.TestCase):
             self.assertTrue(frames, 'the reconnect sent nothing')
             self.assertEqual(frames[0].get('event'), 'stream_reset', frames)
             self.assertEqual(json.loads(frames[0]['data'])['reason'], 'id_unknown', frames)
+            self.assertIsNotNone(resumed.find(QUIET_DOWNTIME_CODE), frames)
             faults = requests.get(f'{BASE_URL}/faults', timeout=10).json()['items']
             self.assertIn(QUIET_DOWNTIME_CODE, [f['fault_code'] for f in faults])
         finally:
             second.kill()
+
+    def test_fault_manager_restart_delivers_early_events_to_live_stream(self):
+        """A live gateway receives the first event from a restarted fault manager."""
+        service_name = f'/{FM_RESTART_NS}/fault_manager/report_fault'
+        fm1 = _FaultManager(FM_RESTART_NS)
+        fm2 = None
+        gw = None
+        stream = None
+        client1 = self.reporter.create_client(ReportFault, service_name)
+        client2 = None
+        try:
+            self.assertTrue(client1.wait_for_service(timeout_sec=15.0),
+                            f'{service_name} not available')
+            gw = _Gateway(port=PORT_FM, fault_manager_namespace=FM_RESTART_NS)
+            self.assertTrue(gw.wait_healthy(WAIT_SEC * 2), 'isolated gateway never healthy')
+
+            stream = _Stream(base_url=FM_RESTART_BASE_URL)
+            wait_until(lambda: stream.frames, timeout=WAIT_SEC)
+            self.assertTrue(stream.frames, 'stream did not open with id-only block')
+
+            self._report(BEFORE_FM_RESTART_CODE, client=client1)
+            self.assertIsNotNone(
+                wait_until(lambda: stream.find(BEFORE_FM_RESTART_CODE), timeout=WAIT_SEC),
+                f'initial event missing before fault manager restart: {stream.frames}',
+            )
+
+            fm1.stop()
+            fm1 = None
+            self.assertTrue(
+                wait_until(lambda: not client1.service_is_ready(), timeout=WAIT_SEC),
+                f'{service_name} stayed ready after stopping first fault manager',
+            )
+
+            fm2 = _FaultManager(FM_RESTART_NS)
+            client2 = self.reporter.create_client(ReportFault, service_name)
+            self.assertTrue(client2.wait_for_service(timeout_sec=15.0),
+                            f'{service_name} not available after restart')
+
+            # Report once without retrying: transient_local must carry the
+            # first event even if DDS matching finishes after publication.
+            self._report(AFTER_FM_RESTART_CODE, client=client2)
+            self.assertIsNotNone(
+                wait_until(lambda: stream.find(AFTER_FM_RESTART_CODE), timeout=WAIT_SEC),
+                f'early event lost after fault manager restart: {stream.frames}',
+            )
+        finally:
+            if gw is not None:
+                gw.kill()
+            if stream is not None:
+                stream.close()
+            if client2 is not None:
+                self.reporter.destroy_client(client2)
+            self.reporter.destroy_client(client1)
+            if fm2 is not None:
+                fm2.kill()
+            if fm1 is not None:
+                fm1.kill()
 
 
 @launch_testing.post_shutdown_test()
