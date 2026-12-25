@@ -259,9 +259,56 @@ class RosbagCapture {
   /// Initialize subscriptions for configured topics
   void init_subscriptions();
 
-  /// Message callback for all subscribed topics
+  /// Message callback for all subscribed topics. @p latched: the subscription is
+  /// transient-local, so the topic may stay silent long after this message.
   void message_callback(const std::string & topic, const std::string & msg_type,
-                        const std::shared_ptr<const rclcpp::SerializedMessage> & msg);
+                        const std::shared_ptr<const rclcpp::SerializedMessage> & msg, bool latched);
+
+  /// Write one message to active_writer_, creating its topic first. Caller holds writer_mutex_.
+  /// @return False when no writer is open or the message could not be copied.
+  /// @throws what rosbag2 throws
+  bool write_to_open_bag(const std::string & topic, const std::string & msg_type, int64_t timestamp_ns,
+                         const rclcpp::SerializedMessage & msg);
+
+  /// write_to_open_bag() for a message of the ring buffer. The recording starts no later than its
+  /// receipt. Caller holds writer_mutex_.
+  void write_buffered(const BufferedMessage & message);
+
+  /// Write @p samples to the open bag, all stamped @p timestamp_ns. Takes writer_mutex_. Never
+  /// throws: a failed write costs one sample.
+  void write_latched(const std::vector<BufferedMessage> & samples, int64_t timestamp_ns);
+
+  /// write_latched() for a bag opened with an empty ring buffer. Never throws.
+  void write_latched_to_empty_bag();
+
+  /// Keep @p sample in latched_samples_ and drop what the limits no longer allow. Caller holds
+  /// buffer_mutex_.
+  void retain_latched(const BufferedMessage & sample);
+
+  /// The retained samples of the topics in @p scope (empty = all) that @p messages does not hold.
+  /// Caller holds buffer_mutex_.
+  std::vector<BufferedMessage> latched_missing_from(const std::deque<BufferedMessage> & messages,
+                                                    const std::set<std::string> & scope) const;
+
+  /// Move what arrived since the flush from the ring buffer to the open bag. Never throws.
+  /// @p then_write_directly also sets recording_post_fault_ as the buffer is taken, so that every
+  /// message goes either there or straight to the bag; the caller then holds post_fault_timer_mutex_.
+  void write_arrived_messages(bool then_write_directly);
+
+  /// While alive, the ring buffer drops nothing for its age: a flush slower than duration_sec would
+  /// otherwise lose what arrived as it started. The RAM cap still applies.
+  class KeepArrivals {
+   public:
+    explicit KeepArrivals(RosbagCapture & capture);
+    ~KeepArrivals();
+    KeepArrivals(const KeepArrivals &) = delete;
+    KeepArrivals & operator=(const KeepArrivals &) = delete;
+    KeepArrivals(KeepArrivals &&) = delete;
+    KeepArrivals & operator=(KeepArrivals &&) = delete;
+
+   private:
+    RosbagCapture & capture_;
+  };
 
   /// Prune old messages from buffer based on duration_sec
   void prune_buffer();
@@ -284,8 +331,12 @@ class RosbagCapture {
 
   /// In "entity" mode, union an attached fault's entity topics into the active
   /// capture filter so its data reaches the shared bag from the attach onwards
-  /// (empty resolution widens to all topics). Caller holds post_fault_timer_mutex_.
+  /// (empty resolution widens to all topics). Writes the retained samples of the topics it adds. Caller holds
+  /// post_fault_timer_mutex_.
   void widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
+
+  /// A copy of the active entity filter. Empty = write every topic.
+  std::set<std::string> capture_filter() const;
 
   /// Whether a topic should be written to the bag given the active entity filter
   bool should_capture_topic(const std::string & topic) const;
@@ -513,6 +564,17 @@ class RosbagCapture {
   std::deque<BufferedMessage> message_buffer_;
   /// Running byte size of message_buffer_ (guarded by buffer_mutex_), for the RAM cap
   size_t buffer_bytes_{0};
+  /// Set by KeepArrivals (guarded by buffer_mutex_)
+  bool keep_arrivals_{false};
+  /// Latest samples of the transient-local topics (guarded by buffer_mutex_), oldest first. The
+  /// ring drops a message after duration_sec, and /tf_static or a map is published once: without
+  /// these a later bag would not have it. Many nodes can publish parts of /tf_static, so more than
+  /// the newest sample is kept while they are small. The payload is shared with the ring.
+  std::deque<BufferedMessage> latched_samples_;
+  /// Payload bytes of latched_samples_ (guarded by buffer_mutex_), counted against the RAM cap.
+  size_t latched_bytes_{0};
+  static constexpr size_t kMaxLatchedSamplesPerTopic = 100;
+  static constexpr size_t kMaxLatchedBytesPerTopic = 1024UL * 1024UL;
 
   /// Topics to write for the in-flight capture in "entity" mode (guarded below).
   /// Empty = no entity filter, write everything buffered (manual modes / fallback).
@@ -558,7 +620,8 @@ class RosbagCapture {
   ///   plugin_mutex() (file-scope, in rosbag_capture.cpp) -> writer_mutex_
   /// The hooks hold neither the retention mutex nor post_fault_timer_mutex_ while they take the
   /// other, and no path takes the core mutex or a lock of this class under the retention mutex.
-  /// buffer_mutex_ is never held across another lock. The paths that take
+  /// No other lock is taken under buffer_mutex_; write_arrived_messages() takes it under writer_mutex_.
+  /// The paths that take
   /// capture_topics_mutex_ or writer_mutex_ on their own (the flush loop, the
   /// post-roll write path) release each before taking the next, so they add no
   /// reverse edge. plugin_mutex() is taken either alone, to close a writer already

@@ -810,7 +810,8 @@ Capture continuous rosbag recordings around fault events.
        ``ros2_medkit_fault_manager``.
    * - ``rosbag.max_buffer_mb``
      - ``256``
-     - Ring-buffer RAM cap; oldest buffered messages drop past it.
+     - Ring-buffer RAM cap; oldest buffered messages drop past it. The kept messages
+       of latched topics count towards it (see :ref:`rosbag-recording-lifecycle`).
    * - ``rosbag.lazy_start``
      - ``false``
      - Start recording only when first fault occurs.
@@ -887,7 +888,10 @@ fault gets depending on *when* it confirms relative to the previous fault's
 **While no recording is open, with history buffered.** Messages accumulate in the
 ring buffer. A confirmation flushes the whole buffer into a new bag and, if
 ``duration_after_sec > 0``, keeps that bag open for the post-fault window. The
-result is a full bag: pre-fault history plus post-fault response.
+result is a full bag: pre-fault history plus post-fault response. Messages that
+arrive while the buffer is being written go into the same bag. The recording and the
+fault's snapshot are taken side by side, so a snapshot that waits for silent topics
+costs the recording none of its history.
 
 **Inside an open window.** The confirming fault attaches to the in-flight
 recording and shares its bag, getting its own metadata entry (see
@@ -918,6 +922,17 @@ an event there, so the buffer is refilled by the act of reporting and the next f
 of the burst usually finds history rather than an empty buffer. The empty-buffer case
 belongs mainly to a narrowed capture: ``explicit``, a topic list, ``config``, or a
 broad mode with ``/fault_manager/events`` in ``exclude_topics``.
+
+**Latched topics.** A transient-local topic such as ``/tf_static`` or a map is
+published once and then stays silent, so its message leaves the ring buffer after
+``duration_sec``. The fault manager keeps the latest messages of every topic it
+subscribes to as transient-local (all publishers offer it and ``qos_match`` is on)
+and writes them at the start of each bag that covers the topic, a post-fault-only bag
+included, stamped with the start of that bag. For a fault that attaches to an open
+recording they are written as it attaches, if the bag did not cover the topic before.
+Up to 100 messages per topic are kept while they fit in 1 MiB, or the newest one alone
+if it is larger. They count towards ``max_buffer_mb`` and use at most half of it, so a
+message larger than that half is not kept.
 
 With ``duration_after_sec: 0`` there is no window to record into and no history to
 write, so such a fault gets no bag at all (also logged). If the bag cannot be

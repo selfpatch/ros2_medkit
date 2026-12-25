@@ -22,6 +22,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -29,6 +30,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <vector>
 
 #include "rclcpp/parameter_map.hpp"
@@ -602,13 +604,33 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
         capture_queue_full_policy_, log_sink_,
         [snap, bag, rosbag_mutex, bag_only = bag_only_jobs_](const FaultId & id) {
           // A joined record's snapshots come from the shared capture; its job records the bag only.
-          if (snap && !bag_only->take(id)) {
+          const bool take_snapshot = snap && !bag_only->take(id);
+          const auto record_bag = [&bag, &rosbag_mutex, &id]() {
+            if (bag) {
+              std::lock_guard<std::mutex> bag_lock(*rosbag_mutex);
+              bag->on_fault_confirmed(id);
+            }
+          };
+          if (!take_snapshot) {
+            record_bag();
+            return;
+          }
+          if (!bag) {
             snap->capture(id);
+            return;
           }
-          if (bag) {
-            std::lock_guard<std::mutex> bag_lock(*rosbag_mutex);
-            bag->on_fault_confirmed(id);
+          // Side by side: the snapshot waits up to timeout_sec for each silent topic, and the ring
+          // buffer drops the moment of the fault meanwhile. The flush must not delay the snapshot
+          // either. If the snapshot throws, the future still waits for the bag.
+          std::future<void> recording;
+          try {
+            recording = std::async(std::launch::async, record_bag);
+          } catch (const std::system_error &) {
+            // No thread to be had: the bag follows the snapshot, in get().
+            recording = std::async(std::launch::deferred, record_bag);
           }
+          snap->capture(id);
+          recording.get();
         },
         config_.logger_name,
         [retention](const std::vector<FaultId> & ids, const std::vector<uint8_t> & severities) {

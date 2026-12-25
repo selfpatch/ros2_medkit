@@ -2468,6 +2468,68 @@ TEST_F(FreezeFrameRetentionTest, GetFaultServesRetainedFreezeFrameAfterClear) {
   EXPECT_DOUBLE_EQ(parsed["/ff_pressure"]["data"].get<double>(), 91.25);
 }
 
+/// Snapshot topics that have a publisher and stay silent: each costs the capture its whole timeout.
+class SlowSnapshotRosbagTest : public FaultEventPublishingTest {
+ protected:
+  std::vector<rclcpp::Parameter> fault_manager_overrides() override {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    bag_dir_ = std::filesystem::temp_directory_path() / ("test_slow_snapshot_" + std::to_string(dist(gen)));
+
+    auto overrides = FaultEventPublishingTest::fault_manager_overrides();
+    overrides.emplace_back("snapshots.enabled", true);
+    overrides.emplace_back("snapshots.timeout_sec", 2.0);
+    overrides.emplace_back("snapshots.default_topics", silent_topics_);
+    overrides.emplace_back("snapshots.rosbag.enabled", true);
+    overrides.emplace_back("snapshots.rosbag.topics", "explicit");
+    overrides.emplace_back("snapshots.rosbag.include_topics", std::vector<std::string>{"/slow_snapshot_probe"});
+    overrides.emplace_back("snapshots.rosbag.duration_after_sec", 0.2);
+    overrides.emplace_back("snapshots.rosbag.storage_path", bag_dir_.string());
+    return overrides;
+  }
+
+  void TearDown() override {
+    FaultEventPublishingTest::TearDown();
+    std::error_code ec;
+    std::filesystem::remove_all(bag_dir_, ec);
+  }
+
+  const std::vector<std::string> silent_topics_{"/slow_silent_a", "/slow_silent_b", "/slow_silent_c"};
+  std::filesystem::path bag_dir_;
+};
+
+// The ring buffer holds a few seconds. A recording that starts after the snapshot has lost the
+// moment of the fault by then.
+TEST_F(SlowSnapshotRosbagTest, TheRecordingDoesNotWaitForTheSnapshot) {
+  std::vector<rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr> silent;
+  for (const auto & topic : silent_topics_) {
+    silent.push_back(test_node_->create_publisher<std_msgs::msg::Float64>(topic, rclcpp::QoS(10)));
+  }
+  ASSERT_TRUE(spin_until(
+      [this]() {
+        return std::all_of(silent_topics_.begin(), silent_topics_.end(), [this](const std::string & topic) {
+          return fault_manager_->count_publishers(topic) > 0;
+        });
+      },
+      std::chrono::milliseconds(10000)));
+  ASSERT_TRUE(call_report_fault("SLOW_SNAPSHOT", Fault::SEVERITY_ERROR, "/test_node"));
+
+  // The frame is written last, after the timeouts of all silent topics.
+  const FaultId id{"SLOW_SNAPSHOT", kSharedOwner};
+  bool recorded = false;
+  bool frame_written = false;
+  ASSERT_TRUE(spin_until(
+      [&]() {
+        frame_written = fault_manager_->get_storage().get_freeze_frame(id).has_value();
+        recorded = fault_manager_->get_storage().get_rosbag_file(id).has_value();
+        return recorded || frame_written;
+      },
+      std::chrono::milliseconds(30000)));
+  EXPECT_TRUE(recorded) << "the recording waited for the snapshot";
+  EXPECT_FALSE(frame_written);
+}
+
 // === Rosbag reporting through the services ===
 
 namespace {
