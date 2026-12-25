@@ -21,9 +21,17 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace ros2_medkit_gateway {
 namespace {
+
+std::string read_file(const std::string & path) {
+  std::ifstream file(path, std::ios::binary);
+  std::ostringstream content;
+  content << file.rdbuf();
+  return content.str();
+}
 
 class BulkDataStoreTest : public ::testing::Test {
  protected:
@@ -78,7 +86,7 @@ TEST_F(BulkDataStoreTest, StoreCreatesDirectoryStructure) {
   auto dir = test_dir_ / "entity_1" / "calibration" / result->id;
   EXPECT_TRUE(std::filesystem::is_directory(dir));
   EXPECT_TRUE(std::filesystem::is_regular_file(dir / "descriptor.json"));
-  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "data.bin"));
+  EXPECT_TRUE(std::filesystem::is_regular_file(dir / "payload"));
 }
 
 // @verifies REQ_INTEROP_074
@@ -177,11 +185,7 @@ TEST_F(BulkDataStoreTest, GetFilePath) {
   EXPECT_TRUE(std::filesystem::is_regular_file(*path));
 
   // Verify content
-  std::ifstream ifs(*path, std::ios::binary);
-  std::ostringstream content_buffer;
-  content_buffer << ifs.rdbuf();
-  const std::string content = content_buffer.str();
-  EXPECT_EQ(content, "hello world");
+  EXPECT_EQ(read_file(*path), "hello world");
 }
 
 // @verifies REQ_INTEROP_074
@@ -368,12 +372,44 @@ TEST_F(BulkDataStoreTest, StoreLargeFile) {
   // Verify file contents match
   auto path = store.get_file_path("app1", "calibration", result->id);
   ASSERT_TRUE(path.has_value());
-  std::ifstream f(*path, std::ios::binary);
-  ASSERT_TRUE(f.good());
-  std::ostringstream read_back_buffer;
-  read_back_buffer << f.rdbuf();
-  const std::string read_back = read_back_buffer.str();
-  EXPECT_EQ(read_back, payload);
+  EXPECT_EQ(read_file(*path), payload);
+}
+
+// The client's filename must not decide where the payload is written.
+// @verifies REQ_INTEROP_074
+TEST_F(BulkDataStoreTest, StoreKeepsPayloadForAnyFilename) {
+  BulkDataStore store(test_dir_.string(), 0, {"calibration"});
+
+  const std::vector<std::string> names = {"descriptor.json", ".data.tmp", "..", std::string("descriptor.json\0x", 17)};
+  for (const auto & name : names) {
+    SCOPED_TRACE(name);
+    const std::string payload = "payload of " + name;
+
+    auto result = store.store("app1", "calibration", name, "application/json", payload);
+    ASSERT_TRUE(result.has_value()) << result.error();
+
+    auto path = store.get_file_path("app1", "calibration", result->id);
+    ASSERT_TRUE(path.has_value());
+    EXPECT_EQ(read_file(*path), payload);
+
+    auto item = store.get_item("app1", "calibration", result->id);
+    ASSERT_TRUE(item.has_value());
+    EXPECT_EQ(item->name, name);
+  }
+}
+
+// Older versions stored the payload under its original filename.
+// @verifies REQ_INTEROP_073
+TEST_F(BulkDataStoreTest, GetFilePathFindsPayloadStoredUnderOriginalName) {
+  BulkDataStore store(test_dir_.string(), 0, {"calibration"});
+  const auto dir = test_dir_ / "app1" / "calibration" / "old_item";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "descriptor.json") << R"({"id": "old_item", "name": "data.bin"})";
+  std::ofstream(dir / "data.bin") << "old payload";
+
+  auto path = store.get_file_path("app1", "calibration", "old_item");
+  ASSERT_TRUE(path.has_value());
+  EXPECT_EQ(read_file(*path), "old payload");
 }
 
 }  // namespace
