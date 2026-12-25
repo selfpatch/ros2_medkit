@@ -566,6 +566,73 @@ TEST_F(OpcuaClientReconnect, DataChangeItemAcrossReconnect) {
   EXPECT_EQ(old_events.load(), old_events_before);
 }
 
+// Issue #768: a server that freezes with its TCP socket still open sends no
+// RST/FIN, so run_iterate() sees neither a socket error nor a session drop.
+// With connectivity_check_interval enabled, the background connectivity read
+// times out, marks the client disconnected with BadTimeout, and lets the
+// subsequent reconnect rebuild working subscriptions.
+TEST_F(OpcuaClientReconnect, BlackholedSubscriptionIterateDisconnectsAndReconnects) {
+  config_.connectivity_check_interval = 200ms;
+  client_.set_connectivity_check_interval(config_.connectivity_check_interval);
+
+  const opcua::NodeId status_word(server_.namespace_index(), "StatusWord");
+  auto subscribe_data = [&](std::atomic<int> & changes) {
+    const uint32_t sub = client_.create_subscription(50.0, [&changes](const std::string &, const OpcuaValue &) {
+      changes.fetch_add(1);
+    });
+    ASSERT_NE(sub, 0u);
+    ASSERT_TRUE(client_.add_monitored_item(sub, status_word));
+  };
+
+  subscribe_data(old_changes);
+  server_.command("set StatusWord 1");
+  ASSERT_TRUE(pump_until([&] {
+    return old_changes.load() > 0;
+  }));
+
+  proxy_.set_mode(LinkProxy::Mode::Blackhole);
+  ASSERT_TRUE(pump_until(
+      [&] {
+        return !client_.is_connected();
+      },
+      5s));
+  EXPECT_EQ(client_.last_error(), "BadTimeout");
+
+  proxy_.set_mode(LinkProxy::Mode::Up);
+  proxy_.cut();
+  ASSERT_TRUE(client_.connect(config_));
+
+  subscribe_data(new_changes);
+  const int old_before = old_changes.load();
+  const int new_before = new_changes.load();
+  server_.command("set StatusWord 2");
+  ASSERT_TRUE(pump_until([&] {
+    return new_changes.load() > new_before;
+  }));
+  EXPECT_EQ(old_changes.load(), old_before);
+}
+
+// Connectivity checks against a healthy server must not trigger false
+// disconnects even after running past connect_timeout.
+TEST_F(OpcuaClientReconnect, HealthySubscriptionWithConnectivityCheckStaysConnected) {
+  config_.connectivity_check_interval = 150ms;
+  client_.set_connectivity_check_interval(config_.connectivity_check_interval);
+
+  const opcua::NodeId status_word(server_.namespace_index(), "StatusWord");
+  const uint32_t sub = client_.create_subscription(50.0, [this](const std::string &, const OpcuaValue &) {
+    old_changes.fetch_add(1);
+  });
+  ASSERT_NE(sub, 0u);
+  ASSERT_TRUE(client_.add_monitored_item(sub, status_word));
+
+  const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+  while (std::chrono::steady_clock::now() < deadline) {
+    client_.run_iterate(50);
+    ASSERT_TRUE(client_.is_connected());
+  }
+  EXPECT_EQ(client_.last_error(), "");
+}
+
 #ifdef UA_ENABLE_ENCRYPTION
 // Overwrites the stack below the caller with a pattern, where the frames of the
 // calls it returned from (connect among them) lived.

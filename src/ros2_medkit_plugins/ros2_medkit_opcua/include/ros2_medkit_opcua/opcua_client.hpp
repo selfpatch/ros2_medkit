@@ -65,6 +65,9 @@ struct OpcuaClientConfig {
   std::string endpoint_url = "opc.tcp://localhost:4840";
   std::chrono::milliseconds connect_timeout{5000};
   std::chrono::milliseconds reconnect_interval{3000};
+  /// Interval between background connectivity checks (async Read of
+  /// ServerStatus.State during run_iterate). 0 disables background checks.
+  std::chrono::milliseconds connectivity_check_interval{0};
 
   // --- SecureChannel security (opt-in; defaults reproduce the legacy
   // anonymous + SecurityPolicy=None behaviour) ---
@@ -299,6 +302,10 @@ class OpcuaClient {
   /// AlarmCondition events flowing.
   void run_iterate(uint16_t timeout_ms = 100);
 
+  /// Set the background connectivity-check interval on the live client
+  /// and future reconnects (0 disables the check).
+  void set_connectivity_check_interval(std::chrono::milliseconds interval);
+
   /// Add an event-based monitored item to an existing subscription.
   ///
   /// Wraps ``UA_Client_MonitoredItems_createEvent`` from the open62541 C API
@@ -523,6 +530,7 @@ class OpcuaClient {
   /// operation saw it first.
   /// @return true when this call flipped the client to disconnected.
   bool mark_disconnected_on_transport_error(const opcua::BadStatus & e);
+  bool handle_inactivity_locked();
 };
 
 namespace detail {
