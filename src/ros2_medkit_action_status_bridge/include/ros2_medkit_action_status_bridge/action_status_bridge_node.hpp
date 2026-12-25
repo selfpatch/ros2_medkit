@@ -310,6 +310,12 @@ class ActionStatusBridgeTestAccess {
   /// test assert the reporter is created once and never swapped out.
   const void * reporter_identity(const std::string & action_name);
 
+  /// Period of the rescan timer, as the node took it from `rescan_period_sec`.
+  double rescan_period_sec() const;
+
+  /// Period of the retry timer, as the node took it from `retry_period_sec`.
+  double retry_period_sec() const;
+
  private:
   ActionStatusBridgeNode * node_;
 };
