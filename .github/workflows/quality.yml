@@ -148,7 +148,13 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          for attempt in 1 2 3 4 5; do
+            rosdep update && break
+            [ "$attempt" = 5 ] && exit 1
+            delay=$((15 * 2 ** (attempt - 1) + RANDOM % 15))
+            echo "rosdep update attempt $attempt failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -267,7 +273,13 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          for attempt in 1 2 3 4 5; do
+            rosdep update && break
+            [ "$attempt" = 5 ] && exit 1
+            delay=$((15 * 2 ** (attempt - 1) + RANDOM % 15))
+            echo "rosdep update attempt $attempt failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -428,7 +440,13 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          for attempt in 1 2 3 4 5; do
+            rosdep update && break
+            [ "$attempt" = 5 ] && exit 1
+            delay=$((15 * 2 ** (attempt - 1) + RANDOM % 15))
+            echo "rosdep update attempt $attempt failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
@@ -670,7 +688,13 @@ jobs:
       - name: Install dependencies
         run: |
           source /opt/ros/jazzy/setup.bash
-          for attempt in 1 2 3; do rosdep update && break; [ "$attempt" = 3 ] && exit 1; echo "rosdep update attempt $attempt failed, retrying" >&2; sleep 5; done
+          for attempt in 1 2 3 4 5; do
+            rosdep update && break
+            [ "$attempt" = 5 ] && exit 1
+            delay=$((15 * 2 ** (attempt - 1) + RANDOM % 15))
+            echo "rosdep update attempt $attempt failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+          done
           # One retry unit: each attempt refreshes the package index once, then upgrades and installs
           # from it, so every package comes from the same apt sync.
           install_deps() {
