@@ -521,7 +521,7 @@ TYPED_TEST(RosbagRetentionParityTest, DeletingAFaultDropsAllItsRecordings) {
   seed_rosbag_rows(*this->storage_, {b});
   this->use_retention(RosbagRetentionLimits{});
 
-  const auto removal = this->retention_->on_fault_cleared(this->id("DELALL"));
+  const auto removal = this->retention_->on_fault_cleared(this->id("DELALL"), 0);
   this->hand_over(removal.unlink_paths);
   EXPECT_EQ(removal.removed_rows, 2u);
   EXPECT_TRUE(this->storage_->get_rosbag_files(this->id("DELALL")).empty());

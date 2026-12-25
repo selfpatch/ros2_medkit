@@ -57,42 +57,59 @@ the fault manager before the upgrade and copy ``faults.db`` together with ``faul
 Storage Errors
 ~~~~~~~~~~~~~~
 
-A request that the storage refuses fails alone, and the node keeps running. Examples: another
-process holds the SQLite database longer than the 5 s busy timeout, a read fails, or PostgreSQL
-rejects a statement. Every write is one transaction: a refused write changes nothing. The one
-exception is a PostgreSQL commit whose outcome is unknown, described below for ``ReportFault``
-and ``ClearFault``, and in `PostgreSQL Storage`_ for the metadata of a recording.
+A request that the storage refuses fails alone, and the node keeps running. Examples: a read
+fails, or PostgreSQL rejects a statement. Every write is one transaction, and it reads the faults it
+announces in that same transaction: a refused write changes nothing, and the event, audit records and
+capture of a committed write need no later read. The one exception is a PostgreSQL commit whose
+outcome is unknown, described below for ``ReportFault`` and ``ClearFault``, and in
+`PostgreSQL Storage`_ for the metadata of a recording. A storage that cannot write now delays ``ReportFault`` and ``ClearFault`` instead, see
+`Reports While the Storage Cannot Write`_.
 
 - A service that has an error field answers ``success=false`` and ``Fault storage unavailable:``
   with the reason. A read that fails is answered this way too, never as "not found" or as an
-  empty result. ``ReportFault`` answers ``accepted=false``, and the fault reporter does not send
-  that report again. ``DeleteRosbag`` also sets ``error_code`` to ``storage_unavailable``.
-- A report that the storage committed is accepted, also when the read after the commit fails. Its
-  event, audit records and capture follow from a later read in the same run: at the next report
-  or clear, at the next tick of the time-based confirmation or correlation cleanup timer, or from
-  a timer that reads again once a second while such writes wait. The first failed read is logged
-  as a warning, each retry at debug level, and the node logs ``The write queue is empty again``
-  once every queued write is decided. They follow only while the
-  fault is as that report left it. When a later write changed the fault first, only the audit
-  records that the read still proves are written, the occurrence and the confirmation, and
-  nothing is announced. A restart in between loses them.
+  empty result. ``DeleteRosbag`` also sets ``error_code`` to ``storage_unavailable``.
+  ``ReportFault`` answers ``accepted=false`` only for a validation error, a report
+  that the storage refuses for its content, or a commit whose outcome is unknown. The fault
+  reporter does not send a report again after any answer.
+- With PostgreSQL, a connection lost while the commit of a batch of reports is pending leaves the
+  outcome unknown: the server may have applied the batch or not. The node never sends that commit
+  again. ``ReportFault`` answers ``accepted=false`` for each report of the batch, and a later read
+  decides, in the same run: at the next report or clear, at the next tick of the time-based
+  confirmation or correlation cleanup timer, or from a timer that queues such a tick once a second
+  while such writes wait. All of it runs on the writer thread. When the fault holds the report's
+  time (``last_occurred`` for a FAILED report, ``last_passed`` for a PASSED one), the report was
+  stored. When it does not, the node asks the server whether the batch's transaction committed: a
+  later report of the same code in the same batch hides the earlier one's time. A stored report
+  gets its event, audit records and capture only while the fault is as that report left it. When a
+  later write changed the fault first, only the audit records that the read still proves are
+  written, the occurrence and the confirmation, and nothing is announced. A report that the server
+  did not commit is written again by the node, once, with its own fields and arrival time, and
+  then announced like a stored one; it gets no second answer. When that write is in doubt too, it
+  waits again for its new transaction. While the server says the transaction still runs, the node
+  ends that session (``pg_terminate_backend``): a delayed ``COMMIT`` can then no longer apply it,
+  and the transaction rolls back unless its commit had already started. The node logs
+  ``ReportFault of '<code>' still runs on the server; it is asked about again`` and asks at the
+  next pass, when the server answers for good. A report whose outcome the server cannot tell is
+  lost: the node logs ``ReportFault of '<code>' may be lost`` as a warning. Until a queued write is decided,
+  the later reports of its record and the later clears of its code wait, as in an outage, so the
+  events of one record are applied in arrival order. A clear waits for every record of its code,
+  because a ``ClearFault`` without a ``source_id`` picks its record from the status of all of them.
+  A ``PASSED`` goes through the writer while any write is queued. The
+  first failed read is logged as a warning, each retry at debug level, and the node logs
+  ``The write queue is empty again`` once every queued write is decided. A restart in between
+  loses them.
 - A report announced this way keeps the time of its commit. Its event carries that time, and
   correlation decides as of that time: a symptom committed inside its root cause's window is
   muted and cleared with the root cause, however late it is read. The capture runs at the read,
   one second or more after the commit. So the freeze frame holds the values of that moment, and
   the rosbag recording still holds the confirmation only while the delay is shorter than
   ``snapshots.rosbag.duration_sec``.
-- With PostgreSQL, a connection lost while a report's commit is pending leaves the outcome
-  unknown: the server may have applied the report or not. ``ReportFault`` answers
-  ``accepted=false``, and a later read decides, as above. When the fault holds the report's time
-  (``last_occurred`` for a FAILED report, ``last_passed`` for a PASSED one), the report was stored,
-  and its event, audit records and capture follow as above. Otherwise the node writes and
-  announces nothing for it and logs
-  ``ReportFault of '<code>' is not announced: the read does not show its commit``. That is also
-  the outcome when a later report of the same code was stored before that read.
+- PostgreSQL rolls back a transaction whose ``COMMIT`` it answers with an error, a cancel or a
+  timeout included: the outcome is unknown only when the connection breaks after ``COMMIT`` was
+  sent and before its answer arrived.
 - ``ListFaults`` has no error field and answers with an empty list, so its client cannot tell a
   refused request from an empty store.
-- ``ClearFault`` reads the fault before it clears it, so a failed read clears nothing. When a
+- ``ClearFault`` reads the fault in the clear's own transaction, so a failed read clears nothing. When a
   correlated symptom cannot be cleared, the root cause stays cleared, with its event and audit
   record, and ``ClearFault`` answers ``success=false`` with the error. The event and
   ``auto_cleared_codes`` list the symptoms that were cleared before the error.
@@ -103,8 +120,9 @@ and ``ClearFault``, and in `PostgreSQL Storage`_ for the metadata of a recording
   with its event, audit record and the auto-clear of its correlated symptoms. The event and the
   audit record of the cleared fault carry the time of the clear; the symptoms are cleared at that
   moment, also when they changed in between. Not committed: nothing is announced, and the node
-  logs ``ClearFault of '<code>' is not announced: it was not committed``. When the server cannot
-  tell, nothing is announced either, and the node logs a warning. A restart of the node in
+  logs ``ClearFault of '<code>' is not announced: it was not committed``. While the server says
+  the transaction still runs, the node ends that session and asks again, as for a report. When
+  the server cannot tell, nothing is announced either, and the node logs a warning. A restart of the node in
   between loses the queued clear.
 - The same holds for a correlated symptom whose clear commit has an unknown outcome while
   ``ClearFault`` clears its root cause. The root cause stays cleared, with its event and audit
@@ -113,13 +131,11 @@ and ``ClearFault``, and in `PostgreSQL Storage`_ for the metadata of a recording
   symptom's clear committed, the symptom gets a ``CLEARED`` event of its own and its audit record,
   both with the time of its clear. Otherwise nothing is announced for it, and the node logs one
   line, with the symptom's code.
-- The time-based confirmation timer logs the failure and keeps running. A fault that it could not
-  confirm stays ``PREFAILED``, and the next pass, one second later, tries again. A confirmation it
-  stored but could not read back gets its audit record, with status ``CONFIRMED`` and the time it
-  was stored, in a later pass of the same run. The event and the capture follow only if that
-  confirmation still holds: the fault was not cleared, healed or confirmed again in between. A
-  restart in between loses the pending confirmations: the faults stay ``CONFIRMED``, with no
-  audit record, event or capture for that confirmation.
+- The time-based confirmation timer reads each fault it confirms in the confirming transaction. A
+  pass that fails, its read included, confirms nothing: the faults stay ``PREFAILED``, and the next
+  pass, one second later, tries again. A committed confirmation gets its audit record, with status
+  ``CONFIRMED`` and the time it was stored, its event and its capture in the same pass. The timer
+  logs a failure and keeps running.
 - The node logs each failure with its reason.
 - At startup the node stops with exit code 1 when it cannot open its storage: the SQLite file or
   its schema cannot be created, ``database_url`` is not a valid connection string, the PostgreSQL
@@ -128,6 +144,116 @@ and ``ClearFault``, and in `PostgreSQL Storage`_ for the metadata of a recording
   `PostgreSQL Storage`_.
 - With ``audit_log.fail_closed`` set, a failed audit append still ends the process. The one
   exception is the event of ``DeleteRosbag``: that delete is refused, and nothing is deleted.
+
+Reports While the Storage Cannot Write
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+One writer thread runs every write of the fault state in the order the requests arrive: reports,
+``ClearFault`` and the timer passes. Reads (``ListFaults``, ``GetFault``, snapshots, rosbags) share
+the storage connection with it, so a read waits at most for the one write attempt in progress,
+never for the writer's retry backoff, and reads answer while a write waits. On PostgreSQL every
+transaction after startup, reads included, waits at most 200 ms for each lock held by another
+session and 2 s for each statement; a read past that bound answers its error at once. The waits
+without a bound are listed in `PostgreSQL Storage`_. ``GetRosbag`` and ``ListRosbags`` delete the
+rows of a bag file that is gone with one attempt; when the storage cannot write, the rows stay for
+a later read.
+
+- ``ReportFault`` answers ``accepted=true`` only after the report is committed, except a ``PASSED``
+  that changes nothing (see below), which is accepted with no write. SQLite syncs every commit to
+  disk (``synchronous=FULL``), so an answered report survives a crash of the node.
+- The reports that arrive while a write runs are written together, in one transaction, as soon as
+  it ends.
+- A request is a resend, and merges into the client's newest request of the same fault record
+  (the code, and the source for a ``per_source`` code), when it is identical to that request in all
+  five fields (``fault_code``, ``event_type``, ``severity``, ``description``, ``source_id``), that
+  request's answer is not sent yet, and no ``ClearFault`` of the code arrived after it. The earlier
+  request can be waiting, being written, or written with its answer not yet sent. Only the newest
+  request of the client is answered. Requests of different clients never merge, and a report of
+  another record between a request and its resend does not end the merge. Any other request is a
+  new event: a resend that crosses a ``ClearFault`` of its code, of any record of it, or follows a
+  different report of the same client and record, counts again. A ``ClearFault`` that is not
+  applied ends the merge too: during a storage stall, a clear that fails at its deadline still
+  makes the client's later resends of that code count as a new event, so the fault can confirm
+  early. A ``ClearFault`` whose PostgreSQL commit has an
+  unknown outcome ends it the same way. No report is lost.
+- A ``PASSED`` for a record that the storage does not hold or holds as ``CLEARED`` writes nothing.
+  When no request of that record and no clear of its code waits in the writer, and no PostgreSQL
+  write of unknown commit outcome waits to be decided, it does not enter the queue: it answers
+  ``accepted=true`` after its read of the storage, also while other reports wait for the storage.
+  That read waits at most for the commit in progress.
+- A report's event time (``first_occurred``, ``last_occurred``) is the time it arrived, also when
+  it waits for the storage.
+- A storage that cannot write now delays the reports; it does not refuse them. Examples: another
+  process holds the SQLite write lock, the disk is full, an I/O error, or the PostgreSQL connection
+  is lost before ``COMMIT``. The reports stay unanswered and are written when the storage
+  takes writes again. The node tries again after 50 ms, doubling up to 1 s. It logs one ERROR when
+  such an outage starts, with the number of waiting reports
+  (``Fault storage unavailable, N report(s) wait and are retried: <reason>``), and one INFO for its
+  end (``Fault storage writes resumed, N report(s) wait``). A failed call that only reads also
+  starts an outage, for example a timer pass on a closed database. Only a write ends one, at the
+  writer's next call that commits a write: a report or a ``ClearFault`` that writes, or a timer
+  pass of ``auto_confirm_after_sec`` that finds a fault to confirm. On SQLite such a call took the
+  write lock; on PostgreSQL it ran an ``INSERT``, ``UPDATE`` or ``DELETE``, also one that matched
+  no row. A call that only reads ends nothing: a timer pass with nothing to confirm, a ``PASSED``
+  for a code that is not stored or is ``CLEARED``, a ``ClearFault`` past its deadline before its
+  first attempt. The node does not see a recovery that no write tried: when the storage recovers
+  and fails again before the next write, the two outages log one ERROR between them.
+- ``accepted=false`` means a validation error, answered at once, a report that the storage
+  refuses for its own content, for example a row that a trigger or a constraint rejects, or a
+  PostgreSQL commit whose outcome is unknown (see `Storage Errors`_). After a refusal for content
+  the reports written with it are written one by one: that report fails alone, with an ERROR that
+  names its fault code, and the others are stored. A batch whose commit outcome is unknown is
+  never sent again by the writer; the node writes a report of it again only when the server says
+  it was not committed.
+- At most ``report_fault_queue_depth`` distinct reports wait. A report past that gets no answer
+  and a WARN (``ReportFault queue full``, at most one per second); its reporter sends it again.
+- ``ClearFault`` runs behind the reports that arrived before it, so it never overtakes a report of
+  the same fault code. It clears one record: without a ``source_id``, a code with several active
+  records answers ``success=false`` with ``ambiguous`` at once, and a code with no record answers
+  ``not found`` at once. When the storage stays unavailable for ``clear_timeout_sec`` after the
+  request, or the time is up before its turn comes, it answers ``success=false`` with the reason
+  and is never applied later. It answers at most one storage attempt after ``clear_timeout_sec``:
+  the attempt that runs then. On SQLite an attempt does not wait for the write lock. On PostgreSQL
+  an attempt waits up to 200 ms for each lock and 2 s for each statement, a new connection up to
+  ``connect_timeout`` (default 2 s) for each host address, and a server that went off the network
+  up to ``tcp_user_timeout`` (default 5 s).
+- A timer pass that the storage refuses because it cannot write logs nothing of its own: the
+  outage's ERROR and INFO cover it. It runs again on its next tick. A newer timer pass replaces a
+  waiting one and queues behind the requests that arrived before it.
+- On shutdown the write in progress ends and its answers are sent before the process exits, also
+  to the resends that merge into it meanwhile. Reports that wait get no answer, and their reporters
+  send them to the next fault manager. A request that merges into no report gets no answer and a
+  WARN (``ReportFault '<code>' gets no answer: the fault manager is shutting down``, at most one
+  per second).
+- After the storage could not write, the node commits and answers up to
+  ``report_fault_queue_depth`` reports at once. A client whose response queue is smaller can miss
+  its answer: the fault is stored, and the client's call times out. The
+  FaultReporter's queue is ``fault_reporter.delivery.reply_queue_depth`` (100), the gateway's is
+  ``fault_manager.reply_queue_depth`` (10). A ROS client that calls ``~/report_fault`` directly
+  sets the depth in its own client QoS.
+
+Known limits:
+
+- An answer lost in flight counts once more: the reporter sends a report that is already stored.
+- A resend of one record that crosses a ``ClearFault`` of another record of its code counts once
+  more: the clear's record is known only when it runs, so it ends the merges of every record of
+  its code.
+- A resend that crosses a clear or a heal of its record's correlation root still merges: the
+  cascade reaches the record only when it runs, after the resend arrived. The resend writes
+  nothing, so the record stays ``CLEARED`` until its next report.
+- A resend that arrives on shutdown after the last answers were sent gets no answer and counts
+  once more at the next fault manager.
+- A time-based confirmation, or the startup change of ``HEALED`` faults to ``CLEARED``, whose
+  PostgreSQL commit has an unknown outcome is not queued. When the server committed it, the faults
+  hold the new status with no audit record, event or capture for that change.
+- A PostgreSQL report whose commit has an unknown outcome is lost when the server cannot tell
+  whether its transaction committed, or when the node restarts before it decides.
+- The gateway's fault triggers send ``ReportFault`` through a transport that waits up to
+  ``fault_manager.service_timeout_sec`` (5 s) and holds the gateway's other fault calls meanwhile.
+  While the storage cannot write, such a report waits that long. The fault manager keeps it
+  queued and stores it later.
+- A power cut is not tested. The tests kill the node right after an answer and find the report
+  stored after a restart.
 
 PostgreSQL Storage
 ~~~~~~~~~~~~~~~~~~
@@ -190,6 +316,35 @@ starts. Values that libpq checks only when it connects, such as ``sslmode=requir
 every attempt. If the server can be reached only later and then refuses the schema, the node stops
 at that point.
 
+Every transaction after startup sets ``lock_timeout`` 200 ms and ``statement_timeout`` 2 s, reads
+and the schema check of a new connection included. While an attempt waits for a lock it holds the
+storage, so other calls wait up to 200 ms behind it. A read makes one attempt: a lock held by
+another session that blocks reads (``ACCESS EXCLUSIVE``, taken for example by ``ALTER TABLE``,
+``TRUNCATE``, ``VACUUM FULL`` or ``LOCK TABLE`` without a mode) fails it, and a service with an
+error field answers ``Fault storage unavailable``; ``ListFaults`` answers an empty list. The writer
+makes one attempt per write, with one connection try: a table lock held by another session fails
+the attempt, and the writer tries again, see `Reports While the Storage Cannot Write`_. A capture
+write (snapshots, freeze frame, rosbag rows) tries again for 5 s, as on SQLite, and does not hold
+the storage between attempts, so ``GetFault`` and ``ListFaults`` answer meanwhile. A capture write
+that still finds the lock after 5 s fails and stores none of its rows:
+
+- Snapshots: the ERROR
+  ``Capture job for '<code>' threw: store_snapshots gave up waiting: ...``.
+  The capture stops there and stores no freeze frame.
+- Freeze frame: the ERROR
+  ``Capture job for '<code>' threw: store_freeze_frame gave up waiting: ...``.
+- Rosbag rows: the WARN
+  ``Failed to store rosbag metadata for '<bag>' (store_rosbag_files gave up waiting: ...)``.
+
+The startup transactions wait for a lock held by another session without a bound: the schema
+creation, the near-miss trim and the reclassification of ``HEALED`` faults, before the node creates
+its services. The read of the highest snapshot capture id is bounded like every read. When it fails
+at startup, the first capture runs it again; when it fails then, that capture is skipped with the
+WARN ``Skipping snapshot capture for fault '<code>': fault storage unavailable``, and the next
+capture tries again.
+
+Reads keep their own connection retries below.
+
 When a connection is lost, the node tries twice, 500 ms apart. After a failed round, requests fail
 at once for 5 seconds, then the next request tries once more. An attempt waits at most
 ``connect_timeout`` seconds (default 2) for each host address, so a server that does not answer
@@ -208,6 +363,8 @@ libpq service (``service=`` or ``PGSERVICE``) the node adds none of these defaul
 the service file.
 
 While there is no storage, a service that has an error field answers ``Fault storage unavailable``.
+``ReportFault`` requests wait until the server can be reached, and ``ClearFault`` answers
+``success=false`` after ``clear_timeout_sec``.
 ``ListFaults`` has no error field and answers with an empty list. The near-miss trim and the
 reclassification of HEALED faults run only at startup, so they are skipped when the server cannot
 be reached then. Snapshot capture starts with the first answer of the server. The bags of a fault
@@ -228,6 +385,7 @@ Report Queue
    fault_manager:
      ros__parameters:
        report_fault_queue_depth: 100       # Requests ~/report_fault holds until read (1-65536)
+       clear_timeout_sec: 3.0              # How long ClearFault waits for the storage (0.1-60)
 
 .. list-table::
    :header-rows: 1
@@ -238,23 +396,33 @@ Report Queue
      - Description
    * - ``report_fault_queue_depth``
      - ``100``
-     - Requests ``~/report_fault`` holds until the node reads them. The same depth applies to the
-       answers that clients have not acknowledged yet. Read once at startup; setting it on a
-       running node is refused. A value outside 1 to 65536 is clamped to the nearest end with a
-       warning.
+     - Requests ``~/report_fault`` holds until the node reads them, and the most distinct reports
+       that wait for a write. The same depth applies to the answers that clients have not
+       acknowledged yet. Read once at startup; setting it on a running node is refused. A value
+       outside 1 to 65536 is clamped to the nearest end with a warning.
+   * - ``clear_timeout_sec``
+     - ``3.0``
+     - How long a ``ClearFault`` waits for a storage that cannot write or behind other writes.
+       Then it answers ``success=false`` and is never applied. Read once at startup. A value
+       outside 0.1 to 60, or NaN, is clamped with a warning that names the value used. Keep it below
+       the gateway's ``fault_manager.service_timeout_sec`` (5 s), or the gateway times out before
+       the answer. The gateway side of this is not tested in the fault manager's tests.
 
-Past the depth the middleware drops requests without an answer. Size it for the requests that
-can arrive at once: a FaultReporter has one request in flight per fault code, and the OPC UA plugin
-sends up to 256 buffered reports at once when the fault manager becomes reachable.
+Past the depth a report gets no answer: the middleware drops requests the node has not read, or
+the node leaves a new distinct report unanswered while that many wait for a write. Size it for the
+requests that can arrive at once: a FaultReporter has one request in flight per fault code, and
+the OPC UA plugin sends up to 256 buffered reports at once when the fault manager becomes
+reachable.
 
 - ``FaultReporter`` sends a dropped report again after ``ack_timeout_sec``.
 - graph_watchdog and the gateway's fault triggers report again on their next tick while the
   condition holds.
 - The OPC UA plugin reports once per alarm transition, so a dropped report is lost.
 
-A deep queue that the node reads slowly also costs duplicates: a FaultReporter request that waits
-longer than ``ack_timeout_sec`` is sent again while the first copy is still in the queue, and the
-manager processes both. A repeated FAILED counts toward the debounce.
+A FaultReporter request that waits longer than ``ack_timeout_sec`` is sent again. The copy merges
+into the reporter's newest request of that record and counts once, while that request's answer is
+not sent and no ``ClearFault`` of the code arrived after it; see
+`Reports While the Storage Cannot Write`_.
 
 Debounce Settings
 ~~~~~~~~~~~~~~~~~
@@ -982,9 +1150,10 @@ directory is gone. An unavailable one removes nothing: one ERROR names ``storage
 marker cannot be looked up, or no recorded directory exists when the new id of a store from before the
 marker could not be saved) and the number of rows, and the fault manager reports the fault ``ROSBAG_STORAGE_UNAVAILABLE`` (severity
 ``CRITICAL``, source the fault manager node, description the text of the ERROR before its advice).
-That fault starts no capture. Clearing it does not end the unavailable state, and a report of it
-that the storage has not accepted yet is dropped, also when the clear is announced late, after a
-PostgreSQL commit of unknown outcome. When the rows or the store id cannot be read at startup (a PostgreSQL
+That fault starts no capture. Clearing it does not end the unavailable state. A report of it that
+is not in the report queue yet is dropped, also when the clear is announced late, after a
+PostgreSQL commit of unknown outcome; a report of it that enters the queue while the clear waits
+there or is being written is written after the clear, so the fault is ``CONFIRMED`` again. When the rows or the store id cannot be read at startup (a PostgreSQL
 server that cannot be reached), one WARN is logged and the check waits for the storage: until it
 runs, no rule removes a recording and ``GetRosbag`` and ``ListRosbags`` keep the rows of the
 directories they do not find. The check runs once the storage answers, at the next own-fault pass
@@ -1210,12 +1379,12 @@ removes the recordings of earlier episodes of the code. Such a heal ends the fau
 ``snapshots.recapture_cooldown_sec`` as a clear does, so a fault that confirms again inside the cooldown
 is recorded again. Without ``on_healed`` the recordings and the cooldown stay.
 
-Both actions run at the status change, resolved with the fault's severity at that moment. When the
-read after a heal fails, ``on_healed`` runs at a later read in the same run, only if the fault still
-reads as the heal left it: at the next report or clear, at the next tick of the time-based
-confirmation or correlation cleanup timer, or from the timer that reads again once a second while
-such writes wait. A recording shared by a burst loses only the link of the fault that healed or was
-cleared; the directory is removed with the last link. Each removed recording is logged as
+Both actions run at the status change, resolved with the fault's severity at that moment, as the
+write read it in its own transaction: the decision makes no further storage call. A report or clear
+whose transaction loses the storage before it commits, its read included, commits nothing and waits
+to be written again with the other refused writes; the action runs at its commit. A recording
+shared by a burst loses only the link of the fault that healed or was cleared; the directory is
+removed with the last link. Each removed recording is logged as
 ``Recording removed: <id> (fault healed)`` or ``(fault cleared)``, after its directory is gone.
 
 **A recording made before a delete action never survives it.** Each fault code joins a recording when
@@ -1226,8 +1395,10 @@ is closed but not stored yet when its fault heals or is cleared with delete is n
 fault, also when the fault fails again before the store. A fault that joins after the delete action
 keeps its row, unless it is still HEALED or CLEARED with delete when the recording is stored: a
 confirmation whose capture runs only after the fault healed or was cleared with delete stores no row.
-If the removal itself fails (logged as a warning, ``Heal cleanup ... failed`` or ``Auto-cleanup ... failed``), the stored
-recordings stay until a space limit, the age limit or a later status change removes them.
+If the removal itself fails, also when the storage connection is lost right after the write
+committed (logged as a warning, ``Heal cleanup ... failed`` or ``Auto-cleanup ... failed``), the
+stored recordings stay until a space limit, the age limit or a later heal or deleting clear of the
+fault removes them. Nothing retries the removal.
 
 **Startup reclassification.** A fault that is HEALED at startup while healing is now disabled for its
 code becomes CLEARED. Its recordings are deleted only when its rule says ``on_cleared: delete``
@@ -1477,9 +1648,13 @@ fault manager node, description the errors). That fault starts no capture. Clear
 the configuration: the next fault that confirms after the clear reports it again. A confirmation
 committed before the clear does not, also when it is announced after it, and also when the clear
 itself is announced late, after a PostgreSQL commit of unknown outcome. A start with a valid configuration
-(or none) clears it. If the fault storage is unreachable at start, or refuses the report or the clear (for example a
-SQLite file another process holds locked), the node still starts, logs it and retries every second until
-the storage accepts it. A later report that the storage refuses is retried every second the same way.
+(or none) clears it. The report and the clear of the fault go through the report queue as a
+``ReportFault`` and a ``ClearFault`` call do: while the storage cannot write (for example a SQLite file
+another process holds locked, or a PostgreSQL server that cannot be reached at start) they wait there,
+and the node still starts. A report that the queue does not take because it is full, a report the
+storage refuses and a clear not applied within ``clear_timeout_sec`` are logged and tried again every
+second. A report of the fault that enters the queue while a clear of the fault waits there or is
+being written is written after the clear, so the fault is ``CONFIRMED`` again.
 
 At startup the fault manager also warns once, listing every parameter override that no declaration
 consumed, so a misspelled key does not pass unnoticed.

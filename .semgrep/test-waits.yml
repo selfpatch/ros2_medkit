@@ -16,7 +16,8 @@ rules:
     languages: [python]
     severity: ERROR
     paths:
-      # The sleep of the shared poll, ros_graph.wait_until, carries a nosemgrep.
+      # The sleeps of the shared polls, ros_graph.wait_until and
+      # medkit_test_harness.wait_until, carry a nosemgrep.
       include:
         - '**/test/**'
         - '**/tests/**'
@@ -28,8 +29,10 @@ rules:
       signal: proc_output.waitFor or ManagedProcess.wait_for_line for a line a
       process prints, `assert event.wait(timeout=...)` for an event a thread
       sets. For a state nothing signals, poll it:
-      ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...),
-      wait_for_publishers, probe_service, or entity_cache.wait_refresh_passes.
+      ros2_medkit_test_utils.ros_graph.wait_until(lambda: ..., timeout=...)
+      (medkit_test_harness.wait_until in a package ros2_medkit_integration_tests
+      depends on), wait_for_publishers, probe_service, or
+      entity_cache.wait_refresh_passes.
       A sleep that is not a wait, such as a slow fake or a publish rate, carries
       `# nosemgrep: medkit-test-sleep -- <reason>`.
     pattern-either:

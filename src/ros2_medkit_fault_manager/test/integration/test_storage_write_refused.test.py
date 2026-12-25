@@ -14,19 +14,21 @@
 # limitations under the License.
 
 """
-A write the SQLite storage refuses fails that request, not the process.
+A write the SQLite storage refuses delays the request; it does not refuse it.
 
 The test holds the write lock of the fault database from its own connection.
-The database is in WAL mode, so the node still reads, and its next write waits
-out the busy timeout and fails with "database is locked". ReportFault must
-answer accepted=false, the time-based confirmation timer must log and keep
-running, and both must work again once the lock is released.
+The database is in WAL mode, so the node still reads and its writes are
+refused. ReportFault must not answer accepted=false: the report waits and is
+stored once the lock is released. Each outage logs one ERROR and its end one
+INFO. That ERROR also covers the time-based confirmation: ticks refused during
+the outage log no ERROR of their own. The timer keeps running and confirms
+once the lock is released.
 """
 
 import os
 import re
 import shutil
-import sqlite3
+import sys
 import tempfile
 import time
 import unittest
@@ -38,23 +40,32 @@ import launch_testing.asserts
 import launch_testing.markers
 import rclpy
 from rclpy.node import Node
-from ros2_medkit_msgs.msg import Fault
 from ros2_medkit_msgs.srv import ListFaults, ReportFault
 
-# sqlite3_busy_timeout(db_, 5000) in sqlite_fault_storage.cpp.
-BUSY_TIMEOUT_SEC = 5.0
-
-# One busy timeout for the refusal, one more as margin for sanitizer builds.
-REFUSAL_DEADLINE_SEC = 2 * BUSY_TIMEOUT_SEC
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fault_manager_harness import (  # noqa: E402, I100
+    ALL_STATUSES, call, call_until_answered, count_lines, failed_request, report_client, Reporter,
+    RESEND_AFTER_RELEASE_SEC, STORAGE_UNAVAILABLE, WriteLock, WRITES_RESUMED)
 
 # Below -1, so a first FAILED stays PREFAILED and only the timer confirms it.
 CONFIRMATION_THRESHOLD = -2
 AUTO_CONFIRM_SEC = 3.0
 
-# The timer runs once a second: the window, one tick, one busy timeout, then margin.
-TIMER_DEADLINE_SEC = AUTO_CONFIRM_SEC + 1.0 + BUSY_TIMEOUT_SEC + 20.0
+# The timer runs once a second: the window, one tick, then margin for sanitizer builds.
+TIMER_DEADLINE_SEC = AUTO_CONFIRM_SEC + 1.0 + 20.0
 
-ALL_STATUSES = ['PREFAILED', 'PREPASSED', 'CONFIRMED', 'HEALED', 'CLEARED']
+# How long the fault manager may take to log that the storage refuses writes.
+OUTAGE_LOG_SEC = 10.0
+
+# Ticks refused while the lock is held.
+REFUSED_TICKS = 3
+# Every ERROR line that reports a refused write or a failed timer pass.
+OUTAGE_ERROR = re.compile(r'\[ERROR\].*(storage unavailable|timer failed|Timer tick failed)')
+# The writer's DEBUG line for a tick the storage refused.
+TICK_REFUSED = re.compile(r'Tick refused by the fault storage')
+
+# Commit after the release: one writer back-off, then margin for sanitizer builds.
+STORE_DEADLINE_SEC = 15.0
 
 _temp_dirs = []
 
@@ -80,6 +91,7 @@ def generate_test_description():
             'auto_confirm_after_sec': AUTO_CONFIRM_SEC,
             'snapshots.enabled': False,
         }],
+        ros_arguments=['--log-level', 'fault_manager.writer:=debug'],
         sigterm_timeout='30',
         sigkill_timeout='15',
     )
@@ -93,29 +105,15 @@ def generate_test_description():
     )
 
 
-class WriteLock:
-    """The write lock of the fault database, held from the test's own connection."""
-
-    def __init__(self, path):
-        self._conn = sqlite3.connect(path, isolation_level=None, timeout=30.0)
-        # WAL mode: other connections keep reading, every writer waits.
-        self._conn.execute('BEGIN EXCLUSIVE')
-
-    def release(self):
-        self._conn.execute('ROLLBACK')
-        self._conn.close()
-
-
 class TestStorageWriteRefused(unittest.TestCase):
-    """A refused write fails one request or one timer pass, and the node keeps serving."""
+    """A refused write delays a report or one timer pass, and the node keeps serving."""
 
     @classmethod
     def setUpClass(cls):
         rclpy.init()
         try:
             cls.node = Node('test_storage_write_refused_client')
-            cls.report_client = cls.node.create_client(
-                ReportFault, '/fault_manager/report_fault')
+            cls.report_client = report_client(cls.node)
             cls.list_client = cls.node.create_client(ListFaults, '/fault_manager/list_faults')
             assert cls.report_client.wait_for_service(timeout_sec=30.0), \
                 'report_fault service not available'
@@ -124,7 +122,7 @@ class TestStorageWriteRefused(unittest.TestCase):
             # An empty fault_code is rejected before any write; ListFaults only reads.
             for client, request in ((cls.report_client, ReportFault.Request()),
                                     (cls.list_client, ListFaults.Request())):
-                assert cls._wait_until_answered(client, request), \
+                assert call_until_answered(cls.node, client, request) is not None, \
                     f'{client.srv_name} never answered a call'
         except Exception:
             rclpy.shutdown()
@@ -135,35 +133,10 @@ class TestStorageWriteRefused(unittest.TestCase):
         cls.node.destroy_node()
         rclpy.shutdown()
 
-    @classmethod
-    def _wait_until_answered(cls, client, request, timeout_sec=30.0):
-        """Call until one is answered: a reply sent before the reply reader matched is lost."""
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            future = client.call_async(request)
-            rclpy.spin_until_future_complete(cls.node, future, timeout_sec=2.0)
-            if future.done():
-                return True
-        return False
-
-    def _call(self, client, request, timeout_sec=30.0):
-        future = client.call_async(request)
-        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout_sec)
-        return future.result() if future.done() else None
-
-    def _report_failed(self, fault_code, timeout_sec=30.0):
-        request = ReportFault.Request()
-        request.fault_code = fault_code
-        request.event_type = ReportFault.Request.EVENT_FAILED
-        request.severity = Fault.SEVERITY_ERROR
-        request.description = 'storage write refused test'
-        request.source_id = '/storage_test'
-        return self._call(self.report_client, request, timeout_sec)
-
     def _codes(self, statuses):
         request = ListFaults.Request()
         request.statuses = statuses
-        response = self._call(self.list_client, request)
+        response = call(self.node, self.list_client, request)
         self.assertIsNotNone(response, 'ListFaults got no answer: the fault manager stopped')
         return [fault.fault_code for fault in response.faults]
 
@@ -175,49 +148,83 @@ class TestStorageWriteRefused(unittest.TestCase):
             rclpy.spin_once(self.node, timeout_sec=0.2)
         return False
 
-    def test_01_report_under_lock_is_refused_then_stored(self, proc_output, fault_manager_node):
-        """Under the lock ReportFault answers accepted=false and reads go on; then it stores."""
-        code = 'STORAGE_LOCKED_REPORT'
+    def _wait_for_line_count(self, reporter, proc_output, process, pattern, count, timeout_sec):
+        """Spin the reporter until `pattern` matched `count` lines of the node's output."""
+        return reporter.spin_until(
+            lambda: count_lines(proc_output, process, pattern) >= count, timeout_sec)
+
+    def _outage(self, cycle, proc_output, fault_manager_node):
+        """Report three codes under the lock; none is refused, all are stored after it."""
+        codes = [f'STORAGE_LOCKED_{cycle}_{i}' for i in range(3)]
+        reporter = Reporter(self.node, self.report_client)
         lock = WriteLock(_db_path())
         try:
-            started = time.monotonic()
-            response = self._report_failed(code, timeout_sec=REFUSAL_DEADLINE_SEC)
-            elapsed = time.monotonic() - started
-            self.assertIsNotNone(
-                response,
-                f'ReportFault got no answer within {REFUSAL_DEADLINE_SEC}s: the refused write '
-                'ended the fault manager')
-            self.assertFalse(response.accepted, 'a write the storage refused was accepted')
-            self.assertLessEqual(elapsed, REFUSAL_DEADLINE_SEC)
-            proc_output.assertWaitFor(
-                expected_output=re.compile(r'ReportFault failed: .*database is locked'),
-                process=fault_manager_node, timeout=10.0)
-
-            self.assertNotIn(code, self._codes(ALL_STATUSES),
-                             'the refused report is listed although its write failed')
+            for code in codes:
+                reporter.send(failed_request(code, description='storage write refused test'))
+            self.assertTrue(
+                self._wait_for_line_count(reporter, proc_output, fault_manager_node,
+                                          STORAGE_UNAVAILABLE, cycle, OUTAGE_LOG_SEC),
+                f'outage {cycle}: the fault manager never logged that the storage refuses writes')
+            self.assertEqual(reporter.refused(), [],
+                             'a report was answered accepted=false while writes were refused')
+            listed = self._codes(ALL_STATUSES)
+            for code in codes:
+                self.assertFalse(reporter.answered(code),
+                                 f'{code} was answered although its write was refused')
+                self.assertNotIn(code, listed, f'{code} is listed although its write was refused')
         finally:
             lock.release()
+        reporter.resend_after_sec = RESEND_AFTER_RELEASE_SEC
 
-        response = self._report_failed(code)
-        self.assertIsNotNone(response, 'ReportFault got no answer after the lock was released')
-        self.assertTrue(response.accepted, 'the report after the lock was released was refused')
-        self.assertIn(code, self._codes(ALL_STATUSES),
-                      'the report after the lock was released was not stored')
+        self.assertTrue(reporter.spin_until(reporter.all_answered, STORE_DEADLINE_SEC),
+                        f'outage {cycle}: a report got no answer after the lock was released')
+        self.assertEqual(reporter.refused(), [], 'a report was answered accepted=false')
+        listed = self._codes(ALL_STATUSES)
+        for code in codes:
+            self.assertIn(code, listed, f'{code} was not stored after the lock was released')
+        self.assertTrue(
+            self._wait_for_line_count(reporter, proc_output, fault_manager_node,
+                                      WRITES_RESUMED, cycle, OUTAGE_LOG_SEC),
+            f'outage {cycle}: the fault manager never logged that writes resumed')
 
-    def test_02_timer_under_lock_logs_and_retries(self, proc_output, fault_manager_node):
-        """The confirmation timer logs the refused write, changes nothing, and confirms after."""
+    def test_01_reports_under_lock_wait_and_are_stored(self, proc_output, fault_manager_node):
+        """Two outages in a row: nothing refused, all stored, one ERROR and one INFO each."""
+        self._outage(1, proc_output, fault_manager_node)
+        self._outage(2, proc_output, fault_manager_node)
+        self.assertEqual(count_lines(proc_output, fault_manager_node, STORAGE_UNAVAILABLE), 2,
+                         'expected one "storage unavailable" ERROR per outage')
+        self.assertEqual(count_lines(proc_output, fault_manager_node, WRITES_RESUMED), 2,
+                         'expected one "storage writes resumed" INFO per outage')
+
+    def test_02_timer_under_lock_logs_one_error(self, proc_output, fault_manager_node):
+        """Refused confirmation passes log one ERROR, change nothing, and confirm after."""
         code = 'STORAGE_LOCKED_TIMER'
-        response = self._report_failed(code)
-        self.assertIsNotNone(response, 'ReportFault got no answer')
-        self.assertTrue(response.accepted)
+        reporter = Reporter(self.node, self.report_client)
+        reporter.send(failed_request(code, description='storage write refused test'))
+        self.assertTrue(reporter.spin_until(reporter.all_answered, STORE_DEADLINE_SEC),
+                        'ReportFault got no answer')
+        self.assertEqual(reporter.answers(code)[0], True)
 
+        errors_before = count_lines(proc_output, fault_manager_node, OUTAGE_ERROR)
+        resumed_before = count_lines(proc_output, fault_manager_node, WRITES_RESUMED)
+        refused_before = count_lines(proc_output, fault_manager_node, TICK_REFUSED)
         lock = WriteLock(_db_path())
         try:
             self.assertIn(code, self._codes(['PREFAILED']),
                           'the fault left PREFAILED before the lock was taken')
+            self.assertTrue(
+                reporter.spin_until(
+                    lambda: (count_lines(proc_output, fault_manager_node, TICK_REFUSED)
+                             - refused_before >= REFUSED_TICKS
+                             or count_lines(proc_output, fault_manager_node, OUTAGE_ERROR)
+                             - errors_before >= 2),
+                    TIMER_DEADLINE_SEC + REFUSED_TICKS),
+                f'{REFUSED_TICKS} confirmation passes were not refused while the lock was held')
+            errors = count_lines(proc_output, fault_manager_node, OUTAGE_ERROR) - errors_before
+            self.assertEqual(errors, 1, f'{errors} ERROR lines for one outage of the timer')
             proc_output.assertWaitFor(
-                expected_output=re.compile(r'auto_confirm timer failed.*database is locked'),
-                process=fault_manager_node, timeout=TIMER_DEADLINE_SEC)
+                expected_output=re.compile(r'\[ERROR\].*storage unavailable.*database is locked'),
+                process=fault_manager_node, timeout=1.0)
 
             self.assertIn(code, self._codes(['PREFAILED']),
                           'the refused confirmation changed the fault')
@@ -229,6 +236,13 @@ class TestStorageWriteRefused(unittest.TestCase):
         self.assertTrue(
             self._wait_for_status(code, 'CONFIRMED', TIMER_DEADLINE_SEC),
             'the timer did not confirm the fault after the lock was released')
+        self.assertTrue(
+            self._wait_for_line_count(reporter, proc_output, fault_manager_node, WRITES_RESUMED,
+                                      resumed_before + 1, OUTAGE_LOG_SEC),
+            'the end of the timer outage was not logged')
+        self.assertEqual(
+            count_lines(proc_output, fault_manager_node, OUTAGE_ERROR) - errors_before, 1,
+            'the timer logged an ERROR after the outage ended')
 
 
 @launch_testing.post_shutdown_test()

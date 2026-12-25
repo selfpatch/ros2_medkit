@@ -924,7 +924,7 @@ TEST_F(RosbagCaptureTest, OnFaultClearedWhileDisabled) {
   auto snapshot_config = create_snapshot_config();
   RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, snapshot_config);
   // Should not throw when disabled
-  EXPECT_NO_THROW(capture.on_fault_cleared(rec("TEST_FAULT")));
+  EXPECT_NO_THROW(capture.on_fault_cleared(rec("TEST_FAULT"), 0));
 }
 
 TEST_F(RosbagCaptureTest, OnFaultPrefailedStartsLazyCapture) {
@@ -1591,7 +1591,7 @@ TEST_F(RosbagCaptureIntegrationTest, FullFaultLifecycleWithNoMessages) {
   spin_for(std::chrono::milliseconds(300));
 
   // Clear the fault
-  capture.on_fault_cleared(rec("TEST_FAULT_001"));
+  capture.on_fault_cleared(rec("TEST_FAULT_001"), 0);
 
   // Stop capture
   capture.stop();
@@ -1621,7 +1621,7 @@ TEST_F(RosbagCaptureIntegrationTest, AcknowledgingKeepsAHistoryTheOperatorConfig
   ASSERT_FALSE(storage.get_rosbag_files(rec("KEEPS_HISTORY")).empty()) << "nothing was recorded to keep";
   const auto before = storage.get_rosbag_files(rec("KEEPS_HISTORY")).size();
 
-  capture.on_fault_cleared(rec("KEEPS_HISTORY"));
+  capture.on_fault_cleared(rec("KEEPS_HISTORY"), 0);
 
   EXPECT_EQ(storage.get_rosbag_files(rec("KEEPS_HISTORY")).size(), before)
       << "acknowledging the fault destroyed the recordings the cap was raised to keep";
@@ -1655,7 +1655,7 @@ TEST_F(RosbagCaptureIntegrationTest, AcknowledgingDuringThePostRollKeepsAConfigu
   // The acknowledgement arrives while the post-fault window still runs, so the
   // store reports the fault as CLEARED by the time finalize asks.
   ASSERT_TRUE(storage.clear_fault({"ACK_MID_ROLL", "/node"}));
-  capture.on_fault_cleared({"ACK_MID_ROLL", "/node"});
+  capture.on_fault_cleared({"ACK_MID_ROLL", "/node"}, ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR);
 
   EXPECT_TRUE(wait_for_row(storage, FaultId{"ACK_MID_ROLL", "/node"}, std::chrono::milliseconds(8000)));
   capture.wait_for_stored_recordings();
@@ -1684,7 +1684,7 @@ TEST_F(RosbagCaptureIntegrationTest, AcknowledgingStillCleansUpWhenNoHistoryIsCo
 
   ASSERT_FALSE(storage.get_rosbag_files(rec("CLEANED_UP")).empty());
 
-  capture.on_fault_cleared(rec("CLEANED_UP"));
+  capture.on_fault_cleared(rec("CLEANED_UP"), 0);
 
   EXPECT_TRUE(storage.get_rosbag_files(rec("CLEANED_UP")).empty()) << "auto_cleanup stopped working at the default cap";
   capture.stop();
@@ -1883,7 +1883,7 @@ TEST_F(RosbagCaptureIntegrationTest, AClearWhileTheRowIsStoredTakesTheRowWithIt)
   // the fault in the store, then runs the hook, as FaultManagerCore does.
   ASSERT_TRUE(gated.clear_fault(rec("CLEARED_IN_STORE")));
   auto cleared = std::async(std::launch::async, [&capture]() {
-    capture.on_fault_cleared(rec("CLEARED_IN_STORE"));
+    capture.on_fault_cleared(rec("CLEARED_IN_STORE"), ros2_medkit_msgs::msg::Fault::SEVERITY_ERROR);
   });
   EXPECT_EQ(cleared.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout)
       << "the clear's delete ran while the row was still being inserted";
@@ -1920,7 +1920,7 @@ TEST_F(RosbagCaptureIntegrationTest, ClearLeavesTheUnlinkToTheWorker) {
   const auto row = storage_->get_rosbag_file(rec("CLEARED_ON_WORKER"));
   ASSERT_TRUE(row.has_value()) << "fill_buffer() buffered nothing, so no recording was stored";
 
-  capture.on_fault_cleared(rec("CLEARED_ON_WORKER"));
+  capture.on_fault_cleared(rec("CLEARED_ON_WORKER"), 0);
   EXPECT_FALSE(storage_->get_rosbag_file(rec("CLEARED_ON_WORKER")).has_value()) << "the clear left its row";
   EXPECT_TRUE(std::filesystem::exists(row->file_path)) << "the clear removed the directory on its own thread";
 
@@ -1987,12 +1987,12 @@ TEST_F(RosbagCaptureIntegrationTest, ClearingOneFaultOfABurstKeepsTheSharedBag) 
   const std::string bag_path = root->file_path;
 
   // Auto-cleanup of one fault must not pull the bag out from under its sibling.
-  capture.on_fault_cleared(rec("CORRELATED"));
+  capture.on_fault_cleared(rec("CORRELATED"), 0);
   EXPECT_TRUE(std::filesystem::exists(bag_path));
   EXPECT_TRUE(storage_->get_rosbag_file(rec("ROOT_CAUSE")).has_value());
 
   // The last reference going away does delete it.
-  capture.on_fault_cleared(rec("ROOT_CAUSE"));
+  capture.on_fault_cleared(rec("ROOT_CAUSE"), 0);
   EXPECT_FALSE(std::filesystem::exists(bag_path));
 
   capture.stop();
@@ -2031,12 +2031,12 @@ TEST_F(RosbagCaptureIntegrationTest, TwoOwnersOfOneCodeShareTheBagAndGetARowEach
 
   // Acknowledging one owner's record unlinks only that row. The bag survives while
   // the other owner still holds it.
-  capture.on_fault_cleared(owner_a);
+  capture.on_fault_cleared(owner_a, 0);
   EXPECT_FALSE(storage_->get_rosbag_file(owner_a).has_value());
   ASSERT_TRUE(storage_->get_rosbag_file(owner_b).has_value());
   EXPECT_TRUE(std::filesystem::exists(row_a->file_path)) << "the other owner still references the bag";
 
-  capture.on_fault_cleared(owner_b);
+  capture.on_fault_cleared(owner_b, 0);
   EXPECT_FALSE(storage_->get_rosbag_file(owner_b).has_value());
   EXPECT_FALSE(std::filesystem::exists(row_a->file_path));
 
@@ -2058,7 +2058,7 @@ TEST_F(RosbagCaptureIntegrationTest, FaultClearedDuringPostRollNeverGetsARow) {
   // The attached fault clears before the post-roll timer fires. Its row has not
   // been written yet - it must be forgotten, not resurrected at finalize, where
   // a leftover row would pin the shared bag forever.
-  capture.on_fault_cleared(rec("CORRELATED"));
+  capture.on_fault_cleared(rec("CORRELATED"), 0);
 
   ASSERT_TRUE(wait_for_row(rec("ROOT_CAUSE"), std::chrono::milliseconds(8000)));
   EXPECT_FALSE(storage_->get_rosbag_file(rec("CORRELATED")).has_value())
@@ -2068,7 +2068,7 @@ TEST_F(RosbagCaptureIntegrationTest, FaultClearedDuringPostRollNeverGetsARow) {
   // must unlink the recording.
   auto root = storage_->get_rosbag_file(rec("ROOT_CAUSE"));
   ASSERT_TRUE(root.has_value());
-  capture.on_fault_cleared(rec("ROOT_CAUSE"));
+  capture.on_fault_cleared(rec("ROOT_CAUSE"), 0);
   EXPECT_FALSE(storage_->get_rosbag_file(rec("ROOT_CAUSE")).has_value());
   EXPECT_FALSE(std::filesystem::exists(root->file_path));
 
@@ -2112,7 +2112,7 @@ TEST_F(RosbagCaptureIntegrationTest, ClearSurvivesAFailingBagCleanup) {
   auto snapshot_config = create_snapshot_config();
   RosbagCapture capture(node_.get(), &storage, rosbag_config, snapshot_config);
 
-  EXPECT_NO_THROW(capture.on_fault_cleared(rec("UNREACHABLE")));
+  EXPECT_NO_THROW(capture.on_fault_cleared(rec("UNREACHABLE"), 0));
   EXPECT_EQ(storage.delete_attempts, 1u) << "the cleanup never reached the store";
   EXPECT_TRUE(storage.get_rosbag_file(rec("UNREACHABLE")).has_value()) << "the failed removal took the row";
   EXPECT_TRUE(std::filesystem::exists(bag_dir)) << "the failed removal took the directory";
@@ -2132,7 +2132,7 @@ TEST_F(RosbagCaptureIntegrationTest, PrimaryClearedDuringPostRollLeavesTheBagToI
   capture.on_fault_confirmed(rec("CORRELATED"));
   // The fault that opened the recording clears mid post-roll; the attached
   // sibling still needs the bag, so the recording finalises for it alone.
-  capture.on_fault_cleared(rec("ROOT_CAUSE"));
+  capture.on_fault_cleared(rec("ROOT_CAUSE"), 0);
 
   ASSERT_TRUE(wait_for_row(rec("CORRELATED"), std::chrono::milliseconds(8000)));
   EXPECT_FALSE(storage_->get_rosbag_file(rec("ROOT_CAUSE")).has_value())
@@ -2142,7 +2142,7 @@ TEST_F(RosbagCaptureIntegrationTest, PrimaryClearedDuringPostRollLeavesTheBagToI
   ASSERT_TRUE(correlated.has_value());
   EXPECT_TRUE(std::filesystem::exists(correlated->file_path));
 
-  capture.on_fault_cleared(rec("CORRELATED"));
+  capture.on_fault_cleared(rec("CORRELATED"), 0);
   EXPECT_FALSE(std::filesystem::exists(correlated->file_path));
 
   capture.stop();
@@ -2160,8 +2160,8 @@ TEST_F(RosbagCaptureIntegrationTest, BurstFullyClearedDuringPostRollDiscardsTheB
 
   capture.on_fault_confirmed(rec("ROOT_CAUSE"));
   capture.on_fault_confirmed(rec("CORRELATED"));
-  capture.on_fault_cleared(rec("CORRELATED"));
-  capture.on_fault_cleared(rec("ROOT_CAUSE"));
+  capture.on_fault_cleared(rec("CORRELATED"), 0);
+  capture.on_fault_cleared(rec("ROOT_CAUSE"), 0);
 
   // Let the post-roll timer fire with nothing left to register.
   spin_for(std::chrono::milliseconds(1500));
@@ -3041,7 +3041,7 @@ TEST_F(RosbagCaptureIntegrationTest, BoundaryFaultClearedDuringItsOwnWindowDisca
   capture.start();
   capture.on_fault_confirmed(rec("CLEARED_BOUNDARY"));  // empty buffer -> post-fault-only
   spin_for(std::chrono::milliseconds(200));
-  capture.on_fault_cleared(rec("CLEARED_BOUNDARY"));
+  capture.on_fault_cleared(rec("CLEARED_BOUNDARY"), 0);
   spin_for(std::chrono::milliseconds(2000));  // past the window, finalise ran
   capture.wait_for_stored_recordings();
 
@@ -3421,7 +3421,7 @@ TEST_F(RosbagCaptureIntegrationTest, FaultClearedBeforeConfirmed) {
   // Prefail then clear (fault didn't confirm)
   capture.on_fault_prefailed(rec("CLEARED_EARLY"));
   spin_for(std::chrono::milliseconds(50));
-  capture.on_fault_cleared(rec("CLEARED_EARLY"));
+  capture.on_fault_cleared(rec("CLEARED_EARLY"), 0);
 
   // Should not crash
   spin_for(std::chrono::milliseconds(100));

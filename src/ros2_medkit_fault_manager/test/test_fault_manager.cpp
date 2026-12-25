@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,6 +40,7 @@
 #include <std_msgs/msg/float64.hpp>
 
 #include "rclcpp/rclcpp.hpp"
+#include "medkit_test/wait_until.hpp"
 #include "rcutils/logging.h"
 #include "ros2_medkit_fault_manager/fault_audit_log.hpp"
 #include "ros2_medkit_fault_manager/fault_manager_node.hpp"
@@ -4065,6 +4068,222 @@ TEST_F(SnapshotReadPathTest, FreezeFrameStaysVisibleBehindRetainedSnapshots) {
     }
   }
   EXPECT_TRUE(frame_served) << "retained snapshots must not hide the most recent freeze-frame";
+}
+
+namespace {
+
+/// Every log line of the process while an instance lives, formatted. Replaces the output handler.
+class LogLines {
+ public:
+  LogLines() : previous_(rcutils_logging_get_output_handler()) {
+    instance_.store(this);
+    rcutils_logging_set_output_handler(&LogLines::handle);
+  }
+  ~LogLines() {
+    rcutils_logging_set_output_handler(previous_);
+    instance_.store(nullptr);
+  }
+  LogLines(const LogLines &) = delete;
+  LogLines & operator=(const LogLines &) = delete;
+  LogLines(LogLines &&) = delete;
+  LogLines & operator=(LogLines &&) = delete;
+
+  size_t size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lines_.size();
+  }
+  bool contains(const std::string & text, size_t since = 0) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(lines_.begin() + static_cast<std::ptrdiff_t>(std::min(since, lines_.size())), lines_.end(),
+                       [&text](const std::string & line) {
+                         return line.find(text) != std::string::npos;
+                       });
+  }
+
+ private:
+  static void handle(const rcutils_log_location_t * /*location*/, int /*severity*/, const char * /*name*/,
+                     rcutils_time_point_value_t /*timestamp*/, const char * format, va_list * args) {
+    LogLines * capture = instance_.load();
+    if (capture == nullptr) {
+      return;
+    }
+    std::array<char, 2048> buffer{};
+    va_list copy;
+    va_copy(copy, *args);
+    // The format comes from the logging call site. clang reports -Wformat-nonliteral here, GCC does not.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+    std::vsnprintf(buffer.data(), buffer.size(), format, copy);
+#pragma GCC diagnostic pop
+    va_end(copy);
+    std::lock_guard<std::mutex> lock(capture->mutex_);
+    capture->lines_.emplace_back(buffer.data());
+  }
+
+  static inline std::atomic<LogLines *> instance_{nullptr};
+  rcutils_logging_output_handler_t previous_;
+  mutable std::mutex mutex_;
+  std::vector<std::string> lines_;
+};
+
+/// The status of @p code in the SQLite fault database at @p path; empty when it is not stored.
+std::string stored_status(const std::string & path, const std::string & code) {
+  sqlite3 * db = nullptr;
+  std::string status;
+  if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_stmt * stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT status FROM faults WHERE fault_code = ?", -1, &stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(stmt) == SQLITE_ROW) {
+        status = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(db);
+  return status;
+}
+
+}  // namespace
+
+// A real process cannot hold its executor between two writer commits, so the race the clear time decides is forced
+// here: the test steps the executor by hand and spins it only after both commits are in the database.
+TEST(OwnFaultClearTime, ConfirmationCommittedAfterTheClearRaisesItAgainWhenTheExecutorDrainsLater) {
+  constexpr const char * kOwnCode = "ROSBAG_RETENTION_CONFIG_INVALID";
+  constexpr const char * kConfirmedCode = "AFTER_CLEAR";
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("fm_clear_time_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const std::string db_path = (dir / "faults.db").string();
+  const std::string ns = "/clear_time_test";
+  const std::string fm_logger = "clear_time_test.fault_manager";
+
+  // Declared first: it outlives the node, whose threads log until it is destroyed.
+  LogLines logs;
+  // Set before the node exists: its threads read the logger levels without a lock.
+  ASSERT_EQ(rcutils_logging_set_logger_level(fm_logger.c_str(), RCUTILS_LOG_SEVERITY_DEBUG), RCUTILS_RET_OK);
+  rclcpp::NodeOptions fm_options;
+  fm_options.parameter_overrides({
+      rclcpp::Parameter("storage_type", "sqlite"),
+      rclcpp::Parameter("database_path", db_path),
+      rclcpp::Parameter("confirmation_threshold", -1),
+      rclcpp::Parameter("clear_timeout_sec", 10.0),
+      rclcpp::Parameter("snapshots.recapture_cooldown_sec", 0.0),
+      rclcpp::Parameter("snapshots.rosbag.enabled", true),
+      rclcpp::Parameter("snapshots.rosbag.topics", "/clear_time_test/payload"),
+      rclcpp::Parameter("snapshots.rosbag.format", "mcap"),
+      rclcpp::Parameter("snapshots.rosbag.storage_path", (dir / "bags").string()),
+      rclcpp::Parameter("snapshots.rosbag.duration_after_sec", 0.0),
+      rclcpp::Parameter("snapshots.rosbag.lazy_start", false),
+      // Invalid: the node raises its own retention config fault.
+      rclcpp::Parameter("snapshots.rosbag.retention.defaults.priority", int64_t{-1}),
+  });
+  fm_options.arguments({"--ros-args", "-r", "__ns:=" + ns});
+  auto fault_manager = std::make_shared<FaultManagerNode>(fm_options);
+  ASSERT_EQ(std::string(fault_manager->get_logger().get_name()), fm_logger);
+
+  rclcpp::NodeOptions client_options;
+  client_options.arguments({"--ros-args", "-r", "__ns:=" + ns});
+  auto client_node = std::make_shared<rclcpp::Node>("clear_time_client", client_options);
+  auto clear_client = client_node->create_client<ClearFault>(ns + "/fault_manager/clear_fault");
+  auto report_client = client_node->create_client<ReportFault>(ns + "/fault_manager/report_fault");
+  rclcpp::executors::SingleThreadedExecutor fm_executor;
+  fm_executor.add_node(fault_manager);
+  rclcpp::executors::SingleThreadedExecutor client_executor;
+  client_executor.add_node(client_node);
+  const auto spin_until = [&](const std::function<bool()> & predicate, std::chrono::seconds timeout) {
+    return medkit_test::wait_until(
+        [&] {
+          fm_executor.spin_some();
+          client_executor.spin_some();
+          return predicate();
+        },
+        timeout);
+  };
+  ASSERT_TRUE(clear_client->wait_for_service(std::chrono::seconds(10)));
+  ASSERT_TRUE(report_client->wait_for_service(std::chrono::seconds(10)));
+  ASSERT_TRUE(spin_until(
+      [&] {
+        return stored_status(db_path, kOwnCode) == Fault::STATUS_CONFIRMED;
+      },
+      std::chrono::seconds(30)))
+      << "the own fault was never raised";
+  ASSERT_TRUE(spin_until(
+      [&] {
+        return logs.contains("Retention config fault pass: nothing pending");
+      },
+      std::chrono::seconds(30)));
+
+  auto clear_request = std::make_shared<ClearFault::Request>();
+  clear_request->fault_code = kOwnCode;
+  auto report_request = std::make_shared<ReportFault::Request>();
+  report_request->fault_code = kConfirmedCode;
+  report_request->event_type = ReportFault::Request::EVENT_FAILED;
+  report_request->severity = Fault::SEVERITY_CRITICAL;
+  report_request->description = "confirmed after the clear";
+  report_request->source_id = "/clear_time_test/source";
+
+  // The write lock keeps both requests in the writer, in their order, until it is released.
+  sqlite3 * lock_db = nullptr;
+  ASSERT_EQ(sqlite3_open(db_path.c_str(), &lock_db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(lock_db, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+  const size_t mark = logs.size();
+  auto clear = clear_client->async_send_request(clear_request);
+  const bool clear_queued = spin_until(
+      [&] {
+        return logs.contains(std::string("ClearFault of ") + kOwnCode + " queued behind", mark);
+      },
+      std::chrono::seconds(30));
+  auto report = report_client->async_send_request(report_request);
+  const bool report_queued = spin_until(
+      [&] {
+        return logs.contains(std::string("Report ") + kConfirmedCode + " queued behind", mark);
+      },
+      std::chrono::seconds(30));
+  // WAL mode: the lock blocks writers only.
+  const std::string own_status_under_lock = stored_status(db_path, kOwnCode);
+  sqlite3_exec(lock_db, "ROLLBACK", nullptr, nullptr, nullptr);
+  sqlite3_close(lock_db);
+  ASSERT_TRUE(clear_queued) << "the clear never reached the writer";
+  ASSERT_TRUE(report_queued) << "the report never reached the writer";
+  ASSERT_EQ(own_status_under_lock, Fault::STATUS_CONFIRMED) << "the clear committed before the report was queued";
+
+  // From here the executor stays still until both commits and the confirmation's hook are done.
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return stored_status(db_path, kOwnCode) == Fault::STATUS_CLEARED &&
+               stored_status(db_path, kConfirmedCode) == Fault::STATUS_CONFIRMED;
+      },
+      std::chrono::seconds(30)))
+      << "the writer did not commit the clear and the confirmation";
+  // The capture pool runs the confirmation's capture only after its hook posted to the inbox.
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return logs.contains(std::string("No topics configured for fault '") + kConfirmedCode + "'");
+      },
+      std::chrono::seconds(30)));
+
+  ASSERT_TRUE(spin_until(
+      [&] {
+        return clear.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+               report.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      },
+      std::chrono::seconds(30)));
+  EXPECT_TRUE(clear.future.get()->success);
+  EXPECT_TRUE(report.future.get()->accepted);
+  EXPECT_TRUE(spin_until(
+      [&] {
+        return stored_status(db_path, kOwnCode) == Fault::STATUS_CONFIRMED;
+      },
+      std::chrono::seconds(30)))
+      << "the confirmation committed after the clear did not raise the own fault again; it was taken as earlier: "
+      << logs.contains("Retention config fault stays cleared");
+
+  fm_executor.remove_node(fault_manager);
+  client_executor.remove_node(client_node);
+  fault_manager.reset();
+  std::filesystem::remove_all(dir);
 }
 
 int main(int argc, char ** argv) {

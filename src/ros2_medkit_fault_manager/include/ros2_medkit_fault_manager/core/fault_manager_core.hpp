@@ -38,6 +38,7 @@
 #include "ros2_medkit_fault_manager/core/fault_manager_config.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
 #include "ros2_medkit_fault_manager/core/log_sink.hpp"
+#include "ros2_medkit_fault_manager/core/rosbag_retention.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 
 namespace ros2_medkit_fault_manager::core {
@@ -93,7 +94,9 @@ class CaptureHooks {
     (void)severity;
   }
   virtual void on_prefailed(const FaultId & id) = 0;
-  virtual void on_cleared(const FaultId & id) = 0;
+  /// A clear of the record @p id committed. @p severity is the one its own transaction read, 0 when it read no
+  /// fault.
+  virtual void on_cleared(const FaultId & id, uint8_t severity) = 0;
   /// A record that just moved to CONFIRMED, muted or not and inside the recapture cooldown or not. Not gated by
   /// either. @p committed_at is the steady-clock time of the commit that confirmed it, also when it is announced
   /// later.
@@ -101,10 +104,12 @@ class CaptureHooks {
     (void)id;
     (void)committed_at;
   }
-  /// An existing record that just moved to HEALED from any other status, PREFAILED included.
+  /// An existing record that just moved to HEALED from any other status, PREFAILED included. @p severity is the
+  /// one the report's own transaction read.
   /// @return true when the heal deletes the record's recordings; the core then lifts its recapture cooldown
-  virtual bool on_healed(const FaultId & id) {
+  virtual bool on_healed(const FaultId & id, uint8_t severity) {
     (void)id;
+    (void)severity;
     return false;
   }
   /// A FAILED report reached a fault that was not CONFIRMED and the core could not read the result back. The
@@ -112,11 +117,12 @@ class CaptureHooks {
   virtual void on_confirm_candidate(const FaultId & id) {
     (void)id;
   }
-  /// A clear of unknown commit outcome that the storage later reported committed was announced, with
-  /// the records it auto-cleared, @p auto_cleared. @p cleared_at is the steady-clock time of the clear. Not called
-  /// when its symptom clears failed: the direct clear answers success=false then.
-  virtual void on_cleared_late(const FaultId & id, const std::vector<FaultId> & auto_cleared,
-                               std::chrono::steady_clock::time_point cleared_at) {
+  /// A clear of the record @p id committed, with the records it auto-cleared, @p auto_cleared: a direct clear, or one
+  /// of unknown commit outcome that the storage later reported committed. @p cleared_at is the steady-clock time
+  /// right after its commit. Called under the core mutex, in commit order with on_confirmed. Not called when its
+  /// symptom clears failed: the clear answers success=false then.
+  virtual void on_clear_committed(const FaultId & id, const std::vector<FaultId> & auto_cleared,
+                                  std::chrono::steady_clock::time_point cleared_at) {
     (void)id;
     (void)auto_cleared;
     (void)cleared_at;
@@ -157,11 +163,37 @@ struct ReportOutcome {
   std::string reject_reason;
 };
 
+/// A valid report and the wall-clock time it arrived, ns since the epoch: its event time.
+struct ReceivedReport {
+  fd::FaultReport report;
+  int64_t received_ns{0};
+};
+
+/// The answer of FaultManagerCore::delete_rosbag.
+struct RosbagDeleteResult {
+  enum class Result {
+    kDeleted,             ///< The decided rows still stored were removed
+    kNotFound,            ///< No row has the id, none of the scope codes is linked, or no decided row is left
+    kFaultActive,         ///< A linked fault is neither CLEARED nor HEALED
+    kStorageUnavailable,  ///< Not decided, not recorded or not removed; no row changed, or its outcome is unknown
+  } result{Result::kNotFound};
+  /// With kStorageUnavailable: why.
+  std::string message;
+  /// With kDeleted and kFaultActive: the linked codes, each once.
+  std::vector<std::string> fault_codes;
+  /// With kFaultActive: the linked codes neither CLEARED nor HEALED.
+  std::vector<std::string> active_fault_codes;
+  /// With kDeleted: the directories no row names any more.
+  std::vector<FreedRecording> unlink_paths;
+};
+
 struct ClearOutcome {
   bool success{false};
   bool not_found{false};  ///< No such fault is stored.
   std::string message;
   std::vector<std::string> auto_cleared_codes;
+  /// The storage could not write; nothing was committed and the caller may try again.
+  bool storage_unavailable{false};
 };
 
 /// ListFaults.srv request.
@@ -236,10 +268,9 @@ struct FaultDetail {
   std::vector<SnapshotEntry> snapshots;
 };
 
-/// Report, clear and query sequences of the fault manager, without any ROS handle. report, clear,
-/// list, get, list_for_entity, record_transition, tick, announce_queued_writes and
-/// has_queued_writes run under one internal mutex, so calls are
-/// serialised as the node's executor serialises them. The sink and the hooks run inside that
+/// Report, clear and query sequences of the fault manager, without any ROS handle. report, report_batch,
+/// clear, list, get, list_for_entity, record_transition and tick run under one internal mutex, so the
+/// writer thread's writes and the executor's reads are serialised. The sink and the hooks run inside that
 /// critical section. The accessors below return internals without the lock; they are for
 /// start-up code and the node's service handlers.
 class FaultManagerCore {
@@ -252,6 +283,20 @@ class FaultManagerCore {
   FaultManagerCore & operator=(FaultManagerCore &&) = delete;
   ~FaultManagerCore() = default;
 
+  /// Empty when @p report is valid, else the reason, logged at WARN.
+  std::string validate(const fd::FaultReport & report) const;
+
+  /// Decides the queued writes, then applies valid @p reports in one storage call, each at its
+  /// received_ns. On success, publishes events, writes audit records and starts captures per report, in
+  /// order, and returns one accepted outcome per report. Throws FaultStorage::CommitInDoubtException when
+  /// the commit outcome is unknown: the batch is queued, and the caller must not apply it again. Throws
+  /// another StorageUnavailableError or exception with nothing applied, published or audited.
+  /// AuditFailClosedError can also come after the commit: then the batch is stored and not all of it is
+  /// announced.
+  std::vector<ReportOutcome> report_batch(const std::vector<ReceivedReport> & received);
+
+  /// validate() and report_batch() of one report. A storage server that cannot be reached, or a commit
+  /// of unknown outcome, answers not accepted.
   ReportOutcome report(const fd::FaultReport & report);
   /// Clears one record. An empty @p source_id addresses the record resolve_target picks for @p code
   /// and is refused as ambiguous when it picks none. A set one addresses the record owned by that id, and
@@ -283,13 +328,15 @@ class FaultManagerCore {
   void record_transition(const char * transition, const fd::FaultRecord & fault, const FaultId & id,
                          const std::string & source_id, int64_t occurred_at_ns);
 
-  /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
-  /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
-  /// Recorded in every audit mode; no-op when the log is off.
-  /// @throws a storage failure of a fault read, or a missing fault; nothing is appended then
-  /// @throws the append failure when audit_log.fail_closed is set; nothing is appended then
-  void record_rosbag_deleted(const std::string & recording_id, const std::vector<FaultId> & records,
-                             int64_t occurred_at_ns);
+  /// Delete recording @p recording_id for a client, all under the core mutex, so no report, clear or tick
+  /// changes the status of a linked fault between the decision, its audit record and the row delete. Refused
+  /// with kStorageUnavailable while a linked record has a write of unknown commit outcome in the core or
+  /// @p has_job holds for it: a report into it or a clear of its code the writer took and has not answered. The
+  /// caller removes the directories. Lock order: core -> retention -> storage, and core -> writer through
+  /// @p has_job. With SingleAttemptWrites open, each storage call is one attempt.
+  RosbagDeleteResult delete_rosbag(RosbagRetention & retention, const std::string & recording_id,
+                                   const std::vector<std::string> & scope_fault_codes, int64_t occurred_at_ns,
+                                   const std::function<bool(const FaultId &)> & has_job);
 
   /// Runs the periodic jobs that are due at @p wall_now_ns (ns since the epoch): time-based
   /// auto-confirmation every kAutoConfirmPeriodSec and correlation cleanup every
@@ -297,20 +344,22 @@ class FaultManagerCore {
   /// timers of the caller use the steady clock. After a run the next due time is the first one later than
   /// @p wall_now_ns on the job's own grid (the due time plus whole periods), so a late tick does not delay
   /// the run after it. A tick earlier than the previous one runs nothing: it pulls a due time that is
-  /// later than @p wall_now_ns plus one period back to that.
-  void tick(int64_t wall_now_ns);
+  /// later than @p wall_now_ns plus one period back to that. A job that throws is logged at ERROR and
+  /// runs again when it is next due; AuditFailClosedError passes. A job refused because the storage is
+  /// unavailable is not logged: the other jobs run, then the first StorageUnavailableError is thrown.
+  /// Returns true when the time-based confirmation pass ran and its storage calls succeeded, also when
+  /// they only read.
+  bool tick(int64_t wall_now_ns);
 
-  /// Decides the queued writes, oldest first, and runs nothing else.
-  /// @return true while writes are left in the queue
-  bool announce_queued_writes();
-
-  /// Whether writes wait in the queue for a read that decides them.
-  bool has_queued_writes();
+  /// Whether writes of unknown commit outcome wait in the queue, as the last report_batch, clear or tick
+  /// left it. Takes no lock.
+  bool has_queued_writes() const;
 
   /// Run the status action @p action of the record @p id under the core mutex, so no report, clear or tick
   /// changes a fault status while it runs. When it returns true it deleted the recordings of @p id:
   /// the recapture cooldown of @p id ends, as after a deleting heal. @p action must not call back
   /// into the core. Lock order: core -> retention -> storage.
+  /// @throws StorageUnavailableError while @p id has a write of unknown commit outcome; @p action does not run
   void run_status_action(const FaultId & id, const std::function<bool()> & action);
 
   /// Number of times each tick job has run. For tests and observability.
@@ -348,15 +397,17 @@ class FaultManagerCore {
   }
 
  private:
-  ReportOutcome report_locked(const fd::FaultReport & report);
   ClearOutcome clear_locked(const std::string & code, const std::string & source_id, bool skip_correlation_auto_clear);
   ListOutcome list_locked(const ListQuery & query);
   /// @p rosbag_paths receives (snapshot index, bag path) for each rosbag entry, for sizing after unlock.
   FaultDetail get_locked(const std::string & code, const std::string & source_id,
                          std::vector<std::pair<size_t, std::string>> & rosbag_paths);
-  /// @p not_found, when given, is set when the call failed because no such record exists.
+  /// @p not_found, when given, is set when the call failed because no such record exists; @p unavailable when it
+  /// failed because the storage server could not be reached.
   std::optional<FaultId> resolve_target_locked(const std::string & fault_code, const std::string & source_id,
-                                               std::string & error, bool * not_found = nullptr);
+                                               std::string & error, bool * not_found = nullptr,
+                                               bool * unavailable = nullptr);
+  /// Throws StorageUnavailableError when the storage refuses the write.
   void run_auto_confirm(int64_t wall_now_ns);
   /// Queues a capture of @p id with @p severity unless @p id is inside its recapture cooldown.
   void capture_on_confirm(const FaultId & id, uint8_t severity);
@@ -370,8 +421,8 @@ class FaultManagerCore {
     bool warned{false};
   };
 
-  /// A report the storage committed, or may have committed: what announcing it needs besides the fault as the
-  /// commit left it.
+  /// A report and what its transaction read: the fault before it, and whether it opens an occurrence. The
+  /// commit of a queued one has an unknown outcome.
   struct CommittedReport {
     fd::FaultReport report;
     DebounceConfig config;
@@ -381,10 +432,10 @@ class FaultManagerCore {
     int64_t committed_at_ns{0};
     /// Steady-clock time of the commit. The correlation windows are measured from it.
     std::chrono::steady_clock::time_point committed_at_steady;
-    /// False when the commit outcome is unknown (FaultStorage::CommitInDoubtException).
-    bool known_stored{true};
     /// The record the report went into.
     FaultId id;
+    /// The transaction to ask FaultStorage::commit_status() about. Unset: only a read decides.
+    std::optional<int64_t> transaction_id;
   };
 
   /// A clear whose commit outcome is unknown (FaultStorage::CommitInDoubtException): a ClearFault, or the auto-clear
@@ -394,7 +445,7 @@ class FaultManagerCore {
     bool skip_correlation_auto_clear{false};
     /// The transaction to ask FaultStorage::commit_status() about. Unset: the outcome stays unknown.
     std::optional<int64_t> transaction_id;
-    /// The fault as read before the clear.
+    /// The fault as the clear's transaction read it before the change.
     std::optional<fd::FaultRecord> before;
     /// Wall-clock time of the clear, ns since the epoch. Its event and audit record carry it.
     int64_t cleared_at_ns{0};
@@ -404,26 +455,42 @@ class FaultManagerCore {
     bool symptom{false};
   };
 
-  /// A write that waits for a read to be announced: a report, or a clear of unknown outcome.
+  /// A write whose commit outcome is unknown: a report, or a clear.
   using QueuedWrite = std::variant<CommittedReport, InDoubtClear>;
 
   /// Publishes the event, audit records, capture and hooks of @p committed. @p fault_after is the fault as the
   /// commit left it; nothing is announced when it is null. The event and the audit records carry the commit time.
   void announce_report(const CommittedReport & committed, const fd::FaultRecord * fault_after);
-  /// Decides the queued writes, oldest first: a report from a new read of its fault, a clear from
-  /// FaultStorage::commit_status(). Stops at the first read that fails.
+  /// Decides the queued writes, oldest first: a report from a new read of its fault, else from
+  /// FaultStorage::commit_status(); a clear from FaultStorage::commit_status(). A report that was not committed is
+  /// written again, once. Stops at the first read or write that fails, and at a transaction that still runs.
+  /// Runs only inside report_batch, clear and tick, so on the writer thread of the node.
   void announce_queued_writes_locked();
-  /// Decides one queued report from @p fault, its fault as read now.
+  /// Announces one queued report that is stored, from @p fault, its record as read now.
   void decide_report(const CommittedReport & committed, const std::optional<fd::FaultRecord> & fault);
-  /// Clears the correlated @p symptoms of the record @p root that ended, each read before its own commit and
-  /// audited with @p audit_source. A storage error stops the loop and is returned; the symptoms cleared before it
-  /// are in @p cleared_codes (and @p cleared_ids when set). An empty return means every symptom was cleared.
+  /// Whether the queue holds a write of the record @p id: a later write of the record waits for its decision.
+  bool queued_write_of_locked(const FaultId & id) const;
+  /// Whether the queue holds a write of any record of @p code: a clear waits for its decision before it picks its
+  /// record, because which record it picks depends on the status of every record of the code.
+  bool queued_write_of_code_locked(const std::string & code) const;
+
+  /// Appends one rosbag_deleted event per record of @p records, all in one transaction: the record's
+  /// severity and current status, source `delete_rosbag`, description `rosbag <recording_id> deleted`.
+  /// Recorded in every audit mode; no-op when the log is off. Caller holds the core mutex.
+  /// @throws a storage failure of a fault read, or a missing fault; nothing is appended then
+  /// @throws the append failure when audit_log.fail_closed is set; nothing is appended then
+  void record_rosbag_deleted_locked(const std::string & recording_id, const std::vector<FaultId> & records,
+                                    int64_t occurred_at_ns);
+  /// Clears the correlated @p symptoms of the record @p root that ended, each read in its own clear's transaction
+  /// and audited with @p audit_source. A symptom with an undecided write in the queue stops the loop, as a storage
+  /// error does. A storage error stops the loop and is returned; the symptoms cleared before it are in
+  /// @p cleared_codes (and @p cleared_ids when set). An empty return means every symptom was cleared.
   std::string clear_symptoms(const FaultId & root, const std::vector<FaultId> & symptoms, const char * audit_source,
                              std::vector<std::string> & cleared_codes, std::vector<FaultId> * cleared_ids);
   /// Clears the correlated @p symptoms of the cleared record @p id, then publishes the event and the audit
-  /// records. @p fault is the record as read before the clear; no event without it. A @p late clear's event and
-  /// audit record carry @p cleared_at_ns, a direct one's the time now. A storage error stops the symptom loop;
-  /// @p outcome then lists the symptoms cleared before it and carries success=false and the error. When set,
+  /// records. @p fault is the record as the clear's transaction read it; no event without it. A @p late clear's
+  /// event and audit record carry @p cleared_at_ns, a direct one's the time now. A storage error stops the symptom
+  /// loop; @p outcome then lists the symptoms cleared before it and carries success=false and the error. When set,
   /// @p auto_cleared receives the symptom records it cleared. @p audit_source is the source of the
   /// record's own audit row: an operator clear, or the auto-clear of a symptom whose clear was in doubt.
   void announce_clear(const FaultId & id, const std::optional<fd::FaultRecord> & fault,
@@ -472,12 +539,10 @@ class FaultManagerCore {
   int64_t last_tick_ns_{0};
   std::atomic<uint64_t> auto_confirm_runs_{0};
   std::atomic<uint64_t> cleanup_runs_{0};
-  /// Time-based confirmations the storage committed whose record could not be read back yet: the record and
-  /// the commit time. Each auto-confirm run announces them first, oldest first.
-  std::deque<std::pair<FaultId, int64_t>> unannounced_confirmations_;
-  /// Writes the storage committed, or may have committed, that wait for a read to be announced, oldest
-  /// first. Each report, clear, tick and announce_queued_writes() decides them first.
+  /// Writes whose commit outcome is unknown, oldest first. Each report_batch, clear and tick decides them first.
   std::deque<QueuedWrite> queued_writes_;
+  /// !queued_writes_.empty() as the last report_batch, clear or tick left it.
+  std::atomic<bool> writes_queued_{false};
   /// Set while a failed read keeps writes in the queue. Only its first failure is a warning.
   bool queue_waiting_{false};
   /// Recapture cooldown starts, per record. Empty when the cooldown is off.

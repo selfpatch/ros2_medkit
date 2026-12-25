@@ -21,7 +21,10 @@ connection at the COMMIT of one FAILED report. In the first case that report con
 and the server commits it before the cut, so its reply never reaches the fault manager. In the
 second case the fault was cleared first, the report would reopen it, and the server never sees
 the COMMIT. The report is answered accepted=false either way. A later read decides: a committed
-report is announced, one that was not committed writes and announces nothing.
+report is announced, and the fault manager writes one that was not committed again itself, once.
+In the third case the proxy holds the COMMIT and keeps the server's connection open, so the server
+still runs the transaction when the fault manager asks. The test then sends the held COMMIT: the
+report must be stored, and announced once.
 
 The retention rules are invalid, so a confirmation raises ROSBAG_RETENTION_CONFIG_INVALID again.
 In the third case a per_source code has two active records, and the cut report confirms one of
@@ -29,6 +32,10 @@ them. Before the fault manager reconnects, the test changes that record in the s
 later read audits the confirmation and announces nothing. Only the retention pass then sees the
 confirmation: it reads the candidate by its owner, and an unscoped read of the code would be
 ambiguous.
+
+In the fourth case a per_source code has a record of source A and one of source B. A report of A
+is cut before the server sees its COMMIT. It is written again once, into the record of A: B does
+not change and no shared record of the code appears.
 
 ROS2_MEDKIT_TEST_PG_CONN names the server, as `postgresql://user:password@host:port/database`.
 The test runs in its own database.
@@ -62,10 +69,12 @@ from sensor_msgs.msg import Temperature
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 # pg_cut_proxy is importable only after the sys.path line above.
-from pg_cut_proxy import CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY  # noqa: E402, I100
+from pg_cut_proxy import (  # noqa: E402, I100
+    CommitCutProxy, CUT_BEFORE_COMMIT, CUT_COMMIT_REPLY, CUT_HOLD_COMMIT)
 
 REPLY_LOST_CODE = 'COMMIT_REPLY_LOST'
 COMMIT_LOST_CODE = 'COMMIT_LOST'
+HELD_CODE = 'COMMIT_HELD'
 # A CRITICAL report of this code confirms at once; the test sends it once the server answers again.
 SIGN_CODE = 'COMMIT_IN_DOUBT_SIGN'
 SOURCE = '/commit_in_doubt_test'
@@ -75,6 +84,8 @@ SNAPSHOT_TOPIC = '/commit_in_doubt_test/reading'
 CANDIDATE_CODE = 'COMMIT_IN_DOUBT_PER_SOURCE'
 CANDIDATE_SOURCE = '/commit_in_doubt_a'
 OTHER_SOURCE = '/commit_in_doubt_b'
+# per_source, confirmed by the third FAILED of a record.
+REWRITE_CODE = 'COMMIT_LOST_PER_SOURCE'
 OWN_CODE = 'ROSBAG_RETENTION_CONFIG_INVALID'
 PUBLISH_PERIOD_SEC = 0.05
 WAIT_SEC = 60.0
@@ -83,18 +94,16 @@ POLL_SEC = 0.1
 FAILED_UPDATE = b'UPDATE faults SET severity'
 
 
-def _not_announced(code):
-    return re.compile(
-        r"ReportFault of '" + code + r"' is not announced: the read does not show its commit")
-
-
 def _audited_not_announced(code):
     return re.compile(r"ReportFault of '" + code + r"' audited, not announced")
 
 
-def _drained(code):
-    """Match each line the fault manager logs when a read takes a report it did not announce."""
-    return re.compile(r"ReportFault of '" + code + r"' (is not announced|audited, not announced)")
+def _written_again(code):
+    return re.compile(r"ReportFault of '" + code + r"' was not committed, writing it again")
+
+
+def _decided(code):
+    return re.compile(r"ReportFault of '" + code + r"' (was not committed|may be lost)")
 
 
 _case = {}
@@ -126,7 +135,8 @@ def generate_test_description():
     _admin('CREATE DATABASE ' + _case['database'])
     thresholds = os.path.join(_case['temp_dir'], 'thresholds.yaml')
     with open(thresholds, 'w') as handle:
-        handle.write(f'{CANDIDATE_CODE}:\n  per_source: true\n')
+        handle.write(f'{CANDIDATE_CODE}:\n  per_source: true\n'
+                     f'{REWRITE_CODE}:\n  per_source: true\n  confirmation_threshold: -3\n')
     parts = urllib.parse.urlsplit(os.environ['ROS2_MEDKIT_TEST_PG_CONN'])
     proxy = CommitCutProxy(parts.hostname, parts.port or 5432)
     proxy.accept_connections()
@@ -270,6 +280,16 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         finally:
             conn.close()
 
+    def _last_occurred(self, code, owner):
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT last_occurred_ns FROM faults '
+                            'WHERE fault_code = %s AND owner = %s', (code, owner))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
     def _snapshot_count(self, code):
         conn = psycopg2.connect(_database_url())
         try:
@@ -324,28 +344,41 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
                    'the capture of the stored confirmation')
         self.assertEqual(len(self._confirmed_events(REPLY_LOST_CODE)), 1)
 
-    def test_2_commit_the_server_never_saw_is_not_announced(self, proc_output, fault_manager_node):
+    def test_2_commit_the_server_never_saw_is_written_again(self, proc_output, fault_manager_node):
         self._accepted_once(self._failed_report(COMMIT_LOST_CODE))
         clear = self._poll(
             lambda: self._call(self.clear_client, ClearFault.Request(fault_code=COMMIT_LOST_CODE)),
             f'the clear of {COMMIT_LOST_CODE} to be answered')
         self.assertTrue(clear.success, clear.message)
-        # Stored, this report would open a new occurrence of the CLEARED fault.
+        # Stored once, this report opens a new occurrence of the CLEARED fault, PREFAILED. Stored
+        # twice, it confirms it.
         response = self._cut_report(COMMIT_LOST_CODE, CUT_BEFORE_COMMIT)
         self.assertFalse(response.accepted)
         self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'CLEARED',
                          'the server committed a report whose COMMIT it never saw')
 
         self._accepted_once(self._failed_report(SIGN_CODE, Fault.SEVERITY_CRITICAL))
-        proc_output.assertWaitFor(expected_output=_drained(COMMIT_LOST_CODE),
+        proc_output.assertWaitFor(expected_output=_written_again(COMMIT_LOST_CODE),
                                   process=fault_manager_node, timeout=WAIT_SEC)
-        self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'CLEARED')
+        self._poll(lambda: self._direct_status(COMMIT_LOST_CODE) != 'CLEARED',
+                   'the report the server did not commit to be stored')
+        self.assertEqual(self._direct_status(COMMIT_LOST_CODE), 'PREFAILED',
+                         'the report the server did not commit was not stored exactly once')
+        # The audit append follows the write.
+        self._poll(lambda: len(self._audited(COMMIT_LOST_CODE, 'occurred')) == 2,
+                   'the audit record of the occurrence the report opened')
+        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'occurred'), [(SOURCE, 'PREFAILED')] * 2)
         self.assertEqual(self._confirmed_events(COMMIT_LOST_CODE), [])
         self.assertEqual(self._audited(COMMIT_LOST_CODE, 'confirmed'), [])
-        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'occurred'), [(SOURCE, 'PREFAILED')],
-                         'an occurrence was audited for a report the server never committed')
-        proc_output.assertWaitFor(expected_output=_not_announced(COMMIT_LOST_CODE),
-                                  process=fault_manager_node, timeout=WAIT_SEC)
+
+        # One more FAILED confirms the occurrence that report opened.
+        self._accepted_once(self._failed_report(COMMIT_LOST_CODE))
+        self._poll(lambda: self._confirmed_events(COMMIT_LOST_CODE),
+                   f'the CONFIRMED event of {COMMIT_LOST_CODE}')
+        self._poll(lambda: self._audited(COMMIT_LOST_CODE, 'confirmed'),
+                   'the audit record of the confirmation')
+        self.assertEqual(self._audited(COMMIT_LOST_CODE, 'confirmed'), [(SOURCE, 'CONFIRMED')])
+        self.assertEqual(len(self._confirmed_events(COMMIT_LOST_CODE)), 1)
 
     def test_3_unannounced_confirmation_of_a_per_source_record_reraises(
             self, proc_output, fault_manager_node):
@@ -385,6 +418,74 @@ class TestReportCommitInDoubtPostgres(unittest.TestCase):
         self.assertEqual(self._confirmed_events(CANDIDATE_CODE), [])
         self._poll(lambda: self._direct_status(OWN_CODE) == 'CONFIRMED',
                    f'{OWN_CODE} to be raised again for the unannounced confirmation')
+
+    def _session_on_port(self, port):
+        conn = psycopg2.connect(_database_url())
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT count(*) FROM pg_stat_activity WHERE client_port = %s',
+                            (port,))
+                return cur.fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_3_commit_the_server_still_runs_is_written_again(self, proc_output,
+                                                             fault_manager_node):
+        self._accepted_once(self._failed_report(HELD_CODE))
+        proxy = _case['proxy']
+        proxy.arm((FAILED_UPDATE, HELD_CODE.encode()), CUT_HOLD_COMMIT)
+        response = self._answered(self._failed_report(HELD_CODE))
+        self.assertIsNotNone(response, 'the held report got no answer')
+        self.assertTrue(proxy.cut.is_set(), 'the proxy never held the COMMIT')
+        self.assertFalse(response.accepted)
+
+        # No request follows: the fault manager asks on its own.
+        proc_output.assertWaitFor(expected_output=_decided(HELD_CODE), process=fault_manager_node,
+                                  timeout=WAIT_SEC)
+        proxy.release_held_commit()
+        self._poll(lambda: self._session_on_port(proxy.held_commit_port) == 0,
+                   'the session of the held COMMIT to end')
+        self._poll(lambda: self._confirmed_events(HELD_CODE),
+                   f'the CONFIRMED event of {HELD_CODE}')
+        self.assertEqual(self._direct_status(HELD_CODE), 'CONFIRMED')
+        # The audit append follows the event.
+        self._poll(lambda: self._audited(HELD_CODE, 'confirmed'),
+                   'the audit record of the confirmation')
+        self.assertEqual(self._audited(HELD_CODE, 'confirmed'), [(SOURCE, 'CONFIRMED')])
+        self.assertEqual(len(self._confirmed_events(HELD_CODE)), 1)
+        proc_output.assertWaitFor(expected_output=_written_again(HELD_CODE),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
+
+    def test_4_commit_the_server_never_saw_is_written_into_its_own_record(
+            self, proc_output, fault_manager_node):
+        code = REWRITE_CODE
+        for source in (CANDIDATE_SOURCE, OTHER_SOURCE):
+            self._accepted_once(self._failed_report(code, source=source))
+            self.assertEqual(self._direct_status(code, source), 'PREFAILED')
+        before = self._last_occurred(code, CANDIDATE_SOURCE)
+        response = self._cut_report(code, CUT_BEFORE_COMMIT, source=CANDIDATE_SOURCE)
+        self.assertFalse(response.accepted)
+        self.assertEqual(self._last_occurred(code, CANDIDATE_SOURCE), before,
+                         'the server committed a report whose COMMIT it never saw')
+
+        self._accepted_once(self._failed_report(SIGN_CODE, Fault.SEVERITY_CRITICAL))
+        proc_output.assertWaitFor(expected_output=_written_again(code),
+                                  process=fault_manager_node, timeout=WAIT_SEC)
+        # Written again with its own time, into some record of the code.
+        self._poll(lambda: (self._last_occurred(code, CANDIDATE_SOURCE) != before
+                            or self._direct_status(code) is not None),
+                   f'the report of {code} to be written again')
+        # Two FAILED of A are stored: still PREFAILED.
+        self.assertEqual(self._direct_status(code, CANDIDATE_SOURCE), 'PREFAILED',
+                         'the report the server did not commit was not stored exactly once')
+        self.assertEqual(self._direct_status(code, OTHER_SOURCE), 'PREFAILED')
+        self.assertIsNone(self._direct_status(code), 'the report was written into a shared record')
+
+        # The third FAILED of A confirms it.
+        self._accepted_once(self._failed_report(code, source=CANDIDATE_SOURCE))
+        self.assertEqual(self._direct_status(code, CANDIDATE_SOURCE), 'CONFIRMED')
+        self.assertEqual(self._direct_status(code, OTHER_SOURCE), 'PREFAILED')
+        self.assertIsNone(self._direct_status(code))
 
 
 @launch_testing.post_shutdown_test()

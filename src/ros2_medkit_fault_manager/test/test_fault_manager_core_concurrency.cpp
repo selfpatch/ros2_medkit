@@ -18,15 +18,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ros2_medkit_fault_manager/core/fault_manager_core.hpp"
 #include "ros2_medkit_fault_manager/core/fault_manager_startup.hpp"
+#include "ros2_medkit_fault_manager/core/report_writer.hpp"
 #include "ros2_medkit_fault_manager/fault_storage.hpp"
 
 namespace fd = ros2_medkit::fault_detection;
@@ -72,7 +75,7 @@ class NoCaptureHooks : public core::CaptureHooks {
   }
   void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/, uint8_t /*severity*/) override {
   }
 };
 
@@ -227,15 +230,15 @@ class EvictingHooks : public core::CaptureHooks {
     ++calls[id.fault_code];
     ids.emplace(id.fault_code, id);
     if (id.fault_code != kEvictingCode) {
-      return {core::CaptureEnqueue::kAccepted, {}};
+      return {core::CaptureEnqueue::kAccepted, {}, {}};
     }
-    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode)};
+    core::CaptureResult result{core::CaptureEnqueue::kEvictedOldest, ids.at(kPrimaryCode), {}};
     result.evicted_joined.push_back(ids.at(kJoinedCode));
     return result;
   }
   void on_prefailed(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
   }
-  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/) override {
+  void on_cleared(const ros2_medkit_fault_manager::FaultId & /*id*/, uint8_t /*severity*/) override {
   }
   std::map<std::string, int> calls;
   /// The record each code was captured as, so the eviction names the core's own ids.
@@ -285,4 +288,65 @@ TEST(FaultManagerCoreCapture, AnEvictedCaptureFreesTheCooldownOfTheRecordsThatJo
   report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kPassed);
   report(core, EvictingHooks::kEvictingCode, fd::ReportKind::kFailed, fd::severity::kCritical);
   EXPECT_EQ(hooks.calls[EvictingHooks::kEvictingCode], 1);
+}
+
+// In-process: a real process answers on its executor right after the commit, so no client can send a
+// resend between the commit and take_answers(). Here take_answers() is held back to open that window.
+TEST(ReportWriterAnswer, AResendBeforeTheAnswerIsTakenMergesIntoTheAnsweredReport) {
+  NullLogSink log;
+  CountingEventSink events;
+  NoCaptureHooks hooks;
+  FixedClock clock;
+  core::FaultManagerConfig config;
+  config.storage_type = "memory";
+  config.confirmation_threshold = -2;
+  core::FaultManagerCore core(config, core::build_core_parts(config, log), events, hooks, clock, log);
+
+  std::promise<void> staged;
+  auto staged_future = staged.get_future();
+  std::atomic<bool> woken{false};
+  core::ReportWriterConfig writer_config;
+  writer_config.wake = [&staged, &woken]() {
+    if (!woken.exchange(true)) {
+      staged.set_value();
+    }
+  };
+  core::ReportWriter writer(core, writer_config, log);
+
+  fd::FaultReport report;
+  report.fault_code = "RESENT_CODE";
+  report.kind = fd::ReportKind::kFailed;
+  report.severity = fd::severity::kError;
+  report.description = "resent";
+  report.source_id = "/resender";
+  // (request, accepted) of each answer run.
+  std::vector<std::pair<int, bool>> answers;
+  ASSERT_EQ(writer.submit_report(report, "client", clock.now_ns(),
+                                 [&answers](bool accepted) {
+                                   answers.emplace_back(1, accepted);
+                                 }),
+            core::ReportWriter::Submit::kQueued);
+  ASSERT_EQ(staged_future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "the report was never answered";
+
+  const auto id = core.record_id_for(report.fault_code, report.source_id);
+  EXPECT_TRUE(writer.has_job(id)) << "the answered report is not visible until its answer is taken";
+  ASSERT_EQ(writer.submit_report(report, "client", clock.now_ns(),
+                                 [&answers](bool accepted) {
+                                   answers.emplace_back(2, accepted);
+                                 }),
+            core::ReportWriter::Submit::kMerged)
+      << "the resend was queued as a new report";
+
+  auto taken = writer.take_answers();
+  ASSERT_EQ(taken.size(), 1u);
+  for (auto & answer : taken) {
+    answer();
+  }
+  writer.answers_sent(taken.size());
+  EXPECT_EQ(answers, (std::vector<std::pair<int, bool>>{{2, true}}));
+  writer.stop();
+  const auto detail = core.get(report.fault_code, report.source_id);
+  ASSERT_TRUE(detail.success) << detail.error_message;
+  EXPECT_EQ(detail.fault.status, fd::fault_status::kPrefailed) << "the resend counted as a second event";
 }

@@ -66,6 +66,10 @@ class PgFaultStorage : public FaultStorage {
   bool report_fault_event(const FaultId & id, fd::ReportKind kind, uint8_t severity, const std::string & description,
                           const std::string & source_id, int64_t timestamp_ns, const DebounceConfig & config) override;
 
+  /// One transaction for the whole batch. A lost connection or a commit in doubt throws
+  /// StorageUnavailableError; a commit in doubt may have been applied.
+  std::vector<BatchReportResult> apply_report_batch(const std::vector<BatchReport> & batch) override;
+
   std::vector<FaultEntry> list_fault_entries(bool filter_by_severity, uint8_t severity,
                                              const std::vector<std::string> & statuses) const override;
 
@@ -73,16 +77,18 @@ class PgFaultStorage : public FaultStorage {
 
   std::vector<FaultId> get_ids_by_code(const std::string & fault_code) const override;
 
-  bool clear_fault(const FaultId & id) override;
+  bool clear_fault(const FaultId & id, std::optional<fd::FaultRecord> * before = nullptr) override;
 
-  /// Asks the server for the status of the transaction (txid_status). NULL or "in progress" is kUnknown.
+  /// Asks the server for the status of the transaction (txid_status). NULL is kUnknown. "in progress" ends the
+  /// session that runs it (pg_terminate_backend) and is kInProgress; kUnknown when no session can be ended.
   CommitStatus commit_status(int64_t transaction_id) const override;
 
   size_t size() const override;
 
   bool contains(const FaultId & id) const override;
 
-  std::vector<FaultId> check_time_based_confirmation(int64_t now_ns) override;
+  std::vector<FaultId>
+  check_time_based_confirmation(int64_t now_ns, std::vector<fd::FaultRecord> * confirmed_faults = nullptr) override;
 
   void set_max_snapshots_per_fault(size_t max_count) override;
   void set_retain_snapshots_on_clear(bool retain) override;
@@ -108,7 +114,9 @@ class PgFaultStorage : public FaultStorage {
   std::vector<fd::FaultRecord> get_all_faults() const override;
   std::optional<std::string> get_rosbag_store_id() const override;
   void set_rosbag_store_id(const std::string & store_id) override;
-  std::vector<FaultId> reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {}) override;
+  std::vector<FaultId>
+  reclassify_healed_as_cleared(const KeepHealedFn & keep_healed = {},
+                               std::vector<fd::FaultRecord> * reclassified_faults = nullptr) override;
 
   /// Get the connection info string used to initialize the database
   const std::string & conn_info() const {
@@ -123,12 +131,12 @@ class PgFaultStorage : public FaultStorage {
   bool connected() const;
 
  private:
-  /// Wrapper the pqxx exec function
+  /// Runs @p query in @p tx. An INSERT, UPDATE or DELETE sets transaction_wrote_, read after the commit.
   template <typename... Args>
   pqxx::result execute(pqxx::work & tx, const std::string & query, Args &&... args) const;
 
-  /// Open a new connection unless the current one is open. Caller holds mutex_.
-  void ensure_connection() const;
+  /// Open a new connection unless the current one is open. @p single_attempt tries once. Caller holds mutex_.
+  void ensure_connection(bool single_attempt) const;
 
   /// How run_in_transaction() reports a commit whose outcome libpqxx does not know (pqxx::in_doubt_error).
   enum class InDoubt {
@@ -138,6 +146,8 @@ class PgFaultStorage : public FaultStorage {
   };
 
   /// Run @p fn in one transaction and commit. On a broken connection, reconnect and run it again. Caller holds mutex_.
+  /// A lock wait or a statement past its bound throws StorageUnavailableError, with no second attempt. Under
+  /// SingleAttemptWrites a broken connection is not retried either.
   template <typename Fn>
   auto run_in_transaction(const char * what, Fn && fn,
                           InDoubt in_doubt = InDoubt::kAsFailure) const -> decltype(fn(std::declval<pqxx::work &>()));
@@ -145,6 +155,26 @@ class PgFaultStorage : public FaultStorage {
   /// Throw the failure of a transaction: IgnorableConnectionException after fail_round() when the
   /// connection is closed, std::runtime_error otherwise. Caller holds mutex_.
   [[noreturn]] void throw_transaction_failure(const char * what, const std::string & error) const;
+
+  /// run_in_transaction with no lock or statement bound. Startup only. Caller holds mutex_.
+  template <typename Fn>
+  auto run_startup(const char * what, Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>()));
+
+  /// run_in_transaction for a write. Each attempt is bounded. After a lock wait or a statement past its bound,
+  /// @p lock (on mutex_) is released for a backoff before the next attempt. After 5 s it throws
+  /// StorageUnavailableError. Under SingleAttemptWrites it runs once. @p lock is held again on return and throw.
+  /// A commit in doubt is never retried.
+  template <typename Fn>
+  auto run_write(const char * what, std::unique_lock<FifoMutex> & lock, Fn && fn,
+                 InDoubt in_doubt = InDoubt::kAsFailure) const -> decltype(fn(std::declval<pqxx::work &>()));
+
+  /// Body of run_in_transaction, run_write and run_startup. @p write_lock is null but for run_write.
+  template <typename Fn>
+  auto run_transaction(const char * what, std::unique_lock<FifoMutex> * write_lock, bool bounded, InDoubt in_doubt,
+                       Fn && fn) const -> decltype(fn(std::declval<pqxx::work &>()));
+
+  /// The id of @p tx, for commit_status().
+  int64_t current_transaction_id(pqxx::work & tx) const;
 
   /// Create the tables and indexes that do not exist yet, in @p tx, and check the columns of existing ones.
   /// Runs no DDL when every table and index exists.
@@ -172,6 +202,9 @@ class PgFaultStorage : public FaultStorage {
 
   /// Drop the connection and start the backoff after a failed round. Caller holds mutex_.
   void fail_round(const std::string & error) const;
+
+  /// get_fault body in @p tx. Caller holds mutex_.
+  std::optional<fd::FaultRecord> get_fault_in(pqxx::work & tx, const FaultId & id) const;
 
   /// report_fault_event body without taking mutex_ or opening a transaction. Caller holds mutex_
   /// and supplies the transaction, so the fault row and any near-miss row commit together.
@@ -218,6 +251,8 @@ class PgFaultStorage : public FaultStorage {
   mutable std::unique_ptr<pqxx::connection> db_conn_;
   /// Whether the schema was created on the current connection. Guarded by mutex_.
   mutable bool schema_ready_{false};
+  /// The open transaction ran a write statement. Guarded by mutex_.
+  mutable bool transaction_wrote_{false};
   /// Serializes every call on the one connection. FIFO: a clear that asks during a quota sweep gets the
   /// connection after the sweep's current call, not after the sweep.
   mutable FifoMutex mutex_;

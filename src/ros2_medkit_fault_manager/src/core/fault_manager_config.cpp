@@ -106,6 +106,15 @@ std::vector<ConfigNotice> FaultManagerConfig::validate() {
     report_fault_queue_depth = clamped;
   }
 
+  const bool clear_timeout_in_range =
+      clear_timeout_sec >= kMinClearTimeoutSec && clear_timeout_sec <= kMaxClearTimeoutSec;
+  if (!clear_timeout_in_range) {
+    const double clamped = clear_timeout_sec > kMaxClearTimeoutSec ? kMaxClearTimeoutSec : kMinClearTimeoutSec;
+    logf(sink, LogLevel::kWarn, logger_name, "clear_timeout_sec must be in [%.1f, %.1f], got %.2f. Clamping to %.1f",
+         kMinClearTimeoutSec, kMaxClearTimeoutSec, clear_timeout_sec, clamped);
+    clear_timeout_sec = clamped;
+  }
+
   const bool cooldown_in_range =
       std::isfinite(snapshots_recapture_cooldown_sec) && snapshots_recapture_cooldown_sec >= 0.0;
   if (!cooldown_in_range) {
