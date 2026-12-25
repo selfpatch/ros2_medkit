@@ -254,6 +254,8 @@ void OpcuaPoller::start(const PollerConfig & config) {
     if (has_alarm_sources()) {
       setup_event_subscriptions();
     }
+
+    sync_connectivity_check();
   }
 
   // Start poll/reconnect thread regardless (handles reconnection and poll fallback)
@@ -393,6 +395,11 @@ void OpcuaPoller::setup_subscriptions() {
     client_.remove_subscriptions();
     using_subscriptions_ = false;
   }
+}
+
+void OpcuaPoller::sync_connectivity_check() {
+  const bool pumped = using_subscriptions_.load() || event_subscription_id_ != 0;
+  client_.set_connectivity_check_interval(pumped ? config_.connectivity_check_interval : std::chrono::milliseconds{0});
 }
 
 bool OpcuaPoller::node_ids_equivalent(const std::string & a, const std::string & b) {
@@ -1390,6 +1397,7 @@ void OpcuaPoller::poll_loop() {
         if (has_alarm_sources()) {
           setup_event_subscriptions();
         }
+        sync_connectivity_check();
       } else {
         // Issue #496: still down - raise the component-scoped comms-lost fault
         // once the debounce window has elapsed (idempotent via the raised flag).
@@ -1465,9 +1473,12 @@ void OpcuaPoller::poll_loop() {
     // iterate stays on this thread, with the rechecks that read the same
     // state.
     const bool pump_subscriptions = using_subscriptions_.load();
-    const auto step = pump_subscriptions
-                          ? subscription_pump_interval(config_.subscription_interval_ms, config_.poll_interval)
-                          : config_.poll_interval;
+    auto step = pump_subscriptions ? subscription_pump_interval(config_.subscription_interval_ms, config_.poll_interval)
+                                   : config_.poll_interval;
+    if ((pump_subscriptions || event_subscription_id_ != 0) && config_.connectivity_check_interval.count() > 0) {
+      const auto check_step = std::max(kMinSubscriptionPumpInterval, config_.connectivity_check_interval);
+      step = std::min(step, check_step);
+    }
     const auto deadline = std::chrono::steady_clock::now() + config_.poll_interval;
     while (running_.load()) {
       const auto now = std::chrono::steady_clock::now();
@@ -1483,12 +1494,12 @@ void OpcuaPoller::poll_loop() {
           break;
         }
       }
-      if (!pump_subscriptions || std::chrono::steady_clock::now() >= deadline) {
-        continue;
-      }
-      // A link that dropped during the wait goes back to the reconnect arm now.
+      // A link that dropped during the wait (e.g. via event_pump_thread_) goes back to reconnect.
       if (!client_.is_connected()) {
         break;
+      }
+      if (!pump_subscriptions || std::chrono::steady_clock::now() >= deadline) {
+        continue;
       }
       iterate(50);
       // The iterate can find the link closed. The cached values are then no

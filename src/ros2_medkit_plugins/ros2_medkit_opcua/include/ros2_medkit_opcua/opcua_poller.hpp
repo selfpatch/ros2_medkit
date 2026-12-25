@@ -106,6 +106,10 @@ struct PollerConfig {
   std::chrono::milliseconds poll_interval{1000};
   /// First wait after a failed connect. Config: plugins.opcua.reconnect_interval_ms.
   std::chrono::milliseconds reconnect_interval{5000};
+  /// Interval for background connectivity checks while subscriptions or event alarms
+  /// are active (detects a frozen server whose TCP socket stays open). 0 disables.
+  /// Config: plugins.opcua.connectivity_check_interval_ms.
+  std::chrono::milliseconds connectivity_check_interval{1000};
   /// Ceiling for the exponential reconnect backoff (it doubles from
   /// ``reconnect_interval`` up to this). A plugin whose reconnect arm also
   /// rescans for a new endpoint lowers this to the rescan cadence: the rescan is
@@ -463,6 +467,7 @@ class OpcuaPoller {
   /// With a session up, reads every point once in subscription mode, then subscribes.
   void read_and_subscribe();
   void setup_subscriptions();
+  void sync_connectivity_check();
   void evaluate_alarms(DetectionPipeline::Pass pass);
   void on_data_change(const std::string & node_id, const OpcuaValue & value);
   /// Run the client for ``timeout_ms`` and evaluate the data changes it

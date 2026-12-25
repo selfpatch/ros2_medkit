@@ -17,9 +17,12 @@
 // server keeps the session alive the whole time, which is what a PLC behind a
 // flapping switch port does and what open62541 then tries to re-activate.
 
+#include "ros2_medkit_opcua/node_map.hpp"
 #include "ros2_medkit_opcua/opcua_client.hpp"
+#include "ros2_medkit_opcua/opcua_poller.hpp"
 
 #include "link_proxy.hpp"
+#include "medkit_test/wait_until.hpp"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -564,6 +568,206 @@ TEST_F(OpcuaClientReconnect, DataChangeItemAcrossReconnect) {
   ASSERT_TRUE(fire_and_wait(new_events));
   EXPECT_EQ(old_changes.load(), old_changes_before);
   EXPECT_EQ(old_events.load(), old_events_before);
+}
+
+// Issue #768: a server that freezes with its TCP socket still open sends no
+// RST/FIN, so run_iterate() sees neither a socket error nor a session drop.
+// With connectivity_check_interval enabled, the background connectivity read
+// times out, marks the client disconnected with BadTimeout, and lets the
+// subsequent reconnect rebuild working subscriptions.
+TEST_F(OpcuaClientReconnect, BlackholedSubscriptionIterateDisconnectsAndReconnects) {
+  config_.connectivity_check_interval = 200ms;
+  client_.set_connectivity_check_interval(config_.connectivity_check_interval);
+
+  const opcua::NodeId status_word(server_.namespace_index(), "StatusWord");
+  auto subscribe_data = [&](std::atomic<int> & changes) {
+    const uint32_t sub = client_.create_subscription(50.0, [&changes](const std::string &, const OpcuaValue &) {
+      changes.fetch_add(1);
+    });
+    ASSERT_NE(sub, 0u);
+    ASSERT_TRUE(client_.add_monitored_item(sub, status_word));
+  };
+
+  subscribe_data(old_changes);
+  server_.command("set StatusWord 1");
+  ASSERT_TRUE(pump_until([&] {
+    return old_changes.load() > 0;
+  }));
+
+  proxy_.set_mode(LinkProxy::Mode::Blackhole);
+  ASSERT_TRUE(pump_until(
+      [&] {
+        return !client_.is_connected();
+      },
+      5s));
+  EXPECT_EQ(client_.last_error(), "BadTimeout");
+
+  proxy_.set_mode(LinkProxy::Mode::Up);
+  proxy_.cut();
+  ASSERT_TRUE(client_.connect(config_));
+
+  subscribe_data(new_changes);
+  const int old_before = old_changes.load();
+  const int new_before = new_changes.load();
+  server_.command("set StatusWord 2");
+  ASSERT_TRUE(pump_until([&] {
+    return new_changes.load() > new_before;
+  }));
+  EXPECT_EQ(old_changes.load(), old_before);
+}
+
+// Connectivity checks against a healthy server must not trigger false
+// disconnects even after running past connect_timeout.
+TEST_F(OpcuaClientReconnect, HealthySubscriptionWithConnectivityCheckStaysConnected) {
+  config_.connectivity_check_interval = 150ms;
+  client_.set_connectivity_check_interval(config_.connectivity_check_interval);
+
+  const opcua::NodeId status_word(server_.namespace_index(), "StatusWord");
+  const uint32_t sub = client_.create_subscription(50.0, [this](const std::string &, const OpcuaValue &) {
+    old_changes.fetch_add(1);
+  });
+  ASSERT_NE(sub, 0u);
+  ASSERT_TRUE(client_.add_monitored_item(sub, status_word));
+
+  const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+  while (std::chrono::steady_clock::now() < deadline) {
+    client_.run_iterate(50);
+    ASSERT_TRUE(client_.is_connected());
+  }
+  EXPECT_EQ(client_.last_error(), "");
+}
+
+// Issue #768: verify OpcuaPoller enables connectivity checks only when
+// data subscriptions or event alarms are active (off in pure poll mode).
+TEST_F(OpcuaClientReconnect, PollerArmsConnectivityCheckOnlyWithSubscriptionsOrEventAlarms) {
+  const auto yaml_path = std::filesystem::temp_directory_path() / "test_opcua_poller_connectivity_poll_only.yaml";
+  std::ofstream(yaml_path) << "area_id: plc_systems\n"
+                           << "component_id: test_plc\n"
+                           << "nodes:\n"
+                           << "  - node_id: \"ns=" << server_.namespace_index() << ";s=StatusWord\"\n"
+                           << "    entity_id: plc_app\n"
+                           << "    data_name: status_word\n"
+                           << "    data_type: int\n";
+  NodeMap poll_map;
+  const bool loaded = poll_map.load(yaml_path.string());
+  std::remove(yaml_path.string().c_str());
+  ASSERT_TRUE(loaded);
+
+  PollerConfig poll_cfg;
+  poll_cfg.prefer_subscriptions = false;
+  poll_cfg.poll_interval = 200ms;
+  poll_cfg.connectivity_check_interval = 200ms;
+  OpcuaPoller poll_only(client_, poll_map);
+  poll_only.start(poll_cfg);
+  EXPECT_FALSE(poll_only.using_subscriptions());
+  EXPECT_EQ(client_.current_config().connectivity_check_interval, 0ms);
+  poll_only.stop();
+
+  ASSERT_TRUE(client_.is_connected());
+  NodeMap event_map;
+  event_map.mutable_auto_alarms().enabled = true;
+  event_map.finalize_auto_alarms_overlay();
+
+  std::atomic<int> comms_lost_raises{0};
+  std::atomic<int> comms_lost_clears{0};
+  PollerConfig event_cfg;
+  event_cfg.prefer_subscriptions = false;
+  event_cfg.poll_interval = 10000ms;
+  event_cfg.reconnect_interval = 100ms;
+  event_cfg.comms_lost_debounce = 0ms;
+  event_cfg.connectivity_check_interval = 200ms;
+  OpcuaPoller event_poller(client_, event_map);
+  event_poller.set_alarm_callback([&](const std::string &, const ros2_medkit::fault_detection::FaultSignal & sig) {
+    if (sig.fault_code == kCommsLostFaultCode) {
+      (sig.active ? comms_lost_raises : comms_lost_clears).fetch_add(1);
+    }
+  });
+  event_poller.start(event_cfg);
+  EXPECT_FALSE(event_poller.using_subscriptions());
+  EXPECT_EQ(client_.current_config().connectivity_check_interval, 200ms);
+
+  proxy_.set_mode(LinkProxy::Mode::Blackhole);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return comms_lost_raises.load() >= 1 && !event_poller.snapshot().connected;
+      },
+      8s));
+
+  proxy_.set_mode(LinkProxy::Mode::Up);
+  proxy_.cut();
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return comms_lost_clears.load() >= 1 && client_.is_connected() &&
+               client_.current_config().connectivity_check_interval == 200ms;
+      },
+      8s));
+  event_poller.stop();
+}
+
+// Issue #768: in subscription mode with poll_interval >> connect_timeout,
+// a blackholed link triggers PLC_COMMS_LOST, reconnects and clears it,
+// re-arms connectivity_check_interval, and catches a second freeze.
+TEST_F(OpcuaClientReconnect, PollerBlackholeRaisesCommsLostAndRearmsAfterReconnect) {
+  const auto yaml_path = std::filesystem::temp_directory_path() / "test_opcua_poller_connectivity_sub.yaml";
+  std::ofstream(yaml_path) << "area_id: plc_systems\n"
+                           << "component_id: test_plc\n"
+                           << "nodes:\n"
+                           << "  - node_id: \"ns=" << server_.namespace_index() << ";s=StatusWord\"\n"
+                           << "    entity_id: plc_app\n"
+                           << "    data_name: status_word\n"
+                           << "    data_type: int\n";
+  NodeMap sub_map;
+  const bool loaded = sub_map.load(yaml_path.string());
+  std::remove(yaml_path.string().c_str());
+  ASSERT_TRUE(loaded);
+
+  std::atomic<int> comms_lost_raises{0};
+  std::atomic<int> comms_lost_clears{0};
+  PollerConfig cfg;
+  cfg.prefer_subscriptions = true;
+  cfg.subscription_interval_ms = 50.0;
+  cfg.poll_interval = 10000ms;
+  cfg.reconnect_interval = 100ms;
+  cfg.comms_lost_debounce = 0ms;
+  cfg.connectivity_check_interval = 200ms;
+
+  OpcuaPoller poller(client_, sub_map);
+  poller.set_alarm_callback([&](const std::string &, const ros2_medkit::fault_detection::FaultSignal & sig) {
+    if (sig.fault_code == kCommsLostFaultCode) {
+      (sig.active ? comms_lost_raises : comms_lost_clears).fetch_add(1);
+    }
+  });
+  poller.start(cfg);
+  ASSERT_TRUE(poller.using_subscriptions());
+  EXPECT_EQ(client_.current_config().connectivity_check_interval, 200ms);
+
+  proxy_.set_mode(LinkProxy::Mode::Blackhole);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return comms_lost_raises.load() >= 1 && !poller.snapshot().connected;
+      },
+      8s));
+
+  proxy_.set_mode(LinkProxy::Mode::Up);
+  proxy_.cut();
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return comms_lost_clears.load() >= 1 && client_.is_connected() && poller.using_subscriptions() &&
+               client_.current_config().connectivity_check_interval == 200ms;
+      },
+      8s));
+
+  const int raises_before = comms_lost_raises.load();
+  proxy_.set_mode(LinkProxy::Mode::Blackhole);
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return comms_lost_raises.load() > raises_before && !poller.snapshot().connected;
+      },
+      8s));
+
+  proxy_.set_mode(LinkProxy::Mode::Up);
+  proxy_.cut();
+  poller.stop();
 }
 
 #ifdef UA_ENABLE_ENCRYPTION
