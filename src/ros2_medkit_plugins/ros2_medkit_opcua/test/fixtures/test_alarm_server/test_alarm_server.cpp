@@ -217,6 +217,22 @@ UA_StatusCode add_array_variable(UA_Server * server, UA_UInt16 ns) {
                                    UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, nullptr, nullptr);
 }
 
+// A read-only 8-bit integer (``ns=<ns>;s=<name>``), the type a PLC gives a
+// one-byte status word (Byte) or a small signed setting (SByte).
+UA_StatusCode add_small_int_variable(UA_Server * server, UA_UInt16 ns, const char * name, void * value,
+                                     const UA_DataType * type) {
+  UA_VariableAttributes attr = UA_VariableAttributes_default;
+  UA_Variant_setScalar(&attr.value, value, type);
+  attr.dataType = type->typeId;
+  attr.accessLevel = UA_ACCESSLEVELMASK_READ;
+  attr.displayName = UA_LOCALIZEDTEXT(const_cast<char *>("en"), const_cast<char *>(name));
+  UA_NodeId node_id = UA_NODEID_STRING(ns, const_cast<char *>(name));
+  UA_QualifiedName qname = UA_QUALIFIEDNAME(ns, const_cast<char *>(name));
+  return UA_Server_addVariableNode(server, node_id, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+                                   UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), qname,
+                                   UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, nullptr, nullptr);
+}
+
 // A single readable Double variable (``ns=<ns>;s=Tank.Level`` = 42.0). The
 // secured integration test maps this node and reads it back over the encrypted
 // SecureChannel to prove a value read - not just an event subscription -
@@ -1022,6 +1038,13 @@ int main(int argc, char ** argv) {
   UA_UInt16 ns = UA_Server_addNamespace(server, NS_URI);
   if (add_variable(server, ns) != UA_STATUSCODE_GOOD) {
     UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Failed to register Tank.Level variable");
+  }
+  UA_Byte status_byte = 200;
+  UA_SByte offset_sbyte = -100;
+  if (add_small_int_variable(server, ns, "StatusByte", &status_byte, &UA_TYPES[UA_TYPES_BYTE]) != UA_STATUSCODE_GOOD ||
+      add_small_int_variable(server, ns, "OffsetSByte", &offset_sbyte, &UA_TYPES[UA_TYPES_SBYTE]) !=
+          UA_STATUSCODE_GOOD) {
+    UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Failed to register the 8-bit variables");
   }
   if (UA_StatusCode rc = add_array_variable(server, ns); rc != UA_STATUSCODE_GOOD) {
     UA_LOG_WARNING(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Failed to register Recipe.Steps variable: %s",

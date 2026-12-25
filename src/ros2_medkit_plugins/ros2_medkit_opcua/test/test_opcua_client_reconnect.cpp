@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -279,6 +280,8 @@ class OpcuaClientReconnect : public ::testing::Test {
   std::atomic<int> round_events[6]{};
   std::atomic<int> old_changes{0};
   std::atomic<int> new_changes{0};
+  std::mutex changed_values_mutex_;
+  std::map<std::string, OpcuaValue> changed_values_;
 
   AlarmServer server_;
   LinkProxy proxy_;
@@ -325,6 +328,42 @@ TEST_F(OpcuaClientReconnect, NotConnectedValueKeepsSession) {
   EXPECT_TRUE(client_.read_value(opcua::NodeId(server_.namespace_index(), "Tank.Level")).good);
   ASSERT_TRUE(fire_and_wait(old_events));
   EXPECT_TRUE(client_.is_connected());
+}
+
+// Byte and SByte read as numbers on all three read paths, so a threshold or a
+// status bit on an 8-bit register is evaluated. 200 has the top bit set: a
+// sign-extended Byte would read -56.
+TEST_F(OpcuaClientReconnect, EightBitIntegersReadAsNumbers) {
+  const opcua::NodeId status_byte(server_.namespace_index(), "StatusByte");
+  const opcua::NodeId offset_sbyte(server_.namespace_index(), "OffsetSByte");
+  const OpcuaValue status{int32_t{200}};
+  const OpcuaValue offset{int32_t{-100}};
+
+  const auto single = client_.read_value(status_byte);
+  EXPECT_TRUE(single.good);
+  EXPECT_EQ(single.value, status);
+
+  const auto batch = client_.read_values({status_byte, offset_sbyte});
+  ASSERT_EQ(batch.size(), 2u);
+  EXPECT_TRUE(batch[0].good);
+  EXPECT_EQ(batch[0].value, status);
+  EXPECT_TRUE(batch[1].good);
+  EXPECT_EQ(batch[1].value, offset);
+
+  const uint32_t sub = client_.create_subscription(50.0, [this](const std::string & node_id, const OpcuaValue & value) {
+    std::lock_guard<std::mutex> lock(changed_values_mutex_);
+    changed_values_[node_id] = value;
+  });
+  ASSERT_NE(sub, 0u);
+  ASSERT_TRUE(client_.add_monitored_item(sub, status_byte));
+  ASSERT_TRUE(client_.add_monitored_item(sub, offset_sbyte));
+  ASSERT_TRUE(pump_until([&] {
+    std::lock_guard<std::mutex> lock(changed_values_mutex_);
+    return changed_values_.size() == 2;
+  }));
+  std::lock_guard<std::mutex> lock(changed_values_mutex_);
+  EXPECT_EQ(changed_values_[status_byte.toString()], status);
+  EXPECT_EQ(changed_values_[offset_sbyte.toString()], offset);
 }
 
 #if !MEDKIT_OPCUA_READ_ONLY

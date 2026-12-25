@@ -128,6 +128,12 @@ OpcuaValue variant_to_value(const opcua::Variant & var) {
   if (var.isType<bool>()) {
     return var.getScalarCopy<bool>();
   }
+  if (var.isType<int8_t>()) {
+    return static_cast<int32_t>(var.getScalarCopy<int8_t>());
+  }
+  if (var.isType<uint8_t>()) {
+    return static_cast<int32_t>(var.getScalarCopy<uint8_t>());
+  }
   if (var.isType<int16_t>()) {
     return static_cast<int32_t>(var.getScalarCopy<int16_t>());
   }
