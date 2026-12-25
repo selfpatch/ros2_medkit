@@ -670,6 +670,16 @@ ParameterResult Ros2ParameterTransport::get_parameter(const std::string & node_n
 
 ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_name, const std::string & param_name,
                                                       const json & value) {
+  return write_parameter(node_name, param_name, value, /*record_pre_write=*/true);
+}
+
+ParameterResult Ros2ParameterTransport::restore_default(const std::string & node_name, const std::string & param_name,
+                                                        const json & value) {
+  return write_parameter(node_name, param_name, value, /*record_pre_write=*/false);
+}
+
+ParameterResult Ros2ParameterTransport::write_parameter(const std::string & node_name, const std::string & param_name,
+                                                        const json & value, bool record_pre_write) {
   if (shutdown_requested_.load()) {
     return {false, {}, "Ros2ParameterTransport is shut down", ParameterErrorCode::SHUT_DOWN};
   }
@@ -864,8 +874,10 @@ ParameterResult Ros2ParameterTransport::set_parameter(const std::string & node_n
     // evicted and re-seeded from the current (post-write) value. emplace records
     // only the FIRST write per (node, param) - the original value - and only when
     // the pre-read actually returned a value, so this reuses that read and adds no
-    // round trip.
-    if (!current_params.empty()) {
+    // round trip. A reset is not recorded: when something other than the gateway
+    // changed the parameter, the value a reset replaces is that change, and
+    // recording it would make the next reset bring it back.
+    if (record_pre_write && !current_params.empty()) {
       std::lock_guard<std::mutex> lock(defaults_mutex_);
       auto * node_pre_write = pre_write_values_.find(node_name);
       if (node_pre_write == nullptr) {
