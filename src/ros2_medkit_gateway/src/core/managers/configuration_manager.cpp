@@ -79,11 +79,11 @@ ParameterResult ConfigurationManager::reset_parameter(const std::string & node_n
     return default_result;
   }
 
-  // Apply the default by composing set_parameter. The transport echoes the
+  // Apply the default by composing restore_default. The transport echoes the
   // committed descriptor in the result; we re-stamp the response so callers
   // observe the same shape they did before the refactor.
   const json default_value = default_result.data;
-  auto set_result = transport_->set_parameter(node_name, param_name, default_value);
+  auto set_result = transport_->restore_default(node_name, param_name, default_value);
   if (!set_result.success) {
     return set_result;
   }
@@ -100,7 +100,7 @@ ParameterResult ConfigurationManager::reset_all_parameters(const std::string & n
   }
 
   // Fetch all cached defaults for the node up front. Each entry is
-  // {"name", "value", "type"}; we fan out via set_parameter and aggregate.
+  // {"name", "value", "type"}; we fan out via restore_default and aggregate.
   auto defaults_result = transport_->list_defaults(node_name);
   if (!defaults_result.success) {
     return defaults_result;
@@ -118,7 +118,7 @@ ParameterResult ConfigurationManager::reset_all_parameters(const std::string & n
       }
       const std::string param_name = entry.at("name").get<std::string>();
       const json param_value = entry.value("value", json{});
-      auto set_result = transport_->set_parameter(node_name, param_name, param_value);
+      auto set_result = transport_->restore_default(node_name, param_name, param_value);
       if (set_result.success) {
         ++reset_count;
       } else {

@@ -418,6 +418,10 @@ class NoParameterTransport : public gw::ParameterTransport {
                                     const gw::json & /*value*/) override {
     return none();
   }
+  gw::ParameterResult restore_default(const std::string & /*node_name*/, const std::string & /*param_name*/,
+                                      const gw::json & /*value*/) override {
+    return none();
+  }
   gw::ParameterResult list_own_parameters() override {
     return none();
   }

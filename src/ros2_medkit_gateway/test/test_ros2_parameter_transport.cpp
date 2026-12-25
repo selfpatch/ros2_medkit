@@ -40,6 +40,8 @@
 #include <thread>
 #include <vector>
 
+#include "medkit_test/wait_until.hpp"
+#include "ros2_medkit_gateway/core/managers/configuration_manager.hpp"
 #include "ros2_medkit_gateway/ros2/transports/ros2_parameter_transport.hpp"
 #include "ros2_medkit_gateway/test_support/spinning_executor.hpp"
 
@@ -414,6 +416,48 @@ TEST_F(TestRos2ParameterTransportUnresponsiveNode, GetDefaultReturnsPreWriteValu
   auto got = transport->get_parameter(fqn, "p");
   ASSERT_TRUE(got.success) << got.error_message;
   EXPECT_EQ(got.data["value"].get<int64_t>(), 200);
+}
+
+// Something other than the gateway (another node, `ros2 param set`) changed the
+// parameter after the gateway first saw it. A reset puts the first-seen value
+// back, and a repeated reset leaves it there: the value the first one replaced
+// must not become the default.
+TEST_F(TestRos2ParameterTransportUnresponsiveNode, RepeatedResetKeepsTheFirstSeenValue) {
+  auto responsive_node = make_responsive_param_node("repeated_reset_node", "p", 10);
+  test_support::SpinningExecutor reset_spin({responsive_node});
+  const std::string fqn = responsive_node->get_fully_qualified_name();
+
+  constexpr double kNegativeCacheDisabled = 0.0;
+  auto transport = std::make_shared<ros2::Ros2ParameterTransport>(client_node_.get(), 0.5, kNegativeCacheDisabled);
+  ConfigurationManager manager(transport);
+
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&] {
+        return transport->get_default(fqn, "p").success;
+      },
+      std::chrono::seconds(10)));
+
+  ASSERT_TRUE(responsive_node->set_parameter(rclcpp::Parameter("p", 30)).successful);
+  for (int i = 0; i < 2; ++i) {
+    const auto reset = manager.reset_parameter(fqn, "p");
+    ASSERT_TRUE(reset.success) << reset.error_message;
+    EXPECT_EQ(responsive_node->get_parameter("p").as_int(), 10) << "after reset " << i + 1;
+  }
+
+  // The same through reset-all. Its own result is not checked: a node also has
+  // built-in parameters, and one that is read-only makes it a partial failure.
+  ASSERT_TRUE(responsive_node->set_parameter(rclcpp::Parameter("p", 30)).successful);
+  for (int i = 0; i < 2; ++i) {
+    manager.reset_all_parameters(fqn);
+    EXPECT_EQ(responsive_node->get_parameter("p").as_int(), 10) << "after reset-all " << i + 1;
+  }
+
+  // A write through the gateway after a reset still records what it replaced.
+  ASSERT_TRUE(responsive_node->set_parameter(rclcpp::Parameter("p", 40)).successful);
+  ASSERT_TRUE(transport->set_parameter(fqn, "p", nlohmann::json(50)).success);
+  const auto def = transport->get_default(fqn, "p");
+  ASSERT_TRUE(def.success) << def.error_message;
+  EXPECT_EQ(def.data.get<int64_t>(), 40);
 }
 
 // ---------------------------------------------------------------------------

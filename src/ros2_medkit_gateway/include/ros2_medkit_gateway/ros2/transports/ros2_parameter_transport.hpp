@@ -52,7 +52,8 @@ namespace ros2_medkit_gateway::ros2 {
  * light AND because evicting a default can rebase what "default" means. To keep
  * reset-to-default correct, set_parameter records a parameter's pre-write value
  * in pre_write_values_, which get_default / list_defaults prefer over the
- * first-seen snapshot.
+ * first-seen snapshot. restore_default records nothing: what a reset replaces is
+ * not a default.
  *
  * Uses AsyncParametersClient + explicit spin_until_future_complete (not the
  * SyncParametersClient) so a service TIMEOUT is distinguished from a
@@ -122,6 +123,8 @@ class Ros2ParameterTransport : public ParameterTransport {
   ParameterResult get_parameter(const std::string & node_name, const std::string & param_name) override;
   ParameterResult set_parameter(const std::string & node_name, const std::string & param_name,
                                 const json & value) override;
+  ParameterResult restore_default(const std::string & node_name, const std::string & param_name,
+                                  const json & value) override;
 
   ParameterResult list_own_parameters() override;
   ParameterResult get_own_parameter(const std::string & param_name) override;
@@ -142,6 +145,12 @@ class Ros2ParameterTransport : public ParameterTransport {
   std::size_t default_values_cache_size() const;
 
  private:
+  /// The write behind set_parameter and restore_default. A successful write to
+  /// another node records the value it replaced in pre_write_values_ only when
+  /// @p record_pre_write is true.
+  ParameterResult write_parameter(const std::string & node_name, const std::string & param_name, const json & value,
+                                  bool record_pre_write);
+
   /// Get or create a cached AsyncParametersClient for the given node.
   std::shared_ptr<rclcpp::AsyncParametersClient> get_param_client(const std::string & node_name);
 
