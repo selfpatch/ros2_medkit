@@ -108,6 +108,7 @@ struct PollerConfig {
   std::chrono::milliseconds reconnect_interval{5000};
   /// Interval for background connectivity checks while subscriptions or event alarms
   /// are active (detects a frozen server whose TCP socket stays open). 0 disables.
+  /// Config: plugins.opcua.connectivity_check_interval_ms.
   std::chrono::milliseconds connectivity_check_interval{1000};
   /// Ceiling for the exponential reconnect backoff (it doubles from
   /// ``reconnect_interval`` up to this). A plugin whose reconnect arm also
