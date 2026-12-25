@@ -932,7 +932,7 @@ included, stamped with the start of that bag. For a fault that attaches to an op
 recording they are written as it attaches, if the bag did not cover the topic before.
 Up to 100 messages per topic are kept while they fit in 1 MiB, or the newest one alone
 if it is larger. They count towards ``max_buffer_mb`` and use at most half of it, so a
-message larger than that half is not kept.
+message larger than that half is not kept, nor are the older ones it replaces.
 
 With ``duration_after_sec: 0`` there is no window to record into and no history to
 write, so such a fault gets no bag at all (also logged). If the bag cannot be

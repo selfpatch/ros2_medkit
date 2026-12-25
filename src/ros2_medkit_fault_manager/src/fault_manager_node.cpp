@@ -626,8 +626,10 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
           try {
             recording = std::async(std::launch::async, record_bag);
           } catch (const std::system_error &) {
-            // No thread to be had: the bag follows the snapshot, in get().
-            recording = std::async(std::launch::deferred, record_bag);
+            // No thread to be had: the bag goes first, its history does not wait.
+            std::packaged_task<void()> task(record_bag);
+            recording = task.get_future();
+            task();
           }
           snap->capture(id);
           recording.get();

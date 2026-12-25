@@ -1199,9 +1199,18 @@ void RosbagCapture::write_latched(const std::vector<BufferedMessage> & samples, 
 
 void RosbagCapture::retain_latched(const BufferedMessage & sample) {
   // The other half of max_buffer_mb stays for the ring. A sample larger than this
-  // half is not kept: it would push out every other topic and still not fit.
+  // half is not kept: it would push out every other topic and still not fit. What it
+  // replaces goes too, or later bags would show an outdated state as the current one.
   const size_t cap_bytes = config_.max_buffer_mb * 1024UL * 1024UL / 2;
   if (sample.serialized_data->size() > cap_bytes) {
+    for (auto it = latched_samples_.begin(); it != latched_samples_.end();) {
+      if (it->topic == sample.topic) {
+        latched_bytes_ -= it->serialized_data->size();
+        it = latched_samples_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     return;
   }
   latched_bytes_ += sample.serialized_data->size();
