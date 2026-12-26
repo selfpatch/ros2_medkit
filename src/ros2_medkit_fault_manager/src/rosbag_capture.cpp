@@ -654,6 +654,9 @@ std::vector<BufferedMessage> RosbagCapture::widen_capture_filter_for(const Fault
   if (config_.topics != "entity") {
     return {};
   }
+  // Read before the filter is widened: a newer message of the same topic, written directly from
+  // then on, must not get an earlier time than the retained one.
+  const int64_t attached_at_ns = wall_clock_->now_ns();
   std::set<std::string> before;
   {
     std::lock_guard<std::mutex> lock(capture_topics_mutex_);
@@ -683,8 +686,6 @@ std::vector<BufferedMessage> RosbagCapture::widen_capture_filter_for(const Fault
                                  return before.count(sample.topic) > 0;
                                }),
                 latched.end());
-  // Stamped here, before anything published after this point can be.
-  const int64_t attached_at_ns = wall_clock_->now_ns();
   for (auto & sample : latched) {
     sample.timestamp_ns = attached_at_ns;
   }
@@ -716,15 +717,15 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
   if (const auto latched = attach_to_active_recording(id, entity_topics, generation)) {
-    // Up to half of max_buffer_mb, so written with post_fault_timer_mutex_ released: the end of
-    // the window and a clear both wait for it. A window that ends meanwhile leaves the rest out.
-    // The samples cannot land in the next bag: only another confirmation opens one, and
-    // confirmations are serialised.
+    // Written with post_fault_timer_mutex_ released: up to half of max_buffer_mb, and the
+    // finalise and a clear wait for that mutex. Once the window ends the rest is left out, or
+    // this loop would keep taking writer_mutex_ ahead of the finalise. Confirmations are
+    // serialised, so no other bag can open meanwhile.
     for (const auto & sample : *latched) {
       if (!recording_post_fault_.load()) {
         break;
       }
-      write_latched({sample}, sample.timestamp_ns);
+      write_latched(sample, sample.timestamp_ns);
     }
     return;
   }
@@ -1200,62 +1201,49 @@ void RosbagCapture::write_buffered(const BufferedMessage & message) {
   }
 }
 
-void RosbagCapture::write_latched(const std::vector<BufferedMessage> & samples, int64_t timestamp_ns) {
-  for (const auto & sample : samples) {
-    std::lock_guard<std::mutex> wlock(writer_mutex_);
-    try {
-      write_to_open_bag(sample.topic, sample.message_type, timestamp_ns, *sample.serialized_data);
-    } catch (const std::exception & e) {
-      RCLCPP_WARN(node_->get_logger(), "Failed to write the retained message of '%s': %s", sample.topic.c_str(),
-                  e.what());
-    }
+void RosbagCapture::write_latched(const BufferedMessage & sample, int64_t timestamp_ns) {
+  std::lock_guard<std::mutex> wlock(writer_mutex_);
+  try {
+    write_to_open_bag(sample.topic, sample.message_type, timestamp_ns, *sample.serialized_data);
+  } catch (const std::exception & e) {
+    RCLCPP_WARN(node_->get_logger(), "Failed to write the retained message of '%s': %s", sample.topic.c_str(),
+                e.what());
   }
 }
 
 void RosbagCapture::retain_latched(const BufferedMessage & sample) {
-  // The other half of max_buffer_mb stays for the ring. A sample larger than this
-  // half is not kept: it would push out every other topic and still not fit. What it
-  // replaces goes too, or later bags would show an outdated state as the current one.
-  const size_t cap_bytes = config_.max_buffer_mb * 1024UL * 1024UL / 2;
-  if (sample.serialized_data->size() > cap_bytes) {
-    for (auto it = latched_samples_.begin(); it != latched_samples_.end();) {
-      if (it->topic == sample.topic) {
-        latched_bytes_ -= it->serialized_data->size();
-        it = latched_samples_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    return;
-  }
-  latched_bytes_ += sample.serialized_data->size();
-  latched_samples_.push_back(sample);
-
   const auto drop = [this](std::deque<BufferedMessage>::iterator it) {
     latched_bytes_ -= it->serialized_data->size();
     return latched_samples_.erase(it);
   };
 
-  // Newest first, so the sample that just arrived is never the one to go. Past the first one
-  // that does not fit all older ones go too: what is kept has no gaps.
-  bool full = false;
-  size_t kept = 0;
-  size_t kept_bytes = 0;
+  // The other half of max_buffer_mb stays for the ring. A sample larger than this
+  // half is not kept: it would push out every other topic and still not fit. What it
+  // replaces goes too, or later bags would show an outdated state as the current one.
+  const size_t cap_bytes = config_.max_buffer_mb * 1024UL * 1024UL / 2;
+  const bool too_large = sample.serialized_data->size() > cap_bytes;
+
+  // Older samples of the topic, newest first. Dropped ones count too, so past the first
+  // one that does not fit all older ones go: what is kept has no gaps.
+  size_t count = 1;
+  size_t bytes = sample.serialized_data->size();
   for (auto it = latched_samples_.end(); it != latched_samples_.begin();) {
     --it;
     if (it->topic != sample.topic) {
       continue;
     }
-    const size_t bytes = it->serialized_data->size();
-    full = full || (kept > 0 && (kept >= kMaxLatchedSamplesPerTopic || kept_bytes + bytes > kMaxLatchedBytesPerTopic));
-    if (full) {
+    ++count;
+    bytes += it->serialized_data->size();
+    if (too_large || count > kMaxLatchedSamplesPerTopic || bytes > kMaxLatchedBytesPerTopic) {
       it = drop(it);
-      continue;
     }
-    ++kept;
-    kept_bytes += bytes;
+  }
+  if (too_large) {
+    return;
   }
 
+  latched_samples_.push_back(sample);
+  latched_bytes_ += sample.serialized_data->size();
   while (latched_bytes_ > cap_bytes) {
     drop(latched_samples_.begin());
   }
@@ -1726,7 +1714,10 @@ RosbagCapture::FlushResult RosbagCapture::flush_to_bag(const std::string & fault
         std::find_if(messages_to_write.begin(), messages_to_write.end(), [&filter](const BufferedMessage & message) {
           return in_scope(filter, message.topic);
         });
-    write_latched(latched, oldest != messages_to_write.end() ? oldest->timestamp_ns - 1 : taken_at_ns);
+    const int64_t opened_at_ns = oldest != messages_to_write.end() ? oldest->timestamp_ns - 1 : taken_at_ns;
+    for (const auto & sample : latched) {
+      write_latched(sample, opened_at_ns);
+    }
 
     // Write messages (no buffer_mutex_ held, writer_mutex_ only for brief access)
     size_t msg_count = 0;
@@ -1764,7 +1755,9 @@ void RosbagCapture::write_latched_to_empty_bag() {
       timestamp_ns = std::min(timestamp_ns, message_buffer_.front().timestamp_ns - 1);
     }
   }
-  write_latched(latched, timestamp_ns);
+  for (const auto & sample : latched) {
+    write_latched(sample, timestamp_ns);
+  }
 }
 
 void RosbagCapture::write_arrived_messages(bool then_write_directly) {

@@ -1588,6 +1588,14 @@ class RosbagCaptureIntegrationTest : public RosbagCaptureTest {
     }
     return payloads;
   }
+
+  /// Confirm @p code and return the payloads of its bag, in bag order. Empty if it got no row.
+  std::vector<std::string> confirm_and_read(RosbagCapture & capture, const std::string & code) {
+    capture.on_fault_confirmed(rec(code));
+    EXPECT_TRUE(wait_for_row(rec(code), scaled(std::chrono::milliseconds(10000)))) << code;
+    const auto row = storage_->get_rosbag_file(rec(code));
+    return row ? bag_strings(*row) : std::vector<std::string>{};
+  }
 };
 
 TEST_F(RosbagCaptureIntegrationTest, FullFaultLifecycleWithNoMessages) {
@@ -1885,10 +1893,7 @@ TEST_F(RosbagCaptureIntegrationTest, LatchedSamplesAreInEveryBag) {
       << "the retained samples never arrived";
 
   const auto record = [&](const std::string & code) {
-    capture.on_fault_confirmed(rec(code));
-    EXPECT_TRUE(wait_for_row(rec(code), scaled(std::chrono::milliseconds(10000)))) << code;
-    const auto row = storage_->get_rosbag_file(rec(code));
-    auto payloads = row ? bag_strings(*row) : std::vector<std::string>{};
+    auto payloads = confirm_and_read(capture, code);
     // The two publishers are not ordered against each other.
     std::sort(payloads.begin(), payloads.end());
     return payloads;
@@ -1930,11 +1935,8 @@ TEST_F(RosbagCaptureIntegrationTest, RetainedLatchedSamplesHaveNoGaps) {
   }
 
   const auto recorded_sizes = [&](const std::string & code) {
-    capture.on_fault_confirmed(rec(code));
-    EXPECT_TRUE(wait_for_row(rec(code), scaled(std::chrono::milliseconds(10000)))) << code;
-    const auto row = storage_->get_rosbag_file(rec(code));
     std::vector<size_t> sizes;
-    for (const auto & payload : row ? bag_strings(*row) : std::vector<std::string>{}) {
+    for (const auto & payload : confirm_and_read(capture, code)) {
       sizes.push_back(payload.size());
     }
     return sizes;

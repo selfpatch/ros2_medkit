@@ -274,9 +274,9 @@ class RosbagCapture {
   /// receipt. Caller holds writer_mutex_.
   void write_buffered(const BufferedMessage & message);
 
-  /// Write @p samples to the open bag, all stamped @p timestamp_ns. Takes writer_mutex_. Never
-  /// throws: a failed write costs one sample.
-  void write_latched(const std::vector<BufferedMessage> & samples, int64_t timestamp_ns);
+  /// Write the retained @p sample to the open bag, stamped @p timestamp_ns. Takes writer_mutex_.
+  /// Never throws.
+  void write_latched(const BufferedMessage & sample, int64_t timestamp_ns);
 
   /// write_latched() for a bag opened with an empty ring buffer. Never throws.
   void write_latched_to_empty_bag();
@@ -332,7 +332,7 @@ class RosbagCapture {
   /// In "entity" mode, union an attached fault's entity topics into the active
   /// capture filter so its data reaches the shared bag from the attach onwards
   /// (empty resolution widens to all topics). Returns the retained samples of the topics it adds,
-  /// stamped with the current time, for the caller to write. Caller holds post_fault_timer_mutex_.
+  /// stamped with the time of the attach, for the caller to write. Caller holds post_fault_timer_mutex_.
   std::vector<BufferedMessage> widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
 
   /// A copy of the active entity filter. Empty = write every topic.
@@ -503,12 +503,11 @@ class RosbagCapture {
   bool is_current_recording_primary(const FaultId & id) const;
 
   /// Attach @p fault_code to the in-flight post-fault recording, if there is one.
-  /// Returns a value when the fault was handled (attached, already recording, or the
-  /// attachment cap was hit) and the caller must not open a second bag: the retained
-  /// samples, stamped with the time of the attach, that the caller has to write to the
-  /// open one. No lock is held any more.
   /// @p generation is the delete generation @p fault_code read at this confirmation. A code
   /// already in the recording, primary or attached, takes it too.
+  /// @return nullopt when no recording is running and the caller may open a bag. Otherwise the
+  /// fault is handled (attached, already recording, or over the attachment cap) and the caller
+  /// must write the returned retained samples, possibly none, to the open bag.
   std::optional<std::vector<BufferedMessage>>
   attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics, uint64_t generation);
 
