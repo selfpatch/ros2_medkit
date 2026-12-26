@@ -399,7 +399,9 @@ std::optional<ProcessFaultResult> CorrelationEngine::try_as_symptom(const FaultI
         continue;
       }
 
-      if (!matches_symptom(rule, fault_code)) {
+      // A symptom pattern can match the rule's own root causes (DRIVE_* and DRIVE_POWER_LOST). They are
+      // never symptoms of that rule: a root would mute itself, and two roots could mute each other.
+      if (matcher_->matches_any(fault_code, rule.root_cause_codes) || !matches_symptom(rule, fault_code)) {
         continue;
       }
 
