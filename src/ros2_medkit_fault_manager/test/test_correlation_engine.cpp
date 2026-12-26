@@ -18,6 +18,7 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "ros2_medkit_fault_manager/correlation/config_parser.hpp"
 #include "ros2_medkit_fault_manager/correlation/correlation_engine.hpp"
@@ -406,6 +407,76 @@ TEST_F(CorrelationEngineTest, AReReportedRootKeepsOneDelayForItsRelation) {
   ASSERT_EQ(1u, muted.size());
   EXPECT_EQ(kOwner, muted[0].root_cause_owner);
   EXPECT_EQ(1u, muted[0].delay_ms);
+}
+
+// The symptom pattern matches the root cause too. Reported again, the root used to become its own symptom:
+// muted, and listed among the symptoms to clear with it.
+TEST_F(CorrelationEngineTest, ARootThatMatchesItsOwnSymptomPatternIsNotItsSymptom) {
+  CorrelationEngine engine(parse_config_string(R"(
+correlation:
+  enabled: true
+  patterns:
+    drive_faults:
+      codes: ["DRIVE_*"]
+  rules:
+    - id: drive_power
+      mode: hierarchical
+      root_cause:
+        codes: ["DRIVE_POWER_LOST"]
+      symptoms:
+        - pattern: drive_faults
+      window_ms: 1000
+      mute_symptoms: true
+      auto_clear_with_root: true
+)"));
+
+  const auto now = std::chrono::steady_clock::now();
+  EXPECT_TRUE(engine.process_fault(rec("DRIVE_POWER_LOST"), "CRITICAL", now).is_root_cause);
+  EXPECT_TRUE(engine.process_fault(rec("DRIVE_FL"), "ERROR", now + 10ms).should_mute);
+
+  const auto again = engine.process_fault(rec("DRIVE_POWER_LOST"), "CRITICAL", now + 20ms);
+  EXPECT_TRUE(again.is_root_cause);
+  EXPECT_FALSE(again.should_mute);
+  EXPECT_FALSE(engine.is_muted(rec("DRIVE_POWER_LOST")));
+  EXPECT_TRUE(engine.is_muted(rec("DRIVE_FL")));
+
+  EXPECT_EQ(engine.process_clear(rec("DRIVE_POWER_LOST")).auto_cleared_symptoms, std::vector<FaultId>{rec("DRIVE_FL")});
+}
+
+// Two root causes of one rule that its symptom pattern matches: two codes, or one code reported by two
+// sources. Each used to become a symptom of the other, and both were muted.
+TEST_F(CorrelationEngineTest, TwoRootsOfOneRuleDoNotMuteEachOther) {
+  const auto config = parse_config_string(R"(
+correlation:
+  enabled: true
+  rules:
+    - id: drive_power
+      mode: hierarchical
+      root_cause:
+        codes: ["DRIVE_POWER_LOST", "DRIVE_BUS_OFF"]
+      symptoms:
+        - codes: ["DRIVE_*"]
+      window_ms: 1000
+      mute_symptoms: true
+)");
+
+  const FaultId first = rec("DRIVE_POWER_LOST");
+  for (const FaultId & second : {rec("DRIVE_BUS_OFF"), other("DRIVE_POWER_LOST")}) {
+    SCOPED_TRACE(second.fault_code + " of " + second.owner);
+    CorrelationEngine engine(config);
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_TRUE(engine.process_fault(first, "CRITICAL", now).is_root_cause);
+    EXPECT_TRUE(engine.process_fault(second, "CRITICAL", now + 10ms).is_root_cause);
+
+    // After the window, in the other order.
+    EXPECT_TRUE(engine.process_fault(second, "CRITICAL", now + 2000ms).is_root_cause);
+    EXPECT_TRUE(engine.process_fault(first, "CRITICAL", now + 2010ms).is_root_cause);
+    EXPECT_FALSE(engine.is_muted(first));
+    EXPECT_FALSE(engine.is_muted(second));
+
+    // Another fault that matches the pattern is still muted.
+    EXPECT_TRUE(engine.process_fault(rec("DRIVE_FL"), "ERROR", now + 2020ms).should_mute);
+  }
 }
 
 TEST_F(CorrelationEngineTest, UnrelatedFaultNotCorrelated) {

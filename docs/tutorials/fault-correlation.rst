@@ -303,6 +303,9 @@ Hierarchical mode identifies root cause → symptom relationships.
    ``auto_clear_with_root``, leaves its symptoms standing: they are unmuted, show in the default
    listing again, and the root cause no longer mutes later reports
 
+A code that matches ``root_cause.codes`` is never a symptom of the same rule, even when a
+pattern in ``symptoms`` matches it. It can still be a symptom of another rule.
+
 Auto-Cluster Mode
 -----------------
 
