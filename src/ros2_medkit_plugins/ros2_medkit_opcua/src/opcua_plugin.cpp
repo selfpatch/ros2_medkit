@@ -48,6 +48,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
@@ -163,7 +164,22 @@ tl::expected<OpcuaValue, std::string> parse_coerce_validate(const nlohmann::json
     if (entry.data_type == "bool") {
       val = json_value.get<bool>();
     } else if (entry.data_type == "int") {
-      val = json_value.get<int32_t>();
+      // An OPC UA integer has up to 64 bits. A number int64_t cannot hold is refused: get<int64_t>() would
+      // change it, and the controller would receive another value. 5.0 is an integer, 5.5 is not.
+      bool exact = true;
+      if (json_value.is_number_unsigned()) {
+        exact = json_value.get<uint64_t>() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      } else if (json_value.is_number_float()) {
+        const double number = json_value.get<double>();
+        const bool has_fraction = std::floor(number) < number;
+        // int64_t ends one below -lowest. Its maximum itself is not exact as a double.
+        const double lowest = static_cast<double>(std::numeric_limits<int64_t>::min());
+        exact = !has_fraction && number >= lowest && number < -lowest;
+      }
+      if (!exact) {
+        return tl::make_unexpected("Value " + json_value.dump() + " is not a signed 64-bit integer");
+      }
+      val = json_value.get<int64_t>();
     } else if (entry.data_type == "string") {
       val = json_value.get<std::string>();
     } else {
@@ -174,18 +190,21 @@ tl::expected<OpcuaValue, std::string> parse_coerce_validate(const nlohmann::json
   }
 
   if (entry.has_range()) {
-    double v = std::visit(
-        [](auto && x) -> double {
+    // long double: a double would round an integer past 2^53, and one just above max_value would pass.
+    const long double v = std::visit(
+        [](auto && x) -> long double {
           using T = std::decay_t<decltype(x)>;
           if constexpr (std::is_arithmetic_v<T>) {
-            return static_cast<double>(x);
+            return static_cast<long double>(x);
           }
-          return 0.0;
+          return 0.0L;
         },
         val);
-    if (v < *entry.min_value || v > *entry.max_value) {
-      return tl::make_unexpected("Value " + std::to_string(v) + " out of range [" + std::to_string(*entry.min_value) +
-                                 ", " + std::to_string(*entry.max_value) + "]");
+    const double min = entry.min_value.value_or(-std::numeric_limits<double>::infinity());
+    const double max = entry.max_value.value_or(std::numeric_limits<double>::infinity());
+    if (v < min || v > max) {
+      return tl::make_unexpected("Value " + std::to_string(v) + " out of range [" + std::to_string(min) + ", " +
+                                 std::to_string(max) + "]");
     }
   }
 

@@ -175,16 +175,14 @@ UA_StatusCode add_condition(UA_Server * server, const std::string & name, UA_UIn
   return rc;
 }
 
-// Add a writable Int32 variable under ObjectsFolder in the user namespace with
-// a predictable string NodeId ``ns;s=<name>`` so the gateway's polled
-// detection config (``node_id: "ns=2;s=StatusWord"``) can address it. Exercises
-// the status_bits / fault_enum poll path that is independent of the
-// AlarmConditionType event path above.
-UA_StatusCode add_int32_variable(UA_Server * server, const std::string & name, UA_UInt16 ns) {
+// Add a writable scalar variable under ObjectsFolder in the user namespace with
+// a predictable string NodeId ``ns=<ns>;s=<name>``.
+template <typename T>
+UA_StatusCode add_scalar_variable(UA_Server * server, const std::string & name, UA_UInt16 ns, T initial,
+                                  const UA_DataType & type) {
   UA_VariableAttributes attr = UA_VariableAttributes_default;
-  UA_Int32 initial = 0;
-  UA_Variant_setScalar(&attr.value, &initial, &UA_TYPES[UA_TYPES_INT32]);
-  attr.dataType = UA_TYPES[UA_TYPES_INT32].typeId;
+  UA_Variant_setScalar(&attr.value, &initial, &type);
+  attr.dataType = type.typeId;
   attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
   attr.displayName = UA_LOCALIZEDTEXT(const_cast<char *>("en"), const_cast<char *>(name.c_str()));
   UA_NodeId requested = UA_NODEID_STRING_ALLOC(ns, name.c_str());
@@ -194,6 +192,13 @@ UA_StatusCode add_int32_variable(UA_Server * server, const std::string & name, U
       UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, nullptr, nullptr);
   UA_NodeId_clear(&requested);
   return rc;
+}
+
+// An Int32 for the gateway's polled detection config (``node_id: "ns=2;s=StatusWord"``).
+// Exercises the status_bits / fault_enum poll path that is independent of the
+// AlarmConditionType event path above.
+UA_StatusCode add_int32_variable(UA_Server * server, const std::string & name, UA_UInt16 ns) {
+  return add_scalar_variable(server, name, ns, UA_Int32{0}, UA_TYPES[UA_TYPES_INT32]);
 }
 
 // A read-only Int32 array (``ns=<ns>;s=Recipe.Steps``). Servers publish
@@ -1053,7 +1058,11 @@ int main(int argc, char ** argv) {
       add_int32_variable(server, "FaultCode", ns) != UA_STATUSCODE_GOOD ||
       add_int32_variable(server, "MachineState", ns) != UA_STATUSCODE_GOOD ||
       add_int32_variable(server, "UnitMode", ns) != UA_STATUSCODE_GOOD ||
-      add_int32_variable(server, "StopReason", ns) != UA_STATUSCODE_GOOD) {
+      add_int32_variable(server, "StopReason", ns) != UA_STATUSCODE_GOOD ||
+      add_scalar_variable(server, "Tank.Setpoint", ns, UA_Double{0.0}, UA_TYPES[UA_TYPES_DOUBLE]) !=
+          UA_STATUSCODE_GOOD ||
+      add_scalar_variable(server, "Tank.Pressure", ns, UA_Float{0.0F}, UA_TYPES[UA_TYPES_FLOAT]) !=
+          UA_STATUSCODE_GOOD) {
     UA_LOG_ERROR(UA_Log_Stdout, UA_LOGCATEGORY_USERLAND, "Failed to register detection variables");
     UA_Server_delete(server);
     return 1;
