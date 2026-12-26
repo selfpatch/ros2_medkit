@@ -50,10 +50,10 @@ import tempfile
 #   - OpcuaClient::write_value is the plugin's own single write entry point;
 #   - OpcuaPlugin::handle_plc_operations is the vendor route that reaches it;
 #   - parse_coerce_validate is the value coercion the three write paths share;
-#   - Node<Client>::writeValueScalar / writeValue are the open62541pp templates
-#     where the value is encoded for the Write service;
+#   - Node<Client>::writeValue is the open62541pp method that sends a value to
+#     the Write service;
 #   - services::write / services::writeAttribute<Client> are the layer beneath
-#     them, the last C++ frame before open62541's own client machinery;
+#     it, the last C++ frame before open62541's own client machinery;
 #   - call_condition_method issues the Part 9 Acknowledge / Confirm calls, which
 #     change alarm state on the controller and are a write like any other.
 #
@@ -64,10 +64,10 @@ import tempfile
 # they discriminate nothing.
 #
 # Every marker is verified to discriminate in an OPTIMIZED build, which is what
-# CI and every release produce. That rules out opcua::services::writeValue and
-# writeAttributeImpl<AttributeId 13, Client>: they are fully inlined at -O2 and
-# emit no symbol in either variant, so they would read as "the write path is
-# gone" in both builds and prove nothing.
+# CI and every release produce. That rules out Node<Client>::writeValueScalar,
+# opcua::services::writeValue and writeAttributeImpl<AttributeId 13, Client>:
+# they are fully inlined at -O2 and emit no symbol in either variant, so they
+# would read as "the write path is gone" in both builds and prove nothing.
 #
 # open62541's own primitives - __UA_Client_writeAttribute and the rest of the
 # UA_Client_write* family - are absent from BOTH objects, so they discriminate
@@ -86,7 +86,6 @@ WRITE_MARKERS = (
     'ros2_medkit_gateway::OpcuaClient::write_value(',
     'ros2_medkit_gateway::OpcuaPlugin::handle_plc_operations(',
     'parse_coerce_validate(',
-    'opcua::Node<opcua::Client>::writeValueScalar<',
     'opcua::Node<opcua::Client>::writeValue(opcua::Variant const&)',
     'opcua::services::write(opcua::Client&, opcua::WriteRequest const&)',
     'opcua::services::writeAttribute<opcua::Client>',

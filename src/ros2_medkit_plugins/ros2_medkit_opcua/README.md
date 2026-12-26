@@ -123,11 +123,11 @@ In the default read-only build:
 
 - **What is absent from the object**, each name asserted by `nm` in
   `test_opcua_build_variant`:
-  - every C++ function that composes an OPC UA Write - `OpcuaClient::write_value`,
+  - the C++ functions that compose an OPC UA Write - `OpcuaClient::write_value`,
     the vendor route handler `OpcuaPlugin::handle_plc_operations`, the value
-    coercion they share, and the `open62541pp` templates and service functions
-    they reach (`Node<Client>::writeValueScalar`, `Node<Client>::writeValue`,
-    `services::write`, `services::writeAttribute<Client>`);
+    coercion they share, and the `open62541pp` functions they reach
+    (`Node<Client>::writeValue`, `services::write`,
+    `services::writeAttribute<Client>`);
   - the entry point that issues a Part 9 condition method,
     `OpcuaClient::call_condition_method`;
   - open62541's own `UA_Client_write*` / `UA_Server_write*` primitives, dropped
@@ -354,7 +354,7 @@ nodes:
                                   # the default read-only build (one startup
                                   # warning, the point stays read-only).
     min_value: 0.0                # Optional: range validation for writes
-    max_value: 100.0
+    max_value: 100.0              # Either limit can be set alone
     alarm:                        # Optional: numeric threshold -> SOVD fault
       fault_code: PLC_LOW_LEVEL
       severity: WARNING
