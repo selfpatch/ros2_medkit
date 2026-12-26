@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <medkit_test/wait_until.hpp>
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -1578,6 +1579,44 @@ TEST_F(FaultEventPublishingTest, EventContainsCorrectTimestamp) {
   rclcpp::Time event_time(received_events_[0].timestamp);
   EXPECT_GE(event_time, before);
   EXPECT_LE(event_time, after);
+}
+
+TEST_F(FaultEventPublishingTest, LateJoiningTransientLocalSubscriberReceivesPriorEvents) {
+  const std::string events_topic = ns_ + "/fault_manager/events";
+  const auto pubs = fault_manager_->get_publishers_info_by_topic(events_topic);
+  ASSERT_FALSE(pubs.empty());
+  bool found_transient_local = false;
+  for (const auto & pub : pubs) {
+    if (pub.qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable &&
+        pub.qos_profile().durability() == rclcpp::DurabilityPolicy::TransientLocal) {
+      found_transient_local = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_transient_local);
+
+  ASSERT_TRUE(call_report_fault("LATE_JOIN_FAULT", Fault::SEVERITY_ERROR, "/test_node"));
+  ASSERT_TRUE(spin_until([this]() {
+    return !received_events_.empty();
+  }));
+
+  std::vector<FaultEvent> late_events;
+  auto late_sub =
+      test_node_->create_subscription<FaultEvent>(events_topic, rclcpp::QoS(100).reliable().transient_local(),
+                                                  [&late_events](const FaultEvent::ConstSharedPtr & msg) {
+                                                    late_events.push_back(*msg);
+                                                  });
+
+  const bool arrived = medkit_test::wait_until(
+      [&]() {
+        spin_some_once(fault_manager_);
+        spin_some_once(test_node_);
+        return std::any_of(late_events.begin(), late_events.end(), [](const FaultEvent & e) {
+          return e.fault.fault_code == "LATE_JOIN_FAULT" && e.event_type == FaultEvent::EVENT_CONFIRMED;
+        });
+      },
+      std::chrono::milliseconds(5000));
+  EXPECT_TRUE(arrived) << "late-joining transient_local subscriber did not receive LATE_JOIN_FAULT";
 }
 
 TEST_F(FaultEventPublishingTest, EventContainsFullFaultData) {

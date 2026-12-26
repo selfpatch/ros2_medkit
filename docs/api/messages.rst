@@ -125,7 +125,10 @@ FaultEvent.msg
 
 Real-time fault event notifications published on ``/fault_manager/events`` by default.
 When the fault manager runs under an additional namespace, the topic follows the same
-prefix (for example ``/robot1/fault_manager/events``).
+prefix (for example ``/robot1/fault_manager/events``). Published with ``RELIABLE`` and
+``TRANSIENT_LOCAL`` QoS (depth 100) so a late-joining or restarted subscriber such as
+the gateway fault stream receives up to the last 100 events; volatile subscribers remain
+compatible.
 
 .. code-block:: text
 

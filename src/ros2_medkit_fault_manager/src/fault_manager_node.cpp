@@ -360,8 +360,11 @@ FaultManagerNode::FaultManagerNode(const rclcpp::NodeOptions & options) : Node("
 
   auto parts = core::build_core_parts(config_, log_sink_);
 
-  // Create event publisher for SSE streaming
-  event_publisher_ = create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable());
+  // Reliable and transient-local: a restarted gateway, or a live one whose
+  // subscription has not matched a restarted fault manager yet, still
+  // receives up to the last 100 events.
+  event_publisher_ =
+      create_publisher<ros2_medkit_msgs::msg::FaultEvent>("~/events", rclcpp::QoS(100).reliable().transient_local());
   event_sink_ = std::make_unique<ros2::RosEventSink>(event_publisher_);
   capture_hooks_ = std::make_unique<ros2::RosCaptureHooks>(
       [this](const FaultId & id, uint8_t severity) {
