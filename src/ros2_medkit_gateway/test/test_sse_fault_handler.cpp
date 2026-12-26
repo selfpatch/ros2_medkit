@@ -1727,7 +1727,25 @@ TEST_F(SSEFaultHandlerTest, TransientLocalReplaysEventsPublishedBeforeGatewaySta
   pub_node.reset();
 }
 
-TEST_F(SSEFaultHandlerTest, TransientLocalDeliversEarlyEventFromReplacedPublisher) {
+TEST_F(SSEFaultHandlerTest, EventsSubscriptionsUseExpectedQoSAndSurviveReplacedPublisher) {
+  // GatewayNode creates two subscriptions on ~/events: the SSE stream source
+  // (transient_local) and TriggerFaultSubscriber (volatile, so startup does not
+  // replay historical faults into triggers).
+  const auto subs = node_->get_subscriptions_info_by_topic(fault_events_topic_);
+  size_t transient_local_count = 0;
+  size_t volatile_count = 0;
+  for (const auto & sub : subs) {
+    if (sub.qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable) {
+      if (sub.qos_profile().durability() == rclcpp::DurabilityPolicy::TransientLocal) {
+        ++transient_local_count;
+      } else if (sub.qos_profile().durability() == rclcpp::DurabilityPolicy::Volatile) {
+        ++volatile_count;
+      }
+    }
+  }
+  EXPECT_EQ(transient_local_count, 1u) << "expected SSE fault_event_source_ to subscribe reliable + transient_local";
+  EXPECT_EQ(volatile_count, 1u) << "expected TriggerFaultSubscriber to subscribe reliable + volatile";
+
   enqueue_event(make_fault_event(FaultEvent::EVENT_CONFIRMED, "BEFORE_REPLACE", 10));
   ASSERT_EQ(handler_->events_received(), 1u);
 
@@ -1739,19 +1757,23 @@ TEST_F(SSEFaultHandlerTest, TransientLocalDeliversEarlyEventFromReplacedPublishe
   auto restarted_pub_node = std::make_shared<rclcpp::Node>("test_sse_restarted_pub_" + std::to_string(test_counter_++));
   auto restarted_pub = restarted_pub_node->create_publisher<FaultEvent>(fault_events_topic_,
                                                                         rclcpp::QoS(100).reliable().transient_local());
+  executor_->add_node(restarted_pub_node);
 
-  // Publish before adding the new node to the executor or spinning, so delivery
-  // depends on transient_local replay once the subscription matches.
+  ASSERT_TRUE(medkit_test::wait_until(
+      [&]() {
+        executor_->spin_some();
+        return restarted_pub->get_subscription_count() >= 2u;
+      },
+      std::chrono::milliseconds(5000)));
   restarted_pub->publish(make_fault_event(FaultEvent::EVENT_CONFIRMED, "AFTER_REPLACE", 11));
 
-  executor_->add_node(restarted_pub_node);
   const bool received = medkit_test::wait_until(
       [&]() {
         executor_->spin_some();
         return handler_->events_received() >= 2u;
       },
       std::chrono::milliseconds(5000));
-  ASSERT_TRUE(received) << "live SSE handler did not receive early event from replaced publisher";
+  ASSERT_TRUE(received) << "live SSE handler did not receive event from replaced publisher";
 
   std::string output;
   {

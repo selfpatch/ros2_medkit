@@ -1022,7 +1022,7 @@ bool RosbagCapture::subscribe_with_type(const std::string & topic, const std::st
   }
 
   try {
-    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name) : rclcpp::QoS(rclcpp::SensorDataQoS());
+    rclcpp::QoS qos = config_.qos_match ? resolve_topic_qos(sub_name, msg_type) : rclcpp::QoS(rclcpp::SensorDataQoS());
 
     const bool latched = qos.durability() == rclcpp::DurabilityPolicy::TransientLocal;
     auto callback = [this, topic, msg_type, latched](const std::shared_ptr<const rclcpp::SerializedMessage> & msg) {
@@ -1397,7 +1397,7 @@ std::map<std::string, std::string> RosbagCapture::resolve_topics() const {
   return topics;
 }
 
-rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
+rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic, const std::string & msg_type) const {
   // QoS is resolved once, at subscribe time, from the publishers present then. It is
   // not re-resolved later: if a best-effort publisher appears afterwards on a topic
   // already subscribed as reliable, that publisher is QoS-incompatible and the
@@ -1433,9 +1433,14 @@ rclcpp::QoS RosbagCapture::resolve_topic_qos(const std::string & topic) const {
     depth = std::max(depth, std::min<size_t>(pq.depth(), 100));
   }
 
+  // ~/events is transient-local for gateway restart recovery, not latched state.
+  // Subscribing volatile skips historical replay (which message_callback would
+  // stamp with now) while still matching the publisher and recording live events.
+  const bool use_transient_local = all_transient_local && msg_type != "ros2_medkit_msgs/msg/FaultEvent";
+
   rclcpp::QoS qos{rclcpp::KeepLast(depth)};
   qos.reliability(all_reliable ? rclcpp::ReliabilityPolicy::Reliable : rclcpp::ReliabilityPolicy::BestEffort);
-  qos.durability(all_transient_local ? rclcpp::DurabilityPolicy::TransientLocal : rclcpp::DurabilityPolicy::Volatile);
+  qos.durability(use_transient_local ? rclcpp::DurabilityPolicy::TransientLocal : rclcpp::DurabilityPolicy::Volatile);
   return qos;
 }
 
