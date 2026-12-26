@@ -331,9 +331,9 @@ class RosbagCapture {
 
   /// In "entity" mode, union an attached fault's entity topics into the active
   /// capture filter so its data reaches the shared bag from the attach onwards
-  /// (empty resolution widens to all topics). Writes the retained samples of the topics it adds. Caller holds
-  /// post_fault_timer_mutex_.
-  void widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
+  /// (empty resolution widens to all topics). Returns the retained samples of the topics it adds,
+  /// stamped with the current time, for the caller to write. Caller holds post_fault_timer_mutex_.
+  std::vector<BufferedMessage> widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics);
 
   /// A copy of the active entity filter. Empty = write every topic.
   std::set<std::string> capture_filter() const;
@@ -503,11 +503,14 @@ class RosbagCapture {
   bool is_current_recording_primary(const FaultId & id) const;
 
   /// Attach @p fault_code to the in-flight post-fault recording, if there is one.
-  /// Returns true when the fault was handled (attached, already recording, or the
-  /// attachment cap was hit) and the caller must not open a second bag.
+  /// Returns a value when the fault was handled (attached, already recording, or the
+  /// attachment cap was hit) and the caller must not open a second bag: the retained
+  /// samples, stamped with the time of the attach, that the caller has to write to the
+  /// open one. No lock is held any more.
   /// @p generation is the delete generation @p fault_code read at this confirmation. A code
   /// already in the recording, primary or attached, takes it too.
-  bool attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics, uint64_t generation);
+  std::optional<std::vector<BufferedMessage>>
+  attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics, uint64_t generation);
 
   /// Drop @p fault_code from the in-flight recording state, so the finalize writes no row for it.
   /// Takes post_fault_timer_mutex_ and releases it before it returns.

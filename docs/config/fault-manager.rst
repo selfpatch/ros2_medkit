@@ -929,9 +929,10 @@ published once and then stays silent, so its message leaves the ring buffer afte
 subscribes to as transient-local (all publishers offer it and ``qos_match`` is on)
 and writes them at the start of each bag that covers the topic, a post-fault-only bag
 included, stamped with the start of that bag. For a fault that attaches to an open
-recording they are written as it attaches, if the bag did not cover the topic before.
-Up to 100 messages per topic are kept while they fit in 1 MiB, or the newest one alone
-if it is larger. They count towards ``max_buffer_mb`` and use at most half of it, so a
+recording they are written as it attaches, if the bag did not cover the topic before; a
+recording that ends at that moment can miss some of them.
+Of each topic the newest messages are kept, without gaps: up to 100 while they fit in
+1 MiB, or the newest one alone if it is larger. They count towards ``max_buffer_mb`` and use at most half of it, so a
 message larger than that half is not kept, nor are the older ones it replaces.
 
 With ``duration_after_sec: 0`` there is no window to record into and no history to

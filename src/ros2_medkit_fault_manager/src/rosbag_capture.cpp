@@ -592,18 +592,19 @@ bool RosbagCapture::is_current_recording_primary(const FaultId & id) const {
   return recording_post_fault_.load() && id == current_fault_id_;
 }
 
-bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
-                                               uint64_t generation) {
+std::optional<std::vector<BufferedMessage>>
+RosbagCapture::attach_to_active_recording(const FaultId & id, const std::set<std::string> & entity_topics,
+                                          uint64_t generation) {
   const std::string & fault_code = id.fault_code;
   std::lock_guard<std::mutex> lock(post_fault_timer_mutex_);
   if (!recording_post_fault_.load()) {
-    return false;
+    return std::nullopt;
   }
   // A code already in the recording confirms a new episode: a delete action whose detach missed it
   // (a removal that threw, a heal before the post-roll was published) must not drop that row.
   if (id == current_fault_id_ || attached_fault_ids_.count(id) > 0) {
     recording_generations_[id] = generation;
-    return true;
+    return std::vector<BufferedMessage>{};
   }
   // Cap the attachment set: a flapping detector must not grow it without bound
   // between two post-roll windows. Past the cap the burst is already recorded,
@@ -615,16 +616,14 @@ bool RosbagCapture::attach_to_active_recording(const FaultId & id, const std::se
     // entity mode returning here withheld the data too, because the recording never
     // learned this fault's topics and should_capture_topic() then dropped every one of
     // its messages. The bag is the burst's black box either way.
-    widen_capture_filter_for(id, entity_topics);
-    return true;
+    return widen_capture_filter_for(id, entity_topics);
   }
   attached_fault_ids_.insert(id);
   recording_generations_[id] = generation;
   RCLCPP_INFO(node_->get_logger(), "Fault '%s' confirmed during post-fault recording, attaching it to bag for '%s'",
               fault_code.c_str(),
               current_fault_id_.fault_code.empty() ? "<cleared primary>" : current_fault_id_.fault_code.c_str());
-  widen_capture_filter_for(id, entity_topics);
-  return true;
+  return widen_capture_filter_for(id, entity_topics);
 }
 
 void RosbagCapture::detach_from_active_recording(const FaultId & id) {
@@ -639,7 +638,8 @@ void RosbagCapture::detach_from_active_recording(const FaultId & id) {
   }
 }
 
-void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<std::string> & topics) {
+std::vector<BufferedMessage> RosbagCapture::widen_capture_filter_for(const FaultId & id,
+                                                                     const std::set<std::string> & topics) {
   const std::string & fault_code = id.fault_code;
   // Entity mode scoped the in-flight writes to the first fault's topics; an
   // attached fault needs its own topics in the bag from the attach onwards, or
@@ -652,13 +652,13 @@ void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<
   // must also take - a stalled store would then extend that window by however long
   // it stalls, and the recording would keep taking messages past duration_after_sec.
   if (config_.topics != "entity") {
-    return;
+    return {};
   }
   std::set<std::string> before;
   {
     std::lock_guard<std::mutex> lock(capture_topics_mutex_);
     if (active_capture_topics_.empty()) {
-      return;  // already writing everything
+      return {};  // already writing everything
     }
     before = active_capture_topics_;
     if (topics.empty()) {
@@ -683,7 +683,12 @@ void RosbagCapture::widen_capture_filter_for(const FaultId & id, const std::set<
                                  return before.count(sample.topic) > 0;
                                }),
                 latched.end());
-  write_latched(latched, wall_clock_->now_ns());
+  // Stamped here, before anything published after this point can be.
+  const int64_t attached_at_ns = wall_clock_->now_ns();
+  for (auto & sample : latched) {
+    sample.timestamp_ns = attached_at_ns;
+  }
+  return latched;
 }
 
 void RosbagCapture::on_fault_confirmed(const FaultId & id) {
@@ -710,7 +715,17 @@ void RosbagCapture::on_fault_confirmed(const FaultId & id) {
   // an in-flight post-roll is exactly the correlated fault whose black box matters
   // most. It shares the recording window, so attach it to the running bag instead
   // of leaving it with no recording at all.
-  if (attach_to_active_recording(id, entity_topics, generation)) {
+  if (const auto latched = attach_to_active_recording(id, entity_topics, generation)) {
+    // Up to half of max_buffer_mb, so written with post_fault_timer_mutex_ released: the end of
+    // the window and a clear both wait for it. A window that ends meanwhile leaves the rest out.
+    // The samples cannot land in the next bag: only another confirmation opens one, and
+    // confirmations are serialised.
+    for (const auto & sample : *latched) {
+      if (!recording_post_fault_.load()) {
+        break;
+      }
+      write_latched({sample}, sample.timestamp_ns);
+    }
     return;
   }
 
@@ -1221,7 +1236,9 @@ void RosbagCapture::retain_latched(const BufferedMessage & sample) {
     return latched_samples_.erase(it);
   };
 
-  // Newest first, so the sample that just arrived is never the one to go.
+  // Newest first, so the sample that just arrived is never the one to go. Past the first one
+  // that does not fit all older ones go too: what is kept has no gaps.
+  bool full = false;
   size_t kept = 0;
   size_t kept_bytes = 0;
   for (auto it = latched_samples_.end(); it != latched_samples_.begin();) {
@@ -1230,7 +1247,8 @@ void RosbagCapture::retain_latched(const BufferedMessage & sample) {
       continue;
     }
     const size_t bytes = it->serialized_data->size();
-    if (kept > 0 && (kept >= kMaxLatchedSamplesPerTopic || kept_bytes + bytes > kMaxLatchedBytesPerTopic)) {
+    full = full || (kept > 0 && (kept >= kMaxLatchedSamplesPerTopic || kept_bytes + bytes > kMaxLatchedBytesPerTopic));
+    if (full) {
       it = drop(it);
       continue;
     }

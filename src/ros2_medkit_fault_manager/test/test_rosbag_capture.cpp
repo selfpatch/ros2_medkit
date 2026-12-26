@@ -1911,6 +1911,40 @@ TEST_F(RosbagCaptureIntegrationTest, LatchedSamplesAreInEveryBag) {
   EXPECT_LT(metadata.duration, std::chrono::minutes(1));
 }
 
+TEST_F(RosbagCaptureIntegrationTest, RetainedLatchedSamplesHaveNoGaps) {
+  // 600 KiB does not fit next to the newest 500 KiB. The older 100 KiB would, but a bag with
+  // it and without the one in between shows a state that never was.
+  const std::string topic = "/latched_sizes";
+  auto pub = node_->create_publisher<std_msgs::msg::String>(topic, rclcpp::QoS(1).reliable().transient_local());
+  auto rosbag_config = create_rosbag_config();
+  rosbag_config.topics = "explicit";
+  rosbag_config.include_topics = {topic};
+  rosbag_config.duration_sec = 60.0;
+  rosbag_config.max_buffer_mb = 16;
+  SteppedWallClock clock;
+  RosbagCapture capture(node_.get(), storage_.get(), rosbag_config, create_snapshot_config(), {}, &clock);
+  ASSERT_TRUE(wait_for_subscription(pub, scaled(std::chrono::milliseconds(10000))));
+  const std::vector<size_t> sent{100UL * 1024UL, 600UL * 1024UL, 500UL * 1024UL};
+  for (const size_t size : sent) {
+    ASSERT_TRUE(deliver(pub, clock, std::string(size, 'x'), std::chrono::milliseconds(10000))) << size;
+  }
+
+  const auto recorded_sizes = [&](const std::string & code) {
+    capture.on_fault_confirmed(rec(code));
+    EXPECT_TRUE(wait_for_row(rec(code), scaled(std::chrono::milliseconds(10000)))) << code;
+    const auto row = storage_->get_rosbag_file(rec(code));
+    std::vector<size_t> sizes;
+    for (const auto & payload : row ? bag_strings(*row) : std::vector<std::string>{}) {
+      sizes.push_back(payload.size());
+    }
+    return sizes;
+  };
+  // The first bag takes all three out of the ring, the second has the retained ones only.
+  EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RING"), sent);
+  EXPECT_EQ(recorded_sizes("LATCHED_SIZES_RETAINED"), std::vector<size_t>{sent.back()});
+  capture.stop();
+}
+
 TEST_F(RosbagCaptureIntegrationTest, ABackwardWallClockStepStillPrunesByTheSteadyClock) {
   // Steady timeline, window W: "stale" at 0, "held_*" until 0.6 W, wall step back
   // 60 s, "after_*" until 1.3 W. At the flush "stale" is older than W and the
